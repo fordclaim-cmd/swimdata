@@ -1,0 +1,243 @@
+import { lazy, Suspense, useState } from "react";
+import { useAuth } from "@/hooks/useAuth";
+import {
+  LogOut, Users, SlidersHorizontal, Bell, DatabaseBackup, UserCircle, Plug,
+  Building2, Palette, Briefcase, Package, CreditCard, Receipt, Bot,
+  ChevronRight, History, Eye, Mail,
+} from "lucide-react";
+import { Separator } from "@/components/ui/separator";
+import AdminCustomFields from "@/components/admin/AdminCustomFields";
+import AdminImportExport from "@/components/admin/AdminImportExport";
+import AdminDuplicateCustomers from "@/components/admin/AdminDuplicateCustomers";
+import PhotoCompressionBackfill from "@/components/admin/PhotoCompressionBackfill";
+import LocationCoordsBackfill from "@/components/admin/LocationCoordsBackfill";
+import AdminAutomations from "@/components/admin/AdminAutomations";
+import AdminAuditLog from "@/components/admin/AdminAuditLog";
+import AdminEmailLog from "@/components/admin/AdminEmailLog";
+import MobileHeader from "@/components/MobileHeader";
+import { useIsMobile } from "@/hooks/use-mobile";
+
+const BrandingTab = lazy(() => import("@/pages/settings/BrandingTab"));
+const ExpenseTrackingTab = lazy(() => import("@/pages/settings/ExpenseTrackingTab"));
+const CompanyTab = lazy(() => import("@/pages/settings/CompanyTab"));
+const ProfileTab = lazy(() => import("@/pages/settings/ProfileTab"));
+const NotificationsTab = lazy(() => import("@/pages/settings/NotificationsTab"));
+const IntegrationsTab = lazy(() => import("@/pages/settings/IntegrationsTab"));
+const BusinessProfilesTab = lazy(() => import("@/pages/settings/BusinessProfilesTab"));
+const ProductsServicesTab = lazy(() => import("@/pages/settings/ProductsServicesTab"));
+const OnlinePaymentsTab = lazy(() => import("@/pages/settings/OnlinePaymentsTab"));
+const ClientHubPreviewTab = lazy(() => import("@/pages/settings/ClientHubPreviewTab"));
+const ManageTeamTab = lazy(() => import("@/pages/settings/ManageTeamTab"));
+
+type SettingsSection = string;
+
+const businessManagementItems = [
+  { id: "company-settings", label: "Company Settings", icon: Building2 },
+  { id: "branding", label: "Branding", icon: Palette },
+  { id: "business-profiles", label: "Business Profiles", icon: Briefcase },
+  { id: "products-services", label: "Products & Services", icon: Package },
+  { id: "custom-fields", label: "Custom Fields", icon: SlidersHorizontal },
+  { id: "online-payments", label: "Online Payments", icon: CreditCard },
+  { id: "expense-tracking", label: "Expense Tracking", icon: Receipt },
+  { id: "automations", label: "Automations", icon: Bot },
+  { id: "client-hub", label: "Client Hub Preview", icon: Eye },
+];
+
+const TabFallback = () => (
+  <div className="flex justify-center py-12">
+    <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+  </div>
+);
+
+export default function Settings() {
+  const { isAdmin, isManager, signOut } = useAuth();
+  const showAdminSection = isAdmin || isManager;
+  const isMobile = useIsMobile();
+  const [activeSection, setActiveSection] = useState<SettingsSection | null>(null);
+  const effectiveSection: SettingsSection = activeSection ?? "company-settings";
+
+  const accountItems = [
+    { id: "profile", label: "Profile", icon: UserCircle },
+    ...(isAdmin || isManager ? [{ id: "users", label: "Manage Team", icon: Users }] : []),
+    ...(showAdminSection ? [{ id: "notifications", label: "Notifications", icon: Bell }] : []),
+    ...(isAdmin ? [{ id: "data", label: "Import / Export", icon: DatabaseBackup }] : []),
+    ...(isAdmin ? [{ id: "duplicates", label: "Duplicate Cleanup", icon: Users }] : []),
+    ...(isAdmin ? [{ id: "integrations", label: "Integrations", icon: Plug }] : []),
+    ...(isAdmin ? [{ id: "audit-log", label: "Audit Log", icon: History }] : []),
+    ...(isAdmin ? [{ id: "email-log", label: "Email Log", icon: Mail }] : []),
+  ];
+
+  const allItems = [...businessManagementItems, ...accountItems];
+  const currentItem = allItems.find((i) => i.id === activeSection);
+
+  const renderContent = () => {
+    switch (effectiveSection) {
+      case "company-settings": return <CompanyTab />;
+      case "branding": return <BrandingTab onNavigateToBusinessProfiles={() => setActiveSection("business-profiles")} />;
+      case "business-profiles": return <BusinessProfilesTab />;
+      case "products-services": return <ProductsServicesTab />;
+      case "custom-fields": return <AdminCustomFields />;
+      case "online-payments": return <OnlinePaymentsTab />;
+      case "expense-tracking": return <ExpenseTrackingTab />;
+      case "automations": return <AdminAutomations />;
+      case "client-hub": return <ClientHubPreviewTab />;
+      case "profile": return <ProfileTab />;
+      case "users": return <ManageTeamTab />;
+      case "notifications": return <NotificationsTab />;
+      case "data": return (
+        <div className="space-y-6">
+          <h2 className="text-xl font-bold text-foreground">Import / Export</h2>
+          <AdminImportExport />
+          <PhotoCompressionBackfill />
+          <LocationCoordsBackfill />
+        </div>
+      );
+      case "duplicates": return (
+        <div className="space-y-6">
+          <h2 className="text-xl font-bold text-foreground">Duplicate Cleanup</h2>
+          <p className="text-sm text-muted-foreground">Customers that share a phone number or email. Click <strong>Merge into…</strong> on the record you want to discard — all its pools, invoices, jobs, quotes, calls and messages will move to the keeper.</p>
+          <AdminDuplicateCustomers />
+        </div>
+      );
+      case "integrations": return <IntegrationsTab />;
+      case "audit-log": return <AdminAuditLog />;
+      case "email-log": return <AdminEmailLog />;
+      default: return <CompanyTab />;
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-background">
+      <MobileHeader
+        title={isMobile && currentItem ? currentItem.label : "Settings"}
+        showBack={isMobile && !!activeSection}
+        onBack={() => setActiveSection(null)}
+        rightActions={
+          <button onClick={signOut} className="text-primary-foreground/90 text-sm font-semibold flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-white/10 transition-colors">
+            <LogOut className="h-4 w-4" />
+            <span className="hidden sm:inline">Logout</span>
+          </button>
+        }
+      />
+
+      <div className="mx-auto w-full max-w-[1400px] flex gap-4 p-4 pb-24">
+        <aside className="w-64 shrink-0 hidden md:block">
+          <div className="rounded-2xl glass-panel overflow-hidden sticky top-4">
+            <div className="pool-gradient px-4 py-3">
+              <div className="text-sm font-bold tracking-wide text-primary-foreground">Settings</div>
+              <div className="text-[11px] text-primary-foreground/80">Configure your workspace</div>
+            </div>
+            <div className="p-3 space-y-4">
+              <div>
+                <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mb-2 px-1">Business Management</p>
+                <nav className="space-y-0.5">
+                  {businessManagementItems.map((item) => (
+                    <button
+                      key={item.id}
+                      onClick={() => setActiveSection(item.id)}
+                      className={`w-full text-left px-2 py-1.5 rounded text-sm transition-colors ${effectiveSection === item.id ? "bg-primary/10 text-primary font-medium" : "text-muted-foreground hover:text-foreground hover:bg-muted/50"}`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </nav>
+              </div>
+
+              <div>
+                <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mb-2 px-1">Account</p>
+                <nav className="space-y-0.5">
+                  {accountItems.map((item) => (
+                    <button
+                      key={item.id}
+                      onClick={() => setActiveSection(item.id)}
+                      className={`w-full text-left px-2 py-1.5 rounded text-sm transition-colors ${effectiveSection === item.id ? "bg-primary/10 text-primary font-medium" : "text-muted-foreground hover:text-foreground hover:bg-muted/50"}`}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </nav>
+              </div>
+
+              <Separator />
+
+              <button
+                onClick={signOut}
+                className="w-full flex items-center gap-2 px-2 py-2 rounded text-sm font-medium text-destructive hover:bg-destructive/10 transition-colors"
+              >
+                <LogOut className="h-4 w-4" />
+                Log out
+              </button>
+            </div>
+          </div>
+        </aside>
+
+        <div className="md:hidden w-full">
+          {!activeSection ? (
+            <div className="p-4 space-y-6">
+              <div>
+                <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mb-2 px-1">Business Management</p>
+                <nav className="rounded-xl border border-border bg-card overflow-hidden divide-y divide-border">
+                  {businessManagementItems.map((item) => {
+                    const Icon = item.icon;
+                    return (
+                      <button
+                        key={item.id}
+                        onClick={() => setActiveSection(item.id)}
+                        className="w-full flex items-center gap-3 px-4 py-3 text-left text-sm font-medium text-foreground active:bg-muted/60 transition-colors"
+                      >
+                        <Icon className="h-5 w-5 text-muted-foreground shrink-0" strokeWidth={2.5} />
+                        <span className="flex-1 truncate">{item.label}</span>
+                        <ChevronRight className="h-4 w-4 text-muted-foreground" strokeWidth={2.5} />
+                      </button>
+                    );
+                  })}
+                </nav>
+              </div>
+              <div>
+                <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mb-2 px-1">Account</p>
+                <nav className="rounded-xl border border-border bg-card overflow-hidden divide-y divide-border">
+                  {accountItems.map((item) => {
+                    const Icon = item.icon;
+                    return (
+                      <button
+                        key={item.id}
+                        onClick={() => setActiveSection(item.id)}
+                        className="w-full flex items-center gap-3 px-4 py-3 text-left text-sm font-medium text-foreground active:bg-muted/60 transition-colors"
+                      >
+                        <Icon className="h-5 w-5 text-muted-foreground shrink-0" strokeWidth={2.5} />
+                        <span className="flex-1 truncate">{item.label}</span>
+                        <ChevronRight className="h-4 w-4 text-muted-foreground" strokeWidth={2.5} />
+                      </button>
+                    );
+                  })}
+                </nav>
+              </div>
+              <button
+                onClick={signOut}
+                className="w-full flex items-center justify-center gap-2 px-3 py-3 rounded-xl border border-destructive/30 text-sm font-semibold text-destructive bg-destructive/5 active:bg-destructive/10 transition-colors"
+              >
+                <LogOut className="h-4 w-4" strokeWidth={2.5} />
+                Log out
+              </button>
+            </div>
+          ) : (
+            <div className="p-4"><Suspense fallback={<TabFallback />}>{renderContent()}</Suspense></div>
+          )}
+        </div>
+
+        <main className={`flex-1 hidden md:block ${effectiveSection === "users" || effectiveSection === "data" || effectiveSection === "audit-log" ? "max-w-[1400px]" : "max-w-3xl"}`}>
+          <div className="rounded-2xl glass-panel overflow-hidden">
+            <div className="pool-gradient px-4 py-3">
+              <div className="text-sm font-bold tracking-wide text-primary-foreground">
+                {currentItem?.label ?? "Company Settings"}
+              </div>
+            </div>
+            <div className="p-6">
+              <Suspense fallback={<TabFallback />}>{renderContent()}</Suspense>
+            </div>
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+}

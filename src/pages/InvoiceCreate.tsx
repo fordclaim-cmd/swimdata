@@ -1,0 +1,1650 @@
+import { useState, useMemo, useEffect, useRef } from "react";
+import { logActivity } from "@/lib/activity-log";
+import { supabase } from "@/integrations/supabase/client";
+import { extractEdgeFunctionError } from "@/lib/edge-errors";
+import { useAuth } from "@/hooks/useAuth";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import {
+  Plus, Loader2, X, Trash2, Search, UserPlus, User,
+  ChevronDown, ChevronRight, Mail, MessageSquare, CreditCard,
+  MapPin, Phone,
+} from "lucide-react";
+import InlineProductPicker from "@/components/InlineProductPicker";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Checkbox } from "@/components/ui/checkbox";
+import { useToast } from "@/hooks/use-toast";
+import { Navigate } from "react-router-dom";
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import InvoiceEmailDialog from "@/components/InvoiceEmailDialog";
+import InvoiceSmsDialog from "@/components/InvoiceSmsDialog";
+import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
+import { cn } from "@/lib/utils";
+import { useKeyboardVisible } from "@/hooks/useKeyboardVisible";
+import LineItemPickerSheet from "@/components/LineItemPickerSheet";
+import SubscriptionLinkEmailDialog from "@/components/SubscriptionLinkEmailDialog";
+import NewClientDialog from "@/components/NewClientDialog";
+
+interface LineItemInput {
+  description: string;
+  detailDescription: string;
+  quantity: number;
+  unit_amount: number;
+}
+
+export default function InvoiceCreate() {
+  const { isAdmin, isManager, user } = useAuth();
+  const canAccess = isAdmin || isManager;
+  const { toast } = useToast();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const keyboardVisible = useKeyboardVisible();
+  const [searchParams] = useSearchParams();
+  const jobId = searchParams.get("jobId");
+  const editId = searchParams.get("edit");
+  const preselectedCustomerId = searchParams.get("customer") || "";
+  const preselectedLocationId = searchParams.get("location") || "";
+  // `amount` query param is CENTS (matches locations.service_cost storage).
+  const preselectedAmountCents = (() => {
+    const raw = searchParams.get("amount");
+    if (!raw) return 0;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  })();
+
+  const [creating, setCreating] = useState(false);
+  const [selectedCustomerId, setSelectedCustomerId] = useState(preselectedCustomerId);
+  const [selectedLocationIds, setSelectedLocationIds] = useState<string[]>(
+    preselectedLocationId ? [preselectedLocationId] : [],
+  );
+  const selectedLocationId = selectedLocationIds[0] || "";
+  const setSelectedLocationId = (id: string) => setSelectedLocationIds(id ? [id] : []);
+  const toggleLocationId = (id: string) =>
+    setSelectedLocationIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  const [dueDate, setDueDate] = useState("");
+  const [paymentDue, setPaymentDue] = useState("upon_receipt");
+  const [subject, setSubject] = useState("");
+  const [notes, setNotes] = useState("");
+  const [internalNotes, setInternalNotes] = useState("");
+  const [prepopulated, setPrepopulated] = useState(false);
+  const [linkedJobId, setLinkedJobId] = useState<string | null>(null);
+  const [editPrepopulated, setEditPrepopulated] = useState(false);
+  const [contractText, setContractText] = useState("");
+  const [emailDialogOpen, setEmailDialogOpen] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState(false);
+  const [smsDialogOpen, setSmsDialogOpen] = useState(false);
+  const [clientPreviewOpen, setClientPreviewOpen] = useState(false);
+  const [acceptCard, setAcceptCard] = useState(true);
+  const [acceptACH, setAcceptACH] = useState(true);
+  const [paymentDefaultsLoaded, setPaymentDefaultsLoaded] = useState(false);
+  const [clientMessageOpen, setClientMessageOpen] = useState(false);
+  const [showClientPicker, setShowClientPicker] = useState(false);
+  const [showNewClient, setShowNewClient] = useState(false);
+  const [contractOpen, setContractOpen] = useState(true);
+  const [lineItems, setLineItems] = useState<LineItemInput[]>([]);
+  const [addLineItemOpen, setAddLineItemOpen] = useState(false);
+
+  // Discount & deposit state
+  const [discountType, setDiscountType] = useState<"percent" | "dollar">("dollar");
+  const [discountValue, setDiscountValue] = useState(0);
+  const [showDiscount, setShowDiscount] = useState(false);
+  const [depositAmount, setDepositAmount] = useState(0);
+  const [showDeposit, setShowDeposit] = useState(false);
+
+  // Subscription enrollment invite (admin-only)
+  const [enrollSubscription, setEnrollSubscription] = useState(false);
+  const [subLinkDialogOpen, setSubLinkDialogOpen] = useState(false);
+  const [subLinkData, setSubLinkData] = useState<{ url: string; locationName: string } | null>(null);
+  const [generatingSubLink, setGeneratingSubLink] = useState(false);
+
+  // Partner referral
+
+  // Pre-populate from job
+  const { data: jobData } = useQuery({
+    queryKey: ["job-for-invoice", jobId],
+    queryFn: async () => {
+      if (!jobId) return null;
+      const { data: job, error } = await supabase
+        .from("jobs")
+        .select("*, customers(name, email, phone)")
+        .eq("id", jobId)
+        .single();
+      if (error) return null;
+      let items: LineItemInput[] = [];
+      let depositPaidCents = 0;
+      let quoteTotal = 0;
+
+      if ((job as any).quote_id) {
+        // Fetch quote line items
+        const { data: qli } = await supabase
+          .from("quote_line_items")
+          .select("description, quantity, unit_amount")
+          .eq("quote_id", (job as any).quote_id)
+          .order("sort_order");
+        if (qli && qli.length > 0) {
+          items = qli.map((li: any) => ({ description: li.description, detailDescription: "", quantity: li.quantity, unit_amount: li.unit_amount / 100 }));
+        }
+
+        // Fetch quote to get total
+        const { data: quote } = await supabase
+          .from("quotes")
+          .select("amount_total, deposit_mode, deposit_type, deposit_value")
+          .eq("id", (job as any).quote_id)
+          .single();
+        if (quote) {
+          quoteTotal = quote.amount_total;
+        }
+
+        // Check for existing paid invoices linked to this job (deposits already collected)
+        const { data: paidInvoices } = await supabase
+          .from("invoices")
+          .select("amount_paid")
+          .eq("job_id", jobId)
+          .in("status", ["paid"]);
+
+        if (paidInvoices && paidInvoices.length > 0) {
+          depositPaidCents = paidInvoices.reduce((sum: number, inv: any) => sum + (inv.amount_paid || 0), 0);
+        }
+
+        // Also check invoices with description matching deposit for this quote
+        if (depositPaidCents === 0) {
+          const { data: depositInvoices } = await supabase
+            .from("invoices")
+            .select("amount_paid")
+            .eq("customer_id", job.customer_id)
+            .eq("status", "paid")
+            .ilike("description", `%Deposit for Quote%${(job as any).quote_id.slice(0, 8).toUpperCase()}%`);
+          if (depositInvoices && depositInvoices.length > 0) {
+            depositPaidCents = depositInvoices.reduce((sum: number, inv: any) => sum + (inv.amount_paid || 0), 0);
+          }
+        }
+      }
+      if (items.length === 0 && job.estimated_cost) {
+        items = [{ description: job.title, detailDescription: "", quantity: 1, unit_amount: Number(job.estimated_cost) }];
+      }
+      return { job, items, depositPaidCents, quoteTotal };
+    },
+    enabled: !!jobId && canAccess,
+  });
+
+  useEffect(() => {
+    if (jobData && !prepopulated) {
+      const { job, items, depositPaidCents } = jobData;
+      setSelectedCustomerId(job.customer_id || "");
+      setSelectedLocationId(job.location_id || "");
+      setSubject(`Invoice for Job #${job.job_number}`);
+      setLinkedJobId(job.id);
+
+      if (depositPaidCents > 0 && items.length > 0) {
+        // Add a credit line item for the deposit already paid
+        const depositDollars = depositPaidCents / 100;
+        setLineItems([
+          ...items,
+          { description: "Less: Deposit already paid", detailDescription: "", quantity: 1, unit_amount: -depositDollars },
+        ]);
+      } else if (items.length > 0) {
+        setLineItems(items);
+      }
+      setPrepopulated(true);
+    }
+  }, [jobData, prepopulated]);
+
+  // Load existing invoice for edit
+  const { data: editData } = useQuery({
+    queryKey: ["invoice-edit", editId],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("invoices")
+        .select("*, invoice_line_items(*)")
+        .eq("id", editId!)
+        .single();
+      if (error) throw error;
+      return data;
+    },
+    enabled: !!editId && canAccess,
+  });
+
+  useEffect(() => {
+    if (editData && !editPrepopulated) {
+      setSelectedCustomerId(editData.customer_id);
+      // Will be replaced with junction rows below if any exist
+      setSelectedLocationIds(editData.location_id ? [editData.location_id] : []);
+      setSubject(editData.description || "");
+      setNotes("");
+      setInternalNotes(editData.notes || "");
+      setLinkedJobId(editData.job_id || null);
+      if (editData.due_date) {
+        setPaymentDue("custom");
+        setDueDate(editData.due_date);
+      }
+      if ((editData as any).accept_card !== undefined && (editData as any).accept_card !== null) {
+        setAcceptCard(!!(editData as any).accept_card);
+      }
+      if ((editData as any).accept_ach !== undefined && (editData as any).accept_ach !== null) {
+        setAcceptACH(!!(editData as any).accept_ach);
+      }
+      const items = (editData.invoice_line_items || []).map((li: any) => {
+        const raw: string = li.description || "";
+        const sepIdx = raw.indexOf(" — ");
+        return {
+          description: sepIdx >= 0 ? raw.slice(0, sepIdx) : raw,
+          detailDescription: sepIdx >= 0 ? raw.slice(sepIdx + 3) : "",
+          quantity: li.quantity,
+          unit_amount: li.unit_amount / 100,
+        };
+      });
+      if (items.length > 0) setLineItems(items);
+      setEditPrepopulated(true);
+      // Load additional linked properties from junction table
+      (async () => {
+        const { data: links } = await supabase
+          .from("invoice_locations")
+          .select("location_id")
+          .eq("invoice_id", editData.id);
+        if (links && links.length > 0) {
+          setSelectedLocationIds(links.map((l: any) => l.location_id));
+        }
+      })();
+    }
+  }, [editData, editPrepopulated]);
+
+  // Apply default payment option from company settings for NEW invoices only.
+  useEffect(() => {
+    if (editId || paymentDefaultsLoaded) return;
+    let cancelled = false;
+    (async () => {
+      const { data } = await supabase
+        .from("company_settings")
+        .select("default_payment_option, accept_online_invoice_payments")
+        .eq("id", 1)
+        .maybeSingle();
+      if (cancelled) return;
+      if (data && data.accept_online_invoice_payments !== false) {
+        const opt = (data.default_payment_option as string) || "both";
+        setAcceptCard(opt === "both" || opt === "card");
+        setAcceptACH(opt === "both" || opt === "ach");
+      } else if (data && data.accept_online_invoice_payments === false) {
+        setAcceptCard(false);
+        setAcceptACH(false);
+      }
+      setPaymentDefaultsLoaded(true);
+    })();
+    return () => { cancelled = true; };
+  }, [editId, paymentDefaultsLoaded]);
+
+  const { data: company } = useQuery({
+    queryKey: ["company-settings"],
+    queryFn: async () => {
+      const { data, error } = await supabase.from("company_settings").select("*").limit(1).single();
+      if (error) return null;
+      return data;
+    },
+    staleTime: 1000 * 60 * 5,
+  });
+
+  // Fetch default invoice disclaimer from document settings
+  const { data: docSettings } = useQuery({
+    queryKey: ["document-settings-for-invoice"],
+    queryFn: async () => {
+      const { data, error } = await supabase.from("document_settings").select("invoice_contract_disclaimer").eq("id", 1).single();
+      if (error) throw error;
+      return data;
+    },
+    staleTime: 1000 * 60 * 5,
+  });
+
+  useEffect(() => {
+    if (docSettings?.invoice_contract_disclaimer && !editPrepopulated && !contractText) {
+      setContractText(docSettings.invoice_contract_disclaimer);
+    }
+  }, [docSettings, editPrepopulated, contractText]);
+
+  const [clientSearch, setClientSearch] = useState("");
+
+  const { data: customers = [] } = useQuery({
+    queryKey: ["all-customers-for-invoices"],
+    queryFn: async () => {
+      const { data, error } = await supabase.from("customers").select("id, name, email, phone, last_activity_at, status").order("name");
+      if (error) throw error;
+      const { data: locs } = await supabase.from("locations").select("id, customer_id").eq("active", true);
+      const locCounts: Record<string, number> = {};
+      (locs || []).forEach((l: any) => { locCounts[l.customer_id] = (locCounts[l.customer_id] || 0) + 1; });
+      return (data || []).map((c: any) => ({ ...c, property_count: locCounts[c.id] || 0 }));
+    },
+    enabled: canAccess,
+    staleTime: 1000 * 60 * 5,
+  });
+
+  const { data: locations = [] } = useQuery({
+    queryKey: ["locations-for-invoice", selectedCustomerId],
+    queryFn: async () => {
+      if (!selectedCustomerId) return [];
+      const { data, error } = await supabase
+        .from("locations")
+        .select("id, name, address, city, state, zip, service_cost")
+        .eq("customer_id", selectedCustomerId)
+        .eq("active", true);
+      if (error) throw error;
+      return data;
+    },
+    enabled: !!selectedCustomerId,
+  });
+
+  const selectedCustomer = customers.find((c: any) => c.id === selectedCustomerId);
+  const selectedLocation = locations.find((l: any) => l.id === selectedLocationId);
+
+  const selectedLocationsList = useMemo(
+    () => locations.filter((l: any) => selectedLocationIds.includes(l.id)),
+    [locations, selectedLocationIds]
+  );
+  const monthlyEnrollTotal = useMemo(
+    // service_cost is stored in cents — display total in dollars.
+    () => selectedLocationsList.reduce((sum: number, l: any) => sum + (Number(l.service_cost) || 0) / 100, 0),
+    [selectedLocationsList]
+  );
+
+  // Prefill a line item when the caller passes ?amount=<cents> (e.g. from the
+  // uninvoiced tab). service_cost is stored in cents; the line-item input is dollars.
+  const preselectedAmountApplied = useRef(false);
+  useEffect(() => {
+    if (preselectedAmountApplied.current) return;
+    if (editId || jobId) return;
+    if (preselectedAmountCents <= 0) return;
+    if (lineItems.length > 0) return;
+    preselectedAmountApplied.current = true;
+    setLineItems([{
+      description: "Monthly Pool Service",
+      detailDescription: "",
+      quantity: 1,
+      unit_amount: preselectedAmountCents / 100,
+    }]);
+  }, [editId, jobId, preselectedAmountCents, lineItems.length]);
+
+  const subtotal = useMemo(
+    () => lineItems.reduce((sum, li) => sum + li.quantity * li.unit_amount, 0),
+    [lineItems]
+  );
+
+  const discountDollars = useMemo(() => {
+    if (discountValue <= 0) return 0;
+    return discountType === "percent" ? subtotal * (discountValue / 100) : discountValue;
+  }, [subtotal, discountType, discountValue]);
+
+  const total = useMemo(() => Math.max(0, subtotal - discountDollars - depositAmount), [subtotal, discountDollars, depositAmount]);
+
+  if (!canAccess) return <Navigate to="/" replace />;
+
+  const addLineItem = () =>
+    setLineItems((prev) => [...prev, { description: "", detailDescription: "", quantity: 1, unit_amount: 0 }]);
+
+  const updateLineItem = (idx: number, field: keyof LineItemInput, value: any) => {
+    setLineItems((prev) =>
+      prev.map((li, i) => (i === idx ? { ...li, [field]: value } : li))
+    );
+  };
+
+  const removeLineItem = (idx: number) =>
+    setLineItems((prev) => prev.filter((_, i) => i !== idx));
+
+  const generateSubscriptionInvite = async () => {
+    const eligible = selectedLocationsList.filter((l: any) => Number(l.service_cost) > 0);
+    if (eligible.length === 0) {
+      toast({ title: "No monthly rate", description: "Selected properties have no monthly rate set.", variant: "destructive" });
+      return;
+    }
+    setGeneratingSubLink(true);
+    try {
+      const results = await Promise.all(
+        eligible.map(async (loc: any) => {
+          const { data, error } = await supabase.functions.invoke("manage-invoices", {
+            body: {
+              action: "create_subscription_link",
+              customer_id: selectedCustomerId,
+              location_id: loc.id,
+            },
+          });
+          if (error) throw error;
+          if (data?.error) throw new Error(data.error);
+          return { name: loc.name || loc.address || "Property", url: data.checkout_url as string };
+        })
+      );
+      const combinedName = results.map((r) => r.name).join(", ");
+      const combinedUrl = results.length === 1
+        ? results[0].url
+        : results.map((r) => `• ${r.name}: ${r.url}`).join("\n");
+      setSubLinkData({ url: combinedUrl, locationName: combinedName });
+      setSubLinkDialogOpen(true);
+    } catch (err: any) {
+      toast({ title: "Failed to create enrollment link", description: err.message, variant: "destructive" });
+    } finally {
+      setGeneratingSubLink(false);
+    }
+  };
+
+  const handleSave = async (andSend = false, stayOnPage = false) => {
+    if (!selectedCustomerId) {
+      toast({ title: "Select a customer", variant: "destructive" });
+      return;
+    }
+    const allValidItems = lineItems.filter((li) => li.description?.trim());
+    if (allValidItems.length === 0) {
+      toast({ title: "Add at least one line item", variant: "destructive" });
+      return;
+    }
+
+    // Build final line items: base items + discount + deposit as line items
+    const finalItems = [...allValidItems];
+    if (discountDollars > 0) {
+      const label = discountType === "percent" ? `Discount (${discountValue}%)` : "Discount";
+      finalItems.push({ description: label, detailDescription: "", quantity: 1, unit_amount: -discountDollars });
+    }
+    if (depositAmount > 0) {
+      finalItems.push({ description: "Less: Deposit", detailDescription: "", quantity: 1, unit_amount: -depositAmount });
+    }
+
+    setCreating(true);
+    try {
+      if (editId) {
+        const { data, error } = await supabase.functions.invoke("manage-invoices", {
+          body: {
+            action: "update",
+            invoice_id: editId,
+            location_id: selectedLocationId || null,
+            line_items: finalItems.map((li) => ({
+              description: li.detailDescription?.trim()
+                ? `${li.description} — ${li.detailDescription.trim()}`
+                : li.description,
+              quantity: li.quantity,
+              unit_amount: Math.round(li.unit_amount * 100),
+            })),
+            due_date: dueDate || null,
+            description: subject,
+            notes: internalNotes,
+            accept_card: acceptCard,
+            accept_ach: acceptACH,
+          },
+        });
+        if (error || data?.error) {
+          throw new Error(await extractEdgeFunctionError(error, data));
+        }
+        // Sync property links
+        await supabase.from("invoice_locations").delete().eq("invoice_id", editId);
+        if (selectedLocationIds.length > 0) {
+          await supabase.from("invoice_locations").insert(
+            selectedLocationIds.map((lid) => ({ invoice_id: editId, location_id: lid }))
+          );
+        }
+        toast({ title: "Invoice updated" });
+        queryClient.invalidateQueries({ queryKey: ["invoices"] });
+        queryClient.invalidateQueries({ queryKey: ["invoice", editId] });
+        if (enrollSubscription) await generateSubscriptionInvite();
+        if (!stayOnPage && !enrollSubscription) navigate(`/invoices/${editId}`);
+      } else {
+        const { data, error } = await supabase.functions.invoke("manage-invoices", {
+          body: {
+            action: "create",
+            customer_id: selectedCustomerId,
+            location_id: selectedLocationId || null,
+            job_id: linkedJobId || null,
+            // When saving as a draft we skip Stripe entirely. This lets us save
+            // invoices for customers without an email — Stripe is created
+            // lazily later if/when the invoice is actually sent.
+            draft_only: !andSend,
+            line_items: finalItems.map((li) => ({
+              description: li.detailDescription?.trim()
+                ? `${li.description} — ${li.detailDescription.trim()}`
+                : li.description,
+              quantity: li.quantity,
+              unit_amount: Math.round(li.unit_amount * 100),
+            })),
+            due_date: dueDate || null,
+            description: subject,
+            notes: internalNotes,
+            accept_card: acceptCard,
+            accept_ach: acceptACH,
+          },
+        });
+        if (error || data?.error) {
+          throw new Error(await extractEdgeFunctionError(error, data));
+        }
+
+        const newInvoiceId = data?.invoice?.id;
+        if (newInvoiceId && selectedLocationIds.length > 0) {
+          await supabase.from("invoice_locations").insert(
+            selectedLocationIds.map((lid) => ({ invoice_id: newInvoiceId, location_id: lid }))
+          );
+        }
+
+        if (andSend && data?.invoice?.id) {
+          await supabase.functions.invoke("manage-invoices", {
+            body: { action: "finalize", invoice_id: data.invoice.id },
+          });
+          toast({ title: "Invoice created and sent" });
+          logActivity({ action: "created", entityType: "invoice", entityId: data.invoice.id, entityLabel: subject || "Invoice", metadata: { sent: true } });
+        } else {
+          toast({ title: "Invoice saved as draft" });
+          logActivity({ action: "created", entityType: "invoice", entityId: data?.invoice?.id, entityLabel: subject || "Invoice" });
+        }
+
+        queryClient.invalidateQueries({ queryKey: ["invoices"] });
+        if (enrollSubscription) {
+          await generateSubscriptionInvite();
+          // stay on the page so the user can send the enrollment email
+        } else {
+          navigate("/invoices");
+        }
+      }
+    } catch (err: any) {
+      toast({ title: "Error", description: err.message, variant: "destructive" });
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!editId) return;
+    try {
+      const { data, error } = await supabase.functions.invoke("manage-invoices", {
+        body: { action: "delete", invoice_id: editId },
+      });
+      if (error || data?.error) {
+        throw new Error(await extractEdgeFunctionError(error, data));
+      }
+      toast({ title: "Invoice deleted" });
+      queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      navigate("/invoices");
+    } catch (err: any) {
+      toast({ title: "Error", description: err.message, variant: "destructive" });
+    }
+  };
+
+  const formatDollars = (val: number) =>
+    `$${val.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+  const invoiceNumber = editData
+    ? String(editData.invoice_number || editId?.slice(0, 6).toUpperCase())
+    : "New";
+
+  // Reusable inline client picker (search list + create new) used in popovers / modals.
+  const renderClientList = (onPicked?: () => void) => {
+    const search = clientSearch.toLowerCase();
+    const filtered = customers.filter((c: any) =>
+      c.name.toLowerCase().includes(search) ||
+      (c.phone || "").includes(search) ||
+      (c.email || "").toLowerCase().includes(search)
+    );
+    return filtered.length === 0 ? (
+      <div className="px-4 py-8 text-center text-sm text-muted-foreground">No clients found</div>
+    ) : (
+      filtered.map((c: any) => (
+        <button
+          key={c.id}
+          onClick={() => {
+            setSelectedCustomerId(c.id);
+            setSelectedLocationId("");
+            setShowClientPicker(false);
+            onPicked?.();
+          }}
+          className="w-full flex items-center gap-3 px-4 py-3 hover:bg-muted/60 transition-colors border-b border-border last:border-b-0 text-left"
+        >
+          <div className="h-9 w-9 rounded-full bg-muted flex items-center justify-center shrink-0">
+            <User className="h-4 w-4 text-muted-foreground" />
+          </div>
+          <div className="flex-1 min-w-0">
+            <p className="text-[15px] font-semibold text-foreground truncate">{c.name}</p>
+            <p className="text-[13px] text-muted-foreground truncate">
+              {c.property_count} {c.property_count === 1 ? "property" : "properties"}
+              {c.phone ? ` · ${c.phone}` : ""}
+            </p>
+          </div>
+        </button>
+      ))
+    );
+  };
+
+  // ── MOBILE INVOICE FORM (Jobber-style) ──
+  const mobileForm = (
+    <div className="lg:hidden min-h-screen mobile-keyboard-safe-page bg-card pb-[calc(9rem+env(safe-area-inset-bottom)+var(--keyboard-inset-height))]">
+      {/* Header bar */}
+      <div className="sticky top-0 z-10 bg-card border-b border-border px-4 py-3 flex items-center justify-between">
+        <div className="flex items-center gap-3">
+          <button onClick={() => editId ? navigate(`/invoices/${editId}`) : navigate(-1)} className="p-1">
+            <X className="h-5 w-5 text-foreground" />
+          </button>
+          <span className="text-lg font-bold text-foreground">
+            {editId ? "Edit Invoice" : "New Invoice"}
+          </span>
+        </div>
+        {editId && (
+          <button
+            onClick={() => {
+              if (deleteConfirm) { handleDelete(); } else { setDeleteConfirm(true); setTimeout(() => setDeleteConfirm(false), 3000); }
+            }}
+            className="text-sm text-destructive font-medium"
+          >
+            {deleteConfirm ? "Confirm?" : "Delete"}
+          </button>
+        )}
+      </div>
+
+      {/* Accent bar */}
+      <div className="h-1 bg-primary" />
+
+      {/* Billed to section */}
+      <div className="px-4 pt-5 pb-5">
+        <p className="text-sm font-medium text-muted-foreground mb-3">Billed to <span className="text-destructive">*</span></p>
+        {selectedCustomer ? (
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="text-[15px] font-semibold text-foreground">{selectedCustomer.name}</p>
+              <p className="text-[13px] text-muted-foreground">
+                {selectedCustomer.phone || "No phone"}
+                {selectedCustomer.email ? ` · ${selectedCustomer.email}` : ""}
+              </p>
+              {selectedLocation && (
+                <p className="text-[13px] text-muted-foreground mt-0.5">{selectedLocation.address}</p>
+              )}
+            </div>
+            <button onClick={() => setShowClientPicker(true)} className="text-sm text-primary font-medium">Change</button>
+          </div>
+        ) : (
+          <button
+            onClick={() => setShowClientPicker(true)}
+            className="w-full flex items-center justify-center gap-2 border border-border rounded-lg py-3.5 text-sm font-medium text-primary"
+          >
+            <Search className="h-4 w-4" /> Select Existing Client
+          </button>
+        )}
+      </div>
+
+      {/* Accent bar */}
+      <div className="h-1 bg-primary" />
+
+      {/* Overview section */}
+      <div className="px-4 pt-5 pb-5">
+        <p className="text-sm font-medium text-muted-foreground mb-4">Overview</p>
+        <div className="space-y-3">
+          {/* Invoice title - floating label style */}
+          <label className="block border border-border rounded-lg px-4 py-2.5 cursor-text">
+            <span className="block text-[11px] text-muted-foreground mb-0.5">Invoice title</span>
+            <Input
+              value={subject}
+              onChange={(e) => setSubject(e.target.value)}
+              placeholder="For Services Rendered"
+              className="border-0 p-0 h-7 text-sm shadow-none focus-visible:ring-0 bg-transparent"
+            />
+          </label>
+
+          {/* Location */}
+          {locations.length > 0 && (
+            <div className="border border-border rounded-lg px-4 py-3">
+              <p className="text-[11px] text-muted-foreground mb-0.5">
+                {selectedLocationIds.length > 1 ? "Properties" : "Property"}
+              </p>
+              <Popover>
+                <PopoverTrigger asChild>
+                  <button className="w-full text-left text-sm flex items-center justify-between gap-2">
+                    <span className={cn(selectedLocationIds.length === 0 && "text-muted-foreground")}>
+                      {selectedLocationIds.length === 0
+                        ? "Select properties"
+                        : selectedLocationIds.length === 1
+                        ? locations.find((l: any) => l.id === selectedLocationIds[0])?.name ||
+                          locations.find((l: any) => l.id === selectedLocationIds[0])?.address ||
+                          "1 property"
+                        : `${selectedLocationIds.length} properties selected`}
+                    </span>
+                    <ChevronDown className="h-4 w-4 text-muted-foreground" />
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent className="w-[--radix-popover-trigger-width] p-1 max-h-72 overflow-y-auto" align="start">
+                  {locations.map((l: any) => (
+                    <label
+                      key={l.id}
+                      className="flex items-start gap-2 px-2 py-2 rounded hover:bg-muted cursor-pointer"
+                    >
+                      <Checkbox
+                        checked={selectedLocationIds.includes(l.id)}
+                        onCheckedChange={() => toggleLocationId(l.id)}
+                        className="mt-0.5"
+                      />
+                      <span className="text-sm leading-tight">
+                        <span className="font-medium">{l.name}</span>
+                        {l.address && <span className="text-muted-foreground"> — {l.address}</span>}
+                      </span>
+                    </label>
+                  ))}
+                </PopoverContent>
+              </Popover>
+            </div>
+          )}
+
+          {/* Payment due */}
+          <div className="border border-border rounded-lg px-4 py-3">
+            <p className="text-[11px] text-muted-foreground mb-0.5">Payment due</p>
+            <Select value={paymentDue} onValueChange={setPaymentDue}>
+              <SelectTrigger className="border-0 p-0 h-auto shadow-none text-sm focus:ring-0 bg-transparent [&>svg]:text-foreground">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="upon_receipt">Upon receipt</SelectItem>
+                <SelectItem value="net_15">Net 15</SelectItem>
+                <SelectItem value="net_30">Net 30</SelectItem>
+                <SelectItem value="net_60">Net 60</SelectItem>
+                <SelectItem value="custom">Custom Date</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          {paymentDue === "custom" && (
+            <Input type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} className="h-12 text-sm rounded-lg" />
+          )}
+
+          {/* Subscription enrollment invite (internal-only) */}
+          <div className="flex items-center justify-between py-2 border-t border-border">
+            <div className="pr-3">
+              <p className="text-sm text-foreground">Invite client to enroll in monthly subscription</p>
+              <p className="text-[12px] text-muted-foreground">
+                {selectedLocationIds.length === 0
+                  ? "Select a property to use its monthly rate"
+                  : monthlyEnrollTotal > 0
+                    ? `${formatDollars(monthlyEnrollTotal)}/mo from ${selectedLocationIds.length} ${selectedLocationIds.length === 1 ? "property" : "properties"}`
+                    : "Selected property has no monthly rate set"}
+              </p>
+            </div>
+            <Switch
+              checked={enrollSubscription}
+              onCheckedChange={setEnrollSubscription}
+              disabled={selectedLocationIds.length === 0 || monthlyEnrollTotal <= 0}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Accent bar */}
+      <div className="h-1 bg-primary" />
+
+      {/* Product / Service */}
+      <div className="px-4 pt-5 pb-2">
+        <p className="text-sm font-medium text-muted-foreground mb-2">Product / Service</p>
+        <div className="flex items-center justify-between py-3">
+          <h3 className="text-[15px] font-bold text-foreground">Line items <span className="text-destructive">*</span></h3>
+          <button onClick={() => setAddLineItemOpen(true)} className="p-1">
+            <Plus className="h-5 w-5 text-primary" />
+          </button>
+        </div>
+
+        {lineItems.length === 0 ? (
+          <p className="text-sm text-muted-foreground pb-2">No line items added yet</p>
+        ) : (
+          lineItems.map((li, idx) => {
+            const lineName = li.description.includes(" — ") ? li.description.split(" — ")[0] : li.description;
+            const lineDesc = li.description.includes(" — ") ? li.description.split(" — ").slice(1).join(" — ") : li.detailDescription;
+            return (
+              <div key={idx} className="py-3 border-t border-border">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex-1 min-w-0">
+                    <p className="font-bold text-foreground leading-snug">{lineName}</p>
+                    {lineDesc && (
+                      <p className="text-sm text-muted-foreground mt-0.5 leading-relaxed">{lineDesc}</p>
+                    )}
+                    <div className="flex items-center justify-between mt-1.5">
+                      <span className="text-sm text-muted-foreground">{li.quantity} × {formatDollars(li.unit_amount)}</span>
+                      <span className="text-sm font-semibold text-foreground">{formatDollars(li.quantity * li.unit_amount)}</span>
+                    </div>
+                  </div>
+                  <button onClick={() => removeLineItem(idx)} className="h-11 w-11 md:h-auto md:w-auto md:p-1 mt-0.5 text-muted-foreground hover:text-destructive flex items-center justify-center shrink-0">
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+        <LineItemPickerSheet
+          open={addLineItemOpen}
+          onOpenChange={setAddLineItemOpen}
+          onItemsSelected={(items) => {
+            setLineItems((prev) => [...prev, ...items]);
+          }}
+        />
+      </div>
+
+      {/* Accent bar */}
+      <div className="h-1 bg-primary" />
+
+      {/* Totals */}
+      <div className="px-4 py-4 space-y-3">
+        <div className="flex justify-between text-[15px]">
+          <span className="font-bold text-foreground">Subtotal</span>
+          <span className="text-foreground">{formatDollars(subtotal)}</span>
+        </div>
+        <div className="flex justify-between text-[15px]">
+          <span className="text-foreground">Discount</span>
+          {showDiscount ? (
+            <div className="flex items-center gap-2">
+              <Select value={discountType} onValueChange={(v) => setDiscountType(v as "percent" | "dollar")}>
+                <SelectTrigger className="h-8 w-16 text-xs border-border">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="dollar">$</SelectItem>
+                  <SelectItem value="percent">%</SelectItem>
+                </SelectContent>
+              </Select>
+              <Input
+                type="number"
+                min={0}
+                step="0.01"
+                value={discountValue || ""}
+                onChange={(e) => setDiscountValue(parseFloat(e.target.value) || 0)}
+                className="h-8 w-20 text-sm text-right"
+              />
+              <button onClick={() => { setShowDiscount(false); setDiscountValue(0); }} className="text-muted-foreground hover:text-destructive">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          ) : (
+            <button onClick={() => setShowDiscount(true)} className="text-primary font-semibold text-[15px]">Add</button>
+          )}
+        </div>
+        {showDiscount && discountDollars > 0 && (
+          <div className="flex justify-between text-[13px] text-muted-foreground pl-4">
+            <span />
+            <span>-{formatDollars(discountDollars)}</span>
+          </div>
+        )}
+        <div className="flex justify-between text-[15px]">
+          <span className="text-foreground">Deposit</span>
+          {showDeposit ? (
+            <div className="flex items-center gap-2">
+              <span className="text-sm text-muted-foreground">$</span>
+              <Input
+                type="number"
+                min={0}
+                step="0.01"
+                value={depositAmount || ""}
+                onChange={(e) => setDepositAmount(parseFloat(e.target.value) || 0)}
+                className="h-8 w-24 text-sm text-right"
+              />
+              <button onClick={() => { setShowDeposit(false); setDepositAmount(0); }} className="text-muted-foreground hover:text-destructive">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          ) : (
+            <button onClick={() => setShowDeposit(true)} className="text-primary font-semibold text-[15px]">Add</button>
+          )}
+        </div>
+      </div>
+
+      {/* Total bar */}
+      <div className="bg-muted/30 px-4 py-3 flex justify-between items-center">
+        <span className="text-[15px] font-bold text-primary">Total</span>
+        <span className="text-[15px] font-bold text-foreground">{formatDollars(total)}</span>
+      </div>
+
+      {/* Payment settings */}
+      <div className="px-4 py-5">
+        <h3 className="text-[15px] font-bold text-foreground mb-1">Invoice payment settings</h3>
+        <p className="text-[13px] text-muted-foreground mb-4">Updating payment options on this invoice won't change your default payment preferences</p>
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <span className="text-sm text-foreground">Accept card payments</span>
+            <Switch checked={acceptCard} onCheckedChange={setAcceptCard} />
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-sm text-foreground">Accept bank payments (ACH)</span>
+            <Switch checked={acceptACH} onCheckedChange={setAcceptACH} />
+          </div>
+          <div className="flex items-start justify-between pt-2 border-t border-border">
+            <div className="pr-3">
+              <p className="text-sm text-foreground">Invite client to enroll in monthly subscription</p>
+              <p className="text-[12px] text-muted-foreground">
+                {selectedLocationIds.length === 0
+                  ? "Select a property to use its monthly rate"
+                  : monthlyEnrollTotal > 0
+                    ? `${formatDollars(monthlyEnrollTotal)}/mo — client enrolls card or ACH, auto-charged on the due date`
+                    : "Selected property has no monthly rate set"}
+              </p>
+            </div>
+            <Switch
+              checked={enrollSubscription}
+              onCheckedChange={setEnrollSubscription}
+              disabled={selectedLocationIds.length === 0 || monthlyEnrollTotal <= 0}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Client message */}
+      <div className="border-t border-border px-4">
+        <button onClick={() => setClientMessageOpen(!clientMessageOpen)} className="w-full flex items-center justify-between py-4">
+          <span className="text-[15px] font-bold text-foreground">Client message</span>
+          {clientMessageOpen ? <ChevronDown className="h-5 w-5 text-muted-foreground" /> : <Plus className="h-5 w-5 text-primary" />}
+        </button>
+        {clientMessageOpen && (
+          <div className="pb-4">
+            <Textarea value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Add a message for the client..." className="min-h-[80px] resize-y text-sm rounded-lg" />
+          </div>
+        )}
+      </div>
+
+      {/* Accent bar */}
+      <div className="h-1 bg-primary" />
+
+      {/* Contract / Disclaimer */}
+      <div className="px-4">
+        <button onClick={() => setContractOpen(!contractOpen)} className="w-full flex items-center justify-between py-4">
+          <span className="text-[15px] font-bold text-foreground">Contract / Disclaimer</span>
+          <ChevronRight className={cn("h-5 w-5 text-primary transition-transform", contractOpen && "rotate-90")} />
+        </button>
+        {contractOpen && (
+          <div className="pb-4">
+            <Textarea value={contractText} onChange={(e) => setContractText(e.target.value)} className="min-h-[120px] resize-y text-sm rounded-lg" />
+          </div>
+        )}
+      </div>
+
+      {/* Sticky bottom bar */}
+      <div className={cn(
+        "fixed left-0 right-0 mobile-keyboard-safe-footer bg-card border-t border-border z-20 pb-[env(safe-area-inset-bottom)]",
+        keyboardVisible && "hidden"
+      )}>
+        <div className="px-4 py-3 space-y-2">
+          {editId ? (
+            <>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button disabled={creating} className="w-full h-12 text-[15px] font-bold bg-primary text-primary-foreground rounded-lg gap-2">
+                    {creating && <Loader2 className="h-4 w-4 animate-spin" />}
+                    Update And...
+                    <ChevronDown className="h-4 w-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="center" className="w-[calc(100vw-2rem)]">
+                  <DropdownMenuItem onClick={() => { handleSave(false, true).then(() => setEmailDialogOpen(true)); }}>
+                    <Mail className="h-4 w-4 mr-2" /> Send as Email
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => { handleSave(false, true).then(() => setSmsDialogOpen(true)); }}>
+                    <MessageSquare className="h-4 w-4 mr-2" /> Send as Text Message
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+              <button onClick={() => handleSave(false)} disabled={creating} className="w-full text-center text-sm font-semibold text-primary py-1">Save</button>
+            </>
+          ) : (
+            <>
+              <Button onClick={() => handleSave(true)} disabled={creating} className="w-full h-12 text-[15px] font-bold text-primary-foreground rounded-lg bg-primary">
+                {creating && <Loader2 className="h-4 w-4 animate-spin" />}
+                Review and Send
+              </Button>
+              <button onClick={() => handleSave(false)} disabled={creating} className="w-full text-center text-sm font-semibold text-primary py-1">Save</button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Dialogs */}
+      {editId && selectedCustomer && (
+        <>
+          <InvoiceEmailDialog
+            open={emailDialogOpen}
+            onOpenChange={setEmailDialogOpen}
+            onSend={async () => {
+              try {
+                await supabase.functions.invoke("manage-invoices", { body: { action: "finalize", invoice_id: editId } });
+                toast({ title: "Invoice sent" });
+                queryClient.invalidateQueries({ queryKey: ["invoice", editId] });
+                navigate(`/invoices/${editId}`);
+              } catch (err: any) {
+                toast({ title: "Error", description: err.message, variant: "destructive" });
+              }
+            }}
+            customerName={selectedCustomer.name}
+            customerEmail={selectedCustomer.email || null}
+            invoiceNumber={invoiceNumber}
+            companyName={company?.company_name || "Your Company"}
+            companyEmail={company?.email}
+            totalFormatted={formatDollars(total)}
+            balanceFormatted={formatDollars(total)}
+          />
+          <InvoiceSmsDialog
+            open={smsDialogOpen}
+            onOpenChange={setSmsDialogOpen}
+            customerName={selectedCustomer.name}
+            customerPhone={selectedCustomer.phone || null}
+            invoiceNumber={invoiceNumber}
+            companyName={company?.company_name || "Your Company"}
+            totalFormatted={formatDollars(total)}
+          />
+        </>
+      )}
+
+      {/* Mobile client picker modal */}
+      {showClientPicker && (
+        <div className="fixed inset-0 z-50 overflow-y-auto mobile-keyboard-safe-page bg-card pb-[calc(1.5rem+env(safe-area-inset-bottom)+var(--keyboard-inset-height))]">
+          <div className="sticky top-0 z-10 bg-card border-b border-border px-4 py-3 flex items-center gap-3">
+            <button onClick={() => setShowClientPicker(false)} className="p-1">
+              <X className="h-5 w-5 text-foreground" />
+            </button>
+            <span className="text-lg font-bold text-foreground">Select Client</span>
+          </div>
+          <div className="px-4 pt-4 pb-20">
+            <div className="flex items-center gap-3 mb-4">
+              <div className="relative flex-1">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                <Input placeholder="Search clients..." value={clientSearch} onChange={(e) => setClientSearch(e.target.value)} className="pl-9 h-11" />
+              </div>
+              <Button onClick={() => { setShowClientPicker(false); setShowNewClient(true); }} size="sm" className="bg-primary text-primary-foreground h-11 px-4 gap-1.5 shrink-0">
+                <UserPlus className="h-4 w-4" /> New
+              </Button>
+            </div>
+            <div className="mobile-keyboard-safe-list border border-border rounded-xl overflow-hidden overflow-y-auto">
+              {renderClientList()}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
+  // ── DESKTOP INVOICE FORM (Jobber-style) ──
+  const desktopForm = (
+    <div className="hidden lg:block min-h-screen bg-background pb-32">
+      {/* Top accent strip */}
+      <div className="h-1.5 bg-primary" />
+
+      <div className="max-w-[1400px] mx-auto px-8 py-6">
+        {/* Page title */}
+        <div className="flex items-center gap-3 mb-5">
+          <div className="h-9 w-9 rounded-md bg-primary/10 flex items-center justify-center">
+            <span className="text-primary font-bold text-lg">$</span>
+          </div>
+          <h1 className="text-2xl font-bold text-primary">
+            {editId ? `Invoice #${invoiceNumber}` : "New Invoice"}
+          </h1>
+        </div>
+
+        {/* Header card */}
+        <div className="bg-secondary/40 rounded-lg border border-border shadow-sm overflow-hidden">
+          <div className="h-1.5 bg-primary" />
+          <div className="p-6 space-y-5">
+            {/* Subject (floating label, full width) */}
+            <div className="relative">
+              <Label className="absolute left-3 top-1.5 text-[11px] font-semibold text-muted-foreground pointer-events-none z-10">
+                Subject
+              </Label>
+              <Input
+                value={subject}
+                onChange={(e) => setSubject(e.target.value)}
+                placeholder="For Services Rendered"
+                className="h-14 pt-6 pb-2 text-[15px] font-medium"
+              />
+            </div>
+
+            {/* Two-column: client picker (left) | detail rows (right) */}
+            <div className="grid grid-cols-2 gap-8">
+              {/* Left: client */}
+              <div className="space-y-2">
+                <div className="relative">
+                  <Label className="absolute left-3 top-1.5 text-[11px] font-semibold text-muted-foreground pointer-events-none z-10">
+                    Select a client <span className="text-destructive">*</span>
+                  </Label>
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <button
+                        className={cn(
+                          "w-full h-14 pt-6 pb-2 px-3 text-left text-[15px] font-medium rounded-md border bg-background",
+                          selectedCustomer ? "border-input text-foreground" : "border-input text-muted-foreground"
+                        )}
+                      >
+                        {selectedCustomer?.name || "Select a client"}
+                      </button>
+                    </PopoverTrigger>
+                    <PopoverContent align="start" className="w-[var(--radix-popover-trigger-width)] p-0">
+                      <div className="p-3 border-b border-border">
+                        <div className="relative">
+                          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                          <Input
+                            placeholder="Search clients..."
+                            value={clientSearch}
+                            onChange={(e) => setClientSearch(e.target.value)}
+                            className="pl-9 h-10"
+                          />
+                        </div>
+                      </div>
+                      <div className="max-h-[320px] overflow-y-auto">
+                        {renderClientList()}
+                      </div>
+                      <button
+                        onClick={() => setShowNewClient(true)}
+                        className="w-full flex items-center gap-2 px-4 py-3 border-t border-border text-sm font-semibold text-primary hover:bg-muted/60"
+                      >
+                        <Plus className="h-4 w-4" /> Create new client
+                      </button>
+                    </PopoverContent>
+                  </Popover>
+                </div>
+                {!selectedCustomer && (
+                  <p className="flex items-center gap-1.5 text-[13px] text-destructive font-medium">
+                    <X className="h-3.5 w-3.5" /> Client is required
+                  </p>
+                )}
+              </div>
+
+              {/* Right: detail rows */}
+              <div className="space-y-4">
+                <div className="flex items-center justify-between gap-4">
+                  <span className="text-sm font-semibold text-foreground">Invoice #</span>
+                  <Input value={invoiceNumber} disabled className="h-10 max-w-[260px] text-sm" />
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <span className="text-sm font-semibold text-foreground">Issued date</span>
+                  <span className="text-sm font-semibold text-primary underline cursor-default">
+                    Date Sent
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-4">
+                  <span className="text-sm font-semibold text-foreground">Payment terms</span>
+                  <Select value={paymentDue} onValueChange={setPaymentDue}>
+                    <SelectTrigger className="h-10 max-w-[260px] w-full text-sm">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="upon_receipt">Due upon receipt</SelectItem>
+                      <SelectItem value="net_15">Net 15</SelectItem>
+                      <SelectItem value="net_30">Net 30</SelectItem>
+                      <SelectItem value="net_60">Net 60</SelectItem>
+                      <SelectItem value="custom">Custom Date</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                {paymentDue === "custom" && (
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="text-sm font-semibold text-foreground">Due date</span>
+                    <Input type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} className="h-10 max-w-[260px] text-sm" />
+                  </div>
+                )}
+                {locations.length > 0 && (
+                  <div className="flex items-center justify-between gap-4">
+                    <span className="text-sm font-semibold text-foreground">
+                      {selectedLocationIds.length > 1 ? "Properties" : "Property"}
+                    </span>
+                    <Popover>
+                      <PopoverTrigger asChild>
+                        <button className="h-10 max-w-[260px] w-full px-3 rounded-md border border-input bg-background text-sm font-medium text-primary flex items-center justify-between gap-1">
+                          {selectedLocationIds.length === 0
+                            ? "Select properties"
+                            : `${selectedLocationIds.length} selected`}
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent className="w-72 p-1 max-h-72 overflow-y-auto" align="end">
+                        {locations.map((l: any) => (
+                          <label key={l.id} className="flex items-start gap-2 px-2 py-2 rounded hover:bg-muted cursor-pointer">
+                            <Checkbox
+                              checked={selectedLocationIds.includes(l.id)}
+                              onCheckedChange={() => toggleLocationId(l.id)}
+                              className="mt-0.5"
+                            />
+                            <span className="text-sm leading-tight">
+                              <span className="font-medium">{l.name}</span>
+                              {l.address && <span className="text-muted-foreground"> — {l.address}</span>}
+                            </span>
+                          </label>
+                        ))}
+                      </PopoverContent>
+                    </Popover>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Spacer */}
+        <div className="h-6" />
+
+        {/* Product / Service card */}
+        <div className="bg-card rounded-lg border border-border shadow-sm overflow-hidden">
+          <div className="h-1.5 bg-primary" />
+          <div className="p-6">
+            <h2 className="text-lg font-bold text-foreground mb-4">Product / Service</h2>
+
+            {lineItems.length === 0 && (
+              <p className="text-sm text-muted-foreground mb-4">No line items yet. Add your first one below.</p>
+            )}
+
+            <div className="divide-y divide-border">
+              {lineItems.map((li, idx) => (
+                <div key={idx} className={`group relative space-y-3 ${idx === 0 ? "pb-6" : "py-6"}`}>
+                  {/* Row 1: Name | Qty | Unit price | Total */}
+                  <div className="grid grid-cols-[1fr_90px_120px_120px] gap-3">
+                    <div className="relative">
+                      <Label className="absolute left-3 top-1.5 text-[11px] font-semibold text-muted-foreground pointer-events-none z-10">
+                        Name
+                      </Label>
+                      <InlineProductPicker
+                        value={li.description}
+                        onChange={(val) => updateLineItem(idx, "description", val)}
+                        onProductSelect={(product) => {
+                          updateLineItem(idx, "description", product.name);
+                          updateLineItem(idx, "detailDescription", product.description || "");
+                          updateLineItem(idx, "unit_amount", Number(product.unit_cost) || 0);
+                        }}
+                        placeholder=""
+                        className="h-14 pt-6 pb-2 text-[15px] font-medium"
+                      />
+                    </div>
+                    <div className="relative">
+                      <Label className="absolute left-3 top-1.5 text-[11px] font-semibold text-muted-foreground pointer-events-none z-10">
+                        Quantity
+                      </Label>
+                      <Input
+                        type="number"
+                        min={1}
+                        value={li.quantity}
+                        onChange={(e) => updateLineItem(idx, "quantity", parseInt(e.target.value) || 1)}
+                        className="h-14 pt-6 pb-2 text-[15px]"
+                      />
+                    </div>
+                    <div className="relative">
+                      <Label className="absolute left-3 top-1.5 text-[11px] font-semibold text-muted-foreground pointer-events-none z-10">
+                        Unit price
+                      </Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={li.unit_amount || ""}
+                        onChange={(e) => updateLineItem(idx, "unit_amount", parseFloat(e.target.value) || 0)}
+                        placeholder="$0.00"
+                        className="h-14 pt-6 pb-2 text-[15px]"
+                      />
+                    </div>
+                    <div className="relative">
+                      <Label className="absolute left-3 top-1.5 text-[11px] font-semibold text-muted-foreground pointer-events-none z-10">
+                        Total
+                      </Label>
+                      <div className="h-14 pt-6 pb-2 px-3 rounded-md border border-input bg-muted/40 text-[15px] font-semibold text-foreground">
+                        {formatDollars(li.quantity * li.unit_amount)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Row 2: Description (floating label, full width) */}
+                  <div className="relative">
+                    <Label className="absolute left-3 top-1.5 text-[11px] font-semibold text-muted-foreground pointer-events-none z-10">
+                      Description
+                    </Label>
+                    <Textarea
+                      value={li.detailDescription}
+                      onChange={(e) => updateLineItem(idx, "detailDescription", e.target.value)}
+                      placeholder=""
+                      className="min-h-[120px] pt-6 pb-2 text-[15px] resize-y"
+                    />
+                  </div>
+
+                  {/* Delete */}
+                  <button
+                    onClick={() => removeLineItem(idx)}
+                    disabled={lineItems.length === 1}
+                    className="absolute top-0 right-0 h-7 w-7 rounded-full bg-card border border-border text-muted-foreground hover:text-destructive hover:border-destructive disabled:opacity-20 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center shadow-sm"
+                    aria-label="Remove line item"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="pt-4">
+              <Button onClick={addLineItem} className="h-10 gap-1.5 bg-primary text-primary-foreground hover:bg-primary/90 font-semibold px-5">
+                <Plus className="h-4 w-4" /> Add Line Item
+              </Button>
+            </div>
+          </div>
+        </div>
+
+        {/* Spacer */}
+        <div className="h-6" />
+
+        {/* Remaining sections card */}
+        <div className="bg-card rounded-lg border border-border shadow-sm overflow-hidden">
+
+          {/* Client view + Totals */}
+          <div className="px-6 py-6 border-b border-border">
+            <div className="grid grid-cols-2 gap-8">
+              <div className="flex items-center gap-2 text-sm">
+                <span className="text-muted-foreground">Client view</span>
+                <button onClick={() => setClientPreviewOpen(true)} className="text-primary font-medium">Preview</button>
+                <span className="text-muted-foreground">·</span>
+                <button onClick={() => setSelectedCustomerId("")} className="text-primary font-medium">Change</button>
+              </div>
+              <div className="space-y-2">
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">Subtotal</span>
+                  <span className="text-foreground">{formatDollars(subtotal)}</span>
+                </div>
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">Discount</span>
+                  {showDiscount ? (
+                    <div className="flex items-center gap-2">
+                      <Select value={discountType} onValueChange={(v) => setDiscountType(v as "percent" | "dollar")}>
+                        <SelectTrigger className="h-7 w-14 text-xs border-border">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="dollar">$</SelectItem>
+                          <SelectItem value="percent">%</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <Input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={discountValue || ""}
+                        onChange={(e) => setDiscountValue(parseFloat(e.target.value) || 0)}
+                        className="h-7 w-20 text-sm text-right"
+                      />
+                      <button onClick={() => { setShowDiscount(false); setDiscountValue(0); }} className="text-muted-foreground hover:text-destructive">
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <button onClick={() => setShowDiscount(true)} className="text-primary font-medium">Add Discount</button>
+                  )}
+                </div>
+                {showDiscount && discountDollars > 0 && (
+                  <div className="flex justify-between text-xs text-muted-foreground">
+                    <span />
+                    <span>-{formatDollars(discountDollars)}</span>
+                  </div>
+                )}
+                <div className="flex justify-between text-sm pt-2 border-t border-border">
+                  <span className="font-bold text-foreground">Total</span>
+                  <span className="font-bold text-foreground">{formatDollars(total)}</span>
+                </div>
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">Deposits</span>
+                  {showDeposit ? (
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-muted-foreground">$</span>
+                      <Input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={depositAmount || ""}
+                        onChange={(e) => setDepositAmount(parseFloat(e.target.value) || 0)}
+                        className="h-7 w-24 text-sm text-right"
+                      />
+                      <button onClick={() => { setShowDeposit(false); setDepositAmount(0); }} className="text-muted-foreground hover:text-destructive">
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <button onClick={() => setShowDeposit(true)} className="text-primary font-medium">Add Deposit</button>
+                  )}
+                </div>
+                {depositAmount > 0 && (
+                  <div className="flex justify-between text-sm pt-1">
+                    <span className="font-semibold text-foreground">Amount Due</span>
+                    <span className="font-semibold text-foreground">{formatDollars(total)}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Payment settings */}
+          <div className="px-6 py-6 border-b border-border">
+            <h3 className="text-sm font-bold text-foreground mb-1">Invoice Payment Settings</h3>
+            <p className="text-xs text-muted-foreground mb-5">
+              Updating payment options on this invoice won't change your{" "}
+              <span>default payment preferences</span>
+            </p>
+            <div className="space-y-4">
+              <div className="flex items-center justify-between">
+                <span className="text-sm text-foreground">Accept card payments</span>
+                <Switch checked={acceptCard} onCheckedChange={setAcceptCard} />
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-sm text-foreground">Accept bank payments (ACH)</span>
+                <Switch checked={acceptACH} onCheckedChange={setAcceptACH} />
+              </div>
+              <div className="flex items-start justify-between pt-2 border-t border-border">
+                <div className="pr-3">
+                  <p className="text-sm text-foreground">Invite client to enroll in monthly subscription</p>
+                  <p className="text-xs text-muted-foreground">
+                    {selectedLocationIds.length === 0
+                      ? "Select a property to use its monthly rate"
+                      : monthlyEnrollTotal > 0
+                        ? `${formatDollars(monthlyEnrollTotal)}/mo — client enrolls card or ACH, auto-charged on the due date`
+                        : "Selected property has no monthly rate set"}
+                  </p>
+                </div>
+                <Switch
+                  checked={enrollSubscription}
+                  onCheckedChange={setEnrollSubscription}
+                  disabled={selectedLocationIds.length === 0 || monthlyEnrollTotal <= 0}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Client message */}
+          <div className="px-6 py-6 border-b border-border">
+            <h3 className="text-sm font-bold text-foreground mb-3">Client message</h3>
+            <Textarea
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+              placeholder="Add a message for the client..."
+              className="min-h-[80px] resize-y text-sm"
+            />
+          </div>
+
+          {/* Contract / Disclaimer */}
+          <div className="px-6 py-6 border-b border-border">
+            <h3 className="text-sm font-bold text-foreground mb-3">Contract / Disclaimer</h3>
+            <Textarea
+              value={contractText}
+              onChange={(e) => setContractText(e.target.value)}
+              className="min-h-[100px] resize-y text-sm"
+            />
+          </div>
+
+          {/* Internal notes */}
+          <div className="px-6 py-6 bg-muted/20 rounded-b-lg">
+            <h3 className="text-sm font-bold text-foreground mb-1">Internal notes</h3>
+            <p className="text-xs text-muted-foreground mb-3">Internal notes will only be seen by your team</p>
+            <Textarea
+              value={internalNotes}
+              onChange={(e) => setInternalNotes(e.target.value)}
+              placeholder="Note details"
+              className="min-h-[80px] resize-y text-sm"
+            />
+          </div>
+        </div>
+
+        {/* Partner Referral */}
+        <div className="mt-6">
+        </div>
+
+      </div>
+
+      {/* Sticky bottom action bar */}
+      <div className={cn(
+        "fixed bottom-0 left-0 right-0 bg-card border-t border-border z-30 shadow-[0_-4px_12px_-4px_hsl(var(--foreground)/0.06)]",
+        keyboardVisible && "hidden"
+      )}>
+        <div className="max-w-[1400px] mx-auto px-8 py-3 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            {editId && (
+              <button
+                onClick={() => {
+                  if (deleteConfirm) { handleDelete(); } else { setDeleteConfirm(true); setTimeout(() => setDeleteConfirm(false), 3000); }
+                }}
+                className="text-sm text-destructive font-semibold px-4 py-2 rounded-md hover:bg-destructive/10 transition-colors"
+              >
+                {deleteConfirm ? "Confirm Delete?" : "Delete"}
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              onClick={() => editId ? navigate(`/invoices/${editId}`) : navigate(-1)}
+              className="text-sm font-semibold text-foreground hover:text-primary px-5 py-2.5 rounded-md transition-colors"
+            >
+              Cancel
+            </button>
+            <div className="flex items-stretch rounded-md overflow-hidden shadow-sm">
+              <Button
+                onClick={() => handleSave(false)}
+                disabled={creating}
+                className="h-11 px-6 bg-primary text-primary-foreground hover:bg-primary/90 rounded-r-none border-r border-primary-foreground/20 font-semibold"
+              >
+                {creating && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
+                Save Invoice
+              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    disabled={creating}
+                    className="h-11 px-3 bg-primary text-primary-foreground hover:bg-primary/90 rounded-l-none"
+                    aria-label="More save options"
+                  >
+                    <ChevronDown className="h-4 w-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onClick={() => {
+                    if (editId) {
+                      handleSave(false, true).then(() => setEmailDialogOpen(true));
+                    } else {
+                      handleSave(true);
+                    }
+                  }}>
+                    <Mail className="h-4 w-4 mr-2" /> Save and Send as Email
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => {
+                    if (editId) {
+                      handleSave(false, true).then(() => setSmsDialogOpen(true));
+                    } else {
+                      handleSave(false);
+                    }
+                  }}>
+                    <MessageSquare className="h-4 w-4 mr-2" /> Save and Send as Text
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Dialogs */}
+      {editId && selectedCustomer && (
+        <>
+          <InvoiceEmailDialog
+            open={emailDialogOpen}
+            onOpenChange={setEmailDialogOpen}
+            onSend={async () => {
+              try {
+                await supabase.functions.invoke("manage-invoices", { body: { action: "finalize", invoice_id: editId } });
+                toast({ title: "Invoice sent" });
+                queryClient.invalidateQueries({ queryKey: ["invoice", editId] });
+                navigate(`/invoices/${editId}`);
+              } catch (err: any) {
+                toast({ title: "Error", description: err.message, variant: "destructive" });
+              }
+            }}
+            customerName={selectedCustomer.name}
+            customerEmail={selectedCustomer.email || null}
+            invoiceNumber={invoiceNumber}
+            companyName={company?.company_name || "Your Company"}
+            companyEmail={company?.email}
+            totalFormatted={formatDollars(total)}
+            balanceFormatted={formatDollars(total)}
+          />
+          <InvoiceSmsDialog
+            open={smsDialogOpen}
+            onOpenChange={setSmsDialogOpen}
+            customerName={selectedCustomer.name}
+            customerPhone={selectedCustomer.phone || null}
+            invoiceNumber={invoiceNumber}
+            companyName={company?.company_name || "Your Company"}
+            totalFormatted={formatDollars(total)}
+          />
+        </>
+      )}
+    </div>
+  );
+
+  const previewData = {
+    invoice_number: invoiceNumber,
+    customers: selectedCustomer ? { name: selectedCustomer.name } : null,
+    invoice_line_items: lineItems.map(li => ({
+      description: li.description,
+      quantity: li.quantity,
+      unit_amount: li.unit_amount * 100,
+      amount: li.quantity * li.unit_amount * 100,
+    })),
+    amount_due: total * 100,
+    amount_paid: 0,
+    status: editData?.status || "draft",
+    due_date: dueDate || null,
+    issued_at: editData?.issued_at || new Date().toISOString(),
+    description: subject,
+    notes: notes,
+    contract_text: contractText,
+  };
+
+  return (
+    <>
+      {mobileForm}
+      {desktopForm}
+      <ClientPreviewDialog
+        open={clientPreviewOpen}
+        onOpenChange={setClientPreviewOpen}
+        type="invoice"
+        data={previewData}
+      />
+
+      {subLinkData && (
+        <SubscriptionLinkEmailDialog
+          open={subLinkDialogOpen}
+          onOpenChange={(o) => {
+            setSubLinkDialogOpen(o);
+            if (!o) navigate("/invoices");
+          }}
+          customerName={selectedCustomer?.name || ""}
+          customerEmail={selectedCustomer?.email || null}
+          locationName={subLinkData.locationName}
+          checkoutLink={subLinkData.url}
+          companyName={company?.company_name || ""}
+          companyEmail={company?.email || null}
+          emailTemplate={company?.subscription_email_template || "Hi {customer_name},\n\nHere is your secure link to enroll in monthly billing for your pool service at {location_name}:\n\n{checkout_link}\n\nClick the link above to set up your payment method."}
+        />
+      )}
+      <NewClientDialog
+        open={showNewClient}
+        onOpenChange={setShowNewClient}
+        onCreated={(c) => {
+          queryClient.invalidateQueries({ queryKey: ["all-customers-for-invoices"] });
+          setSelectedCustomerId(c.id);
+          setSelectedLocationId("");
+          setShowClientPicker(false);
+        }}
+      />
+    </>
+  );
+}

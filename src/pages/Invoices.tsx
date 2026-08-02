@@ -1,0 +1,1092 @@
+import { useState, useMemo } from "react";
+import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
+import { ScrollSentinel } from "@/components/ScrollSentinel";
+import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/hooks/useAuth";
+import { usePermissions } from "@/hooks/usePermissions";
+import { PERMISSION_KEYS } from "@/lib/permission-keys";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { format, subDays, startOfMonth, startOfYear, subMonths, subYears } from "date-fns";
+import { Plus, Loader2, Send, Ban, FileText, Search, ChevronUp, ChevronDown, MoreHorizontal, Check, Calendar, RefreshCw, Trash2, Power, PowerOff, AlertTriangle } from "lucide-react";
+import CustomerCombobox from "@/components/CustomerCombobox";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Label } from "@/components/ui/label";
+import { Card, CardContent } from "@/components/ui/card";
+import { useToast } from "@/hooks/use-toast";
+import MobileHeader from "@/components/MobileHeader";
+import PageHeader from "@/components/patterns/PageHeader";
+import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
+import { Navigate, useNavigate } from "react-router-dom";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
+
+const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: string }> = {
+  draft: { label: "Draft", dotColor: STATUS_DOT.neutral, bgColor: STATUS_BADGE.neutral },
+  sent: { label: "Sent", dotColor: STATUS_DOT.warning, bgColor: STATUS_BADGE.warning },
+  open: { label: "Open", dotColor: STATUS_DOT.warning, bgColor: STATUS_BADGE.warning },
+  paid: { label: "Paid", dotColor: STATUS_DOT.success, bgColor: STATUS_BADGE.success },
+  void: { label: "Void", dotColor: STATUS_DOT.destructive, bgColor: STATUS_BADGE.destructive },
+  uncollectible: { label: "Uncollectible", dotColor: STATUS_DOT.destructive, bgColor: STATUS_BADGE.destructive },
+  past_due: { label: "Past due", dotColor: STATUS_DOT.destructive, bgColor: STATUS_BADGE.destructive },
+};
+
+type SortField = "customer" | "created_at" | "due_date" | "status" | "amount_due" | "balance";
+type SortDir = "asc" | "desc";
+
+export default function Invoices() {
+  const { isAdmin, isManager } = useAuth();
+  const { hasPermission } = usePermissions();
+  const canCreateInvoice = hasPermission(PERMISSION_KEYS.INVOICES_CREATE);
+  const canAccess = isAdmin || isManager;
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+
+  const [activeTab, setActiveTab] = useState<"invoices" | "recurring" | "uninvoiced">("invoices");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [statusSearchQuery, setStatusSearchQuery] = useState("");
+  const [statusPopoverOpen, setStatusPopoverOpen] = useState(false);
+  const [dateRange, setDateRange] = useState<"all" | "last_week" | "last_30" | "last_month" | "this_year" | "last_year" | "custom">("all");
+  const [dateOpen, setDateOpen] = useState(false);
+  const [customFrom, setCustomFrom] = useState("");
+  const [customTo, setCustomTo] = useState("");
+  const [sortField, setSortField] = useState<SortField>("created_at");
+  const [sortDir, setSortDir] = useState<SortDir>("desc");
+
+  // Recurring invoice form state
+  const [showRecurringForm, setShowRecurringForm] = useState(false);
+  const [recurringCustomerId, setRecurringCustomerId] = useState("");
+  const [recurringLocationId, setRecurringLocationId] = useState("");
+  const [recurringDescription, setRecurringDescription] = useState("Monthly Pool Service");
+  const [recurringAmount, setRecurringAmount] = useState("");
+  const [recurringDay, setRecurringDay] = useState("1");
+  const [savingRecurring, setSavingRecurring] = useState(false);
+  const [confirmDeleteRecurringId, setConfirmDeleteRecurringId] = useState<string | null>(null);
+  const [deletingRecurring, setDeletingRecurring] = useState(false);
+  // Per-invoice pending guard so a double-tap on Send/Void can't fire twice.
+  const [actionPendingId, setActionPendingId] = useState<string | null>(null);
+  // Mass actions (multi-select / select all) are admin-only.
+  const canBulk = isAdmin;
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkVoiding, setBulkVoiding] = useState(false);
+
+  // Date-only comparison — invoices flip past_due after their due day ends in local time.
+  const todayIso = useMemo(() => format(new Date(), "yyyy-MM-dd"), []);
+
+  // Fetch invoices from the last 6 months for performance (covers all active billing cycles)
+  const invoiceLookback = useMemo(() => {
+    const d = new Date();
+    d.setMonth(d.getMonth() - 6);
+    return d.toISOString();
+  }, []);
+
+  const { data: invoices = [], isLoading } = useQuery({
+    queryKey: ["invoices"],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("invoices")
+        .select("id, status, description, invoice_number, amount_due, amount_paid, due_date, created_at, customer_id, customers(name, email)")
+        .gte("created_at", invoiceLookback)
+        .order("created_at", { ascending: false });
+      if (error) throw error;
+      return data;
+    },
+    enabled: canAccess,
+    staleTime: 60 * 1000,
+  });
+
+  const { data: recurringConfigs = [], isLoading: recurringLoading } = useQuery({
+    queryKey: ["recurring-invoice-configs"],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("recurring_invoice_configs")
+        .select("id, description, amount, day_of_month, active, last_generated_at, customers(name, email), locations(name, address)")
+        .order("created_at", { ascending: false });
+      if (error) throw error;
+      return data;
+    },
+    enabled: canAccess,
+    staleTime: 60 * 1000,
+  });
+
+  const { data: customers = [] } = useQuery({
+    queryKey: ["customers-for-recurring"],
+    queryFn: async () => {
+      const { data } = await supabase.from("customers").select("id, name, email").eq("status", "active").order("name");
+      return data || [];
+    },
+    enabled: canAccess && activeTab === "recurring",
+  });
+
+  const { data: locations = [] } = useQuery({
+    queryKey: ["locations-for-recurring", recurringCustomerId],
+    queryFn: async () => {
+      const { data } = await supabase.from("locations").select("id, name, address, service_cost").eq("customer_id", recurringCustomerId).eq("active", true);
+      return data || [];
+    },
+    enabled: !!recurringCustomerId,
+  });
+
+  // Uninvoiced monthly pools query. Boundary is derived in UTC to match
+  // `invoices.created_at` (a UTC ISO string) so end-of-month invoices aren't
+  // miscounted across the local/UTC seam.
+  const thisMonthStart = useMemo(() => {
+    const d = new Date();
+    return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1)).toISOString();
+  }, []);
+
+  const { data: monthlyLocations = [], isLoading: monthlyLoading } = useQuery({
+    queryKey: ["uninvoiced-monthly-locations"],
+    queryFn: async () => {
+      const { data } = await supabase
+        .from("locations")
+        .select("id, name, address, customer_id, service_cost, customers(name, email)")
+        .eq("active", true)
+        .eq("monthly_service_client", true);
+      return data || [];
+    },
+    enabled: canAccess && activeTab === "uninvoiced",
+  });
+
+  const { data: activeSubscriptions = [], isLoading: subsLoading } = useQuery({
+    queryKey: ["uninvoiced-subscriptions"],
+    queryFn: async () => {
+      const { data } = await supabase.from("customer_subscriptions").select("customer_id, location_id").eq("status", "active");
+      return data || [];
+    },
+    enabled: canAccess && activeTab === "uninvoiced",
+    staleTime: 5 * 60 * 1000,
+  });
+
+  const { data: autopayMethods = [], isLoading: autopayLoading } = useQuery({
+    queryKey: ["uninvoiced-autopay"],
+    queryFn: async () => {
+      const { data } = await supabase.from("customer_payment_methods").select("customer_id").eq("autopay_enabled", true);
+      return data || [];
+    },
+    enabled: canAccess && activeTab === "uninvoiced",
+    staleTime: 5 * 60 * 1000,
+  });
+
+  const uninvoicedList = useMemo(() => {
+    if (activeTab !== "uninvoiced") return [];
+    const subCustomerIds = new Set(activeSubscriptions.map((s: any) => s.customer_id));
+    const subLocationIds = new Set(activeSubscriptions.map((s: any) => s.location_id).filter(Boolean));
+    const autopayCustomerIds = new Set(autopayMethods.map((m: any) => m.customer_id));
+    const thisMonthInvoiceCustomerIds = new Set(
+      invoices
+        .filter((i: any) => i.created_at >= thisMonthStart && ["paid", "sent", "open"].includes(i.status))
+        .map((i: any) => i.customer_id)
+    );
+    return monthlyLocations.filter((loc: any) => {
+      if (subLocationIds.has(loc.id) || subCustomerIds.has(loc.customer_id)) return false;
+      if (autopayCustomerIds.has(loc.customer_id)) return false;
+      return !thisMonthInvoiceCustomerIds.has(loc.customer_id);
+    });
+  }, [activeTab, monthlyLocations, activeSubscriptions, autopayMethods, invoices, thisMonthStart]);
+
+  const uninvoicedValue = useMemo(() => uninvoicedList.reduce((s: number, l: any) => s + (Number(l.service_cost) || 0), 0), [uninvoicedList]);
+  const uninvoicedLoading = monthlyLoading || subsLoading || autopayLoading;
+
+  // --- Summary stats (void invoices excluded from all metrics) ---
+  const stats = useMemo(() => {
+    const live = invoices.filter((i: any) => i.status !== "void");
+    const pastDue = live.filter((i: any) => {
+      if (["paid", "void", "draft"].includes(i.status)) return false;
+      if (!i.due_date) return false;
+      return String(i.due_date).slice(0, 10) < todayIso;
+    });
+    const notYetDue = live.filter((i: any) => {
+      if (["paid", "void", "draft"].includes(i.status)) return false;
+      if (!i.due_date) return true;
+      return String(i.due_date).slice(0, 10) >= todayIso;
+    });
+    const awaitingAll = live.filter((i: any) => !["paid", "void", "draft"].includes(i.status));
+    const sent = live.filter((i: any) => ["sent", "open"].includes(i.status));
+    const drafts = live.filter((i: any) => i.status === "draft");
+    const paid = live.filter((i: any) => i.status === "paid");
+    const totalDue = live.reduce((s: number, i: any) => s + (i.amount_due || 0), 0);
+    const avgInvoice = live.length > 0 ? totalDue / live.length : 0;
+    return {
+      pastDueCount: pastDue.length,
+      pastDueAmount: pastDue.reduce((s: number, i: any) => s + (i.amount_due || 0), 0),
+      notYetDueCount: notYetDue.length,
+      awaitingAllCount: awaitingAll.length,
+      sentCount: sent.length,
+      sentAmount: sent.reduce((s: number, i: any) => s + (i.amount_due || 0), 0),
+      draftCount: drafts.length,
+      draftAmount: drafts.reduce((s: number, i: any) => s + (i.amount_due || 0), 0),
+      totalInvoices: live.length,
+      totalAmount: totalDue,
+      avgInvoice,
+      paidCount: paid.length,
+    };
+  }, [invoices, todayIso]);
+
+  // --- Filtering & sorting ---
+  const filteredInvoices = useMemo(() => {
+    // Hide void invoices unless the user explicitly filters by void
+    const source = statusFilter === "void"
+      ? invoices
+      : invoices.filter((inv: any) => inv.status !== "void");
+    let result = [...source].map((inv: any) => {
+      const isPastDue = !["paid", "void", "draft"].includes(inv.status) && inv.due_date && String(inv.due_date).slice(0, 10) < todayIso;
+      return { ...inv, _effectiveStatus: isPastDue ? "past_due" : inv.status };
+    });
+    if (statusFilter === "past_due") result = result.filter((inv) => inv._effectiveStatus === "past_due");
+    else if (statusFilter === "not_yet_due") result = result.filter((inv) => !["paid", "void", "draft"].includes(inv.status) && inv._effectiveStatus !== "past_due");
+    else if (statusFilter === "awaiting_all") result = result.filter((inv) => !["paid", "void", "draft"].includes(inv.status));
+    else if (statusFilter !== "all") result = result.filter((inv) => inv._effectiveStatus === statusFilter);
+    // Date-range filter (by created_at); mirrors the Quotes page pattern.
+    const [dateFrom, dateTo] = ((): [Date | null, Date | null] => {
+      const now = new Date();
+      switch (dateRange) {
+        case "last_week": return [subDays(now, 7), now];
+        case "last_30": return [subDays(now, 30), now];
+        case "last_month": return [startOfMonth(subMonths(now, 1)), startOfMonth(now)];
+        case "this_year": return [startOfYear(now), now];
+        case "last_year": return [startOfYear(subYears(now, 1)), startOfYear(now)];
+        case "custom":
+          return [customFrom ? new Date(customFrom) : null, customTo ? new Date(customTo + "T23:59:59") : null];
+        default: return [null, null];
+      }
+    })();
+    if (dateFrom || dateTo) {
+      result = result.filter((inv) => {
+        const c = new Date(inv.created_at);
+        if (dateFrom && c < dateFrom) return false;
+        if (dateTo && c > dateTo) return false;
+        return true;
+      });
+    }
+    if (searchQuery.trim()) {
+      const q = searchQuery.toLowerCase();
+      result = result.filter((inv) =>
+        inv.customers?.name?.toLowerCase().includes(q) ||
+        inv.description?.toLowerCase().includes(q) ||
+        inv.id?.toLowerCase().includes(q)
+      );
+    }
+    result.sort((a, b) => {
+      let aVal: any, bVal: any;
+      switch (sortField) {
+        case "customer": aVal = a.customers?.name || ""; bVal = b.customers?.name || ""; break;
+        case "due_date": aVal = a.due_date || ""; bVal = b.due_date || ""; break;
+        case "status": aVal = a._effectiveStatus; bVal = b._effectiveStatus; break;
+        case "amount_due": aVal = a.amount_due; bVal = b.amount_due; break;
+        case "balance": aVal = a.amount_due - a.amount_paid; bVal = b.amount_due - b.amount_paid; break;
+        default: aVal = a.created_at; bVal = b.created_at;
+      }
+      if (aVal < bVal) return sortDir === "asc" ? -1 : 1;
+      if (aVal > bVal) return sortDir === "asc" ? 1 : -1;
+      return 0;
+    });
+    return result;
+  }, [invoices, statusFilter, searchQuery, sortField, sortDir, dateRange, customFrom, customTo, todayIso]);
+
+  const { visibleItems: visibleInvoices, hasMore: invoicesHasMore, sentinelRef: invoicesSentinel } = useInfiniteScroll(filteredInvoices);
+
+  if (!canAccess) return <Navigate to="/" replace />;
+
+  const toggleSort = (field: SortField) => {
+    if (sortField === field) setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+    else { setSortField(field); setSortDir("asc"); }
+  };
+
+  const SortIcon = ({ field }: { field: SortField }) => {
+    if (sortField !== field) return <ChevronUp className="h-3 w-3 opacity-30" />;
+    return sortDir === "asc" ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />;
+  };
+
+  const handleAction = async (invoiceId: string, action: "finalize" | "sync" | "void") => {
+    if (actionPendingId) return;
+    setActionPendingId(invoiceId);
+    try {
+      const { data, error } = await supabase.functions.invoke("manage-invoices", {
+        body: { action, invoice_id: invoiceId },
+      });
+      if (error) throw error;
+      if (data?.error) throw new Error(data.error);
+      toast({ title: action === "finalize" ? "Invoice sent" : action === "sync" ? "Status synced" : "Invoice voided" });
+      queryClient.invalidateQueries({ queryKey: ["invoices"] });
+    } catch (err: any) {
+      toast({ title: "Error", description: err.message, variant: "destructive" });
+    } finally {
+      setActionPendingId(null);
+    }
+  };
+
+  const toggleSelectInvoice = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      next.has(id) ? next.delete(id) : next.add(id);
+      return next;
+    });
+  };
+
+  const allVisibleSelected =
+    visibleInvoices.length > 0 && visibleInvoices.every((i: any) => selectedIds.has(i.id));
+
+  const toggleSelectAllInvoices = () => {
+    setSelectedIds(allVisibleSelected ? new Set() : new Set(visibleInvoices.map((i: any) => i.id)));
+  };
+
+  const handleBulkVoid = async () => {
+    if (bulkVoiding || selectedIds.size === 0) return;
+    setBulkVoiding(true);
+    const ids = Array.from(selectedIds);
+    const failed: string[] = [];
+    for (const id of ids) {
+      try {
+        const { data, error } = await supabase.functions.invoke("manage-invoices", {
+          body: { action: "void", invoice_id: id },
+        });
+        if (error) throw error;
+        if (data?.error) throw new Error(data.error);
+      } catch {
+        failed.push(id);
+      }
+    }
+    setBulkVoiding(false);
+    queryClient.invalidateQueries({ queryKey: ["invoices"] });
+    if (failed.length === 0) {
+      toast({ title: `${ids.length} invoice(s) voided` });
+      setSelectedIds(new Set());
+    } else {
+      toast({
+        title: "Some invoices could not be voided",
+        description: `${ids.length - failed.length} succeeded, ${failed.length} failed.`,
+        variant: "destructive",
+      });
+    }
+  };
+
+  const handleSaveRecurring = async () => {
+    if (!recurringCustomerId || !recurringAmount) {
+      toast({ title: "Missing fields", description: "Customer and amount are required", variant: "destructive" });
+      return;
+    }
+    setSavingRecurring(true);
+    try {
+      const amountCents = Math.round(parseFloat(recurringAmount) * 100);
+      const { error } = await supabase.from("recurring_invoice_configs").insert({
+        customer_id: recurringCustomerId,
+        location_id: recurringLocationId || null,
+        description: recurringDescription || "Monthly Pool Service",
+        amount: amountCents,
+        day_of_month: parseInt(recurringDay),
+      });
+      if (error) throw error;
+      toast({ title: "Recurring invoice created" });
+      queryClient.invalidateQueries({ queryKey: ["recurring-invoice-configs"] });
+      setShowRecurringForm(false);
+      setRecurringCustomerId("");
+      setRecurringLocationId("");
+      setRecurringDescription("Monthly Pool Service");
+      setRecurringAmount("");
+      setRecurringDay("1");
+    } catch (err: any) {
+      toast({ title: "Error", description: err.message, variant: "destructive" });
+    } finally {
+      setSavingRecurring(false);
+    }
+  };
+
+  const handleToggleRecurring = async (id: string, active: boolean) => {
+    const { error } = await supabase.from("recurring_invoice_configs").update({ active: !active }).eq("id", id);
+    if (error) {
+      toast({ title: "Failed to update recurring invoice", description: error.message, variant: "destructive" });
+      return;
+    }
+    queryClient.invalidateQueries({ queryKey: ["recurring-invoice-configs"] });
+    toast({ title: active ? "Recurring invoice paused" : "Recurring invoice activated" });
+  };
+
+  const handleDeleteRecurring = async (id: string) => {
+    setDeletingRecurring(true);
+    const { error } = await supabase.from("recurring_invoice_configs").delete().eq("id", id);
+    setDeletingRecurring(false);
+    if (error) {
+      toast({ title: "Failed to delete recurring invoice", description: error.message, variant: "destructive" });
+      return;
+    }
+    setConfirmDeleteRecurringId(null);
+    queryClient.invalidateQueries({ queryKey: ["recurring-invoice-configs"] });
+    toast({ title: "Recurring invoice deleted" });
+  };
+
+  const formatCents = (cents: number) => `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
+  const formatDollars = (cents: number) => {
+    const val = cents / 100;
+    if (val >= 1000) return `$${(val / 1000).toFixed(1)}k`;
+    return `$${val.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`;
+  };
+
+  const StatusBadge = ({ status }: { status: string }) => {
+    const config = STATUS_CONFIG[status] || STATUS_CONFIG.draft;
+    return (
+      <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${config.bgColor}`}>
+        <span className={`h-1.5 w-1.5 rounded-full ${config.dotColor}`} />
+        {config.label}
+      </span>
+    );
+  };
+
+  const ordinalSuffix = (d: number) => {
+    if (d >= 11 && d <= 13) return d + "th";
+    switch (d % 10) {
+      case 1: return d + "st";
+      case 2: return d + "nd";
+      case 3: return d + "rd";
+      default: return d + "th";
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-background pb-20">
+      <MobileHeader title="Invoices" />
+
+      <div className="p-4 md:p-6 space-y-6 max-w-[1400px] mx-auto">
+        {/* Header */}
+        <PageHeader
+          title="Invoices"
+          subtitle="Bill, track, and collect"
+          className="hidden md:flex mb-0"
+          actions={<>
+            {activeTab === "invoices" && canCreateInvoice ? (
+              <Button onClick={() => navigate("/invoices/new")} variant="hero" className="gap-2">
+                <Plus className="h-4 w-4" /> New Invoice
+              </Button>
+            ) : activeTab === "recurring" ? (
+              <Button onClick={() => setShowRecurringForm(true)} variant="hero" className="gap-2">
+                <Plus className="h-4 w-4" /> New Recurring
+              </Button>
+            ) : null}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="outline" className="gap-1">
+                  <MoreHorizontal className="h-4 w-4" /> More Actions
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onClick={() => {
+                  const esc = (v: any) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+                  const rows = ["Client,Invoice #,Due Date,Subject,Status,Total,Balance"];
+                  filteredInvoices.forEach((inv: any) => {
+                    const balance = inv.amount_due - inv.amount_paid;
+                    rows.push([
+                      esc(inv.customers?.name || ""),
+                      esc(`#${inv.invoice_number || inv.id.slice(0,6)}`),
+                      esc(inv.due_date || ""),
+                      esc(inv.description || ""),
+                      esc(inv._effectiveStatus),
+                      esc((inv.amount_due/100).toFixed(2)),
+                      esc((balance/100).toFixed(2)),
+                    ].join(","));
+                  });
+                  const blob = new Blob([rows.join("\n")], { type: "text/csv" });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement("a");
+                  a.href = url;
+                  a.download = "invoices.csv";
+                  a.click();
+                  // Release the blob so it doesn't leak for the tab lifetime.
+                  setTimeout(() => URL.revokeObjectURL(url), 0);
+                }}>
+                  <FileText className="h-3.5 w-3.5 mr-2" /> Export CSV
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </>}
+        />
+
+        {/* Tab Bar */}
+        <div className="flex gap-1 border-b border-border">
+          <button onClick={() => setActiveTab("invoices")} className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${activeTab === "invoices" ? "border-primary text-primary" : "border-transparent text-muted-foreground hover:text-foreground"}`}>Invoices</button>
+          <button onClick={() => setActiveTab("recurring")} className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${activeTab === "recurring" ? "border-primary text-primary" : "border-transparent text-muted-foreground hover:text-foreground"}`}>
+            Recurring
+            {recurringConfigs.filter((c: any) => c.active).length > 0 && (
+              <span className="ml-1.5 text-xs bg-primary/10 text-primary rounded-full px-1.5 py-0.5">{recurringConfigs.filter((c: any) => c.active).length}</span>
+            )}
+          </button>
+          <button onClick={() => setActiveTab("uninvoiced")} className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${activeTab === "uninvoiced" ? "border-primary text-primary" : "border-transparent text-muted-foreground hover:text-foreground"}`}>
+            Uninvoiced
+            {uninvoicedList.length > 0 && (
+              <span className="ml-1.5 text-xs bg-destructive/10 text-destructive rounded-full px-1.5 py-0.5">{uninvoicedList.length}</span>
+            )}
+          </button>
+        </div>
+
+        {activeTab === "uninvoiced" ? (
+          <div className="space-y-4">
+            {/* Summary */}
+            <Card className="border-border">
+              <CardContent className="p-4 md:p-6">
+                <div className="flex items-center gap-3 mb-1">
+                  <AlertTriangle className="h-5 w-5 text-destructive" />
+                  <div>
+                    <p className="text-lg font-bold text-foreground">{uninvoicedList.length} Uninvoiced Monthly Pool{uninvoicedList.length !== 1 ? "s" : ""}</p>
+                    <p className="text-sm text-muted-foreground">Active monthly clients with no subscription, no autopay, and no invoice sent or paid this month</p>
+                  </div>
+                  <div className="ml-auto text-right">
+                    <p className="text-xl font-extrabold text-destructive">${(uninvoicedValue / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}</p>
+                    <p className="text-xs text-muted-foreground">uncollected</p>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+
+            {uninvoicedLoading ? (
+              <div className="flex justify-center py-12">
+                <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+              </div>
+            ) : uninvoicedList.length === 0 ? (
+              <div className="text-center py-12 text-muted-foreground">
+                <Check className="h-10 w-10 mx-auto mb-3 text-primary" />
+                <p className="font-semibold text-foreground">All caught up!</p>
+                <p className="text-sm">Every active monthly pool has been invoiced this month.</p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-xl glass-panel">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-border bg-muted/30">
+                      <th className="text-left px-4 py-3 font-semibold text-muted-foreground text-xs uppercase tracking-wider">Customer</th>
+                      <th className="text-left px-4 py-3 font-semibold text-muted-foreground text-xs uppercase tracking-wider">Location</th>
+                      <th className="text-right px-4 py-3 font-semibold text-muted-foreground text-xs uppercase tracking-wider">Service Cost</th>
+                      <th className="text-right px-4 py-3 font-semibold text-muted-foreground text-xs uppercase tracking-wider">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {uninvoicedList.map((loc: any) => (
+                      <tr key={loc.id} className="border-b border-border last:border-0 hover:bg-muted/30 transition-colors">
+                        <td className="px-4 py-3">
+                          <p className="font-medium text-foreground">{loc.customers?.name || "Unknown"}</p>
+                          <p className="text-xs text-muted-foreground">{loc.customers?.email || ""}</p>
+                        </td>
+                        <td className="px-4 py-3">
+                          <button onClick={() => navigate(`/customer/${loc.customer_id}`)} className="text-primary hover:underline text-left">
+                            {loc.name}
+                          </button>
+                          <p className="text-xs text-muted-foreground">{loc.address}</p>
+                        </td>
+                        <td className="px-4 py-3 text-right font-semibold text-foreground">
+                          ${(Number(loc.service_cost || 0) / 100).toFixed(2)}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <Button size="sm" variant="outline" className="gap-1 text-xs" onClick={() => navigate(`/invoices/new?customer=${loc.customer_id}&location=${loc.id}&amount=${loc.service_cost || 0}`)}>
+                            <Send className="h-3 w-3" /> Create Invoice
+                          </Button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ) : activeTab === "recurring" ? (
+          <div className="space-y-4">
+            {/* New Recurring Form */}
+            {showRecurringForm && (
+              <Card className="border-border">
+                <CardContent className="p-4 md:p-6 space-y-4">
+                  <h3 className="font-semibold text-foreground">New Recurring Invoice</h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div>
+                      <Label className="text-xs text-muted-foreground">Customer *</Label>
+                      <CustomerCombobox customers={customers} value={recurringCustomerId} onValueChange={(v) => { setRecurringCustomerId(v); setRecurringLocationId(""); }} />
+                    </div>
+                    <div>
+                      <Label className="text-xs text-muted-foreground">Location</Label>
+                      <select className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm" value={recurringLocationId} onChange={(e) => {
+                        setRecurringLocationId(e.target.value);
+                        const loc = locations.find((l: any) => l.id === e.target.value);
+                        // service_cost is stored in cents — the recurring amount input is dollars.
+                        if (loc?.service_cost && !recurringAmount) {
+                          setRecurringAmount((Number(loc.service_cost) / 100).toFixed(2));
+                        }
+                      }}>
+                        <option value="">None</option>
+                        {locations.map((l: any) => <option key={l.id} value={l.id}>{l.name} — {l.address}</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <Label className="text-xs text-muted-foreground">Description</Label>
+                      <Input value={recurringDescription} onChange={(e) => setRecurringDescription(e.target.value)} />
+                    </div>
+                    <div>
+                      <Label className="text-xs text-muted-foreground">Amount ($) *</Label>
+                      <Input type="number" step="0.01" min="0" placeholder="0.00" value={recurringAmount} onChange={(e) => setRecurringAmount(e.target.value)} />
+                    </div>
+                    <div>
+                      <Label className="text-xs text-muted-foreground">Day of Month (1-28)</Label>
+                      <Input type="number" min="1" max="28" value={recurringDay} onChange={(e) => setRecurringDay(e.target.value)} />
+                    </div>
+                  </div>
+                  <div className="flex gap-2 justify-end">
+                    <Button variant="outline" onClick={() => setShowRecurringForm(false)}>Cancel</Button>
+                    <Button onClick={handleSaveRecurring} disabled={savingRecurring} className="bg-emerald-600 hover:bg-emerald-700 text-white">
+                      {savingRecurring ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save"}
+                    </Button>
+                  </div>
+                </CardContent>
+              </Card>
+            )}
+
+            {/* Recurring List */}
+            {recurringLoading ? (
+              <div className="flex justify-center py-12"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div>
+            ) : recurringConfigs.length === 0 ? (
+              <div className="text-center py-12">
+                <RefreshCw className="h-10 w-10 text-muted-foreground/30 mx-auto mb-3" />
+                <p className="text-sm text-muted-foreground">No recurring invoices configured</p>
+                <Button size="sm" variant="outline" onClick={() => setShowRecurringForm(true)} className="mt-3 gap-1.5"><Plus className="h-4 w-4" /> Create Recurring</Button>
+              </div>
+            ) : (
+              <div className="rounded-xl glass-panel overflow-hidden">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-border">
+                      <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Client</th>
+                      <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Description</th>
+                      <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground">Amount</th>
+                      <th className="px-4 py-3 text-center text-xs font-medium text-muted-foreground">Day</th>
+                      <th className="px-4 py-3 text-center text-xs font-medium text-muted-foreground">Status</th>
+                      <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Last Generated</th>
+                      <th className="px-4 py-3 w-10"></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {recurringConfigs.map((cfg: any) => (
+                      <tr key={cfg.id} className="border-b border-border last:border-b-0 hover:bg-muted/30">
+                        <td className="px-4 py-3 font-semibold text-foreground">{cfg.customers?.name || "Unknown"}</td>
+                        <td className="px-4 py-3 text-muted-foreground">{cfg.description}</td>
+                        <td className="px-4 py-3 text-right font-medium text-foreground">{formatCents(cfg.amount)}</td>
+                        <td className="px-4 py-3 text-center text-muted-foreground">{ordinalSuffix(cfg.day_of_month)}</td>
+                        <td className="px-4 py-3 text-center">
+                          <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${cfg.active ? "bg-emerald-50 text-emerald-700" : "bg-muted text-muted-foreground"}`}>
+                            <span className={`h-1.5 w-1.5 rounded-full ${cfg.active ? "bg-emerald-500" : "bg-muted-foreground"}`} />
+                            {cfg.active ? "Active" : "Paused"}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-muted-foreground text-xs">{cfg.last_generated_at ? format(new Date(cfg.last_generated_at), "MMM d, yyyy") : "Never"}</td>
+                        <td className="px-4 py-3">
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button variant="ghost" size="sm" className="h-7 w-7 p-0" aria-label="Recurring invoice actions"><MoreHorizontal className="h-4 w-4" /></Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              <DropdownMenuItem onClick={() => handleToggleRecurring(cfg.id, cfg.active)}>
+                                {cfg.active ? <><PowerOff className="h-3.5 w-3.5 mr-2" /> Pause</> : <><Power className="h-3.5 w-3.5 mr-2" /> Activate</>}
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onClick={() => setConfirmDeleteRecurringId(cfg.id)} className="text-destructive"><Trash2 className="h-3.5 w-3.5 mr-2" /> Delete</DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        ) : (
+        <>
+        {/* Summary Cards */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 md:gap-4">
+          <Card className="border-border">
+            <CardContent className="p-4 md:p-5">
+              <h3 className="font-semibold text-sm text-foreground mb-3">Overview</h3>
+              <div className="space-y-1.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <span className="h-2 w-2 rounded-full bg-destructive" />
+                    <span className="text-muted-foreground">Past due ({stats.pastDueCount})</span>
+                  </div>
+                  <span className="font-medium text-foreground">{formatDollars(stats.pastDueAmount)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <span className="h-2 w-2 rounded-full bg-amber-500" />
+                    <span className="text-muted-foreground">Sent ({stats.sentCount})</span>
+                  </div>
+                  <span className="font-medium text-foreground">{formatDollars(stats.sentAmount)}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <span className="h-2 w-2 rounded-full bg-muted-foreground" />
+                    <span className="text-muted-foreground">Draft ({stats.draftCount})</span>
+                  </div>
+                  <span className="font-medium text-foreground">{formatDollars(stats.draftAmount)}</span>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card className="border-border">
+            <CardContent className="p-4 md:p-5">
+              <h3 className="font-semibold text-sm text-muted-foreground mb-1">Issued</h3>
+              <p className="text-xs text-muted-foreground mb-2">Last 6 months</p>
+              <p className="text-3xl font-bold text-foreground">{stats.totalInvoices}</p>
+              <p className="text-xs text-muted-foreground mt-1">{formatDollars(stats.totalAmount)}</p>
+            </CardContent>
+          </Card>
+
+          <Card className="border-border">
+            <CardContent className="p-4 md:p-5">
+              <h3 className="font-semibold text-sm text-muted-foreground mb-1">Average invoice</h3>
+              <p className="text-xs text-muted-foreground mb-2">Last 6 months</p>
+              <p className="text-3xl font-bold text-foreground">{formatCents(Math.round(stats.avgInvoice))}</p>
+            </CardContent>
+          </Card>
+
+          <Card className="border-border">
+            <CardContent className="p-4 md:p-5">
+              <h3 className="font-semibold text-sm text-muted-foreground mb-1">Paid invoices</h3>
+              <p className="text-xs text-muted-foreground mb-2">Last 6 months</p>
+              <p className="text-3xl font-bold text-foreground">{stats.paidCount}</p>
+              <p className="text-xs text-muted-foreground mt-1">of {stats.totalInvoices} total</p>
+            </CardContent>
+          </Card>
+        </div>
+
+        {/* Filters & Search */}
+        <GradientPanelHeader className="rounded-xl shadow-md space-y-3">
+          <div className="flex items-center justify-between flex-wrap gap-3">
+            <div className="flex items-center gap-2">
+              <h2 className="text-lg font-extrabold text-primary-foreground tracking-tight">All invoices</h2>
+              <span className="text-sm text-primary-foreground/70">({filteredInvoices.length} results)</span>
+            </div>
+            <div className="relative w-full sm:w-64">
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-primary-foreground/60" />
+              <input
+                type="text"
+                placeholder="Search invoices..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full rounded-lg border border-primary-foreground/20 bg-primary-foreground/10 py-2 pl-9 pr-3 text-sm text-primary-foreground placeholder:text-primary-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary-foreground/40"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <Popover open={statusPopoverOpen} onOpenChange={setStatusPopoverOpen}>
+              <PopoverTrigger asChild>
+                <Button variant="outline" className="gap-2 text-sm font-medium border-primary-foreground/30 bg-primary-foreground/10 text-primary-foreground hover:bg-primary-foreground/20 hover:text-primary-foreground">
+                  Status
+                  <span className="text-primary-foreground/60">|</span>
+                  <span>{statusFilter === "all" ? "All" : statusFilter === "past_due" ? "Past due" : statusFilter === "not_yet_due" ? "Not yet due" : statusFilter === "awaiting_all" ? "Awaiting: all" : STATUS_CONFIG[statusFilter]?.label || statusFilter}</span>
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent className="w-72 p-0" align="start">
+                <div className="p-2 border-b border-border">
+                  <Input
+                    placeholder="Search statuses"
+                    value={statusSearchQuery}
+                    onChange={(e) => setStatusSearchQuery(e.target.value)}
+                    className="h-8 text-sm"
+                  />
+                </div>
+                <div className="py-1 max-h-64 overflow-y-auto">
+                  {[
+                    { value: "all", label: "All", dotColor: "", count: null },
+                    { value: "past_due", label: "Awaiting payment: past due", dotColor: "bg-destructive", count: stats.pastDueCount },
+                    { value: "not_yet_due", label: "Awaiting payment: not yet due", dotColor: "bg-amber-500", count: stats.notYetDueCount },
+                    { value: "awaiting_all", label: "Awaiting payment: all", dotColor: "bg-amber-400", count: stats.awaitingAllCount },
+                    { value: "draft", label: "Draft", dotColor: "bg-muted-foreground", count: stats.draftCount },
+                    { value: "sent", label: "Sent", dotColor: "bg-amber-500", count: stats.sentCount },
+                    { value: "paid", label: "Paid", dotColor: "bg-emerald-500", count: stats.paidCount },
+                    { value: "void", label: "Void", dotColor: "bg-destructive", count: invoices.filter((i: any) => i.status === "void").length },
+                  ]
+                    .filter(s => !statusSearchQuery || s.label.toLowerCase().includes(statusSearchQuery.toLowerCase()))
+                    .map((s) => (
+                    <button
+                      key={s.value}
+                      onClick={() => { setStatusFilter(s.value); setStatusPopoverOpen(false); setStatusSearchQuery(""); }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2.5 text-sm hover:bg-muted transition-colors text-left"
+                    >
+                      {statusFilter === s.value ? (
+                        <Check className="h-4 w-4 text-foreground shrink-0" />
+                      ) : (
+                        <span className="h-4 w-4 shrink-0" />
+                      )}
+                      {s.dotColor && <span className={`h-2 w-2 rounded-full shrink-0 ${s.dotColor}`} />}
+                      <span className="text-foreground flex-1">{s.label}</span>
+                      {s.count !== null && <span className="text-muted-foreground text-xs">({s.count})</span>}
+                    </button>
+                  ))}
+                </div>
+              </PopoverContent>
+            </Popover>
+
+            <Popover open={dateOpen} onOpenChange={setDateOpen}>
+              <PopoverTrigger asChild>
+                <Button variant="outline" className="gap-2 text-sm font-medium border-primary-foreground/30 bg-primary-foreground/10 text-primary-foreground hover:bg-primary-foreground/20 hover:text-primary-foreground">
+                  <Calendar className="h-3.5 w-3.5" />
+                  {({
+                    all: "All",
+                    last_week: "Last week",
+                    last_30: "Last 30 days",
+                    last_month: "Last month",
+                    this_year: "This year",
+                    last_year: "Last year",
+                    custom: "Custom",
+                  } as const)[dateRange]}
+                  <ChevronDown className="h-3 w-3" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent className="w-64 p-0" align="start">
+                <div className="py-1">
+                  {([
+                    { value: "all", label: "All" },
+                    { value: "last_week", label: "Last week" },
+                    { value: "last_30", label: "Last 30 days" },
+                    { value: "last_month", label: "Last month" },
+                    { value: "this_year", label: "This year" },
+                    { value: "last_year", label: "Last year" },
+                  ] as const).map((d) => (
+                    <button
+                      key={d.value}
+                      onClick={() => { setDateRange(d.value); setDateOpen(false); }}
+                      className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-muted transition-colors text-left"
+                    >
+                      {dateRange === d.value ? (
+                        <Check className="h-4 w-4 text-primary shrink-0" />
+                      ) : (
+                        <span className="h-4 w-4 shrink-0" />
+                      )}
+                      <span>{d.label}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="border-t border-border p-3 space-y-2">
+                  <p className="text-xs font-medium text-muted-foreground">Custom range</p>
+                  <div className="flex gap-2">
+                    <Input type="date" value={customFrom} onChange={(e) => setCustomFrom(e.target.value)} className="h-8 text-xs flex-1" />
+                    <Input type="date" value={customTo} onChange={(e) => setCustomTo(e.target.value)} className="h-8 text-xs flex-1" />
+                  </div>
+                  <Button
+                    size="sm"
+                    className="w-full"
+                    onClick={() => { setDateRange("custom"); setDateOpen(false); }}
+                    disabled={!customFrom && !customTo}
+                  >
+                    Apply
+                  </Button>
+                </div>
+              </PopoverContent>
+            </Popover>
+          </div>
+        </GradientPanelHeader>
+
+        {/* Invoice Table */}
+        {isLoading ? (
+          <div className="flex justify-center py-12"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div>
+        ) : filteredInvoices.length === 0 ? (
+          <div className="text-center py-12">
+            <FileText className="h-10 w-10 text-muted-foreground/30 mx-auto mb-3" />
+            <p className="text-sm text-muted-foreground">No invoices found</p>
+            <Button size="sm" variant="outline" onClick={() => navigate("/invoices/new")} className="mt-3 gap-1.5">
+              <Plus className="h-4 w-4" /> Create Invoice
+            </Button>
+          </div>
+        ) : (
+          <>
+            {/* Bulk actions (admin only) */}
+            {canBulk && (
+              <div className="hidden md:flex items-center gap-3 mb-3">
+                <Button size="sm" variant="outline" className="h-8 text-xs" onClick={toggleSelectAllInvoices}>
+                  <Check className="mr-1 h-3.5 w-3.5" />
+                  {allVisibleSelected ? "Deselect All" : "Select All"}
+                </Button>
+                {selectedIds.size > 0 && (
+                  <div className="flex items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2">
+                    <span className="text-sm font-medium text-destructive">{selectedIds.size} selected</span>
+                    <Button size="sm" variant="destructive" onClick={handleBulkVoid} disabled={bulkVoiding}>
+                      {bulkVoiding
+                        ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                        : <Ban className="mr-1 h-3.5 w-3.5" />}
+                      Void
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => setSelectedIds(new Set())}>
+                      Deselect All
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
+            {/* Desktop table */}
+            <div className="hidden md:block rounded-xl glass-panel overflow-hidden">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-border">
+                    {canBulk && (
+                      <th className="px-4 py-3 w-10">
+                        <Checkbox
+                          checked={allVisibleSelected}
+                          onCheckedChange={toggleSelectAllInvoices}
+                          aria-label="Select all invoices"
+                        />
+                      </th>
+                    )}
+                    {([
+                      { field: "customer" as SortField, label: "Client" },
+                      { field: "created_at" as SortField, label: "Invoice #" },
+                      { field: "due_date" as SortField, label: "Due date" },
+                    ]).map(({ field, label }) => (
+                      <th key={field} className="px-4 py-3 text-left text-xs font-medium text-muted-foreground cursor-pointer hover:text-foreground transition-colors" onClick={() => toggleSort(field)}>
+                        <div className="flex items-center gap-1">{label} <SortIcon field={field} /></div>
+                      </th>
+                    ))}
+                    <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Subject</th>
+                    <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground cursor-pointer hover:text-foreground transition-colors" onClick={() => toggleSort("status")}>
+                      <div className="flex items-center gap-1">Status <SortIcon field="status" /></div>
+                    </th>
+                    <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground cursor-pointer hover:text-foreground transition-colors" onClick={() => toggleSort("amount_due")}>
+                      <div className="flex items-center justify-end gap-1">Total <SortIcon field="amount_due" /></div>
+                    </th>
+                    <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground cursor-pointer hover:text-foreground transition-colors" onClick={() => toggleSort("balance")}>
+                      <div className="flex items-center justify-end gap-1">Balance <SortIcon field="balance" /></div>
+                    </th>
+                    <th className="px-4 py-3 w-10"></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleInvoices.map((inv: any) => {
+                    const balance = inv.amount_due - inv.amount_paid;
+                    return (
+                      <tr key={inv.id} className="border-b border-border last:border-b-0 hover:bg-muted/30 transition-colors cursor-pointer" onClick={() => navigate(`/invoices/${inv.id}`)}>
+                        {canBulk && (
+                          <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                            <Checkbox
+                              checked={selectedIds.has(inv.id)}
+                              onCheckedChange={() => toggleSelectInvoice(inv.id)}
+                              aria-label={`Select invoice ${inv.invoice_number ?? ""}`}
+                            />
+                          </td>
+                        )}
+                        <td className="px-4 py-3 font-semibold text-foreground">{inv.customers?.name || "Unknown"}</td>
+                        <td className="px-4 py-3 text-muted-foreground">#{inv.invoice_number || inv.id.slice(0, 6).toUpperCase()}</td>
+                        <td className="px-4 py-3 text-muted-foreground">{inv.due_date ? format(new Date(inv.due_date), "MMM dd, yyyy") : "—"}</td>
+                        <td className="px-4 py-3 text-foreground max-w-[200px] truncate">{inv.description || "—"}</td>
+                        <td className="px-4 py-3"><StatusBadge status={inv._effectiveStatus} /></td>
+                        <td className="px-4 py-3 text-right font-medium text-foreground">{formatCents(inv.amount_due)}</td>
+                        <td className="px-4 py-3 text-right font-medium text-foreground">{formatCents(balance)}</td>
+                        <td className="px-4 py-3" onClick={(e) => e.stopPropagation()}>
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button variant="ghost" size="sm" className="h-7 w-7 p-0" aria-label="Invoice actions"><MoreHorizontal className="h-4 w-4" /></Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              {inv.status === "draft" && (
+                                <DropdownMenuItem
+                                  disabled={actionPendingId === inv.id}
+                                  onClick={() => handleAction(inv.id, "finalize")}
+                                >
+                                  {actionPendingId === inv.id
+                                    ? <Loader2 className="h-3.5 w-3.5 mr-2 animate-spin" />
+                                    : <Send className="h-3.5 w-3.5 mr-2" />}
+                                  Send Invoice
+                                </DropdownMenuItem>
+                              )}
+                              {["sent", "open"].includes(inv.status) && (
+                                <DropdownMenuItem
+                                  disabled={actionPendingId === inv.id}
+                                  onClick={() => handleAction(inv.id, "void")}
+                                  className="text-destructive"
+                                >
+                                  {actionPendingId === inv.id
+                                    ? <Loader2 className="h-3.5 w-3.5 mr-2 animate-spin" />
+                                    : <Ban className="h-3.5 w-3.5 mr-2" />}
+                                  Void Invoice
+                                </DropdownMenuItem>
+                              )}
+                              {inv.status === "paid" && <DropdownMenuItem disabled>No actions</DropdownMenuItem>}
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+              <ScrollSentinel sentinelRef={invoicesSentinel} hasMore={invoicesHasMore} visibleCount={visibleInvoices.length} totalCount={filteredInvoices.length} />
+            </div>
+
+            {/* Mobile cards */}
+            <div className="md:hidden space-y-2">
+              {visibleInvoices.map((inv: any) => {
+                const balance = inv.amount_due - inv.amount_paid;
+                return (
+                  <div key={inv.id} onClick={() => navigate(`/invoices/${inv.id}`)} className="bg-card rounded-2xl border border-border p-4 flex flex-col gap-2 active:scale-[0.99] transition-transform cursor-pointer">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-semibold text-foreground text-sm truncate">{inv.customers?.name || "Unknown"}</p>
+                        <p className="text-xs text-muted-foreground">#{inv.invoice_number || inv.id.slice(0, 6).toUpperCase()}{inv.description ? ` · ${inv.description}` : ""}</p>
+                      </div>
+                      <StatusBadge status={inv._effectiveStatus} />
+                    </div>
+                    <div className="flex items-center justify-between text-xs text-muted-foreground">
+                      <span>Due: {inv.due_date ? format(new Date(inv.due_date), "MMM d, yyyy") : "—"}</span>
+                      <div className="flex flex-col items-end">
+                        <span className="font-bold text-sm text-foreground">{formatCents(inv.amount_due)}</span>
+                        {balance > 0 && balance !== inv.amount_due && <span className="text-[11px]">Bal: {formatCents(balance)}</span>}
+                      </div>
+                    </div>
+                    {(inv.status === "draft" || ["sent","open"].includes(inv.status)) && (
+                      <div className="flex gap-2 pt-1 border-t border-border" onClick={e => e.stopPropagation()}>
+                        {inv.status === "draft" && (
+                          <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => handleAction(inv.id, "finalize")} className="gap-1 text-xs h-8">
+                            {actionPendingId === inv.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />} Send
+                          </Button>
+                        )}
+                        {["sent", "open"].includes(inv.status) && (
+                          <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => handleAction(inv.id, "void")} className="gap-1 text-xs h-8 text-destructive">
+                            {actionPendingId === inv.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Ban className="h-3 w-3" />} Void
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              <ScrollSentinel sentinelRef={invoicesSentinel} hasMore={invoicesHasMore} visibleCount={visibleInvoices.length} totalCount={filteredInvoices.length} />
+            </div>
+          </>
+        )}
+        </>
+        )}
+      </div>
+
+      {/* Gold FAB */}
+      {activeTab === "invoices" && (
+        <button
+          onClick={() => navigate("/invoices/new")}
+          className="md:hidden fixed bottom-[calc(4rem+env(safe-area-inset-bottom)+0.75rem)] right-4 z-50 h-14 w-14 rounded-full bg-amber-400 text-white shadow-lg flex items-center justify-center active:scale-95 transition-transform"
+          aria-label="New Invoice"
+        >
+          <Plus className="h-6 w-6" />
+        </button>
+      )}
+
+      <AlertDialog open={!!confirmDeleteRecurringId} onOpenChange={(o) => { if (!o) setConfirmDeleteRecurringId(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete recurring invoice?</AlertDialogTitle>
+            <AlertDialogDescription>This will permanently delete the recurring invoice configuration. This action cannot be undone.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deletingRecurring}>Cancel</AlertDialogCancel>
+            <AlertDialogAction disabled={deletingRecurring} onClick={(e) => { e.preventDefault(); if (confirmDeleteRecurringId) handleDeleteRecurring(confirmDeleteRecurringId); }} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">Delete</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  );
+}

@@ -1,0 +1,187 @@
+import { supabase } from "@/integrations/supabase/client";
+import { cacheGet, cacheSet } from "@/lib/offline-cache";
+
+function raceTimeout<T>(p: PromiseLike<T>, ms = 6000): Promise<T | { __timeout: true }> {
+  return Promise.race([
+    Promise.resolve(p),
+    new Promise<{ __timeout: true }>((resolve) => setTimeout(() => resolve({ __timeout: true }), ms)),
+  ]) as any;
+}
+
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+export function getDayName(day: number) {
+  return DAYS[day];
+}
+
+export function getNavigationUrl(address: string) {
+  return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(address)}`;
+}
+
+export const VISIT_TYPE_LABELS: Record<string, string> = {
+  weekly_maintenance: "Weekly Maintenance",
+  biweekly_maintenance: "Bi-Weekly Maintenance",
+  triweekly_maintenance: "Tri-Weekly Maintenance",
+  repair: "Repair",
+  service_call: "Service Call",
+  sales_call: "Sales Call",
+};
+
+export const VISIT_STATUS_LABELS: Record<string, string> = {
+  scheduled: "Scheduled",
+  in_progress: "In Progress",
+  completed: "Completed",
+  skipped: "Skipped",
+  cancelled: "Cancelled",
+};
+
+export const AGENT_TYPE_LABELS: Record<string, string> = {
+  technician: "Pool Technician",
+  repairman: "Pool Repairman",
+  sales: "Sales",
+  contractor: "Contractor",
+  manager: "Manager",
+};
+
+// Fetch today's visits for the logged-in agent
+export async function fetchTodayVisits() {
+  const today = new Date().toISOString().split("T")[0];
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return [];
+
+  const { data, error } = await supabase
+    .from("visits")
+    .select("*, locations(*, customers(*))")
+    .eq("agent_id", user.id)
+    .eq("scheduled_date", today)
+    .order("scheduled_time", { ascending: true, nullsFirst: false });
+
+  if (error) { console.error(error); return []; }
+  return data || [];
+}
+
+// Fetch all visits for the logged-in agent on a given date
+export async function fetchVisitsByDate(date: string) {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return [];
+
+  const { data, error } = await supabase
+    .from("visits")
+    .select("*, locations(*, customers(*))")
+    .eq("agent_id", user.id)
+    .eq("scheduled_date", date)
+    .order("scheduled_time", { ascending: true, nullsFirst: false });
+
+  if (error) { console.error(error); return []; }
+  return data || [];
+}
+
+// Fetch all locations assigned to the logged-in agent
+export async function fetchMyLocations() {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return [];
+
+  const { data, error } = await supabase
+    .from("locations")
+    .select("*, customers(*)")
+    .eq("assigned_agent_id", user.id)
+    .eq("active", true)
+    .order("day_of_week");
+
+  if (error) { console.error(error); return []; }
+  return data || [];
+}
+
+// Fetch a single visit with location info
+export async function fetchVisit(visitId: string) {
+  const cacheName = `visit-detail-${visitId}`;
+  const cached = cacheGet<any>(cacheName, { ttlMs: 7 * 24 * 60 * 60 * 1000 });
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return cached?.data ?? null;
+
+  let raced: any;
+  try {
+    raced = await raceTimeout(
+      supabase
+        .from("visits")
+        .select("*, locations(*, customers(*))")
+        .eq("id", visitId)
+        .single()
+    );
+  } catch (error) {
+    console.error(error);
+    return cached?.data ?? null;
+  }
+
+  if ((raced as any).__timeout) return cached?.data ?? null;
+  const { data, error } = raced as any;
+
+  if (error) { console.error(error); return cached?.data ?? null; }
+  cacheSet(cacheName, data);
+  // Best-effort: create a draft customer report (only fires for opted-in pools)
+  try {
+    supabase.functions
+      .invoke("create-visit-report-draft", { body: { visit_id: visitId } })
+      .then(() => {});
+  } catch (_) { /* non-fatal */ }
+  return data;
+}
+
+// Complete a visit (upload photo + notes)
+export async function completeVisit(visitId: string, photoFile: File | null, notes: string) {
+  let photoUrl: string | undefined;
+
+  if (photoFile) {
+    const ext = photoFile.name.split(".").pop();
+    const path = `${visitId}/${Date.now()}.${ext}`;
+    const { error: uploadError } = await supabase.storage
+      .from("visit-photos")
+      .upload(path, photoFile);
+    
+    if (uploadError) { console.error(uploadError); return null; }
+
+    photoUrl = `visit-photos/${path}`;
+  }
+
+  const { data, error } = await supabase
+    .from("visits")
+    .update({
+      status: "completed" as const,
+      completed_at: new Date().toISOString(),
+      photo_url: photoUrl || undefined,
+      notes: notes || undefined,
+    })
+    .eq("id", visitId)
+    .select()
+    .single();
+
+  if (error) { console.error(error); return null; }
+  return data;
+}
+
+// Fetch visit history for a location
+export async function fetchLocationVisits(locationId: string) {
+  const { data, error } = await supabase
+    .from("visits")
+    .select("*")
+    .eq("location_id", locationId)
+    .order("scheduled_date", { ascending: false })
+    .limit(20);
+
+  if (error) { console.error(error); return []; }
+  return data || [];
+}
+
+// Fetch user profile
+export async function fetchProfile() {
+  const { data: { user } } = await supabase.auth.getUser();
+  if (!user) return null;
+
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("*")
+    .eq("user_id", user.id)
+    .single();
+
+  if (error) { console.error(error); return null; }
+  return data;
+}

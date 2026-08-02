@@ -1,0 +1,9 @@
+# Swimdata
+
+> Swimdata is a CRM for pool service companies — routes, customers, invoicing, photos, and crew scheduling. The application is gated behind staff authentication; only the pages below are intended for public visitors.
+
+## Pages
+
+- [Sign in](/auth): Staff sign-in for the CRM.
+- [Privacy Policy](/privacy): How we handle personal data.
+- [Terms of Service](/terms): Terms governing use of the application.

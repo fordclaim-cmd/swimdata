@@ -1,0 +1,445 @@
+/* Font loaded via <link> in index.html with display=swap for non-blocking rendering */
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Prevent iOS rubber-band bounce from shifting fixed header/footer */
+html, body {
+  position: fixed;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+#root {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* GPU-accelerated transitions for mobile */
+@layer base {
+  .transition-transform, .transition-all, .transition-colors {
+    will-change: auto;
+  }
+  
+  /* Smoother scrolling containers on mobile */
+  [class*="overflow-y-auto"],
+  [class*="overflow-x-auto"] {
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
+@layer base {
+  :root {
+    /* Light airy base with a very subtle navy wash (applied on <body>) */
+    --background: 210 40% 98%;
+    --foreground: 212 45% 9%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 212 45% 9%;
+
+    --popover: 0 0% 100%;
+    --popover-foreground: 212 45% 9%;
+
+    /* Brand navy #002d5e */
+    --primary: 212 100% 18%;
+    --primary-foreground: 0 0% 100%;
+
+    --secondary: 210 40% 94%;
+    --secondary-foreground: 212 100% 18%;
+
+    --muted: 210 30% 94%;
+    --muted-foreground: 215 16% 42%;
+
+    /* Aqua accent for active states / focus / highlights */
+    --accent: 188 92% 42%;
+    --accent-foreground: 0 0% 100%;
+
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 100%;
+
+    --border: 212 25% 88%;
+    --input: 212 25% 88%;
+    --ring: 188 92% 42%;
+
+    /* Radius scale — buttons 0.75rem, cards 1rem+ via rounded-xl/2xl */
+    --radius: 1rem;
+    --radius-button: 0.75rem;
+
+    --success: 152 58% 40%;
+    --success-foreground: 0 0% 100%;
+
+    --warning: 42 88% 58%;
+    --warning-foreground: 215 45% 9%;
+
+    --info: 200 88% 45%;
+    --info-foreground: 0 0% 100%;
+
+    --gold: 42 88% 58%;
+    --gold-foreground: 215 45% 9%;
+    --gold-light: 43 80% 93%;
+
+    /* Miami aqua — pool-water glow */
+    --aqua: 168 75% 42%;
+    --aqua-foreground: 215 45% 9%;
+    --aqua-light: 168 70% 92%;
+
+    --pool-gradient: linear-gradient(135deg, hsl(212, 100%, 14%) 0%, hsl(205, 85%, 24%) 55%, hsl(188, 92%, 42%) 100%);
+    --pool-gradient-dark: linear-gradient(135deg, hsl(215, 80%, 8%) 0%, hsl(212, 100%, 16%) 60%, hsl(205, 85%, 22%) 100%);
+    --pool-gradient-subtle: linear-gradient(135deg, hsl(212, 100%, 18% / 0.06), hsl(188, 92%, 42% / 0.06));
+    --pool-gradient-gold: linear-gradient(135deg, hsl(42, 88%, 58%) 0%, hsl(38, 92%, 62%) 100%);
+    --pool-gradient-aqua: linear-gradient(135deg, hsl(188, 92%, 42%) 0%, hsl(198, 90%, 52%) 100%);
+    --pool-gradient-sunset: linear-gradient(135deg, hsl(212, 100%, 18%) 0%, hsl(188, 92%, 42%) 50%, hsl(42, 88%, 58%) 100%);
+
+    /* App-wide subtle navy-tinted background wash (used on <body>) */
+    --app-bg-wash:
+      radial-gradient(1200px 700px at 90% -10%, hsl(188 92% 42% / 0.06), transparent 60%),
+      radial-gradient(900px 600px at -10% 10%, hsl(212 100% 18% / 0.05), transparent 60%);
+
+    --card-shadow: 0 1px 3px 0 hsl(211 40% 30% / 0.06), 0 1px 2px -1px hsl(211 40% 30% / 0.06);
+    --card-shadow-hover: 0 10px 28px -8px hsl(211 60% 25% / 0.15), 0 4px 10px -3px hsl(168 60% 35% / 0.08);
+    --card-shadow-lg: 0 18px 48px -10px hsl(211 60% 20% / 0.18), 0 6px 14px -4px hsl(168 50% 30% / 0.1);
+    --shadow-glow: 0 0 32px -8px hsl(168 75% 50% / 0.35);
+
+    /* Liquid glass surface tokens */
+    --glass-bg: 0 0% 100%;
+    --glass-border: 212 30% 100%;
+    --glass-highlight: 0 0% 100%;
+    --glass-shadow: 0 8px 32px -8px hsl(212 60% 20% / 0.14), 0 2px 8px -2px hsl(212 40% 20% / 0.06);
+    --glass-blur-sm: 10px;
+    --glass-blur-md: 18px;
+    --glass-blur-lg: 28px;
+
+    /* Navy-tinted scrim for dialog/sheet overlays */
+    --scrim-navy: hsl(212 60% 12% / 0.55);
+
+    /* Ambient elevation (soft, diffuse) */
+    --elevation-1: 0 1px 2px -1px hsl(211 40% 30% / 0.06), 0 4px 12px -4px hsl(211 40% 30% / 0.08);
+    --elevation-2: 0 4px 10px -4px hsl(211 50% 28% / 0.1), 0 14px 36px -10px hsl(168 55% 32% / 0.12);
+    --elevation-3: 0 10px 24px -8px hsl(211 55% 22% / 0.16), 0 30px 70px -20px hsl(168 50% 28% / 0.18);
+
+    /* Motion tokens */
+    --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
+    --ease-out-soft: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+    --duration-fast: 150ms;
+    --duration-normal: 250ms;
+    --duration-slow: 350ms;
+
+    --sidebar-background: 215 60% 10%;
+    --sidebar-foreground: 200 25% 92%;
+    --sidebar-primary: 168 75% 48%;
+    --sidebar-primary-foreground: 215 45% 9%;
+    --sidebar-accent: 215 50% 16%;
+    --sidebar-accent-foreground: 200 25% 92%;
+    --sidebar-border: 215 45% 18%;
+    --sidebar-ring: 168 75% 48%;
+
+    --app-viewport-height: 100dvh;
+    --keyboard-inset-height: 0px;
+  }
+
+  .dark {
+    --background: 215 50% 5%;
+    --foreground: 200 25% 95%;
+
+    --card: 215 45% 9%;
+    --card-foreground: 200 25% 95%;
+
+    --popover: 215 45% 9%;
+    --popover-foreground: 200 25% 95%;
+
+    --primary: 168 75% 48%;
+    --primary-foreground: 215 45% 9%;
+
+    --secondary: 215 40% 14%;
+    --secondary-foreground: 168 50% 75%;
+
+    --muted: 215 40% 14%;
+    --muted-foreground: 200 18% 62%;
+
+    --accent: 42 88% 60%;
+    --accent-foreground: 215 45% 9%;
+
+    --destructive: 0 62.8% 30.6%;
+    --destructive-foreground: 216 40% 98%;
+
+    --border: 215 40% 16%;
+    --input: 215 40% 16%;
+    --ring: 168 75% 48%;
+
+    --gold: 42 88% 60%;
+    --gold-foreground: 215 45% 9%;
+    --gold-light: 43 50% 18%;
+
+    --aqua: 168 75% 48%;
+    --aqua-foreground: 215 45% 9%;
+    --aqua-light: 168 50% 18%;
+
+    --sidebar-background: 215 55% 4%;
+    --sidebar-foreground: 200 25% 95%;
+    --sidebar-primary: 168 75% 48%;
+    --sidebar-primary-foreground: 215 45% 9%;
+    --sidebar-accent: 215 45% 12%;
+    --sidebar-accent-foreground: 168 50% 75%;
+    --sidebar-border: 215 40% 14%;
+    --sidebar-ring: 168 75% 48%;
+
+    --glass-bg: 215 45% 9%;
+    --glass-border: 200 30% 60%;
+    --glass-highlight: 0 0% 100%;
+
+    --elevation-1: 0 1px 2px -1px hsl(0 0% 0% / 0.4), 0 4px 12px -4px hsl(0 0% 0% / 0.35);
+    --elevation-2: 0 4px 10px -4px hsl(0 0% 0% / 0.45), 0 14px 36px -10px hsl(0 0% 0% / 0.4);
+    --elevation-3: 0 10px 24px -8px hsl(0 0% 0% / 0.55), 0 30px 70px -20px hsl(0 0% 0% / 0.5);
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    font-family: 'DM Sans', 'Plus Jakarta Sans', system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    background-image: var(--app-bg-wash);
+    background-attachment: fixed;
+    /* Safe areas handled by individual components (MobileHeader, MobileTabBar) */
+    -webkit-user-select: text;
+    user-select: text;
+    overscroll-behavior: none;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: 'Space Grotesk', 'DM Sans', system-ui, sans-serif;
+    letter-spacing: -0.015em;
+  }
+
+  /* Inputs always selectable */
+  input, textarea, [contenteditable] {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+
+  /* Keep interactive controls from being selected on tap */
+  button, a, [role="button"], [role="tab"], [role="menuitem"] {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  /* Improve touch targets */
+  button, a, [role="button"] {
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+@layer utilities {
+  /* Liquid glass panel — for cards, floating surfaces (primary chrome). */
+  .glass-panel {
+    background: hsl(var(--glass-bg) / 0.72);
+    backdrop-filter: blur(var(--glass-blur-md)) saturate(160%);
+    -webkit-backdrop-filter: blur(var(--glass-blur-md)) saturate(160%);
+    border: 1px solid hsl(var(--glass-border) / 0.6);
+    box-shadow: inset 0 1px 0 0 hsl(var(--glass-highlight) / 0.35), var(--glass-shadow);
+  }
+
+  /* Deep-navy glass — for top chrome / mobile header / active nav rails. */
+  .glass-nav {
+    background: linear-gradient(180deg, hsl(212 100% 14% / 0.88), hsl(212 100% 18% / 0.82));
+    backdrop-filter: blur(var(--glass-blur-md)) saturate(160%);
+    -webkit-backdrop-filter: blur(var(--glass-blur-md)) saturate(160%);
+    border-color: hsl(0 0% 100% / 0.08);
+    color: hsl(var(--primary-foreground));
+  }
+
+  .pool-gradient {
+    background: var(--pool-gradient);
+  }
+
+  .pool-gradient-dark {
+    background: var(--pool-gradient-dark);
+  }
+
+  .pool-gradient-subtle {
+    background: var(--pool-gradient-subtle);
+  }
+
+  .pool-gradient-gold {
+    background: var(--pool-gradient-gold);
+  }
+
+  .pool-gradient-aqua {
+    background: var(--pool-gradient-aqua);
+  }
+
+  .pool-gradient-sunset {
+    background: var(--pool-gradient-sunset);
+  }
+
+  .glass-card {
+    background: linear-gradient(135deg, hsl(var(--card) / 0.85), hsl(var(--card) / 0.7));
+    backdrop-filter: blur(12px) saturate(140%);
+    -webkit-backdrop-filter: blur(12px) saturate(140%);
+    border: 1px solid hsl(var(--border) / 0.6);
+    box-shadow: inset 0 1px 0 0 hsl(var(--glass-highlight) / 0.3), var(--elevation-1);
+  }
+
+  .glass {
+    background: hsl(var(--glass-bg) / 0.65);
+    backdrop-filter: blur(16px) saturate(160%);
+    -webkit-backdrop-filter: blur(16px) saturate(160%);
+    border: 1px solid hsl(var(--glass-border) / 0.5);
+    box-shadow: inset 0 1px 0 0 hsl(var(--glass-highlight) / 0.35), var(--elevation-1);
+  }
+
+  .dark .glass {
+    background: hsl(var(--glass-bg) / 0.55);
+    border-color: hsl(var(--glass-border) / 0.15);
+  }
+
+  .glass-heavy {
+    background: hsl(var(--glass-bg) / 0.75);
+    backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    border: 1px solid hsl(var(--glass-border) / 0.5);
+    box-shadow: inset 0 1px 0 0 hsl(var(--glass-highlight) / 0.4), var(--elevation-3);
+  }
+
+  .dark .glass-heavy {
+    background: hsl(var(--glass-bg) / 0.65);
+    border-color: hsl(var(--glass-border) / 0.15);
+  }
+
+  .glass-subtle {
+    background: hsl(var(--glass-bg) / 0.7);
+    border: 1px solid hsl(var(--glass-border) / 0.4);
+    box-shadow: inset 0 1px 0 0 hsl(var(--glass-highlight) / 0.3), var(--elevation-1);
+  }
+
+  .dark .glass-subtle {
+    background: hsl(var(--glass-bg) / 0.6);
+    border-color: hsl(var(--glass-border) / 0.15);
+  }
+
+  .shadow-glow {
+    box-shadow: var(--shadow-glow);
+  }
+
+  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+    .glass,
+    .glass-heavy,
+    .glass-card,
+    .glass-panel,
+    .glass-nav {
+      background: hsl(var(--card) / 0.97);
+      backdrop-filter: none;
+      -webkit-backdrop-filter: none;
+    }
+    .glass-nav {
+      background: hsl(var(--primary));
+      color: hsl(var(--primary-foreground));
+    }
+  }
+
+  .text-gradient-aqua {
+    background: var(--pool-gradient-aqua);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  .card-shadow {
+    box-shadow: var(--card-shadow);
+  }
+
+  .card-shadow-hover {
+    box-shadow: var(--card-shadow-hover);
+  }
+
+  .card-shadow-lg {
+    box-shadow: var(--card-shadow-lg);
+  }
+
+  /* Smooth scrolling for mobile */
+  .scroll-smooth {
+    -webkit-overflow-scrolling: touch;
+    scroll-behavior: smooth;
+  }
+
+  /* Status dot animation */
+  @keyframes pulse-dot {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.5; }
+  }
+
+  .animate-pulse-dot {
+    animation: pulse-dot 2s ease-in-out infinite;
+  }
+
+  .mobile-keyboard-safe-page {
+    min-height: var(--app-viewport-height);
+    scroll-padding-bottom: calc(var(--keyboard-inset-height) + 8rem);
+  }
+
+  .mobile-keyboard-safe-footer {
+    bottom: var(--keyboard-inset-height);
+  }
+
+  .mobile-keyboard-safe-list {
+    max-height: calc(var(--app-viewport-height) - 10rem - var(--keyboard-inset-height));
+    -webkit-overflow-scrolling: touch;
+  }
+
+  @media (max-width: 640px) {
+    .mobile-keyboard-safe-dialog {
+      max-height: var(--app-viewport-height);
+      padding-bottom: calc(env(safe-area-inset-bottom) + var(--keyboard-inset-height) + 1rem);
+      overscroll-behavior: contain;
+    }
+  }
+
+  /* Bolder Lucide icons globally */
+  .lucide {
+    stroke-width: 2.5 !important;
+  }
+}
+/* Hide scrollbar but keep scrollability */
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Print: strip all glass/blur/shadows so document renders stay solid & crisp. */
+@media print {
+  .glass,
+  .glass-heavy,
+  .glass-subtle,
+  .glass-card,
+  .glass-panel,
+  .glass-nav {
+    background: #fff !important;
+    color: #000 !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    box-shadow: none !important;
+    border-color: #e5e7eb !important;
+  }
+  body {
+    background: #fff !important;
+    background-image: none !important;
+  }
+}

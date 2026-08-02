@@ -1,0 +1,442 @@
+import { useParams, useNavigate } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
+import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/hooks/useAuth";
+import { Navigate } from "react-router-dom";
+import { format } from "date-fns";
+import { ArrowLeft, MoreHorizontal, FileText, RefreshCw, CheckCircle2 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
+import { Card, CardContent } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Separator } from "@/components/ui/separator";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { useToast } from "@/hooks/use-toast";
+
+const formatCents = (c: number) =>
+  `$${(Math.abs(c) / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
+
+export default function PaymentDetail() {
+  const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
+  const { isAdmin, isManager } = useAuth();
+  const canAccess = isAdmin || isManager;
+  const { toast } = useToast();
+  const [refundOpen, setRefundOpen] = useState(false);
+  const [refundAmount, setRefundAmount] = useState("");
+  const [refunding, setRefunding] = useState(false);
+
+  const { data, isLoading, refetch } = useQuery({
+    queryKey: ["payment-detail", id],
+    queryFn: async () => {
+      const { data, error } = await supabase.functions.invoke("manage-invoices", {
+        body: { action: "get_charge_detail", charge_id: id },
+      });
+      if (error) throw error;
+      if (data?.error) throw new Error(data.error);
+      return data as {
+        charge: {
+          id: string;
+          amount: number;
+          amount_refunded: number;
+          currency: string;
+          status: string;
+          paid: boolean;
+          refunded: boolean;
+          created: number;
+          customer_name: string | null;
+          customer_email: string | null;
+          customer_phone: string | null;
+          customer_address: string | null;
+          payment_method_type: string;
+          card_brand: string | null;
+          card_last4: string | null;
+          card_exp_month: number | null;
+          card_exp_year: number | null;
+          card_name: string | null;
+          description: string | null;
+          invoice_id: string | null;
+          invoice_number: string | null;
+          receipt_url: string | null;
+          billing_address: string | null;
+          metadata: Record<string, string> | null;
+        };
+      };
+    },
+    enabled: !!id && canAccess,
+  });
+
+  if (!canAccess) return <Navigate to="/" replace />;
+
+  if (isLoading) {
+    return (
+      <div className="flex min-h-[50vh] items-center justify-center">
+        <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+      </div>
+    );
+  }
+
+  const charge = data?.charge;
+
+  if (!charge) {
+    return (
+      <div className="p-6">
+        <p className="text-muted-foreground">Payment not found.</p>
+      </div>
+    );
+  }
+
+  const isSucceeded = charge.paid && charge.status === "succeeded";
+  const isPending = !charge.paid && charge.status === "pending";
+  const isFailed = charge.status === "failed";
+  const isRefunded = charge.refunded;
+  const remainingRefundable = Math.max(0, charge.amount - (charge.amount_refunded || 0));
+
+  const openRefundDialog = () => {
+    setRefundAmount((remainingRefundable / 100).toFixed(2));
+    setRefundOpen(true);
+  };
+
+  const submitRefund = async () => {
+    const dollars = parseFloat(refundAmount);
+    if (!Number.isFinite(dollars) || dollars <= 0) {
+      toast({ title: "Invalid amount", variant: "destructive" });
+      return;
+    }
+    const cents = Math.round(dollars * 100);
+    if (cents > remainingRefundable) {
+      toast({ title: "Amount exceeds refundable balance", variant: "destructive" });
+      return;
+    }
+    setRefunding(true);
+    try {
+      const { data: res, error } = await supabase.functions.invoke("manage-invoices", {
+        body: { action: "refund_charge", charge_id: charge.id, amount_cents: cents },
+      });
+      if (error) throw error;
+      if (res?.error) throw new Error(res.error);
+      toast({ title: "Refund issued", description: `$${(cents / 100).toFixed(2)} refunded.` });
+      setRefundOpen(false);
+      refetch();
+    } catch (err: any) {
+      toast({ title: "Refund failed", description: err.message || "Unknown error", variant: "destructive" });
+    } finally {
+      setRefunding(false);
+    }
+  };
+
+  const statusLabel = isRefunded
+    ? "Refunded"
+    : isSucceeded
+    ? "Succeeded"
+    : isPending
+    ? "Pending"
+    : isFailed
+    ? "Failed"
+    : charge.status;
+
+  const statusColor = isRefunded
+    ? "bg-amber-100 text-amber-800"
+    : isSucceeded
+    ? "bg-emerald-100 text-emerald-800"
+    : isPending
+    ? "bg-blue-100 text-blue-800"
+    : "bg-red-100 text-red-800";
+
+  const paidWithLabel =
+    charge.payment_method_type === "card"
+      ? "Credit card"
+      : charge.payment_method_type === "us_bank_account" || charge.payment_method_type === "ach_debit"
+      ? "Bank payment (ACH)"
+      : charge.payment_method_type || "—";
+
+  const cardNumber = charge.card_last4
+    ? `•••• •••• •••• ${charge.card_last4} ${(charge.card_brand || "").charAt(0).toUpperCase() + (charge.card_brand || "").slice(1)}`
+    : "—";
+
+  const expiry =
+    charge.card_exp_month && charge.card_exp_year
+      ? `${String(charge.card_exp_month).padStart(2, "0")}/${String(charge.card_exp_year).slice(-2)}`
+      : "—";
+
+  return (
+    <div className="min-h-screen bg-background">
+      <div className="max-w-6xl mx-auto px-4 md:px-6 py-6">
+        {/* Top bar with blue accent */}
+        <div className="h-1 bg-primary rounded-t-lg -mb-0" />
+
+        <div className="flex flex-col lg:flex-row gap-6">
+          {/* Main content */}
+          <div className="flex-1 space-y-6">
+            {/* Header card */}
+            <Card className="rounded-t-none border-t-0">
+              <CardContent className="p-6">
+                <div className="flex items-start justify-between">
+                  <div className="flex items-center gap-3">
+                    <div className="h-10 w-10 rounded-lg bg-muted flex items-center justify-center">
+                      <FileText className="h-5 w-5 text-muted-foreground" />
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <Badge className={`${statusColor} border-0 gap-1`}>
+                          <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                          {statusLabel}
+                        </Badge>
+                      </div>
+                      <p className="text-4xl font-bold text-foreground mt-2">
+                        {formatCents(charge.amount)}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button variant="outline" size="sm" className="gap-1.5">
+                          <MoreHorizontal className="h-4 w-4" />
+                          More
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="end">
+                        {charge.receipt_url && (
+                          <DropdownMenuItem onClick={() => window.open(charge.receipt_url!, "_blank")}>
+                            <FileText className="h-4 w-4 mr-2" />
+                            Download PDF
+                          </DropdownMenuItem>
+                        )}
+                        <DropdownMenuItem
+                          disabled={remainingRefundable <= 0}
+                          onClick={openRefundDialog}
+                        >
+                          <RefreshCw className="h-4 w-4 mr-2" />
+                          Issue a Refund
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+
+                    <Button
+                      size="sm"
+                      className="bg-emerald-700 hover:bg-emerald-800 text-white"
+                      onClick={() => {
+                        if (charge.receipt_url) {
+                          window.open(charge.receipt_url, "_blank");
+                        } else {
+                          toast({ title: "No receipt available" });
+                        }
+                      }}
+                    >
+                      Send Receipt
+                    </Button>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+
+            {/* Customer info card */}
+            <Card>
+              <CardContent className="p-6">
+                <div className="flex items-start justify-between">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <p className="text-lg font-semibold text-foreground">
+                        {charge.customer_name || "Unknown Customer"}
+                      </p>
+                      {isSucceeded && (
+                        <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />
+                      )}
+                    </div>
+                    {charge.customer_address && (
+                      <p className="text-sm text-muted-foreground mt-1">
+                        {charge.customer_address}
+                      </p>
+                    )}
+                    <div className="mt-2 space-y-0.5">
+                      {charge.customer_phone && (
+                        <p className="text-sm text-foreground">{charge.customer_phone}</p>
+                      )}
+                      {charge.customer_email && (
+                        <a
+                          href={`mailto:${charge.customer_email}`}
+                          className="text-sm text-primary hover:underline"
+                        >
+                          {charge.customer_email}
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                  <Button variant="ghost" size="icon" className="h-8 w-8">
+                    <MoreHorizontal className="h-4 w-4" />
+                  </Button>
+                </div>
+              </CardContent>
+            </Card>
+
+            {/* Payment summary */}
+            <Card>
+              <CardContent className="p-6 space-y-3">
+                <h3 className="text-base font-semibold text-foreground">Payment summary</h3>
+                <Separator />
+                <div className="flex items-center justify-between py-1">
+                  <span className="text-sm text-muted-foreground">Payment amount</span>
+                  <span className="text-sm font-medium text-foreground">
+                    {formatCents(charge.amount)}
+                  </span>
+                </div>
+                <Separator />
+                <div className="flex items-center justify-between py-1">
+                  <span className="text-sm font-semibold text-foreground">Paid</span>
+                  <span className="text-sm font-bold text-foreground">
+                    {formatCents(charge.amount - charge.amount_refunded)}
+                  </span>
+                </div>
+              </CardContent>
+            </Card>
+
+            {/* Details */}
+            <Card>
+              <CardContent className="p-6">
+                <h3 className="text-xl font-bold text-foreground mb-4">Details</h3>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-x-8 gap-y-4">
+                  <div>
+                    <p className="text-sm text-muted-foreground">Transaction date</p>
+                    <p className="text-sm font-medium text-foreground mt-0.5">
+                      {format(new Date(charge.created * 1000), "MMM d, yyyy")}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-sm text-muted-foreground">Method</p>
+                    <p className="text-sm font-medium text-foreground mt-0.5">{paidWithLabel}</p>
+                  </div>
+                  <div>
+                    <p className="text-sm text-muted-foreground">Card number</p>
+                    <p className="text-sm font-medium text-foreground mt-0.5">{cardNumber}</p>
+                  </div>
+                  <div>
+                    <p className="text-sm text-muted-foreground">Expiry</p>
+                    <p className="text-sm font-medium text-foreground mt-0.5">{expiry}</p>
+                  </div>
+                  <div>
+                    <p className="text-sm text-muted-foreground">Name on card</p>
+                    <p className="text-sm font-medium text-foreground mt-0.5">
+                      {charge.card_name || charge.customer_name || "—"}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-sm text-muted-foreground">Billing address</p>
+                    <p className="text-sm font-medium text-foreground mt-0.5">
+                      {charge.billing_address || charge.customer_address || "—"}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-sm text-muted-foreground">Paid through</p>
+                    <p className="text-sm font-medium text-foreground mt-0.5">Client Online Payment</p>
+                  </div>
+                  <div>
+                    <p className="text-sm text-muted-foreground">Transaction number</p>
+                    <p className="text-sm font-mono text-foreground mt-0.5">{charge.id}</p>
+                  </div>
+                  <div>
+                    <p className="text-sm text-muted-foreground">Details</p>
+                    <p className="text-sm font-medium text-foreground mt-0.5">
+                      {charge.invoice_number
+                        ? `Payment applied to Invoice #${charge.invoice_number}`
+                        : charge.description || "Payment"}
+                    </p>
+                  </div>
+                  {charge.invoice_id && (
+                    <div>
+                      <p className="text-sm text-muted-foreground">Applied to</p>
+                      <button
+                        onClick={() => navigate(`/invoices/${charge.invoice_id}`)}
+                        className="text-sm text-primary hover:underline mt-0.5"
+                      >
+                        Invoice #{charge.invoice_number || charge.invoice_id?.replace("in_", "").slice(0, 6)}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+
+          {/* Timeline sidebar */}
+          <div className="w-full lg:w-64 shrink-0">
+            <h3 className="text-xl font-bold text-foreground mb-4">Timeline</h3>
+            <div className="space-y-4">
+              {/* Collected */}
+              <div className="flex items-start gap-3">
+                <div className={`h-6 w-6 rounded-full flex items-center justify-center shrink-0 ${
+                  isSucceeded ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"
+                }`}>
+                  {isSucceeded && <CheckCircle2 className="h-4 w-4" />}
+                </div>
+                <div>
+                  <p className="text-sm font-medium text-foreground">Collected</p>
+                  {isSucceeded && (
+                    <p className="text-xs text-muted-foreground">
+                      {format(new Date(charge.created * 1000), "MMM d, yyyy, h:mm a")}
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* On the way */}
+              <div className="flex items-start gap-3">
+                <div className="h-6 w-6 rounded-full bg-muted shrink-0" />
+                <p className="text-sm text-muted-foreground">On the way</p>
+              </div>
+
+              {/* Deposited */}
+              <div className="flex items-start gap-3">
+                <div className="h-6 w-6 rounded-full bg-muted shrink-0" />
+                <p className="text-sm text-muted-foreground">Deposited</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <Dialog open={refundOpen} onOpenChange={setRefundOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Issue a Refund</DialogTitle>
+            <DialogDescription>
+              Refunds are processed through Stripe. Remaining refundable balance:{" "}
+              <span className="font-semibold text-foreground">{formatCents(remainingRefundable)}</span>
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 py-2">
+            <Label htmlFor="refund-amount">Amount ($)</Label>
+            <Input
+              id="refund-amount"
+              value={refundAmount}
+              onChange={(e) => setRefundAmount(e.target.value)}
+              placeholder="0.00"
+              inputMode="decimal"
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRefundOpen(false)} disabled={refunding}>Cancel</Button>
+            <Button onClick={submitRefund} disabled={refunding}>
+              {refunding ? "Refunding…" : "Confirm Refund"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

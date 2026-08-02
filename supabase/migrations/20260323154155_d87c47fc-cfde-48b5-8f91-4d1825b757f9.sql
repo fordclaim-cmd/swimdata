@@ -1,0 +1,1 @@
+ALTER TABLE public.locations ADD COLUMN monthly_service_client boolean NOT NULL DEFAULT true;

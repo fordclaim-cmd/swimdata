@@ -1,0 +1,1081 @@
+import { useEffect, useMemo, useState } from "react";
+import { useParams, useSearchParams, Link } from "react-router-dom";
+import { Loader2, FileText, Calendar, Inbox, Wallet, Phone, LogOut, ThumbsUp, Plus, ArrowLeft, FileCheck, Printer, CreditCard, Landmark, Trash2, Lock, ShieldCheck, Clock, MapPin, Copy } from "lucide-react";
+import { loadStripe, Stripe } from "@stripe/stripe-js";
+import { Elements, PaymentElement, useStripe, useElements } from "@stripe/react-stripe-js";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Label } from "@/components/ui/label";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { toast } from "@/hooks/use-toast";
+
+const FN_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/client-portal`;
+const ANON = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
+
+async function call(token: string, action: string, extra: Record<string, unknown> = {}) {
+  const r = await fetch(FN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", apikey: ANON, Authorization: `Bearer ${ANON}` },
+    body: JSON.stringify({ token, action, ...extra }),
+  });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || "Request failed");
+  return j;
+}
+
+type Tab = "invoices" | "quotes" | "appointments" | "requests" | "wallet" | "contact" | "refer";
+
+export default function ClientPortal() {
+  const { token = "" } = useParams();
+  const [params, setParams] = useSearchParams();
+  const [bootstrap, setBootstrap] = useState<any>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loggedOut, setLoggedOut] = useState(false);
+  const initialInvoice = params.get("invoice");
+  const initialQuote = params.get("quote");
+  const [activeTab, setActiveTab] = useState<Tab>(initialQuote ? "quotes" : "invoices");
+  const [openInvoiceId, setOpenInvoiceId] = useState<string | null>(initialInvoice);
+  const [openQuoteId, setOpenQuoteId] = useState<string | null>(initialQuote);
+  const stripePromise = useMemo(() => {
+    if (!bootstrap?.stripe_publishable_key) return null;
+    return loadStripe(bootstrap.stripe_publishable_key);
+  }, [bootstrap?.stripe_publishable_key]);
+
+  useEffect(() => {
+    if (!token) return;
+    call(token, "bootstrap").then(setBootstrap).catch((e) => setError(e.message));
+  }, [token]);
+
+  if (loggedOut) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center p-6 text-center">
+        <h1 className="text-xl font-bold mb-2">You're signed out</h1>
+        <p className="text-sm text-muted-foreground">You can close this tab. Use the link in your email anytime to come back.</p>
+      </div>
+    );
+  }
+  if (error) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center p-6 text-center">
+        <h1 className="text-xl font-bold mb-2">Link unavailable</h1>
+        <p className="text-sm text-muted-foreground">{error}</p>
+      </div>
+    );
+  }
+  if (!bootstrap) {
+    return <div className="min-h-screen flex items-center justify-center"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div>;
+  }
+
+  const { customer, company } = bootstrap;
+  const nav: Array<{ key: Tab; label: string; icon: any }> = [
+    { key: "requests", label: "Requests", icon: Inbox },
+    { key: "quotes", label: "Quotes", icon: FileCheck },
+    { key: "appointments", label: "Appointments", icon: Calendar },
+    { key: "invoices", label: "Invoices", icon: FileText },
+    { key: "wallet", label: "Wallet", icon: Wallet },
+    { key: "contact", label: "Contact Us", icon: Phone },
+  ];
+
+  const switchTab = (t: Tab) => {
+    setActiveTab(t);
+    setOpenInvoiceId(null);
+    setOpenQuoteId(null);
+    if (params.get("invoice") || params.get("quote")) {
+      params.delete("invoice");
+      params.delete("quote");
+      setParams(params, { replace: true });
+    }
+  };
+
+  return (
+    <div className="min-h-screen flex bg-muted/30">
+      {/* Sidebar */}
+      <aside className="hidden md:flex w-60 shrink-0 flex-col border-r bg-background">
+        <div className="p-5 border-b">
+          <div className="text-sm font-bold text-foreground">{company?.company_name || "Client Portal"}</div>
+          <div className="text-xs text-muted-foreground mt-0.5">{customer?.business_name || customer?.name}</div>
+        </div>
+        <div className="p-3">
+          <Button onClick={() => switchTab("requests")} className="w-full gap-2 bg-emerald-600 hover:bg-emerald-700 text-white">
+            <Plus className="h-4 w-4" /> New Request
+          </Button>
+        </div>
+        <nav className="flex-1 px-2 space-y-0.5">
+          {nav.map((n) => (
+            <button
+              key={n.key}
+              onClick={() => switchTab(n.key)}
+              className={`w-full flex items-center gap-3 px-3 py-2 rounded-md text-sm transition ${
+                activeTab === n.key ? "bg-muted text-foreground font-semibold" : "text-muted-foreground hover:bg-muted/60"
+              }`}
+            >
+              <n.icon className="h-4 w-4" strokeWidth={2.25} />
+              {n.label}
+            </button>
+          ))}
+        </nav>
+        <div className="p-2 border-t space-y-0.5">
+          <button
+            onClick={() => setLoggedOut(true)}
+            className="w-full flex items-center gap-3 px-3 py-2 rounded-md text-sm text-muted-foreground hover:bg-muted/60"
+          >
+            <LogOut className="h-4 w-4" /> Log Out
+          </button>
+          <button
+            onClick={() => switchTab("refer")}
+            className="w-full flex items-center gap-3 px-3 py-2 rounded-md text-sm text-emerald-700 font-semibold hover:bg-emerald-50"
+          >
+            <ThumbsUp className="h-4 w-4" /> Refer a Friend
+          </button>
+        </div>
+      </aside>
+
+      {/* Mobile top bar */}
+      <div className="md:hidden fixed top-0 inset-x-0 z-20 bg-background border-b">
+        <div className="flex items-center gap-2 overflow-x-auto px-2 py-2 text-xs">
+          {nav.map((n) => (
+            <button
+              key={n.key}
+              onClick={() => switchTab(n.key)}
+              className={`px-3 py-1.5 rounded-full whitespace-nowrap ${activeTab === n.key ? "bg-foreground text-background" : "bg-muted text-foreground"}`}
+            >
+              {n.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <main className="flex-1 min-w-0 p-4 md:p-8 pt-16 md:pt-8">
+        {activeTab === "invoices" && (
+          openInvoiceId ? (
+            <InvoiceView token={token} invoiceId={openInvoiceId} onBack={() => setOpenInvoiceId(null)} company={company} stripePromise={stripePromise} />
+          ) : (
+            <InvoicesList token={token} onOpen={setOpenInvoiceId} />
+          )
+        )}
+        {activeTab === "quotes" && (
+          openQuoteId ? (
+            <QuoteView token={token} quoteId={openQuoteId} onBack={() => setOpenQuoteId(null)} company={company} stripePromise={stripePromise} />
+          ) : (
+            <QuotesList token={token} onOpen={setOpenQuoteId} />
+          )
+        )}
+        {activeTab === "appointments" && <Appointments token={token} />}
+        {activeTab === "requests" && <Requests token={token} />}
+        {activeTab === "wallet" && <WalletView token={token} company={company} stripePromise={stripePromise} />}
+        {activeTab === "contact" && <Contact company={company} />}
+        {activeTab === "refer" && <ReferFriend token={token} company={company} />}
+      </main>
+    </div>
+  );
+}
+
+function money(cents: number | null | undefined, currency = "usd") {
+  return new Intl.NumberFormat("en-US", { style: "currency", currency: (currency || "usd").toUpperCase() }).format((cents || 0) / 100);
+}
+
+function pctLabel(pct: number) {
+  return Number(pct ?? 0).toFixed(2).replace(/\.?0+$/, "");
+}
+
+function InvoicesList({ token, onOpen }: { token: string; onOpen: (id: string) => void }) {
+  const [items, setItems] = useState<any[] | null>(null);
+  const [customer, setCustomer] = useState<any>(null);
+  useEffect(() => {
+    call(token, "list_invoices").then((r) => setItems(r.invoices));
+    call(token, "bootstrap").then((b) => setCustomer(b.customer)).catch(() => {});
+  }, [token]);
+  if (!items) return <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />;
+
+  const now = Date.now();
+  const classify = (inv: any) => {
+    const remaining = (inv.amount_due || 0) - (inv.amount_paid || 0);
+    const paid = inv.status === "paid" || remaining <= 0;
+    if (paid) return "paid";
+    if (inv.due_date && new Date(inv.due_date).getTime() < now) return "past_due";
+    return "open";
+  };
+  const groups: Record<string, any[]> = { past_due: [], open: [], paid: [] };
+  items.forEach((inv) => groups[classify(inv)].push(inv));
+
+  const addr = customer
+    ? [customer.address, [customer.city, customer.state].filter(Boolean).join(", "), customer.zip].filter(Boolean).join(" · ")
+    : null;
+  const addrLine1 = customer?.address || "";
+  const addrLine2 = [customer?.city && `${customer.city},`, customer?.state, customer?.zip].filter(Boolean).join(" ");
+
+  const Card = ({ inv }: { inv: any }) => (
+    <button
+      onClick={() => onOpen(inv.id)}
+      className="w-full text-left bg-card border rounded-xl p-5 hover:border-foreground/30 transition"
+    >
+      <div className="flex items-start justify-between gap-4">
+        <h3 className="text-lg font-bold">{inv.description || "For Services Rendered"}</h3>
+        <div className="text-sm text-muted-foreground">#{inv.invoice_number || inv.id.slice(0, 4).toUpperCase()}</div>
+      </div>
+      <div className="mt-3 space-y-2 text-sm text-muted-foreground">
+        <div className="flex items-center gap-2">
+          <Calendar className="h-4 w-4" strokeWidth={2.25} />
+          <span>
+            Sent {inv.issued_at ? new Date(inv.issued_at).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" }) : new Date(inv.created_at).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" })}
+            {inv.due_date && (
+              <>
+                {" | "}Due {new Date(inv.due_date).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" })}
+              </>
+            )}
+          </span>
+        </div>
+        {addrLine1 && (
+          <div className="flex items-start gap-2">
+            <MapPin className="h-4 w-4 mt-0.5" strokeWidth={2.25} />
+            <div className="leading-tight">
+              <div>{addrLine1}</div>
+              {addrLine2 && <div>{addrLine2}</div>}
+            </div>
+          </div>
+        )}
+      </div>
+      <div className="mt-4 pt-3 border-t flex items-end justify-end">
+        <div className="text-right">
+          <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Total</div>
+          <div className="text-xl font-bold">{money(inv.amount_due, inv.currency)}</div>
+        </div>
+      </div>
+    </button>
+  );
+
+  return (
+    <div className="max-w-3xl mx-auto">
+      <h1 className="text-3xl font-bold mb-6">Your invoices</h1>
+      {items.length === 0 && <p className="text-sm text-muted-foreground">No invoices yet.</p>}
+
+      {groups.past_due.length > 0 && (
+        <section className="mb-8">
+          <h2 className="text-lg font-bold text-red-600 mb-3">Past due</h2>
+          <div className="space-y-3">{groups.past_due.map((inv) => <Card key={inv.id} inv={inv} />)}</div>
+        </section>
+      )}
+      {groups.open.length > 0 && (
+        <section className="mb-8">
+          <h2 className="text-lg font-bold text-amber-600 mb-3">Open</h2>
+          <div className="space-y-3">{groups.open.map((inv) => <Card key={inv.id} inv={inv} />)}</div>
+        </section>
+      )}
+      {groups.paid.length > 0 && (
+        <section className="mb-8">
+          <h2 className="text-lg font-bold text-emerald-600 mb-3">Paid</h2>
+          <div className="space-y-3">{groups.paid.map((inv) => <Card key={inv.id} inv={inv} />)}</div>
+        </section>
+      )}
+    </div>
+  );
+}
+
+function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { token: string; invoiceId: string; onBack: () => void; company: any; stripePromise: Promise<Stripe | null> | null }) {
+  const [data, setData] = useState<any>(null);
+  const [clientSecret, setClientSecret] = useState<string | null>(null);
+  const [savedMethod, setSavedMethod] = useState(false);
+  const [intentId, setIntentId] = useState<string | null>(null);
+  const [creatingIntent, setCreatingIntent] = useState(false);
+  const [payMethod, setPayMethod] = useState<"us_bank_account" | "card">("us_bank_account");
+  const [surchargeCents, setSurchargeCents] = useState(0);
+  const [surchargePct, setSurchargePct] = useState(3);
+  const [totalCents, setTotalCents] = useState(0);
+
+  useEffect(() => { call(token, "get_invoice", { invoice_id: invoiceId }).then(setData); }, [token, invoiceId]);
+
+  const ensureIntent = async () => {
+    if (creatingIntent) return;
+    setCreatingIntent(true);
+    setClientSecret(null);
+    try {
+      const r = await call(token, "create_payment_intent", {
+        invoice_id: invoiceId,
+        save_method: savedMethod,
+        payment_method_type: payMethod,
+      });
+      setClientSecret(r.client_secret);
+      setIntentId(r.payment_intent_id);
+      setSurchargeCents(r.surcharge_cents || 0);
+      setSurchargePct(r.surcharge_pct ?? 3);
+      setTotalCents(r.total_amount_cents || 0);
+    } catch (e: any) {
+      toast({ title: "Error", description: e.message, variant: "destructive" });
+    } finally {
+      setCreatingIntent(false);
+    }
+  };
+  useEffect(() => { if (data) ensureIntent(); /* eslint-disable-next-line */ }, [data, payMethod]);
+
+  if (!data) return <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />;
+  const inv = data.invoice;
+  const cust = data.customer || {};
+  const remaining = Math.max(0, (inv.amount_due || 0) - (inv.amount_paid || 0));
+  const paid = data.computed?.is_paid ?? (inv.status === "paid" || remaining <= 0);
+  const pastDue = data.computed?.is_past_due ?? false;
+  const statusLabel = paid ? "Paid" : pastDue ? "Past Due" : "Open";
+  const statusClass = paid
+    ? "bg-emerald-100 text-emerald-700"
+    : pastDue
+    ? "bg-red-100 text-red-700"
+    : "bg-amber-100 text-amber-700";
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-[1fr_380px] gap-6 max-w-6xl">
+      <div>
+        <div className="flex items-center justify-between mb-3">
+          <button onClick={onBack} className="text-sm inline-flex items-center gap-1 text-muted-foreground hover:text-foreground">
+            <ArrowLeft className="h-4 w-4" /> Back
+          </button>
+          <Button variant="outline" size="sm" onClick={() => window.print()} className="gap-2">
+            <Printer className="h-4 w-4" /> Download PDF
+          </Button>
+        </div>
+        <div className="bg-card border rounded-xl p-6">
+          <div className="flex items-start justify-between mb-4">
+            <div>
+              <div className="text-xs text-muted-foreground">Invoice #{inv.invoice_number || inv.id.slice(0,8)}</div>
+              <h1 className="text-xl font-bold mt-1">For Services Rendered</h1>
+            </div>
+            <span className={`text-xs px-2 py-0.5 rounded-full font-medium inline-flex items-center gap-1 ${statusClass}`}>
+              {pastDue && !paid && <span className="h-1.5 w-1.5 rounded-full bg-red-500" />}
+              {statusLabel}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-4 text-sm border-b pb-4">
+            <div className="space-y-0.5">
+              <div className="font-semibold">{cust.business_name || cust.name}</div>
+              {cust.address && <div className="text-muted-foreground text-xs">{[cust.address, cust.city, cust.state, cust.zip].filter(Boolean).join(", ")}</div>}
+              {cust.phone && <div className="text-muted-foreground text-xs">{cust.phone}</div>}
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-sm">
+              <div><div className="text-muted-foreground text-xs">Issued</div><div>{inv.issued_at ? new Date(inv.issued_at).toLocaleDateString() : "—"}</div></div>
+              <div><div className="text-muted-foreground text-xs">Due</div><div>{inv.due_date ? new Date(inv.due_date).toLocaleDateString() : "—"}</div></div>
+            </div>
+          </div>
+          <div className="hidden">
+            <div><div className="text-muted-foreground text-xs">Issued</div><div>{inv.issued_at ? new Date(inv.issued_at).toLocaleDateString() : "—"}</div></div>
+            <div><div className="text-muted-foreground text-xs">Due</div><div>{inv.due_date ? new Date(inv.due_date).toLocaleDateString() : "—"}</div></div>
+          </div>
+          <table className="w-full mt-4 text-sm">
+            <thead><tr className="text-xs text-muted-foreground border-b"><th className="text-left py-2">Product / Service</th><th className="text-right">Qty.</th><th className="text-right">Unit Price</th><th className="text-right">Total</th></tr></thead>
+            <tbody>
+              {(inv.invoice_line_items || []).map((li: any) => (
+                <tr key={li.id} className="border-b last:border-none align-top">
+                  <td className="py-3"><div className="font-semibold">{li.description}</div></td>
+                  <td className="text-right">{li.quantity}</td>
+                  <td className="text-right">{money(li.unit_amount, inv.currency)}</td>
+                  <td className="text-right">{money(li.amount, inv.currency)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="flex justify-end mt-4 pt-3 border-t">
+            <div className="w-64 space-y-1 text-sm">
+              <div className="flex justify-between"><span className="text-muted-foreground">Subtotal</span><span>{money(inv.amount_due, inv.currency)}</span></div>
+              <div className="flex justify-between font-bold text-base"><span>Total</span><span>{money(inv.amount_due, inv.currency)}</span></div>
+            </div>
+          </div>
+          {inv.notes && (
+            <div className="mt-6 pt-4 border-t text-sm whitespace-pre-wrap text-muted-foreground">{inv.notes}</div>
+          )}
+        </div>
+      </div>
+
+      <aside className="bg-card border rounded-xl p-5 h-fit lg:sticky lg:top-6">
+        <div className="text-xs text-muted-foreground">Total</div>
+        <div className="text-3xl font-bold">
+          {money(totalCents || remaining, inv.currency)}
+        </div>
+        {surchargeCents > 0 && (
+          <div className="text-xs text-amber-700 mb-3">includes {pctLabel(surchargePct)}% card fee</div>
+        )}
+        {!surchargeCents && <div className="mb-4" />}
+        {paid ? (
+          <p className="text-emerald-600 font-semibold">This invoice has been paid. Thank you!</p>
+        ) : !stripePromise ? (
+          <p className="text-sm text-muted-foreground">Online payments are not configured yet.</p>
+        ) : (
+          <>
+            {/* Payment method picker — ACH default to avoid the card surcharge */}
+            <div className="grid grid-cols-2 gap-2 mb-3">
+              <button
+                type="button"
+                onClick={() => setPayMethod("us_bank_account")}
+                className={`text-left rounded-lg border px-3 py-2 text-xs transition ${payMethod === "us_bank_account" ? "border-emerald-500 bg-emerald-50" : "border-border hover:border-foreground/30"}`}
+              >
+                <div className="font-semibold">Bank (ACH)</div>
+                <div className="text-emerald-700 font-medium">No fee</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setPayMethod("card")}
+                className={`text-left rounded-lg border px-3 py-2 text-xs transition ${payMethod === "card" ? "border-amber-500 bg-amber-50" : "border-border hover:border-foreground/30"}`}
+              >
+                <div className="font-semibold">Credit/Debit Card</div>
+                <div className="text-amber-700 font-medium">+{pctLabel(surchargePct)}% fee</div>
+              </button>
+            </div>
+
+            {surchargeCents > 0 && (
+              <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs space-y-0.5">
+                <div className="flex justify-between"><span>Invoice</span><span>{money(remaining, inv.currency)}</span></div>
+                <div className="flex justify-between"><span>{pctLabel(surchargePct)}% Card Fee</span><span>{money(surchargeCents, inv.currency)}</span></div>
+                <div className="flex justify-between font-semibold border-t border-amber-200 pt-0.5 mt-0.5"><span>Total</span><span>{money(totalCents, inv.currency)}</span></div>
+              </div>
+            )}
+
+            {!clientSecret ? (
+              <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" /> Preparing secure payment…
+              </div>
+            ) : (
+              <Elements stripe={stripePromise} options={{ clientSecret, appearance: { theme: "stripe" } }}>
+                <PayForm clientSecret={clientSecret} amountLabel={money(totalCents || remaining, inv.currency)} token={token} intentId={intentId!}
+                         savedMethod={savedMethod} onToggleSave={(v) => setSavedMethod(v)} company={company}
+                         billingAddress={cust.address ? { line1: cust.address, city: cust.city, state: cust.state, zip: cust.zip } : null} />
+              </Elements>
+            )}
+          </>
+        )}
+      </aside>
+    </div>
+  );
+}
+
+function PayForm({ clientSecret, amountLabel, token, intentId, savedMethod, onToggleSave, company, billingAddress, action = "confirm_payment", onPaid }:
+  { clientSecret: string; amountLabel: string; token: string; intentId: string; savedMethod: boolean; onToggleSave: (v: boolean) => void; company: any; billingAddress?: any; action?: string; onPaid?: () => void }) {
+  const stripe = useStripe();
+  const elements = useElements();
+  const [submitting, setSubmitting] = useState(false);
+  const [done, setDone] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!stripe || !elements) return;
+    setSubmitting(true);
+    const { error, paymentIntent } = await stripe.confirmPayment({
+      elements,
+      redirect: "if_required",
+      confirmParams: {},
+    });
+    if (error) {
+      toast({ title: "Payment failed", description: error.message, variant: "destructive" });
+      setSubmitting(false);
+      return;
+    }
+    if (paymentIntent?.status === "succeeded") {
+      try { await call(token, action, { payment_intent_id: intentId }); } catch {}
+      setDone(true);
+      onPaid?.();
+    }
+    setSubmitting(false);
+  };
+
+  if (done) {
+    return <div className="text-emerald-700 font-semibold">Payment received — thank you!</div>;
+  }
+
+  return (
+    <form onSubmit={submit} className="space-y-4" key={clientSecret}>
+      <PaymentElement options={{ layout: "tabs" }} />
+      <label className="flex items-center gap-2 text-sm">
+        <Checkbox checked={savedMethod} onCheckedChange={(v) => onToggleSave(!!v)} />
+        Save payment method for future services
+      </label>
+      {billingAddress && (
+        <div className="text-xs">
+          <div className="font-semibold mb-1">Billing address</div>
+          <div className="text-muted-foreground">{billingAddress.line1}</div>
+          {(billingAddress.city || billingAddress.state || billingAddress.zip) && (
+            <div className="text-muted-foreground">{[billingAddress.city, billingAddress.state, billingAddress.zip].filter(Boolean).join(", ")}</div>
+          )}
+        </div>
+      )}
+      <Button type="submit" disabled={!stripe || submitting} className="w-full bg-emerald-600 hover:bg-emerald-700 text-white">
+        {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : `Pay ${amountLabel}`}
+      </Button>
+      <p className="text-[10px] text-muted-foreground text-center">
+        Payments are secure and encrypted. By clicking Pay, you allow {company?.company_name || "us"} to charge your payment method.
+      </p>
+    </form>
+  );
+}
+
+function QuotesList({ token, onOpen }: { token: string; onOpen: (id: string) => void }) {
+  const [items, setItems] = useState<any[] | null>(null);
+  useEffect(() => { call(token, "list_quotes").then((r) => setItems(r.quotes)); }, [token]);
+  if (!items) return <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />;
+
+  const classify = (q: any): "approved" | "awaiting" | "converted" | "archived" => {
+    const s = (q.status || "").toLowerCase();
+    if (s === "approved") return "approved";
+    if (s === "converted" || s === "accepted") return "converted";
+    if (s === "archived" || s === "rejected" || s === "expired") return "archived";
+    return "awaiting";
+  };
+  const groups: Record<string, any[]> = { approved: [], awaiting: [], converted: [], archived: [] };
+  items.forEach((q) => groups[classify(q)].push(q));
+
+  const fmtDate = (d: string) =>
+    new Date(d).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
+
+  const sectionTitles: Record<string, { label: string; color: string }> = {
+    approved: { label: "Approved", color: "text-emerald-600" },
+    awaiting: { label: "Awaiting Response", color: "text-amber-600" },
+    converted: { label: "Converted", color: "text-blue-600" },
+    archived: { label: "Archived", color: "text-muted-foreground" },
+  };
+
+  const Card = ({ q }: { q: any }) => {
+    const num = q.id.slice(0, 8).toUpperCase();
+    const loc = q.location;
+    return (
+      <button
+        onClick={() => onOpen(q.id)}
+        className="w-full text-left bg-card border rounded-lg p-5 hover:border-foreground/30 transition"
+      >
+        <div className="flex items-start justify-between gap-4">
+          <div className="flex-1 min-w-0">
+            <div className="font-bold text-lg">Quote #{num}</div>
+            <div className="mt-3 space-y-2 text-sm">
+              <div className="flex items-center gap-2 text-muted-foreground">
+                <Calendar className="h-4 w-4" />
+                <span>Sent {fmtDate(q.sent_at || q.created_at)}</span>
+              </div>
+              {loc?.address && (
+                <div className="flex items-start gap-2 text-muted-foreground">
+                  <MapPin className="h-4 w-4 mt-0.5" />
+                  <div>
+                    <div>{loc.address}</div>
+                    {(loc.city || loc.state || loc.zip) && (
+                      <div>{[loc.city, loc.state].filter(Boolean).join(", ")} {loc.zip || ""}</div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="text-right shrink-0">
+            <div className="text-xs text-muted-foreground uppercase tracking-wide">Total</div>
+            <div className="font-bold text-lg">{money(q.amount_total)}</div>
+          </div>
+        </div>
+      </button>
+    );
+  };
+
+  return (
+    <div className="max-w-3xl">
+      <h1 className="text-2xl font-bold mb-6">Your quotes</h1>
+      {items.length === 0 && <p className="text-sm text-muted-foreground">No quotes yet.</p>}
+      <div className="space-y-8">
+        {(["approved", "awaiting", "converted", "archived"] as const).map((key) =>
+          groups[key].length === 0 ? null : (
+            <section key={key}>
+              <h2 className={`text-lg font-bold mb-3 ${sectionTitles[key].color}`}>
+                {sectionTitles[key].label}
+              </h2>
+              <div className="space-y-3">
+                {groups[key].map((q) => <Card key={q.id} q={q} />)}
+              </div>
+            </section>
+          )
+        )}
+      </div>
+    </div>
+  );
+}
+
+function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: string; quoteId: string; onBack: () => void; company: any; stripePromise: Promise<Stripe | null> | null }) {
+  const [data, setData] = useState<any>(null);
+  const [clientSecret, setClientSecret] = useState<string | null>(null);
+  const [intentId, setIntentId] = useState<string | null>(null);
+  const [savedMethod, setSavedMethod] = useState(false);
+  const [creating, setCreating] = useState(false);
+
+  const load = () => call(token, "get_quote", { quote_id: quoteId }).then(setData);
+  useEffect(() => { load(); /* eslint-disable-next-line */ }, [token, quoteId]);
+
+  useEffect(() => {
+    if (!data) return;
+    if (data.deposit?.remaining_cents > 0 && !clientSecret && !creating) {
+      setCreating(true);
+      call(token, "create_deposit_payment_intent", { quote_id: quoteId, save_method: savedMethod })
+        .then((r) => { setClientSecret(r.client_secret); setIntentId(r.payment_intent_id); })
+        .catch((e) => toast({ title: "Error", description: e.message, variant: "destructive" }))
+        .finally(() => setCreating(false));
+    }
+  }, [data]); // eslint-disable-line
+
+  if (!data) return <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />;
+  const q = data.quote;
+  const cust = data.customer || {};
+  const dep = data.deposit || { required_cents: 0, paid_cents: 0, remaining_cents: 0 };
+  const needsDeposit = dep.required_cents > 0;
+  const depositDone = needsDeposit && dep.remaining_cents <= 0;
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-[1fr_380px] gap-6 max-w-6xl">
+      <div>
+        <div className="flex items-center justify-between mb-3">
+          <button onClick={onBack} className="text-sm inline-flex items-center gap-1 text-muted-foreground hover:text-foreground">
+            <ArrowLeft className="h-4 w-4" /> Back
+          </button>
+          <Button variant="outline" size="sm" onClick={() => window.print()} className="gap-2">
+            <Printer className="h-4 w-4" /> Download PDF
+          </Button>
+        </div>
+        <div className="bg-card border rounded-xl p-6">
+          <div className="flex items-start justify-between mb-4">
+            <div>
+              <div className="text-xs text-muted-foreground">Quote #{q.id.slice(0, 8).toUpperCase()}</div>
+              <h1 className="text-xl font-bold mt-1">{q.subject || "Quote"}</h1>
+            </div>
+            <span className="text-xs px-2 py-0.5 rounded-full bg-muted text-foreground capitalize">{q.status}</span>
+          </div>
+          <div className="grid grid-cols-2 gap-4 text-sm border-b pb-4">
+            <div className="space-y-0.5">
+              <div className="font-semibold">{cust.business_name || cust.name}</div>
+              {cust.address && <div className="text-muted-foreground text-xs">{[cust.address, cust.city, cust.state, cust.zip].filter(Boolean).join(", ")}</div>}
+              {cust.phone && <div className="text-muted-foreground text-xs">{cust.phone}</div>}
+            </div>
+            <div>
+              <div className="text-muted-foreground text-xs">Valid Until</div>
+              <div>{q.valid_until ? new Date(q.valid_until).toLocaleDateString() : "—"}</div>
+            </div>
+          </div>
+          <table className="w-full mt-4 text-sm">
+            <thead><tr className="text-xs text-muted-foreground border-b"><th className="text-left py-2">Product / Service</th><th className="text-right">Qty.</th><th className="text-right">Unit Price</th><th className="text-right">Total</th></tr></thead>
+            <tbody>
+              {(q.quote_line_items || []).map((li: any) => (
+                <tr key={li.id} className="border-b last:border-none align-top">
+                  <td className="py-3"><div className="font-semibold">{li.description}</div></td>
+                  <td className="text-right">{li.quantity}</td>
+                  <td className="text-right">{money(li.unit_amount)}</td>
+                  <td className="text-right">{money(li.amount)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="flex justify-end mt-4 pt-3 border-t">
+            <div className="w-64 space-y-1 text-sm">
+              <div className="flex justify-between"><span className="text-muted-foreground">Total</span><span className="font-bold">{money(q.amount_total)}</span></div>
+              {needsDeposit && (
+                <>
+                  <div className="flex justify-between"><span className="text-muted-foreground">Required Deposit</span><span>{money(dep.required_cents)}</span></div>
+                  {dep.paid_cents > 0 && (
+                    <div className="flex justify-between text-emerald-700"><span>Deposit Paid</span><span>{money(dep.paid_cents)}</span></div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+          {q.notes && <div className="mt-6 pt-4 border-t text-sm whitespace-pre-wrap text-muted-foreground">{q.notes}</div>}
+        </div>
+      </div>
+
+      <aside className="bg-card border rounded-xl p-5 h-fit lg:sticky lg:top-6">
+        {!needsDeposit ? (
+          <>
+            <div className="text-xs text-muted-foreground">Quote total</div>
+            <div className="text-3xl font-bold mb-3">{money(q.amount_total)}</div>
+            <p className="text-sm text-muted-foreground">No deposit required. We'll be in touch to schedule the work.</p>
+          </>
+        ) : (
+          <>
+            <div className="text-xs text-muted-foreground">Deposit due</div>
+            <div className="text-3xl font-bold mb-4">{money(dep.remaining_cents)}</div>
+            {depositDone ? (
+              <p className="text-emerald-700 font-semibold">Deposit received — thank you!</p>
+            ) : !clientSecret ? (
+              <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" /> Preparing secure payment…
+              </div>
+            ) : !stripePromise ? (
+              <p className="text-sm text-muted-foreground">Online payments are not configured yet.</p>
+            ) : (
+              <Elements stripe={stripePromise} options={{ clientSecret, appearance: { theme: "stripe" } }}>
+                <PayForm
+                  clientSecret={clientSecret}
+                  amountLabel={money(dep.remaining_cents)}
+                  token={token}
+                  intentId={intentId!}
+                  savedMethod={savedMethod}
+                  onToggleSave={setSavedMethod}
+                  company={company}
+                  billingAddress={cust.address ? { line1: cust.address, city: cust.city, state: cust.state, zip: cust.zip } : null}
+                  action="confirm_deposit_payment"
+                  onPaid={load}
+                />
+              </Elements>
+            )}
+          </>
+        )}
+      </aside>
+    </div>
+  );
+}
+
+function Appointments({ token }: { token: string }) {
+  const [items, setItems] = useState<any[] | null>(null);
+  useEffect(() => { call(token, "list_appointments").then((r) => setItems(r.appointments)); }, [token]);
+  if (!items) return <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />;
+
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const upcoming: any[] = [];
+  const past: any[] = [];
+  items.forEach((v) => {
+    const d = v.scheduled_date ? new Date(v.scheduled_date) : null;
+    if (d && d.getTime() >= today.getTime()) upcoming.push(v);
+    else past.push(v);
+  });
+  upcoming.sort((a, b) => new Date(a.scheduled_date).getTime() - new Date(b.scheduled_date).getTime());
+  past.sort((a, b) => new Date(b.scheduled_date).getTime() - new Date(a.scheduled_date).getTime());
+
+  const fmtDate = (d: string | null) => d
+    ? new Date(d).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "2-digit", year: "numeric" })
+    : "TBD";
+
+  const Card = ({ v }: { v: any }) => {
+    const loc = v.location || {};
+    const line2 = [loc.city && `${loc.city},`, loc.state, loc.zip].filter(Boolean).join(" ");
+    return (
+      <div className="bg-card border rounded-xl p-5">
+        <div className="flex items-start justify-between gap-4">
+          <h3 className="text-lg font-bold">{fmtDate(v.scheduled_date)}{v.scheduled_time ? ` · ${v.scheduled_time}` : ""}</h3>
+          {v.visit_type && <span className="text-xs px-2 py-0.5 rounded-full bg-muted text-foreground capitalize">{v.visit_type}</span>}
+        </div>
+        {(loc.address || loc.name) && (
+          <div className="mt-3 flex items-start gap-2 text-sm text-muted-foreground">
+            <MapPin className="h-4 w-4 mt-0.5" strokeWidth={2.25} />
+            <div className="leading-tight">
+              {loc.address && <div>{loc.address}</div>}
+              {line2 && <div>{line2}</div>}
+              {!loc.address && loc.name && <div>{loc.name}</div>}
+            </div>
+          </div>
+        )}
+        {v.notes && <p className="text-sm mt-3 text-muted-foreground whitespace-pre-wrap">{v.notes}</p>}
+      </div>
+    );
+  };
+
+  return (
+    <div className="max-w-3xl mx-auto">
+      <h1 className="text-3xl font-bold mb-6">Your appointments</h1>
+      {items.length === 0 && <p className="text-sm text-muted-foreground">No appointments scheduled.</p>}
+
+      {upcoming.length > 0 && (
+        <section className="mb-8">
+          <h2 className="text-lg font-bold text-foreground mb-3">Upcoming</h2>
+          <div className="space-y-3">{upcoming.map((v) => <Card key={v.id} v={v} />)}</div>
+        </section>
+      )}
+      {past.length > 0 && (
+        <section className="mb-8">
+          <h2 className="text-lg font-bold text-foreground mb-3">Past</h2>
+          <div className="space-y-3">{past.map((v) => <Card key={v.id} v={v} />)}</div>
+        </section>
+      )}
+    </div>
+  );
+}
+
+function Requests({ token }: { token: string }) {
+  const [items, setItems] = useState<any[] | null>(null);
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [open, setOpen] = useState(false);
+  const refresh = () => call(token, "list_requests").then((r) => setItems(r.requests));
+  useEffect(() => { refresh(); /* eslint-disable-next-line */ }, [token]);
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await call(token, "create_request", { title, description });
+      setTitle(""); setDescription("");
+      toast({ title: "Request sent" });
+      setOpen(false);
+      refresh();
+    } catch (e: any) { toast({ title: "Error", description: e.message, variant: "destructive" }); }
+  };
+  const fmtDate = (d: string) =>
+    new Date(d).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
+  return (
+    <div className="max-w-3xl">
+      <div className="flex items-center justify-between mb-6">
+        <h1 className="text-2xl font-bold">Your Requests</h1>
+        <Button onClick={() => setOpen(true)} className="bg-emerald-600 hover:bg-emerald-700 text-white">New</Button>
+      </div>
+      {!items ? <Loader2 className="h-5 w-5 animate-spin" /> : items.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No requests yet.</p>
+      ) : (
+        <div className="space-y-3">
+          {items.map((r) => {
+            const loc = r.location;
+            return (
+              <div key={r.id} className="bg-card border rounded-lg p-5">
+                <div className="font-bold text-lg">Requested on {fmtDate(r.created_at)}</div>
+                {r.title && <div className="text-sm mt-1">{r.title}</div>}
+                {loc?.address && (
+                  <div className="flex items-start gap-2 text-muted-foreground text-sm mt-3">
+                    <MapPin className="h-4 w-4 mt-0.5" />
+                    <div>
+                      <div>{loc.address}</div>
+                      {(loc.city || loc.state || loc.zip) && (
+                        <div>{[loc.city, loc.state].filter(Boolean).join(", ")} {loc.zip || ""}</div>
+                      )}
+                    </div>
+                  </div>
+                )}
+                {r.description && <p className="text-sm mt-3 text-muted-foreground">{r.description}</p>}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>New Request</DialogTitle></DialogHeader>
+          <form onSubmit={submit} className="space-y-3">
+            <div className="space-y-1"><Label>Title <span className="text-destructive">*</span></Label><Input value={title} onChange={(e) => setTitle(e.target.value)} required /></div>
+            <div className="space-y-1"><Label>Details</Label><Textarea rows={4} value={description} onChange={(e) => setDescription(e.target.value)} /></div>
+            <div className="flex justify-end">
+              <Button type="submit" className="bg-emerald-600 hover:bg-emerald-700 text-white">Send Request</Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+function WalletView({ token, company, stripePromise }: { token: string; company: any; stripePromise: Promise<Stripe | null> | null }) {
+  const [items, setItems] = useState<any[] | null>(null);
+  const [clientSecret, setClientSecret] = useState<string | null>(null);
+  const [setupIntentId, setSetupIntentId] = useState<string | null>(null);
+  const [loadingIntent, setLoadingIntent] = useState(false);
+  const [intentError, setIntentError] = useState<string | null>(null);
+
+  const refresh = () =>
+    call(token, "wallet")
+      .then((r) => setItems(r.methods))
+      .catch(() => setItems([]));
+
+  useEffect(() => {
+    refresh();
+    setLoadingIntent(true);
+    call(token, "create_setup_intent")
+      .then((r) => { setClientSecret(r.client_secret); setSetupIntentId(r.setup_intent_id); })
+      .catch((e) => setIntentError(e.message))
+      .finally(() => setLoadingIntent(false));
+    // eslint-disable-next-line
+  }, [token]);
+
+  const remove = async (pmId: string) => {
+    if (!confirm("Remove this payment method?")) return;
+    try {
+      await call(token, "delete_payment_method", { payment_method_id: pmId });
+      toast({ title: "Payment method removed" });
+      refresh();
+    } catch (e: any) {
+      toast({ title: "Error", description: e.message, variant: "destructive" });
+    }
+  };
+
+  return (
+    <div className="max-w-3xl mx-auto">
+      <h1 className="text-3xl font-bold mb-1">Your payment methods</h1>
+      <p className="text-sm text-muted-foreground mb-6">Add a payment method to be used for future services.</p>
+
+      {items && items.length > 0 && (
+        <div className="mb-6 space-y-2">
+          {items.map((m: any) => (
+            <div key={m.id} className="bg-card border rounded-lg p-4 flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                {m.type === "card" ? <CreditCard className="h-5 w-5 text-muted-foreground" /> : <Landmark className="h-5 w-5 text-muted-foreground" />}
+                <div>
+                  <div className="font-semibold text-sm">
+                    {m.type === "card" ? `${(m.brand || "Card").toUpperCase()} •••• ${m.last4}` : `${m.bank_name || "Bank"} •••• ${m.last4}`}
+                  </div>
+                  {m.type === "card" && <div className="text-xs text-muted-foreground">Expires {m.exp_month}/{m.exp_year}</div>}
+                </div>
+              </div>
+              <Button variant="ghost" size="sm" onClick={() => remove(m.id)} className="text-destructive hover:text-destructive">
+                <Trash2 className="h-4 w-4" />
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="bg-card border rounded-xl p-6">
+        <h2 className="text-lg font-bold mb-4">Add a payment method</h2>
+        {intentError ? (
+          <p className="text-sm text-destructive">{intentError}</p>
+        ) : loadingIntent || !clientSecret || !stripePromise ? (
+          <div className="flex items-center gap-2 text-sm text-muted-foreground py-8 justify-center">
+            <Loader2 className="h-4 w-4 animate-spin" /> Preparing secure form…
+          </div>
+        ) : (
+          <Elements stripe={stripePromise} options={{ clientSecret, appearance: { theme: "stripe" } }}>
+            <AddPaymentMethodForm
+              setupIntentId={setupIntentId!}
+              onSaved={() => { refresh(); /* mint a fresh SetupIntent for the next add */
+                setClientSecret(null); setLoadingIntent(true);
+                call(token, "create_setup_intent")
+                  .then((r) => { setClientSecret(r.client_secret); setSetupIntentId(r.setup_intent_id); })
+                  .catch((e) => setIntentError(e.message))
+                  .finally(() => setLoadingIntent(false));
+              }}
+            />
+          </Elements>
+        )}
+        <div className="mt-5 pt-4 border-t flex items-center justify-center gap-1.5 text-xs text-muted-foreground">
+          <Lock className="h-3 w-3" /> Secure and encrypted
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-6">
+        <div className="flex items-start gap-3">
+          <Clock className="h-5 w-5 text-muted-foreground mt-0.5" />
+          <div>
+            <div className="font-semibold text-sm">Never miss a payment</div>
+            <div className="text-xs text-muted-foreground">Saving payment details on file allows {company?.company_name || "us"} to automatically pay for future invoices.</div>
+          </div>
+        </div>
+        <div className="flex items-start gap-3">
+          <ShieldCheck className="h-5 w-5 text-muted-foreground mt-0.5" />
+          <div>
+            <div className="font-semibold text-sm">Purchase protection</div>
+            <div className="text-xs text-muted-foreground">Your payment details are encrypted and stored securely.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AddPaymentMethodForm({ setupIntentId, onSaved }: { setupIntentId: string; onSaved: () => void }) {
+  const stripe = useStripe();
+  const elements = useElements();
+  const [submitting, setSubmitting] = useState(false);
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!stripe || !elements) return;
+    setSubmitting(true);
+    const { error, setupIntent } = await stripe.confirmSetup({
+      elements,
+      redirect: "if_required",
+      confirmParams: {},
+    });
+    if (error) {
+      toast({ title: "Could not save", description: error.message, variant: "destructive" });
+      setSubmitting(false);
+      return;
+    }
+    if (setupIntent?.status === "succeeded") {
+      toast({ title: "Payment method saved" });
+      onSaved();
+    }
+    setSubmitting(false);
+  };
+
+  return (
+    <form onSubmit={submit} className="space-y-4">
+      <PaymentElement options={{ layout: "tabs" }} />
+      <Button type="submit" disabled={!stripe || submitting} className="w-full bg-emerald-600 hover:bg-emerald-700 text-white">
+        {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save Payment Method"}
+      </Button>
+    </form>
+  );
+}
+
+function Contact({ company }: { company: any }) {
+  return (
+    <div className="max-w-2xl">
+      <h1 className="text-2xl font-bold mb-4">Contact Us</h1>
+      <div className="bg-card border rounded-lg p-5 space-y-2 text-sm">
+        <div className="font-semibold">{company?.company_name}</div>
+        {company?.phone && <div><a href={`tel:${company.phone}`} className="text-emerald-700">{company.phone}</a></div>}
+        {company?.email && <div><a href={`mailto:${company.email}`} className="text-emerald-700">{company.email}</a></div>}
+        {company?.website && <div><a href={company.website} className="text-emerald-700" target="_blank" rel="noreferrer">{company.website}</a></div>}
+        {(company?.street1 || company?.city) && (
+          <div className="text-muted-foreground">{[company.street1, company.city, company.state, company.zip].filter(Boolean).join(", ")}</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ReferFriend({ token, company }: { token: string; company: any }) {
+  const shareUrl = `${window.location.origin}/portal/${token}`;
+  const subject = encodeURIComponent(`Check out ${company?.company_name || "this service"}`);
+  const body = encodeURIComponent(
+    `Hey,\n\nI've been using ${company?.company_name || "this company"} and thought you might like them too. Check them out:\n\n${shareUrl}\n`
+  );
+
+  const copyLink = async () => {
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      toast({ title: "Link copied!" });
+    } catch {
+      toast({ title: "Couldn't copy", variant: "destructive" });
+    }
+  };
+
+  const openMail = (href: string) => window.open(href, "_blank", "noopener,noreferrer");
+
+  return (
+    <div className="max-w-xl mx-auto">
+      <div className="bg-card border rounded-lg p-6 space-y-5">
+        <div>
+          <h1 className="text-2xl font-bold">Share Your Referral Link</h1>
+          <p className="text-sm text-muted-foreground mt-2">
+            Help us serve our community by recommending us to your friends and family!
+          </p>
+        </div>
+
+        <div className="space-y-2">
+          <div className="text-sm font-semibold text-center">Copy or share our link below:</div>
+          <div className="flex gap-2">
+            <Input readOnly value={shareUrl} className="flex-1" onFocus={(e) => e.currentTarget.select()} />
+            <Button type="button" variant="outline" onClick={copyLink} className="gap-2 border-emerald-600 text-emerald-700 hover:bg-emerald-50">
+              <Copy className="h-4 w-4" /> Copy Link
+            </Button>
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <Button
+            type="button"
+            variant="outline"
+            className="w-full border-emerald-600 text-emerald-700 hover:bg-emerald-50 font-bold"
+            onClick={() => openMail(`mailto:?subject=${subject}&body=${body}`)}
+          >
+            Email
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            className="w-full border-emerald-600 text-emerald-700 hover:bg-emerald-50 font-bold"
+            onClick={() => openMail(`https://outlook.office.com/mail/deeplink/compose?subject=${subject}&body=${body}`)}
+          >
+            Outlook
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            className="w-full border-emerald-600 text-emerald-700 hover:bg-emerald-50 font-bold"
+            onClick={() => openMail(`https://mail.google.com/mail/?view=cm&fs=1&su=${subject}&body=${body}`)}
+          >
+            Gmail
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}

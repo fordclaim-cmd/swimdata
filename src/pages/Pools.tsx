@@ -1,0 +1,906 @@
+import { useState, useEffect, useMemo, useCallback } from "react";
+import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
+import { ScrollSentinel } from "@/components/ScrollSentinel";
+import { fetchMyLocations, getDayName, getNavigationUrl, VISIT_TYPE_LABELS } from "@/lib/pool-data";
+import { geocodeAddress } from "@/lib/geocode";
+import { formatZip, formatState } from "@/lib/address-utils";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/hooks/useAuth";
+import { useToast } from "@/hooks/use-toast";
+import { Search, MapPin, Navigation, Plus, Pencil, Trash2, LayoutList, LayoutGrid, CheckSquare, Archive, ArchiveRestore, ArrowUpDown, ArrowUp, ArrowDown, Loader2, Filter, ChevronRight, User } from "lucide-react";
+import { Link, useNavigate } from "react-router-dom";
+import { useIsMobile } from "@/hooks/use-mobile";
+import MobileHeader from "@/components/MobileHeader";
+import PageHeader from "@/components/patterns/PageHeader";
+import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
+import {
+  Popover, PopoverContent, PopoverTrigger,
+} from "@/components/ui/popover";
+import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogFooter,
+  DialogDescription,
+} from "@/components/ui/dialog";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { fetchRouteTechs } from "@/lib/route-techs";
+
+// Paginate PostgREST responses so we never silently truncate at ~1000 rows.
+async function paginateAll<T = any>(
+  build: (from: number, to: number) => any,
+  pageSize = 1000,
+): Promise<T[]> {
+  const all: T[] = [];
+  let from = 0;
+  for (;;) {
+    const to = from + pageSize - 1;
+    const { data, error } = await build(from, to);
+    if (error) throw error;
+    const rows = (data as T[]) || [];
+    all.push(...rows);
+    if (rows.length < pageSize) break;
+    from += pageSize;
+  }
+  return all;
+}
+
+export default function Pools() {
+  const { user, isAdmin, isManager } = useAuth();
+  const isMobile = useIsMobile();
+  const canEdit = isAdmin || isManager;
+  // Mass/bulk actions (multi-select, select all) are admin-only.
+  const canBulk = isAdmin;
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const [search, setSearch] = useState("");
+  const [showFilters, setShowFilters] = useState(false);
+  const viewMode = "table";
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkArchiveOpen, setBulkArchiveOpen] = useState(false);
+  const [bulkUnarchiveOpen, setBulkUnarchiveOpen] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+  const [archiveLoc, setArchiveLoc] = useState<any | null>(null);
+  const [techFilter, setTechFilter] = useState<string>("all");
+  const [cityFilter, setCityFilter] = useState<string>("all");
+  
+  const [statusFilter, setStatusFilter] = useState<"all" | "archived">("all");
+
+  const [editLoc, setEditLoc] = useState<any | null>(null);
+  const [editForm, setEditForm] = useState({ name: "", address: "", city: "", state: "", zip: "", service_notes: "", service_cost: "", pool_size: "", gate_code: "", pet_info: "" });
+  const [deleteLoc, setDeleteLoc] = useState<any | null>(null);
+  const [singleDeleteText, setSingleDeleteText] = useState("");
+
+  type PoolSortKey = "customer" | "sub" | "address" | "city" | "day" | "tech" | "created" | "updated";
+  type SortDir = "asc" | "desc";
+  const [sortKey, setSortKey] = useState<PoolSortKey>("customer");
+  const [sortDir, setSortDir] = useState<SortDir>("asc");
+
+  const handleSort = (key: PoolSortKey) => {
+    if (sortKey === key) {
+      setSortDir(d => d === "asc" ? "desc" : "asc");
+    } else {
+      setSortKey(key);
+      setSortDir("asc");
+    }
+  };
+
+  const SortIcon = ({ col }: { col: PoolSortKey }) => {
+    if (sortKey !== col) return <ArrowUpDown className="h-3 w-3 ml-1 opacity-40" />;
+    return sortDir === "asc"
+      ? <ArrowUp className="h-3 w-3 ml-1 text-primary" />
+      : <ArrowDown className="h-3 w-3 ml-1 text-primary" />;
+  };
+
+  const { data: techs = [] } = useQuery({
+    queryKey: ["pools-techs"],
+    queryFn: async () => {
+      return await fetchRouteTechs();
+    },
+    staleTime: 5 * 60 * 1000,
+  });
+
+  const { data: poolCounts } = useQuery({
+    queryKey: ["pools-counts"],
+    queryFn: async () => {
+      const [activeRes, archivedRes, unassignedRes] = await Promise.all([
+        supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true),
+        supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", false),
+        supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).is("assigned_agent_id", null),
+      ]);
+      return { active: activeRes.count ?? 0, archived: archivedRes.count ?? 0, unassigned: unassignedRes.count ?? 0 };
+    },
+    staleTime: 5 * 60 * 1000,
+  });
+
+  const { data: locations = [], isLoading: loading } = useQuery({
+    queryKey: ["pools-locations", statusFilter, user?.id, isAdmin, isManager],
+    queryFn: async () => {
+      if (!user) return [];
+      let showAll = isAdmin || isManager;
+      if (!showAll) {
+        const { data: profile } = await supabase
+          .from("profiles")
+          .select("agent_type")
+          .eq("user_id", user.id)
+          .single();
+        if (profile?.agent_type === "manager") showAll = true;
+      }
+      if (showAll) {
+        return await paginateAll((from, to) =>
+          supabase
+            .from("locations")
+            .select("*, customers(id, name)")
+            .eq("active", statusFilter !== "archived")
+            .order("day_of_week")
+            .range(from, to)
+        );
+      } else {
+        const locs = await fetchMyLocations();
+        return statusFilter === "archived" ? locs.filter((l: any) => l.active === false) : locs.filter((l: any) => l.active !== false);
+      }
+
+    },
+    enabled: !!user,
+    staleTime: 2 * 60 * 1000,
+    gcTime: 10 * 60 * 1000,
+  });
+
+  const invalidatePools = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["pools-locations"] });
+  }, [queryClient]);
+
+  const getTechName = (agentId: string | null) => {
+    if (!agentId) return "Unassigned";
+    const tech = techs.find(t => t.user_id === agentId);
+    return tech?.full_name || "Unknown";
+  };
+
+  const uniqueCities = useMemo(() => {
+    return [...new Set(locations.map(l => l.city).filter(Boolean))].sort();
+  }, [locations]);
+
+
+  const filtered = useMemo(() => {
+    let result = locations.filter((l) => {
+      const matchesSearch =
+        l.name.toLowerCase().includes(search.toLowerCase()) ||
+        l.address.toLowerCase().includes(search.toLowerCase()) ||
+        l.customers?.name?.toLowerCase().includes(search.toLowerCase()) ||
+        l.city?.toLowerCase().includes(search.toLowerCase()) ||
+        l.service_notes?.toLowerCase().includes(search.toLowerCase());
+
+      const matchesTech =
+        techFilter === "all" ||
+        (techFilter === "unassigned"
+          ? !l.assigned_agent_id
+          : techFilter === "assigned"
+          ? !!l.assigned_agent_id
+          : l.assigned_agent_id === techFilter);
+
+      const matchesCity = cityFilter === "all" || l.city === cityFilter;
+
+      return matchesSearch && matchesTech && matchesCity;
+    });
+
+    // Sort
+    result = [...result].sort((a, b) => {
+      let cmp = 0;
+      switch (sortKey) {
+        case "customer":
+          cmp = (a.customers?.name || "").localeCompare(b.customers?.name || "");
+          break;
+        case "address":
+          cmp = (a.address || "").localeCompare(b.address || "");
+          break;
+        case "city":
+          cmp = (a.city || "").localeCompare(b.city || "");
+          break;
+        case "day":
+          cmp = (a.day_of_week || 0) - (b.day_of_week || 0);
+          break;
+        case "tech":
+          cmp = getTechName(a.assigned_agent_id).localeCompare(getTechName(b.assigned_agent_id));
+          break;
+        case "sub":
+          cmp = (a.monthly_service_client ? 0 : 1) - (b.monthly_service_client ? 0 : 1);
+          break;
+        case "created":
+          cmp = new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
+          break;
+        case "updated":
+          cmp = new Date(a.updated_at || 0).getTime() - new Date(b.updated_at || 0).getTime();
+          break;
+      }
+      return sortDir === "asc" ? cmp : -cmp;
+    });
+
+    return result;
+  }, [locations, search, techFilter, cityFilter, sortKey, sortDir, techs]);
+
+  const { visibleItems, hasMore, sentinelRef, totalCount } = useInfiniteScroll(filtered);
+
+  const toggleSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    if (selectedIds.size === filtered.length) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(filtered.map((l) => l.id)));
+    }
+  };
+
+  const handleBulkArchive = async () => {
+    setArchiving(true);
+    const ids = Array.from(selectedIds);
+    try {
+      // Archive locations
+      const { error: locErr } = await supabase.from("locations").update({ active: false }).in("id", ids);
+      if (locErr) throw locErr;
+
+      // Cancel future scheduled visits
+      const today = new Date().toISOString().split("T")[0];
+      const { error: visitErr } = await supabase
+        .from("visits")
+        .delete()
+        .in("location_id", ids)
+        .gte("scheduled_date", today)
+        .in("status", ["scheduled"]);
+      if (visitErr) throw visitErr;
+
+      // Unassign from jobs
+      const { error: jobErr } = await supabase
+        .from("jobs")
+        .update({ location_id: null })
+        .in("location_id", ids);
+      if (jobErr) throw jobErr;
+
+      toast({ title: `${ids.length} location(s) archived`, description: "Removed from routes and unassigned from jobs." });
+      setSelectedIds(new Set());
+      setBulkArchiveOpen(false);
+      invalidatePools();
+    } catch (err: any) {
+      toast({
+        title: "Bulk archive failed",
+        description: err?.message || "Some records may be in a partial state. Please refresh and retry.",
+        variant: "destructive",
+      });
+      invalidatePools();
+    } finally {
+      setArchiving(false);
+    }
+  };
+
+  const handleBulkUnarchive = async () => {
+    setArchiving(true);
+    const ids = Array.from(selectedIds);
+    try {
+      const { error } = await supabase.from("locations").update({ active: true }).in("id", ids);
+      if (error) throw error;
+      toast({ title: `${ids.length} location(s) restored`, description: "Locations are now active again." });
+      setSelectedIds(new Set());
+      setBulkUnarchiveOpen(false);
+      invalidatePools();
+    } catch (err: any) {
+      toast({
+        title: "Bulk restore failed",
+        description: err?.message || "Please refresh and retry.",
+        variant: "destructive",
+      });
+    } finally {
+      setArchiving(false);
+    }
+  };
+
+  const handleArchive = async (loc: any) => {
+    if (loc.active) {
+      setArchiveLoc(loc);
+      return;
+    }
+    const { error } = await supabase.from("locations").update({ active: true }).eq("id", loc.id);
+    if (error) {
+      toast({ title: "Error", description: error.message, variant: "destructive" });
+      return;
+    }
+    toast({ title: "Location restored" });
+    invalidatePools();
+  };
+
+  const confirmArchive = async () => {
+    if (!archiveLoc) return;
+    // Archive the location
+    const { error } = await supabase.from("locations").update({ active: false }).eq("id", archiveLoc.id);
+    if (error) {
+      toast({ title: "Error", description: error.message, variant: "destructive" });
+      setArchiveLoc(null);
+      return;
+    }
+    // Remove all future scheduled visits for this location
+    const today = new Date().toISOString().split("T")[0];
+    const { error: visitError } = await supabase
+      .from("visits")
+      .delete()
+      .eq("location_id", archiveLoc.id)
+      .gte("scheduled_date", today)
+      .in("status", ["scheduled"]);
+    if (visitError) {
+      console.error("Error removing future visits:", visitError);
+    }
+    toast({ title: "Location archived", description: "Future scheduled visits have been removed from routes." });
+    invalidatePools();
+    setArchiveLoc(null);
+  };
+
+  const handleEdit = (loc: any) => {
+    setEditLoc(loc);
+    setEditForm({
+      name: loc.name || "",
+      address: loc.address || "",
+      city: loc.city || "",
+      state: loc.state || "",
+      zip: loc.zip || "",
+      service_notes: loc.service_notes || "",
+      // service_cost is stored in cents — the input is dollars.
+      service_cost: loc.service_cost != null ? (Number(loc.service_cost) / 100).toFixed(2) : "",
+      pool_size: loc.pool_size || "",
+      gate_code: loc.gate_code || "",
+      pet_info: loc.pet_info || "",
+    });
+  };
+
+  const saveEdit = async () => {
+    if (!editLoc) return;
+    if (!editForm.address.trim()) { toast({ title: "Address is required", variant: "destructive" }); return; }
+    if (!editForm.city.trim()) { toast({ title: "City is required", variant: "destructive" }); return; }
+    if (!editForm.state.trim()) { toast({ title: "State is required", variant: "destructive" }); return; }
+    if (!editForm.zip.trim()) { toast({ title: "Zip is required", variant: "destructive" }); return; }
+    const costStr = editForm.service_cost.replace(/[^0-9.]/g, "");
+    const { error } = await supabase.from("locations").update({
+      name: editForm.address.trim(),
+      address: editForm.address.trim(),
+      city: editForm.city.trim(),
+      state: editForm.state.trim(),
+      zip: editForm.zip.trim(),
+      service_notes: editForm.service_notes || null,
+      // service_cost is stored in cents — convert dollars → cents on save.
+      service_cost: costStr ? Math.round(parseFloat(costStr) * 100) : null,
+      pool_size: editForm.pool_size || null,
+      gate_code: editForm.gate_code || null,
+      pet_info: editForm.pet_info || null,
+    }).eq("id", editLoc.id);
+    if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
+    toast({ title: "Location updated" });
+    setEditLoc(null);
+    invalidatePools();
+  };
+
+  const [singleDeleting, setSingleDeleting] = useState(false);
+  const [editGeocoding, setEditGeocoding] = useState(false);
+
+  const handleEditGeocode = async () => {
+    if (!editForm.address.trim()) { toast({ title: "Enter an address first", variant: "destructive" }); return; }
+    setEditGeocoding(true);
+    const result = await geocodeAddress(`${editForm.address}, ${editForm.city} ${editForm.state} ${editForm.zip}`.trim());
+    setEditGeocoding(false);
+    if (result) {
+      setEditForm(f => ({
+        ...f,
+        city: result.city || f.city,
+        state: result.state || f.state,
+        zip: result.zip || f.zip,
+      }));
+      toast({ title: "Address verified", description: "City, state & zip auto-filled" });
+    } else {
+      toast({ title: "Could not verify address", variant: "destructive" });
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (!deleteLoc || singleDeleteText.toLowerCase() !== "delete") return;
+    setSingleDeleting(true);
+    // Collect storage paths for related photos + guide media so we can best-effort
+    // clean the storage buckets after the DB cascade delete completes.
+    const [{ data: locPhotos }, { data: guideRows }] = await Promise.all([
+      supabase.from("location_photos").select("photo_url").eq("location_id", deleteLoc.id),
+      supabase.from("guide_media").select("media_url").eq("location_id", deleteLoc.id),
+    ]);
+    const { error } = await supabase.from("locations").delete().eq("id", deleteLoc.id);
+    setSingleDeleting(false);
+    if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
+    const locPaths = (locPhotos || []).map((p: any) => p.photo_url).filter(Boolean);
+    const guidePaths = (guideRows || []).map((m: any) => m.media_url).filter(Boolean);
+    if (locPaths.length || guidePaths.length) {
+      const { removeStoredPaths } = await import("@/lib/storage-utils");
+      const combined = [...locPaths, ...guidePaths];
+      if (combined.length) removeStoredPaths(combined).catch(() => {});
+    }
+    toast({ title: "Location deleted" });
+    setDeleteLoc(null);
+    setSingleDeleteText("");
+    invalidatePools();
+  };
+
+  const assignedTechIds = [...new Set(locations.map(l => l.assigned_agent_id).filter(Boolean))];
+  const activeFilterCount = (statusFilter !== "all" ? 1 : 0) + (techFilter !== "all" ? 1 : 0) + (cityFilter !== "all" ? 1 : 0);
+
+  return (
+    <div className="min-h-screen bg-background">
+      <MobileHeader
+        title={`Pools (${filtered.length})`}
+        rightActions={canEdit ? (
+          <button
+            onClick={() => navigate("/add")}
+            className="text-primary-foreground p-1.5 rounded-lg hover:bg-white/10 transition-colors"
+          >
+            <Plus className="h-5 w-5" />
+          </button>
+        ) : undefined}
+      />
+
+      <div className="p-4 md:p-6 space-y-5 max-w-[1400px] mx-auto">
+        {/* Header */}
+        <PageHeader
+          title="Pools"
+          subtitle="Every serviceable pool location"
+          className="hidden md:flex mb-0"
+          actions={canEdit ? (
+            <Button onClick={() => navigate("/add")} variant="hero" className="gap-2">
+              <Plus className="h-4 w-4" /> New Location
+            </Button>
+          ) : undefined}
+        />
+
+        {/* Summary Cards */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="rounded-xl glass-panel p-5">
+            <h3 className="text-sm font-bold text-card-foreground mb-1">Active pools</h3>
+            <p className="text-xs text-muted-foreground mb-3">Currently serviced</p>
+            <span className="text-3xl font-extrabold text-foreground">{poolCounts?.active ?? "—"}</span>
+          </div>
+          <div className="rounded-xl glass-panel p-5">
+            <h3 className="text-sm font-bold text-card-foreground mb-1">Assigned</h3>
+            <p className="text-xs text-muted-foreground mb-3">With a tech</p>
+            <span className="text-3xl font-extrabold text-foreground">{assignedTechIds.length > 0 ? locations.filter(l => l.assigned_agent_id).length : 0}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => { setStatusFilter("all"); setTechFilter("unassigned"); }}
+            className={`rounded-xl glass-panel p-5 text-left transition-shadow hover:shadow-lg ${statusFilter === "all" && techFilter === "unassigned" ? "ring-2 ring-primary" : ""}`}
+          >
+            <h3 className="text-sm font-bold text-card-foreground mb-1">Unassigned</h3>
+            <p className="text-xs text-muted-foreground mb-3">Active pools without a tech — tap to view</p>
+            <span className="text-3xl font-extrabold text-foreground">{poolCounts?.unassigned ?? "—"}</span>
+          </button>
+        </div>
+
+        {/* Filters row */}
+        <GradientPanelHeader className="rounded-xl shadow-md flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+          <div className="flex items-center gap-3 overflow-x-auto flex-wrap">
+            <h2 className="text-lg font-extrabold text-primary-foreground tracking-tight hidden md:block">
+              {statusFilter === "archived" ? "Archived locations" : "All locations"}{" "}
+              <span className="text-primary-foreground/70 font-normal text-sm">
+                ({filtered.length} {statusFilter === "archived" ? "archived" : "results"}
+                {poolCounts && statusFilter !== "archived" ? ` · ${poolCounts.active} active` : ""})
+              </span>
+            </h2>
+
+            <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden">
+              <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">Status</span>
+              <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as any)}>
+                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-primary-foreground focus:ring-primary-foreground/40">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All</SelectItem>
+                  <SelectItem value="archived">Archived</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            {canEdit && (
+              <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden">
+                <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">Tech</span>
+                <Select value={techFilter} onValueChange={setTechFilter}>
+                  <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-primary-foreground focus:ring-primary-foreground/40">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All</SelectItem>
+                    <SelectItem value="assigned">Assigned</SelectItem>
+                    <SelectItem value="unassigned">Unassigned</SelectItem>
+                    {techs
+                      .filter(t => assignedTechIds.includes(t.user_id))
+                      .map(t => (
+                        <SelectItem key={t.user_id} value={t.user_id}>{t.full_name}</SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+
+            <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden">
+              <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">City</span>
+              <Select value={cityFilter} onValueChange={setCityFilter}>
+                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-primary-foreground focus:ring-primary-foreground/40">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All</SelectItem>
+                  {uniqueCities.map(city => (
+                    <SelectItem key={city} value={city!}>{city}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            {canBulk && (
+              <button
+                onClick={toggleSelectAll}
+                className={cn(
+                  "px-3 py-1.5 text-xs font-semibold rounded-full transition-all flex items-center gap-1 border",
+                  selectedIds.size > 0
+                    ? "bg-primary-foreground text-primary border-primary-foreground"
+                    : "text-primary-foreground border-primary-foreground/20 bg-primary-foreground/10 hover:bg-primary-foreground/20"
+                )}
+              >
+                <CheckSquare className="h-3.5 w-3.5" />
+                <span>{selectedIds.size > 0 ? `${selectedIds.size} Selected` : "Select"}</span>
+              </button>
+            )}
+          </div>
+
+          <div className="relative w-full md:w-[220px]">
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-primary-foreground/60" />
+            <input
+              type="text"
+              placeholder="Search locations..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              className="w-full rounded-lg border border-primary-foreground/20 bg-primary-foreground/10 py-2 pl-9 pr-3 text-sm text-primary-foreground placeholder:text-primary-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary-foreground/40"
+            />
+          </div>
+        </GradientPanelHeader>
+
+        {canBulk && selectedIds.size > 0 && (
+          <div className="rounded-lg bg-primary/10 border border-primary/20 px-4 py-2 flex items-center justify-between">
+            <span className="text-sm font-medium text-primary">{selectedIds.size} location(s) selected</span>
+            <div className="flex items-center gap-2">
+              {statusFilter !== "archived" && (
+                <Button variant="destructive" size="sm" className="text-xs gap-1.5" onClick={() => setBulkArchiveOpen(true)}>
+                  <Archive className="h-3.5 w-3.5" />
+                  Archive
+                </Button>
+              )}
+              {statusFilter === "archived" && (
+                <Button variant="default" size="sm" className="text-xs gap-1.5" onClick={() => setBulkUnarchiveOpen(true)}>
+                  <ArchiveRestore className="h-3.5 w-3.5" />
+                  Unarchive
+                </Button>
+              )}
+              <Button variant="ghost" size="sm" className="text-xs text-muted-foreground" onClick={() => setSelectedIds(new Set())}>
+                Deselect All
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* Table / Cards */}
+        <div className={isMobile ? "bg-card rounded-xl border border-border" : "overflow-x-auto rounded-xl glass-panel"}>
+        {loading ? (
+          <div className="py-16 flex flex-col items-center gap-3">
+            <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+            <p className="text-sm text-muted-foreground">Loading locations...</p>
+          </div>
+        ) : filtered.length === 0 ? (
+          <div className="py-16 text-center">
+            <p className="text-sm font-medium text-muted-foreground">No locations found</p>
+            <p className="text-xs text-muted-foreground/70 mt-1">Try adjusting your search or filters</p>
+          </div>
+        ) : isMobile ? (
+          /* ── Mobile card list ── */
+          <div className="p-3 space-y-2">
+            {visibleItems.map((loc) => (
+              <div
+                key={loc.id}
+                className={cn(
+                  "rounded-2xl border border-border bg-background transition-colors",
+                  selectedIds.has(loc.id) && "border-primary/40 bg-primary/5"
+                )}
+              >
+                <div className="flex items-center gap-3 p-3">
+                  {canBulk && (
+                    <Checkbox
+                      checked={selectedIds.has(loc.id)}
+                      onCheckedChange={() => toggleSelect(loc.id)}
+                      className="shrink-0"
+                    />
+                  )}
+                  <Link to={`/location/${loc.id}`} className="flex-1 min-w-0">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-semibold text-foreground truncate">{loc.address}</p>
+                        <p className="text-xs text-muted-foreground truncate mt-0.5">
+                          {loc.customers?.name || "—"}{loc.city ? ` · ${loc.city}` : ""}
+                        </p>
+                      </div>
+                      {loc.monthly_service_client && (
+                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-400 shrink-0">Monthly</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 mt-2 flex-wrap">
+                      <span className="text-[11px] font-medium text-muted-foreground bg-muted px-2 py-0.5 rounded-full">{getDayName(loc.day_of_week) || "Unassigned"}</span>
+                      <span className="text-[11px] text-muted-foreground flex items-center gap-1">
+                        <User className="h-3 w-3" />{getTechName(loc.assigned_agent_id)}
+                      </span>
+                    </div>
+                  </Link>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <a
+                      href={getNavigationUrl(loc.address)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="h-9 w-9 rounded-xl flex items-center justify-center text-primary bg-primary/10 hover:bg-primary/20 transition-colors"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <Navigation className="h-4 w-4" />
+                    </a>
+                    <ChevronRight className="h-4 w-4 text-muted-foreground/40" />
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          /* ── Desktop table ── */
+          <Table>
+            <TableHeader>
+              <TableRow className="bg-muted/30">
+                {canBulk && (
+                  <TableHead className="w-10 px-2">
+                    <Checkbox
+                      checked={filtered.length > 0 && selectedIds.size === filtered.length}
+                      onCheckedChange={toggleSelectAll}
+                    />
+                  </TableHead>
+                )}
+                <TableHead className="cursor-pointer select-none hover:text-foreground" onClick={() => handleSort("address")}>
+                  <span className="flex items-center">Address <SortIcon col="address" /></span>
+                </TableHead>
+                <TableHead className="w-12 text-center cursor-pointer select-none hover:text-foreground" onClick={() => handleSort("sub")}>
+                  <span className="flex items-center justify-center">Monthly <SortIcon col="sub" /></span>
+                </TableHead>
+                <TableHead className="cursor-pointer select-none hover:text-foreground" onClick={() => handleSort("customer")}>
+                  <span className="flex items-center">Customer <SortIcon col="customer" /></span>
+                </TableHead>
+                <TableHead className="cursor-pointer select-none hover:text-foreground" onClick={() => handleSort("city")}>
+                  <span className="flex items-center">City <SortIcon col="city" /></span>
+                </TableHead>
+                <TableHead className="cursor-pointer select-none hover:text-foreground" onClick={() => handleSort("day")}>
+                  <span className="flex items-center">Day <SortIcon col="day" /></span>
+                </TableHead>
+                <TableHead className="cursor-pointer select-none hover:text-foreground" onClick={() => handleSort("tech")}>
+                  <span className="flex items-center">Tech <SortIcon col="tech" /></span>
+                </TableHead>
+                <TableHead className="cursor-pointer select-none hover:text-foreground" onClick={() => handleSort("created")}>
+                  <span className="flex items-center">Date Created <SortIcon col="created" /></span>
+                </TableHead>
+                <TableHead className="cursor-pointer select-none hover:text-foreground" onClick={() => handleSort("updated")}>
+                  <span className="flex items-center">Last Updated <SortIcon col="updated" /></span>
+                </TableHead>
+                <TableHead className="w-24">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {visibleItems.map((loc) => (
+                <TableRow key={loc.id} className={selectedIds.has(loc.id) ? "bg-accent/50" : ""}>
+                  {canBulk && (
+                    <TableCell className="px-2">
+                      <Checkbox
+                        checked={selectedIds.has(loc.id)}
+                        onCheckedChange={() => toggleSelect(loc.id)}
+                      />
+                    </TableCell>
+                  )}
+                  <TableCell className="text-sm">
+                    <Link to={`/location/${loc.id}`} className="text-primary hover:underline">
+                      {loc.address}
+                    </Link>
+                  </TableCell>
+                  <TableCell className="text-center">
+                    {loc.monthly_service_client && <span className="inline-block h-2.5 w-2.5 rounded-full bg-[hsl(var(--success))]" title="Monthly Service Client" />}
+                  </TableCell>
+                  <TableCell className="font-medium">
+                    <Link to={`/location/${loc.id}`} className="text-foreground hover:text-primary hover:underline">
+                      {loc.customers?.name || "—"}
+                    </Link>
+                  </TableCell>
+                  <TableCell className="text-sm">{loc.city || "—"}</TableCell>
+                  <TableCell className="text-sm">{getDayName(loc.day_of_week)}</TableCell>
+                  <TableCell className="text-sm">{getTechName(loc.assigned_agent_id)}</TableCell>
+                  <TableCell className="text-sm text-muted-foreground whitespace-nowrap">{loc.created_at ? new Date(loc.created_at).toLocaleDateString() : "—"}</TableCell>
+                  <TableCell className="text-sm text-muted-foreground whitespace-nowrap">{loc.updated_at ? new Date(loc.updated_at).toLocaleDateString() : "—"}</TableCell>
+                  <TableCell>
+                    <div className="flex gap-1">
+                      <a
+                        href={getNavigationUrl(loc.address)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Navigate"
+                        className="p-1.5 rounded-md hover:bg-primary/10 text-primary transition-colors"
+                      >
+                        <Navigation className="h-3.5 w-3.5" />
+                      </a>
+                      {canEdit && (
+                        <>
+                          <button onClick={() => handleArchive(loc)} className="p-1.5 rounded-md hover:bg-muted text-muted-foreground hover:text-foreground transition-colors" title={loc.active ? "Archive" : "Restore"}>
+                            {loc.active ? <Archive className="h-3.5 w-3.5" /> : <ArchiveRestore className="h-3.5 w-3.5" />}
+                          </button>
+                          <button title="Edit location" onClick={() => handleEdit(loc)} className="p-1.5 rounded-md hover:bg-muted text-muted-foreground hover:text-foreground transition-colors">
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          {isAdmin && !loc.active && (
+                            <button title="Delete location" onClick={() => setDeleteLoc(loc)} className="p-1.5 rounded-md hover:bg-destructive/10 text-muted-foreground hover:text-destructive transition-colors">
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+        </div>
+        <ScrollSentinel sentinelRef={sentinelRef} hasMore={hasMore} visibleCount={visibleItems.length} totalCount={totalCount} />
+      </div>
+
+      {/* Gold FAB — mobile only */}
+      {canEdit && (
+        <button
+          onClick={() => navigate("/add")}
+          className="md:hidden fixed bottom-20 right-4 h-14 w-14 rounded-full bg-amber-400 hover:bg-amber-500 active:scale-95 shadow-lg flex items-center justify-center z-40 transition-all"
+          aria-label="Add new location"
+        >
+          <Plus className="h-6 w-6 text-white" />
+        </button>
+      )}
+
+      {/* Bulk Archive Dialog */}
+      <Dialog open={bulkArchiveOpen} onOpenChange={setBulkArchiveOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Archive {selectedIds.size} Location(s)</DialogTitle>
+            <DialogDescription>This will archive the selected location(s), removing them from routes and unassigning them from jobs.</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setBulkArchiveOpen(false)}>Cancel</Button>
+            <Button variant="destructive" onClick={handleBulkArchive} disabled={archiving}>
+              {archiving ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <Archive className="h-4 w-4 mr-1" />}
+              Archive
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Bulk Unarchive Dialog */}
+      <Dialog open={bulkUnarchiveOpen} onOpenChange={setBulkUnarchiveOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Unarchive {selectedIds.size} Location(s)</DialogTitle>
+            <DialogDescription>This will restore the selected location(s) back to active status.</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setBulkUnarchiveOpen(false)}>Cancel</Button>
+            <Button onClick={handleBulkUnarchive} disabled={archiving}>
+              {archiving ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <ArchiveRestore className="h-4 w-4 mr-1" />}
+              Unarchive
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Edit Dialog */}
+      <Dialog open={!!editLoc} onOpenChange={() => setEditLoc(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Edit Location</DialogTitle>
+            <DialogDescription>Update pool location details</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            <div>
+              <Label>Address *</Label>
+              <div className="flex gap-2">
+                <Input value={editForm.address} onChange={(e) => setEditForm(f => ({ ...f, address: e.target.value }))} />
+                <Button type="button" variant="outline" size="sm" onClick={handleEditGeocode} disabled={editGeocoding} className="shrink-0">
+                  {editGeocoding ? <Loader2 className="h-4 w-4 animate-spin" /> : "Verify"}
+                </Button>
+              </div>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <div><Label>City *</Label><Input value={editForm.city} onChange={(e) => setEditForm(f => ({ ...f, city: e.target.value }))} /></div>
+              <div><Label>State *</Label><Input value={editForm.state} onChange={(e) => setEditForm(f => ({ ...f, state: formatState(e.target.value) }))} maxLength={2} /></div>
+              <div><Label>Zip *</Label><Input inputMode="numeric" value={editForm.zip} onChange={(e) => setEditForm(f => ({ ...f, zip: formatZip(e.target.value) }))} maxLength={5} /></div>
+            </div>
+            <div><Label>Pool Size</Label><Input value={editForm.pool_size} onChange={(e) => setEditForm(f => ({ ...f, pool_size: e.target.value }))} /></div>
+            <div><Label>Service Cost ($)</Label><Input value={editForm.service_cost} onChange={(e) => setEditForm(f => ({ ...f, service_cost: e.target.value }))} /></div>
+            <div><Label>Service Notes</Label><Input value={editForm.service_notes} onChange={(e) => setEditForm(f => ({ ...f, service_notes: e.target.value }))} /></div>
+            <div><Label>Gate Code</Label><Input value={editForm.gate_code} onChange={(e) => setEditForm(f => ({ ...f, gate_code: e.target.value }))} placeholder="e.g. #1234" /></div>
+            <div><Label>Pet Info</Label><Input value={editForm.pet_info} onChange={(e) => setEditForm(f => ({ ...f, pet_info: e.target.value }))} placeholder="e.g. Friendly dog named Max" /></div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditLoc(null)}>Cancel</Button>
+            <Button onClick={saveEdit}>Save</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Dialog */}
+      <Dialog open={!!deleteLoc} onOpenChange={(open) => { if (!open) { setDeleteLoc(null); setSingleDeleteText(""); } }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle className="text-destructive">Delete Location</DialogTitle>
+            <DialogDescription>This will permanently delete "{deleteLoc?.name}". This action cannot be undone.</DialogDescription>
+          </DialogHeader>
+          <div className="py-2">
+            <Label className="text-xs font-semibold text-muted-foreground">Type "delete" to confirm</Label>
+            <Input className="mt-1.5" value={singleDeleteText} onChange={(e) => setSingleDeleteText(e.target.value)} placeholder='Type "delete" here...' autoFocus />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => { setDeleteLoc(null); setSingleDeleteText(""); }}>Cancel</Button>
+            <Button variant="destructive" onClick={confirmDelete} disabled={singleDeleteText.toLowerCase() !== "delete" || singleDeleting}>
+              {singleDeleting ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <Trash2 className="h-4 w-4 mr-1" />}
+              Delete Forever
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Archive Confirmation Dialog */}
+      <Dialog open={!!archiveLoc} onOpenChange={() => setArchiveLoc(null)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Archive Location</DialogTitle>
+            <DialogDescription>
+              Are you sure you want to archive "{archiveLoc?.name || archiveLoc?.address}"? Archiving will remove this location from all routes.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setArchiveLoc(null)}>Cancel</Button>
+            <Button variant="destructive" onClick={confirmArchive}>Archive</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

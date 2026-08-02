@@ -1,0 +1,1179 @@
+import { DEFAULT_COMPANY_EMAIL, DEFAULT_COMPANY_NAME } from "@/lib/company";
+import { useState, useMemo, useRef, useEffect, useCallback } from "react";
+import { logActivity } from "@/lib/activity-log";
+import { useIsMobile } from "@/hooks/use-mobile";
+import { supabase } from "@/integrations/supabase/client";
+import { compressImage } from "@/lib/image-compress";
+import { useAuth } from "@/hooks/useAuth";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate, Navigate, useSearchParams } from "react-router-dom";
+import { Plus, Trash2, Loader2, ImageIcon, X, ChevronDown, Mail, MessageSquare, ArrowRightLeft, Clock, MoreHorizontal, GripVertical } from "lucide-react";
+import { DndContext, closestCenter, PointerSensor, useSensor, useSensors, DragEndEvent } from "@dnd-kit/core";
+import { SortableContext, verticalListSortingStrategy, useSortable, arrayMove } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
+import ProductServicePicker from "@/components/ProductServicePicker";
+import LineItemPickerSheet from "@/components/LineItemPickerSheet";
+import QuoteSmsDialog from "@/components/QuoteSmsDialog";
+import QuoteEmailDialog from "@/components/QuoteEmailDialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import CustomerCombobox from "@/components/CustomerCombobox";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Separator } from "@/components/ui/separator";
+import { useToast } from "@/hooks/use-toast";
+import { removeStoredPaths } from "@/lib/storage-utils";
+import { useProductsServices, useInvalidateProductsServices } from "@/hooks/use-products-services";
+
+let nextLineId = 1;
+function makeLineId() { return `li-${nextLineId++}`; }
+
+interface LineItem {
+  id: string;
+  name: string;
+  description: string;
+  quantity: number;
+  unit_amount: number;
+  optional: boolean;
+  image_file: File | null;
+  image_preview: string | null;
+}
+
+export default function QuoteCreate() {
+  const { isAdmin, isManager, user } = useAuth();
+  const canAccess = isAdmin || isManager;
+  const isMobile = useIsMobile();
+  const { toast } = useToast();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [searchParams] = useSearchParams();
+
+  const preselectedCustomerId = searchParams.get("customer") || "";
+  const preselectedLocationId = searchParams.get("location") || "";
+  const requestId = searchParams.get("requestId") || "";
+  const [saving, setSaving] = useState(false);
+  const [validationErrors, setValidationErrors] = useState<{ client?: boolean; location?: boolean; lineItemName?: boolean }>({});
+  const [smsDialogOpen, setSmsDialogOpen] = useState(false);
+  const [emailDialogOpen, setEmailDialogOpen] = useState(false);
+  const [title, setTitle] = useState("");
+  const [selectedCustomerId, setSelectedCustomerId] = useState(preselectedCustomerId);
+  const [selectedLocationId, setSelectedLocationId] = useState(preselectedLocationId);
+  const [notes, setNotes] = useState("");
+  const [internalNotes, setInternalNotes] = useState("");
+  const [contractText, setContractText] = useState("");
+  const [showContract, setShowContract] = useState(true);
+  const [discountAmount, setDiscountAmount] = useState(0);
+  const [showDiscount, setShowDiscount] = useState(false);
+  const [taxRate, setTaxRate] = useState(0);
+  const [showTax, setShowTax] = useState(false);
+  const [depositDialogOpen, setDepositDialogOpen] = useState(false);
+  const [depositMode, setDepositMode] = useState<"none" | "deposit" | "schedule">("none");
+  const [dialogDepositMode, setDialogDepositMode] = useState<"deposit" | "schedule">("deposit");
+  const [depositType, setDepositType] = useState<"percent" | "flat">("percent");
+  const [depositValue, setDepositValue] = useState(0);
+  const [scheduleType, setScheduleType] = useState<"percent" | "flat">("percent");
+  const [schedulePayments, setSchedulePayments] = useState([
+    { amount: 0, description: "Payment 1", isDeposit: false },
+    { amount: 0, description: "Payment 2", isDeposit: false },
+  ]);
+  const [lineItems, setLineItems] = useState<LineItem[]>([
+    { id: makeLineId(), name: "", description: "", quantity: 1, unit_amount: 0, optional: false, image_file: null, image_preview: null },
+  ]);
+  const [addLineItemOpen, setAddLineItemOpen] = useState(false);
+
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
+  const handleDragEnd = (event: DragEndEvent) => {
+    const { active, over } = event;
+    if (over && active.id !== over.id) {
+      setLineItems(prev => {
+        const oldIdx = prev.findIndex(li => li.id === active.id);
+        const newIdx = prev.findIndex(li => li.id === over.id);
+        return arrayMove(prev, oldIdx, newIdx);
+      });
+    }
+  };
+
+  // Track quote-images storage paths uploaded during this session so we can
+  // clean up if a line item's image is removed or the quote is abandoned.
+  const uploadedImagePathsRef = useRef<Set<string>>(new Set());
+  const quoteSavedRef = useRef(false);
+  useEffect(() => {
+    return () => {
+      if (!quoteSavedRef.current && uploadedImagePathsRef.current.size > 0) {
+        removeStoredPaths([...uploadedImagePathsRef.current]).catch(() => {});
+      }
+    };
+  }, []);
+
+  const { data: customers = [] } = useQuery({
+    queryKey: ["all-customers-for-quotes"],
+    queryFn: async () => {
+      const { data, error } = await supabase.from("customers").select("id, name, email, phone").order("name");
+      if (error) throw error;
+      return data;
+    },
+    enabled: canAccess,
+  });
+
+  const { data: docSettings } = useQuery({
+    queryKey: ["document-settings-for-quote"],
+    queryFn: async () => {
+      const { data, error } = await supabase.from("document_settings").select("quote_contract_disclaimer, quote_deposit_language").eq("id", 1).single();
+      if (error) throw error;
+      return data;
+    },
+    enabled: canAccess,
+  });
+
+  const { data: companySettings } = useQuery({
+    queryKey: ["company-settings-for-quote"],
+    queryFn: async () => {
+      const { data } = await supabase
+        .from("company_settings")
+        .select("company_name, email, allow_deposits, default_deposit_type, default_deposit_value")
+        .eq("id", 1)
+        .maybeSingle();
+      return data;
+    },
+    enabled: canAccess,
+  });
+
+  // Apply the default deposit configuration from company settings on first load.
+  const [depositDefaultsApplied, setDepositDefaultsApplied] = useState(false);
+  useEffect(() => {
+    if (!companySettings || depositDefaultsApplied) return;
+    if (companySettings.allow_deposits && Number(companySettings.default_deposit_value ?? 0) > 0) {
+      setDepositMode("deposit");
+      setDepositType(((companySettings.default_deposit_type as any) || "percent"));
+      setDepositValue(Number(companySettings.default_deposit_value));
+    }
+    setDepositDefaultsApplied(true);
+  }, [companySettings, depositDefaultsApplied]);
+
+  useEffect(() => {
+    if (docSettings?.quote_contract_disclaimer != null) {
+      setContractText(docSettings.quote_contract_disclaimer);
+    }
+  }, [docSettings]);
+
+  // Prefill from source work order (Convert-to-Quote flow)
+  const { data: sourceRequest } = useQuery({
+    queryKey: ["source-request-for-quote", requestId],
+    queryFn: async () => {
+      const { data } = await supabase
+        .from("requests")
+        .select("id, title, description, customer_id, location_id")
+        .eq("id", requestId)
+        .single();
+      return data;
+    },
+    enabled: !!requestId,
+  });
+
+  useEffect(() => {
+    if (!sourceRequest) return;
+    setTitle((prev) => prev || sourceRequest.title || "");
+    setNotes((prev) => prev || sourceRequest.description || "");
+    setSelectedCustomerId((prev) => prev || sourceRequest.customer_id || "");
+    setSelectedLocationId((prev) => prev || sourceRequest.location_id || "");
+  }, [sourceRequest]);
+
+  const { data: locations = [] } = useQuery({
+    queryKey: ["locations-for-quote", selectedCustomerId],
+    queryFn: async () => {
+      if (!selectedCustomerId) return [];
+      const { data, error } = await supabase.from("locations").select("id, name, address, city, state, zip").eq("customer_id", selectedCustomerId).eq("active", true);
+      if (error) throw error;
+      return data;
+    },
+    enabled: !!selectedCustomerId,
+  });
+
+  const { data: catalogProducts = [] } = useProductsServices(canAccess);
+  const invalidateProducts = useInvalidateProductsServices();
+
+  const selectedCustomer = useMemo(() => customers.find(c => c.id === selectedCustomerId), [customers, selectedCustomerId]);
+
+  const subtotal = useMemo(() => lineItems.filter(li => !li.optional).reduce((s, li) => s + li.quantity * li.unit_amount, 0), [lineItems]);
+  const discountCents = Math.round(discountAmount * 100);
+  const subtotalCents = Math.round(subtotal * 100);
+  const taxAmount = Math.round((subtotalCents - discountCents) * taxRate / 100);
+  const totalCents = subtotalCents - discountCents + taxAmount;
+
+  if (!canAccess) return <Navigate to="/" replace />;
+
+  const addLineItem = () => setLineItems(prev => [...prev, { id: makeLineId(), name: "", description: "", quantity: 1, unit_amount: 0, optional: false, image_file: null, image_preview: null }]);
+
+  const updateLineItem = (idx: number, field: keyof LineItem, value: any) => {
+    setLineItems(prev => prev.map((li, i) => i === idx ? { ...li, [field]: value } : li));
+  };
+
+  const removeLineItem = (idx: number) => setLineItems(prev => prev.filter((_, i) => i !== idx));
+
+  const saveNewProduct = async (name: string, description: string, unitCost: number) => {
+    try {
+      const { error } = await supabase.from("products_services").insert({
+        name,
+        description: description || null,
+        unit_cost: unitCost,
+        type: "service",
+      });
+      if (error) throw error;
+      invalidateProducts();
+      toast({ title: "Saved to catalog", description: `"${name}" added to your products & services.` });
+    } catch (err: any) {
+      toast({ title: "Error saving", description: err.message, variant: "destructive" });
+    }
+  };
+
+  const handleImageSelect = (idx: number, file: File) => {
+    const preview = URL.createObjectURL(file);
+    setLineItems(prev => prev.map((li, i) => i === idx ? { ...li, image_file: file, image_preview: preview } : li));
+  };
+
+  const removeImage = (idx: number) => {
+    setLineItems(prev => prev.map((li, i) => {
+      if (i === idx) {
+        if (li.image_preview) URL.revokeObjectURL(li.image_preview);
+        const anyLi = li as any;
+        if (anyLi._uploadedPath) {
+          removeStoredPaths([anyLi._uploadedPath]).catch(() => {});
+          uploadedImagePathsRef.current.delete(anyLi._uploadedPath);
+        }
+        return { ...li, image_file: null, image_preview: null };
+      }
+      return li;
+    }));
+  };
+
+  const uploadImage = async (file: File, quoteId: string, idx: number): Promise<string | null> => {
+    let body: Blob = file;
+    let ext = file.name.split(".").pop() || "jpg";
+    if (file.type?.startsWith("image/")) {
+      try {
+        body = await compressImage(file);
+        ext = "jpg";
+      } catch { body = file; }
+    }
+    const path = `${quoteId}/${idx}-${Date.now()}.${ext}`;
+    const { error } = await supabase.storage.from("quote-images").upload(path, body, { contentType: body.type || file.type });
+    if (error) return null;
+    const stored = `quote-images/${path}`;
+    uploadedImagePathsRef.current.add(stored);
+    return stored;
+  };
+
+  const handleSave = async (andSend = false) => {
+    const errors: typeof validationErrors = {};
+    if (!selectedCustomerId) errors.client = true;
+    if (selectedCustomerId && locations.length > 0 && !selectedLocationId) errors.location = true;
+    const hasEmptyName = lineItems.some(li => !li.name.trim());
+    if (hasEmptyName || lineItems.length === 0) errors.lineItemName = true;
+
+    // Validate deposit doesn't exceed total
+    if (depositMode === "deposit" && depositValue > 0) {
+      const depositAmt = depositType === "percent"
+        ? (totalCents * depositValue / 100)
+        : depositValue * 100;
+      if (depositAmt > totalCents) {
+        toast({ title: "Deposit exceeds total", description: "The required deposit must not exceed the quote total.", variant: "destructive" });
+        return;
+      }
+    }
+
+    if (Object.keys(errors).length > 0) {
+      setValidationErrors(errors);
+      return;
+    }
+    setValidationErrors({});
+    const validItems = lineItems.filter(li => li.name.trim());
+    if (validItems.length === 0) return;
+
+    setSaving(true);
+    try {
+      const { data: quote, error: qErr } = await supabase.from("quotes").insert({
+        customer_id: selectedCustomerId,
+        location_id: selectedLocationId || null,
+        subject: title || null,
+        notes: notes || null,
+        internal_notes: internalNotes || null,
+        contract_text: showContract ? contractText : null,
+        amount_total: totalCents,
+        discount_amount: discountCents,
+        tax_rate: taxRate,
+        created_by: user?.id,
+        status: andSend ? "sent" : "draft",
+        sent_at: andSend ? new Date().toISOString() : null,
+        deposit_mode: depositMode,
+        deposit_type: depositMode === "deposit" ? depositType : depositMode === "schedule" ? scheduleType : "percent",
+        deposit_value: depositMode === "deposit" ? depositValue : 0,
+      } as any).select("id").single();
+
+      if (qErr) throw qErr;
+
+      // Upload images and insert line items
+      const items = await Promise.all(validItems.map(async (li, i) => {
+        let imageUrl: string | null = null;
+        if (li.image_file) {
+          imageUrl = await uploadImage(li.image_file, quote.id, i);
+        }
+        return {
+          quote_id: quote.id,
+          description: li.optional ? `[OPTIONAL] ${li.name}: ${li.description}` : `${li.name}: ${li.description}`,
+          quantity: li.quantity,
+          unit_amount: Math.round(li.unit_amount * 100),
+          amount: Math.round(li.quantity * li.unit_amount * 100),
+          sort_order: i,
+          image_url: imageUrl,
+        };
+      }));
+
+      const { error: liErr } = await supabase.from("quote_line_items").insert(items as any);
+      if (liErr) throw liErr;
+
+      quoteSavedRef.current = true;
+      toast({ title: andSend ? "Quote created and sent" : "Quote saved as draft" });
+      logActivity({ action: "created", entityType: "quote", entityId: quote.id, entityLabel: title || "Quote", metadata: { sent: andSend } });
+      queryClient.invalidateQueries({ queryKey: ["quotes"] });
+
+      if (requestId) {
+        await supabase.from("requests").update({ status: "converted" as any }).eq("id", requestId);
+        queryClient.invalidateQueries({ queryKey: ["requests"] });
+        queryClient.invalidateQueries({ queryKey: ["request", requestId] });
+      }
+
+      navigate("/quotes");
+    } catch (err: any) {
+      toast({ title: "Error", description: err.message, variant: "destructive" });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const formatDollars = (val: number) => `$${val.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+  return (
+    <div className="min-h-screen mobile-keyboard-safe-page bg-muted/30 pb-[calc(7rem+env(safe-area-inset-bottom)+var(--keyboard-inset-height))]">
+      {/* Mobile sticky header */}
+      <div className="lg:hidden sticky top-0 z-10 bg-card border-b border-border px-4 py-3 flex items-center gap-3">
+        <button onClick={() => navigate(-1)} className="p-1">
+          <X className="h-5 w-5 text-foreground" />
+        </button>
+        <span className="text-lg font-bold text-foreground">New Quote</span>
+      </div>
+
+      {/* Top accent bar */}
+      <div className="h-1 bg-destructive/60 w-full hidden lg:block" />
+
+      <div className="max-w-5xl mx-auto px-4 md:px-8 py-4 lg:py-6 space-y-6">
+        {/* Header section */}
+        <div className="bg-card rounded-xl border border-border p-6 md:p-8 space-y-6">
+          <h1 className="text-xl md:text-2xl font-extrabold text-foreground flex items-center gap-2">
+            <span className="text-primary">📋</span> New Quote
+          </h1>
+
+          {/* Title */}
+          <div>
+            <Label className="text-xs text-muted-foreground">Title</Label>
+            <Input
+              value={title}
+              onChange={e => setTitle(e.target.value)}
+              placeholder="Title"
+              className="mt-1 text-base h-12 border-border"
+            />
+          </div>
+
+          {/* Client + Quote # row */}
+          <div className="grid grid-cols-1 md:grid-cols-[1fr_340px] gap-6">
+            {/* Left: Client card */}
+            <div>
+              {!selectedCustomerId ? (
+                <>
+                  <CustomerCombobox
+                    customers={customers}
+                    value={selectedCustomerId}
+                    onValueChange={v => { setSelectedCustomerId(v); setSelectedLocationId(""); setValidationErrors(prev => ({ ...prev, client: false })); }}
+                    placeholder="Search or select a client..."
+                    className={`h-12 ${validationErrors.client ? "border-destructive ring-1 ring-destructive" : ""}`}
+                  />
+                  {validationErrors.client && (
+                    <p className="text-destructive text-xs mt-1 flex items-center gap-1">⚠ Client is required</p>
+                  )}
+                </>
+              ) : (
+                <div className="border border-border rounded-lg p-4 space-y-3">
+                  {/* Client name + actions */}
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-foreground">{selectedCustomer?.name}</span>
+                      <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 inline-block" />
+                    </div>
+                    <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => { setSelectedCustomerId(""); setSelectedLocationId(""); }}>
+                      <MoreHorizontal className="h-4 w-4" />
+                    </Button>
+                  </div>
+
+                  {/* Property selector inside the card */}
+                  <Select value={selectedLocationId} onValueChange={v => { setSelectedLocationId(v); setValidationErrors(prev => ({ ...prev, location: false })); }}>
+                    <SelectTrigger className={`h-11 border-border ${validationErrors.location ? "border-destructive ring-1 ring-destructive" : ""}`}>
+                      <SelectValue placeholder="Select a property" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {locations.map((l: any) => (
+                        <SelectItem key={l.id} value={l.id}>{l.name} — {l.address}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  {validationErrors.location && (
+                    <p className="text-destructive text-xs mt-1 flex items-center gap-1">⚠ Property is required</p>
+                  )}
+
+                  {/* Phone + Email */}
+                  <div className="text-sm space-y-0.5 pt-1">
+                    {selectedCustomer?.phone && (
+                      <p className="text-foreground">{selectedCustomer.phone}</p>
+                    )}
+                    {selectedCustomer?.email && (
+                      <a href={`mailto:${selectedCustomer.email}`} className="text-primary hover:underline text-sm">
+                        {selectedCustomer.email}
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Right: Quote # */}
+            <div>
+              <Label className="text-xs text-muted-foreground">Quote #</Label>
+              <Input value="Auto" disabled className="mt-1 h-12 bg-muted/50 text-muted-foreground" />
+            </div>
+          </div>
+        </div>
+
+        {/* Product / Service section */}
+        <div className="bg-card rounded-xl border border-border overflow-hidden">
+          <div className="border-l-4 border-l-primary/20 p-6 md:p-8 space-y-6">
+            <h2 className="text-lg font-extrabold text-foreground">Product / Service</h2>
+
+            <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
+              <SortableContext items={lineItems.map(li => li.id)} strategy={verticalListSortingStrategy}>
+                {lineItems.map((li, idx) => (
+                  <LineItemRow
+                    key={li.id}
+                    item={li}
+                    index={idx}
+                    isOnly={lineItems.length === 1}
+                    showNameError={validationErrors.lineItemName && !li.name.trim()}
+                    onUpdate={(field, value) => { updateLineItem(idx, field, value); if (field === "name") setValidationErrors(prev => ({ ...prev, lineItemName: false })); }}
+                    onRemove={() => removeLineItem(idx)}
+                    onImageSelect={(file) => handleImageSelect(idx, file)}
+                    onImageRemove={() => removeImage(idx)}
+                    products={catalogProducts}
+                    onSaveNewProduct={saveNewProduct}
+                  />
+                ))}
+              </SortableContext>
+            </DndContext>
+
+            {isMobile ? (
+              <>
+              <div className="flex items-center justify-between py-2">
+                <h3 className="text-[15px] font-bold text-foreground">Line items</h3>
+                <button onClick={() => setAddLineItemOpen(true)} className="p-1">
+                  <Plus className="h-5 w-5 text-primary" />
+                </button>
+              </div>
+              <LineItemPickerSheet
+                open={addLineItemOpen}
+                onOpenChange={setAddLineItemOpen}
+                onItemsSelected={(items) => {
+                  setLineItems((prev) => [
+                    ...prev.filter(li => li.name),
+                    ...items.map(item => ({
+                      id: makeLineId(),
+                      name: item.description,
+                      description: item.detailDescription,
+                      quantity: item.quantity,
+                      unit_amount: item.unit_amount,
+                      optional: false,
+                      image_file: null,
+                      image_preview: null,
+                    })),
+                  ]);
+                }}
+              />
+              </>
+            ) : (
+              <div className="flex gap-3">
+                <Button type="button" onClick={addLineItem} className="gap-1.5 bg-primary hover:bg-primary/90 text-primary-foreground">
+                  <Plus className="h-3.5 w-3.5" /> Add Line Item
+                </Button>
+                <ProductServicePicker
+                  onSelect={(product) => {
+                    setLineItems((prev) => [
+                      ...prev,
+                      {
+                        id: makeLineId(),
+                        name: product.name,
+                        description: product.description || "",
+                        quantity: 1,
+                        unit_amount: Number(product.unit_cost) || 0,
+                        optional: false,
+                        image_file: null,
+                        image_preview: null,
+                      },
+                    ]);
+                  }}
+                />
+                <Button type="button" variant="outline" onClick={addLineItem} className="gap-1.5 text-primary border-primary/30 hover:bg-primary/5">
+                  Add Text
+                </Button>
+              </div>
+            )}
+          </div>
+
+          {/* Totals area */}
+          <Separator />
+          <div className="p-6 md:p-8">
+            <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-6">
+              <div className="text-sm text-muted-foreground flex items-center gap-2">
+                👁 Client view <button className="text-primary underline text-xs font-medium">Change</button>
+              </div>
+              <div className="w-full md:w-80 space-y-3">
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">Subtotal</span>
+                  <span className="text-foreground font-medium">{formatDollars(subtotal)}</span>
+                </div>
+
+                <div className="flex justify-between text-sm items-center">
+                  <span className="text-muted-foreground">Discount</span>
+                  {showDiscount ? (
+                    <div className="relative w-28">
+                      <span className="absolute left-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">$</span>
+                      <Input type="number" min={0} step="0.01" value={discountAmount || ""} onChange={e => setDiscountAmount(parseFloat(e.target.value) || 0)} className="h-8 text-xs text-right pl-5" />
+                    </div>
+                  ) : (
+                    <button onClick={() => setShowDiscount(true)} className="text-primary underline text-xs font-medium">Add Discount</button>
+                  )}
+                </div>
+
+                <div className="flex justify-between text-sm items-center">
+                  <span className="text-muted-foreground">Tax</span>
+                  {showTax ? (
+                    <div className="relative w-20">
+                      <Input type="number" min={0} max={100} step="0.5" value={taxRate || ""} onChange={e => setTaxRate(parseFloat(e.target.value) || 0)} className="h-8 text-xs text-right" />
+                      <span className="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">%</span>
+                    </div>
+                  ) : (
+                    <button onClick={() => setShowTax(true)} className="text-primary underline text-xs font-medium">Add Tax</button>
+                  )}
+                </div>
+
+                {(showTax && taxRate > 0) && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-muted-foreground">Tax amount</span>
+                    <span className="text-foreground">{formatDollars(taxAmount / 100)}</span>
+                  </div>
+                )}
+
+                <Separator />
+                <div className="flex justify-between text-sm font-bold">
+                  <span className="text-foreground">Total</span>
+                  <span className="text-foreground">{formatDollars(totalCents / 100)}</span>
+                </div>
+
+                {/* Deposit / Payment Schedule */}
+                <Separator />
+                {depositMode !== "none" ? (
+                  <div className="space-y-2">
+                    {depositMode === "deposit" && depositValue > 0 && (() => {
+                      const depositAmt = depositType === "percent"
+                        ? (totalCents * depositValue / 100) / 100
+                        : depositValue;
+                      const exceedsTotal = depositAmt > totalCents / 100;
+                      return (
+                        <>
+                          <div className="flex items-center justify-between">
+                            <button onClick={() => setDepositDialogOpen(true)} className="text-primary underline text-sm font-medium">
+                              Required Deposit
+                            </button>
+                            <div className="flex items-center gap-2">
+                              <span className="text-foreground font-medium text-sm">{formatDollars(depositAmt)}</span>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                className="h-7 w-7 text-destructive hover:text-destructive"
+                                onClick={() => { setDepositMode("none"); setDepositValue(0); }}
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </Button>
+                            </div>
+                          </div>
+                          {exceedsTotal && (
+                            <p className="text-destructive text-xs flex items-center gap-1 justify-end">
+                              ⚠ Deposit must not exceed total
+                            </p>
+                          )}
+                          {docSettings?.quote_deposit_language && (
+                            <p className="text-xs text-muted-foreground mt-1 whitespace-pre-wrap">
+                              {docSettings.quote_deposit_language.replace(/\{\{DEPOSIT_AMOUNT\}\}/gi, formatDollars(depositAmt))}
+                            </p>
+                          )}
+                        </>
+                      );
+                    })()}
+                    {depositMode === "schedule" && (
+                      <div className="flex items-center justify-between">
+                        <button onClick={() => setDepositDialogOpen(true)} className="text-primary underline text-sm font-medium">
+                          Payment Schedule
+                        </button>
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs text-muted-foreground">Split into {schedulePayments.length} invoices</span>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-7 w-7 text-destructive hover:text-destructive"
+                            onClick={() => { setDepositMode("none"); setSchedulePayments([{ amount: 0, description: "Payment 1", isDeposit: false }, { amount: 0, description: "Payment 2", isDeposit: false }]); }}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (companySettings?.allow_deposits ?? true) ? (
+                  <button onClick={() => { setDialogDepositMode("deposit"); setDepositDialogOpen(true); }} className="text-primary underline text-xs font-medium">
+                    Add Deposit or Payment Schedule
+                  </button>
+                ) : (
+                  <span className="text-xs text-muted-foreground">Deposits are disabled in Online payments settings.</span>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Contract / Disclaimer */}
+        {showContract && (
+          <div className="bg-card rounded-xl border border-border p-6 md:p-8 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-lg font-extrabold text-foreground">Contract / Disclaimer</h2>
+              <Button variant="ghost" size="icon" onClick={() => setShowContract(false)} className="text-muted-foreground hover:text-destructive">
+                <Trash2 className="h-4 w-4" />
+              </Button>
+            </div>
+            <div>
+              <Label className="text-xs text-muted-foreground">Description</Label>
+              <Textarea
+                value={contractText}
+                onChange={e => setContractText(e.target.value)}
+                className="mt-1 min-h-[100px] resize-y"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <Checkbox id="apply-future" />
+              <label htmlFor="apply-future" className="text-sm text-muted-foreground cursor-pointer">Apply to all future quotes</label>
+            </div>
+          </div>
+        )}
+
+        {/* Internal Notes */}
+        <div className="bg-card rounded-xl border border-border border-dashed p-6 md:p-8 space-y-4">
+          <h2 className="text-lg font-extrabold text-foreground">Notes</h2>
+          <Textarea
+            value={internalNotes}
+            onChange={e => setInternalNotes(e.target.value)}
+            placeholder="Leave an internal note for yourself or a team member"
+            className="min-h-[120px] resize-y border-dashed"
+          />
+        </div>
+
+        {/* Partner Referral */}
+      </div>
+
+      {/* Sticky footer */}
+      <div className="fixed left-0 right-0 mobile-keyboard-safe-footer bg-card border-t border-border px-4 md:px-6 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] z-20">
+        <div className="max-w-5xl mx-auto flex items-center justify-end gap-3">
+          <Button variant="outline" onClick={() => navigate(-1)} disabled={saving}>
+            Cancel
+          </Button>
+          <div className="flex">
+            <Button onClick={() => handleSave(false)} disabled={saving} className="bg-primary hover:bg-primary/90 text-primary-foreground rounded-r-none gap-1.5">
+              {saving && <Loader2 className="h-4 w-4 animate-spin" />}
+              Save Quote
+            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button disabled={saving} className="bg-primary hover:bg-primary/90 text-primary-foreground rounded-l-none border-l border-primary-foreground/20 px-2">
+                  <ChevronDown className="h-4 w-4" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-56">
+                <DropdownMenuItem onClick={() => setEmailDialogOpen(true)} className="gap-2 cursor-pointer">
+                  <Mail className="h-4 w-4 text-muted-foreground" />
+                  Send as Email
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setSmsDialogOpen(true)} className="gap-2 cursor-pointer">
+                  <MessageSquare className="h-4 w-4 text-muted-foreground" />
+                  Send as Text Message
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => handleSave(false)} className="gap-2 cursor-pointer">
+                  <ArrowRightLeft className="h-4 w-4 text-muted-foreground" />
+                  Convert to Job
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => handleSave(true)} className="gap-2 cursor-pointer">
+                  <Clock className="h-4 w-4 text-muted-foreground" />
+                  Mark as Awaiting Response
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </div>
+      </div>
+
+      {selectedCustomer && (
+        <>
+          <QuoteSmsDialog
+            open={smsDialogOpen}
+            onOpenChange={setSmsDialogOpen}
+            customerName={selectedCustomer.name}
+            customerPhone={selectedCustomer.phone || null}
+            quoteNumber="Auto"
+            companyName={companySettings?.company_name || DEFAULT_COMPANY_NAME}
+          />
+          <QuoteEmailDialog
+            open={emailDialogOpen}
+            onOpenChange={setEmailDialogOpen}
+            onSend={async () => { await handleSave(true); }}
+            customerName={selectedCustomer.name}
+            customerEmail={selectedCustomer.email || null}
+            quoteNumber="Auto"
+            companyName={companySettings?.company_name || DEFAULT_COMPANY_NAME}
+            companyEmail={companySettings?.email || DEFAULT_COMPANY_EMAIL}
+            totalFormatted={formatDollars(subtotal)}
+          />
+        </>
+      )}
+
+      {/* Deposit / Payment Schedule Dialog */}
+      <Dialog open={depositDialogOpen} onOpenChange={setDepositDialogOpen}>
+        <DialogContent className="mobile-keyboard-safe-dialog sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="text-xl font-bold">Deposit or Payment Schedule</DialogTitle>
+          </DialogHeader>
+
+          <RadioGroup
+            value={dialogDepositMode}
+            onValueChange={(v: "deposit" | "schedule") => setDialogDepositMode(v)}
+            className="space-y-4 py-4"
+          >
+            <label className="flex items-start gap-3 cursor-pointer">
+              <RadioGroupItem value="deposit" className="mt-1" />
+              <div>
+                <p className="font-medium text-foreground">Deposit only</p>
+                <p className="text-sm text-muted-foreground">Collect an upfront payment on quote approval</p>
+              </div>
+            </label>
+
+            {dialogDepositMode === "deposit" && (
+              <div className="ml-7 flex items-center justify-between gap-4">
+                {/* Segmented toggle */}
+                <div className="inline-flex rounded-md border border-border overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setDepositType("percent")}
+                    className={`px-5 py-2 text-sm font-medium transition-colors ${
+                      depositType === "percent"
+                        ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
+                        : "text-muted-foreground hover:bg-muted/50"
+                    }`}
+                  >
+                    %
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDepositType("flat")}
+                    className={`px-5 py-2 text-sm font-medium transition-colors ${
+                      depositType === "flat"
+                        ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
+                        : "text-muted-foreground hover:bg-muted/50"
+                    }`}
+                  >
+                    $
+                  </button>
+                </div>
+                {/* Value input */}
+                <Input
+                  type="number"
+                  min={0}
+                  max={depositType === "percent" ? 100 : undefined}
+                  step={depositType === "percent" ? 1 : 0.01}
+                  value={depositValue || ""}
+                  onChange={e => setDepositValue(parseFloat(e.target.value) || 0)}
+                  className="h-10 w-32 text-sm text-right"
+                  placeholder={depositType === "percent" ? "0%" : "$0.00"}
+                />
+              </div>
+            )}
+
+            <label className="flex items-start gap-3 cursor-pointer">
+              <RadioGroupItem value="schedule" className="mt-1" />
+              <div>
+                <p className="font-medium text-foreground">Payment Schedule</p>
+                <p className="text-sm text-muted-foreground">Split the job into multiple invoices</p>
+              </div>
+            </label>
+
+            {dialogDepositMode === "schedule" && (
+              <div className="ml-7 space-y-4">
+                {/* Split by toggle */}
+                <div className="flex items-center gap-3">
+                  <span className="text-sm text-muted-foreground">Split payments by</span>
+                  <div className="inline-flex rounded-md border border-border overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setScheduleType("percent")}
+                      className={`px-5 py-2 text-sm font-medium transition-colors ${
+                        scheduleType === "percent"
+                          ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
+                          : "text-muted-foreground hover:bg-muted/50"
+                      }`}
+                    >
+                      %
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setScheduleType("flat")}
+                      className={`px-5 py-2 text-sm font-medium transition-colors ${
+                        scheduleType === "flat"
+                          ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
+                          : "text-muted-foreground hover:bg-muted/50"
+                      }`}
+                    >
+                      $
+                    </button>
+                  </div>
+                </div>
+
+                {/* Table header */}
+                <div className="grid grid-cols-[80px_1fr_100px_32px] gap-2 text-xs font-semibold text-muted-foreground uppercase tracking-wide">
+                  <span>Amount</span>
+                  <span>Description</span>
+                  <span>Total</span>
+                  <span />
+                </div>
+
+                {/* Payment rows */}
+                {schedulePayments.map((payment, idx) => {
+                  const paymentTotal = scheduleType === "percent"
+                    ? (totalCents * payment.amount / 100) / 100
+                    : payment.amount;
+                  return (
+                    <div key={idx} className="space-y-2">
+                      <div className="grid grid-cols-[80px_1fr_100px_32px] gap-2 items-center">
+                        <Input
+                          type="number"
+                          min={0}
+                          value={payment.amount || ""}
+                          onChange={e => {
+                            const val = parseFloat(e.target.value) || 0;
+                            setSchedulePayments(prev => prev.map((p, i) => i === idx ? { ...p, amount: val } : p));
+                          }}
+                          className="h-9 text-sm"
+                          placeholder={scheduleType === "percent" ? "0%" : "$0"}
+                        />
+                        <Input
+                          value={payment.description}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setSchedulePayments(prev => prev.map((p, i) => i === idx ? { ...p, description: val } : p));
+                          }}
+                          className="h-9 text-sm"
+                        />
+                        <Input
+                          value={formatDollars(paymentTotal)}
+                          disabled
+                          className="h-9 text-sm bg-muted/30"
+                        />
+                        {schedulePayments.length > 2 ? (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8 text-destructive hover:text-destructive"
+                            onClick={() => setSchedulePayments(prev => prev.filter((_, i) => i !== idx))}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        ) : <span />}
+                      </div>
+                      {idx === 0 && (
+                        <div className="flex items-center gap-2 ml-1">
+                          <Checkbox
+                            id={`deposit-check-${idx}`}
+                            checked={payment.isDeposit}
+                            onCheckedChange={(checked) => {
+                              setSchedulePayments(prev => prev.map((p, i) => i === idx ? { ...p, isDeposit: !!checked } : p));
+                            }}
+                          />
+                          <label htmlFor={`deposit-check-${idx}`} className="text-sm text-muted-foreground cursor-pointer">
+                            Required quote deposit
+                          </label>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {/* Progress bar */}
+                <div className="flex items-center gap-2">
+                  <span className="text-muted-foreground text-xs">◂</span>
+                  <div className="flex-1 h-2 bg-muted rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-foreground rounded-full transition-all"
+                      style={{
+                        width: `${Math.min(100, schedulePayments.reduce((sum, p) => sum + (scheduleType === "percent" ? p.amount : (totalCents > 0 ? (p.amount / (totalCents / 100)) * 100 : 0)), 0))}%`
+                      }}
+                    />
+                  </div>
+                  <span className="text-muted-foreground text-xs">▸</span>
+                </div>
+
+                {/* Add invoice button */}
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="w-full gap-1.5 text-primary border-primary/30 hover:bg-primary/5"
+                  onClick={() => setSchedulePayments(prev => [...prev, { amount: 0, description: `Payment ${prev.length + 1}`, isDeposit: false }])}
+                >
+                  <Plus className="h-3.5 w-3.5" /> Add Invoice to Payment Schedule
+                </Button>
+              </div>
+            )}
+          </RadioGroup>
+
+          <DialogFooter className="flex items-center justify-between sm:justify-between">
+            <Button
+              variant="outline"
+              className="text-destructive border-destructive/30 hover:bg-destructive/5"
+              onClick={() => {
+                setDepositMode("none");
+                setDepositValue(0);
+                setDepositDialogOpen(false);
+              }}
+            >
+              Delete
+            </Button>
+            <div className="flex gap-2">
+              <Button variant="outline" onClick={() => setDepositDialogOpen(false)}>Cancel</Button>
+              <Button
+                className="bg-primary hover:bg-primary/90 text-primary-foreground"
+                onClick={() => {
+                  setDepositMode(dialogDepositMode);
+                  setDepositDialogOpen(false);
+                }}
+              >
+                Save
+              </Button>
+            </div>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+/* ─── Line Item Row ─── */
+function LineItemRow({
+  item, index, isOnly, showNameError, onUpdate, onRemove, onImageSelect, onImageRemove, products, onSaveNewProduct,
+}: {
+  item: LineItem; index: number; isOnly: boolean; showNameError?: boolean;
+  onUpdate: (field: keyof LineItem, value: any) => void;
+  onRemove: () => void;
+  onImageSelect: (file: File) => void;
+  onImageRemove: () => void;
+  products: { id: string; name: string; description: string | null; type: string; unit_cost: number | null }[];
+  onSaveNewProduct: (name: string, description: string, unitCost: number) => void;
+}) {
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [nameOpen, setNameOpen] = useState(false);
+  const nameRef = useRef<HTMLDivElement>(null);
+
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: item.id });
+  const style = { transform: CSS.Transform.toString(transform), transition, opacity: isDragging ? 0.5 : 1 };
+
+  const filteredProducts = useMemo(() => {
+    if (!item.name.trim()) return products;
+    const q = item.name.toLowerCase();
+    return products.filter(p => p.name.toLowerCase().includes(q) || p.description?.toLowerCase().includes(q));
+  }, [products, item.name]);
+
+  useEffect(() => {
+    const handler = (e: MouseEvent) => {
+      if (nameRef.current && !nameRef.current.contains(e.target as Node)) setNameOpen(false);
+    };
+    document.addEventListener("mousedown", handler);
+    return () => document.removeEventListener("mousedown", handler);
+  }, []);
+
+  return (
+    <div ref={setNodeRef} style={style} className="space-y-3 pb-5 border-b border-border last:border-b-0 relative group">
+      {/* Name / Qty / Price / Total row */}
+      <div className="grid grid-cols-1 md:grid-cols-[auto_1fr_100px_130px_130px] gap-3 items-end">
+        {/* Drag handle */}
+        <div
+          {...attributes}
+          {...listeners}
+          className="hidden md:flex items-center justify-center h-11 mt-auto cursor-grab active:cursor-grabbing text-muted-foreground/40 hover:text-muted-foreground transition-colors"
+          title="Drag to reorder"
+        >
+          <GripVertical className="h-4 w-4" />
+        </div>
+        <div ref={nameRef} className="relative">
+          <Label className="text-xs text-muted-foreground">Name ℹ️</Label>
+          <Input
+            value={item.name}
+            onChange={e => { onUpdate("name", e.target.value); setNameOpen(true); }}
+            onFocus={() => setNameOpen(true)}
+            placeholder="Search or type product/service name"
+            className={`mt-1 h-11 ${showNameError ? "border-destructive ring-1 ring-destructive" : ""}`}
+          />
+          {nameOpen && (item.name.trim() || filteredProducts.length > 0) && (
+            <div className="absolute z-50 left-0 right-0 top-full mt-1 bg-popover border border-border rounded-lg shadow-lg max-h-60 overflow-y-auto">
+              {filteredProducts.map(p => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="w-full text-left px-3 py-2 hover:bg-muted/50 transition-colors flex items-center justify-between gap-2"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    onUpdate("name", p.name);
+                    onUpdate("description", p.description || "");
+                    onUpdate("unit_amount", Number(p.unit_cost) || 0);
+                    setNameOpen(false);
+                  }}
+                >
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-foreground truncate">{p.name}</p>
+                    {p.description && <p className="text-xs text-muted-foreground truncate">{p.description}</p>}
+                  </div>
+                  {p.unit_cost != null && (
+                    <span className="text-xs font-medium text-foreground shrink-0">${Number(p.unit_cost).toFixed(2)}</span>
+                  )}
+                </button>
+              ))}
+              {item.name.trim() && !products.some(p => p.name.toLowerCase() === item.name.trim().toLowerCase()) && (
+                <button
+                  type="button"
+                  className="w-full text-left px-3 py-2.5 hover:bg-muted/50 transition-colors flex items-center gap-2 border-t border-border text-primary font-medium text-sm"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    onSaveNewProduct(item.name.trim(), item.description, item.unit_amount);
+                    setNameOpen(false);
+                  }}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Create new item
+                </button>
+              )}
+            </div>
+          )}
+          {showNameError && (
+            <p className="text-destructive text-xs mt-1 flex items-center gap-1">⚠ Line item name is required</p>
+          )}
+        </div>
+        <div>
+          <Label className="text-xs text-muted-foreground">Quantity</Label>
+          <Input
+            type="number" min={1}
+            value={item.quantity}
+            onChange={e => onUpdate("quantity", parseInt(e.target.value) || 1)}
+            className="mt-1 h-11 text-center"
+          />
+        </div>
+        <div>
+          <Label className="text-xs text-muted-foreground">Unit price</Label>
+          <div className="relative mt-1">
+            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground">$</span>
+            <Input
+              type="number" min={0} step="0.01"
+              value={item.unit_amount || ""}
+              onChange={e => onUpdate("unit_amount", parseFloat(e.target.value) || 0)}
+              className="h-11 pl-7 text-right"
+            />
+          </div>
+        </div>
+        <div>
+          <Label className="text-xs text-muted-foreground">Total</Label>
+          <Input
+            value={`$${(item.quantity * item.unit_amount).toFixed(2)}`}
+            disabled
+            className="mt-1 h-11 bg-muted/30 text-foreground font-medium"
+          />
+        </div>
+      </div>
+
+      {/* Description + Image */}
+      <div className="grid grid-cols-1 md:grid-cols-[1fr_160px] gap-3">
+        <div>
+          <Label className="text-xs text-muted-foreground">Description</Label>
+          <Textarea
+            value={item.description}
+            onChange={e => onUpdate("description", e.target.value)}
+            placeholder="Description"
+            className="mt-1 min-h-[100px] resize-y"
+          />
+        </div>
+        <div>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={e => { if (e.target.files?.[0]) onImageSelect(e.target.files[0]); }}
+          />
+          {item.image_preview ? (
+            <div className="relative mt-5 w-full aspect-square rounded-lg overflow-hidden border border-border bg-muted/20">
+              <img src={item.image_preview} alt="" className="w-full h-full object-cover" loading="lazy" decoding="async" />
+              <button
+                onClick={onImageRemove}
+                className="absolute top-1 right-1 bg-foreground/70 text-background rounded-full p-0.5 hover:bg-foreground transition-colors"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ) : (
+            <button
+              onClick={() => fileRef.current?.click()}
+              className="mt-5 w-full aspect-square rounded-lg border-2 border-dashed border-border hover:border-primary/40 flex flex-col items-center justify-center gap-1 text-muted-foreground/50 hover:text-primary/60 transition-colors"
+            >
+              <ImageIcon className="h-6 w-6" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Optional + Remove */}
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2">
+          <Checkbox
+            checked={item.optional}
+            onCheckedChange={v => onUpdate("optional", !!v)}
+            id={`optional-${index}`}
+          />
+          <label htmlFor={`optional-${index}`} className="text-sm text-muted-foreground cursor-pointer">Mark as optional</label>
+        </div>
+        {!isOnly && (
+          <Button variant="ghost" size="sm" onClick={onRemove} className="text-muted-foreground hover:text-destructive gap-1">
+            <Trash2 className="h-3.5 w-3.5" /> Remove
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}

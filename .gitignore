@@ -1,0 +1,53 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Env / secrets
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Supabase CLI
+supabase/.temp/
+
+# Native build artifacts
+android/app/build/
+android/build/
+android/.gradle/
+ios/App/Pods/
+ios/App/build/
+
+# Test / build output
+coverage/
+.tmp_skip
+
+# Native shells are regenerated (npx cap add ...); never commit foreign
+# google-services.json / signing config. Native apps are being rebuilt as
+# true native clients anyway.
+android/
+ios/
+
+# TS build info
+*.tsbuildinfo

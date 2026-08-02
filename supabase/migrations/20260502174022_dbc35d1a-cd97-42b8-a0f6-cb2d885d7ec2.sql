@@ -1,0 +1,2 @@
+ALTER TABLE public.training_quiz_questions DROP CONSTRAINT IF EXISTS training_quiz_questions_question_type_check;
+ALTER TABLE public.training_quiz_questions ADD CONSTRAINT training_quiz_questions_question_type_check CHECK (question_type = ANY (ARRAY['mc'::text, 'tf'::text, 'paragraph'::text]));

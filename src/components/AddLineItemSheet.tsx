@@ -1,0 +1,234 @@
+import { useState } from "react";
+import { X, CalendarDays } from "lucide-react";
+import { Sheet, SheetContent } from "@/components/ui/sheet";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Button } from "@/components/ui/button";
+import { Switch } from "@/components/ui/switch";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Calendar } from "@/components/ui/calendar";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { supabase } from "@/integrations/supabase/client";
+import { useQueryClient } from "@tanstack/react-query";
+import { useToast } from "@/hooks/use-toast";
+import { format } from "date-fns";
+
+interface AddLineItemSheetProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSave: (item: {
+    name: string;
+    description: string;
+    type: string;
+    unit_price: number;
+    quantity: number;
+    service_date?: string;
+  }) => void;
+}
+
+export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLineItemSheetProps) {
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
+
+  const [type, setType] = useState("service");
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [unitPrice, setUnitPrice] = useState("");
+  const [quantity, setQuantity] = useState("1");
+  const [serviceDate, setServiceDate] = useState<Date | undefined>();
+  const [saveToCatalog, setSaveToCatalog] = useState(true);
+  const [nameError, setNameError] = useState(false);
+  const [saving, setSaving] = useState(false);
+
+  const reset = () => {
+    setType("service");
+    setName("");
+    setDescription("");
+    setUnitPrice("");
+    setQuantity("1");
+    setServiceDate(undefined);
+    setSaveToCatalog(true);
+    setNameError(false);
+  };
+
+  const handleClose = () => {
+    reset();
+    onOpenChange(false);
+  };
+
+  const handleSave = async () => {
+    if (!name.trim()) {
+      setNameError(true);
+      return;
+    }
+    setNameError(false);
+    setSaving(true);
+
+    const parsedPrice = parseFloat(unitPrice) || 0;
+    const parsedQty = parseInt(quantity) || 1;
+
+    // Optionally save to products_services catalog
+    if (saveToCatalog) {
+      try {
+        await supabase.from("products_services").insert({
+          name: name.trim(),
+          description: description.trim() || null,
+          type,
+          unit_cost: parsedPrice,
+        });
+        queryClient.invalidateQueries({ queryKey: ["products-services-picker"] });
+        queryClient.invalidateQueries({ queryKey: ["products-services"] });
+      } catch {
+        // silently continue — item still gets added to the form
+      }
+    }
+
+    onSave({
+      name: name.trim(),
+      description: description.trim(),
+      type,
+      unit_price: parsedPrice,
+      quantity: parsedQty,
+      service_date: serviceDate ? format(serviceDate, "yyyy-MM-dd") : undefined,
+    });
+
+    setSaving(false);
+    handleClose();
+  };
+
+  return (
+    <Sheet open={open} onOpenChange={(v) => { if (!v) handleClose(); }}>
+      <SheetContent side="bottom" className="h-[100dvh] p-0 rounded-none [&>button]:hidden">
+        {/* Header */}
+        <div className="sticky top-0 z-10 bg-background border-b border-border px-4 py-3 pt-[calc(0.75rem+env(safe-area-inset-top))] flex items-center gap-3">
+          <button onClick={handleClose} className="p-1 -ml-1">
+            <X className="h-5 w-5 text-foreground" />
+          </button>
+          <h2 className="text-lg font-bold text-foreground">Add line item</h2>
+        </div>
+
+        <div className="flex-1 overflow-y-auto pb-24">
+          {/* Type / Name / Description section */}
+          <div className="px-4 pt-5 pb-4 space-y-4">
+            {/* Type */}
+            <div>
+              <Select value={type} onValueChange={setType}>
+                <SelectTrigger className="h-14">
+                  <div className="flex flex-col items-start">
+                    <span className="text-xs text-muted-foreground">Type</span>
+                    <SelectValue />
+                  </div>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="service">Service</SelectItem>
+                  <SelectItem value="product">Product</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            {/* Name */}
+            <div>
+              <Input
+                placeholder="Name"
+                value={name}
+                onChange={(e) => { setName(e.target.value); setNameError(false); }}
+                className={`h-14 text-base ${nameError ? "border-destructive text-destructive placeholder:text-destructive" : ""}`}
+              />
+              {nameError && (
+                <p className="text-destructive text-xs mt-1 flex items-center gap-1">
+                  <span className="inline-block w-3.5 h-3.5 rounded-full border border-destructive text-destructive text-[10px] flex items-center justify-center font-bold">!</span>
+                  Enter a name
+                </p>
+              )}
+            </div>
+
+            {/* Description */}
+            <Textarea
+              placeholder="Description"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              className="min-h-[80px] text-base resize-none"
+            />
+          </div>
+
+          {/* Divider */}
+          <div className="h-2 bg-muted/40" />
+
+          {/* Pricing section */}
+          <div className="px-4 py-4 space-y-4">
+            {/* Unit Price */}
+            <div className="relative">
+              <Input
+                type="number"
+                inputMode="decimal"
+                step="0.01"
+                min="0"
+                value={unitPrice}
+                onChange={(e) => setUnitPrice(e.target.value)}
+                placeholder="$0"
+                className="h-14 text-base pl-4 pt-6"
+              />
+              <span className="absolute left-4 top-2 text-xs text-muted-foreground">Unit Price</span>
+            </div>
+
+            {/* Quantity */}
+            <div className="relative">
+              <Input
+                type="number"
+                inputMode="numeric"
+                min="1"
+                value={quantity}
+                onChange={(e) => setQuantity(e.target.value)}
+                placeholder="1"
+                className="h-14 text-base pl-4 pt-6"
+              />
+              <span className="absolute left-4 top-2 text-xs text-muted-foreground">Quantity</span>
+            </div>
+
+            {/* Service date */}
+            <Popover>
+              <PopoverTrigger asChild>
+                <button className="w-full h-14 border border-input rounded-md px-4 flex items-center gap-3 text-left bg-background hover:bg-muted/30 transition-colors">
+                  <CalendarDays className="h-5 w-5 text-muted-foreground shrink-0" />
+                  <span className={serviceDate ? "text-base text-foreground" : "text-base text-muted-foreground"}>
+                    {serviceDate ? format(serviceDate, "MMM d, yyyy") : "Service date"}
+                  </span>
+                </button>
+              </PopoverTrigger>
+              <PopoverContent className="w-auto p-0" align="start">
+                <Calendar
+                  mode="single"
+                  selected={serviceDate}
+                  onSelect={setServiceDate}
+                  initialFocus
+                />
+              </PopoverContent>
+            </Popover>
+          </div>
+
+          {/* Divider */}
+          <div className="h-2 bg-muted/40" />
+
+          {/* Save toggle */}
+          <div className="px-4 py-4 space-y-4">
+            <div className="flex items-center justify-between">
+              <span className="text-sm text-foreground">Save to products and services</span>
+              <Switch checked={saveToCatalog} onCheckedChange={setSaveToCatalog} />
+            </div>
+          </div>
+        </div>
+
+        {/* Sticky footer */}
+        <div className="fixed bottom-0 left-0 right-0 p-4 bg-background border-t border-border safe-area-bottom">
+          <Button
+            onClick={handleSave}
+            disabled={saving}
+            className="w-full h-12 text-base font-semibold bg-primary hover:bg-primary/90 text-primary-foreground"
+          >
+            {saving ? "Saving…" : "Save Line Item"}
+          </Button>
+        </div>
+      </SheetContent>
+    </Sheet>
+  );
+}

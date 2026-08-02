@@ -1,0 +1,1771 @@
+import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
+import Stripe from "https://esm.sh/stripe@18.5.0";
+import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
+};
+
+serve(async (req) => {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { headers: corsHeaders });
+  }
+
+  const supabase = createClient(
+    Deno.env.get("SUPABASE_URL")!,
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+    { auth: { persistSession: false } }
+  );
+
+  try {
+    // Auth check
+    const authHeader = req.headers.get("Authorization");
+    if (!authHeader) throw new Error("Unauthorized");
+    const token = authHeader.replace("Bearer ", "");
+    const { data: userData, error: userError } = await supabase.auth.getUser(token);
+    if (userError || !userData.user) throw new Error("Unauthorized");
+    const userId = userData.user.id;
+
+    // Check admin or manager role
+    const { data: roles } = await supabase
+      .from("user_roles")
+      .select("role")
+      .eq("user_id", userId);
+    const userRoles = (roles || []).map((r: any) => r.role);
+    if (!userRoles.includes("admin") && !userRoles.includes("manager")) {
+      throw new Error("Forbidden: admin or manager role required");
+    }
+
+    const body = await req.json();
+    const { action } = body;
+
+    // ── CHECK STRIPE CONNECTION ──
+    if (action === "check_stripe") {
+      const stripeKey = Deno.env.get("STRIPE_SECRET_KEY");
+      if (!stripeKey) {
+        return new Response(JSON.stringify({ connected: false, reason: "No Stripe key configured" }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      // Validate key format
+      const keyType = stripeKey.startsWith("sk_live_") ? "live"
+        : stripeKey.startsWith("sk_test_") ? "test"
+        : stripeKey.startsWith("rk_live_") ? "restricted_live"
+        : stripeKey.startsWith("rk_test_") ? "restricted_test"
+        : "unknown";
+
+      if (keyType === "unknown") {
+        return new Response(JSON.stringify({ connected: false, reason: "Invalid key format. Expected sk_live_, sk_test_, rk_live_, or rk_test_ prefix." }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      // Try a lightweight API call that works with most key types
+      try {
+        const stripe = new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" });
+        // List customers with limit 1 — most restricted keys allow this
+        await stripe.customers.list({ limit: 1 });
+        return new Response(JSON.stringify({
+          connected: true,
+          key_type: keyType,
+          mode: keyType.includes("live") ? "live" : "test",
+        }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      } catch (e) {
+        const errMsg = e instanceof Error ? e.message : String(e);
+        // If the error is about permissions, the key IS valid — just restricted
+        if (errMsg.includes("does not have the required permissions")) {
+          return new Response(JSON.stringify({
+            connected: true,
+            key_type: keyType,
+            mode: keyType.includes("live") ? "live" : "test",
+            warning: "Restricted key — some features may be limited.",
+          }), {
+            headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
+        console.error("[check_stripe] Error:", errMsg);
+        return new Response(JSON.stringify({ connected: false, reason: errMsg }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+    }
+
+    const stripeKey = Deno.env.get("STRIPE_SECRET_KEY");
+    if (!stripeKey) throw new Error("STRIPE_SECRET_KEY not configured");
+    const stripe = new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" });
+
+    // ── CREATE INVOICE ──
+    if (action === "create") {
+      const {
+        customer_id,
+        location_id,
+        job_id,
+        line_items,
+        due_date,
+        description,
+        notes,
+        partner_company_id,
+        rev_share_type,
+        rev_share_value,
+        draft_only,
+        accept_card = true,
+        accept_ach = true,
+      } = body;
+      if (!customer_id || !line_items?.length) throw new Error("customer_id and line_items required");
+
+      const totalAmount = line_items.reduce((sum: number, li: any) => sum + (li.quantity * li.unit_amount), 0);
+
+      let stripeCustomerId: string | null = null;
+      let stripeInvoiceId: string | null = null;
+
+      // Map our toggles to Stripe's payment_method_types. If both are off
+      // we leave it undefined so Stripe falls back to account defaults
+      // rather than rejecting the invoice with an empty array.
+      const paymentMethodTypes: string[] = [];
+      if (accept_card) paymentMethodTypes.push("card");
+      if (accept_ach) paymentMethodTypes.push("us_bank_account");
+
+      // Only touch Stripe when NOT saving as a draft. Drafts live in our DB
+      // only — this lets us save invoices for customers without an email,
+      // and Stripe is created lazily when the invoice is actually sent.
+      if (!draft_only) {
+        const { data: customer } = await supabase
+          .from("customers")
+          .select("name, email")
+          .eq("id", customer_id)
+          .single();
+        if (!customer) throw new Error("Customer not found");
+
+        if (customer.email) {
+          const existing = await stripe.customers.list({ email: customer.email, limit: 1 });
+          stripeCustomerId = existing.data.length > 0
+            ? existing.data[0].id
+            : (await stripe.customers.create({ name: customer.name, email: customer.email })).id;
+        } else {
+          stripeCustomerId = (await stripe.customers.create({ name: customer.name })).id;
+        }
+
+        const stripeInvoice = await stripe.invoices.create({
+          customer: stripeCustomerId,
+          collection_method: "send_invoice",
+          days_until_due: due_date ? Math.max(1, Math.ceil((new Date(due_date).getTime() - Date.now()) / 86400000)) : 30,
+          description: description || undefined,
+          payment_settings: {
+            payment_method_types: paymentMethodTypes.length > 0 ? paymentMethodTypes : undefined,
+          },
+        });
+        stripeInvoiceId = stripeInvoice.id;
+
+        for (const li of line_items) {
+          await stripe.invoiceItems.create({
+            customer: stripeCustomerId,
+            invoice: stripeInvoiceId,
+            description: li.description,
+            amount: li.quantity * li.unit_amount,
+            currency: "usd",
+          });
+        }
+      }
+
+      // Save to our database
+      const { data: invoice, error: insertError } = await supabase
+        .from("invoices")
+        .insert({
+          customer_id,
+          location_id: location_id || null,
+          job_id: job_id || null,
+          stripe_invoice_id: stripeInvoiceId,
+          stripe_customer_id: stripeCustomerId,
+          status: "draft",
+          amount_due: totalAmount,
+          currency: "usd",
+          due_date: due_date || null,
+          description: description || null,
+          notes: notes || null,
+          created_by: userId,
+          partner_company_id: partner_company_id || null,
+          rev_share_type: rev_share_type || null,
+          rev_share_value: rev_share_value ?? null,
+          accept_card,
+          accept_ach,
+        })
+        .select()
+        .single();
+      if (insertError) throw insertError;
+
+      // Save line items
+      const lineItemRows = line_items.map((li: any) => ({
+        invoice_id: invoice.id,
+        description: li.description,
+        quantity: li.quantity,
+        unit_amount: li.unit_amount,
+        amount: li.quantity * li.unit_amount,
+      }));
+      await supabase.from("invoice_line_items").insert(lineItemRows);
+
+      return new Response(JSON.stringify({ invoice }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── FINALIZE (SEND) INVOICE ──
+    if (action === "finalize") {
+      const { invoice_id } = body;
+      const { data: inv } = await supabase
+        .from("invoices")
+        .select("stripe_invoice_id")
+        .eq("id", invoice_id)
+        .single();
+      if (!inv) throw new Error("Invoice not found");
+
+      if (!inv.stripe_invoice_id) {
+        // No Stripe invoice — just mark as sent locally
+        await supabase
+          .from("invoices")
+          .update({ status: "sent", issued_at: new Date().toISOString() })
+          .eq("id", invoice_id);
+        return new Response(JSON.stringify({ success: true }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      // Handle repeated/concurrent send attempts safely (idempotent behavior)
+      let stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+      if (stripeInv.status === "draft") {
+        try {
+          stripeInv = await stripe.invoices.finalizeInvoice(inv.stripe_invoice_id);
+        } catch (finalizeError) {
+          const finalizeMsg = finalizeError instanceof Error ? finalizeError.message : String(finalizeError);
+          if (
+            finalizeMsg.toLowerCase().includes("already finalized") ||
+            finalizeMsg.toLowerCase().includes("non-draft") ||
+            finalizeMsg.toLowerCase().includes("re-finalize")
+          ) {
+            // Another request finalized it first; continue with current status
+            stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+          } else {
+            throw finalizeError;
+          }
+        }
+      }
+
+      if (stripeInv.status === "open") {
+        try {
+          await stripe.invoices.sendInvoice(inv.stripe_invoice_id);
+        } catch (sendError) {
+          const sendMsg = sendError instanceof Error ? sendError.message : String(sendError);
+          // Ignore duplicate-send errors so the endpoint remains idempotent
+          if (!sendMsg.toLowerCase().includes("already")) {
+            throw sendError;
+          }
+        }
+      }
+
+      await supabase
+        .from("invoices")
+        .update({
+          status: stripeInv.status === "paid" ? "paid" : "sent",
+          issued_at: new Date().toISOString(),
+          amount_due: stripeInv.amount_due,
+          amount_paid: stripeInv.amount_paid,
+          paid_at: stripeInv.status === "paid" && (stripeInv as any).status_transitions?.paid_at
+            ? new Date((stripeInv as any).status_transitions.paid_at * 1000).toISOString()
+            : null,
+        })
+        .eq("id", invoice_id);
+
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── SEND PORTAL EMAIL ──
+    // Finalizes the Stripe invoice (without triggering Stripe's hosted email)
+    // and sends OUR branded transactional email containing the client-portal pay link.
+    if (action === "send_portal_email") {
+      const { invoice_id } = body;
+      if (!invoice_id) throw new Error("invoice_id required");
+
+      const { data: inv } = await supabase
+        .from("invoices")
+        .select("id, stripe_invoice_id, customer_id, invoice_number, amount_due, amount_paid, due_date")
+        .eq("id", invoice_id)
+        .single();
+      if (!inv) throw new Error("Invoice not found");
+
+      // Finalize without auto_advance email (mark as ready but do not let Stripe email it)
+      let hostedInvoiceUrl: string | null = null;
+      if (inv.stripe_invoice_id) {
+        const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+        if (stripeInv.status === "draft") {
+          try {
+            // auto_advance=false prevents Stripe from auto-sending its own hosted email
+            await stripe.invoices.update(inv.stripe_invoice_id, { auto_advance: false });
+            const finalized = await stripe.invoices.finalizeInvoice(inv.stripe_invoice_id, { auto_advance: false } as any);
+            hostedInvoiceUrl = (finalized as any).hosted_invoice_url || null;
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            if (!msg.toLowerCase().includes("already") && !msg.toLowerCase().includes("non-draft")) {
+              throw e;
+            }
+          }
+        }
+        if (!hostedInvoiceUrl) {
+          try {
+            const refreshed = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+            hostedInvoiceUrl = (refreshed as any).hosted_invoice_url || null;
+          } catch (_) { /* ignore */ }
+        }
+      }
+
+      // Customer + company
+      const { data: customer } = await supabase
+        .from("customers")
+        .select("name, email, business_name")
+        .eq("id", inv.customer_id)
+        .single();
+      if (!customer?.email) throw new Error("Customer has no email");
+
+      const { data: company } = await supabase
+        .from("company_settings")
+        .select("company_name, email")
+        .limit(1)
+        .maybeSingle();
+
+      // Mint or fetch the portal token for this customer
+      let token: string;
+      const { data: existing } = await supabase
+        .from("client_portal_tokens")
+        .select("token, revoked, expires_at")
+        .eq("customer_id", inv.customer_id)
+        .maybeSingle();
+      const stillValid = existing && !existing.revoked &&
+        (!existing.expires_at || new Date(existing.expires_at).getTime() > Date.now());
+      if (stillValid) {
+        token = existing!.token;
+      } else {
+        const bytes = new Uint8Array(32);
+        crypto.getRandomValues(bytes);
+        token = Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+        if (existing) {
+          await supabase
+            .from("client_portal_tokens")
+            .update({ token, revoked: false, expires_at: new Date(Date.now() + 365 * 86400000).toISOString() })
+            .eq("customer_id", inv.customer_id);
+        } else {
+          await supabase.from("client_portal_tokens").insert({
+            customer_id: inv.customer_id,
+            token,
+          });
+        }
+      }
+
+      // Build portal URL — origin sent by client
+      const origin = body.origin || req.headers.get("origin") || "";
+      const portalUrl = `${origin}/portal/${token}?invoice=${inv.id}`;
+
+      const firstName = (customer.business_name || customer.name || "").split(" ")[0] || "there";
+      const amountDue = Math.max(0, (inv.amount_due || 0) - (inv.amount_paid || 0));
+      const amountFormatted = `$${(amountDue / 100).toFixed(2)}`;
+      const dueDateFormatted = inv.due_date
+        ? new Date(inv.due_date).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" })
+        : null;
+
+      // Mark invoice as sent in our DB
+      await supabase
+        .from("invoices")
+        .update({ status: "sent", issued_at: new Date().toISOString() })
+        .eq("id", invoice_id);
+
+      // Send via internal transactional pipeline. Use the publishable/anon key for
+      // the Edge gateway; the email function uses its own service key for DB work.
+      // No hardcoded fallback: a missing key must fail loudly rather than silently
+      // authenticating against whatever project the literal happened to belong to.
+      const functionInvokeKey = [
+        Deno.env.get("SUPABASE_PUBLISHABLE_KEY"),
+        Deno.env.get("SUPABASE_ANON_KEY"),
+      ].find((key) => key && key.length > 0);
+      if (!functionInvokeKey) {
+        console.error("[send_portal_email] Missing function invoke key — set SUPABASE_PUBLISHABLE_KEY");
+        throw new Error("Could not send email");
+      }
+
+      const { error: sendErr } = await supabase.functions.invoke(
+        "send-transactional-email",
+        {
+          headers: {
+            Authorization: authHeader,
+            apikey: functionInvokeKey,
+          },
+          body: {
+            templateName: "invoice-portal-link",
+            recipientEmail: customer.email,
+            idempotencyKey: `portal-invoice-${invoice_id}-${Date.now()}`,
+            templateData: {
+              customer_first_name: firstName,
+              invoice_number: inv.invoice_number || invoice_id.slice(0, 8),
+              amount_due_formatted: amountFormatted,
+              due_date_formatted: dueDateFormatted,
+              portal_url: portalUrl,
+              pay_url: portalUrl,
+              company_name: company?.company_name || "",
+              company_email: company?.email || "",
+              message: body.custom_message || null,
+            },
+          },
+        },
+      );
+      if (sendErr) {
+        console.error("[send_portal_email] send failed", sendErr);
+        throw new Error("Could not send email");
+      }
+
+      return new Response(JSON.stringify({ success: true, portal_url: portalUrl }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── SYNC STATUS from Stripe ──
+    if (action === "sync") {
+      const { invoice_id } = body;
+      const { data: inv } = await supabase
+        .from("invoices")
+        .select("stripe_invoice_id, status")
+        .eq("id", invoice_id)
+        .single();
+      if (!inv) throw new Error("Invoice not found");
+
+      if (!inv.stripe_invoice_id) {
+        // No Stripe link — return current local status
+        return new Response(JSON.stringify({ status: inv.status, message: "No payment provider linked" }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+      const updateData: any = {
+        status: stripeInv.status || "draft",
+        amount_due: stripeInv.amount_due,
+        amount_paid: stripeInv.amount_paid,
+      };
+      if (stripeInv.status === "paid") {
+        updateData.paid_at = new Date((stripeInv as any).status_transitions?.paid_at * 1000 || Date.now()).toISOString();
+      }
+
+      await supabase.from("invoices").update(updateData).eq("id", invoice_id);
+
+      return new Response(JSON.stringify({ status: stripeInv.status }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── VOID INVOICE ──
+    if (action === "void") {
+      const { invoice_id } = body;
+      const { data: inv } = await supabase
+        .from("invoices")
+        .select("stripe_invoice_id")
+        .eq("id", invoice_id)
+        .single();
+      if (!inv) throw new Error("Invoice not found");
+
+      if (!inv.stripe_invoice_id) {
+        await supabase
+          .from("invoices")
+          .update({ status: "void", amount_due: 0, amount_paid: 0 })
+          .eq("id", invoice_id);
+        return new Response(JSON.stringify({ success: true }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      // Handle already-voided or paid invoices idempotently
+      try {
+        const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+        if (stripeInv.status === "void") {
+          // Already voided — just update local
+        } else if (stripeInv.status === "paid") {
+          throw new Error("Cannot void a paid invoice");
+        } else {
+          await stripe.invoices.voidInvoice(inv.stripe_invoice_id);
+        }
+      } catch (voidErr) {
+        const voidMsg = voidErr instanceof Error ? voidErr.message : String(voidErr);
+        if (!voidMsg.toLowerCase().includes("already") && !voidMsg.toLowerCase().includes("void")) {
+          throw voidErr;
+        }
+      }
+      await supabase
+        .from("invoices")
+        .update({ status: "void", amount_due: 0, amount_paid: 0 })
+        .eq("id", invoice_id);
+
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── UPDATE INVOICE ──
+    if (action === "delete") {
+      const { invoice_id } = body;
+      if (!invoice_id) throw new Error("invoice_id required");
+      const { data: inv } = await supabase
+        .from("invoices")
+        .select("stripe_invoice_id, status")
+        .eq("id", invoice_id)
+        .single();
+      if (!inv) throw new Error("Invoice not found");
+
+      // If there is a Stripe invoice that isn't a draft, void it first so
+      // Stripe stays consistent. Paid invoices cannot be voided — surface
+      // that so the caller can refund instead.
+      if (inv.stripe_invoice_id) {
+        try {
+          const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+          if (stripeInv.status === "paid") {
+            throw new Error("Cannot delete a paid invoice. Refund it first.");
+          }
+          if (stripeInv.status !== "draft" && stripeInv.status !== "void") {
+            await stripe.invoices.voidInvoice(inv.stripe_invoice_id);
+          } else if (stripeInv.status === "draft") {
+            // Drafts can be deleted from Stripe directly
+            try { await stripe.invoices.del(inv.stripe_invoice_id); } catch (_) { /* ignore */ }
+          }
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          if (msg.includes("Cannot delete a paid invoice")) throw e;
+          if (!msg.toLowerCase().includes("no such") && !msg.toLowerCase().includes("already")) {
+            throw e;
+          }
+        }
+      }
+
+      await supabase.from("invoice_line_items").delete().eq("invoice_id", invoice_id);
+      await supabase.from("invoice_locations").delete().eq("invoice_id", invoice_id);
+      const { error: delErr } = await supabase.from("invoices").delete().eq("id", invoice_id);
+      if (delErr) throw delErr;
+
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── UPDATE INVOICE ──
+    if (action === "update") {
+      const {
+        invoice_id,
+        line_items,
+        due_date,
+        description,
+        notes,
+        location_id,
+        partner_company_id,
+        rev_share_type,
+        rev_share_value,
+        accept_card,
+        accept_ach,
+      } = body;
+      if (!invoice_id) throw new Error("invoice_id required");
+
+      // Fetch the existing invoice to check Stripe status
+      const { data: existingInv } = await supabase
+        .from("invoices")
+        .select("stripe_invoice_id, status, accept_card, accept_ach")
+        .eq("id", invoice_id)
+        .single();
+
+      // Update invoice record
+      const updateData: any = {};
+      if (description !== undefined) updateData.description = description || null;
+      if (notes !== undefined) updateData.notes = notes || null;
+      if (due_date !== undefined) updateData.due_date = due_date || null;
+      if (location_id !== undefined) updateData.location_id = location_id || null;
+      if (partner_company_id !== undefined) updateData.partner_company_id = partner_company_id || null;
+      if (rev_share_type !== undefined) updateData.rev_share_type = rev_share_type || null;
+      if (rev_share_value !== undefined) updateData.rev_share_value = rev_share_value ?? null;
+      if (accept_card !== undefined) updateData.accept_card = !!accept_card;
+      if (accept_ach !== undefined) updateData.accept_ach = !!accept_ach;
+
+      if (Object.keys(updateData).length > 0) {
+        await supabase.from("invoices").update(updateData).eq("id", invoice_id);
+      }
+
+      // Replace line items if provided
+      if (line_items && line_items.length > 0) {
+        // Delete old line items
+        await supabase.from("invoice_line_items").delete().eq("invoice_id", invoice_id);
+
+        const totalAmount = line_items.reduce((sum: number, li: any) => sum + (li.quantity * li.unit_amount), 0);
+
+        // Insert new line items
+        const lineItemRows = line_items.map((li: any) => ({
+          invoice_id,
+          description: li.description,
+          quantity: li.quantity,
+          unit_amount: li.unit_amount,
+          amount: li.quantity * li.unit_amount,
+        }));
+        await supabase.from("invoice_line_items").insert(lineItemRows);
+
+        // Update total
+        await supabase.from("invoices").update({ amount_due: totalAmount }).eq("id", invoice_id);
+
+        // Sync line items to Stripe if invoice is still a draft
+        if (existingInv?.stripe_invoice_id && existingInv.status === "draft") {
+          try {
+            // Remove existing Stripe invoice items
+            const existingItems = await stripe.invoiceItems.list({
+              invoice: existingInv.stripe_invoice_id,
+              limit: 100,
+            });
+            for (const item of existingItems.data) {
+              await stripe.invoiceItems.del(item.id);
+            }
+
+            // Re-fetch Stripe invoice to get customer ID
+            const stripeInv = await stripe.invoices.retrieve(existingInv.stripe_invoice_id);
+
+            // Add updated line items to Stripe
+            for (const li of line_items) {
+              await stripe.invoiceItems.create({
+                customer: stripeInv.customer as string,
+                invoice: existingInv.stripe_invoice_id,
+                description: li.description,
+                amount: li.quantity * li.unit_amount,
+                currency: "usd",
+              });
+            }
+
+            // Update Stripe invoice metadata
+            if (description !== undefined || due_date !== undefined) {
+              const stripeUpdate: any = {};
+              if (description !== undefined) stripeUpdate.description = description || undefined;
+              if (due_date) {
+                stripeUpdate.days_until_due = Math.max(1, Math.ceil((new Date(due_date).getTime() - Date.now()) / 86400000));
+              }
+              if (Object.keys(stripeUpdate).length > 0) {
+                await stripe.invoices.update(existingInv.stripe_invoice_id, stripeUpdate);
+              }
+            }
+
+            // Sync payment-method toggles to Stripe.
+            const finalCard = accept_card !== undefined ? !!accept_card : !!existingInv.accept_card;
+            const finalAch = accept_ach !== undefined ? !!accept_ach : !!existingInv.accept_ach;
+            if (accept_card !== undefined || accept_ach !== undefined) {
+              const pmTypes: string[] = [];
+              if (finalCard) pmTypes.push("card");
+              if (finalAch) pmTypes.push("us_bank_account");
+              await stripe.invoices.update(existingInv.stripe_invoice_id, {
+                payment_settings: {
+                  payment_method_types: pmTypes.length > 0 ? pmTypes : undefined,
+                },
+              } as any);
+            }
+          } catch (stripeErr) {
+            console.error("[manage-invoices] Failed to sync update to Stripe:", stripeErr);
+            // Don't throw — local update succeeded, Stripe sync is best-effort for drafts
+          }
+        }
+      }
+
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── LIST PAYOUTS ──
+    if (action === "list_payouts") {
+      const { limit = 25, starting_after, created_gte, created_lte } = body;
+      const params: any = { limit };
+      if (starting_after) params.starting_after = starting_after;
+      const created: any = {};
+      if (created_gte) created.gte = created_gte;
+      if (created_lte) created.lte = created_lte;
+      if (Object.keys(created).length > 0) params.created = created;
+
+      const payouts = await stripe.payouts.list(params);
+
+      // Also get balance for summary
+      let balance = null;
+      try {
+        balance = await stripe.balance.retrieve();
+      } catch (_) { /* restricted key may not have access */ }
+
+      return new Response(JSON.stringify({
+        payouts: payouts.data.map((p: any) => ({
+          id: p.id,
+          amount: p.amount,
+          currency: p.currency,
+          status: p.status,
+          arrival_date: p.arrival_date,
+          created: p.created,
+          method: p.method,
+          description: p.description,
+          type: p.type,
+        })),
+        has_more: payouts.has_more,
+        balance: balance ? {
+          available: balance.available,
+          pending: balance.pending,
+        } : null,
+      }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── GET PAYOUT DETAIL ──
+    if (action === "get_payout_detail") {
+      const { payout_id } = body;
+      if (!payout_id) throw new Error("payout_id is required");
+
+      const payout = await stripe.payouts.retrieve(payout_id);
+
+      // Get balance transactions for this payout
+      const balanceTransactions = await stripe.balanceTransactions.list({
+        payout: payout_id,
+        limit: 100,
+        expand: ["data.source", "data.source.customer"],
+      });
+
+      // Separate payment transactions and fees
+      const transactions = balanceTransactions.data.map((bt: any) => {
+        const source = bt.source;
+        let customerName = null;
+        let customerEmail = null;
+        let chargeId = null;
+
+        if (source && typeof source === "object") {
+          chargeId = source.id || null;
+          if (source.customer && typeof source.customer === "object") {
+            customerName = source.customer.name || source.billing_details?.name || null;
+            customerEmail = source.customer.email || source.billing_details?.email || null;
+          } else if (source.billing_details) {
+            customerName = source.billing_details.name || null;
+            customerEmail = source.billing_details.email || null;
+          }
+        }
+
+        return {
+          id: bt.id,
+          type: bt.type, // "charge", "stripe_fee", "payout", etc.
+          amount: bt.amount,
+          fee: bt.fee,
+          net: bt.net,
+          currency: bt.currency,
+          created: bt.created,
+          description: bt.description,
+          charge_id: chargeId,
+          customer_name: customerName,
+          customer_email: customerEmail,
+          reporting_category: bt.reporting_category,
+        };
+      });
+
+      // Calculate summary
+      const paymentTxs = transactions.filter((t: any) => t.type === "charge" || t.type === "payment");
+      const totalGross = paymentTxs.reduce((s: number, t: any) => s + t.amount, 0);
+      const totalFees = paymentTxs.reduce((s: number, t: any) => s + t.fee, 0);
+      const totalNet = paymentTxs.reduce((s: number, t: any) => s + t.net, 0);
+
+      return new Response(JSON.stringify({
+        payout: {
+          id: payout.id,
+          amount: payout.amount,
+          currency: payout.currency,
+          status: payout.status,
+          arrival_date: payout.arrival_date,
+          created: payout.created,
+          method: payout.method,
+          type: payout.type,
+          description: payout.description,
+        },
+        transactions,
+        summary: {
+          count: paymentTxs.length,
+          gross: totalGross,
+          fees: totalFees,
+          net: totalNet,
+          tips: 0, // Stripe doesn't have built-in tips
+        },
+      }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    if (action === "list_charges") {
+      const { limit = 100, created_gte, created_lte, payment_method } = body;
+      const params: any = { limit, expand: ["data.customer"] };
+      const created: any = {};
+      if (created_gte) created.gte = created_gte;
+      if (created_lte) created.lte = created_lte;
+      if (Object.keys(created).length > 0) params.created = created;
+
+      const charges = await stripe.charges.list(params);
+
+      return new Response(JSON.stringify({
+        charges: charges.data.map((c: any) => ({
+          id: c.id,
+          amount: c.amount,
+          amount_refunded: c.amount_refunded,
+          currency: c.currency,
+          status: c.status,
+          paid: c.paid,
+          refunded: c.refunded,
+          disputed: c.disputed,
+          created: c.created,
+          customer_name: c.customer?.name || c.billing_details?.name || null,
+          customer_email: c.customer?.email || c.billing_details?.email || null,
+          payment_method_type: c.payment_method_details?.type || "card",
+          card_brand: c.payment_method_details?.card?.brand || null,
+          card_last4: c.payment_method_details?.card?.last4 || null,
+          description: c.description,
+          invoice_id: c.invoice,
+          receipt_url: c.receipt_url,
+          metadata: c.metadata,
+        })),
+        has_more: charges.has_more,
+      }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── SETUP PAYMENT METHOD (Create SetupIntent for saving card/ACH) ──
+    if (action === "setup_payment_method") {
+      const { customer_id, payment_type } = body; // payment_type: 'card' | 'us_bank_account'
+      if (!customer_id) throw new Error("customer_id required");
+
+      const { data: customer } = await supabase
+        .from("customers")
+        .select("name, email")
+        .eq("id", customer_id)
+        .single();
+      if (!customer) throw new Error("Customer not found");
+
+      // Find or create Stripe customer
+      let stripeCustomerId: string;
+      if (customer.email) {
+        const existing = await stripe.customers.list({ email: customer.email, limit: 1 });
+        if (existing.data.length > 0) {
+          stripeCustomerId = existing.data[0].id;
+        } else {
+          const sc = await stripe.customers.create({ name: customer.name, email: customer.email });
+          stripeCustomerId = sc.id;
+        }
+      } else {
+        const sc = await stripe.customers.create({ name: customer.name });
+        stripeCustomerId = sc.id;
+      }
+
+      const setupIntent = await stripe.setupIntents.create({
+        customer: stripeCustomerId,
+        payment_method_types: [payment_type || "card"],
+        usage: "off_session",
+      });
+
+      return new Response(JSON.stringify({
+        client_secret: setupIntent.client_secret,
+        stripe_customer_id: stripeCustomerId,
+        setup_intent_id: setupIntent.id,
+      }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── SAVE PAYMENT METHOD (after SetupIntent succeeds) ──
+    if (action === "save_payment_method") {
+      const { customer_id, stripe_customer_id, setup_intent_id, autopay_enabled } = body;
+      if (!customer_id || !stripe_customer_id || !setup_intent_id) {
+        throw new Error("customer_id, stripe_customer_id, and setup_intent_id required");
+      }
+
+      const setupIntent = await stripe.setupIntents.retrieve(setup_intent_id);
+      if (setupIntent.status !== "succeeded") {
+        throw new Error("SetupIntent not yet succeeded");
+      }
+
+      const pmId = typeof setupIntent.payment_method === "string"
+        ? setupIntent.payment_method
+        : setupIntent.payment_method?.id;
+      if (!pmId) throw new Error("No payment method found on SetupIntent");
+
+      const pm = await stripe.paymentMethods.retrieve(pmId);
+
+      // Set as default payment method on the Stripe customer
+      await stripe.customers.update(stripe_customer_id, {
+        invoice_settings: { default_payment_method: pmId },
+      });
+
+      // If autopay, clear other defaults for this customer
+      if (autopay_enabled) {
+        await supabase
+          .from("customer_payment_methods")
+          .update({ is_default: false, autopay_enabled: false })
+          .eq("customer_id", customer_id);
+      }
+
+      // Save to our DB
+      const paymentType = pm.type; // 'card' or 'us_bank_account'
+      const brand = pm.card?.brand || (pm as any).us_bank_account?.bank_name || null;
+      const last4 = pm.card?.last4 || (pm as any).us_bank_account?.last4 || null;
+
+      const { data: saved, error: saveErr } = await supabase
+        .from("customer_payment_methods")
+        .insert({
+          customer_id,
+          stripe_customer_id,
+          stripe_payment_method_id: pmId,
+          payment_type: paymentType,
+          brand,
+          last4,
+          exp_month: pm.card?.exp_month || null,
+          exp_year: pm.card?.exp_year || null,
+          is_default: true,
+          autopay_enabled: autopay_enabled ?? false,
+        })
+        .select()
+        .single();
+      if (saveErr) throw saveErr;
+
+      return new Response(JSON.stringify({ payment_method: saved }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── LIST PAYMENT METHODS for a customer ──
+    if (action === "list_payment_methods") {
+      const { customer_id } = body;
+      if (!customer_id) throw new Error("customer_id required");
+
+      const { data: methods, error: listErr } = await supabase
+        .from("customer_payment_methods")
+        .select("*")
+        .eq("customer_id", customer_id)
+        .order("created_at", { ascending: false });
+      if (listErr) throw listErr;
+
+      return new Response(JSON.stringify({ payment_methods: methods || [] }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── TOGGLE AUTOPAY ──
+    if (action === "toggle_autopay") {
+      const { payment_method_id, enabled } = body;
+      if (!payment_method_id) throw new Error("payment_method_id required");
+
+      const { data: pm } = await supabase
+        .from("customer_payment_methods")
+        .select("*")
+        .eq("id", payment_method_id)
+        .single();
+      if (!pm) throw new Error("Payment method not found");
+
+      if (enabled) {
+        // Disable other autopay for this customer
+        await supabase
+          .from("customer_payment_methods")
+          .update({ autopay_enabled: false })
+          .eq("customer_id", pm.customer_id);
+      }
+
+      await supabase
+        .from("customer_payment_methods")
+        .update({ autopay_enabled: enabled, is_default: enabled ? true : pm.is_default })
+        .eq("id", payment_method_id);
+
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── DELETE PAYMENT METHOD ──
+    if (action === "delete_payment_method") {
+      const { payment_method_id } = body;
+      if (!payment_method_id) throw new Error("payment_method_id required");
+
+      const { data: pm } = await supabase
+        .from("customer_payment_methods")
+        .select("stripe_payment_method_id")
+        .eq("id", payment_method_id)
+        .single();
+
+      if (pm?.stripe_payment_method_id) {
+        try {
+          await stripe.paymentMethods.detach(pm.stripe_payment_method_id);
+        } catch (_) { /* may already be detached */ }
+      }
+
+      await supabase.from("customer_payment_methods").delete().eq("id", payment_method_id);
+
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── AUTO-CHARGE INVOICE (charge saved payment method) ──
+    if (action === "auto_charge") {
+      const { invoice_id } = body;
+      if (!invoice_id) throw new Error("invoice_id required");
+
+      const { data: inv } = await supabase
+        .from("invoices")
+        .select("*, customers(name, email)")
+        .eq("id", invoice_id)
+        .single();
+      if (!inv) throw new Error("Invoice not found");
+      if (inv.status === "paid") throw new Error("Invoice already paid");
+
+      // Find autopay payment method for this customer
+      const { data: methods } = await supabase
+        .from("customer_payment_methods")
+        .select("*")
+        .eq("customer_id", inv.customer_id)
+        .eq("autopay_enabled", true)
+        .limit(1);
+
+      if (!methods || methods.length === 0) {
+        throw new Error("No autopay payment method found for this customer");
+      }
+
+      const pm = methods[0];
+      const balance = inv.amount_due - inv.amount_paid;
+      if (balance <= 0) throw new Error("No balance due");
+
+      // Credit-card surcharge (configurable in Admin → Settings; ACH stays fee-free)
+      const { data: ccSettings } = await supabase
+        .from("company_settings")
+        .select("cc_surcharge_pct")
+        .eq("id", 1)
+        .maybeSingle();
+      const CC_SURCHARGE_PCT = Number(ccSettings?.cc_surcharge_pct ?? 3) / 100;
+      const surchargePctLabel = (CC_SURCHARGE_PCT * 100).toFixed(2).replace(/\.?0+$/, "");
+      const isCard = pm.payment_type === "card";
+      const surchargeCents = isCard ? Math.round(balance * CC_SURCHARGE_PCT) : 0;
+      const chargeAmount = balance + surchargeCents;
+
+      // Create a PaymentIntent and charge off-session
+      const paymentIntent = await stripe.paymentIntents.create({
+        amount: chargeAmount,
+        currency: inv.currency || "usd",
+        customer: pm.stripe_customer_id,
+        payment_method: pm.stripe_payment_method_id,
+        off_session: true,
+        confirm: true,
+        description: isCard
+          ? `Invoice #${inv.invoice_number || inv.id.slice(0, 6)} (incl. ${surchargePctLabel}% card fee)`
+          : `Invoice #${inv.invoice_number || inv.id.slice(0, 6)}`,
+        metadata: {
+          invoice_id: inv.id,
+          customer_id: inv.customer_id,
+          base_amount_cents: String(balance),
+          surcharge_cents: String(surchargeCents),
+        },
+      });
+
+      if (paymentIntent.status === "succeeded") {
+        await supabase
+          .from("invoices")
+          .update({
+            status: "paid",
+            amount_paid: inv.amount_due,
+            paid_at: new Date().toISOString(),
+          })
+          .eq("id", invoice_id);
+      }
+
+      return new Response(JSON.stringify({
+        success: paymentIntent.status === "succeeded",
+        status: paymentIntent.status,
+        payment_intent_id: paymentIntent.id,
+      }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── CREATE SUBSCRIPTION (admin enrolls client) ──
+    if (action === "create_subscription") {
+      const { customer_id, location_id, price_override } = body;
+      if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
+
+      // Get location service_cost
+      const { data: location } = await supabase
+        .from("locations")
+        .select("service_cost, name, address")
+        .eq("id", location_id)
+        .single();
+      if (!location) throw new Error("Location not found");
+
+      // price_override arrives in DOLLARS; locations.service_cost is stored in CENTS.
+      const overrideCents = (typeof price_override === "number" && price_override > 0)
+        ? Math.round(price_override * 100)
+        : null;
+      const amountCents = overrideCents ?? location.service_cost;
+      if (!amountCents || amountCents <= 0) {
+        throw new Error("No price specified and location has no service cost set.");
+      }
+
+      // If a price_override was provided, update the location's service_cost (cents).
+      if (overrideCents !== null && overrideCents !== location.service_cost) {
+        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id);
+      }
+
+      const { data: customer } = await supabase
+        .from("customers")
+        .select("name, email")
+        .eq("id", customer_id)
+        .single();
+      if (!customer) throw new Error("Customer not found");
+
+      // Find or create Stripe customer
+      let stripeCustomerId: string;
+      if (customer.email) {
+        const existing = await stripe.customers.list({ email: customer.email, limit: 1 });
+        stripeCustomerId = existing.data.length > 0
+          ? existing.data[0].id
+          : (await stripe.customers.create({ name: customer.name, email: customer.email })).id;
+      } else {
+        stripeCustomerId = (await stripe.customers.create({ name: customer.name })).id;
+      }
+
+      // Check if client has a saved payment method
+      const { data: savedMethods } = await supabase
+        .from("customer_payment_methods")
+        .select("*")
+        .eq("customer_id", customer_id)
+        .eq("autopay_enabled", true)
+        .limit(1);
+
+      const hasSavedMethod = savedMethods && savedMethods.length > 0;
+
+      // Create a Stripe product + price for this location
+      const product = await stripe.products.create({
+        name: `Monthly Pool Service - ${location.name || location.address}`,
+        metadata: { location_id, customer_id },
+      });
+
+      const price = await stripe.prices.create({
+        product: product.id,
+        unit_amount: amountCents,
+        currency: "usd",
+        recurring: { interval: "month" },
+      });
+
+      if (hasSavedMethod) {
+        // Set default payment method on Stripe customer
+        await stripe.customers.update(stripeCustomerId, {
+          invoice_settings: { default_payment_method: savedMethods[0].stripe_payment_method_id },
+        });
+
+        // Create subscription directly
+        const subscription = await stripe.subscriptions.create({
+          customer: stripeCustomerId,
+          items: [{ price: price.id }],
+          default_payment_method: savedMethods[0].stripe_payment_method_id,
+          metadata: { location_id, customer_id },
+        });
+
+        // Save to our DB
+        await supabase.from("customer_subscriptions").insert({
+          customer_id,
+          location_id,
+          stripe_subscription_id: subscription.id,
+          stripe_customer_id: stripeCustomerId,
+          stripe_price_id: price.id,
+          status: subscription.status,
+          amount: amountCents,
+          current_period_start: new Date(subscription.current_period_start * 1000).toISOString(),
+          current_period_end: new Date(subscription.current_period_end * 1000).toISOString(),
+        });
+
+        return new Response(JSON.stringify({ success: true, subscription_id: subscription.id }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      } else {
+        // No saved payment method — create a Checkout Session in subscription mode
+        const origin = req.headers.get("origin") || Deno.env.get("APP_BASE_URL") || "";
+        const session = await stripe.checkout.sessions.create({
+          customer: stripeCustomerId,
+          mode: "subscription",
+          line_items: [{ price: price.id, quantity: 1 }],
+          success_url: `${origin}/payments?tab=subscriptions&sub_success=true&customer_id=${customer_id}&location_id=${location_id}`,
+          cancel_url: `${origin}/payments?tab=subscriptions`,
+          metadata: { customer_id, location_id },
+        });
+
+        return new Response(JSON.stringify({ success: true, checkout_url: session.url }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+    }
+
+    // ── CREATE SUBSCRIPTION CHECKOUT LINK (for client self-enrollment) ──
+    if (action === "create_subscription_link") {
+      const { customer_id, location_id, price_override } = body;
+      if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
+
+      const { data: location } = await supabase
+        .from("locations")
+        .select("service_cost, name, address")
+        .eq("id", location_id)
+        .single();
+      if (!location) throw new Error("Location not found");
+
+      // price_override arrives in DOLLARS; locations.service_cost is stored in CENTS.
+      const overrideCents = (typeof price_override === "number" && price_override > 0)
+        ? Math.round(price_override * 100)
+        : null;
+      const amountCents = overrideCents ?? location.service_cost;
+      if (!amountCents || amountCents <= 0) {
+        throw new Error("No price specified and location has no service cost set.");
+      }
+
+      // If a price_override was provided, update the location's service_cost (cents).
+      if (overrideCents !== null && overrideCents !== location.service_cost) {
+        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id);
+      }
+
+      const { data: customer } = await supabase
+        .from("customers")
+        .select("name, email")
+        .eq("id", customer_id)
+        .single();
+      if (!customer) throw new Error("Customer not found");
+
+      let stripeCustomerId: string;
+      if (customer.email) {
+        const existing = await stripe.customers.list({ email: customer.email, limit: 1 });
+        stripeCustomerId = existing.data.length > 0
+          ? existing.data[0].id
+          : (await stripe.customers.create({ name: customer.name, email: customer.email })).id;
+      } else {
+        stripeCustomerId = (await stripe.customers.create({ name: customer.name })).id;
+      }
+
+      const product = await stripe.products.create({
+        name: `Monthly Pool Service - ${location.name || location.address}`,
+        metadata: { location_id, customer_id },
+      });
+      const price = await stripe.prices.create({
+        product: product.id,
+        unit_amount: amountCents,
+        currency: "usd",
+        recurring: { interval: "month" },
+      });
+
+      const origin = req.headers.get("origin") || Deno.env.get("APP_BASE_URL") || "";
+      const session = await stripe.checkout.sessions.create({
+        customer: stripeCustomerId,
+        mode: "subscription",
+        // Force ACH for recurring service to avoid card processing fees on every cycle.
+        payment_method_types: ["us_bank_account"],
+        line_items: [{ price: price.id, quantity: 1 }],
+        success_url: `${origin}/payments?tab=subscriptions&sub_success=true&customer_id=${customer_id}&location_id=${location_id}`,
+        cancel_url: `${origin}/payments?tab=subscriptions`,
+        metadata: { customer_id, location_id },
+      });
+
+      return new Response(JSON.stringify({ checkout_url: session.url }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── CREATE LEAD AUTOPAY LINK (one-click subscription enrollment for a lead) ──
+    if (action === "create_lead_autopay_link") {
+      const { lead_id, items } = body as {
+        lead_id: string;
+        items: Array<{ name: string; unit_amount: number; quantity?: number; interval?: "day" | "week" | "month" | "year" }>;
+      };
+      if (!lead_id) throw new Error("lead_id required");
+      if (!Array.isArray(items) || items.length === 0) throw new Error("items required");
+      for (const it of items) {
+        if (!it.name || typeof it.unit_amount !== "number" || it.unit_amount <= 0) {
+          throw new Error("Each item needs a name and unit_amount > 0");
+        }
+      }
+
+      const { data: lead, error: leadErr } = await supabase
+        .from("customers")
+        .select("id, name, email")
+        .eq("id", lead_id)
+        .single();
+      if (leadErr || !lead) throw new Error("Lead not found");
+
+      let stripeCustomerId: string;
+      if (lead.email) {
+        const existing = await stripe.customers.list({ email: lead.email, limit: 1 });
+        stripeCustomerId = existing.data.length > 0
+          ? existing.data[0].id
+          : (await stripe.customers.create({ name: lead.name, email: lead.email, metadata: { lead_id } })).id;
+      } else {
+        stripeCustomerId = (await stripe.customers.create({ name: lead.name, metadata: { lead_id } })).id;
+      }
+
+      const line_items = [] as Array<{ price: string; quantity: number }>;
+      for (const it of items) {
+        const product = await stripe.products.create({
+          name: it.name,
+          metadata: { lead_id },
+        });
+        const price = await stripe.prices.create({
+          product: product.id,
+          unit_amount: Math.round(it.unit_amount * 100),
+          currency: "usd",
+          recurring: { interval: it.interval || "month" },
+        });
+        line_items.push({ price: price.id, quantity: it.quantity && it.quantity > 0 ? it.quantity : 1 });
+      }
+
+      const origin = req.headers.get("origin") || Deno.env.get("APP_BASE_URL") || "";
+      const session = await stripe.checkout.sessions.create({
+        customer: stripeCustomerId,
+        mode: "subscription",
+        // Force ACH for recurring autopay to avoid card processing fees on every cycle.
+        payment_method_types: ["us_bank_account"],
+        line_items,
+        success_url: `${origin}/lead/${lead_id}?autopay=success`,
+        cancel_url: `${origin}/lead/${lead_id}?autopay=cancelled`,
+        metadata: { type: "lead_autopay", lead_id },
+        subscription_data: { metadata: { type: "lead_autopay", lead_id } },
+      });
+
+      return new Response(JSON.stringify({ checkout_url: session.url }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── SAVE SUBSCRIPTION RESULT (after checkout success) ──
+    if (action === "save_subscription_result") {
+      const { customer_id, location_id } = body;
+      if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
+
+      const { data: customer } = await supabase
+        .from("customers")
+        .select("email")
+        .eq("id", customer_id)
+        .single();
+      if (!customer?.email) throw new Error("Customer email not found");
+
+      const customers = await stripe.customers.list({ email: customer.email, limit: 1 });
+      if (customers.data.length === 0) throw new Error("Stripe customer not found");
+      const stripeCustomerId = customers.data[0].id;
+
+      // Get latest active subscription
+      const subs = await stripe.subscriptions.list({
+        customer: stripeCustomerId,
+        status: "active",
+        limit: 5,
+      });
+
+      // Find subscription for this location
+      let sub = subs.data.find((s: any) => s.metadata?.location_id === location_id);
+      if (!sub && subs.data.length > 0) sub = subs.data[0]; // fallback to latest
+      if (!sub) throw new Error("No active subscription found");
+
+      // Check if already saved
+      const { data: existing } = await supabase
+        .from("customer_subscriptions")
+        .select("id")
+        .eq("stripe_subscription_id", sub.id)
+        .limit(1);
+
+      if (!existing || existing.length === 0) {
+        await supabase.from("customer_subscriptions").insert({
+          customer_id,
+          location_id,
+          stripe_subscription_id: sub.id,
+          stripe_customer_id: stripeCustomerId,
+          stripe_price_id: sub.items.data[0]?.price?.id || null,
+          status: sub.status,
+          amount: sub.items.data[0]?.price?.unit_amount || 0,
+          current_period_start: new Date(sub.current_period_start * 1000).toISOString(),
+          current_period_end: new Date(sub.current_period_end * 1000).toISOString(),
+        });
+      }
+
+      // Also save payment method if not already saved
+      const defaultPm = (customers.data[0] as any).invoice_settings?.default_payment_method;
+      if (defaultPm) {
+        const pmId = typeof defaultPm === "string" ? defaultPm : defaultPm.id;
+        const { data: existingPm } = await supabase
+          .from("customer_payment_methods")
+          .select("id")
+          .eq("stripe_payment_method_id", pmId)
+          .limit(1);
+
+        if (!existingPm || existingPm.length === 0) {
+          const pm = await stripe.paymentMethods.retrieve(pmId);
+          await supabase.from("customer_payment_methods").insert({
+            customer_id,
+            stripe_customer_id: stripeCustomerId,
+            stripe_payment_method_id: pmId,
+            payment_type: pm.type,
+            brand: pm.card?.brand || (pm as any).us_bank_account?.bank_name || null,
+            last4: pm.card?.last4 || (pm as any).us_bank_account?.last4 || null,
+            exp_month: pm.card?.exp_month || null,
+            exp_year: pm.card?.exp_year || null,
+            is_default: true,
+            autopay_enabled: true,
+          });
+        }
+      }
+
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── LIST SUBSCRIPTIONS ──
+    if (action === "list_subscriptions") {
+      const { data: subs, error: listErr } = await supabase
+        .from("customer_subscriptions")
+        .select("*, customers(name, email), locations(name, address, service_cost)")
+        .order("created_at", { ascending: false });
+      if (listErr) throw listErr;
+
+      return new Response(JSON.stringify({ subscriptions: subs || [] }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── SYNC SUBSCRIPTION STATUS ──
+    if (action === "sync_subscription") {
+      const { subscription_id } = body;
+      if (!subscription_id) throw new Error("subscription_id required");
+
+      const { data: sub } = await supabase
+        .from("customer_subscriptions")
+        .select("stripe_subscription_id")
+        .eq("id", subscription_id)
+        .single();
+      if (!sub) throw new Error("Subscription not found");
+
+      const stripeSub = await stripe.subscriptions.retrieve(sub.stripe_subscription_id);
+      await supabase.from("customer_subscriptions").update({
+        status: stripeSub.status,
+        current_period_start: new Date(stripeSub.current_period_start * 1000).toISOString(),
+        current_period_end: new Date(stripeSub.current_period_end * 1000).toISOString(),
+        canceled_at: stripeSub.canceled_at ? new Date(stripeSub.canceled_at * 1000).toISOString() : null,
+      }).eq("id", subscription_id);
+
+      return new Response(JSON.stringify({ status: stripeSub.status }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── CANCEL SUBSCRIPTION ──
+    if (action === "cancel_subscription") {
+      const { subscription_id } = body;
+      if (!subscription_id) throw new Error("subscription_id required");
+
+      const { data: sub } = await supabase
+        .from("customer_subscriptions")
+        .select("stripe_subscription_id")
+        .eq("id", subscription_id)
+        .single();
+      if (!sub) throw new Error("Subscription not found");
+
+      const canceled = await stripe.subscriptions.cancel(sub.stripe_subscription_id);
+
+      await supabase.from("customer_subscriptions").update({
+        status: "canceled",
+        canceled_at: new Date().toISOString(),
+      }).eq("id", subscription_id);
+
+      return new Response(JSON.stringify({ success: true }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── LIST AUTOPAY CUSTOMERS ──
+    if (action === "list_autopay_customers") {
+      const { data: methods, error: listErr } = await supabase
+        .from("customer_payment_methods")
+        .select("*, customers(name, email, phone)")
+        .eq("autopay_enabled", true)
+        .order("created_at", { ascending: false });
+      if (listErr) throw listErr;
+
+      return new Response(JSON.stringify({ autopay_customers: methods || [] }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── CREATE SETUP CHECKOUT (Stripe-hosted page for saving payment method) ──
+    if (action === "create_setup_checkout") {
+      const { customer_id, stripe_customer_id, payment_type } = body;
+      if (!customer_id || !stripe_customer_id) {
+        throw new Error("customer_id and stripe_customer_id required");
+      }
+
+      const origin = req.headers.get("origin") || Deno.env.get("APP_BASE_URL") || "";
+      const paymentMethodTypes = payment_type === "us_bank_account"
+        ? ["us_bank_account"]
+        : ["card"];
+
+      const session = await stripe.checkout.sessions.create({
+        customer: stripe_customer_id,
+        mode: "setup",
+        payment_method_types: paymentMethodTypes,
+        success_url: `${origin}/payments?tab=autopay&setup=success&customer_id=${customer_id}&stripe_customer_id=${stripe_customer_id}`,
+        cancel_url: `${origin}/payments?tab=autopay`,
+        metadata: { customer_id, autopay: "true" },
+      });
+
+      return new Response(JSON.stringify({ url: session.url }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── SAVE SETUP CHECKOUT RESULT ──
+    if (action === "save_setup_checkout_result") {
+      const { customer_id, stripe_customer_id } = body;
+      if (!customer_id || !stripe_customer_id) {
+        throw new Error("customer_id and stripe_customer_id required");
+      }
+
+      // Get the latest payment method from the Stripe customer
+      const paymentMethods = await stripe.paymentMethods.list({
+        customer: stripe_customer_id,
+        limit: 1,
+      });
+
+      if (paymentMethods.data.length === 0) {
+        throw new Error("No payment method found on customer");
+      }
+
+      const pm = paymentMethods.data[0];
+
+      // Set as default
+      await stripe.customers.update(stripe_customer_id, {
+        invoice_settings: { default_payment_method: pm.id },
+      });
+
+      // Clear other autopay for this customer
+      await supabase
+        .from("customer_payment_methods")
+        .update({ is_default: false, autopay_enabled: false })
+        .eq("customer_id", customer_id);
+
+      const paymentType = pm.type;
+      const brand = pm.card?.brand || (pm as any).us_bank_account?.bank_name || null;
+      const last4 = pm.card?.last4 || (pm as any).us_bank_account?.last4 || null;
+
+      const { data: saved, error: saveErr } = await supabase
+        .from("customer_payment_methods")
+        .insert({
+          customer_id,
+          stripe_customer_id,
+          stripe_payment_method_id: pm.id,
+          payment_type: paymentType,
+          brand,
+          last4,
+          exp_month: pm.card?.exp_month || null,
+          exp_year: pm.card?.exp_year || null,
+          is_default: true,
+          autopay_enabled: true,
+        })
+        .select()
+        .single();
+      if (saveErr) throw saveErr;
+
+      return new Response(JSON.stringify({ payment_method: saved }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── GET CHARGE DETAIL ──
+    if (action === "get_charge_detail") {
+      const stripeKey = Deno.env.get("STRIPE_SECRET_KEY");
+      if (!stripeKey) throw new Error("Stripe not configured");
+      const stripe = new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" });
+
+      const { charge_id } = body;
+      if (!charge_id) throw new Error("charge_id required");
+
+      const charge = await stripe.charges.retrieve(charge_id, {
+        expand: ["customer", "invoice"],
+      });
+
+      const customer = charge.customer as Stripe.Customer | null;
+      const invoice = charge.invoice as Stripe.Invoice | null;
+      const pmd = charge.payment_method_details;
+
+      // Try to find internal invoice number
+      let invoiceNumber: string | null = null;
+      if (invoice?.id) {
+        const { data: inv } = await supabase
+          .from("invoices")
+          .select("invoice_number")
+          .eq("stripe_invoice_id", invoice.id)
+          .maybeSingle();
+        if (inv) invoiceNumber = String(inv.invoice_number);
+      }
+
+      // Build billing address
+      let billingAddress: string | null = null;
+      const addr = charge.billing_details?.address || customer?.address;
+      if (addr) {
+        const parts = [addr.line1, addr.line2, addr.city, addr.state, addr.postal_code, addr.country].filter(Boolean);
+        billingAddress = parts.join(", ");
+      }
+
+      // Customer address from our DB
+      let customerAddress: string | null = null;
+      let customerPhone: string | null = null;
+      if (customer?.email) {
+        const { data: cust } = await supabase
+          .from("customers")
+          .select("address, city, state, zip, phone")
+          .eq("email", customer.email)
+          .maybeSingle();
+        if (cust) {
+          const addrParts = [cust.address, cust.city, cust.state, cust.zip].filter(Boolean);
+          customerAddress = addrParts.join(", ");
+          customerPhone = cust.phone;
+        }
+      }
+
+      return new Response(JSON.stringify({
+        charge: {
+          id: charge.id,
+          amount: charge.amount,
+          amount_refunded: charge.amount_refunded,
+          currency: charge.currency,
+          status: charge.status,
+          paid: charge.paid,
+          refunded: charge.refunded,
+          created: charge.created,
+          customer_name: customer?.name || charge.billing_details?.name || null,
+          customer_email: customer?.email || charge.receipt_email || null,
+          customer_phone: customerPhone || charge.billing_details?.phone || customer?.phone || null,
+          customer_address: customerAddress || billingAddress,
+          payment_method_type: pmd?.type || null,
+          card_brand: pmd?.card?.brand || null,
+          card_last4: pmd?.card?.last4 || null,
+          card_exp_month: pmd?.card?.exp_month || null,
+          card_exp_year: pmd?.card?.exp_year || null,
+          card_name: charge.billing_details?.name || null,
+          description: charge.description,
+          invoice_id: invoice?.id || null,
+          invoice_number: invoiceNumber,
+          receipt_url: charge.receipt_url,
+          billing_address: billingAddress,
+          metadata: charge.metadata || null,
+        },
+      }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── REFUND CHARGE ──
+    if (action === "refund_charge") {
+      const stripeKey = Deno.env.get("STRIPE_SECRET_KEY");
+      if (!stripeKey) throw new Error("Stripe not configured");
+      const stripe = new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" });
+
+      const { charge_id, amount_cents, reason } = body;
+      if (!charge_id) throw new Error("charge_id required");
+
+      const refundParams: Stripe.RefundCreateParams = { charge: charge_id };
+      if (typeof amount_cents === "number" && amount_cents > 0) {
+        refundParams.amount = Math.round(amount_cents);
+      }
+      if (reason && ["duplicate", "fraudulent", "requested_by_customer"].includes(reason)) {
+        refundParams.reason = reason as Stripe.RefundCreateParams.Reason;
+      }
+
+      let refund: Stripe.Refund;
+      try {
+        refund = await stripe.refunds.create(refundParams);
+      } catch (e: any) {
+        throw new Error(`Stripe refund failed: ${e?.message || "unknown error"}`);
+      }
+
+      // Best-effort: update our own invoice record if we can find it via the charge's invoice.
+      try {
+        const charge = await stripe.charges.retrieve(charge_id);
+        const invoiceId = typeof charge.invoice === "string" ? charge.invoice : charge.invoice?.id;
+        if (invoiceId) {
+          const { data: inv } = await supabase
+            .from("invoices")
+            .select("id, amount_paid, amount_due")
+            .eq("stripe_invoice_id", invoiceId)
+            .maybeSingle();
+          if (inv) {
+            const refunded = refund.amount || 0;
+            const newPaid = Math.max(0, (inv.amount_paid || 0) - refunded);
+            const fullyRefunded = charge.amount_refunded + refunded >= charge.amount;
+            await supabase
+              .from("invoices")
+              .update({
+                amount_paid: newPaid,
+                status: fullyRefunded ? "refunded" : inv.amount_due && newPaid < inv.amount_due ? "partially_refunded" : "paid",
+              })
+              .eq("id", inv.id);
+          }
+        }
+      } catch (e) {
+        console.warn("[manage-invoices] refund DB update failed (non-fatal):", (e as Error).message);
+      }
+
+      return new Response(JSON.stringify({ refund: { id: refund.id, amount: refund.amount, status: refund.status } }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // ── RECORD MANUAL REFUND (offline / non-Stripe) ──
+    if (action === "record_manual_refund") {
+      const { invoice_id, amount_cents, note } = body;
+      if (!invoice_id) throw new Error("invoice_id required");
+      if (typeof amount_cents !== "number" || amount_cents <= 0) throw new Error("amount_cents required");
+
+      const { data: inv, error: invErr } = await supabase
+        .from("invoices")
+        .select("id, amount_paid, amount_due")
+        .eq("id", invoice_id)
+        .single();
+      if (invErr || !inv) throw new Error("Invoice not found");
+
+      const newPaid = Math.max(0, (inv.amount_paid || 0) - amount_cents);
+      const fullyRefunded = newPaid === 0;
+      const { error: upErr } = await supabase
+        .from("invoices")
+        .update({
+          amount_paid: newPaid,
+          status: fullyRefunded ? "refunded" : "partially_refunded",
+        })
+        .eq("id", invoice_id);
+      if (upErr) throw upErr;
+
+      // Record a negative payment row if a payments table exists (best-effort).
+      try {
+        await supabase.from("invoice_payments").insert({
+          invoice_id,
+          amount_cents: -amount_cents,
+          note: note || "Manual refund",
+          recorded_by: userId,
+        } as any);
+      } catch (e) {
+        console.warn("[manage-invoices] manual refund payment row insert skipped:", (e as Error).message);
+      }
+
+      return new Response(JSON.stringify({ ok: true, amount_refunded: amount_cents, status: fullyRefunded ? "refunded" : "partially_refunded" }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    throw new Error(`Unknown action: ${action}`);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    console.error("[manage-invoices] Error:", msg);
+    return new Response(JSON.stringify({ error: msg }), {
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+      status: error instanceof Error && error.message.includes("Forbidden") ? 403 : 500,
+    });
+  }
+});

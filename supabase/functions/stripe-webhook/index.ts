@@ -1,0 +1,314 @@
+import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
+import Stripe from "https://esm.sh/stripe@18.5.0";
+import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+
+const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") || "", {
+  apiVersion: "2025-08-27.basil",
+});
+
+const supabase = createClient(
+  Deno.env.get("SUPABASE_URL") ?? "",
+  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
+);
+
+// Best-effort dispatch of payment notification & receipt emails, gated by
+// the toggles in company_settings (payment_notification_email + send_payment_receipts).
+async function dispatchPaymentEmails(opts: {
+  amountPaid: number;
+  paymentType: "invoice_payment" | "quote_deposit" | "lead_autopay";
+  reference?: string | null;
+  customerId?: string | null;
+  customerEmailFallback?: string | null;
+}) {
+  try {
+    const { data: settings } = await supabase
+      .from("company_settings")
+      .select("company_name, email, payment_notification_email, send_payment_receipts")
+      .eq("id", 1)
+      .maybeSingle();
+    if (!settings) return;
+
+    const amount_formatted = new Intl.NumberFormat("en-US", {
+      style: "currency", currency: "USD",
+    }).format(opts.amountPaid);
+
+    let customerName: string | null = null;
+    let customerEmail: string | null = opts.customerEmailFallback ?? null;
+    if (opts.customerId) {
+      const { data: cust } = await supabase
+        .from("customers")
+        .select("name, email")
+        .eq("id", opts.customerId)
+        .maybeSingle();
+      if (cust) {
+        customerName = cust.name ?? null;
+        customerEmail = customerEmail || cust.email || null;
+      }
+    }
+
+    const readablePaymentType = opts.paymentType === "invoice_payment"
+      ? "Invoice payment"
+      : opts.paymentType === "quote_deposit"
+        ? "Quote deposit"
+        : "Autopay enrollment";
+
+    // Internal notification
+    if (settings.payment_notification_email && settings.payment_notification_email.includes("@")) {
+      try {
+        await supabase.functions.invoke("send-transactional-email", {
+          body: {
+            templateName: "payment-notification-internal",
+            recipientEmail: settings.payment_notification_email,
+            templateData: {
+              company_name: settings.company_name || "",
+              customer_name: customerName || "Unknown",
+              amount_formatted,
+              reference: opts.reference || "",
+              payment_type: readablePaymentType,
+            },
+          },
+        });
+      } catch (err) {
+        console.error("Failed to send internal payment notification:", err);
+      }
+    }
+
+    // Customer receipt
+    if (settings.send_payment_receipts && customerEmail) {
+      try {
+        const firstName = (customerName || "").split(" ")[0] || undefined;
+        await supabase.functions.invoke("send-transactional-email", {
+          body: {
+            templateName: "payment-receipt",
+            recipientEmail: customerEmail,
+            templateData: {
+              company_name: settings.company_name || "",
+              company_email: settings.email || "",
+              customer_first_name: firstName,
+              amount_formatted,
+              reference: opts.reference || "",
+              payment_type: readablePaymentType.toLowerCase(),
+            },
+          },
+        });
+      } catch (err) {
+        console.error("Failed to send customer receipt:", err);
+      }
+    }
+  } catch (err) {
+    console.error("dispatchPaymentEmails failed:", err);
+  }
+}
+
+serve(async (req) => {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { status: 204 });
+  }
+
+  const signature = req.headers.get("stripe-signature");
+  const webhookSecret = Deno.env.get("STRIPE_WEBHOOK_SECRET");
+
+  if (!signature || !webhookSecret) {
+    console.error("Missing stripe-signature header or STRIPE_WEBHOOK_SECRET");
+    return new Response("Webhook secret not configured", { status: 400 });
+  }
+
+  const body = await req.text();
+
+  let event: Stripe.Event;
+  try {
+    event = await stripe.webhooks.constructEventAsync(body, signature, webhookSecret);
+  } catch (err) {
+    console.error("Webhook signature verification failed:", err.message);
+    return new Response(`Webhook Error: ${err.message}`, { status: 400 });
+  }
+
+  console.log(`Processing event: ${event.type} (${event.id})`);
+
+  try {
+    switch (event.type) {
+      // ── Checkout completed (deposit or invoice payment) ──
+      case "checkout.session.completed": {
+        const session = event.data.object as Stripe.Checkout.Session;
+        const metadata = session.metadata || {};
+        const amountPaid = (session.amount_total || 0) / 100;
+
+        if (metadata.type === "quote_deposit" && metadata.quote_id) {
+          // Mark the quote deposit as paid
+          const { error } = await supabase
+            .from("quotes")
+            .update({ status: "approved", approved_at: new Date().toISOString() })
+            .eq("id", metadata.quote_id)
+            .eq("status", "sent"); // only if still in sent status
+
+          if (error) console.error("Error updating quote:", error);
+          else console.log(`Quote ${metadata.quote_id} marked approved via deposit payment`);
+
+          const { data: quote } = await supabase
+            .from("quotes")
+            .select("quote_number, customer_id")
+            .eq("id", metadata.quote_id)
+            .maybeSingle();
+          await dispatchPaymentEmails({
+            amountPaid,
+            paymentType: "quote_deposit",
+            reference: quote?.quote_number ? `Quote #${quote.quote_number}` : null,
+            customerId: quote?.customer_id ?? metadata.customer_id ?? null,
+            customerEmailFallback: session.customer_details?.email ?? null,
+          });
+        }
+
+        if (metadata.type === "invoice_payment" && metadata.invoice_id) {
+          const { error } = await supabase
+            .from("invoices")
+            .update({
+              status: "paid",
+              amount_paid: amountPaid,
+              paid_at: new Date().toISOString(),
+              stripe_invoice_id: session.payment_intent as string || null,
+            })
+            .eq("id", metadata.invoice_id);
+
+          if (error) console.error("Error updating invoice:", error);
+          else console.log(`Invoice ${metadata.invoice_id} marked paid ($${amountPaid})`);
+
+          const { data: inv } = await supabase
+            .from("invoices")
+            .select("invoice_number, customer_id")
+            .eq("id", metadata.invoice_id)
+            .maybeSingle();
+          await dispatchPaymentEmails({
+            amountPaid,
+            paymentType: "invoice_payment",
+            reference: inv?.invoice_number ? `Invoice #${inv.invoice_number}` : null,
+            customerId: inv?.customer_id ?? metadata.customer_id ?? null,
+            customerEmailFallback: session.customer_details?.email ?? null,
+          });
+        }
+
+        // Lead autopay enrollment completed — convert lead to active client
+        if (metadata.type === "lead_autopay" && metadata.lead_id) {
+          const { error } = await supabase
+            .from("customers")
+            .update({
+              status: "active",
+              lead_pipeline_status: "closed",
+              autopay_enabled: true,
+            } as any)
+            .eq("id", metadata.lead_id);
+          if (error) console.error("Error converting lead via autopay:", error);
+          else console.log(`Lead ${metadata.lead_id} converted to active client via autopay`);
+        }
+
+        break;
+      }
+
+      // ── Refund processed ──
+      case "charge.refunded": {
+        const charge = event.data.object as Stripe.Charge;
+        const refundedAmount = (charge.amount_refunded || 0) / 100;
+        const paymentIntentId = charge.payment_intent as string;
+
+        if (paymentIntentId) {
+          // Find the invoice linked to this Stripe payment
+          const { data: invoices } = await supabase
+            .from("invoices")
+            .select("id, amount_due, amount_paid")
+            .eq("stripe_invoice_id", paymentIntentId)
+            .limit(1);
+
+          if (invoices && invoices.length > 0) {
+            const inv = invoices[0];
+            const newAmountPaid = Math.max(0, inv.amount_paid - refundedAmount);
+            const newStatus = newAmountPaid <= 0 ? "refunded" : "partial_refund";
+
+            const { error } = await supabase
+              .from("invoices")
+              .update({
+                amount_paid: newAmountPaid,
+                status: newStatus,
+              })
+              .eq("id", inv.id);
+
+            if (error) console.error("Error updating invoice for refund:", error);
+            else console.log(`Invoice ${inv.id} refunded $${refundedAmount}, new status: ${newStatus}`);
+          }
+        }
+        break;
+      }
+
+      // ── Payment failed ──
+      case "payment_intent.payment_failed": {
+        const paymentIntent = event.data.object as Stripe.PaymentIntent;
+        const failureMessage = paymentIntent.last_payment_error?.message || "Payment failed";
+
+        // Find the invoice linked to this payment intent
+        const { data: invoices } = await supabase
+          .from("invoices")
+          .select("id")
+          .eq("stripe_invoice_id", paymentIntent.id)
+          .limit(1);
+
+        if (invoices && invoices.length > 0) {
+          const { error } = await supabase
+            .from("invoices")
+            .update({
+              status: "failed",
+              notes: `Payment failed: ${failureMessage}`,
+            })
+            .eq("id", invoices[0].id);
+
+          if (error) console.error("Error updating invoice for failure:", error);
+          else console.log(`Invoice ${invoices[0].id} marked failed: ${failureMessage}`);
+        }
+        break;
+      }
+
+      // ── Dispute created ──
+      case "charge.dispute.created": {
+        const dispute = event.data.object as Stripe.Dispute;
+        const disputedCharge = dispute.charge as string;
+
+        // Look up the charge to find payment_intent
+        const charge = await stripe.charges.retrieve(disputedCharge);
+        const paymentIntentId = charge.payment_intent as string;
+
+        if (paymentIntentId) {
+          const { data: invoices } = await supabase
+            .from("invoices")
+            .select("id")
+            .eq("stripe_invoice_id", paymentIntentId)
+            .limit(1);
+
+          if (invoices && invoices.length > 0) {
+            const { error } = await supabase
+              .from("invoices")
+              .update({
+                status: "disputed",
+                notes: `Dispute opened: ${dispute.reason || "unknown reason"} (Amount: $${(dispute.amount / 100).toFixed(2)})`,
+              })
+              .eq("id", invoices[0].id);
+
+            if (error) console.error("Error updating invoice for dispute:", error);
+            else console.log(`Invoice ${invoices[0].id} marked disputed`);
+          }
+        }
+        break;
+      }
+
+      default:
+        console.log(`Unhandled event type: ${event.type}`);
+    }
+
+    return new Response(JSON.stringify({ received: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  } catch (error) {
+    console.error("Error processing webhook:", error);
+    return new Response(JSON.stringify({ error: error.message }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    });
+  }
+});

@@ -1,0 +1,247 @@
+import { useState, useEffect } from "react";
+import { useNavigate } from "react-router-dom";
+import { supabase } from "@/integrations/supabase/client";
+import { Droplets, CheckCircle2 } from "lucide-react";
+import { useToast } from "@/hooks/use-toast";
+import PhoneInput from "@/components/PhoneInput";
+
+export default function AcceptInvite() {
+  const navigate = useNavigate();
+  const { toast } = useToast();
+  const [checking, setChecking] = useState(true);
+  const [hasSession, setHasSession] = useState(false);
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [email, setEmail] = useState("");
+  const [fullName, setFullName] = useState("");
+  const [phone, setPhone] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  // Detect invite/recovery session from URL hash
+  useEffect(() => {
+    let isMounted = true;
+
+    // Supabase /verify appends error params on expired/invalid links, e.g.
+    // #error=access_denied&error_code=otp_expired&error_description=...
+    const parseErrorFromUrl = (): string | null => {
+      const sources = [window.location.hash.replace(/^#/, ""), window.location.search.replace(/^\?/, "")];
+      for (const src of sources) {
+        if (!src) continue;
+        const params = new URLSearchParams(src);
+        const errorCode = params.get("error_code") || params.get("error");
+        const errorDesc = params.get("error_description");
+        if (errorCode || errorDesc) {
+          if (errorCode === "otp_expired" || errorDesc?.toLowerCase().includes("expired")) {
+            return "This invitation link has expired or was already used. Ask your administrator to send a new invite.";
+          }
+          return errorDesc?.replace(/\+/g, " ") || "This invitation link is no longer valid.";
+        }
+      }
+      return null;
+    };
+
+    const init = async () => {
+      const urlError = parseErrorFromUrl();
+      if (urlError) {
+        setLinkError(urlError);
+        setChecking(false);
+        return () => {};
+      }
+
+      const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+        if (!isMounted) return;
+        if (session?.user) {
+          setHasSession(true);
+          setEmail(session.user.email || "");
+          const meta = session.user.user_metadata as any;
+          if (meta?.full_name) setFullName(meta.full_name);
+          if (meta?.phone) setPhone(meta.phone);
+          setChecking(false);
+        }
+      });
+
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!isMounted) return;
+      if (session?.user) {
+        setHasSession(true);
+        setEmail(session.user.email || "");
+        const meta = session.user.user_metadata as any;
+        if (meta?.full_name) setFullName(meta.full_name);
+        if (meta?.phone) setPhone(meta.phone);
+        setChecking(false);
+      } else {
+        setTimeout(() => {
+          if (isMounted) setChecking(false);
+        }, 1500);
+      }
+
+      return () => {
+        subscription.unsubscribe();
+      };
+    };
+
+    const cleanup = init();
+    return () => {
+      isMounted = false;
+      cleanup.then((fn) => fn?.());
+    };
+  }, []);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (password !== confirmPassword) {
+      toast({ title: "Passwords don't match", description: "Please re-enter your password.", variant: "destructive" });
+      return;
+    }
+    if (password.length < 6) {
+      toast({ title: "Password too short", description: "Use at least 6 characters.", variant: "destructive" });
+      return;
+    }
+
+    setSaving(true);
+    try {
+      // 1. Set password + update auth metadata
+      const { data: { user }, error: updateError } = await supabase.auth.updateUser({
+        password,
+        data: { full_name: fullName, phone },
+      });
+      if (updateError) throw updateError;
+
+      // 2. Update profile record
+      if (user) {
+        await supabase
+          .from("profiles")
+          .update({ full_name: fullName, phone })
+          .eq("user_id", user.id);
+      }
+
+      toast({ title: "Welcome aboard!", description: "Your account is ready." });
+      navigate("/", { replace: true });
+    } catch (err: any) {
+      toast({ title: "Error", description: err?.message || "Could not save your account.", variant: "destructive" });
+      setSaving(false);
+    }
+  }
+
+  if (checking) {
+    return (
+      <div className="flex min-h-screen items-center justify-center px-4">
+        <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+      </div>
+    );
+  }
+
+  if (!hasSession) {
+    return (
+      <div className="flex min-h-screen items-center justify-center px-4">
+        <div className="w-full max-w-sm text-center">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full pool-gradient">
+            <Droplets className="h-7 w-7 text-primary-foreground" />
+          </div>
+          <h1 className="mt-3 text-2xl font-bold text-foreground">
+            {linkError ? "Link no longer valid" : "Invitation expired"}
+          </h1>
+          <p className="mt-2 text-sm text-muted-foreground">
+            {linkError ?? "This invitation link is no longer valid. Please ask your administrator to send a new invite."}
+          </p>
+          <button
+            onClick={() => navigate("/auth")}
+            className="mt-6 w-full rounded-lg pool-gradient py-2.5 text-sm font-semibold text-primary-foreground hover:opacity-90"
+          >
+            Go to sign in
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-screen items-center justify-center px-4 py-8">
+      <div className="w-full max-w-sm">
+        <div className="flex flex-col items-center mb-6">
+          <div className="flex h-14 w-14 items-center justify-center rounded-full pool-gradient">
+            <CheckCircle2 className="h-7 w-7 text-primary-foreground" />
+          </div>
+          <h1 className="mt-3 text-2xl font-bold text-foreground text-center">Welcome to the team!</h1>
+          <p className="text-sm text-muted-foreground text-center mt-1">
+            Set your password and confirm your details to activate your account.
+          </p>
+        </div>
+
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <label className="block text-xs font-medium text-muted-foreground mb-1">Email</label>
+            <input
+              type="email"
+              value={email}
+              disabled
+              className="w-full rounded-lg border border-input bg-muted px-4 py-2.5 text-sm text-muted-foreground"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-muted-foreground mb-1">
+              Full name <span className="text-destructive">*</span>
+            </label>
+            <input
+              type="text"
+              value={fullName}
+              onChange={(e) => setFullName(e.target.value)}
+              required
+              placeholder="Jane Doe"
+              className="w-full rounded-lg border border-input bg-card px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-muted-foreground mb-1">Phone</label>
+            <PhoneInput
+              value={phone}
+              onChange={setPhone}
+              placeholder="(555) 555-5555"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-muted-foreground mb-1">
+              Password <span className="text-destructive">*</span>
+            </label>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              minLength={6}
+              placeholder="At least 8 characters"
+              className="w-full rounded-lg border border-input bg-card px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-muted-foreground mb-1">
+              Confirm password <span className="text-destructive">*</span>
+            </label>
+            <input
+              type="password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              required
+              minLength={6}
+              placeholder="Re-enter password"
+              className="w-full rounded-lg border border-input bg-card px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={saving}
+            className="w-full rounded-lg pool-gradient py-2.5 text-sm font-semibold text-primary-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+          >
+            {saving ? "Activating..." : "Activate account"}
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+}

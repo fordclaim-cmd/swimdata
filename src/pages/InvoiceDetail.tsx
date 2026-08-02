@@ -1,0 +1,712 @@
+import { useState } from "react";
+import { MobileLineItem } from "@/components/MobileLineItem";
+import { useIsMobile } from "@/hooks/use-mobile";
+import { useKeyboardVisible } from "@/hooks/useKeyboardVisible";
+import { cn } from "@/lib/utils";
+import { logActivity } from "@/lib/activity-log";
+import { useParams, useNavigate, Navigate } from "react-router-dom";
+import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/hooks/useAuth";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { format } from "date-fns";
+import {
+  ArrowLeft, MoreHorizontal, Mail, CheckCircle, Eye, Download, Printer,
+  Ban, Send, Loader2, FileText, Pencil, MessageSquare, CreditCard,
+} from "lucide-react";
+import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Separator } from "@/components/ui/separator";
+import { useToast } from "@/hooks/use-toast";
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem,
+  DropdownMenuSeparator, DropdownMenuTrigger, DropdownMenuLabel,
+} from "@/components/ui/dropdown-menu";
+import MobileHeader from "@/components/MobileHeader";
+import InvoiceEmailDialog from "@/components/InvoiceEmailDialog";
+import InvoiceSmsDialog from "@/components/InvoiceSmsDialog";
+import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
+import { useOfflineSync } from "@/hooks/useOfflineSync";
+import { WifiOff } from "lucide-react";
+
+const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: string }> = {
+  draft: { label: "Draft", dotColor: "bg-muted-foreground", bgColor: "bg-muted" },
+  sent: { label: "Sent", dotColor: "bg-amber-500", bgColor: "bg-amber-50" },
+  open: { label: "Open", dotColor: "bg-amber-500", bgColor: "bg-amber-50" },
+  paid: { label: "Paid", dotColor: "bg-emerald-500", bgColor: "bg-emerald-50" },
+  void: { label: "Void", dotColor: "bg-destructive", bgColor: "bg-destructive/10" },
+  uncollectible: { label: "Uncollectible", dotColor: "bg-destructive", bgColor: "bg-destructive/10" },
+};
+
+export default function InvoiceDetail() {
+  const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
+  const { isAdmin, isManager } = useAuth();
+  const canAccess = isAdmin || isManager;
+  const { toast } = useToast();
+  const queryClient = useQueryClient();
+  const isMobile = useIsMobile();
+  const { isOnline } = useOfflineSync();
+  const keyboardVisible = useKeyboardVisible();
+  const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const [emailDialogOpen, setEmailDialogOpen] = useState(false);
+  const [smsDialogOpen, setSmsDialogOpen] = useState(false);
+  const [autoChargeLoading, setAutoChargeLoading] = useState(false);
+  const [clientPreviewOpen, setClientPreviewOpen] = useState(false);
+
+  const { data: invoice, isLoading } = useQuery({
+    queryKey: ["invoice", id],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("invoices")
+        .select("*, customers(name, email, phone, customer_type, business_name), invoice_line_items(*)")
+        .eq("id", id!)
+        .single();
+      if (error) throw error;
+      return data;
+    },
+    enabled: canAccess && !!id && isOnline,
+    retry: isOnline ? 2 : false,
+  });
+
+  // Fetch invoice disclaimer from document settings
+  const { data: docSettings } = useQuery({
+    queryKey: ["document-settings-for-invoice-detail"],
+    queryFn: async () => {
+      const { data, error } = await supabase.from("document_settings").select("invoice_contract_disclaimer, invoice_show_qty, invoice_show_unit_price, invoice_show_total_cost, invoice_show_paid_date, invoice_late_stamp, invoice_return_stub, invoice_show_account_balance").eq("id", 1).single();
+      if (error) throw error;
+      return data;
+    },
+  });
+
+  // Company remit-to address (for the tear-off return stub) + customer
+  // outstanding balance (for the account balance block).
+  const { data: companyRemit } = useQuery({
+    queryKey: ["company-settings-remit"],
+    queryFn: async () => {
+      const { data } = await supabase
+        .from("company_settings")
+        .select("company_name, street1, street2, city, state, zip")
+        .eq("id", 1)
+        .maybeSingle();
+      return data;
+    },
+    enabled: !!docSettings?.invoice_return_stub,
+    staleTime: 1000 * 60 * 30,
+  });
+
+  const { data: accountBalanceCents } = useQuery({
+    queryKey: ["customer-account-balance", invoice?.customer_id, invoice?.id],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("invoices")
+        .select("id, amount_due, amount_paid, status")
+        .eq("customer_id", invoice!.customer_id)
+        .in("status", ["sent", "open", "past_due"]);
+      if (error) return 0;
+      return (data || [])
+        .filter((r: any) => r.id !== invoice!.id)
+        .reduce((sum: number, r: any) => sum + Math.max(0, (r.amount_due || 0) - (r.amount_paid || 0)), 0);
+    },
+    enabled: !!invoice?.customer_id && !!docSettings?.invoice_show_account_balance,
+    staleTime: 1000 * 60 * 5,
+  });
+
+  // Check if customer has autopay
+  const { data: autopayMethod } = useQuery({
+    queryKey: ["customer-autopay", invoice?.customer_id],
+    queryFn: async () => {
+      const { data, error } = await supabase.functions.invoke("manage-invoices", {
+        body: { action: "list_payment_methods", customer_id: invoice!.customer_id },
+      });
+      if (error) return null;
+      const methods = data?.payment_methods || [];
+      return methods.find((m: any) => m.autopay_enabled) || null;
+    },
+    enabled: !!invoice?.customer_id,
+  });
+
+  const handleAutoCharge = async () => {
+    if (!id) return;
+    setAutoChargeLoading(true);
+    try {
+      const { data, error } = await supabase.functions.invoke("manage-invoices", {
+        body: { action: "auto_charge", invoice_id: id },
+      });
+      if (error) throw error;
+      if (data?.error) throw new Error(data.error);
+      toast({ title: "Payment collected successfully!" });
+      logActivity({ action: "completed", entityType: "invoice", entityId: id!, entityLabel: `Invoice #${invoice?.invoice_number}`, metadata: { payment: true } });
+      queryClient.invalidateQueries({ queryKey: ["invoice", id] });
+      queryClient.invalidateQueries({ queryKey: ["invoices"] });
+    } catch (err: any) {
+      toast({ title: "Auto-charge failed", description: err.message, variant: "destructive" });
+    } finally {
+      setAutoChargeLoading(false);
+    }
+  };
+
+  // Fetch location if linked
+  const { data: location } = useQuery({
+    queryKey: ["invoice-location", invoice?.location_id],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("locations")
+        .select("name, address, city, state, zip")
+        .eq("id", invoice!.location_id!)
+        .single();
+      if (error) throw error;
+      return data;
+    },
+    enabled: !!invoice?.location_id,
+  });
+
+  // Fetch company settings
+  const { data: company } = useQuery({
+    queryKey: ["company-settings"],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("company_settings")
+        .select("*")
+        .limit(1)
+        .single();
+      if (error) return null;
+      return data;
+    },
+  });
+
+  if (!canAccess) return <Navigate to="/" replace />;
+
+  if (!isOnline && !invoice) {
+    return (
+      <div className="min-h-screen bg-background flex flex-col items-center justify-center gap-3 px-6 text-center">
+        <WifiOff className="h-10 w-10 text-muted-foreground/40" strokeWidth={2.5} />
+        <p className="text-sm font-semibold">You're offline</p>
+        <p className="text-xs text-muted-foreground max-w-xs">
+          Invoices need an internet connection to load. Reconnect and try again.
+        </p>
+        <Button variant="outline" size="sm" onClick={() => navigate(-1)}>
+          Go back
+        </Button>
+      </div>
+    );
+  }
+
+  const handleAction = async (action: "finalize" | "sync" | "void") => {
+    setActionLoading(action);
+    try {
+      const { data, error } = await supabase.functions.invoke("manage-invoices", {
+        body: { action, invoice_id: id },
+      });
+      if (error) throw error;
+      if (data?.error) throw new Error(data.error);
+      toast({
+        title: action === "finalize" ? "Invoice sent" : action === "sync" ? "Status synced" : "Invoice voided",
+      });
+      queryClient.invalidateQueries({ queryKey: ["invoice", id] });
+      queryClient.invalidateQueries({ queryKey: ["invoices"] });
+    } catch (err: any) {
+      toast({ title: "Error", description: err.message, variant: "destructive" });
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const formatCents = (cents: number) =>
+    `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
+
+  const handlePrint = () => window.print();
+
+  if (isLoading) {
+    return (
+      <div className="min-h-screen bg-background flex items-center justify-center">
+        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
+  if (!invoice) {
+    return (
+      <div className="min-h-screen bg-background flex flex-col items-center justify-center gap-3">
+        <FileText className="h-10 w-10 text-muted-foreground/30" />
+        <p className="text-sm text-muted-foreground">Invoice not found</p>
+        <Button variant="outline" size="sm" onClick={() => navigate("/invoices")}>
+          Back to Invoices
+        </Button>
+      </div>
+    );
+  }
+
+  const lineItems = invoice.invoice_line_items || [];
+  const subtotal = lineItems.reduce((s: number, li: any) => s + (li.amount || 0), 0);
+  const balance = invoice.amount_due - invoice.amount_paid;
+  const status = invoice.status || "draft";
+  const statusConfig = STATUS_CONFIG[status] || STATUS_CONFIG.draft;
+  const isDraft = status === "draft";
+  const isSentOrOpen = ["sent", "open"].includes(status);
+  const customerAddress = location
+    ? `${location.address}${location.city ? `, ${location.city}` : ""}${location.state ? `, ${location.state}` : ""} ${location.zip || ""}`
+    : null;
+
+  return (
+    <div className="min-h-screen bg-background pb-20">
+      <MobileHeader
+        title="Invoice"
+        subtitle={`#${invoice.invoice_number || invoice.id.slice(0, 6).toUpperCase()} — ${invoice.customers?.name || ""}`}
+        showBack
+      />
+
+      <div className="p-4 md:p-6 lg:p-8 pb-24 max-w-5xl mx-auto space-y-6">
+        {/* Top bar */}
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <Button variant="ghost" size="icon" onClick={() => navigate(-1)} className="shrink-0 hidden md:flex">
+              <ArrowLeft className="h-5 w-5" />
+            </Button>
+            <div className="hidden md:block">
+              <p className="text-xs text-muted-foreground">
+                {company?.company_name || "Your Company"} &rsaquo; Invoice for {invoice.customers?.name}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {/* Auto-charge button if customer has autopay and invoice is unpaid */}
+            {autopayMethod && status !== "paid" && status !== "void" && (
+              <Button
+                onClick={handleAutoCharge}
+                disabled={autoChargeLoading}
+                className="gap-1.5"
+                variant="default"
+              >
+                {autoChargeLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <CreditCard className="h-4 w-4" />}
+                Charge {autopayMethod.payment_type === "card" ? "Card" : "ACH"} •••• {autopayMethod.last4}
+              </Button>
+            )}
+            {isDraft && (
+              <Button
+                onClick={() => setSmsDialogOpen(true)}
+                disabled={!!actionLoading}
+                className="gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white"
+              >
+                <MessageSquare className="h-4 w-4" />
+                Send Text Message
+              </Button>
+            )}
+            <Button variant="outline" size="sm" className="gap-1.5" onClick={() => navigate(`/invoices/new?edit=${id}`)}>
+              <Pencil className="h-4 w-4" /> Edit
+            </Button>
+
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="outline" size="sm" className="gap-1.5">
+                  <MoreHorizontal className="h-4 w-4" /> More Actions
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-52">
+                <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">Send as...</DropdownMenuLabel>
+                <DropdownMenuItem onClick={() => setEmailDialogOpen(true)}>
+                  <Mail className="h-4 w-4 mr-2" /> Email
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setSmsDialogOpen(true)}>
+                  <MessageSquare className="h-4 w-4 mr-2" /> Text Message
+                </DropdownMenuItem>
+
+                <DropdownMenuSeparator />
+                <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">Mark as...</DropdownMenuLabel>
+                {isSentOrOpen && (
+                  <DropdownMenuItem onClick={() => handleAction("sync")} disabled={!!actionLoading}>
+                    <CheckCircle className="h-4 w-4 mr-2" /> Sent
+                  </DropdownMenuItem>
+                )}
+
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={handlePrint}>
+                  <Printer className="h-4 w-4 mr-2" /> Print
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={handlePrint}>
+                  <Download className="h-4 w-4 mr-2" /> Download PDF
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setClientPreviewOpen(true)}>
+                  <Eye className="h-4 w-4 mr-2" /> View as Client
+                </DropdownMenuItem>
+
+                {isSentOrOpen && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      onClick={() => handleAction("void")}
+                      disabled={!!actionLoading}
+                      className="text-destructive focus:text-destructive"
+                    >
+                      <Ban className="h-4 w-4 mr-2" /> Void Invoice
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </div>
+
+        {/* Invoice document card */}
+        <Card className="border-border overflow-hidden print:shadow-none print:border-0">
+          {/* Status stripe */}
+          <div className="h-1.5 bg-primary" />
+
+          <CardContent className="p-6 md:p-8 space-y-8">
+            {/* Company header */}
+            <DocumentCompanyHeader />
+
+            {/* Header row */}
+            <div className="flex items-start justify-between flex-wrap gap-4">
+              <div className="space-y-2">
+                {/* Status badge */}
+                <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${statusConfig.bgColor}`}>
+                  <span className={`h-1.5 w-1.5 rounded-full ${statusConfig.dotColor}`} />
+                  {statusConfig.label}
+                </span>
+                <h1 className="text-3xl md:text-4xl font-bold text-foreground">
+                  {invoice.customers?.customer_type === "commercial" && invoice.customers?.business_name && (
+                    <span className="block text-lg font-semibold text-muted-foreground mb-1">{invoice.customers.business_name}</span>
+                  )}
+                  {invoice.customers?.name || "Unknown Client"}
+                </h1>
+                {invoice.description && (
+                  <p className="text-base text-muted-foreground font-medium">{invoice.description}</p>
+                )}
+              </div>
+
+              {/* Invoice details sidebar */}
+              <div className="text-sm space-y-2 min-w-[200px]">
+                <h3 className="font-semibold text-foreground mb-2">Invoice details</h3>
+                <div className="flex justify-between gap-6">
+                  <span className="text-muted-foreground">Issued</span>
+                  <span className="text-foreground">
+                    {invoice.issued_at ? format(new Date(invoice.issued_at), "MMM dd, yyyy") : "Not sent yet"}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-6">
+                  <span className="text-muted-foreground">Due</span>
+                  <span className="text-foreground">
+                    {invoice.due_date ? format(new Date(invoice.due_date), "MMM dd, yyyy") : "—"}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-6">
+                  <span className="text-muted-foreground">Invoice #</span>
+                  <span className="text-foreground">#{invoice.invoice_number || invoice.id.slice(0, 6).toUpperCase()}</span>
+                </div>
+                {docSettings?.invoice_show_paid_date !== false && invoice.paid_at && (
+                  <div className="flex justify-between gap-6">
+                    <span className="text-muted-foreground">Paid</span>
+                    <span className="text-emerald-600 font-medium">
+                      {format(new Date(invoice.paid_at), "MMM dd, yyyy")}
+                    </span>
+                  </div>
+                )}
+                {docSettings?.invoice_late_stamp && invoice.due_date && invoice.status !== "paid" && invoice.status !== "void" && new Date(invoice.due_date) < new Date() && (
+                  <div className="mt-2 inline-block bg-destructive/10 text-destructive text-xs font-bold uppercase px-2.5 py-1 rounded border border-destructive/20">
+                    Past Due
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Address row */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6 text-sm">
+              <div>
+                <h4 className="font-semibold text-foreground mb-1">Billing address</h4>
+                <p className="text-muted-foreground">
+                  {customerAddress || "No address on file"}
+                </p>
+              </div>
+              <div>
+                <h4 className="font-semibold text-foreground mb-1">Property Address</h4>
+                <p className="text-muted-foreground">
+                  {customerAddress ? "(Same as billing address)" : "—"}
+                </p>
+              </div>
+              <div>
+                <h4 className="font-semibold text-foreground mb-1">Contact details</h4>
+                <p className="text-muted-foreground">{invoice.customers?.phone || "—"}</p>
+                <p className="text-muted-foreground">{invoice.customers?.email || "—"}</p>
+              </div>
+            </div>
+
+            <Separator />
+
+            {/* Line items */}
+            <div>
+              {lineItems.length === 0 ? (
+                <p className="py-6 text-center text-sm text-muted-foreground">No line items</p>
+              ) : isMobile ? (
+                <div>
+                  {lineItems.map((li: any) => (
+                    <MobileLineItem
+                      key={li.id}
+                      name={li.description}
+                      quantity={li.quantity}
+                      unitAmount={li.unit_amount}
+                      totalAmount={li.amount}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <>
+                  <div className={`grid gap-2 pb-2 border-b border-border text-xs font-medium text-muted-foreground ${
+                    [true, docSettings?.invoice_show_qty !== false, docSettings?.invoice_show_unit_price !== false, docSettings?.invoice_show_total_cost !== false].filter(Boolean).length === 4
+                      ? 'grid-cols-[1fr_80px_100px_100px]'
+                      : [true, docSettings?.invoice_show_qty !== false, docSettings?.invoice_show_unit_price !== false, docSettings?.invoice_show_total_cost !== false].filter(Boolean).length === 3
+                      ? 'grid-cols-[1fr_80px_100px]'
+                      : [true, docSettings?.invoice_show_qty !== false, docSettings?.invoice_show_unit_price !== false, docSettings?.invoice_show_total_cost !== false].filter(Boolean).length === 2
+                      ? 'grid-cols-[1fr_100px]'
+                      : 'grid-cols-[1fr]'
+                  }`}>
+                    <span>Product / Service</span>
+                    {(docSettings?.invoice_show_qty !== false) && <span className="text-right">Qty.</span>}
+                    {(docSettings?.invoice_show_unit_price !== false) && <span className="text-right">Unit Price</span>}
+                    {(docSettings?.invoice_show_total_cost !== false) && <span className="text-right">Total</span>}
+                  </div>
+                  {lineItems.map((li: any) => (
+                    <div key={li.id} className={`grid gap-2 py-3 border-b border-border last:border-b-0 text-sm ${
+                      [true, docSettings?.invoice_show_qty !== false, docSettings?.invoice_show_unit_price !== false, docSettings?.invoice_show_total_cost !== false].filter(Boolean).length === 4
+                        ? 'grid-cols-[1fr_80px_100px_100px]'
+                        : [true, docSettings?.invoice_show_qty !== false, docSettings?.invoice_show_unit_price !== false, docSettings?.invoice_show_total_cost !== false].filter(Boolean).length === 3
+                        ? 'grid-cols-[1fr_80px_100px]'
+                        : [true, docSettings?.invoice_show_qty !== false, docSettings?.invoice_show_unit_price !== false, docSettings?.invoice_show_total_cost !== false].filter(Boolean).length === 2
+                        ? 'grid-cols-[1fr_100px]'
+                        : 'grid-cols-[1fr]'
+                    }`}>
+                      <div>
+                        <p className="font-medium text-foreground">{li.description}</p>
+                      </div>
+                      {(docSettings?.invoice_show_qty !== false) && <p className="text-right text-muted-foreground">{li.quantity}</p>}
+                      {(docSettings?.invoice_show_unit_price !== false) && <p className="text-right text-muted-foreground">{formatCents(li.unit_amount)}</p>}
+                      {(docSettings?.invoice_show_total_cost !== false) && <p className="text-right font-medium text-foreground">{formatCents(li.amount)}</p>}
+                    </div>
+                  ))}
+                </>
+              )}
+            </div>
+
+            {/* Totals */}
+            <div className="flex md:justify-end">
+              <div className="w-full md:w-64 space-y-2 text-sm">
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Subtotal</span>
+                  <span className="font-medium text-foreground">{formatCents(subtotal)}</span>
+                </div>
+                <Separator />
+                <div className="flex justify-between text-base">
+                  <span className="font-bold text-foreground">Total</span>
+                  <span className="font-bold text-foreground">{formatCents(invoice.amount_due)}</span>
+                </div>
+                {invoice.amount_paid > 0 && (
+                  <div className="flex justify-between">
+                    <span className="text-muted-foreground">Paid</span>
+                    <span className="text-emerald-600 font-medium">-{formatCents(invoice.amount_paid)}</span>
+                  </div>
+                )}
+                {balance > 0 && balance !== invoice.amount_due && (
+                  <>
+                    <Separator />
+                    <div className="flex justify-between">
+                      <span className="text-muted-foreground">Balance due</span>
+                      <span className="font-bold text-foreground">{formatCents(balance)}</span>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Notes */}
+            {invoice.notes && (
+              <>
+                <Separator />
+                <div>
+                  <h4 className="font-semibold text-foreground text-sm mb-1">Notes</h4>
+                  <p className="text-sm text-muted-foreground whitespace-pre-wrap">{invoice.notes}</p>
+                </div>
+              </>
+            )}
+
+            {/* Contract / Disclaimer */}
+            {docSettings?.invoice_contract_disclaimer && (
+              <>
+                <Separator />
+                <div>
+                  <h4 className="font-semibold text-foreground text-sm mb-1">Contract / Disclaimer</h4>
+                  <p className="text-sm text-muted-foreground whitespace-pre-wrap">{docSettings.invoice_contract_disclaimer}</p>
+                </div>
+              </>
+            )}
+
+            {/* Account balance (customer's outstanding across other invoices) */}
+            {docSettings?.invoice_show_account_balance && typeof accountBalanceCents === "number" && (
+              <>
+                <Separator />
+                <div>
+                  <h4 className="font-semibold text-foreground text-sm mb-1">Account balance</h4>
+                  <p className="text-sm text-muted-foreground">
+                    Outstanding balance on other invoices:{" "}
+                    <span className="font-semibold text-foreground">{formatCents(accountBalanceCents)}</span>
+                  </p>
+                </div>
+              </>
+            )}
+
+            {/* Return payment stub (tear-off for #8 envelopes) */}
+            {docSettings?.invoice_return_stub && invoice.status !== "paid" && invoice.status !== "void" && (
+              <>
+                <Separator />
+                <div className="border-t-2 border-dashed border-border pt-4">
+                  <p className="text-[10px] uppercase tracking-wider text-muted-foreground mb-2">Return with payment</p>
+                  <div className="grid grid-cols-2 gap-4 text-sm">
+                    <div>
+                      <p className="text-xs text-muted-foreground">Remit to</p>
+                      <p className="font-medium text-foreground">{companyRemit?.company_name || ""}</p>
+                      {companyRemit?.street1 && <p className="text-muted-foreground">{companyRemit.street1}</p>}
+                      {companyRemit?.street2 && <p className="text-muted-foreground">{companyRemit.street2}</p>}
+                      {(companyRemit?.city || companyRemit?.state || companyRemit?.zip) && (
+                        <p className="text-muted-foreground">
+                          {[companyRemit?.city, companyRemit?.state].filter(Boolean).join(", ")} {companyRemit?.zip || ""}
+                        </p>
+                      )}
+                    </div>
+                    <div className="text-right">
+                      <p className="text-xs text-muted-foreground">Invoice #</p>
+                      <p className="font-medium text-foreground">#{invoice.invoice_number || invoice.id.slice(0, 6).toUpperCase()}</p>
+                      <p className="text-xs text-muted-foreground mt-2">Amount due</p>
+                      <p className="font-bold text-foreground">{formatCents(balance)}</p>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Mobile sticky action bar */}
+      <div className={cn(
+        "md:hidden fixed bottom-0 left-0 right-0 z-50 bg-card/95 backdrop-blur-sm border-t border-border px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] flex gap-2 items-stretch",
+        keyboardVisible && "hidden"
+      )}>
+        {isDraft && (
+          <Button
+            className="flex-1 h-11 gap-2 text-sm font-semibold"
+            onClick={() => setSmsDialogOpen(true)}
+            disabled={!!actionLoading}
+          >
+            <Send className="h-4 w-4" /> Send Invoice
+          </Button>
+        )}
+        {isSentOrOpen && (
+          <Button
+            className="flex-1 h-11 gap-2 text-sm font-semibold bg-emerald-600 hover:bg-emerald-700 text-white"
+            onClick={() => handleAction("sync")}
+            disabled={!!actionLoading}
+          >
+            {actionLoading === "sync" ? <Loader2 className="h-4 w-4 animate-spin" /> : <CreditCard className="h-4 w-4" />}
+            Record Payment
+          </Button>
+        )}
+        {status === "paid" && (
+          <Button variant="outline" className="flex-1 h-11 gap-2" onClick={handlePrint}>
+            <Download className="h-4 w-4" /> Download PDF
+          </Button>
+        )}
+        {status === "void" && (
+          <Button variant="outline" className="flex-1 h-11 gap-2 text-muted-foreground" disabled>
+            <Ban className="h-4 w-4" /> Voided
+          </Button>
+        )}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="outline" size="icon" className="h-11 w-11 shrink-0">
+              <MoreHorizontal className="h-5 w-5" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-52">
+            <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">Send as…</DropdownMenuLabel>
+            <DropdownMenuItem onClick={() => setEmailDialogOpen(true)}>
+              <Mail className="h-4 w-4 mr-2" /> Email
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => setSmsDialogOpen(true)}>
+              <MessageSquare className="h-4 w-4 mr-2" /> Text Message
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onClick={() => navigate(`/invoices/new?edit=${id}`)}>
+              <Pencil className="h-4 w-4 mr-2" /> Edit
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={handlePrint}>
+              <Printer className="h-4 w-4 mr-2" /> Print / PDF
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => setClientPreviewOpen(true)}>
+              <Eye className="h-4 w-4 mr-2" /> View as Client
+            </DropdownMenuItem>
+            {isSentOrOpen && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onClick={() => handleAction("void")}
+                  disabled={!!actionLoading}
+                  className="text-destructive focus:text-destructive"
+                >
+                  <Ban className="h-4 w-4 mr-2" /> Void Invoice
+                </DropdownMenuItem>
+              </>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+
+
+      <InvoiceEmailDialog
+        open={emailDialogOpen}
+        onOpenChange={setEmailDialogOpen}
+        onSend={async () => {
+          const { data, error } = await supabase.functions.invoke("manage-invoices", {
+            body: { action: "send_portal_email", invoice_id: id },
+          });
+          if (error) {
+            toast({ title: "Error", description: error.message, variant: "destructive" });
+            throw error;
+          }
+          if (data?.error) {
+            toast({ title: "Error", description: data.error, variant: "destructive" });
+            throw new Error(data.error);
+          }
+          toast({ title: "Invoice sent" });
+          queryClient.invalidateQueries({ queryKey: ["invoice", id] });
+          queryClient.invalidateQueries({ queryKey: ["invoices"] });
+        }}
+        customerName={invoice.customers?.name || "Customer"}
+        customerEmail={invoice.customers?.email || null}
+        invoiceNumber={String(invoice.invoice_number || invoice.id.slice(0, 6).toUpperCase())}
+        companyName={company?.company_name || "Your Company"}
+        companyEmail={company?.email}
+        totalFormatted={formatCents(invoice.amount_due)}
+        balanceFormatted={formatCents(balance)}
+        dueDate={invoice.due_date ? format(new Date(invoice.due_date), "MMM dd, yyyy") : null}
+      />
+
+      <InvoiceSmsDialog
+        open={smsDialogOpen}
+        onOpenChange={setSmsDialogOpen}
+        customerName={invoice.customers?.name || "Customer"}
+        customerPhone={invoice.customers?.phone || null}
+        invoiceNumber={String(invoice.invoice_number || invoice.id.slice(0, 6).toUpperCase())}
+        companyName={company?.company_name || "Your Company"}
+        totalFormatted={formatCents(invoice.amount_due)}
+      />
+
+      <ClientPreviewDialog
+        open={clientPreviewOpen}
+        onOpenChange={setClientPreviewOpen}
+        type="invoice"
+        data={invoice}
+        docSettings={docSettings}
+      />
+    </div>
+  );
+}

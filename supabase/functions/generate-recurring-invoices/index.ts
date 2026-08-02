@@ -1,0 +1,213 @@
+import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
+import Stripe from "https://esm.sh/stripe@18.5.0";
+import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
+};
+
+serve(async (req) => {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { headers: corsHeaders });
+  }
+
+  const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
+  const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+  const supabase = createClient(supabaseUrl, serviceRoleKey, { auth: { persistSession: false } });
+
+  // Auth guard: only admins or service-role (cron) can invoke
+  const authHeader = req.headers.get("Authorization");
+  if (authHeader?.startsWith("Bearer ")) {
+    const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
+    const callerClient = createClient(supabaseUrl, anonKey, {
+      global: { headers: { Authorization: authHeader } },
+    });
+    const { data: { user }, error: authErr } = await callerClient.auth.getUser();
+    if (authErr || !user) {
+      return new Response(JSON.stringify({ error: "Unauthorized" }), {
+        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+    const { data: roleCheck } = await supabase
+      .from("user_roles").select("role").eq("user_id", user.id).eq("role", "admin").maybeSingle();
+    if (!roleCheck) {
+      return new Response(JSON.stringify({ error: "Admin access required" }), {
+        status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+  }
+
+  try {
+    const stripeKey = Deno.env.get("STRIPE_SECRET_KEY");
+    if (!stripeKey) throw new Error("STRIPE_SECRET_KEY not configured");
+    const stripe = new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" });
+
+    const now = new Date();
+    const todayDay = now.getUTCDate();
+    const thisMonthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString();
+
+    console.log(`[RECURRING] Running for day ${todayDay} of month`);
+
+    // Get all active configs for today's day
+    const { data: configs, error: cfgErr } = await supabase
+      .from("recurring_invoice_configs")
+      .select("*, customers(name, email), locations(name, address, service_cost)")
+      .eq("active", true)
+      .eq("day_of_month", todayDay);
+
+    if (cfgErr) throw cfgErr;
+    if (!configs?.length) {
+      console.log("[RECURRING] No configs for today");
+      return new Response(JSON.stringify({ generated: 0, skipped: 0 }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    let generated = 0;
+    let skipped = 0;
+    const errors: string[] = [];
+
+    for (const cfg of configs) {
+      try {
+        // Skip if already generated this month
+        if (cfg.last_generated_at && cfg.last_generated_at >= thisMonthStart) {
+          console.log(`[RECURRING] Skipping ${cfg.id} - already generated this month`);
+          skipped++;
+          continue;
+        }
+
+        const customer = (cfg as any).customers;
+        const location = (cfg as any).locations;
+        if (!customer) {
+          console.log(`[RECURRING] Skipping ${cfg.id} - no customer found`);
+          skipped++;
+          continue;
+        }
+
+        const amount = cfg.amount; // cents
+        if (!amount || amount <= 0) {
+          console.log(`[RECURRING] Skipping ${cfg.id} - zero amount`);
+          skipped++;
+          continue;
+        }
+
+        // Find or create Stripe customer
+        let stripeCustomerId: string;
+        if (customer.email) {
+          const existing = await stripe.customers.list({ email: customer.email, limit: 1 });
+          if (existing.data.length > 0) {
+            stripeCustomerId = existing.data[0].id;
+          } else {
+            const sc = await stripe.customers.create({ name: customer.name, email: customer.email });
+            stripeCustomerId = sc.id;
+          }
+        } else {
+          // No email - can't send invoice, skip
+          console.log(`[RECURRING] Skipping ${cfg.id} - customer has no email`);
+          skipped++;
+          continue;
+        }
+
+        // Calculate due date (30 days from now)
+        const dueDate = new Date(now.getTime() + 30 * 86400000);
+        const dueDateStr = dueDate.toISOString().split("T")[0];
+
+        // Create Stripe invoice
+        const stripeInvoice = await stripe.invoices.create({
+          customer: stripeCustomerId,
+          collection_method: "send_invoice",
+          days_until_due: 30,
+          description: cfg.description || "Monthly Pool Service",
+          auto_advance: true,
+        });
+
+        // Add line item
+        await stripe.invoiceItems.create({
+          customer: stripeCustomerId,
+          invoice: stripeInvoice.id,
+          description: cfg.description || "Monthly Pool Service",
+          amount,
+          currency: "usd",
+        });
+
+        // Save to our database
+        const { data: invoice, error: insertError } = await supabase
+          .from("invoices")
+          .insert({
+            customer_id: cfg.customer_id,
+            location_id: cfg.location_id || null,
+            stripe_invoice_id: stripeInvoice.id,
+            stripe_customer_id: stripeCustomerId,
+            status: "draft",
+            amount_due: amount,
+            currency: "usd",
+            due_date: dueDateStr,
+            description: cfg.description || "Monthly Pool Service",
+            notes: "Auto-generated recurring invoice",
+          })
+          .select()
+          .single();
+
+        if (insertError) throw insertError;
+
+        // Save line item
+        await supabase.from("invoice_line_items").insert({
+          invoice_id: invoice.id,
+          description: cfg.description || "Monthly Pool Service",
+          quantity: 1,
+          unit_amount: amount,
+          amount: amount,
+        });
+
+        // Finalize and send via Stripe
+        try {
+          const finalized = await stripe.invoices.finalizeInvoice(stripeInvoice.id);
+          if (finalized.status === "open") {
+            await stripe.invoices.sendInvoice(stripeInvoice.id);
+          }
+          await supabase
+            .from("invoices")
+            .update({
+              status: finalized.status === "paid" ? "paid" : "sent",
+              issued_at: new Date().toISOString(),
+              amount_due: finalized.amount_due,
+              amount_paid: finalized.amount_paid,
+            })
+            .eq("id", invoice.id);
+        } catch (sendErr) {
+          console.log(`[RECURRING] Created invoice ${invoice.id} but failed to send: ${sendErr}`);
+          // Invoice is still created as draft
+        }
+
+        // Mark as generated
+        await supabase
+          .from("recurring_invoice_configs")
+          .update({ last_generated_at: new Date().toISOString() })
+          .eq("id", cfg.id);
+
+        console.log(`[RECURRING] Generated invoice for ${customer.name} - $${(amount / 100).toFixed(2)}`);
+        generated++;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[RECURRING] Error processing config ${cfg.id}: ${msg}`);
+        errors.push(`${cfg.id}: ${msg}`);
+      }
+    }
+
+    console.log(`[RECURRING] Done: ${generated} generated, ${skipped} skipped, ${errors.length} errors`);
+
+    return new Response(
+      JSON.stringify({ generated, skipped, errors: errors.length, error_details: errors }),
+      { headers: { ...corsHeaders, "Content-Type": "application/json" } }
+    );
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    console.error(`[RECURRING] Fatal error: ${msg}`);
+    return new Response(JSON.stringify({ error: msg }), {
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+      status: 500,
+    });
+  }
+});
