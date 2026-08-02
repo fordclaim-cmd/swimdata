@@ -51,3 +51,6 @@ ios/
 
 # TS build info
 *.tsbuildinfo
+
+.vercel
+.env*

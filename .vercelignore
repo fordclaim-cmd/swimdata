@@ -1,0 +1,7 @@
+node_modules
+dist
+.env
+.env.local
+supabase/_legacy_schema_reference
+android
+ios
