@@ -401,9 +401,11 @@ function UnscheduledCard({ location, onAssign, selectedTechId, techName }: { loc
 
 export default function RouteDashboard() {
   const { user, isAdmin, isManager, loading: authLoading } = useAuth();
-  const [routeAccessRole, setRouteAccessRole] = useState<"admin" | "manager" | "agent" | null>(null);
-  const routeAccessLoading = Boolean(user) && routeAccessRole === null;
-  const canViewAllRoutes = isAdmin || isManager || routeAccessRole === "admin" || routeAccessRole === "manager";
+  // Role is on the session (JWT claim) — no fetch, so no loading state and no
+  // window where an admin is treated as a tech.
+  const routeAccessRole: "admin" | "manager" | "agent" = isAdmin ? "admin" : isManager ? "manager" : "agent";
+  const routeAccessLoading = false;
+  const canViewAllRoutes = isAdmin || isManager;
   const canEditRoute = canViewAllRoutes;
   const { toast } = useToast();
   const navigate = useNavigate();
@@ -439,28 +441,7 @@ export default function RouteDashboard() {
 
   // Maps loader moved to RouteMapView child component
 
-  useEffect(() => {
-    let cancelled = false;
-    async function loadRouteAccessRole() {
-      if (!user) {
-        setRouteAccessRole(null);
-        return;
-      }
-      const { data, error } = await supabase.from("user_roles").select("role").eq("user_id", user.id);
-      if (cancelled) return;
-      if (error) {
-        console.warn("Route role failed to load; retrying", error);
-        window.setTimeout(loadRouteAccessRole, 1500);
-        return;
-      }
-      const roles = (data || []).map((r: any) => r.role);
-      if (roles.includes("admin")) setRouteAccessRole("admin");
-      else if (roles.includes("manager")) setRouteAccessRole("manager");
-      else setRouteAccessRole("agent");
-    }
-    loadRouteAccessRole();
-    return () => { cancelled = true; };
-  }, [user]);
+
 
   // Fetch techs
   useEffect(() => {

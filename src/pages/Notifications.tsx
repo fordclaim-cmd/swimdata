@@ -97,13 +97,16 @@ async function fetchActivityFeed(observerId: string) {
     .select("user_id, full_name, avatar_url, agent_type")
     .order("full_name");
 
-  // Get user roles to identify non-admin users
+  // Roles live on profiles now (one row per user), not a separate user_roles table.
+  // The cast is temporary: src/integrations/supabase/types.ts still describes the
+  // pre-multi-tenant schema and has no `role` on profiles. Remove it when the
+  // types are regenerated as part of the locations->properties rename.
   const { data: roles } = await supabase
-    .from("user_roles")
-    .select("user_id, role");
+    .from("profiles")
+    .select("id, role" as string) as unknown as { data: Array<{ id: string; role: string }> | null };
 
   const adminIds = new Set(
-    (roles || []).filter(r => r.role === "admin").map(r => r.user_id)
+    (roles || []).filter(r => r.role === "owner").map(r => r.id)
   );
 
   // Non-admin profiles

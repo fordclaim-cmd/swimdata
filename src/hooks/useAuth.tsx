@@ -13,6 +13,8 @@ interface AuthContextType {
   isOffice: boolean;
   isReporter: boolean;
   role: AppRole | null;
+  /** Tenant id from the JWT. Reads are already RLS-filtered; this is for UI only. */
+  companyId: string | null;
   signOut: () => Promise<void>;
 }
 
@@ -25,43 +27,50 @@ const AuthContext = createContext<AuthContextType>({
   isOffice: false,
   isReporter: false,
   role: null,
+  companyId: null,
   signOut: async () => {},
 });
+
+/**
+ * Roles come from the JWT, stamped by the `custom_access_token_hook` Postgres
+ * function at token-mint time. Two consequences worth knowing:
+ *
+ *  - There is no network round-trip, so `role` is populated in the SAME commit
+ *    as `user`. The old implementation queried a `user_roles` table and set
+ *    `loading = false` before the answer arrived, so every role gate briefly
+ *    saw `role === null` and bounced authorized users off /invoices, /payments
+ *    and /quotes on any hard load.
+ *  - A role change takes effect on the next token refresh rather than instantly.
+ *    Deactivation and demotion should force a re-auth (see update-user).
+ */
+const DB_TO_APP_ROLE: Record<string, AppRole> = {
+  owner: "admin",
+  dispatcher: "manager",
+  office: "office",
+  tech: "agent",
+  read_only: "reporter",
+};
+
+function roleFromSession(session: Session | null): AppRole | null {
+  const raw = (session?.user?.app_metadata as Record<string, unknown> | undefined)?.role;
+  if (typeof raw !== "string") return null;
+  return DB_TO_APP_ROLE[raw] ?? null;
+}
+
+function companyFromSession(session: Session | null): string | null {
+  const raw = (session?.user?.app_metadata as Record<string, unknown> | undefined)?.company_id;
+  return typeof raw === "string" && raw.length > 0 ? raw : null;
+}
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
-  const [role, setRole] = useState<AppRole | null>(null);
-  const checkedUserId = useRef<string | null>(null);
 
-  const checkRoles = async (userId: string) => {
-    if (checkedUserId.current === userId) return;
-
-    const { data: roles, error } = await supabase
-      .from("user_roles")
-      .select("role")
-      .eq("user_id", userId);
-
-    if (error) {
-      console.warn("Role check failed; will retry", error);
-      window.setTimeout(() => checkRoles(userId), 1500);
-      return;
-    }
-
-    checkedUserId.current = userId;
-
-    if (roles && roles.length > 0) {
-      // Priority: admin > manager > office > reporter > agent
-      if (roles.some((r) => r.role === "admin")) setRole("admin");
-      else if (roles.some((r) => r.role === "manager")) setRole("manager");
-      else if (roles.some((r) => r.role === "office")) setRole("office");
-      else if (roles.some((r) => r.role === "reporter")) setRole("reporter");
-      else setRole("agent");
-    } else {
-      setRole("agent");
-    }
-  };
+  // Derived, not stored: no separate fetch means no window where the user is
+  // known but the role is not.
+  const role = roleFromSession(session);
+  const companyId = companyFromSession(session);
 
   useEffect(() => {
     // Timeout to prevent infinite loading if getSession hangs (e.g. in preview proxy)
@@ -75,12 +84,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setSession(session);
         setUser(session?.user ?? null);
         setLoading(false);
-        if (session?.user) {
-          setTimeout(() => checkRoles(session.user.id), 0);
-        } else {
-          setRole(null);
-          checkedUserId.current = null;
-        }
       }
     );
 
@@ -89,9 +92,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setSession(session);
       setUser(session?.user ?? null);
       setLoading(false);
-      if (session?.user) {
-        checkRoles(session.user.id);
-      }
     }).catch(() => {
       clearTimeout(timeout);
       setLoading(false);
@@ -113,7 +113,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const isReporter = role === "reporter";
 
   return (
-    <AuthContext.Provider value={{ user, session, loading, isAdmin, isManager, isOffice, isReporter, role, signOut }}>
+    <AuthContext.Provider value={{ user, session, loading, isAdmin, isManager, isOffice, isReporter, role, companyId, signOut }}>
       {children}
     </AuthContext.Provider>
   );
