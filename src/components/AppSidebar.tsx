@@ -40,7 +40,6 @@ const createActions = [
 const navItems: NavItem[] = [
   { path: "/create", label: "Create", icon: PlusCircle, isCreate: true },
   { path: "/", label: "Home", icon: Home },
-  { path: "/training", label: "Training", icon: GraduationCap, roles: ["admin"] },
   { path: "/schedule", label: "Schedule", icon: Calendar, separator: true },
   {
     path: "/contacts",

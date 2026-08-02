@@ -52,7 +52,7 @@ const pointerFirstCollisionDetection: CollisionDetection = (args) => {
 interface VisitRow {
   id: string;
   agent_id: string;
-  location_id: string;
+  property_id: string;
   scheduled_date: string;
   scheduled_time: string | null;
   status: string;
@@ -162,7 +162,7 @@ export default function TechRouteDetail() {
           .in("status", ["pending", "scheduled", "in_progress", "completed"]),
         supabase
           .from("requests")
-          .select("id, title, request_type, status, scheduled_date, scheduled_time, location_id, locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+          .select("id, title, request_type, status, scheduled_date, scheduled_time, property_id, locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
           .eq("assigned_to", techId)
           .eq("scheduled_date", date)
           .not("status", "eq", "archived"),
@@ -200,7 +200,7 @@ export default function TechRouteDetail() {
       locationName: (v.locations as any)?.customers?.name || v.locations?.name || "Unknown",
       address: v.locations?.address || "",
       status: v.status,
-      locationId: v.location_id,
+      locationId: v.property_id,
       routeOrder: v.route_order ?? 999,
       startedAt: v.started_at,
       completedAt: v.completed_at,
@@ -223,7 +223,7 @@ export default function TechRouteDetail() {
       locationName: j.locations?.customers?.name || j.locations?.name || j.title,
       address: j.locations?.address || "",
       status: j.status,
-      locationId: j.location_id || "",
+      locationId: j.property_id || "",
       routeOrder: 9999,
       startedAt: null,
       completedAt: j.completed_at,
@@ -244,7 +244,7 @@ export default function TechRouteDetail() {
       locationName: r.locations?.customers?.name || r.locations?.name || r.title || "Work Order",
       address: r.locations?.address || "",
       status: r.status,
-      locationId: r.location_id || "",
+      locationId: r.property_id || "",
       routeOrder: 9998,
       startedAt: null,
       completedAt: null,

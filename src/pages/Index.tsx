@@ -62,12 +62,12 @@ function useDebouncedCallback(fn: () => void, delay: number) {
 async function fetchDashboardData(dateStr: string, isAdmin: boolean, userId: string | undefined) {
   const selectedDayOfWeek = new Date(dateStr + "T12:00:00").getDay();
   const profilesQuery = supabase.from("profiles").select("user_id, full_name, agent_type").order("full_name");
-  const visitQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, location_id").eq("scheduled_date", dateStr);
+  const visitQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, property_id").eq("scheduled_date", dateStr);
   const jobQuery = supabase.from("jobs").select("assigned_agent_id, status, completed_at, created_at").eq("scheduled_date", dateStr).not("status", "eq", "cancelled");
   const requestQuery = supabase.from("requests").select("assigned_to, status, updated_at").eq("scheduled_date", dateStr).not("status", "eq", "cancelled").not("assigned_to", "is", null);
   const locsQuery = supabase
     .from("route_assignments")
-    .select("id, location_id, agent_id, visit_frequency, route_order")
+    .select("id, property_id, agent_id, visit_frequency, route_order")
     .eq("day_of_week", selectedDayOfWeek)
     .eq("active", true);
   const photosQuery = supabase.from("location_photos").select("uploaded_by").gte("created_at", dateStr + "T00:00:00").lt("created_at", dateStr + "T23:59:59.999");
@@ -84,13 +84,13 @@ async function fetchDashboardData(dateStr: string, isAdmin: boolean, userId: str
     profilesQuery, visitQuery, jobQuery, requestQuery, locsQuery, photosQuery,
   ]);
 
-  const existingKeys = new Set((visits || []).map(v => `${v.agent_id}::${v.location_id}`));
-  const missingLocs = (assignedLocs || []).filter((ra: any) => !existingKeys.has(`${ra.agent_id}::${ra.location_id}`));
+  const existingKeys = new Set((visits || []).map(v => `${v.agent_id}::${v.property_id}`));
+  const missingLocs = (assignedLocs || []).filter((ra: any) => !existingKeys.has(`${ra.agent_id}::${ra.property_id}`));
 
   let finalVisits = visits;
   if (missingLocs.length > 0) {
     const newVisits = missingLocs.map((ra: any, i) => ({
-      location_id: ra.location_id,
+      property_id: ra.property_id,
       agent_id: ra.agent_id,
       route_assignment_id: ra.id,
       scheduled_date: dateStr,
@@ -99,12 +99,12 @@ async function fetchDashboardData(dateStr: string, isAdmin: boolean, userId: str
       status: "scheduled" as const,
     }));
     // Unique partial indexes on (route_assignment_id, scheduled_date) and
-    // (agent_id, location_id, scheduled_date) guard against duplicates.
+    // (agent_id, property_id, scheduled_date) guard against duplicates.
     const { error: insertErr } = await supabase
       .from("visits")
       .upsert(newVisits, { onConflict: "route_assignment_id,scheduled_date", ignoreDuplicates: true });
     if (insertErr) console.warn("[dashboard] JIT visit insert failed", insertErr);
-    const refetchQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, location_id").eq("scheduled_date", dateStr);
+    const refetchQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, property_id").eq("scheduled_date", dateStr);
     if (!isAdmin && userId) refetchQuery.eq("agent_id", userId);
     const { data: refreshed } = await refetchQuery;
     finalVisits = refreshed;

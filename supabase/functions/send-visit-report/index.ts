@@ -71,7 +71,7 @@ Deno.serve(async (req) => {
   const { data: visit, error: vErr } = await admin
     .from('visits')
     .select(
-      'id, location_id, agent_id, scheduled_date, completed_at, notes, status'
+      'id, property_id, agent_id, scheduled_date, completed_at, notes, status'
     )
     .eq('id', visitId)
     .maybeSingle()
@@ -82,7 +82,7 @@ Deno.serve(async (req) => {
     .select(
       'id, name, address, customer_id, send_visit_reports'
     )
-    .eq('id', visit.location_id)
+    .eq('id', visit.property_id)
     .maybeSingle()
   if (!location) return json({ error: 'Location not found' }, 404)
 
@@ -123,7 +123,7 @@ Deno.serve(async (req) => {
   const { data: visitPhotos } = await admin
     .from('location_photos')
     .select('id, photo_url, created_at')
-    .eq('location_id', visit.location_id)
+    .eq('property_id', visit.property_id)
     .eq('visit_id', visit.id)
     .order('created_at', { ascending: false })
 
@@ -134,7 +134,7 @@ Deno.serve(async (req) => {
     const { data: dayPhotos } = await admin
       .from('location_photos')
       .select('id, photo_url, created_at')
-      .eq('location_id', visit.location_id)
+      .eq('property_id', visit.property_id)
       .gte('created_at', dayStart)
       .lte('created_at', dayEnd)
       .order('created_at', { ascending: false })
@@ -213,7 +213,7 @@ Deno.serve(async (req) => {
     .from('customer_report_sends')
     .insert({
       visit_id: visit.id,
-      location_id: location.id,
+      property_id: location.id,
       customer_id: customer?.id ?? null,
       recipient_email: recipientEmail,
       sent_by: user.id,

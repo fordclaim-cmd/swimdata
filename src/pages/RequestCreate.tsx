@@ -192,7 +192,7 @@ export default function RequestCreate() {
 
     const { error } = await supabase.from("requests").insert({
       customer_id: customerId || null,
-      location_id: locationId || null,
+      property_id: locationId || null,
       title: requestType,
       request_type: requestType,
       description: notes.trim() || null,

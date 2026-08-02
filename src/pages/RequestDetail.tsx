@@ -164,7 +164,7 @@ export default function RequestDetail() {
       assigned_to: editAssignedTo || null,
       scheduled_date: editScheduledDate || null,
       scheduled_time: editScheduledTime || null,
-      location_id: locMode === "existing" ? (editLocationId || null) : null,
+      property_id: locMode === "existing" ? (editLocationId || null) : null,
       location_override: override,
     } as any).eq("id", id!);
     if (error) {
@@ -225,7 +225,7 @@ export default function RequestDetail() {
       setEditLocationId("");
     } else {
       setLocMode("existing");
-      setEditLocationId(request.location_id || "");
+      setEditLocationId(request.property_id || "");
       setOvName(""); setOvAddress(""); setOvCity(""); setOvState(""); setOvZip("");
     }
     setEditing(true);
@@ -298,10 +298,10 @@ export default function RequestDetail() {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-48">
-                <DropdownMenuItem onClick={() => navigate(`/quotes/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`)}>
+                <DropdownMenuItem onClick={() => navigate(`/quotes/new?customer=${request.customer_id}${request.property_id ? `&location=${request.property_id}` : ''}&requestId=${request.id}`)}>
                   <FileText className="h-4 w-4 mr-2" /> Convert to Quote
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => navigate(`/jobs/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`)}>
+                <DropdownMenuItem onClick={() => navigate(`/jobs/new?customer=${request.customer_id}${request.property_id ? `&location=${request.property_id}` : ''}&requestId=${request.id}`)}>
                   <Briefcase className="h-4 w-4 mr-2" /> Convert to Job
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
@@ -616,7 +616,7 @@ export default function RequestDetail() {
         <div className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-card/95 backdrop-blur-sm border-t border-border px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] flex gap-2 items-stretch">
           <Button
             className="flex-1 h-11 gap-2 text-sm font-semibold"
-            onClick={() => navigate(`/quotes/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`)}
+            onClick={() => navigate(`/quotes/new?customer=${request.customer_id}${request.property_id ? `&location=${request.property_id}` : ''}&requestId=${request.id}`)}
           >
             <FileText className="h-4 w-4" /> Convert to Quote
           </Button>
@@ -627,7 +627,7 @@ export default function RequestDetail() {
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-52">
-              <DropdownMenuItem onClick={() => navigate(`/jobs/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`)}>
+              <DropdownMenuItem onClick={() => navigate(`/jobs/new?customer=${request.customer_id}${request.property_id ? `&location=${request.property_id}` : ''}&requestId=${request.id}`)}>
                 <Briefcase className="h-4 w-4 mr-2" /> Convert to Job
               </DropdownMenuItem>
               <DropdownMenuItem onClick={startEditing}>

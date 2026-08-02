@@ -366,7 +366,7 @@ export default function Payments() {
     try {
       const priceOverride = subPrice ? parseFloat(subPrice) : undefined;
       const { data, error } = await supabase.functions.invoke("manage-invoices", {
-        body: { action: "create_subscription", customer_id: subCustomerId, location_id: subLocationId, price_override: priceOverride },
+        body: { action: "create_subscription", customer_id: subCustomerId, property_id: subLocationId, price_override: priceOverride },
       });
       if (error) throw error;
       if (data?.error) throw new Error(data.error);
@@ -396,7 +396,7 @@ export default function Payments() {
     try {
       const priceOverride = linkPrice ? parseFloat(linkPrice) : undefined;
       const { data, error } = await supabase.functions.invoke("manage-invoices", {
-        body: { action: "create_subscription_link", customer_id: linkCustomerId, location_id: linkLocationId, price_override: priceOverride },
+        body: { action: "create_subscription_link", customer_id: linkCustomerId, property_id: linkLocationId, price_override: priceOverride },
       });
       if (error) throw error;
       if (data?.error) throw new Error(data.error);
@@ -565,13 +565,13 @@ export default function Payments() {
     if (subSuccessHandledRef.current) return;
     const subSuccess = searchParams.get("sub_success");
     const customerId = searchParams.get("customer_id");
-    const locationId = searchParams.get("location_id");
+    const locationId = searchParams.get("property_id");
     if (subSuccess === "true" && customerId && locationId) {
       subSuccessHandledRef.current = true;
       (async () => {
         try {
           const { error } = await supabase.functions.invoke("manage-invoices", {
-            body: { action: "save_subscription_result", customer_id: customerId, location_id: locationId },
+            body: { action: "save_subscription_result", customer_id: customerId, property_id: locationId },
           });
           if (error) throw error;
           toast({ title: "Subscription activated!" });

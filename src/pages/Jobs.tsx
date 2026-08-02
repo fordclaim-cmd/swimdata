@@ -61,7 +61,7 @@ type Job = {
   title: string;
   description: string | null;
   customer_id: string | null;
-  location_id: string | null;
+  property_id: string | null;
   assigned_agent_id: string | null;
   job_type: string;
   status: string;

@@ -182,7 +182,7 @@ export default function InvoiceCreate() {
     if (jobData && !prepopulated) {
       const { job, items, depositPaidCents } = jobData;
       setSelectedCustomerId(job.customer_id || "");
-      setSelectedLocationId(job.location_id || "");
+      setSelectedLocationId(job.property_id || "");
       setSubject(`Invoice for Job #${job.job_number}`);
       setLinkedJobId(job.id);
 
@@ -219,7 +219,7 @@ export default function InvoiceCreate() {
     if (editData && !editPrepopulated) {
       setSelectedCustomerId(editData.customer_id);
       // Will be replaced with junction rows below if any exist
-      setSelectedLocationIds(editData.location_id ? [editData.location_id] : []);
+      setSelectedLocationIds(editData.property_id ? [editData.property_id] : []);
       setSubject(editData.description || "");
       setNotes("");
       setInternalNotes(editData.notes || "");
@@ -250,10 +250,10 @@ export default function InvoiceCreate() {
       (async () => {
         const { data: links } = await supabase
           .from("invoice_locations")
-          .select("location_id")
+          .select("property_id")
           .eq("invoice_id", editData.id);
         if (links && links.length > 0) {
-          setSelectedLocationIds(links.map((l: any) => l.location_id));
+          setSelectedLocationIds(links.map((l: any) => l.property_id));
         }
       })();
     }
@@ -411,7 +411,7 @@ export default function InvoiceCreate() {
             body: {
               action: "create_subscription_link",
               customer_id: selectedCustomerId,
-              location_id: loc.id,
+              property_id: loc.id,
             },
           });
           if (error) throw error;
@@ -460,7 +460,7 @@ export default function InvoiceCreate() {
           body: {
             action: "update",
             invoice_id: editId,
-            location_id: selectedLocationId || null,
+            property_id: selectedLocationId || null,
             line_items: finalItems.map((li) => ({
               description: li.detailDescription?.trim()
                 ? `${li.description} — ${li.detailDescription.trim()}`
@@ -482,7 +482,7 @@ export default function InvoiceCreate() {
         await supabase.from("invoice_locations").delete().eq("invoice_id", editId);
         if (selectedLocationIds.length > 0) {
           await supabase.from("invoice_locations").insert(
-            selectedLocationIds.map((lid) => ({ invoice_id: editId, location_id: lid }))
+            selectedLocationIds.map((lid) => ({ invoice_id: editId, property_id: lid }))
           );
         }
         toast({ title: "Invoice updated" });
@@ -495,7 +495,7 @@ export default function InvoiceCreate() {
           body: {
             action: "create",
             customer_id: selectedCustomerId,
-            location_id: selectedLocationId || null,
+            property_id: selectedLocationId || null,
             job_id: linkedJobId || null,
             // When saving as a draft we skip Stripe entirely. This lets us save
             // invoices for customers without an email — Stripe is created
@@ -522,7 +522,7 @@ export default function InvoiceCreate() {
         const newInvoiceId = data?.invoice?.id;
         if (newInvoiceId && selectedLocationIds.length > 0) {
           await supabase.from("invoice_locations").insert(
-            selectedLocationIds.map((lid) => ({ invoice_id: newInvoiceId, location_id: lid }))
+            selectedLocationIds.map((lid) => ({ invoice_id: newInvoiceId, property_id: lid }))
           );
         }
 

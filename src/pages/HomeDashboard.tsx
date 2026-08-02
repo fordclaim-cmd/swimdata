@@ -78,7 +78,7 @@ async function fetchHomeDashboard() {
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true).is("assigned_agent_id", null),
     supabase.from("expenses").select("amount").gte("expense_date", thisMonthStart).lte("expense_date", thisMonthEnd).limit(1000),
     supabase.from("locations").select("id, customer_id, service_cost, name, address, customers(name)").eq("active", true).eq("monthly_service_client", true).limit(1000),
-    supabase.from("customer_subscriptions").select("customer_id, location_id, status").eq("status", "active").limit(1000),
+    supabase.from("customer_subscriptions").select("customer_id, property_id, status").eq("status", "active").limit(1000),
     supabase.from("customer_payment_methods").select("customer_id, autopay_enabled").eq("autopay_enabled", true).limit(1000),
   ]);
 
@@ -159,7 +159,7 @@ async function fetchHomeDashboard() {
 
   // Uninvoiced monthly pools: active monthly locations without subscription/autopay and no paid/sent invoice this month
   const subCustomerIds = new Set((activeSubscriptions || []).map(s => s.customer_id));
-  const subLocationIds = new Set((activeSubscriptions || []).map(s => s.location_id).filter(Boolean));
+  const subLocationIds = new Set((activeSubscriptions || []).map(s => s.property_id).filter(Boolean));
   const autopayCustomerIds = new Set((autopayMethods || []).map(m => m.customer_id));
 
   const thisMonthInvoiceCustomerIds = new Set(

@@ -100,11 +100,11 @@ Deno.serve(async (req) => {
 
       // Get optional location info if linked
       let location: any = null;
-      if (invoice.location_id) {
+      if (invoice.property_id) {
         const { data: loc } = await supabase
           .from("locations")
           .select("name, address, city, state, zip")
-          .eq("id", invoice.location_id)
+          .eq("id", invoice.property_id)
           .maybeSingle();
         location = loc;
       }
@@ -376,12 +376,12 @@ Deno.serve(async (req) => {
       if (!locIds.length) return json({ appointments: [] });
       const { data: visits } = await supabase
         .from("visits")
-        .select("id, scheduled_date, scheduled_time, status, notes, location_id, visit_type")
-        .in("location_id", locIds)
+        .select("id, scheduled_date, scheduled_time, status, notes, property_id, visit_type")
+        .in("property_id", locIds)
         .order("scheduled_date", { ascending: false })
         .limit(100);
       const byLoc = new Map((locs || []).map((l: any) => [l.id, l]));
-      const enriched = (visits || []).map((v: any) => ({ ...v, location: byLoc.get(v.location_id) || null }));
+      const enriched = (visits || []).map((v: any) => ({ ...v, location: byLoc.get(v.property_id) || null }));
       return json({ appointments: enriched });
     }
 

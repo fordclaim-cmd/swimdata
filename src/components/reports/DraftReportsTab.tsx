@@ -39,7 +39,7 @@ import {
 interface DraftRow {
   id: string;
   visit_id: string;
-  location_id: string;
+  property_id: string;
   customer_id: string | null;
   recipient_email: string;
   created_at: string;
@@ -67,7 +67,7 @@ export default function DraftReportsTab() {
     const { data, error } = await supabase
       .from("customer_report_sends")
       .select(
-        "id, visit_id, location_id, customer_id, recipient_email, created_at, locations(name, address), customers(name, business_name, email), visits(scheduled_date, completed_at, notes)"
+        "id, visit_id, property_id, customer_id, recipient_email, created_at, locations(name, address), customers(name, business_name, email), visits(scheduled_date, completed_at, notes)"
       )
       .eq("is_draft", true)
       .order("created_at", { ascending: false });
@@ -80,7 +80,7 @@ export default function DraftReportsTab() {
       (data || []).map((r: any) => ({
         id: r.id,
         visit_id: r.visit_id,
-        location_id: r.location_id,
+        property_id: r.property_id,
         customer_id: r.customer_id,
         recipient_email: r.recipient_email,
         created_at: r.created_at,

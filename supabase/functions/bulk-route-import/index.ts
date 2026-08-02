@@ -6,13 +6,13 @@ const corsHeaders = {
 };
 
 type Row = {
-  location_id: string;
+  property_id: string;
   agent_id: string;
   day_of_week: number;
   route_order: number;
   anchor_date: string;
 };
-type LocUpd = { location_id: string; agent_id: string; day_of_week: number };
+type LocUpd = { property_id: string; agent_id: string; day_of_week: number };
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
@@ -53,7 +53,7 @@ Deno.serve(async (req) => {
     // 1. Insert route_assignments in chunks
     let inserted = 0;
     const payload = rows.map((r) => ({
-      location_id: r.location_id,
+      property_id: r.property_id,
       agent_id: r.agent_id,
       day_of_week: r.day_of_week,
       visit_frequency: "weekly_maintenance",
@@ -80,8 +80,8 @@ Deno.serve(async (req) => {
           monthly_service_client: true,
           visit_frequency: "weekly_maintenance",
         })
-        .eq("id", u.location_id);
-      if (error) throw new Error(`update loc ${u.location_id}: ${error.message}`);
+        .eq("id", u.property_id);
+      if (error) throw new Error(`update loc ${u.property_id}: ${error.message}`);
       updated++;
     }
 

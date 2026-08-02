@@ -167,7 +167,7 @@ export default function QuoteCreate() {
     queryFn: async () => {
       const { data } = await supabase
         .from("requests")
-        .select("id, title, description, customer_id, location_id")
+        .select("id, title, description, customer_id, property_id")
         .eq("id", requestId)
         .single();
       return data;
@@ -180,7 +180,7 @@ export default function QuoteCreate() {
     setTitle((prev) => prev || sourceRequest.title || "");
     setNotes((prev) => prev || sourceRequest.description || "");
     setSelectedCustomerId((prev) => prev || sourceRequest.customer_id || "");
-    setSelectedLocationId((prev) => prev || sourceRequest.location_id || "");
+    setSelectedLocationId((prev) => prev || sourceRequest.property_id || "");
   }, [sourceRequest]);
 
   const { data: locations = [] } = useQuery({
@@ -298,7 +298,7 @@ export default function QuoteCreate() {
     try {
       const { data: quote, error: qErr } = await supabase.from("quotes").insert({
         customer_id: selectedCustomerId,
-        location_id: selectedLocationId || null,
+        property_id: selectedLocationId || null,
         subject: title || null,
         notes: notes || null,
         internal_notes: internalNotes || null,

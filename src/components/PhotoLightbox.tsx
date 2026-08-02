@@ -23,7 +23,7 @@ export interface LightboxPhoto {
   caption: string | null;
   category: string | null;
   created_at: string;
-  location_id: string;
+  property_id: string;
   uploaded_by: string | null;
   media_type: "photo" | "video";
   taken_at?: string | null;

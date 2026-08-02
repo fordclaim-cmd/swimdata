@@ -137,7 +137,7 @@ serve(async (req) => {
           .from("invoices")
           .insert({
             customer_id: cfg.customer_id,
-            location_id: cfg.location_id || null,
+            property_id: cfg.property_id || null,
             stripe_invoice_id: stripeInvoice.id,
             stripe_customer_id: stripeCustomerId,
             status: "draft",

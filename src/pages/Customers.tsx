@@ -417,7 +417,7 @@ export default function Customers() {
     if (locIds.length > 0) {
       await supabase.from("locations").update({ active: false }).in("id", locIds);
       const today = new Date().toISOString().split("T")[0];
-      await supabase.from("visits").delete().in("location_id", locIds).gte("scheduled_date", today).in("status", ["scheduled"]);
+      await supabase.from("visits").delete().in("property_id", locIds).gte("scheduled_date", today).in("status", ["scheduled"]);
     }
     // Update customer status to archived
     await supabase.from("customers").update({ status: "archived" } as any).in("id", ids);

@@ -149,7 +149,7 @@ export default function CollectDeposit() {
       // Create an invoice for this deposit
       const { data: invoice, error: invoiceErr } = await supabase.from("invoices").insert({
         customer_id: quote.customer_id,
-        location_id: quote.location_id,
+        property_id: quote.property_id,
         amount_due: totalWithSurchargeCents,
         amount_paid: totalWithSurchargeCents,
         status: "paid",

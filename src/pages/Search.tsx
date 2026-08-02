@@ -195,7 +195,7 @@ export default function Search() {
     queryFn: async () => {
       if (isTech) {
         if (!assignedLocationIds || assignedLocationIds.length === 0) return [];
-        const { data } = await supabase.from("requests").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").in("location_id", assignedLocationIds).order("updated_at", { ascending: false });
+        const { data } = await supabase.from("requests").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").in("property_id", assignedLocationIds).order("updated_at", { ascending: false });
         return data || [];
       }
       const { data } = await supabase.from("requests").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").order("updated_at", { ascending: false });
@@ -225,7 +225,7 @@ export default function Search() {
     queryKey: ["search-invoices"],
     enabled: !isTech,
     queryFn: async () => {
-      const { data } = await supabase.from("invoices").select("id, invoice_number, status, amount_due, description, updated_at, customers(name), locations(address)").neq("status", "void").order("updated_at", { ascending: false });
+      const { data } = await supabase.from("invoices").select("id, invoice_number, status, amount_due, description, updated_at, customers(name), invoice_locations(locations(address))").neq("status", "void").order("updated_at", { ascending: false });
       return data || [];
     },
   });
@@ -330,7 +330,7 @@ export default function Search() {
         if (!q || inv.customers?.name?.toLowerCase().includes(q) || `#${inv.invoice_number}`.includes(q)) {
           const amt = formatAmount(inv.amount_due);
           const title = [inv.customers?.name, `#${inv.invoice_number}`, amt].filter(Boolean).join(" — ");
-          all.push({ id: inv.id, type: "invoices", title, subtitle: buildSubtitle(inv.updated_at, inv.locations?.address || null), status: inv.status, updatedAt: inv.updated_at });
+          all.push({ id: inv.id, type: "invoices", title, subtitle: buildSubtitle(inv.updated_at, inv.invoice_locations?.[0]?.locations?.address || null), status: inv.status, updatedAt: inv.updated_at });
         }
       });
     }

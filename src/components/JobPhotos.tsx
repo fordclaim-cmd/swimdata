@@ -34,7 +34,7 @@ export function JobPhotos({ jobId, locationId, location }: Props) {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("location_photos")
-        .select("id, photo_url, caption, category, created_at, location_id, uploaded_by, media_type, taken_at, lat, lng")
+        .select("id, photo_url, caption, category, created_at, property_id, uploaded_by, media_type, taken_at, lat, lng")
         .eq("job_id", jobId)
         .order("created_at", { ascending: false });
       if (error) throw error;

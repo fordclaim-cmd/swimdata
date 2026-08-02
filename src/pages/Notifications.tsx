@@ -165,7 +165,7 @@ export default function Notifications() {
     queryFn: async () => {
       const { data } = await supabase
         .from("tasks")
-        .select("id, subject, instructions, priority, status, due_date, assigned_to, customer_id, location_id, created_at")
+        .select("id, subject, instructions, priority, status, due_date, assigned_to, customer_id, property_id, created_at")
         .neq("status", "completed")
         .order("due_date", { ascending: true, nullsFirst: false })
         .order("created_at", { ascending: false })

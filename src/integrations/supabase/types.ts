@@ -336,7 +336,7 @@ export type Database = {
           created_by: string | null
           id: string
           is_global: boolean
-          location_id: string | null
+          property_id: string | null
           name: string
           updated_at: string
           visit_type: string | null
@@ -346,7 +346,7 @@ export type Database = {
           created_by?: string | null
           id?: string
           is_global?: boolean
-          location_id?: string | null
+          property_id?: string | null
           name: string
           updated_at?: string
           visit_type?: string | null
@@ -356,15 +356,15 @@ export type Database = {
           created_by?: string | null
           id?: string
           is_global?: boolean
-          location_id?: string | null
+          property_id?: string | null
           name?: string
           updated_at?: string
           visit_type?: string | null
         }
         Relationships: [
           {
-            foreignKeyName: "checklist_templates_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "checklist_templates_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -379,7 +379,7 @@ export type Database = {
           cya: number | null
           free_chlorine: number | null
           id: string
-          location_id: string
+          property_id: string
           notes: string | null
           ph: number | null
           reading_date: string
@@ -397,7 +397,7 @@ export type Database = {
           cya?: number | null
           free_chlorine?: number | null
           id?: string
-          location_id: string
+          property_id: string
           notes?: string | null
           ph?: number | null
           reading_date?: string
@@ -415,7 +415,7 @@ export type Database = {
           cya?: number | null
           free_chlorine?: number | null
           id?: string
-          location_id?: string
+          property_id?: string
           notes?: string | null
           ph?: number | null
           reading_date?: string
@@ -428,8 +428,8 @@ export type Database = {
         }
         Relationships: [
           {
-            foreignKeyName: "chemical_readings_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "chemical_readings_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -1007,7 +1007,7 @@ export type Database = {
           error_message: string | null
           id: string
           is_draft: boolean
-          location_id: string
+          property_id: string
           recipient_email: string
           sent_by: string | null
           status: string
@@ -1023,7 +1023,7 @@ export type Database = {
           error_message?: string | null
           id?: string
           is_draft?: boolean
-          location_id: string
+          property_id: string
           recipient_email: string
           sent_by?: string | null
           status?: string
@@ -1039,7 +1039,7 @@ export type Database = {
           error_message?: string | null
           id?: string
           is_draft?: boolean
-          location_id?: string
+          property_id?: string
           recipient_email?: string
           sent_by?: string | null
           status?: string
@@ -1056,8 +1056,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "customer_report_sends_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "customer_report_sends_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -1120,7 +1120,7 @@ export type Database = {
           current_period_start: string | null
           customer_id: string
           id: string
-          location_id: string
+          property_id: string
           status: string
           stripe_customer_id: string
           stripe_price_id: string | null
@@ -1136,7 +1136,7 @@ export type Database = {
           current_period_start?: string | null
           customer_id: string
           id?: string
-          location_id: string
+          property_id: string
           status?: string
           stripe_customer_id: string
           stripe_price_id?: string | null
@@ -1152,7 +1152,7 @@ export type Database = {
           current_period_start?: string | null
           customer_id?: string
           id?: string
-          location_id?: string
+          property_id?: string
           status?: string
           stripe_customer_id?: string
           stripe_price_id?: string | null
@@ -1168,8 +1168,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "customer_subscriptions_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "customer_subscriptions_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -1686,7 +1686,7 @@ export type Database = {
           created_at: string
           id: string
           install_date: string | null
-          location_id: string
+          property_id: string
           model: string | null
           name: string
           notes: string | null
@@ -1700,7 +1700,7 @@ export type Database = {
           created_at?: string
           id?: string
           install_date?: string | null
-          location_id: string
+          property_id: string
           model?: string | null
           name: string
           notes?: string | null
@@ -1714,7 +1714,7 @@ export type Database = {
           created_at?: string
           id?: string
           install_date?: string | null
-          location_id?: string
+          property_id?: string
           model?: string | null
           name?: string
           notes?: string | null
@@ -1724,8 +1724,8 @@ export type Database = {
         }
         Relationships: [
           {
-            foreignKeyName: "equipment_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "equipment_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -1770,7 +1770,7 @@ export type Database = {
           expense_date: string
           id: string
           job_id: string | null
-          location_id: string | null
+          property_id: string | null
           notes: string | null
           receipt_url: string | null
           status: string
@@ -1787,7 +1787,7 @@ export type Database = {
           expense_date?: string
           id?: string
           job_id?: string | null
-          location_id?: string | null
+          property_id?: string | null
           notes?: string | null
           receipt_url?: string | null
           status?: string
@@ -1804,7 +1804,7 @@ export type Database = {
           expense_date?: string
           id?: string
           job_id?: string | null
-          location_id?: string | null
+          property_id?: string | null
           notes?: string | null
           receipt_url?: string | null
           status?: string
@@ -1827,8 +1827,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "expenses_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "expenses_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -1841,7 +1841,7 @@ export type Database = {
           created_at: string
           guide_id: string
           id: string
-          location_id: string
+          property_id: string
           media_type: string
           media_url: string
           uploaded_by: string | null
@@ -1851,7 +1851,7 @@ export type Database = {
           created_at?: string
           guide_id: string
           id?: string
-          location_id: string
+          property_id: string
           media_type?: string
           media_url: string
           uploaded_by?: string | null
@@ -1861,7 +1861,7 @@ export type Database = {
           created_at?: string
           guide_id?: string
           id?: string
-          location_id?: string
+          property_id?: string
           media_type?: string
           media_url?: string
           uploaded_by?: string | null
@@ -1875,8 +1875,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "guide_media_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "guide_media_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -2002,7 +2002,7 @@ export type Database = {
           created_at: string
           id: string
           last_synced_at: string | null
-          location_id: string | null
+          property_id: string | null
           provider: string
           refresh_token: string | null
           sync_appointments: boolean
@@ -2019,7 +2019,7 @@ export type Database = {
           created_at?: string
           id?: string
           last_synced_at?: string | null
-          location_id?: string | null
+          property_id?: string | null
           provider?: string
           refresh_token?: string | null
           sync_appointments?: boolean
@@ -2036,7 +2036,7 @@ export type Database = {
           created_at?: string
           id?: string
           last_synced_at?: string | null
-          location_id?: string | null
+          property_id?: string | null
           provider?: string
           refresh_token?: string | null
           sync_appointments?: boolean
@@ -2094,19 +2094,19 @@ export type Database = {
           created_at: string
           id: string
           invoice_id: string
-          location_id: string
+          property_id: string
         }
         Insert: {
           created_at?: string
           id?: string
           invoice_id: string
-          location_id: string
+          property_id: string
         }
         Update: {
           created_at?: string
           id?: string
           invoice_id?: string
-          location_id?: string
+          property_id?: string
         }
         Relationships: []
       }
@@ -2127,7 +2127,7 @@ export type Database = {
           invoice_number: number
           issued_at: string | null
           job_id: string | null
-          location_id: string | null
+          property_id: string | null
           notes: string | null
           paid_at: string | null
           partner_company_id: string | null
@@ -2154,7 +2154,7 @@ export type Database = {
           invoice_number?: number
           issued_at?: string | null
           job_id?: string | null
-          location_id?: string | null
+          property_id?: string | null
           notes?: string | null
           paid_at?: string | null
           partner_company_id?: string | null
@@ -2181,7 +2181,7 @@ export type Database = {
           invoice_number?: number
           issued_at?: string | null
           job_id?: string | null
-          location_id?: string | null
+          property_id?: string | null
           notes?: string | null
           paid_at?: string | null
           partner_company_id?: string | null
@@ -2208,8 +2208,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "invoices_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "invoices_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -2266,7 +2266,7 @@ export type Database = {
           id: string
           job_number: number
           job_type: Database["public"]["Enums"]["visit_type"]
-          location_id: string | null
+          property_id: string | null
           notes: string | null
           partner_company_id: string | null
           priority: Database["public"]["Enums"]["job_priority"]
@@ -2292,7 +2292,7 @@ export type Database = {
           id?: string
           job_number?: number
           job_type?: Database["public"]["Enums"]["visit_type"]
-          location_id?: string | null
+          property_id?: string | null
           notes?: string | null
           partner_company_id?: string | null
           priority?: Database["public"]["Enums"]["job_priority"]
@@ -2318,7 +2318,7 @@ export type Database = {
           id?: string
           job_number?: number
           job_type?: Database["public"]["Enums"]["visit_type"]
-          location_id?: string | null
+          property_id?: string | null
           notes?: string | null
           partner_company_id?: string | null
           priority?: Database["public"]["Enums"]["job_priority"]
@@ -2340,8 +2340,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "jobs_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "jobs_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -2387,7 +2387,7 @@ export type Database = {
           job_id: string | null
           lat: number | null
           lng: number | null
-          location_id: string
+          property_id: string
           media_type: string
           photo_url: string
           taken_at: string | null
@@ -2403,7 +2403,7 @@ export type Database = {
           job_id?: string | null
           lat?: number | null
           lng?: number | null
-          location_id: string
+          property_id: string
           media_type?: string
           photo_url: string
           taken_at?: string | null
@@ -2419,7 +2419,7 @@ export type Database = {
           job_id?: string | null
           lat?: number | null
           lng?: number | null
-          location_id?: string
+          property_id?: string
           media_type?: string
           photo_url?: string
           taken_at?: string | null
@@ -2435,8 +2435,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "location_photos_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "location_photos_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -2889,7 +2889,7 @@ export type Database = {
           created_by: string
           id: string
           instructions: string | null
-          location_id: string
+          property_id: string
           pool_type_notes: string | null
           tech_notes: string | null
           unique_items: string | null
@@ -2902,7 +2902,7 @@ export type Database = {
           created_by: string
           id?: string
           instructions?: string | null
-          location_id: string
+          property_id: string
           pool_type_notes?: string | null
           tech_notes?: string | null
           unique_items?: string | null
@@ -2915,7 +2915,7 @@ export type Database = {
           created_by?: string
           id?: string
           instructions?: string | null
-          location_id?: string
+          property_id?: string
           pool_type_notes?: string | null
           tech_notes?: string | null
           unique_items?: string | null
@@ -2924,8 +2924,8 @@ export type Database = {
         }
         Relationships: [
           {
-            foreignKeyName: "pool_guides_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "pool_guides_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -3090,7 +3090,7 @@ export type Database = {
           discount_amount: number
           id: string
           internal_notes: string | null
-          location_id: string | null
+          property_id: string | null
           notes: string | null
           partner_company_id: string | null
           quote_number: number
@@ -3118,7 +3118,7 @@ export type Database = {
           discount_amount?: number
           id?: string
           internal_notes?: string | null
-          location_id?: string | null
+          property_id?: string | null
           notes?: string | null
           partner_company_id?: string | null
           quote_number?: number
@@ -3146,7 +3146,7 @@ export type Database = {
           discount_amount?: number
           id?: string
           internal_notes?: string | null
-          location_id?: string | null
+          property_id?: string | null
           notes?: string | null
           partner_company_id?: string | null
           quote_number?: number
@@ -3169,8 +3169,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "quotes_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "quotes_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -3190,7 +3190,7 @@ export type Database = {
           created_by: string | null
           description: string | null
           id: string
-          location_id: string
+          property_id: string
           title: string
           updated_at: string
         }
@@ -3199,7 +3199,7 @@ export type Database = {
           created_by?: string | null
           description?: string | null
           id?: string
-          location_id: string
+          property_id: string
           title?: string
           updated_at?: string
         }
@@ -3208,14 +3208,14 @@ export type Database = {
           created_by?: string | null
           description?: string | null
           id?: string
-          location_id?: string
+          property_id?: string
           title?: string
           updated_at?: string
         }
         Relationships: [
           {
-            foreignKeyName: "recommended_upgrades_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "recommended_upgrades_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -3232,7 +3232,7 @@ export type Database = {
           description: string
           id: string
           last_generated_at: string | null
-          location_id: string | null
+          property_id: string | null
           updated_at: string
         }
         Insert: {
@@ -3244,7 +3244,7 @@ export type Database = {
           description?: string
           id?: string
           last_generated_at?: string | null
-          location_id?: string | null
+          property_id?: string | null
           updated_at?: string
         }
         Update: {
@@ -3256,7 +3256,7 @@ export type Database = {
           description?: string
           id?: string
           last_generated_at?: string | null
-          location_id?: string | null
+          property_id?: string | null
           updated_at?: string
         }
         Relationships: [
@@ -3268,8 +3268,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "recurring_invoice_configs_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "recurring_invoice_configs_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -3284,7 +3284,7 @@ export type Database = {
           customer_id: string
           description: string | null
           id: string
-          location_id: string | null
+          property_id: string | null
           location_override: Json | null
           request_type: string | null
           requested_date: string
@@ -3301,7 +3301,7 @@ export type Database = {
           customer_id: string
           description?: string | null
           id?: string
-          location_id?: string | null
+          property_id?: string | null
           location_override?: Json | null
           request_type?: string | null
           requested_date?: string
@@ -3318,7 +3318,7 @@ export type Database = {
           customer_id?: string
           description?: string | null
           id?: string
-          location_id?: string | null
+          property_id?: string | null
           location_override?: Json | null
           request_type?: string | null
           requested_date?: string
@@ -3337,8 +3337,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "requests_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "requests_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -3354,7 +3354,7 @@ export type Database = {
           day_of_week: number
           end_date: string | null
           id: string
-          location_id: string
+          property_id: string
           route_order: number
           updated_at: string
           visit_frequency: Database["public"]["Enums"]["visit_type"]
@@ -3367,7 +3367,7 @@ export type Database = {
           day_of_week: number
           end_date?: string | null
           id?: string
-          location_id: string
+          property_id: string
           route_order?: number
           updated_at?: string
           visit_frequency?: Database["public"]["Enums"]["visit_type"]
@@ -3380,15 +3380,15 @@ export type Database = {
           day_of_week?: number
           end_date?: string | null
           id?: string
-          location_id?: string
+          property_id?: string
           route_order?: number
           updated_at?: string
           visit_frequency?: Database["public"]["Enums"]["visit_type"]
         }
         Relationships: [
           {
-            foreignKeyName: "route_assignments_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "route_assignments_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -3467,7 +3467,7 @@ export type Database = {
           due_date: string | null
           id: string
           instructions: string | null
-          location_id: string | null
+          property_id: string | null
           priority: string
           reminder_date: string | null
           status: string
@@ -3483,7 +3483,7 @@ export type Database = {
           due_date?: string | null
           id?: string
           instructions?: string | null
-          location_id?: string | null
+          property_id?: string | null
           priority?: string
           reminder_date?: string | null
           status?: string
@@ -3499,7 +3499,7 @@ export type Database = {
           due_date?: string | null
           id?: string
           instructions?: string | null
-          location_id?: string | null
+          property_id?: string | null
           priority?: string
           reminder_date?: string | null
           status?: string
@@ -3515,8 +3515,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "tasks_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "tasks_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -3917,7 +3917,7 @@ export type Database = {
           error: string | null
           flags: Json | null
           id: string
-          location_id: string | null
+          property_id: string | null
           model: string | null
           overall_score: number | null
           photo_count: number
@@ -3941,7 +3941,7 @@ export type Database = {
           error?: string | null
           flags?: Json | null
           id?: string
-          location_id?: string | null
+          property_id?: string | null
           model?: string | null
           overall_score?: number | null
           photo_count?: number
@@ -3965,7 +3965,7 @@ export type Database = {
           error?: string | null
           flags?: Json | null
           id?: string
-          location_id?: string | null
+          property_id?: string | null
           model?: string | null
           overall_score?: number | null
           photo_count?: number
@@ -3981,8 +3981,8 @@ export type Database = {
         }
         Relationships: [
           {
-            foreignKeyName: "visit_qa_results_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "visit_qa_results_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -4033,7 +4033,7 @@ export type Database = {
           gps_verified: boolean | null
           id: string
           job_id: string | null
-          location_id: string
+          property_id: string
           notes: string | null
           photo_url: string | null
           route_assignment_id: string | null
@@ -4052,7 +4052,7 @@ export type Database = {
           gps_verified?: boolean | null
           id?: string
           job_id?: string | null
-          location_id: string
+          property_id: string
           notes?: string | null
           photo_url?: string | null
           route_assignment_id?: string | null
@@ -4071,7 +4071,7 @@ export type Database = {
           gps_verified?: boolean | null
           id?: string
           job_id?: string | null
-          location_id?: string
+          property_id?: string
           notes?: string | null
           photo_url?: string | null
           route_assignment_id?: string | null
@@ -4092,8 +4092,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "visits_location_id_fkey"
-            columns: ["location_id"]
+            foreignKeyName: "visits_property_id_fkey"
+            columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]

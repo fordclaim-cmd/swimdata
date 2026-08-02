@@ -77,7 +77,7 @@ export default function PublicVisitReport() {
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
               {data.readings.map((r: any) => (
                 <div key={r.id} className="rounded-xl border border-border/60 bg-background/70 p-2.5">
-                  {Object.entries(r).filter(([k, v]) => !["id","visit_id","location_id","reading_date","created_at","updated_at"].includes(k) && v != null).map(([k, v]) => (
+                  {Object.entries(r).filter(([k, v]) => !["id","visit_id","property_id","reading_date","created_at","updated_at"].includes(k) && v != null).map(([k, v]) => (
                     <div key={k} className="flex justify-between text-xs"><span className="text-muted-foreground capitalize">{k.replace(/_/g, " ")}</span><span className="font-semibold">{String(v)}</span></div>
                   ))}
                 </div>
@@ -111,7 +111,7 @@ export default function PublicVisitReport() {
             caption: p.caption ?? null,
             category: null,
             created_at: p.created_at ?? p.taken_at ?? new Date().toISOString(),
-            location_id: "",
+            property_id: "",
             uploaded_by: null,
             media_type: p.media_type === "video" ? "video" : "photo",
             taken_at: p.taken_at ?? null,

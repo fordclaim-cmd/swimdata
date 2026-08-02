@@ -78,10 +78,6 @@ const LeadDetail = lazy(() => import("./pages/LeadDetail"));
 const PayoutDetail = lazy(() => import("./pages/PayoutDetail"));
 const PaymentDetail = lazy(() => import("./pages/PaymentDetail"));
 const Notifications = lazy(() => import("./pages/Notifications"));
-const Training = lazy(() => import("./pages/training/Training"));
-const TrainingCourseDetail = lazy(() => import("./pages/training/TrainingCourseDetail"));
-const TrainingLesson = lazy(() => import("./pages/training/TrainingLesson"));
-const TrainingAdmin = lazy(() => import("./pages/training/TrainingAdmin"));
 const ClientPortal = lazy(() => import("./pages/portal/ClientPortal"));
 const ResetPassword = lazy(() => import("./pages/ResetPassword"));
 
@@ -117,7 +113,6 @@ if (typeof window !== "undefined") {
     });
   }, { once: true });
 }
-
 
 function PageLoader() {
   return (
@@ -290,10 +285,6 @@ function AppRoutes() {
         <Route path="/quotes/new" element={<ProtectedRoute><AppLayout><QuoteCreate /></AppLayout></ProtectedRoute>} />
         <Route path="/quotes/:id" element={<ProtectedRoute><AppLayout><QuoteDetail /></AppLayout></ProtectedRoute>} />
         <Route path="/quotes/:id/collect-deposit" element={<ProtectedRoute><AppLayout><CollectDeposit /></AppLayout></ProtectedRoute>} />
-        <Route path="/training" element={<AdminOnlyRoute><AppLayout><Training /></AppLayout></AdminOnlyRoute>} />
-        <Route path="/training/admin" element={<AdminOnlyRoute><AppLayout><TrainingAdmin /></AppLayout></AdminOnlyRoute>} />
-        <Route path="/training/course/:id" element={<AdminOnlyRoute><AppLayout><TrainingCourseDetail /></AppLayout></AdminOnlyRoute>} />
-        <Route path="/training/lesson/:id" element={<AdminOnlyRoute><AppLayout><TrainingLesson /></AppLayout></AdminOnlyRoute>} />
 
         <Route path="/privacy" element={<Suspense fallback={<PageLoader />}><PrivacyPolicy /></Suspense>} />
         <Route path="/terms" element={<Suspense fallback={<PageLoader />}><TermsOfService /></Suspense>} />

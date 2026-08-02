@@ -68,19 +68,19 @@ export default function VisitDetail() {
   const baFileRef = useRef<HTMLInputElement>(null);
 
   // Consolidated location_photos query — derives before/after client-side.
-  const photosQueryKey = ["visit-location-photos", visit?.location_id];
+  const photosQueryKey = ["visit-location-photos", visit?.property_id];
   const { data: photosData = [] } = useQuery({
     queryKey: photosQueryKey,
     queryFn: async () => {
-      if (!visit?.location_id) return [];
+      if (!visit?.property_id) return [];
       const { data } = await supabase
         .from("location_photos")
         .select("*")
-        .eq("location_id", visit.location_id)
+        .eq("property_id", visit.property_id)
         .order("created_at", { ascending: false });
       return data || [];
     },
-    enabled: !!visit?.location_id,
+    enabled: !!visit?.property_id,
     staleTime: 30 * 1000,
   });
   const photos = photosData;
@@ -92,7 +92,7 @@ export default function VisitDetail() {
     () => photosData.filter((p: any) => p.visit_id === visit?.id && p.category === "after"),
     [photosData, visit?.id]
   );
-  const invalidatePhotos = () => queryClient.invalidateQueries({ queryKey: ["visit-location-photos", visit?.location_id] });
+  const invalidatePhotos = () => queryClient.invalidateQueries({ queryKey: ["visit-location-photos", visit?.property_id] });
 
   // Guide state
   const [poolGuide, setPoolGuide] = useState<any>(null);
@@ -150,12 +150,12 @@ export default function VisitDetail() {
       fetchVisit(id).then((v) => {
         setVisit(v);
         setLoading(false);
-        if (v?.location_id) {
+        if (v?.property_id) {
           reloadQa(v.id);
-          supabase.from("chemical_readings").select("*").eq("location_id", v.location_id).order("reading_date", { ascending: false }).limit(10).then(({ data }) => setReadings(data || []));
-          supabase.from("equipment").select("*").eq("location_id", v.location_id).order("created_at").then(({ data }) => setEquipmentList(data || []));
-          supabase.from("checklist_templates").select("*, checklist_items(*)").or(`location_id.eq.${v.location_id},is_global.eq.true`).order("created_at").then(({ data }) => setTemplates(data || []));
-          supabase.from("pool_guides").select("*").eq("location_id", v.location_id).order("updated_at", { ascending: false }).limit(1).then(async ({ data }) => {
+          supabase.from("chemical_readings").select("*").eq("property_id", v.property_id).order("reading_date", { ascending: false }).limit(10).then(({ data }) => setReadings(data || []));
+          supabase.from("equipment").select("*").eq("property_id", v.property_id).order("created_at").then(({ data }) => setEquipmentList(data || []));
+          supabase.from("checklist_templates").select("*, checklist_items(*)").or(`property_id.eq.${v.property_id},is_global.eq.true`).order("created_at").then(({ data }) => setTemplates(data || []));
+          supabase.from("pool_guides").select("*").eq("property_id", v.property_id).order("updated_at", { ascending: false }).limit(1).then(async ({ data }) => {
             const guide = data?.[0] || null;
             setPoolGuide(guide);
             setGuideNotes(guide?.content || "");
@@ -212,7 +212,7 @@ export default function VisitDetail() {
   }
 
   async function uploadPhotos() {
-    if (!photoFiles.length || !visit?.location_id) return;
+    if (!photoFiles.length || !visit?.property_id) return;
     setUploading(true);
     const geoPromise = captureGeotag();
     let uploaded = 0;
@@ -220,7 +220,7 @@ export default function VisitDetail() {
     for (const file of photoFiles) {
       try {
         const r = await uploadLocationPhoto(file, {
-          locationId: visit.location_id,
+          locationId: visit.property_id,
           uploadedBy: user?.id || null,
           category: "general",
         }, geoPromise);
@@ -261,12 +261,12 @@ export default function VisitDetail() {
   }
 
   async function uploadBaPhoto() {
-    if (!baFile || !visit?.location_id) return;
+    if (!baFile || !visit?.property_id) return;
     setBaUploading(true);
     let r: Awaited<ReturnType<typeof uploadLocationPhoto>> | null = null;
     try {
       r = await uploadLocationPhoto(baFile, {
-        locationId: visit.location_id,
+        locationId: visit.property_id,
         uploadedBy: user?.id || null,
         category: baType,
         visitId: visit.id,
@@ -289,9 +289,9 @@ export default function VisitDetail() {
   }
 
   async function saveReading() {
-    if (!visit?.location_id) return;
+    if (!visit?.property_id) return;
     const numFields = ["free_chlorine", "ph", "alkalinity", "cya", "salt_level", "calcium_hardness", "water_temperature"] as const;
-    const payload: any = { location_id: visit.location_id, visit_id: visit.id, recorded_by: user?.id || null };
+    const payload: any = { property_id: visit.property_id, visit_id: visit.id, recorded_by: user?.id || null };
     let anyValue = false;
     for (const f of numFields) {
       const raw = (readingForm as any)[f];
@@ -303,7 +303,7 @@ export default function VisitDetail() {
     const { error } = await supabase.from("chemical_readings").insert(payload);
     setSavingReading(false);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
-    const { data } = await supabase.from("chemical_readings").select("*").eq("location_id", visit.location_id).order("reading_date", { ascending: false }).limit(10);
+    const { data } = await supabase.from("chemical_readings").select("*").eq("property_id", visit.property_id).order("reading_date", { ascending: false }).limit(10);
     setReadings(data || []);
     setReadingDialogOpen(false);
     toast({ title: "Reading logged" });
@@ -319,11 +319,11 @@ export default function VisitDetail() {
       try {
         const { getCurrentPosition } = await import("@/lib/geo-utils");
         const pos = await getCurrentPosition();
-        if (visit?.location_id) {
+        if (visit?.property_id) {
           await supabase
             .from("locations")
             .update({ lat: pos.lat, lng: pos.lng })
-            .eq("id", visit.location_id);
+            .eq("id", visit.property_id);
           setVisit((v: any) => ({
             ...v,
             locations: { ...(v?.locations || {}), lat: pos.lat, lng: pos.lng },
@@ -401,11 +401,11 @@ export default function VisitDetail() {
   // --- Guide media upload ---
   const handleGuideMediaUpload = async (e: React.ChangeEvent<HTMLInputElement>, mediaType: string) => {
     const file = e.target.files?.[0];
-    if (!file || !visit?.location_id) return;
+    if (!file || !visit?.property_id) return;
     let guideId = poolGuide?.id;
     if (!guideId) {
       const { data, error } = await supabase.from("pool_guides").insert({
-        location_id: visit.location_id, content: guideNotes.trim() || "", created_by: user?.id!,
+        property_id: visit.property_id, content: guideNotes.trim() || "", created_by: user?.id!,
       }).select().single();
       if (error || !data) { toast({ title: "Error creating guide", variant: "destructive" }); return; }
       guideId = data.id;
@@ -424,12 +424,12 @@ export default function VisitDetail() {
         setGuideMediaUploading(false); return;
       }
     }
-    const path = `${visit.location_id}/${Date.now()}.${ext}`;
+    const path = `${visit.property_id}/${Date.now()}.${ext}`;
     const { error: upErr } = await supabase.storage.from("guide-media").upload(path, blob, { contentType: blob.type || file.type });
     if (upErr) { toast({ title: "Upload failed", description: upErr.message, variant: "destructive" }); setGuideMediaUploading(false); return; }
     const storedPath = `guide-media/${path}`;
     await supabase.from("guide_media").insert({
-      guide_id: guideId, location_id: visit.location_id, media_url: storedPath, media_type: mediaType, uploaded_by: user?.id,
+      guide_id: guideId, property_id: visit.property_id, media_url: storedPath, media_type: mediaType, uploaded_by: user?.id,
     });
     const { data: mediaData } = await supabase.from("guide_media").select("*").eq("guide_id", guideId).order("created_at", { ascending: false });
     setGuideMedia(mediaData || []);
@@ -444,7 +444,7 @@ export default function VisitDetail() {
     if (poolGuide) {
       ({ error } = await supabase.from("pool_guides").update(payload).eq("id", poolGuide.id));
     } else {
-      const res = await supabase.from("pool_guides").insert({ ...payload, location_id: visit.location_id, created_by: user?.id! }).select().single();
+      const res = await supabase.from("pool_guides").insert({ ...payload, property_id: visit.property_id, created_by: user?.id! }).select().single();
       error = res.error;
       if (res.data) setPoolGuide(res.data);
     }
@@ -476,11 +476,11 @@ export default function VisitDetail() {
 
   // --- Opportunities (checklist templates) ---
   const reloadTemplates = async () => {
-    if (!visit?.location_id) return;
+    if (!visit?.property_id) return;
     const { data } = await supabase
       .from("checklist_templates")
       .select("*, checklist_items(*)")
-      .or(`location_id.eq.${visit.location_id},is_global.eq.true`)
+      .or(`property_id.eq.${visit.property_id},is_global.eq.true`)
       .order("created_at");
     setTemplates(data || []);
   };
@@ -490,7 +490,7 @@ export default function VisitDetail() {
     const validItems = checklistForm.items.filter(i => i.label.trim() || i.photo_path);
     if (!validItems.length) { toast({ title: "Add at least one note", variant: "destructive" }); return; }
     const { data: tmpl, error } = await supabase.from("checklist_templates").insert({
-      name: checklistForm.name.trim(), location_id: visit!.location_id, created_by: user?.id,
+      name: checklistForm.name.trim(), property_id: visit!.property_id, created_by: user?.id,
     } as any).select().single();
     if (error || !tmpl) { toast({ title: "Error", variant: "destructive" }); return; }
     await supabase.from("checklist_items").insert(validItems.map((item, i) => ({
@@ -514,7 +514,7 @@ export default function VisitDetail() {
   const saveEquipment = async () => {
     if (!equipForm.name.trim()) { toast({ title: "Name required", variant: "destructive" }); return; }
     const payload = {
-      location_id: visit.location_id, name: equipForm.name.trim(),
+      property_id: visit.property_id, name: equipForm.name.trim(),
       brand: equipForm.brand.trim() || null, model: equipForm.model.trim() || null,
       serial_number: equipForm.serial_number.trim() || null, condition: equipForm.condition.trim() || null,
       notes: equipForm.notes.trim() || null, install_date: equipForm.install_date || null,
@@ -525,13 +525,13 @@ export default function VisitDetail() {
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     toast({ title: editEquip ? "Equipment updated" : "Equipment added" });
     setEquipDialog(false);
-    const { data } = await supabase.from("equipment").select("*").eq("location_id", visit.location_id).order("created_at");
+    const { data } = await supabase.from("equipment").select("*").eq("property_id", visit.property_id).order("created_at");
     setEquipmentList(data || []);
   };
 
   const handleEquipmentScan = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !visit?.location_id) return;
+    if (!file || !visit?.property_id) return;
     e.target.value = "";
     setScanning(true);
     try {
@@ -547,13 +547,13 @@ export default function VisitDetail() {
       let created = 0;
       for (const eq of data.equipment) {
         const { error: insertError } = await supabase.from("equipment").insert({
-          location_id: visit.location_id, name: eq.name, brand: eq.brand || null, model: eq.model || null,
+          property_id: visit.property_id, name: eq.name, brand: eq.brand || null, model: eq.model || null,
           serial_number: eq.serial_number || null, condition: eq.condition === "unknown" ? null : eq.condition || null, notes: eq.notes || null,
         });
         if (!insertError) created++;
       }
       toast({ title: `${created} equipment item${created !== 1 ? "s" : ""} added`, description: data.equipment.map((eq: any) => eq.name).join(", ") });
-      const { data: eqData } = await supabase.from("equipment").select("*").eq("location_id", visit.location_id).order("created_at");
+      const { data: eqData } = await supabase.from("equipment").select("*").eq("property_id", visit.property_id).order("created_at");
       setEquipmentList(eqData || []);
     } catch (err: any) {
       toast({ title: "Scan failed", description: err?.message || "Could not analyze the photo.", variant: "destructive" });
@@ -796,7 +796,7 @@ export default function VisitDetail() {
                           caption: x.caption ?? null,
                           category: x.category ?? null,
                           created_at: x.created_at,
-                          location_id: x.location_id,
+                          property_id: x.property_id,
                           uploaded_by: x.uploaded_by ?? null,
                           media_type: x.media_type === "video" ? "video" : "photo",
                           taken_at: x.taken_at ?? null,
@@ -1140,7 +1140,7 @@ export default function VisitDetail() {
                 <div key={t.id} className="rounded-lg border border-border p-3">
                   <div className="flex items-center justify-between mb-2">
                     <p className="font-medium text-sm text-foreground">{t.name}</p>
-                    {canEditFields && t.location_id === location?.id && (
+                    {canEditFields && t.property_id === location?.id && (
                       <button
                         onClick={() => setDeleteOppId(t.id)}
                         aria-label="Delete opportunity"

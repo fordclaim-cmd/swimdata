@@ -135,12 +135,12 @@ export default function LocationDetail() {
       try {
         raced = await raceTimeout(Promise.all([
           supabase.from("locations").select("*, customers(*)").eq("id", id).single(),
-          supabase.from("equipment").select("*").eq("location_id", id).order("created_at"),
-          supabase.from("chemical_readings").select("*").eq("location_id", id).order("reading_date", { ascending: false }).limit(20),
-          supabase.from("location_photos").select("*").eq("location_id", id).order("created_at", { ascending: false }),
-          supabase.from("checklist_templates").select("*, checklist_items(*)").or(`location_id.eq.${id},is_global.eq.true`).order("created_at"),
-          supabase.from("visits").select("*").eq("location_id", id).order("scheduled_date", { ascending: false }).limit(20),
-          supabase.from("pool_guides").select("*, guide_media(*)").eq("location_id", id).order("updated_at", { ascending: false }).limit(1),
+          supabase.from("equipment").select("*").eq("property_id", id).order("created_at"),
+          supabase.from("chemical_readings").select("*").eq("property_id", id).order("reading_date", { ascending: false }).limit(20),
+          supabase.from("location_photos").select("*").eq("property_id", id).order("created_at", { ascending: false }),
+          supabase.from("checklist_templates").select("*, checklist_items(*)").or(`property_id.eq.${id},is_global.eq.true`).order("created_at"),
+          supabase.from("visits").select("*").eq("property_id", id).order("scheduled_date", { ascending: false }).limit(20),
+          supabase.from("pool_guides").select("*, guide_media(*)").eq("property_id", id).order("updated_at", { ascending: false }).limit(1),
           supabase.from("profiles").select("user_id, full_name"),
         ]));
       } catch {
@@ -246,7 +246,7 @@ export default function LocationDetail() {
   const saveEquipment = async () => {
     if (!equipForm.name.trim()) { toast({ title: "Name required", variant: "destructive" }); return; }
     const payload = {
-      location_id: id!, name: equipForm.name.trim(),
+      property_id: id!, name: equipForm.name.trim(),
       brand: equipForm.brand.trim() || null, model: equipForm.model.trim() || null,
       serial_number: equipForm.serial_number.trim() || null, condition: equipForm.condition.trim() || null,
       notes: equipForm.notes.trim() || null, install_date: equipForm.install_date || null,
@@ -279,7 +279,7 @@ export default function LocationDetail() {
       let created = 0;
       for (const eq of data.equipment) {
         const { error: insertError } = await supabase.from("equipment").insert({
-          location_id: id, name: eq.name, brand: eq.brand || null, model: eq.model || null,
+          property_id: id, name: eq.name, brand: eq.brand || null, model: eq.model || null,
           serial_number: eq.serial_number || null, condition: eq.condition === "unknown" ? null : eq.condition || null, notes: eq.notes || null,
         });
         if (!insertError) created++;
@@ -301,7 +301,7 @@ export default function LocationDetail() {
       const v = (readingForm as any)[k];
       nums[k] = v !== "" ? parseFloat(v) : null;
     }
-    const { error } = await supabase.from("chemical_readings").insert({ location_id: id!, recorded_by: user?.id, notes: readingForm.notes.trim() || null, ...nums });
+    const { error } = await supabase.from("chemical_readings").insert({ property_id: id!, recorded_by: user?.id, notes: readingForm.notes.trim() || null, ...nums });
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     toast({ title: "Reading saved" });
     setReadingDialog(false);
@@ -351,7 +351,7 @@ export default function LocationDetail() {
             let created = 0;
             for (const eq of data.equipment) {
               const { error: insertError } = await supabase.from("equipment").insert({
-                location_id: id, name: eq.name, brand: eq.brand || null, model: eq.model || null,
+                property_id: id, name: eq.name, brand: eq.brand || null, model: eq.model || null,
                 serial_number: eq.serial_number || null, condition: eq.condition === "unknown" ? null : eq.condition || null,
                 notes: eq.notes || null, photo_url: storedPath,
               });
@@ -437,7 +437,7 @@ export default function LocationDetail() {
     const validItems = checklistForm.items.filter(i => i.label.trim());
     if (!validItems.length) { toast({ title: "Add at least one note", variant: "destructive" }); return; }
     const { data: tmpl, error } = await supabase.from("checklist_templates").insert({
-      name: checklistForm.name.trim(), location_id: id!, created_by: user?.id,
+      name: checklistForm.name.trim(), property_id: id!, created_by: user?.id,
     }).select().single();
     if (error || !tmpl) { toast({ title: "Error", variant: "destructive" }); return; }
     await supabase.from("checklist_items").insert(validItems.map((item, i) => ({
@@ -470,7 +470,7 @@ export default function LocationDetail() {
     let guideId = poolGuide?.id;
     if (!guideId) {
       const { data, error } = await supabase.from("pool_guides").insert({
-        location_id: id, content: guideFields.content.trim() || "", created_by: user?.id!,
+        property_id: id, content: guideFields.content.trim() || "", created_by: user?.id!,
       }).select().single();
       if (error || !data) { toast({ title: "Error creating guide", variant: "destructive" }); return; }
       guideId = data.id;
@@ -493,7 +493,7 @@ export default function LocationDetail() {
     if (upErr) { toast({ title: "Upload failed", description: upErr.message, variant: "destructive" }); setGuideMediaUploading(false); return; }
     const storedPath = `guide-media/${path}`;
     await supabase.from("guide_media").insert({
-      guide_id: guideId, location_id: id, media_url: storedPath, media_type: mediaType, uploaded_by: user?.id,
+      guide_id: guideId, property_id: id, media_url: storedPath, media_type: mediaType, uploaded_by: user?.id,
     });
     setGuideMediaUploading(false);
     toast({ title: `${mediaType.charAt(0).toUpperCase() + mediaType.slice(1)} uploaded` });
@@ -529,7 +529,7 @@ export default function LocationDetail() {
     if (poolGuide) {
       ({ error } = await supabase.from("pool_guides").update(payload).eq("id", poolGuide.id));
     } else {
-      ({ error } = await supabase.from("pool_guides").insert({ ...payload, location_id: id!, created_by: user?.id! }));
+      ({ error } = await supabase.from("pool_guides").insert({ ...payload, property_id: id!, created_by: user?.id! }));
     }
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     toast({ title: "Notes saved" });
@@ -616,7 +616,7 @@ export default function LocationDetail() {
     if (error) { toast({ title: "Error", variant: "destructive" }); return; }
     if (!newActive) {
       const today = new Date().toISOString().split("T")[0];
-      await supabase.from("visits").delete().eq("location_id", id!).gte("scheduled_date", today).in("status", ["scheduled"]);
+      await supabase.from("visits").delete().eq("property_id", id!).gte("scheduled_date", today).in("status", ["scheduled"]);
     }
     toast({ title: newActive ? "Location restored" : "Location archived" });
     invalidate();
@@ -1140,7 +1140,7 @@ export default function LocationDetail() {
               <div key={t.id} className="rounded-lg border border-border p-3">
                 <div className="flex items-center justify-between mb-2">
                   <p className="font-medium text-sm text-foreground">{t.name}</p>
-                  {canEdit && t.location_id === id && (
+                  {canEdit && t.property_id === id && (
                     <button onClick={() => setDeleteTarget({ type: "checklist", id: t.id, name: t.name })} className="p-1 hover:bg-destructive/10 rounded">
                       <Trash2 className="h-3.5 w-3.5 text-destructive" />
                     </button>

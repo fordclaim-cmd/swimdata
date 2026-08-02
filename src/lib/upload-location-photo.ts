@@ -84,7 +84,7 @@ export async function uploadLocationPhoto(
   const { data, error: insErr } = await supabase
     .from("location_photos")
     .insert({
-      location_id: opts.locationId,
+      property_id: opts.locationId,
       photo_url: storedPath,
       uploaded_by: opts.uploadedBy,
       category: opts.category ?? null,

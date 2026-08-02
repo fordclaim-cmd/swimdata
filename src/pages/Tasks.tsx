@@ -40,7 +40,7 @@ interface TaskRow {
   status: string;
   priority: string;
   customer_id: string | null;
-  location_id: string | null;
+  property_id: string | null;
   assigned_to: string | null;
   created_by: string | null;
   completed_at: string | null;
@@ -166,7 +166,7 @@ export default function Tasks() {
     setPriority(task.priority as TaskPriority);
     setStatus(task.status as TaskStatus);
     setCustomerId(task.customer_id || "");
-    setLocationId(task.location_id || "");
+    setLocationId(task.property_id || "");
     setAssignedTo(task.assigned_to || "");
     setPendingFiles([]);
     setDialogOpen(true);
@@ -215,7 +215,7 @@ export default function Tasks() {
         priority,
         status,
         customer_id: customerId || null,
-        location_id: locationId || null,
+        property_id: locationId || null,
         assigned_to: assignedTo || null,
       };
 
@@ -440,7 +440,7 @@ export default function Tasks() {
                           caption: a.caption ?? null,
                           category: null,
                           created_at: a.created_at,
-                          location_id: "",
+                          property_id: "",
                           uploaded_by: a.uploaded_by ?? null,
                           media_type: a.file_type === "video" ? "video" : "photo",
                         }));
@@ -515,7 +515,7 @@ export default function Tasks() {
                         </div>
                         <div className="flex items-center gap-3 mt-1.5 text-xs text-muted-foreground flex-wrap">
                           {task.customer_id && <span>{getCustomerName(task.customer_id)}</span>}
-                          {task.location_id && <span>• {getLocationName(task.location_id)}</span>}
+                          {task.property_id && <span>• {getLocationName(task.property_id)}</span>}
                           {task.assigned_to && <span>• Assigned: {getProfileName(task.assigned_to)}</span>}
                           {task.due_date && (
                             <span className={cn(new Date(task.due_date) < new Date() && task.status !== "completed" ? "text-destructive font-medium" : "")}>

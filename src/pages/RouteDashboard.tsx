@@ -150,7 +150,7 @@ async function geocodeAddressInBrowser(address: string, apiKey: string): Promise
 interface VisitWithLocation {
   id: string;
   agent_id: string;
-  location_id: string;
+  property_id: string;
   route_assignment_id?: string | null;
   scheduled_date: string;
   scheduled_time: string | null;
@@ -180,7 +180,7 @@ interface TechProfile {
   agent_type: string;
 }
 
-const ROUTE_VISIT_SELECT = "id,agent_id,location_id,route_assignment_id,scheduled_date,scheduled_time,status,visit_type,notes,route_order,started_at,completed_at,locations(id,name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))";
+const ROUTE_VISIT_SELECT = "id,agent_id,property_id,route_assignment_id,scheduled_date,scheduled_time,status,visit_type,notes,route_order,started_at,completed_at,locations(id,name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))";
 // Route Map View - isolated component to avoid Google Maps Loader conflicts
 function RouteMapView({ apiKey, visits, mapCenter, selectedMapPin, setSelectedMapPin }: {
   apiKey: string;
@@ -474,7 +474,7 @@ export default function RouteDashboard() {
     return (jobsData || []).map((j: any) => ({
       id: `job-${j.id}`,
       agent_id: j.assigned_agent_id || "",
-      location_id: j.location_id || "",
+      property_id: j.property_id || "",
       scheduled_date: j.scheduled_date,
       scheduled_time: j.scheduled_time,
       status: j.status === "pending" ? "scheduled" : j.status,
@@ -491,7 +491,7 @@ export default function RouteDashboard() {
     return (reqData || []).map((r: any) => ({
       id: `request-${r.id}`,
       agent_id: r.assigned_to || "",
-      location_id: r.location_id || "",
+      property_id: r.property_id || "",
       scheduled_date: r.scheduled_date,
       scheduled_time: r.scheduled_time,
       status: r.status === "new" ? "scheduled" : r.status,
@@ -541,14 +541,14 @@ export default function RouteDashboard() {
 
     const requestsQuery = supabase
       .from("requests")
-      .select("id, title, request_type, status, scheduled_date, scheduled_time, location_id, assigned_to, description, locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
+      .select("id, title, request_type, status, scheduled_date, scheduled_time, property_id, assigned_to, description, locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
       .eq("scheduled_date", dateStr)
       .not("status", "eq", "archived")
       .not("assigned_to", "is", null);
 
     const locsQuery = supabase
       .from("route_assignments")
-      .select("id, location_id, agent_id, visit_frequency, route_order, anchor_date")
+      .select("id, property_id, agent_id, visit_frequency, route_order, anchor_date")
       .eq("day_of_week", selectedDayOfWeek)
       .eq("active", true);
 
@@ -594,7 +594,7 @@ export default function RouteDashboard() {
       // Upsert with ignoreDuplicates handles race conditions atomically — no pre-check needed.
       const baseOrder = visitsForRender.length;
       const newVisits = maybeMissing.map((loc, i) => ({
-        location_id: loc.location_id,
+        property_id: loc.property_id,
         agent_id: loc.agent_id!,
         route_assignment_id: loc.id,
         scheduled_date: dateStr,
@@ -645,7 +645,7 @@ export default function RouteDashboard() {
               locationName: it.locations?.customers?.name || it.locations?.name || it.title || "Unknown",
               address: it.locations?.address || "",
               status: it.status,
-              locationId: it.location_id || "",
+              locationId: it.property_id || "",
               routeOrder: isJob ? 9999 : (it.route_order ?? 999),
               startedAt: it.started_at ?? null,
               completedAt: it.completed_at ?? null,
@@ -697,10 +697,10 @@ export default function RouteDashboard() {
 
       const [{ data: allLocs }, { data: weekVisits }] = await Promise.all([
         supabase.from("locations").select("*, customers(name)").eq("active", true),
-        supabase.from("visits").select("location_id").gte("scheduled_date", weekKey).lte("scheduled_date", weekEndStr),
+        supabase.from("visits").select("property_id").gte("scheduled_date", weekKey).lte("scheduled_date", weekEndStr),
       ]);
       if (cancelled || !allLocs) return;
-      const scheduledLocIds = new Set((weekVisits || []).map((v) => v.location_id));
+      const scheduledLocIds = new Set((weekVisits || []).map((v) => v.property_id));
       setUnscheduledLocations(allLocs.filter((l) => !scheduledLocIds.has(l.id)));
     }
     loadUnscheduled();
@@ -818,7 +818,7 @@ export default function RouteDashboard() {
       const { data: assignment, error: assignmentError } = await supabase
         .from("route_assignments")
         .insert({
-          location_id: loc.id,
+          property_id: loc.id,
           agent_id: selectedTechId,
           day_of_week: dayOfWeek,
           visit_frequency: frequency,
@@ -842,7 +842,7 @@ export default function RouteDashboard() {
       for (let w = 0; w < 52; w++) {
         const d = addDays(selectedDate, w * intervalDays);
         inserts.push({
-          location_id: loc.id,
+          property_id: loc.id,
           agent_id: selectedTechId,
           route_assignment_id: assignment?.id ?? null,
           scheduled_date: format(d, "yyyy-MM-dd"),
@@ -864,7 +864,7 @@ export default function RouteDashboard() {
       }
     } else {
       const { error } = await supabase.from("visits").insert({
-        location_id: loc.id,
+        property_id: loc.id,
         agent_id: selectedTechId,
         scheduled_date: dateStr,
         visit_type: loc.visit_frequency || "weekly_maintenance",
@@ -930,7 +930,7 @@ export default function RouteDashboard() {
           v.locations.lat = geo.lat;
           v.locations.lng = geo.lng;
           dbUpdates.push(
-            supabase.from("locations").update({ lat: geo.lat, lng: geo.lng }).eq("id", v.location_id)
+            supabase.from("locations").update({ lat: geo.lat, lng: geo.lng }).eq("id", v.property_id)
           );
         } else {
           failed++;

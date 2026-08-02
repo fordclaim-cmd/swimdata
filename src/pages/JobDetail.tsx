@@ -147,7 +147,7 @@ export default function JobDetail() {
       const quoteIdPrefix = job!.quote_id!.slice(0, 8).toUpperCase();
       const { data } = await supabase
         .from("invoices")
-        .select("id, invoice_number, amount_paid, status, paid_at, notes, description")
+        .select("id, invoice_number, amount_paid, status, paid_at, description")
         .eq("customer_id", job!.customer_id!)
         .ilike("description", `%Deposit for Quote%${quoteIdPrefix}%`)
         .order("created_at", { ascending: false });
@@ -906,7 +906,7 @@ export default function JobDetail() {
         {/* Photos */}
         <JobPhotos
           jobId={job.id}
-          locationId={job.location_id ?? null}
+          locationId={job.property_id ?? null}
           location={(job as any).locations ? {
             id: (job as any).locations.id,
             name: (job as any).locations.name,

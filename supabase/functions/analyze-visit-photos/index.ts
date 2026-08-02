@@ -10,7 +10,7 @@ const corsHeaders = {
 const MAX_PHOTOS = 6;
 
 function stripBucketPrefix(path: string): { bucket: string; key: string } {
-  // photo_url is stored like "location-photos/<location_id>/<file>"
+  // photo_url is stored like "location-photos/<property_id>/<file>"
   const idx = path.indexOf("/");
   if (idx === -1) return { bucket: "location-photos", key: path };
   return { bucket: path.slice(0, idx), key: path.slice(idx + 1) };
@@ -62,7 +62,7 @@ serve(async (req) => {
     // Load visit + photos
     const { data: visit, error: vErr } = await admin
       .from("visits")
-      .select("id, location_id")
+      .select("id, property_id")
       .eq("id", visit_id)
       .maybeSingle();
     if (vErr || !visit) {
@@ -85,7 +85,7 @@ serve(async (req) => {
         .upsert(
           {
             visit_id,
-            location_id: visit.location_id,
+            property_id: visit.property_id,
             photo_count: 0,
             status: "no_photos",
           },
@@ -259,7 +259,7 @@ serve(async (req) => {
       await admin.from("visit_qa_results").upsert(
         {
           visit_id,
-          location_id: visit.location_id,
+          property_id: visit.property_id,
           photo_count: imageContents.length,
           model,
           status: "failed",
@@ -281,7 +281,7 @@ serve(async (req) => {
       .upsert(
         {
           visit_id,
-          location_id: visit.location_id,
+          property_id: visit.property_id,
           photo_count: imageContents.length,
           model,
           overall_score: parsed.overall_score ?? null,

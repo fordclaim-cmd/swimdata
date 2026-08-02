@@ -67,7 +67,7 @@ interface LocationOption {
 
 interface RouteAssignmentRow {
   id: string;
-  location_id: string;
+  property_id: string;
   agent_id: string;
   day_of_week: number;
   visit_frequency: string;
@@ -160,14 +160,14 @@ export default function RouteBuilder() {
       const dayNum = parseInt(selectedDay);
       const { data } = await supabase
         .from("route_assignments")
-        .select("id, location_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
+        .select("id, property_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
         .eq("agent_id", selectedTechId)
         .eq("day_of_week", dayNum)
         .eq("active", true)
         .order("route_order");
       return ((data ?? []) as unknown as RouteAssignmentRow[]).map((row) => ({
         ...(row.locations || { name: "Unnamed Pool", address: "", lat: null, lng: null, customers: null } as LocationOption),
-        id: row.location_id,
+        id: row.property_id,
         assignmentId: row.id,
         assigned_agent_id: row.agent_id,
         day_of_week: row.day_of_week,
@@ -237,15 +237,14 @@ export default function RouteBuilder() {
       const dayNum = parseInt(selectedDay);
       const { data } = await (supabase as any)
         .from("visits")
-        .select("id, location_id, route_order, route_assignment_id, scheduled_date, visit_type, route_assignments(end_date), locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
+        .select("id, property_id, route_order, route_assignment_id, scheduled_date, visit_type, route_assignments(end_date), locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
         .eq("agent_id", selectedTechId)
         .eq("scheduled_date", viewDate)
-        .eq("day_of_week", dayNum)
         .not("status", "eq", "cancelled")
         .order("route_order");
       return ((data ?? []) as any[]).map((row) => ({
         ...(row.locations || { name: "Unnamed Pool", address: "", lat: null, lng: null, customers: null } as LocationOption),
-        id: row.location_id,
+        id: row.property_id,
         visitId: row.id,
         assignmentId: row.route_assignment_id,
         assigned_agent_id: selectedTechId,
@@ -287,7 +286,7 @@ export default function RouteBuilder() {
   };
 
   const toDesiredStop = (l: LocationOption, route_order: number) => ({
-    location_id: l.id,
+    property_id: l.id,
     route_order,
     agent_id: l.assigned_agent_id || selectedTechId,
     visit_frequency: l.visit_frequency,
@@ -296,7 +295,7 @@ export default function RouteBuilder() {
 
   const applyRouteChanges = async (
     techId: string,
-    stops: Array<{ location_id: string; route_order: number; agent_id: string; visit_frequency: string; end_date: string | null }>,
+    stops: Array<{ property_id: string; route_order: number; agent_id: string; visit_frequency: string; end_date: string | null }>,
   ) => {
     if (!selectedDay || !viewDate) throw new Error("Missing day or date");
     const boundaryDate = format(addDays(new Date(viewDate + "T12:00:00"), -7), "yyyy-MM-dd");
@@ -319,12 +318,11 @@ export default function RouteBuilder() {
       .select("id, route_order, route_assignment_id, scheduled_date, visit_type, route_assignments(end_date), locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
       .eq("agent_id", techId)
       .eq("scheduled_date", date)
-      .eq("day_of_week", dayNum)
       .not("status", "eq", "cancelled")
       .order("route_order");
     return ((data ?? []) as any[]).map((row) => ({
       ...(row.locations || { name: "Unnamed Pool", address: "", lat: null, lng: null, customers: null } as LocationOption),
-      id: row.location_id,
+      id: row.property_id,
       visitId: row.id,
       assignmentId: row.route_assignment_id,
       assigned_agent_id: techId,
@@ -645,7 +643,7 @@ export default function RouteBuilder() {
     const { data: routeAssignment, error: updateErr } = await supabase
       .from("route_assignments")
       .insert({
-        location_id: selectedLocationId,
+        property_id: selectedLocationId,
         agent_id: selectedTechId,
         day_of_week: dayNum,
         visit_frequency: frequency as any,
@@ -680,7 +678,7 @@ export default function RouteBuilder() {
       const intervalDays = visitFrequencyIntervalDays(frequency);
       const capDate = endDate ? new Date(endDate + "T12:00:00").getTime() : null;
       const inserts = [] as Array<{
-        location_id: string; agent_id: string; scheduled_date: string; visit_type: string; route_order: number; route_assignment_id: string | null;
+        property_id: string; agent_id: string; scheduled_date: string; visit_type: string; route_order: number; route_assignment_id: string | null;
       }>;
       const start = new Date(startDate + "T12:00:00");
       for (let w = 0; w < 52; w++) {
@@ -688,7 +686,7 @@ export default function RouteBuilder() {
         const d = addDays(start, w * intervalDays);
         if (capDate !== null && d.getTime() > capDate) break;
         inserts.push({
-          location_id: selectedLocationId,
+          property_id: selectedLocationId,
           agent_id: selectedTechId,
           scheduled_date: format(d, "yyyy-MM-dd"),
           visit_type: frequency as any,

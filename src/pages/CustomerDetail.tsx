@@ -38,7 +38,7 @@ import CommsTab from "@/components/CommsTab";
 interface CustomerData { id: string; name: string; first_name?: string | null; last_name?: string | null; email: string | null; phone: string | null; notes: string | null; created_at: string; status?: string; customer_type?: string; business_name?: string | null; }
 interface ContactData { id: string; customer_id: string; name: string; phone: string | null; email: string | null; role: string | null; sort_order: number; }
 interface LocationData { id: string; name: string; address: string; city: string | null; state: string | null; zip: string | null; active: boolean; assigned_agent_id: string | null; day_of_week: number; visit_frequency: string; service_cost: number | null; gate_code?: string | null; pool_type?: string | null; pool_surface?: string | null; pool_size?: string | null; pet_info?: string | null; monthly_service_client: boolean; chemical_preferences?: string | null; service_notes?: string | null; notes?: string | null; }
-interface VisitData { id: string; scheduled_date: string; status: string; visit_type: string; location_id: string; agent_id: string; locations: { name: string; address: string } | null; }
+interface VisitData { id: string; scheduled_date: string; status: string; visit_type: string; property_id: string; agent_id: string; locations: { name: string; address: string } | null; }
 
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -194,7 +194,7 @@ export default function CustomerDetail() {
 
     const locIds = locs.map(l => l.id);
     if (locIds.length > 0) {
-      const { data: visits } = await supabase.from("visits").select("id, scheduled_date, status, visit_type, location_id, agent_id, locations(name, address)").in("location_id", locIds).order("scheduled_date", { ascending: false }).limit(20);
+      const { data: visits } = await supabase.from("visits").select("id, scheduled_date, status, visit_type, property_id, agent_id, locations(name, address)").in("property_id", locIds).order("scheduled_date", { ascending: false }).limit(20);
       setRecentVisits((visits || []) as unknown as VisitData[]);
     }
 
@@ -441,7 +441,7 @@ export default function CustomerDetail() {
     if (locIds.length > 0) {
       await supabase.from("locations").update({ active: false }).in("id", locIds);
       const today = new Date().toISOString().split("T")[0];
-      await supabase.from("visits").delete().in("location_id", locIds).gte("scheduled_date", today).in("status", ["scheduled"]);
+      await supabase.from("visits").delete().in("property_id", locIds).gte("scheduled_date", today).in("status", ["scheduled"]);
     }
     toast({ title: "Customer archived" }); navigate("/customers");
   };

@@ -163,7 +163,7 @@ export async function fetchLocationVisits(locationId: string) {
   const { data, error } = await supabase
     .from("visits")
     .select("*")
-    .eq("location_id", locationId)
+    .eq("property_id", locationId)
     .order("scheduled_date", { ascending: false })
     .limit(20);
 

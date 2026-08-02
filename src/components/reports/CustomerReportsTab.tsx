@@ -49,7 +49,7 @@ interface SendRow {
   status: string;
   error_message: string | null;
   created_at: string;
-  location_id: string;
+  property_id: string;
 }
 
 const PLACEHOLDER_HELP = [
@@ -94,7 +94,7 @@ export default function CustomerReportsTab() {
         .order("name"),
       supabase
         .from("customer_report_sends")
-        .select("id, visit_id, recipient_email, status, error_message, created_at, location_id")
+        .select("id, visit_id, recipient_email, status, error_message, created_at, property_id")
         .order("created_at", { ascending: false })
         .limit(25),
     ]);

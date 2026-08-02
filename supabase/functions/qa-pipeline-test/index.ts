@@ -151,7 +151,7 @@ Deno.serve(async (req) => {
       .from("requests")
       .insert({
         customer_id: ctx.customerId,
-        location_id: ctx.locationId,
+        property_id: ctx.locationId,
         title: `${TEST_TAG} Request`,
         request_type: "quote",
         status: "new",
@@ -173,7 +173,7 @@ Deno.serve(async (req) => {
       .from("quotes")
       .insert({
         customer_id: ctx.customerId,
-        location_id: ctx.locationId,
+        property_id: ctx.locationId,
         subject: `${TEST_TAG} Quote`,
         status: "draft",
         tax_rate: 0,
@@ -234,7 +234,7 @@ Deno.serve(async (req) => {
       .from("quotes")
       .insert({
         customer_id: ctx.customerId,
-        location_id: ctx.locationId,
+        property_id: ctx.locationId,
         subject: `${TEST_TAG} Rejected Quote`,
         status: "rejected",
         amount_total: 9999,
@@ -263,7 +263,7 @@ Deno.serve(async (req) => {
         title: quote!.subject || "Job",
         description: "Converted from quote (QA)",
         customer_id: quote!.customer_id,
-        location_id: quote!.location_id,
+        property_id: quote!.property_id,
         quote_id: quote!.id,
         job_type: "service_call",
         status: "pending",
@@ -312,7 +312,7 @@ Deno.serve(async (req) => {
   await run("Create invoice from job (line items copied from quote)", async () => {
     const { data: job } = await admin
       .from("jobs")
-      .select("id, customer_id, location_id, quote_id")
+      .select("id, customer_id, property_id, quote_id")
       .eq("id", ctx.jobId)
       .single();
 
@@ -330,7 +330,7 @@ Deno.serve(async (req) => {
       .from("invoices")
       .insert({
         customer_id: job!.customer_id,
-        location_id: job!.location_id,
+        property_id: job!.property_id,
         job_id: job!.id,
         status: "draft",
         amount_due: amountDue,
@@ -356,7 +356,7 @@ Deno.serve(async (req) => {
     // invoice_locations junction
     const { error: jErr } = await admin
       .from("invoice_locations")
-      .insert({ invoice_id: inv.id, location_id: job!.location_id });
+      .insert({ invoice_id: inv.id, property_id: job!.property_id });
     if (jErr) throw jErr;
 
     assert(inv.amount_due === amountDue, "amount_due matches sum of line items");
@@ -453,7 +453,7 @@ Deno.serve(async (req) => {
       .from("recurring_invoice_configs")
       .insert({
         customer_id: ctx.customerId,
-        location_id: ctx.locationId,
+        property_id: ctx.locationId,
         description: `${TEST_TAG} Monthly Service`,
         amount: 15000,
         day_of_month: 1,
@@ -492,7 +492,7 @@ Deno.serve(async (req) => {
       .from("customer_subscriptions")
       .insert({
         customer_id: ctx.customerId,
-        location_id: ctx.locationId,
+        property_id: ctx.locationId,
         stripe_subscription_id: `sub_${TEST_TAG}`,
         stripe_customer_id: `cus_${TEST_TAG}`,
         stripe_price_id: `price_${TEST_TAG}`,

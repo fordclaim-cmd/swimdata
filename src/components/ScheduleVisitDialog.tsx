@@ -81,7 +81,7 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
   };
 
   const handleSave = async () => {
-    if (!job?.location_id) {
+    if (!job?.property_id) {
       toast({ title: "No property assigned to this job", variant: "destructive" });
       return;
     }
@@ -99,7 +99,7 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
       // Create a single visit with the first selected agent as primary
       const primaryAgentId = selectedAgentIds[0];
       const { data: visitData, error: visitError } = await supabase.from("visits").insert({
-        location_id: job.location_id,
+        property_id: job.property_id,
         agent_id: primaryAgentId,
         scheduled_date: scheduleLater ? today : startDate,
         visit_type: job.job_type || "service_call",

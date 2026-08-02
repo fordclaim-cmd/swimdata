@@ -27,7 +27,7 @@ interface Photo {
   caption: string | null;
   category: string | null;
   created_at: string;
-  location_id: string;
+  property_id: string;
   uploaded_by: string | null;
   media_type: "photo" | "video";
   job_id: string | null;
@@ -151,7 +151,7 @@ export default function Photos() {
     queryFn: async ({ pageParam }) => {
       let q = supabase
         .from("location_photos")
-        .select("id, photo_url, caption, category, created_at, location_id, uploaded_by, media_type, job_id, taken_at, lat, lng")
+        .select("id, photo_url, caption, category, created_at, property_id, uploaded_by, media_type, job_id, taken_at, lat, lng")
         .order("created_at", { ascending: false })
         .limit(PAGE_SIZE);
       if (pageParam) q = q.lt("created_at", pageParam);
@@ -230,8 +230,8 @@ export default function Photos() {
       const date = parseISO(p.created_at);
       if (startDate && date < startDate) return false;
       if (endDate && date > new Date(endDate.getTime() + 86400000)) return false;
-      if (selectedPool !== "all" && p.location_id !== selectedPool) return false;
-      if (customerLocationIds && !customerLocationIds.has(p.location_id)) return false;
+      if (selectedPool !== "all" && p.property_id !== selectedPool) return false;
+      if (customerLocationIds && !customerLocationIds.has(p.property_id)) return false;
       if (selectedJob !== "all" && p.job_id !== selectedJob) return false;
       if (selectedUser !== "all" && p.uploaded_by !== selectedUser) return false;
       if (selectedTag !== "all" && p.category !== selectedTag) return false;
@@ -791,7 +791,7 @@ export default function Photos() {
                         </div>
                         <div className="mt-1.5 px-0.5">
                           {(() => {
-                            const loc = locationMap.get(photo.location_id);
+                            const loc = locationMap.get(photo.property_id);
                             const customer = loc ? customerMap.get(loc.customer_id) : undefined;
                             return customer ? (
                               <p className="text-[10px] font-medium text-muted-foreground truncate">
@@ -800,7 +800,7 @@ export default function Photos() {
                             ) : null;
                           })()}
                           <p className="text-xs font-medium text-foreground truncate">
-                            {locationMap.get(photo.location_id)?.name || "Unknown Pool"}
+                            {locationMap.get(photo.property_id)?.name || "Unknown Pool"}
                           </p>
                           <p className="text-[10px] text-muted-foreground">
                             {format(parseISO(photo.created_at), "h:mm a")} • {getUploaderName(photo.uploaded_by)}
@@ -869,7 +869,7 @@ export default function Photos() {
         onIndexChange={(i) => { if (lightboxPhotos) setLightboxPhoto(lightboxPhotos[i] ?? null); }}
         photo={lightboxPhoto}
         onClose={() => { setLightboxPhoto(null); setLightboxPhotos(null); }}
-        location={lightboxPhoto ? locationMap.get(lightboxPhoto.location_id) : undefined}
+        location={lightboxPhoto ? locationMap.get(lightboxPhoto.property_id) : undefined}
         uploaderName={lightboxPhoto ? getUploaderName(lightboxPhoto.uploaded_by) : ""}
         uploaderInitials={lightboxPhoto ? getInitials(lightboxPhoto.uploaded_by) : ""}
         videoUrl={lightboxPhoto ? videoUrls.get(lightboxPhoto.photo_url) : undefined}

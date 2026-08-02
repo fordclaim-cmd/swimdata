@@ -161,7 +161,7 @@ export default function QuoteDetail() {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("invoices")
-        .select("id, invoice_number, amount_paid, status, paid_at, notes, description")
+        .select("id, invoice_number, amount_paid, status, paid_at, description")
         .eq("customer_id", quote?.customer_id)
         .ilike("description", `%Deposit for Quote%${id?.slice(0, 8).toUpperCase()}%`)
         .order("created_at", { ascending: false });
@@ -387,7 +387,7 @@ export default function QuoteDetail() {
         title: quote.subject || `Job from Quote`,
         description: `Converted from quote. ${quote.notes || ""}`,
         customer_id: quote.customer_id,
-        location_id: quote.location_id,
+        property_id: quote.property_id,
         quote_id: quote.id,
         job_type: "service_call" as any,
         status: "pending" as any,
@@ -418,7 +418,7 @@ export default function QuoteDetail() {
       const { data: newQuote, error: qErr } = await supabase.from("quotes").insert({
         subject: `${quote.subject || "Quote"} (Copy)`,
         customer_id: quote.customer_id,
-        location_id: quote.location_id,
+        property_id: quote.property_id,
         notes: quote.notes,
         contract_text: quote.contract_text,
         internal_notes: quote.internal_notes,
@@ -1238,8 +1238,8 @@ export default function QuoteDetail() {
                         {inv.paid_at && (
                           <p className="text-xs text-muted-foreground">{format(new Date(inv.paid_at), "MMM d, yyyy")}</p>
                         )}
-                        {inv.notes && (
-                          <p className="text-xs text-muted-foreground">{inv.notes}</p>
+                        {inv.description && (
+                          <p className="text-xs text-muted-foreground">{inv.description}</p>
                         )}
                       </div>
                       <Badge variant="secondary" className="bg-emerald-100 text-emerald-800 text-xs">

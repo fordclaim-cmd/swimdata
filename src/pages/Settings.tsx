@@ -11,7 +11,6 @@ import AdminImportExport from "@/components/admin/AdminImportExport";
 import AdminDuplicateCustomers from "@/components/admin/AdminDuplicateCustomers";
 import PhotoCompressionBackfill from "@/components/admin/PhotoCompressionBackfill";
 import LocationCoordsBackfill from "@/components/admin/LocationCoordsBackfill";
-import AdminAutomations from "@/components/admin/AdminAutomations";
 import AdminAuditLog from "@/components/admin/AdminAuditLog";
 import AdminEmailLog from "@/components/admin/AdminEmailLog";
 import MobileHeader from "@/components/MobileHeader";
@@ -39,7 +38,6 @@ const businessManagementItems = [
   { id: "custom-fields", label: "Custom Fields", icon: SlidersHorizontal },
   { id: "online-payments", label: "Online Payments", icon: CreditCard },
   { id: "expense-tracking", label: "Expense Tracking", icon: Receipt },
-  { id: "automations", label: "Automations", icon: Bot },
   { id: "client-hub", label: "Client Hub Preview", icon: Eye },
 ];
 
@@ -79,7 +77,6 @@ export default function Settings() {
       case "custom-fields": return <AdminCustomFields />;
       case "online-payments": return <OnlinePaymentsTab />;
       case "expense-tracking": return <ExpenseTrackingTab />;
-      case "automations": return <AdminAutomations />;
       case "client-hub": return <ClientHubPreviewTab />;
       case "profile": return <ProfileTab />;
       case "users": return <ManageTeamTab />;

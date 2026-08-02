@@ -37,7 +37,7 @@ interface VisitRow {
   id: string;
   scheduled_time: string | null;
   status: string;
-  location_id: string;
+  property_id: string;
   locations: { name: string; address: string; city?: string | null; state?: string | null; zip?: string | null; customers: { name: string } | null } | null;
 }
 
@@ -102,7 +102,7 @@ export default function MyRoutes() {
       const raced = await raceTimeout(
         supabase
           .from("visits")
-          .select("id, scheduled_time, status, location_id, route_order, locations(name, address, city, state, zip, customers(name))")
+          .select("id, scheduled_time, status, property_id, route_order, locations(name, address, city, state, zip, customers(name))")
           .eq("agent_id", user!.id)
           .eq("scheduled_date", todayStr)
           .order("route_order", { ascending: true })

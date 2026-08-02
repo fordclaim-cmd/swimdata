@@ -148,17 +148,17 @@ export default function InvoiceDetail() {
 
   // Fetch location if linked
   const { data: location } = useQuery({
-    queryKey: ["invoice-location", invoice?.location_id],
+    queryKey: ["invoice-location", invoice?.property_id],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("locations")
         .select("name, address, city, state, zip")
-        .eq("id", invoice!.location_id!)
+        .eq("id", invoice!.property_id!)
         .single();
       if (error) throw error;
       return data;
     },
-    enabled: !!invoice?.location_id,
+    enabled: !!invoice?.property_id,
   });
 
   // Fetch company settings

@@ -103,15 +103,11 @@ serve(async (req) => {
     if (action === "create") {
       const {
         customer_id,
-        location_id,
+        property_id,
         job_id,
         line_items,
         due_date,
         description,
-        notes,
-        partner_company_id,
-        rev_share_type,
-        rev_share_value,
         draft_only,
         accept_card = true,
         accept_ach = true,
@@ -177,7 +173,7 @@ serve(async (req) => {
         .from("invoices")
         .insert({
           customer_id,
-          location_id: location_id || null,
+          property_id: property_id || null,
           job_id: job_id || null,
           stripe_invoice_id: stripeInvoiceId,
           stripe_customer_id: stripeCustomerId,
@@ -186,11 +182,7 @@ serve(async (req) => {
           currency: "usd",
           due_date: due_date || null,
           description: description || null,
-          notes: notes || null,
           created_by: userId,
-          partner_company_id: partner_company_id || null,
-          rev_share_type: rev_share_type || null,
-          rev_share_value: rev_share_value ?? null,
           accept_card,
           accept_ach,
         })
@@ -562,11 +554,7 @@ serve(async (req) => {
         line_items,
         due_date,
         description,
-        notes,
-        location_id,
-        partner_company_id,
-        rev_share_type,
-        rev_share_value,
+        property_id,
         accept_card,
         accept_ach,
       } = body;
@@ -582,12 +570,7 @@ serve(async (req) => {
       // Update invoice record
       const updateData: any = {};
       if (description !== undefined) updateData.description = description || null;
-      if (notes !== undefined) updateData.notes = notes || null;
       if (due_date !== undefined) updateData.due_date = due_date || null;
-      if (location_id !== undefined) updateData.location_id = location_id || null;
-      if (partner_company_id !== undefined) updateData.partner_company_id = partner_company_id || null;
-      if (rev_share_type !== undefined) updateData.rev_share_type = rev_share_type || null;
-      if (rev_share_value !== undefined) updateData.rev_share_value = rev_share_value ?? null;
       if (accept_card !== undefined) updateData.accept_card = !!accept_card;
       if (accept_ach !== undefined) updateData.accept_ach = !!accept_ach;
 
@@ -1089,14 +1072,14 @@ serve(async (req) => {
 
     // ── CREATE SUBSCRIPTION (admin enrolls client) ──
     if (action === "create_subscription") {
-      const { customer_id, location_id, price_override } = body;
-      if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
+      const { customer_id, property_id, price_override } = body;
+      if (!customer_id || !property_id) throw new Error("customer_id and property_id required");
 
       // Get location service_cost
       const { data: location } = await supabase
         .from("locations")
         .select("service_cost, name, address")
-        .eq("id", location_id)
+        .eq("id", property_id)
         .single();
       if (!location) throw new Error("Location not found");
 
@@ -1111,7 +1094,7 @@ serve(async (req) => {
 
       // If a price_override was provided, update the location's service_cost (cents).
       if (overrideCents !== null && overrideCents !== location.service_cost) {
-        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id);
+        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", property_id);
       }
 
       const { data: customer } = await supabase
@@ -1145,7 +1128,7 @@ serve(async (req) => {
       // Create a Stripe product + price for this location
       const product = await stripe.products.create({
         name: `Monthly Pool Service - ${location.name || location.address}`,
-        metadata: { location_id, customer_id },
+        metadata: { property_id, customer_id },
       });
 
       const price = await stripe.prices.create({
@@ -1166,13 +1149,13 @@ serve(async (req) => {
           customer: stripeCustomerId,
           items: [{ price: price.id }],
           default_payment_method: savedMethods[0].stripe_payment_method_id,
-          metadata: { location_id, customer_id },
+          metadata: { property_id, customer_id },
         });
 
         // Save to our DB
         await supabase.from("customer_subscriptions").insert({
           customer_id,
-          location_id,
+          property_id,
           stripe_subscription_id: subscription.id,
           stripe_customer_id: stripeCustomerId,
           stripe_price_id: price.id,
@@ -1192,9 +1175,9 @@ serve(async (req) => {
           customer: stripeCustomerId,
           mode: "subscription",
           line_items: [{ price: price.id, quantity: 1 }],
-          success_url: `${origin}/payments?tab=subscriptions&sub_success=true&customer_id=${customer_id}&location_id=${location_id}`,
+          success_url: `${origin}/payments?tab=subscriptions&sub_success=true&customer_id=${customer_id}&property_id=${property_id}`,
           cancel_url: `${origin}/payments?tab=subscriptions`,
-          metadata: { customer_id, location_id },
+          metadata: { customer_id, property_id },
         });
 
         return new Response(JSON.stringify({ success: true, checkout_url: session.url }), {
@@ -1205,13 +1188,13 @@ serve(async (req) => {
 
     // ── CREATE SUBSCRIPTION CHECKOUT LINK (for client self-enrollment) ──
     if (action === "create_subscription_link") {
-      const { customer_id, location_id, price_override } = body;
-      if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
+      const { customer_id, property_id, price_override } = body;
+      if (!customer_id || !property_id) throw new Error("customer_id and property_id required");
 
       const { data: location } = await supabase
         .from("locations")
         .select("service_cost, name, address")
-        .eq("id", location_id)
+        .eq("id", property_id)
         .single();
       if (!location) throw new Error("Location not found");
 
@@ -1226,7 +1209,7 @@ serve(async (req) => {
 
       // If a price_override was provided, update the location's service_cost (cents).
       if (overrideCents !== null && overrideCents !== location.service_cost) {
-        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id);
+        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", property_id);
       }
 
       const { data: customer } = await supabase
@@ -1248,7 +1231,7 @@ serve(async (req) => {
 
       const product = await stripe.products.create({
         name: `Monthly Pool Service - ${location.name || location.address}`,
-        metadata: { location_id, customer_id },
+        metadata: { property_id, customer_id },
       });
       const price = await stripe.prices.create({
         product: product.id,
@@ -1264,9 +1247,9 @@ serve(async (req) => {
         // Force ACH for recurring service to avoid card processing fees on every cycle.
         payment_method_types: ["us_bank_account"],
         line_items: [{ price: price.id, quantity: 1 }],
-        success_url: `${origin}/payments?tab=subscriptions&sub_success=true&customer_id=${customer_id}&location_id=${location_id}`,
+        success_url: `${origin}/payments?tab=subscriptions&sub_success=true&customer_id=${customer_id}&property_id=${property_id}`,
         cancel_url: `${origin}/payments?tab=subscriptions`,
-        metadata: { customer_id, location_id },
+        metadata: { customer_id, property_id },
       });
 
       return new Response(JSON.stringify({ checkout_url: session.url }), {
@@ -1340,8 +1323,8 @@ serve(async (req) => {
 
     // ── SAVE SUBSCRIPTION RESULT (after checkout success) ──
     if (action === "save_subscription_result") {
-      const { customer_id, location_id } = body;
-      if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
+      const { customer_id, property_id } = body;
+      if (!customer_id || !property_id) throw new Error("customer_id and property_id required");
 
       const { data: customer } = await supabase
         .from("customers")
@@ -1362,7 +1345,7 @@ serve(async (req) => {
       });
 
       // Find subscription for this location
-      let sub = subs.data.find((s: any) => s.metadata?.location_id === location_id);
+      let sub = subs.data.find((s: any) => s.metadata?.property_id === property_id);
       if (!sub && subs.data.length > 0) sub = subs.data[0]; // fallback to latest
       if (!sub) throw new Error("No active subscription found");
 
@@ -1376,7 +1359,7 @@ serve(async (req) => {
       if (!existing || existing.length === 0) {
         await supabase.from("customer_subscriptions").insert({
           customer_id,
-          location_id,
+          property_id,
           stripe_subscription_id: sub.id,
           stripe_customer_id: stripeCustomerId,
           stripe_price_id: sub.items.data[0]?.price?.id || null,

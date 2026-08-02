@@ -80,7 +80,7 @@ export default function TaskCreate() {
         subject: subject.trim(),
         instructions: instructions || null,
         customer_id: customerId || null,
-        location_id: locationId || null,
+        property_id: locationId || null,
         assigned_to: assignedTo || null,
         due_date: dueDate ? format(dueDate, "yyyy-MM-dd") : null,
         priority,

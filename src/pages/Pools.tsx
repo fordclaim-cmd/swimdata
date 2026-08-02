@@ -272,7 +272,7 @@ export default function Pools() {
       const { error: visitErr } = await supabase
         .from("visits")
         .delete()
-        .in("location_id", ids)
+        .in("property_id", ids)
         .gte("scheduled_date", today)
         .in("status", ["scheduled"]);
       if (visitErr) throw visitErr;
@@ -280,8 +280,8 @@ export default function Pools() {
       // Unassign from jobs
       const { error: jobErr } = await supabase
         .from("jobs")
-        .update({ location_id: null })
-        .in("location_id", ids);
+        .update({ property_id: null })
+        .in("property_id", ids);
       if (jobErr) throw jobErr;
 
       toast({ title: `${ids.length} location(s) archived`, description: "Removed from routes and unassigned from jobs." });
@@ -349,7 +349,7 @@ export default function Pools() {
     const { error: visitError } = await supabase
       .from("visits")
       .delete()
-      .eq("location_id", archiveLoc.id)
+      .eq("property_id", archiveLoc.id)
       .gte("scheduled_date", today)
       .in("status", ["scheduled"]);
     if (visitError) {
@@ -430,8 +430,8 @@ export default function Pools() {
     // Collect storage paths for related photos + guide media so we can best-effort
     // clean the storage buckets after the DB cascade delete completes.
     const [{ data: locPhotos }, { data: guideRows }] = await Promise.all([
-      supabase.from("location_photos").select("photo_url").eq("location_id", deleteLoc.id),
-      supabase.from("guide_media").select("media_url").eq("location_id", deleteLoc.id),
+      supabase.from("location_photos").select("photo_url").eq("property_id", deleteLoc.id),
+      supabase.from("guide_media").select("media_url").eq("property_id", deleteLoc.id),
     ]);
     const { error } = await supabase.from("locations").delete().eq("id", deleteLoc.id);
     setSingleDeleting(false);

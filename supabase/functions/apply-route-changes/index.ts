@@ -13,7 +13,7 @@ const BodySchema = z.object({
   day_of_week: z.number().int().min(0).max(6),
   boundary_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   stops: z.array(z.object({
-    location_id: z.string().uuid(),
+    property_id: z.string().uuid(),
     route_order: z.number().int().min(0),
     agent_id: z.string().uuid(),
     visit_frequency: z.enum(["weekly_maintenance", "biweekly_maintenance", "triweekly_maintenance"]),
@@ -83,7 +83,7 @@ serve(async (req) => {
 
     // Validate locations exist and are active
     if (stops.length > 0) {
-      const locationIds = [...new Set(stops.map((s) => s.location_id))];
+      const locationIds = [...new Set(stops.map((s) => s.property_id))];
       const { data: locs, error: locError } = await supabase
         .from("locations")
         .select("id")
@@ -97,14 +97,14 @@ serve(async (req) => {
     // Fetch existing active assignments for this tech/day
     const { data: existing, error: existingError } = await supabase
       .from("route_assignments")
-      .select("id, location_id, agent_id, day_of_week, visit_frequency, route_order, end_date, anchor_date")
+      .select("id, property_id, agent_id, day_of_week, visit_frequency, route_order, end_date, anchor_date")
       .eq("agent_id", tech_id)
       .eq("day_of_week", day_of_week)
       .eq("active", true)
       .order("route_order");
     if (existingError) throw existingError;
 
-    const existingByLocation = new Map((existing ?? []).map((e) => [e.location_id, e]));
+    const existingByLocation = new Map((existing ?? []).map((e) => [e.property_id, e]));
     const nextWeekAnchor = addDays(boundary_date, 7);
     const defaultEndDate = computeEndDate(nextWeekAnchor, default_stop_after);
 
@@ -113,7 +113,7 @@ serve(async (req) => {
     const toClose: string[] = [];
     const toKeep: string[] = [];
     for (const old of existing ?? []) {
-      const desired = stops.find((s) => s.location_id === old.location_id);
+      const desired = stops.find((s) => s.property_id === old.property_id);
       if (!desired) {
         toClose.push(old.id);
       } else if (
@@ -147,12 +147,12 @@ serve(async (req) => {
     }
 
     // Create new assignments for desired stops that are not kept exactly as-is
-    const createdAssignments: { id: string; location_id: string; route_order: number }[] = [];
+    const createdAssignments: { id: string; property_id: string; route_order: number }[] = [];
     for (const stop of stops) {
-      const old = existingByLocation.get(stop.location_id);
+      const old = existingByLocation.get(stop.property_id);
       if (old && toKeep.includes(old.id)) {
         // Keep the existing assignment as-is; preserve its original end_date.
-        createdAssignments.push({ id: old.id, location_id: old.location_id, route_order: stop.route_order });
+        createdAssignments.push({ id: old.id, property_id: old.property_id, route_order: stop.route_order });
         continue;
       }
 
@@ -160,7 +160,7 @@ serve(async (req) => {
       const { data: inserted, error: insertError } = await supabase
         .from("route_assignments")
         .insert({
-          location_id: stop.location_id,
+          property_id: stop.property_id,
           agent_id: stop.agent_id,
           day_of_week: day_of_week,
           visit_frequency: stop.visit_frequency,
@@ -174,14 +174,14 @@ serve(async (req) => {
       if (insertError) throw insertError;
 
       const newId = inserted.id;
-      createdAssignments.push({ id: newId, location_id: stop.location_id, route_order: stop.route_order });
+      createdAssignments.push({ id: newId, property_id: stop.property_id, route_order: stop.route_order });
 
       // Generate visits for the new assignment (52 weeks out, or until end_date)
       const iv = intervalDays(stop.visit_frequency);
       const capDate = stopEndDate ? new Date(stopEndDate + "T12:00:00").getTime() : null;
       const inserts = [] as Array<{
         route_assignment_id: string;
-        location_id: string;
+        property_id: string;
         agent_id: string;
         scheduled_date: string;
         visit_type: string;
@@ -194,7 +194,7 @@ serve(async (req) => {
         if (capDate !== null && d.getTime() > capDate) break;
         inserts.push({
           route_assignment_id: newId,
-          location_id: stop.location_id,
+          property_id: stop.property_id,
           agent_id: stop.agent_id,
           scheduled_date: d.toISOString().slice(0, 10),
           visit_type: stop.visit_frequency,

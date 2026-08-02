@@ -16,7 +16,6 @@ const baseTabs = [
 ];
 
 const moreOptions = [
-  { path: "/training", label: "Training", icon: GraduationCap, adminOnly: true },
   { path: "/profile", label: "Profile", icon: UserIcon },
   { path: "/settings", label: "Settings", icon: Settings, managerOnly: true },
 ];

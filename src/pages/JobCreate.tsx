@@ -142,7 +142,7 @@ export default function JobCreate() {
     queryFn: async () => {
       const { data } = await supabase
         .from("requests")
-        .select("id, title, description, customer_id, location_id")
+        .select("id, title, description, customer_id, property_id")
         .eq("id", requestId)
         .single();
       return data;
@@ -156,7 +156,7 @@ export default function JobCreate() {
     setInstructions((prev) => prev || sourceRequest.description || "");
     setNotes((prev) => prev || sourceRequest.description || "");
     setCustomerId((prev) => prev || sourceRequest.customer_id || "");
-    setLocationId((prev) => prev || sourceRequest.location_id || "");
+    setLocationId((prev) => prev || sourceRequest.property_id || "");
   }, [sourceRequest]);
 
   // Load job data for edit/clone mode
@@ -180,7 +180,7 @@ export default function JobCreate() {
     if (!sourceJob || loaded) return;
     setTitle(sourceJob.title || "");
     setCustomerId(sourceJob.customer_id || "");
-    setLocationId(sourceJob.location_id || "");
+    setLocationId(sourceJob.property_id || "");
     setPriority(sourceJob.priority || "normal");
     setTeamMembers(sourceJob.assigned_agent_id ? [sourceJob.assigned_agent_id] : []);
     setSalespersonId(sourceJob.created_by || "");
@@ -290,7 +290,7 @@ export default function JobCreate() {
       title,
       description: lineItems.filter((li) => li.description).map((li) => li.description).join("\n") || null,
       customer_id: customerId || null,
-      location_id: locationId || null,
+      property_id: locationId || null,
       assigned_agent_id: teamMembers[0] || null,
       job_type: mapJobSubType() as any,
       priority: priority as any,
