@@ -262,7 +262,7 @@ function formatCurrency(n: number) {
 }
 
 export default function Index() {
-  const { user, isAdmin, isManager, role, loading: authLoading } = useAuth();
+  const { user, isAdmin, isManager, isOffice, role, loading: authLoading } = useAuth();
   const { canManageData } = usePermissions();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -322,10 +322,13 @@ export default function Index() {
     // get bounced to their own route page in the brief window before roles load.
     if (authLoading) return;
     if (!user || !role) return;
-    if (!isAdmin && !isManager) {
+    // Only technicians belong on a route page. Office staff were being redirected to a
+    // tech route for their own id, which is always empty — leaving them with no way to
+    // reach the dashboard at all.
+    if (!isAdmin && !isManager && !isOffice) {
       navigate(`/route/${user.id}/${format(new Date(), "yyyy-MM-dd")}`, { replace: true });
     }
-  }, [user, isAdmin, isManager, role, authLoading, navigate]);
+  }, [user, isAdmin, isManager, isOffice, role, authLoading, navigate]);
 
   useEffect(() => {
     const channel = supabase
@@ -584,12 +587,6 @@ export default function Index() {
                 <ChevronRight className="h-4 w-4" />
               </button>
             </div>
-          </div>
-
-          {/* Sync status — mobile only */}
-          <div className="md:hidden flex items-center justify-center gap-1.5 py-1.5">
-            <CheckCircle2 className="h-4 w-4 text-[hsl(var(--success))]" />
-            <span className="text-xs font-medium text-[hsl(var(--success))]">All changes are synced!</span>
           </div>
 
           {/* Summary Bar */}

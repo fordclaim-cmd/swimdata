@@ -166,7 +166,7 @@ export default function ClientPortal() {
         {activeTab === "requests" && <Requests token={token} />}
         {activeTab === "wallet" && <WalletView token={token} company={company} stripePromise={stripePromise} />}
         {activeTab === "contact" && <Contact company={company} />}
-        {activeTab === "refer" && <ReferFriend token={token} company={company} />}
+        {activeTab === "refer" && <ReferFriend company={company} />}
       </main>
     </div>
   );
@@ -1011,8 +1011,11 @@ function Contact({ company }: { company: any }) {
   );
 }
 
-function ReferFriend({ token, company }: { token: string; company: any }) {
-  const shareUrl = `${window.location.origin}/portal/${token}`;
+function ReferFriend({ company }: { company: any }) {
+  // NEVER share the portal token here. That token IS the customer's credential —
+  // anyone holding it can read their invoices and service address and manage their
+  // saved cards. A referral points at the company, not at the customer's account.
+  const shareUrl = (company?.website || "").trim() || window.location.origin;
   const subject = encodeURIComponent(`Check out ${company?.company_name || "this service"}`);
   const body = encodeURIComponent(
     `Hey,\n\nI've been using ${company?.company_name || "this company"} and thought you might like them too. Check them out:\n\n${shareUrl}\n`

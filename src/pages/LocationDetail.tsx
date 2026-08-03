@@ -576,7 +576,7 @@ export default function LocationDetail() {
       service_cost: costStr ? Math.round(parseFloat(costStr) * 100) : null,
       service_notes: locForm.service_notes || null, notes: locForm.notes || null,
       preferred_time: locForm.preferred_time || null,
-      day_of_week: parseInt(locForm.day_of_week) || 1,
+      day_of_week: Number.isNaN(parseInt(locForm.day_of_week, 10)) ? 1 : parseInt(locForm.day_of_week, 10),
       visit_frequency: locForm.visit_frequency as any,
       zone: locForm.zone || null,
       has_spa: !!locForm.has_spa,

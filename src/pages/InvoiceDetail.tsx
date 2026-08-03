@@ -11,7 +11,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
 import {
   ArrowLeft, MoreHorizontal, Mail, CheckCircle, Eye, Download, Printer,
-  Ban, Send, Loader2, FileText, Pencil, MessageSquare, CreditCard,
+  Ban, Send, Loader2, FileText, Pencil, MessageSquare, CreditCard, RefreshCw,
 } from "lucide-react";
 import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
 import { Button } from "@/components/ui/button";
@@ -602,12 +602,13 @@ export default function InvoiceDetail() {
         )}
         {isSentOrOpen && (
           <Button
-            className="flex-1 h-11 gap-2 text-sm font-semibold bg-emerald-600 hover:bg-emerald-700 text-white"
+            variant="outline"
+            className="flex-1 h-11 gap-2 text-sm font-semibold"
             onClick={() => handleAction("sync")}
             disabled={!!actionLoading}
           >
-            {actionLoading === "sync" ? <Loader2 className="h-4 w-4 animate-spin" /> : <CreditCard className="h-4 w-4" />}
-            Record Payment
+            {actionLoading === "sync" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+            Refresh payment status
           </Button>
         )}
         {status === "paid" && (

@@ -96,7 +96,7 @@ export default function MobileTabBar() {
   }
 
   return (
-    <nav className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-card/80 backdrop-blur-2xl border-t border-border/50 flex items-center justify-around pb-[env(safe-area-inset-bottom)] min-h-[4.25rem] shadow-[0_-1px_16px_-4px_hsl(210_30%_30%/0.08)]" style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 0.25rem)' }}>
+    <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-card/80 backdrop-blur-2xl border-t border-border/50 flex items-center justify-around pb-[env(safe-area-inset-bottom)] min-h-[4.25rem] shadow-[0_-1px_16px_-4px_hsl(210_30%_30%/0.08)]" style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 0.25rem)' }}>
       {tabs.map((tab) => {
         const active = isActive(tab.path);
         return (

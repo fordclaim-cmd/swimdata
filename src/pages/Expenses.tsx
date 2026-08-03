@@ -198,7 +198,9 @@ export default function Expenses() {
         description: details.trim() || null,
         amount: parseFloat(total) || 0,
         expense_date: expenseDate,
-        category: reimburseTo === "not_reimbursable" ? "Non-reimbursable" : "Reimbursable",
+        // The "Reimburse to" control is admin-only. When it is not shown, the person is
+        // filing their own receipt on a form titled "New Reimbursement" — so it is one.
+        category: canManageEverything && reimburseTo === "not_reimbursable" ? "Non-reimbursable" : "Reimbursable",
         status: "pending",
         entered_by: user?.id || null,
         job_id: jobId !== "none" ? jobId : null,

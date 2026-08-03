@@ -589,7 +589,10 @@ export default function RouteBuilder() {
     }
     setLoading(true);
 
-    const dayNum = parseInt(selectedDay) || new Date().getDay();
+    // Number.isNaN guard, not `||`: parseInt("0") is 0 and falsy, which silently
+    // reassigned every Sunday route to today.
+    const parsedDay = parseInt(selectedDay, 10);
+    const dayNum = Number.isNaN(parsedDay) ? new Date().getDay() : parsedDay;
     const addedLoc = locations.find((l) => l.id === selectedLocationId);
     const routeOrder = displayStops.length + 1;
     let routeAssignmentId: string | null = null;

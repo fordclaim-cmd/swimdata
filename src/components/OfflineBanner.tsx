@@ -32,7 +32,7 @@ export default function OfflineBanner() {
         <>
           <WifiOff className="h-3.5 w-3.5" strokeWidth={2.5} />
           <span>
-            Offline{queueLength > 0 ? ` — ${queueLength} pending` : ""} · your work is saved
+            Offline · reconnect before saving, or your changes may be lost
           </span>
         </>
       )}

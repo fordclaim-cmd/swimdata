@@ -80,9 +80,13 @@ export default function CollectDeposit() {
         : Math.round(depositValue * 100)
       : 0;
 
-  const displayDepositCents = depositAmountCents > 0 ? depositAmountCents : quote.amount_total;
-  const outstandingCents = displayDepositCents; // No payments yet
-  const chargeAmountCents = enteredAmount !== null ? Math.round(enteredAmount * 100) : displayDepositCents;
+  // Never fall back to the full quote total. A quote with no deposit configured has no
+  // deposit due, and pre-filling the entire job under a heading of "Required Deposit" is
+  // exactly how someone charges a customer the whole amount by accident.
+  const displayDepositCents = depositAmountCents;
+  const depositPaidCents = Number((quote as any).deposit_paid_cents || 0);
+  const outstandingCents = Math.max(0, displayDepositCents - depositPaidCents);
+  const chargeAmountCents = enteredAmount !== null ? Math.round(enteredAmount * 100) : outstandingCents;
 
   // Credit-card surcharge — configurable in Admin → Settings; applies to card payments only
   const CC_SURCHARGE_PCT = Number((companySettings as any)?.cc_surcharge_pct ?? 3) / 100;

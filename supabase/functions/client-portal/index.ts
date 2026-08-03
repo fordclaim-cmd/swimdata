@@ -55,6 +55,18 @@ Deno.serve(async (req) => {
     const customerId = await resolveCustomer(token);
     if (!customerId) return json({ error: "Invalid or expired link" }, 401);
 
+    // Every read below runs on the service-role client, which bypasses RLS — so the
+    // tenant has to be established here, from the customer the token belongs to.
+    // Without it, `company_settings` returns whichever tenant happens to sort first
+    // and a customer sees another pool company's name, phone and branding.
+    const { data: tenantRow } = await supabase
+      .from("customers")
+      .select("company_id")
+      .eq("id", customerId)
+      .single();
+    const companyId = tenantRow?.company_id ?? null;
+    if (!companyId) return json({ error: "Invalid or expired link" }, 401);
+
     // ── BOOTSTRAP — sidebar + company info ──
     if (action === "bootstrap") {
       const [{ data: customer }, { data: company }] = await Promise.all([
@@ -66,7 +78,7 @@ Deno.serve(async (req) => {
         supabase
           .from("company_settings")
           .select("company_name, phone, email, website, street1, street2, city, state, zip")
-          .limit(1)
+          .eq("company_id", companyId)
           .maybeSingle(),
       ]);
       return json({
@@ -151,7 +163,7 @@ Deno.serve(async (req) => {
       const { data: ccSettings1 } = await supabase
         .from("company_settings")
         .select("cc_surcharge_pct")
-        .eq("id", 1)
+        .eq("company_id", companyId)
         .maybeSingle();
       const CC_SURCHARGE_PCT = Number(ccSettings1?.cc_surcharge_pct ?? 3) / 100;
       const method = payment_method_type === "us_bank_account" ? "us_bank_account" : "card";
@@ -305,7 +317,7 @@ Deno.serve(async (req) => {
       const { data: ccSettings2 } = await supabase
         .from("company_settings")
         .select("cc_surcharge_pct")
-        .eq("id", 1)
+        .eq("company_id", companyId)
         .maybeSingle();
       const CC_SURCHARGE_PCT = Number(ccSettings2?.cc_surcharge_pct ?? 3) / 100;
       const method = payment_method_type === "us_bank_account" ? "us_bank_account" : "card";
