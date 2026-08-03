@@ -110,7 +110,6 @@ function CompanySettingsContent() {
   const handleSave = async () => {
     setSaving(true);
     const { error } = await supabase.from("company_settings").upsert({
-      id: 1,
       company_name: companyName,
       phone, email, website, street1, street2, city, state, zip, country,
       tax_name: taxName, tax_id: taxId, tax_rate: parseFloat(taxRate) || 0,
@@ -122,7 +121,7 @@ function CompanySettingsContent() {
       show_business_hours: showBusinessHours,
       business_hours: businessHours,
       updated_at: new Date().toISOString(),
-    } as any);
+    } as any, { onConflict: "company_id" });
     setSaving(false);
     if (error) {
       toast({ title: "Error saving settings", description: error.message, variant: "destructive" });

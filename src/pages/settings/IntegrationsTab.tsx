@@ -116,10 +116,9 @@ function GoogleAdsWebhookCard() {
   const handleSave = async () => {
     setSaving(true);
     const { error } = await supabase.from("company_settings").upsert({
-      id: 1,
       google_ads_webhook_url: webhookUrl || null,
       updated_at: new Date().toISOString(),
-    } as any);
+    } as any, { onConflict: "company_id" });
     setSaving(false);
     if (error) toast({ title: "Error", description: error.message, variant: "destructive" });
     else toast({ title: "Webhook saved", description: "Google Ads conversion webhook URL updated." });

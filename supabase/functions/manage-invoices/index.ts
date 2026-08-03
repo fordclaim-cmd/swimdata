@@ -1729,9 +1729,8 @@ serve(async (req) => {
       try {
         await supabase.from("invoice_payments").insert({
           invoice_id,
-          amount_cents: -amount_cents,
-          note: note || "Manual refund",
-          recorded_by: userId,
+          amount: -amount_cents / 100,
+          notes: note || "Manual refund",
         } as any);
       } catch (e) {
         console.warn("[manage-invoices] manual refund payment row insert skipped:", (e as Error).message);
