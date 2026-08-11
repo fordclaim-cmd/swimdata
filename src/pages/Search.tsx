@@ -8,6 +8,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useQuery } from "@tanstack/react-query";
 import { cn } from "@/lib/utils";
 import MobileHeader from "@/components/MobileHeader";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { useAuth } from "@/hooks/useAuth";
 
 type Category = "clients" | "requests" | "quotes" | "jobs" | "invoices" | "pools";
@@ -156,12 +157,21 @@ export default function Search() {
   const [activeSubFilter, setActiveSubFilter] = useState<string | null>(null);
   const navigate = useNavigate();
 
-  const { data: locations } = useQuery({
+  const {
+    data: locations,
+    isLoading: locationsLoading,
+    isError: locationsFailed,
+    error: locationsError,
+    refetch: refetchLocations,
+  } = useQuery({
     queryKey: ["search-locations", isTech ? user?.id : "all"],
     queryFn: async () => {
       let q = supabase.from("locations").select("id, name, address, active, customer_id, assigned_agent_id, customers(name), updated_at").order("updated_at", { ascending: false });
       if (isTech && user) q = q.eq("assigned_agent_id", user.id);
-      const { data } = await q;
+      // Errors have to surface here — the page can't tell "no matches" from
+      // "the request failed" if the query silently resolves to [].
+      const { data, error } = await q;
+      if (error) throw error;
       return data || [];
     },
   });
@@ -175,60 +185,134 @@ export default function Search() {
     [isTech, locations]
   );
 
-  const { data: customers } = useQuery({
+  const {
+    data: customers,
+    isLoading: customersLoading,
+    isError: customersFailed,
+    error: customersError,
+    refetch: refetchCustomers,
+  } = useQuery({
     queryKey: ["search-customers", isTech ? assignedCustomerIds : "all"],
     enabled: !isTech || !!assignedCustomerIds,
     queryFn: async () => {
       if (isTech) {
         if (!assignedCustomerIds || assignedCustomerIds.length === 0) return [];
-        const { data } = await supabase.from("customers").select("id, name, email, phone, business_name, status, address, city, updated_at, locations(address)").in("id", assignedCustomerIds).order("updated_at", { ascending: false });
+        const { data, error } = await supabase.from("customers").select("id, name, email, phone, business_name, status, address, city, updated_at, locations(address)").in("id", assignedCustomerIds).order("updated_at", { ascending: false });
+        if (error) throw error;
         return data || [];
       }
-      const { data } = await supabase.from("customers").select("id, name, email, phone, business_name, status, address, city, updated_at, locations(address)").order("updated_at", { ascending: false }).limit(5000);
+      const { data, error } = await supabase.from("customers").select("id, name, email, phone, business_name, status, address, city, updated_at, locations(address)").order("updated_at", { ascending: false }).limit(5000);
+      if (error) throw error;
       return data || [];
     },
   });
 
-  const { data: requests } = useQuery({
+  const {
+    data: requests,
+    isLoading: requestsLoading,
+    isError: requestsFailed,
+    error: requestsError,
+    refetch: refetchRequests,
+  } = useQuery({
     queryKey: ["search-requests", isTech ? assignedLocationIds : "all"],
     enabled: !isTech || !!assignedLocationIds,
     queryFn: async () => {
       if (isTech) {
         if (!assignedLocationIds || assignedLocationIds.length === 0) return [];
-        const { data } = await supabase.from("requests").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").in("property_id", assignedLocationIds).order("updated_at", { ascending: false });
+        const { data, error } = await supabase.from("requests").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").in("property_id", assignedLocationIds).order("updated_at", { ascending: false });
+        if (error) throw error;
         return data || [];
       }
-      const { data } = await supabase.from("requests").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").order("updated_at", { ascending: false });
+      const { data, error } = await supabase.from("requests").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").order("updated_at", { ascending: false });
+      if (error) throw error;
       return data || [];
     },
   });
 
-  const { data: quotes } = useQuery({
+  const {
+    data: quotes,
+    isLoading: quotesLoading,
+    isError: quotesFailed,
+    error: quotesError,
+    refetch: refetchQuotes,
+  } = useQuery({
     queryKey: ["search-quotes"],
     enabled: !isTech,
     queryFn: async () => {
-      const { data } = await supabase.from("quotes").select("id, subject, status, amount_total, updated_at, customers(name), locations(address)").order("updated_at", { ascending: false });
+      const { data, error } = await supabase.from("quotes").select("id, subject, status, amount_total, updated_at, customers(name), locations(address)").order("updated_at", { ascending: false });
+      if (error) throw error;
       return data || [];
     },
   });
 
-  const { data: jobs } = useQuery({
+  const {
+    data: jobs,
+    isLoading: jobsLoading,
+    isError: jobsFailed,
+    error: jobsError,
+    refetch: refetchJobs,
+  } = useQuery({
     queryKey: ["search-jobs"],
     enabled: !isTech,
     queryFn: async () => {
-      const { data } = await supabase.from("jobs").select("id, title, status, estimated_cost, scheduled_date, updated_at, customers(name), locations(address)").is("deleted_at", null).order("updated_at", { ascending: false });
+      const { data, error } = await supabase.from("jobs").select("id, title, status, estimated_cost, scheduled_date, updated_at, customers(name), locations(address)").is("deleted_at", null).order("updated_at", { ascending: false });
+      if (error) throw error;
       return data || [];
     },
   });
 
-  const { data: invoices } = useQuery({
+  const {
+    data: invoices,
+    isLoading: invoicesLoading,
+    isError: invoicesFailed,
+    error: invoicesError,
+    refetch: refetchInvoices,
+  } = useQuery({
     queryKey: ["search-invoices"],
     enabled: !isTech,
     queryFn: async () => {
-      const { data } = await supabase.from("invoices").select("id, invoice_number, status, amount_due, description, updated_at, customers(name), invoice_locations(locations(address))").neq("status", "void").order("updated_at", { ascending: false });
+      const { data, error } = await supabase.from("invoices").select("id, invoice_number, status, amount_due, description, updated_at, customers(name), invoice_locations(locations(address))").neq("status", "void").order("updated_at", { ascending: false });
+      if (error) throw error;
       return data || [];
     },
   });
+
+  // Every source that can feed the result list. Kept as one list so the page can
+  // tell "still fetching" from "fetched, and there genuinely is nothing".
+  type ResultSource = {
+    category: Category;
+    enabled: boolean;
+    data: unknown;
+    isLoading: boolean;
+    isError: boolean;
+    error: unknown;
+    refetch: () => void;
+  };
+
+  const sources: ResultSource[] = [
+    { category: "clients", enabled: true, data: customers, isLoading: customersLoading, isError: customersFailed, error: customersError, refetch: refetchCustomers },
+    { category: "pools", enabled: true, data: locations, isLoading: locationsLoading, isError: locationsFailed, error: locationsError, refetch: refetchLocations },
+    { category: "requests", enabled: true, data: requests, isLoading: requestsLoading, isError: requestsFailed, error: requestsError, refetch: refetchRequests },
+    { category: "quotes", enabled: !isTech, data: quotes, isLoading: quotesLoading, isError: quotesFailed, error: quotesError, refetch: refetchQuotes },
+    { category: "jobs", enabled: !isTech, data: jobs, isLoading: jobsLoading, isError: jobsFailed, error: jobsError, refetch: refetchJobs },
+    { category: "invoices", enabled: !isTech, data: invoices, isLoading: invoicesLoading, isError: invoicesFailed, error: invoicesError, refetch: refetchInvoices },
+  ];
+
+  // A tech's client and work-order scopes are derived from `locations`, so that
+  // query gates every category for them regardless of which pill is active.
+  const relevantSources = sources.filter(
+    (s) => s.enabled && (!activeCategory || s.category === activeCategory || (isTech && s.category === "pools"))
+  );
+
+  const failedSources = relevantSources.filter((s) => s.isError);
+  const failedLabel = failedSources.map((s) => categoryConfig[s.category].label.toLowerCase()).join(", ");
+  const retryFailed = () => failedSources.forEach((s) => s.refetch());
+
+  // `isLoading` is false for a query that is enabled but hasn't started its first
+  // fetch yet (customers/requests wait on `locations`), so also require data.
+  const sourcesPending =
+    failedSources.length === 0 &&
+    relevantSources.some((s) => s.isLoading || s.data === undefined);
 
   const formatDate = (dateStr?: string | null) => {
     if (!dateStr) return "";
@@ -452,9 +536,29 @@ export default function Search() {
 
       {/* Results list */}
       <div className="divide-y divide-border">
-        {results.length === 0 && (
-          <div className="px-4 py-12 text-center text-muted-foreground text-sm">No results found</div>
-        )}
+        {failedSources.length > 0 ? (
+          <QueryErrorState
+            variant="inline"
+            title={`Couldn't load ${failedLabel}`}
+            error={failedSources[0].error}
+            onRetry={retryFailed}
+          />
+        ) : sourcesPending ? (
+          <div className="flex items-center justify-center py-16">
+            <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+          </div>
+        ) : results.length === 0 ? (
+          <div className="px-4 py-12 text-center">
+            <p className="text-sm font-medium text-foreground">
+              {query.trim() || activeSubFilter ? "No results found" : "Nothing here yet"}
+            </p>
+            <p className="text-xs text-muted-foreground mt-1">
+              {query.trim() || activeSubFilter
+                ? "Try a different search term or filter."
+                : "Records show up here as soon as they're created."}
+            </p>
+          </div>
+        ) : null}
         {visibleItems.map((r) => {
           const cfg = categoryConfig[r.type];
           const Icon = cfg.icon;

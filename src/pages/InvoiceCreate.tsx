@@ -99,6 +99,9 @@ export default function InvoiceCreate() {
   const [discountType, setDiscountType] = useState<"percent" | "dollar">("dollar");
   const [discountValue, setDiscountValue] = useState(0);
   const [showDiscount, setShowDiscount] = useState(false);
+  // Percentage, e.g. 7.5 — carried over from a source quote's tax_rate.
+  const [taxRate, setTaxRate] = useState(0);
+  const [showTax, setShowTax] = useState(false);
   const [depositAmount, setDepositAmount] = useState(0);
   const [showDeposit, setShowDeposit] = useState(false);
 
@@ -124,6 +127,8 @@ export default function InvoiceCreate() {
       let items: LineItemInput[] = [];
       let depositPaidCents = 0;
       let quoteTotal = 0;
+      let quoteTaxRate = 0;
+      let quoteDiscountCents = 0;
 
       if ((job as any).quote_id) {
         // Fetch quote line items
@@ -133,17 +138,24 @@ export default function InvoiceCreate() {
           .eq("quote_id", (job as any).quote_id)
           .order("sort_order");
         if (qli && qli.length > 0) {
-          items = qli.map((li: any) => ({ description: li.description, detailDescription: "", quantity: li.quantity, unit_amount: li.unit_amount / 100 }));
+          items = qli
+            // Optional lines the customer declined are excluded from the quote's
+            // amount_total, so billing them here would overcharge.
+            .filter((li: any) => !String(li.description || "").startsWith("[OPTIONAL] "))
+            .map((li: any) => ({ description: li.description, detailDescription: "", quantity: li.quantity, unit_amount: li.unit_amount / 100 }));
         }
 
-        // Fetch quote to get total
+        // Fetch quote to get total, tax and discount
         const { data: quote } = await supabase
           .from("quotes")
-          .select("amount_total, deposit_mode, deposit_type, deposit_value")
+          .select("amount_total, deposit_mode, deposit_type, deposit_value, tax_rate, discount_amount")
           .eq("id", (job as any).quote_id)
           .single();
         if (quote) {
           quoteTotal = quote.amount_total;
+          quoteTaxRate = Number((quote as any).tax_rate) || 0;
+          // discount_amount is stored in CENTS on quotes.
+          quoteDiscountCents = Number((quote as any).discount_amount) || 0;
         }
 
         // Check for existing paid invoices linked to this job (deposits already collected)
@@ -173,18 +185,30 @@ export default function InvoiceCreate() {
       if (items.length === 0 && job.estimated_cost) {
         items = [{ description: job.title, detailDescription: "", quantity: 1, unit_amount: Number(job.estimated_cost) }];
       }
-      return { job, items, depositPaidCents, quoteTotal };
+      return { job, items, depositPaidCents, quoteTotal, quoteTaxRate, quoteDiscountCents };
     },
     enabled: !!jobId && canAccess,
   });
 
   useEffect(() => {
     if (jobData && !prepopulated) {
-      const { job, items, depositPaidCents } = jobData;
+      const { job, items, depositPaidCents, quoteTaxRate, quoteDiscountCents } = jobData;
       setSelectedCustomerId(job.customer_id || "");
       setSelectedLocationId(job.property_id || "");
       setSubject(`Invoice for Job #${job.job_number}`);
       setLinkedJobId(job.id);
+
+      // Carry the quote's discount and tax across — otherwise the invoice
+      // silently bills the pre-tax, pre-discount subtotal.
+      if (quoteDiscountCents > 0) {
+        setDiscountType("dollar");
+        setDiscountValue(quoteDiscountCents / 100);
+        setShowDiscount(true);
+      }
+      if (quoteTaxRate > 0) {
+        setTaxRate(quoteTaxRate);
+        setShowTax(true);
+      }
 
       if (depositPaidCents > 0 && items.length > 0) {
         // Add a credit line item for the deposit already paid
@@ -381,7 +405,17 @@ export default function InvoiceCreate() {
     return discountType === "percent" ? subtotal * (discountValue / 100) : discountValue;
   }, [subtotal, discountType, discountValue]);
 
-  const total = useMemo(() => Math.max(0, subtotal - discountDollars - depositAmount), [subtotal, discountDollars, depositAmount]);
+  // Tax applies to the discounted subtotal; the deposit is a payment credit, so
+  // it comes off after tax (same order as QuoteCreate).
+  const taxDollars = useMemo(
+    () => (taxRate > 0 ? Math.max(0, subtotal - discountDollars) * (taxRate / 100) : 0),
+    [subtotal, discountDollars, taxRate]
+  );
+
+  const total = useMemo(
+    () => Math.max(0, subtotal - discountDollars + taxDollars - depositAmount),
+    [subtotal, discountDollars, taxDollars, depositAmount]
+  );
 
   if (!canAccess) return <Navigate to="/" replace />;
 
@@ -448,6 +482,9 @@ export default function InvoiceCreate() {
     if (discountDollars > 0) {
       const label = discountType === "percent" ? `Discount (${discountValue}%)` : "Discount";
       finalItems.push({ description: label, detailDescription: "", quantity: 1, unit_amount: -discountDollars });
+    }
+    if (taxDollars > 0) {
+      finalItems.push({ description: `Tax (${taxRate}%)`, detailDescription: "", quantity: 1, unit_amount: taxDollars });
     }
     if (depositAmount > 0) {
       finalItems.push({ description: "Less: Deposit", detailDescription: "", quantity: 1, unit_amount: -depositAmount });
@@ -841,12 +878,9 @@ export default function InvoiceCreate() {
                   <SelectItem value="percent">%</SelectItem>
                 </SelectContent>
               </Select>
-              <Input
-                type="number"
-                min={0}
-                step="0.01"
-                value={discountValue || ""}
-                onChange={(e) => setDiscountValue(parseFloat(e.target.value) || 0)}
+              <MoneyInput
+                value={discountValue}
+                onValueChange={setDiscountValue}
                 className="h-8 w-20 text-sm text-right"
               />
               <button onClick={() => { setShowDiscount(false); setDiscountValue(0); }} className="text-muted-foreground hover:text-destructive">
@@ -864,16 +898,39 @@ export default function InvoiceCreate() {
           </div>
         )}
         <div className="flex justify-between text-[15px]">
+          <span className="text-foreground">Tax</span>
+          {showTax ? (
+            <div className="flex items-center gap-2">
+              <MoneyInput
+                value={taxRate}
+                onValueChange={setTaxRate}
+                max={100}
+                step="0.5"
+                className="h-8 w-20 text-sm text-right"
+              />
+              <span className="text-sm text-muted-foreground">%</span>
+              <button onClick={() => { setShowTax(false); setTaxRate(0); }} className="text-muted-foreground hover:text-destructive">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          ) : (
+            <button onClick={() => setShowTax(true)} className="text-primary font-semibold text-[15px]">Add</button>
+          )}
+        </div>
+        {showTax && taxDollars > 0 && (
+          <div className="flex justify-between text-[13px] text-muted-foreground pl-4">
+            <span />
+            <span>{formatDollars(taxDollars)}</span>
+          </div>
+        )}
+        <div className="flex justify-between text-[15px]">
           <span className="text-foreground">Deposit</span>
           {showDeposit ? (
             <div className="flex items-center gap-2">
               <span className="text-sm text-muted-foreground">$</span>
-              <Input
-                type="number"
-                min={0}
-                step="0.01"
-                value={depositAmount || ""}
-                onChange={(e) => setDepositAmount(parseFloat(e.target.value) || 0)}
+              <MoneyInput
+                value={depositAmount}
+                onValueChange={setDepositAmount}
                 className="h-8 w-24 text-sm text-right"
               />
               <button onClick={() => { setShowDeposit(false); setDepositAmount(0); }} className="text-muted-foreground hover:text-destructive">
@@ -1261,12 +1318,9 @@ export default function InvoiceCreate() {
                       <Label className="absolute left-3 top-1.5 text-[11px] font-semibold text-muted-foreground pointer-events-none z-10">
                         Unit price
                       </Label>
-                      <Input
-                        type="number"
-                        min={0}
-                        step="0.01"
-                        value={li.unit_amount || ""}
-                        onChange={(e) => updateLineItem(idx, "unit_amount", parseFloat(e.target.value) || 0)}
+                      <MoneyInput
+                        value={li.unit_amount}
+                        onValueChange={(val) => updateLineItem(idx, "unit_amount", val)}
                         placeholder="$0.00"
                         className="h-14 pt-6 pb-2 text-[15px]"
                       />
@@ -1348,12 +1402,9 @@ export default function InvoiceCreate() {
                           <SelectItem value="percent">%</SelectItem>
                         </SelectContent>
                       </Select>
-                      <Input
-                        type="number"
-                        min={0}
-                        step="0.01"
-                        value={discountValue || ""}
-                        onChange={(e) => setDiscountValue(parseFloat(e.target.value) || 0)}
+                      <MoneyInput
+                        value={discountValue}
+                        onValueChange={setDiscountValue}
                         className="h-7 w-20 text-sm text-right"
                       />
                       <button onClick={() => { setShowDiscount(false); setDiscountValue(0); }} className="text-muted-foreground hover:text-destructive">
@@ -1370,6 +1421,32 @@ export default function InvoiceCreate() {
                     <span>-{formatDollars(discountDollars)}</span>
                   </div>
                 )}
+                <div className="flex justify-between text-sm">
+                  <span className="text-muted-foreground">Tax</span>
+                  {showTax ? (
+                    <div className="flex items-center gap-2">
+                      <MoneyInput
+                        value={taxRate}
+                        onValueChange={setTaxRate}
+                        max={100}
+                        step="0.5"
+                        className="h-7 w-20 text-sm text-right"
+                      />
+                      <span className="text-xs text-muted-foreground">%</span>
+                      <button onClick={() => { setShowTax(false); setTaxRate(0); }} className="text-muted-foreground hover:text-destructive">
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <button onClick={() => setShowTax(true)} className="text-primary font-medium">Add Tax</button>
+                  )}
+                </div>
+                {showTax && taxDollars > 0 && (
+                  <div className="flex justify-between text-xs text-muted-foreground">
+                    <span />
+                    <span>{formatDollars(taxDollars)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between text-sm pt-2 border-t border-border">
                   <span className="font-bold text-foreground">Total</span>
                   <span className="font-bold text-foreground">{formatDollars(total)}</span>
@@ -1379,12 +1456,9 @@ export default function InvoiceCreate() {
                   {showDeposit ? (
                     <div className="flex items-center gap-2">
                       <span className="text-xs text-muted-foreground">$</span>
-                      <Input
-                        type="number"
-                        min={0}
-                        step="0.01"
-                        value={depositAmount || ""}
-                        onChange={(e) => setDepositAmount(parseFloat(e.target.value) || 0)}
+                      <MoneyInput
+                        value={depositAmount}
+                        onValueChange={setDepositAmount}
                         className="h-7 w-24 text-sm text-right"
                       />
                       <button onClick={() => { setShowDeposit(false); setDepositAmount(0); }} className="text-muted-foreground hover:text-destructive">
@@ -1646,5 +1720,55 @@ export default function InvoiceCreate() {
         }}
       />
     </>
+  );
+}
+
+/* ─── Money Input ─── */
+// Keeps the user's raw keystrokes in local state while they type. Parsing on
+// every change (the old `parseFloat(e.target.value) || 0` pattern) throws away
+// in-progress entries: "0" collapses to an empty field and the decimal point in
+// "12.50" is swallowed. The parent still receives a parsed number on each
+// keystroke so totals stay live; the text is only normalized on blur.
+function MoneyInput({
+  value, onValueChange, className, placeholder, min = 0, max, step = "0.01",
+}: {
+  value: number;
+  onValueChange: (val: number) => void;
+  className?: string;
+  placeholder?: string;
+  min?: number;
+  max?: number;
+  step?: number | string;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const pushedRef = useRef(value);
+
+  // The parent can replace the value out from under us (picking a catalog
+  // product, prefilling from a job) — drop the draft so the new number shows.
+  useEffect(() => {
+    if (value !== pushedRef.current) {
+      pushedRef.current = value;
+      setDraft(null);
+    }
+  }, [value]);
+
+  return (
+    <Input
+      type="number"
+      inputMode="decimal"
+      min={min}
+      max={max}
+      step={step}
+      value={draft ?? (value === 0 ? "" : String(value))}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        const parsed = parseFloat(e.target.value);
+        pushedRef.current = Number.isFinite(parsed) ? parsed : 0;
+        onValueChange(pushedRef.current);
+      }}
+      onBlur={() => setDraft(null)}
+      className={className}
+      placeholder={placeholder}
+    />
   );
 }

@@ -11,28 +11,13 @@ import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-
-const DAYS_MAP: Record<string, number> = {
-  sunday: 0, sun: 0,
-  monday: 1, mon: 1,
-  tuesday: 2, tue: 2, tues: 2,
-  wednesday: 3, wed: 3,
-  thursday: 4, thu: 4, thurs: 4,
-  friday: 5, fri: 5,
-  saturday: 6, sat: 6,
-};
-
-const FREQUENCY_MAP: Record<string, string> = {
-  weekly: "weekly_maintenance",
-  "bi-weekly": "biweekly_maintenance",
-  biweekly: "biweekly_maintenance",
-  "bi weekly": "biweekly_maintenance",
-  "tri-weekly": "triweekly_maintenance",
-  triweekly: "triweekly_maintenance",
-  "tri weekly": "triweekly_maintenance",
-};
+// One RFC-4180 parser for both importers — see AdminImportExport for why splitting on newlines is wrong.
+import { parseCSV, resolveDay, resolveFrequency, type CsvRowError } from "@/components/admin/AdminImportExport";
 
 type EntityType = "customers" | "locations" | "routes";
+
+/** `line` is the line number in the uploaded file, not the row index — records can span lines. */
+type RowIssue = { line: number; status: "error" | "warning"; reason: string; record?: string };
 
 type FieldDef = { key: string; label: string; required?: boolean; match?: RegExp[] };
 
@@ -90,39 +75,6 @@ const REQUIRED_KEYS: Record<EntityType, string[]> = {
   routes: ["tech_email", "service_day", "customer_name", "address"],
 };
 
-function parseCSV(text: string): { headers: string[]; rows: string[][] } {
-  const lines = text.split(/\r?\n/).filter((l) => l.trim());
-  if (lines.length === 0) return { headers: [], rows: [] };
-
-  const parseLine = (line: string) => {
-    const result: string[] = [];
-    let current = "";
-    let inQuotes = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (ch === '"') {
-        if (inQuotes && line[i + 1] === '"') {
-          current += '"';
-          i++;
-        } else {
-          inQuotes = !inQuotes;
-        }
-      } else if (ch === "," && !inQuotes) {
-        result.push(current.trim());
-        current = "";
-      } else {
-        current += ch;
-      }
-    }
-    result.push(current.trim());
-    return result;
-  };
-
-  const headers = parseLine(lines[0]);
-  const rows = lines.slice(1).map(parseLine);
-  return { headers, rows };
-}
-
 function autoMap(entity: EntityType, headers: string[]): Record<string, string> {
   const mapping: Record<string, string> = {};
   const lower = headers.map((h) => h.toLowerCase().replace(/[^a-z0-9]/g, ""));
@@ -150,22 +102,35 @@ export default function ImportData() {
   const [step, setStep] = useState<"upload" | "map" | "preview" | "importing" | "done">("upload");
   const [headers, setHeaders] = useState<string[]>([]);
   const [rows, setRows] = useState<string[][]>([]);
+  const [rowLines, setRowLines] = useState<number[]>([]);
+  const [parseErrors, setParseErrors] = useState<CsvRowError[]>([]);
   const [mapping, setMapping] = useState<Record<string, string>>({});
   const [importResult, setImportResult] = useState({ created: 0, updated: 0, errors: 0, skipped: 0 });
+  // Every row we refused to import (or imported with a guessed default), with its CSV line number.
+  const [rowIssues, setRowIssues] = useState<RowIssue[]>([]);
 
   const handleFile = useCallback((file: File) => {
     const reader = new FileReader();
     reader.onload = (e) => {
       const text = e.target?.result as string;
-      const { headers: h, rows: r } = parseCSV(text);
+      const { headers: h, rows: r, rowLines: lines, rowErrors } = parseCSV(text);
       if (h.length === 0) {
         toast({ title: "Invalid file", description: "No data found in the CSV.", variant: "destructive" });
         return;
       }
       setHeaders(h);
-      setRows(r.filter((row) => row.some((cell) => cell.trim())));
+      setRows(r);
+      setRowLines(lines);
+      setParseErrors(rowErrors);
       setMapping(autoMap(entityType, h));
       setStep("map");
+      if (rowErrors.length) {
+        toast({
+          title: `${rowErrors.length} malformed row${rowErrors.length === 1 ? "" : "s"} skipped`,
+          description: `Line ${rowErrors[0].line}: ${rowErrors[0].message}`,
+          variant: "destructive",
+        });
+      }
     };
     reader.readAsText(file);
   }, [toast, entityType]);
@@ -191,6 +156,11 @@ export default function ImportData() {
       return idx >= 0 ? (row[idx] || "").trim() : "";
     };
     let created = 0, updated = 0, errors = 0, skipped = 0;
+    const issues: RowIssue[] = [];
+    const addIssue = (i: RowIssue) => issues.push(i);
+    const lineOf = (i: number) => rowLines[i] ?? i + 2;
+    // Rows the parser rejected never reach the loops below — count and report them too.
+    parseErrors.forEach((e) => { errors++; addIssue({ line: e.line, status: "error", reason: e.message }); });
 
     try {
       if (entityType === "customers") {
@@ -201,11 +171,13 @@ export default function ImportData() {
           if (c.email) byEmail.set(c.email.toLowerCase().trim(), c.id);
           if (c.name) byName.set(c.name.toLowerCase().trim(), c.id);
         });
-        for (const row of rows) {
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i];
+          const line = lineOf(i);
+          const name = getValue(row, "name");
           try {
-            const name = getValue(row, "name");
             const email = getValue(row, "email").toLowerCase();
-            if (!name) { errors++; continue; }
+            if (!name) { errors++; addIssue({ line, status: "error", reason: "Missing Customer Name" }); continue; }
             const dupId = (email && byEmail.get(email)) || byName.get(name.toLowerCase());
             if (dupId) { skipped++; continue; }
             const { data: ins, error } = await supabase.from("customers").insert({
@@ -223,8 +195,10 @@ export default function ImportData() {
             created++;
             if (email) byEmail.set(email, ins.id);
             byName.set(name.toLowerCase(), ins.id);
-          } catch (err) {
-            console.error("Customer row error:", err); errors++;
+          } catch (err: any) {
+            console.error("Customer row error:", err);
+            errors++;
+            addIssue({ line, status: "error", reason: err?.message || String(err), record: name });
           }
         }
       } else if (entityType === "locations") {
@@ -239,20 +213,45 @@ export default function ImportData() {
         const existingKey = new Set(
           (existingLocs || []).map((l: any) => `${l.customer_id}|${(l.address || "").toLowerCase().trim()}`)
         );
-        for (const row of rows) {
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i];
+          const line = lineOf(i);
+          const address = getValue(row, "address");
           try {
-            const address = getValue(row, "address");
-            if (!address) { errors++; continue; }
+            if (!address) { errors++; addIssue({ line, status: "error", reason: "Missing Service Address" }); continue; }
             const email = getValue(row, "customer_email").toLowerCase();
             const cname = getValue(row, "customer_name");
             const customerId = (email && byEmail.get(email)) || (cname && byName.get(cname.toLowerCase()));
-            if (!customerId) { errors++; continue; }
+            if (!customerId) {
+              errors++;
+              addIssue({ line, status: "error", reason: `No customer matches "${email || cname || "(blank)"}" — import that customer first.`, record: address });
+              continue;
+            }
+
+            const dayRaw = getValue(row, "service_day");
+            const resolvedDay = resolveDay(dayRaw);
+            if (dayRaw && resolvedDay === null) {
+              errors++;
+              addIssue({ line, status: "error", reason: `Unrecognised Service Day: "${dayRaw}". Use a weekday name such as Monday or Tue.`, record: address });
+              continue;
+            }
+            const dayOfWeek = resolvedDay ?? 1;
+
+            const freqRaw = getValue(row, "frequency");
+            const resolvedFreq = resolveFrequency(freqRaw);
+            if (freqRaw && resolvedFreq === null) {
+              errors++;
+              addIssue({ line, status: "error", reason: `Unrecognised Visit Frequency: "${freqRaw}". Use Weekly, Bi-Weekly or Tri-Weekly.`, record: address });
+              continue;
+            }
+            const visitFrequency = resolvedFreq ?? "weekly_maintenance";
+
             const key = `${customerId}|${address.toLowerCase().trim()}`;
             if (existingKey.has(key)) { skipped++; continue; }
-            const dayStr = getValue(row, "service_day").toLowerCase();
-            const dayOfWeek = DAYS_MAP[dayStr] ?? 1;
-            const freqStr = getValue(row, "frequency").toLowerCase().replace(/[^a-z ]/g, "");
-            const visitFrequency = FREQUENCY_MAP[freqStr] || "weekly_maintenance";
+
+            if (resolvedDay === null) addIssue({ line, status: "warning", reason: "No Service Day in this row — imported as Monday.", record: address });
+            if (resolvedFreq === null) addIssue({ line, status: "warning", reason: "No Visit Frequency in this row — imported as Weekly.", record: address });
+
             const costStr = getValue(row, "service_cost").replace(/[^0-9.]/g, "");
             const { error: locError } = await supabase.from("locations").insert({
               customer_id: customerId,
@@ -278,8 +277,10 @@ export default function ImportData() {
             if (locError) throw locError;
             created++;
             existingKey.add(key);
-          } catch (err) {
-            console.error("Location row error:", err); errors++;
+          } catch (err: any) {
+            console.error("Location row error:", err);
+            errors++;
+            addIssue({ line, status: "error", reason: err?.message || String(err), record: address });
           }
         }
       } else {
@@ -302,20 +303,34 @@ export default function ImportData() {
         (existingLocs || []).forEach((l: any) => {
           locByKey.set(`${l.customer_id}|${(l.address || "").toLowerCase().trim()}`, l.id);
         });
-        for (const row of rows) {
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i];
+          const line = lineOf(i);
+          const address = getValue(row, "address").trim();
           try {
             const techEmail = getValue(row, "tech_email").toLowerCase();
             const techUser = getValue(row, "tech_username").toLowerCase();
             const agentId = (techEmail && byUserEmail.get(techEmail)) || (techUser && byUserName.get(techUser));
-            if (!agentId) { console.error("Route row: no tech match for", techEmail || techUser); errors++; continue; }
+            if (!agentId) {
+              errors++;
+              addIssue({ line, status: "error", reason: `Technician not found: "${techEmail || techUser || "(blank)"}"`, record: address });
+              continue;
+            }
 
-            const dayStr = getValue(row, "service_day").toLowerCase().trim();
-            const dayOfWeek = DAYS_MAP[dayStr];
-            if (dayOfWeek === undefined) { console.error("Route row: bad day", dayStr); errors++; continue; }
+            const dayRaw = getValue(row, "service_day");
+            const dayOfWeek = resolveDay(dayRaw);
+            if (dayOfWeek === null) {
+              errors++;
+              addIssue({ line, status: "error", reason: `Invalid Day of Week: "${dayRaw || "(blank)"}"`, record: address });
+              continue;
+            }
 
             const cname = getValue(row, "customer_name").trim();
-            const address = getValue(row, "address").trim();
-            if (!cname || !address) { errors++; continue; }
+            if (!cname || !address) {
+              errors++;
+              addIssue({ line, status: "error", reason: `Missing ${!cname ? "Customer Name" : "Service Address"}`, record: address || cname });
+              continue;
+            }
 
             // Find or create customer
             let customerId = custByName.get(cname.toLowerCase());
@@ -330,13 +345,21 @@ export default function ImportData() {
               custByName.set(cname.toLowerCase(), customerId);
             }
 
-            const freqStr = getValue(row, "frequency").toLowerCase().replace(/[^a-z _]/g, "").trim();
-            const visitFrequency =
-              FREQUENCY_MAP[freqStr] ||
-              (freqStr.includes("biweek") ? "biweekly_maintenance" :
-               freqStr.includes("triweek") ? "triweekly_maintenance" :
-               freqStr.includes("weekly") || freqStr.includes("maintenance") ? "weekly_maintenance" :
-               "weekly_maintenance");
+            // Route CSVs carry a free-text "Service Type" column, so an unrecognised value still
+            // imports as weekly — but it is reported instead of being silently guessed.
+            const freqRaw = getValue(row, "frequency");
+            const resolvedFreq = resolveFrequency(freqRaw);
+            const visitFrequency = resolvedFreq ?? "weekly_maintenance";
+            if (resolvedFreq === null) {
+              addIssue({
+                line,
+                status: "warning",
+                reason: freqRaw
+                  ? `Unrecognised frequency "${freqRaw}" — imported as Weekly.`
+                  : "No frequency in this row — imported as Weekly.",
+                record: address,
+              });
+            }
 
             const key = `${customerId}|${address.toLowerCase()}`;
             const existingLocId = locByKey.get(key);
@@ -370,17 +393,21 @@ export default function ImportData() {
               locByKey.set(key, locIns.id);
               created++;
             }
-          } catch (err) {
-            console.error("Route row error:", err); errors++;
+          } catch (err: any) {
+            console.error("Route row error:", err);
+            errors++;
+            addIssue({ line, status: "error", reason: err?.message || String(err), record: address });
           }
         }
       }
     } catch (err: any) {
       console.error("Import failed:", err);
       toast({ title: "Import failed", description: err.message || "Unknown error", variant: "destructive" });
+      addIssue({ line: 0, status: "error", reason: `Import stopped: ${err.message || "Unknown error"}` });
     }
 
     setImportResult({ created, updated, errors, skipped });
+    setRowIssues(issues.sort((a, b) => a.line - b.line));
     setStep("done");
   };
 
@@ -394,7 +421,7 @@ export default function ImportData() {
   };
 
   const resetImport = () => {
-    setStep("upload"); setRows([]); setHeaders([]); setMapping({});
+    setStep("upload"); setRows([]); setRowLines([]); setParseErrors([]); setHeaders([]); setMapping({}); setRowIssues([]);
   };
 
   const downloadCSV = (filename: string, headers: string[], rows: string[][]) => {
@@ -565,6 +592,28 @@ export default function ImportData() {
           </Card>
         )}
 
+        {/* Rows the parser could not read — surfaced before the user commits to importing */}
+        {(step === "map" || step === "preview") && parseErrors.length > 0 && (
+          <Card className="border-destructive/40 bg-destructive/5">
+            <CardHeader className="pb-2">
+              <CardTitle className="text-base flex items-center gap-2 text-destructive">
+                <AlertCircle className="h-4 w-4" />
+                {parseErrors.length} row{parseErrors.length === 1 ? "" : "s"} could not be read
+              </CardTitle>
+              <CardDescription>These rows will not be imported. Fix them in your CSV and upload again.</CardDescription>
+            </CardHeader>
+            <CardContent>
+              <ScrollArea className="max-h-40">
+                <ul className="text-xs text-muted-foreground space-y-1 pr-3">
+                  {parseErrors.map((e, i) => (
+                    <li key={i}><span className="font-medium text-foreground">Line {e.line}:</span> {e.message}</li>
+                  ))}
+                </ul>
+              </ScrollArea>
+            </CardContent>
+          </Card>
+        )}
+
         {/* Step 2: Map Fields */}
         {step === "map" && (
           <Card>
@@ -679,6 +728,11 @@ export default function ImportData() {
                       {importResult.skipped} duplicates skipped
                     </Badge>
                   )}
+                  {rowIssues.some((i) => i.status === "warning") && (
+                    <Badge variant="outline" className="flex items-center gap-1">
+                      {rowIssues.filter((i) => i.status === "warning").length} warnings
+                    </Badge>
+                  )}
                   {importResult.errors > 0 && (
                     <Badge variant="destructive" className="flex items-center gap-1">
                       <AlertCircle className="h-3 w-3" /> {importResult.errors} errors
@@ -686,6 +740,57 @@ export default function ImportData() {
                   )}
                 </div>
               </div>
+
+              {rowIssues.length > 0 && (
+                <div className="text-left space-y-2 pt-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <p className="text-sm font-semibold">
+                      Rows that need attention — “Line” is the line number in your CSV
+                    </p>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-8 gap-1"
+                      onClick={() =>
+                        downloadCSV(
+                          "import_issues.csv",
+                          ["CSV Line", "Status", "Record", "Reason"],
+                          rowIssues.map((i) => [i.line ? String(i.line) : "", i.status, i.record || "", i.reason])
+                        )
+                      }
+                    >
+                      <Download className="h-3 w-3" /> Download Report
+                    </Button>
+                  </div>
+                  <ScrollArea className="h-64 border rounded-md">
+                    <Table>
+                      <TableHeader className="sticky top-0 bg-background z-10">
+                        <TableRow>
+                          <TableHead className="text-xs w-16">Line</TableHead>
+                          <TableHead className="text-xs w-24">Status</TableHead>
+                          <TableHead className="text-xs">Record</TableHead>
+                          <TableHead className="text-xs">Reason</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {rowIssues.map((issue, i) => (
+                          <TableRow key={i}>
+                            <TableCell className="text-xs">{issue.line || "—"}</TableCell>
+                            <TableCell className="text-xs">
+                              <Badge variant={issue.status === "error" ? "destructive" : "outline"} className="text-[10px]">
+                                {issue.status}
+                              </Badge>
+                            </TableCell>
+                            <TableCell className="text-xs">{issue.record || "—"}</TableCell>
+                            <TableCell className="text-xs">{issue.reason}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </ScrollArea>
+                </div>
+              )}
+
               <div className="flex gap-2 justify-center pt-2">
                 <Button variant="outline" onClick={resetImport}>
                   Import More

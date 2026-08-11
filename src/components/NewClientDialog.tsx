@@ -5,7 +5,6 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useToast } from "@/hooks/use-toast";
-import { useAuth } from "@/hooks/useAuth";
 import { supabase } from "@/integrations/supabase/client";
 import { logActivity } from "@/lib/activity-log";
 import { X, Loader2 } from "lucide-react";
@@ -28,7 +27,6 @@ const formatPhone = (val: string) => {
 
 export default function NewClientDialog({ open, onOpenChange, onCreated }: Props) {
   const { toast } = useToast();
-  const { user } = useAuth();
   const [saving, setSaving] = useState(false);
   const [showAll, setShowAll] = useState(false);
 
@@ -94,9 +92,10 @@ export default function NewClientDialog({ open, onOpenChange, onCreated }: Props
     if (street1.trim() && city.trim() && stateVal.trim() && zip.trim()) {
       const addr = [street1.trim(), street2.trim()].filter(Boolean).join(", ");
       await supabase.from("locations").insert({
+        // No assigned_agent_id: the pool is unassigned until someone routes it,
+        // and no name: the street address identifies it until a nickname is set.
         customer_id: data.id,
-        assigned_agent_id: user?.id || null,
-        name: addr,
+        name: "",
         address: addr,
         city: city.trim(),
         state: normalizeState(stateVal) || stateVal.trim(),

@@ -18,6 +18,7 @@ import { useToast } from "@/hooks/use-toast";
 import MobileHeader from "@/components/MobileHeader";
 import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { Navigate, useNavigate } from "react-router-dom";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
@@ -85,7 +86,13 @@ export default function Invoices() {
     return d.toISOString();
   }, []);
 
-  const { data: invoices = [], isLoading } = useQuery({
+  const {
+    data: invoices = [],
+    isLoading,
+    isError: invoicesFailed,
+    error: invoicesError,
+    refetch: refetchInvoices,
+  } = useQuery({
     queryKey: ["invoices"],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -100,7 +107,13 @@ export default function Invoices() {
     staleTime: 60 * 1000,
   });
 
-  const { data: recurringConfigs = [], isLoading: recurringLoading } = useQuery({
+  const {
+    data: recurringConfigs = [],
+    isLoading: recurringLoading,
+    isError: recurringFailed,
+    error: recurringError,
+    refetch: refetchRecurring,
+  } = useQuery({
     queryKey: ["recurring-invoice-configs"],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -140,33 +153,54 @@ export default function Invoices() {
     return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1)).toISOString();
   }, []);
 
-  const { data: monthlyLocations = [], isLoading: monthlyLoading } = useQuery({
+  const {
+    data: monthlyLocations = [],
+    isLoading: monthlyLoading,
+    isError: monthlyFailed,
+    error: monthlyError,
+    refetch: refetchMonthly,
+  } = useQuery({
     queryKey: ["uninvoiced-monthly-locations"],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("locations")
         .select("id, name, address, customer_id, service_cost, customers(name, email)")
         .eq("active", true)
         .eq("monthly_service_client", true);
+      if (error) throw error;
       return data || [];
     },
     enabled: canAccess && activeTab === "uninvoiced",
   });
 
-  const { data: activeSubscriptions = [], isLoading: subsLoading } = useQuery({
+  const {
+    data: activeSubscriptions = [],
+    isLoading: subsLoading,
+    isError: subsFailed,
+    error: subsError,
+    refetch: refetchSubs,
+  } = useQuery({
     queryKey: ["uninvoiced-subscriptions"],
     queryFn: async () => {
-      const { data } = await supabase.from("customer_subscriptions").select("customer_id, property_id").eq("status", "active");
+      const { data, error } = await supabase.from("customer_subscriptions").select("customer_id, property_id").eq("status", "active");
+      if (error) throw error;
       return data || [];
     },
     enabled: canAccess && activeTab === "uninvoiced",
     staleTime: 5 * 60 * 1000,
   });
 
-  const { data: autopayMethods = [], isLoading: autopayLoading } = useQuery({
+  const {
+    data: autopayMethods = [],
+    isLoading: autopayLoading,
+    isError: autopayFailed,
+    error: autopayError,
+    refetch: refetchAutopay,
+  } = useQuery({
     queryKey: ["uninvoiced-autopay"],
     queryFn: async () => {
-      const { data } = await supabase.from("customer_payment_methods").select("customer_id").eq("autopay_enabled", true);
+      const { data, error } = await supabase.from("customer_payment_methods").select("customer_id").eq("autopay_enabled", true);
+      if (error) throw error;
       return data || [];
     },
     enabled: canAccess && activeTab === "uninvoiced",
@@ -192,6 +226,11 @@ export default function Invoices() {
 
   const uninvoicedValue = useMemo(() => uninvoicedList.reduce((s: number, l: any) => s + (Number(l.service_cost) || 0), 0), [uninvoicedList]);
   const uninvoicedLoading = monthlyLoading || subsLoading || autopayLoading;
+  // The uninvoiced list is an intersection of three queries — if any one broke
+  // the number shown would be wrong, so treat a single failure as a page failure.
+  const uninvoicedFailed = monthlyFailed || subsFailed || autopayFailed;
+  const uninvoicedError = monthlyError || subsError || autopayError;
+  const retryUninvoiced = () => { refetchMonthly(); refetchSubs(); refetchAutopay(); };
 
   // --- Summary stats (void invoices excluded from all metrics) ---
   const stats = useMemo(() => {
@@ -290,6 +329,10 @@ export default function Invoices() {
   }, [invoices, statusFilter, searchQuery, sortField, sortDir, dateRange, customFrom, customTo, todayIso]);
 
   const { visibleItems: visibleInvoices, hasMore: invoicesHasMore, sentinelRef: invoicesSentinel } = useInfiniteScroll(filteredInvoices);
+
+  // Distinguishes "your filters hid everything" from "nothing has been invoiced yet".
+  const hasInvoiceFilters =
+    searchQuery.trim() !== "" || statusFilter !== "all" || dateRange !== "all";
 
   if (!canAccess) return <Navigate to="/" replace />;
 
@@ -522,7 +565,13 @@ export default function Invoices() {
           </button>
         </div>
 
-        {activeTab === "uninvoiced" ? (
+        {activeTab === "uninvoiced" && uninvoicedFailed ? (
+          <QueryErrorState
+            title="Couldn't load uninvoiced pools"
+            error={uninvoicedError}
+            onRetry={retryUninvoiced}
+          />
+        ) : activeTab === "uninvoiced" ? (
           <div className="space-y-4">
             {/* Summary */}
             <Card className="border-border">
@@ -642,6 +691,12 @@ export default function Invoices() {
             {/* Recurring List */}
             {recurringLoading ? (
               <div className="flex justify-center py-12"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div>
+            ) : recurringFailed ? (
+              <QueryErrorState
+                title="Couldn't load recurring invoices"
+                error={recurringError}
+                onRetry={refetchRecurring}
+              />
             ) : recurringConfigs.length === 0 ? (
               <div className="text-center py-12">
                 <RefreshCw className="h-10 w-10 text-muted-foreground/30 mx-auto mb-3" />
@@ -888,13 +943,28 @@ export default function Invoices() {
         {/* Invoice Table */}
         {isLoading ? (
           <div className="flex justify-center py-12"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div>
+        ) : invoicesFailed ? (
+          <QueryErrorState
+            title="Couldn't load invoices"
+            error={invoicesError}
+            onRetry={refetchInvoices}
+          />
         ) : filteredInvoices.length === 0 ? (
           <div className="text-center py-12">
             <FileText className="h-10 w-10 text-muted-foreground/30 mx-auto mb-3" />
-            <p className="text-sm text-muted-foreground">No invoices found</p>
-            <Button size="sm" variant="outline" onClick={() => navigate("/invoices/new")} className="mt-3 gap-1.5">
-              <Plus className="h-4 w-4" /> Create Invoice
-            </Button>
+            <p className="text-sm font-medium text-foreground">
+              {hasInvoiceFilters ? "No invoices match your filters" : "No invoices yet"}
+            </p>
+            <p className="text-xs text-muted-foreground mt-1">
+              {hasInvoiceFilters
+                ? "Try a different status, date range, or search term."
+                : "Invoices you create in the last 6 months show up here."}
+            </p>
+            {!hasInvoiceFilters && canCreateInvoice && (
+              <Button size="sm" variant="outline" onClick={() => navigate("/invoices/new")} className="mt-3 gap-1.5">
+                <Plus className="h-4 w-4" /> Create Invoice
+              </Button>
+            )}
           </div>
         ) : (
           <>

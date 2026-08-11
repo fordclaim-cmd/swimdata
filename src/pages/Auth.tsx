@@ -8,6 +8,8 @@ import { Preferences } from "@capacitor/preferences";
 import { DEFAULT_COMPANY_NAME as COMPANY_NAME, APP_ORIGIN } from "@/lib/company";
 
 const REMEMBER_ME_KEY = "auth_remember_email";
+// Same wording whether the username is unknown or the password is wrong — never confirm an account exists.
+const INVALID_LOGIN_MESSAGE = "Incorrect email/username or password.";
 
 export default function Auth() {
   const [identifier, setIdentifier] = useState("");
@@ -52,6 +54,22 @@ export default function Auth() {
     ]);
   }
 
+  // Techs sign in with the username shown on their Profile page; only the edge function
+  // (service role) can map it to an email. Returns "" when it can't be resolved.
+  async function resolveToEmail(value: string): Promise<string> {
+    if (value.includes("@")) return value;
+    const { data, error } = await withTimeout(
+      supabase.functions.invoke("resolve-username", { body: { username: value } }),
+      10000,
+      "Lookup"
+    );
+    if (data?.email) return data.email;
+    // A 4xx means "no such username"; anything else is a transport failure and must not be
+    // reported as a bad login.
+    if (error && error.name !== "FunctionsHttpError") throw error;
+    return "";
+  }
+
   async function handleGoogleSignIn() {
     setGoogleLoading(true);
     try {
@@ -83,10 +101,11 @@ export default function Auth() {
     e.preventDefault();
     setLoading(true);
 
-    let loginEmail = identifier.trim();
+    const typed = identifier.trim();
     try {
-      if (!loginEmail.includes("@")) {
-        toast({ title: "Invalid login", description: "Enter your email address.", variant: "destructive" });
+      const loginEmail = await resolveToEmail(typed);
+      if (!loginEmail) {
+        toast({ title: "Sign-in failed", description: INVALID_LOGIN_MESSAGE, variant: "destructive" });
         setLoading(false);
         return;
       }
@@ -97,9 +116,16 @@ export default function Auth() {
         "Sign in"
       );
       if (error) {
-        toast({ title: "Error", description: error.message, variant: "destructive" });
+        // Collapse credential errors into one message; still surface rate limits / unconfirmed email as-is.
+        const isCredentialError = error.status === 400 || /invalid login/i.test(error.message);
+        toast({
+          title: "Sign-in failed",
+          description: isCredentialError ? INVALID_LOGIN_MESSAGE : error.message,
+          variant: "destructive",
+        });
       } else if (rememberMe) {
-        await Preferences.set({ key: REMEMBER_ME_KEY, value: loginEmail });
+        // Remember what they typed, not the resolved email — a tech expects their username back.
+        await Preferences.set({ key: REMEMBER_ME_KEY, value: typed });
       } else {
         await Preferences.remove({ key: REMEMBER_ME_KEY });
       }
@@ -112,23 +138,22 @@ export default function Auth() {
 
   async function handleForgotSubmit(e: React.FormEvent) {
     e.preventDefault();
-    let email = forgotEmail.trim();
-    if (!email) return;
+    const typed = forgotEmail.trim();
+    if (!typed) return;
     setForgotLoading(true);
     try {
-      if (!email.includes("@")) {
-        toast({ title: "Enter your email", description: "Please enter the email address on your account.", variant: "destructive" });
-        setForgotLoading(false);
-        return;
+      const email = await resolveToEmail(typed);
+      // An unresolved username gets the same confirmation as a real one — no enumeration.
+      if (email) {
+        const { error } = await withTimeout(
+          supabase.auth.resetPasswordForEmail(email, {
+            redirectTo: `${window.location.origin}/reset-password`,
+          }),
+          15000,
+          "Send reset email"
+        );
+        if (error) throw error;
       }
-      const { error } = await withTimeout(
-        supabase.auth.resetPasswordForEmail(email, {
-          redirectTo: `${window.location.origin}/reset-password`,
-        }),
-        15000,
-        "Send reset email"
-      );
-      if (error) throw error;
       toast({ title: "Check your inbox", description: "If an account exists, a reset link has been sent." });
       setForgotOpen(false);
       setForgotEmail("");
@@ -173,12 +198,11 @@ export default function Auth() {
         <div className="glass-panel rounded-2xl p-6">
         <form onSubmit={handleSubmit} className="space-y-4" method="post" action="#">
           <input
-            type="email"
-            inputMode="email"
+            type="text"
             name="username"
             id="username"
             autoComplete="username"
-            placeholder="Email address"
+            placeholder="Email or username"
             value={identifier}
             onChange={(e) => setIdentifier(e.target.value)}
             required
@@ -261,14 +285,13 @@ export default function Auth() {
           <div className="glass-panel w-full max-w-sm rounded-2xl p-6" onClick={(e) => e.stopPropagation()}>
             <h2 className="text-lg font-bold text-foreground">Reset your password</h2>
             <p className="mt-1 text-sm text-muted-foreground">
-              Enter your email address. We'll send a link to set a new password.
+              Enter your email address or username. We'll send a link to set a new password.
             </p>
             <form onSubmit={handleForgotSubmit} className="mt-4 space-y-3">
               <input
-                type="email"
-                inputMode="email"
-                autoComplete="email"
-                placeholder="Email address"
+                type="text"
+                autoComplete="username"
+                placeholder="Email or username"
                 value={forgotEmail}
                 onChange={(e) => setForgotEmail(e.target.value)}
                 required

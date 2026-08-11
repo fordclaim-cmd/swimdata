@@ -1,4 +1,3 @@
-import { DEFAULT_COMPANY_EMAIL, DEFAULT_COMPANY_NAME } from "@/lib/company";
 import { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { logActivity } from "@/lib/activity-log";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -556,7 +555,7 @@ export default function QuoteCreate() {
                   {showDiscount ? (
                     <div className="relative w-28">
                       <span className="absolute left-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">$</span>
-                      <Input type="number" min={0} step="0.01" value={discountAmount || ""} onChange={e => setDiscountAmount(parseFloat(e.target.value) || 0)} className="h-8 text-xs text-right pl-5" />
+                      <MoneyInput value={discountAmount} onValueChange={setDiscountAmount} className="h-8 text-xs text-right pl-5" />
                     </div>
                   ) : (
                     <button onClick={() => setShowDiscount(true)} className="text-primary underline text-xs font-medium">Add Discount</button>
@@ -567,7 +566,7 @@ export default function QuoteCreate() {
                   <span className="text-muted-foreground">Tax</span>
                   {showTax ? (
                     <div className="relative w-20">
-                      <Input type="number" min={0} max={100} step="0.5" value={taxRate || ""} onChange={e => setTaxRate(parseFloat(e.target.value) || 0)} className="h-8 text-xs text-right" />
+                      <MoneyInput value={taxRate} onValueChange={setTaxRate} max={100} step="0.5" className="h-8 text-xs text-right" />
                       <span className="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">%</span>
                     </div>
                   ) : (
@@ -745,18 +744,14 @@ export default function QuoteCreate() {
             customerName={selectedCustomer.name}
             customerPhone={selectedCustomer.phone || null}
             quoteNumber="Auto"
-            companyName={companySettings?.company_name || DEFAULT_COMPANY_NAME}
           />
           <QuoteEmailDialog
             open={emailDialogOpen}
             onOpenChange={setEmailDialogOpen}
-            onSend={async () => { await handleSave(true); }}
+            onMarkSent={async () => { await handleSave(true); }}
             customerName={selectedCustomer.name}
             customerEmail={selectedCustomer.email || null}
             quoteNumber="Auto"
-            companyName={companySettings?.company_name || DEFAULT_COMPANY_NAME}
-            companyEmail={companySettings?.email || DEFAULT_COMPANY_EMAIL}
-            totalFormatted={formatDollars(subtotal)}
           />
         </>
       )}
@@ -809,13 +804,11 @@ export default function QuoteCreate() {
                   </button>
                 </div>
                 {/* Value input */}
-                <Input
-                  type="number"
-                  min={0}
+                <MoneyInput
+                  value={depositValue}
+                  onValueChange={setDepositValue}
                   max={depositType === "percent" ? 100 : undefined}
                   step={depositType === "percent" ? 1 : 0.01}
-                  value={depositValue || ""}
-                  onChange={e => setDepositValue(parseFloat(e.target.value) || 0)}
                   className="h-10 w-32 text-sm text-right"
                   placeholder={depositType === "percent" ? "0%" : "$0.00"}
                 />
@@ -877,12 +870,9 @@ export default function QuoteCreate() {
                   return (
                     <div key={idx} className="space-y-2">
                       <div className="grid grid-cols-[80px_1fr_100px_32px] gap-2 items-center">
-                        <Input
-                          type="number"
-                          min={0}
-                          value={payment.amount || ""}
-                          onChange={e => {
-                            const val = parseFloat(e.target.value) || 0;
+                        <MoneyInput
+                          value={payment.amount}
+                          onValueChange={val => {
                             setSchedulePayments(prev => prev.map((p, i) => i === idx ? { ...p, amount: val } : p));
                           }}
                           className="h-9 text-sm"
@@ -985,6 +975,56 @@ export default function QuoteCreate() {
         </DialogContent>
       </Dialog>
     </div>
+  );
+}
+
+/* ─── Money Input ─── */
+// Keeps the user's raw keystrokes in local state while they type. Parsing on
+// every change (the old `parseFloat(e.target.value) || 0` pattern) throws away
+// in-progress entries: "0" collapses to an empty field and the decimal point in
+// "12.50" is swallowed. The parent still receives a parsed number on each
+// keystroke so totals stay live; the text is only normalized on blur.
+function MoneyInput({
+  value, onValueChange, className, placeholder, min = 0, max, step = "0.01",
+}: {
+  value: number;
+  onValueChange: (val: number) => void;
+  className?: string;
+  placeholder?: string;
+  min?: number;
+  max?: number;
+  step?: number | string;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const pushedRef = useRef(value);
+
+  // The parent can replace the value out from under us (picking a catalog
+  // product, clearing the form) — drop the draft so the new number shows.
+  useEffect(() => {
+    if (value !== pushedRef.current) {
+      pushedRef.current = value;
+      setDraft(null);
+    }
+  }, [value]);
+
+  return (
+    <Input
+      type="number"
+      inputMode="decimal"
+      min={min}
+      max={max}
+      step={step}
+      value={draft ?? (value === 0 ? "" : String(value))}
+      onChange={e => {
+        setDraft(e.target.value);
+        const parsed = parseFloat(e.target.value);
+        pushedRef.current = Number.isFinite(parsed) ? parsed : 0;
+        onValueChange(pushedRef.current);
+      }}
+      onBlur={() => setDraft(null)}
+      className={className}
+      placeholder={placeholder}
+    />
   );
 }
 
@@ -1100,10 +1140,9 @@ function LineItemRow({
           <Label className="text-xs text-muted-foreground">Unit price</Label>
           <div className="relative mt-1">
             <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground">$</span>
-            <Input
-              type="number" min={0} step="0.01"
-              value={item.unit_amount || ""}
-              onChange={e => onUpdate("unit_amount", parseFloat(e.target.value) || 0)}
+            <MoneyInput
+              value={item.unit_amount}
+              onValueChange={val => onUpdate("unit_amount", val)}
               className="h-11 pl-7 text-right"
             />
           </div>

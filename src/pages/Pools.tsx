@@ -186,8 +186,8 @@ export default function Pools() {
   const filtered = useMemo(() => {
     let result = locations.filter((l) => {
       const matchesSearch =
-        l.name.toLowerCase().includes(search.toLowerCase()) ||
-        l.address.toLowerCase().includes(search.toLowerCase()) ||
+        l.name?.toLowerCase().includes(search.toLowerCase()) ||
+        l.address?.toLowerCase().includes(search.toLowerCase()) ||
         l.customers?.name?.toLowerCase().includes(search.toLowerCase()) ||
         l.city?.toLowerCase().includes(search.toLowerCase()) ||
         l.service_notes?.toLowerCase().includes(search.toLowerCase());
@@ -385,7 +385,9 @@ export default function Pools() {
     if (!editForm.zip.trim()) { toast({ title: "Zip is required", variant: "destructive" }); return; }
     const costStr = editForm.service_cost.replace(/[^0-9.]/g, "");
     const { error } = await supabase.from("locations").update({
-      name: editForm.address.trim(),
+      // Optional nickname. Blank stays blank — the locations view falls back to the
+      // street address, so two pools at one address keep their own identities.
+      name: editForm.name.trim(),
       address: editForm.address.trim(),
       city: editForm.city.trim(),
       state: editForm.state.trim(),
@@ -648,6 +650,9 @@ export default function Pools() {
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-semibold text-foreground truncate">{loc.address}</p>
+                        {/* Nickname only renders when set — it is what tells two pools
+                            at the same HOA address apart. */}
+                        {loc.name && <p className="text-xs text-muted-foreground truncate mt-0.5">{loc.name}</p>}
                         <p className="text-xs text-muted-foreground truncate mt-0.5">
                           {loc.customers?.name || "—"}{loc.city ? ` · ${loc.city}` : ""}
                         </p>
@@ -734,6 +739,9 @@ export default function Pools() {
                     <Link to={`/location/${loc.id}`} className="text-primary hover:underline">
                       {loc.address}
                     </Link>
+                    {/* Nickname only renders when set — it is what tells two pools
+                        at the same HOA address apart. */}
+                    {loc.name && <span className="block text-xs text-muted-foreground">{loc.name}</span>}
                   </TableCell>
                   <TableCell className="text-center">
                     {loc.monthly_service_client && <span className="inline-block h-2.5 w-2.5 rounded-full bg-[hsl(var(--success))]" title="Monthly Service Client" />}
@@ -847,6 +855,10 @@ export default function Pools() {
                 </Button>
               </div>
             </div>
+            <div>
+              <Label>Location Name</Label>
+              <Input value={editForm.name} onChange={(e) => setEditForm(f => ({ ...f, name: e.target.value }))} placeholder="Optional nickname, e.g. Clubhouse Pool" />
+            </div>
             <div className="grid grid-cols-3 gap-2">
               <div><Label>City *</Label><Input value={editForm.city} onChange={(e) => setEditForm(f => ({ ...f, city: e.target.value }))} /></div>
               <div><Label>State *</Label><Input value={editForm.state} onChange={(e) => setEditForm(f => ({ ...f, state: formatState(e.target.value) }))} maxLength={2} /></div>
@@ -870,7 +882,7 @@ export default function Pools() {
         <DialogContent>
           <DialogHeader>
             <DialogTitle className="text-destructive">Delete Location</DialogTitle>
-            <DialogDescription>This will permanently delete "{deleteLoc?.name}". This action cannot be undone.</DialogDescription>
+            <DialogDescription>This will permanently delete "{deleteLoc?.name || deleteLoc?.address}". This action cannot be undone.</DialogDescription>
           </DialogHeader>
           <div className="py-2">
             <Label className="text-xs font-semibold text-muted-foreground">Type "delete" to confirm</Label>

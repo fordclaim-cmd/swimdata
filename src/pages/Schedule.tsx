@@ -5,6 +5,7 @@ import { useMapKey as __useMapKey } from "@/hooks/useMapKey";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { VISIT_TYPE_LABELS } from "@/lib/pool-data";
+import { isValidCadenceDate } from "@/lib/visit-cadence";
 import { format, addDays, subDays, startOfWeek, isSameDay, addWeeks, subWeeks, differenceInDays } from "date-fns";
 import {
   ChevronLeft, ChevronRight, ChevronDown, Plus, Calendar as CalendarIcon, RefreshCw,
@@ -71,6 +72,15 @@ interface UnscheduledItem {
 
 const TECH_COLORS = ["#a3c639", "#991b1b", "#ea580c", "#16a34a", "#2563eb", "#7c3aed", "#db2777", "#0891b2"];
 
+// route_assignments.visit_frequency is stored as the DB enum
+// {weekly, twice_weekly, biweekly, monthly, custom}, while visit-cadence.ts speaks the
+// app's "*_maintenance" vocabulary. Without this bridge a row labelled "biweekly" falls
+// through to the helper's 7-day default and gets serviced every week.
+const CADENCE_FREQUENCY_ALIASES: Record<string, string> = {
+  biweekly: "biweekly_maintenance",
+  triweekly: "triweekly_maintenance",
+};
+
 export default function Schedule() {
   const { user, isAdmin } = useAuth();
   const { toast } = useToast();
@@ -136,58 +146,86 @@ export default function Schedule() {
     });
 
     if (jitDays.length > 0) {
-      // Get all assigned locations grouped by day_of_week
+      // Read the assignments themselves, not the flattened `locations` view: the view
+      // drops anchor_date, so there is no way to tell a bi-/tri-weekly pool's service
+      // week from its off week and every assignment would materialise every week.
       const dayOfWeekValues = [...new Set(jitDays.map((d) => d.getDay()))];
-      const locsQuery = supabase
-        .from("locations")
-        .select("id, assigned_agent_id, visit_frequency, day_of_week")
+      const assignQuery = supabase
+        .from("route_assignments")
+        .select("id, property_id, agent_id, visit_frequency, route_order, anchor_date, end_date, day_of_week, locations!inner(active)")
         .eq("active", true)
-        .not("assigned_agent_id", "is", null)
+        .eq("locations.active", true)
         .in("day_of_week", dayOfWeekValues);
 
-      if (!isAdmin) locsQuery.eq("assigned_agent_id", user!.id);
+      if (!isAdmin) assignQuery.eq("agent_id", user!.id);
 
-      const { data: assignedLocs } = await locsQuery;
+      const { data: assignments, error: assignError } = await assignQuery;
+      if (assignError) console.warn("Schedule visit generation: assignments failed to load", assignError);
 
-      if (assignedLocs && assignedLocs.length > 0) {
+      if (assignments && assignments.length > 0) {
         // Get existing visits for these dates to avoid duplicates
         const jitStart = format(jitDays[0], "yyyy-MM-dd");
         const jitEnd = format(jitDays[jitDays.length - 1], "yyyy-MM-dd");
         const { data: existingVisits } = await supabase
           .from("visits")
-          .select("agent_id, property_id, scheduled_date")
+          .select("agent_id, property_id, scheduled_date, route_assignment_id")
           .gte("scheduled_date", jitStart)
           .lte("scheduled_date", jitEnd);
 
         const existingKeys = new Set(
           (existingVisits || []).map((v: any) => `${v.agent_id}::${v.property_id}::${v.scheduled_date}`)
         );
+        // RouteDashboard de-dupes on route_assignment_id + date, so honour that key too
+        // or the two generators create a second copy of each other's visits.
+        const existingAssignmentKeys = new Set(
+          (existingVisits || [])
+            .filter((v: any) => v.route_assignment_id)
+            .map((v: any) => `${v.route_assignment_id}::${v.scheduled_date}`)
+        );
 
         const newVisits: any[] = [];
         for (const day of jitDays) {
           const dow = day.getDay();
           const dateStr = format(day, "yyyy-MM-dd");
-          const locsForDay = assignedLocs.filter((l) => l.day_of_week === dow);
-          for (const loc of locsForDay) {
-            const key = `${loc.assigned_agent_id}::${loc.id}::${dateStr}`;
-            if (!existingKeys.has(key)) {
-              newVisits.push({
-                property_id: loc.id,
-                agent_id: loc.assigned_agent_id!,
-                scheduled_date: dateStr,
-                visit_type: loc.visit_frequency || "weekly_maintenance",
-                status: "scheduled" as const,
-              });
-              existingKeys.add(key);
-            }
+          const assignsForDay = assignments.filter((a: any) => a.day_of_week === dow);
+          for (const a of assignsForDay as any[]) {
+            // Only materialise on a real service date for this assignment's cadence.
+            const freq = CADENCE_FREQUENCY_ALIASES[a.visit_frequency] ?? a.visit_frequency;
+            if (!isValidCadenceDate(dateStr, a.anchor_date, freq, dow)) continue;
+            // apply-route-changes retires a stop by stamping end_date, not by clearing
+            // active, so an expired assignment would otherwise keep generating work.
+            if (a.end_date && dateStr > a.end_date) continue;
+            const key = `${a.agent_id}::${a.property_id}::${dateStr}`;
+            const assignKey = `${a.id}::${dateStr}`;
+            if (existingKeys.has(key) || existingAssignmentKeys.has(assignKey)) continue;
+            newVisits.push({
+              property_id: a.property_id,
+              agent_id: a.agent_id,
+              route_assignment_id: a.id,
+              scheduled_date: dateStr,
+              // visit_type is deliberately left to its column default: it is the
+              // {recurring, one_off, callback} enum, not a frequency, and writing a
+              // frequency label into it is rejected (22P02). The cadence now lives on
+              // route_assignment_id, which every generated row carries.
+              route_order: a.route_order ?? null,
+              status: "scheduled" as const,
+            });
+            existingKeys.add(key);
+            existingAssignmentKeys.add(assignKey);
           }
         }
 
         if (newVisits.length > 0) {
-          await supabase.from("visits").upsert(newVisits, {
-            onConflict: "agent_id,property_id,scheduled_date",
-            ignoreDuplicates: true,
-          });
+          // No named conflict target: the only unique index that covers a generated
+          // visit is partial (route_assignment_id, scheduled_date WHERE
+          // route_assignment_id is not null), and Postgres cannot infer a partial
+          // index from a bare column list — naming one returns 42P10 and the whole
+          // batch is rejected. Omitting it lets PostgREST emit a plain
+          // ON CONFLICT DO NOTHING, which that index still protects.
+          const { error: insertError } = await supabase
+            .from("visits")
+            .upsert(newVisits, { ignoreDuplicates: true });
+          if (insertError) console.warn("Schedule visit generation: insert failed", insertError);
         }
       }
     }

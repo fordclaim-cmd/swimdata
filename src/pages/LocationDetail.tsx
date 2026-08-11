@@ -568,7 +568,10 @@ export default function LocationDetail() {
     const costStr = locForm.service_cost?.replace(/[^0-9.]/g, "");
     // service_cost is stored in cents — convert dollars → cents on save.
     const { error } = await supabase.from("locations").update({
-      name: locForm.address.trim(), address: locForm.address.trim(),
+      // Name is an optional nickname ("Clubhouse Pool"). Left blank it stays blank —
+      // the locations view falls back to the street address for display, and two pools
+      // at one HOA address stop collapsing into identical rows.
+      name: locForm.name?.trim() || "", address: locForm.address.trim(),
       city: locForm.city.trim(), state: normalizeState(locForm.state) || locForm.state.trim(), zip: locForm.zip.trim(),
       gate_code: locForm.gate_code || null, pet_info: locForm.pet_info || null,
       pool_size: locForm.pool_size || null, pool_type: locForm.pool_type || null,
@@ -641,7 +644,7 @@ export default function LocationDetail() {
       <div className="sticky top-0 z-30 md:static bg-background/95 md:bg-transparent backdrop-blur-sm md:backdrop-blur-none -mx-2 px-2 md:mx-0 md:px-0 py-2 md:py-0 mb-2 md:mb-3 border-b border-border/40 md:border-b-0 flex items-center gap-3">
         <button onClick={() => navigate(-1)} className="p-2 rounded-lg hover:bg-muted"><ArrowLeft className="h-5 w-5" /></button>
         <div className="flex-1 min-w-0">
-          <h1 className="text-lg font-bold text-foreground truncate">{location.name}</h1>
+          <h1 className="text-lg font-bold text-foreground truncate">{location.name || location.address}</h1>
           <p className="text-xs text-muted-foreground truncate"><span className="text-primary cursor-pointer hover:underline" onClick={() => navigate(`/customer/${customer?.id}`)}>{customer?.name}</span> • {location.address}</p>
         </div>
         {canEdit && !editingDetails && <Button size="sm" variant="outline" onClick={openLocEdit}><Pencil className="h-3.5 w-3.5 mr-1" /> Edit</Button>}
@@ -744,6 +747,7 @@ export default function LocationDetail() {
             <div className="grid gap-3 sm:grid-cols-2">
               {[
                 { key: "address", label: "Address *" },
+                { key: "name", label: "Location Name (optional)" },
                 { key: "city", label: "City *" }, { key: "state", label: "State *" }, { key: "zip", label: "Zip *" },
                 { key: "gate_code", label: "Gate Code" }, { key: "pet_info", label: "Pet Info" },
                 { key: "pool_size", label: "Pool Size" }, { key: "pool_type", label: "Pool Type" },

@@ -31,6 +31,7 @@ import {
 import MobileHeader from "@/components/MobileHeader";
 import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import React from "react";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
@@ -170,7 +171,13 @@ export default function Jobs() {
   const [showMobileSearch, setShowMobileSearch] = useState(false);
   const [restoring, setRestoring] = useState(false);
 
-  const { data: jobs = [], isLoading: loading } = useQuery<Job[]>({
+  const {
+    data: jobs = [],
+    isLoading: loading,
+    isError: jobsFailed,
+    error: jobsError,
+    refetch: refetchJobs,
+  } = useQuery<Job[]>({
     queryKey: ["jobs", showTrash],
     queryFn: () => fetchJobs(showTrash),
     enabled: !!user,
@@ -284,6 +291,9 @@ export default function Jobs() {
   }, [searchableJobs, search, statusFilter, typeFilter, sortKey, sortDir, isLateJob, isActionRequiredJob, isUnscheduledJob, isRequiresInvoicingJob]);
 
   const { visibleItems: visibleJobs, hasMore: jobsHasMore, sentinelRef: jobsSentinel } = useInfiniteScroll(sortedJobs);
+
+  // Distinguishes "your filters hid everything" from "no jobs have been created yet".
+  const hasJobFilters = search.trim() !== "" || statusFilter !== "all" || typeFilter !== "all";
 
   const handleSort = useCallback((key: SortKey) => {
     if (sortKey === key) setSortDir(d => d === "asc" ? "desc" : "asc");
@@ -524,6 +534,12 @@ export default function Jobs() {
             <Loader2 className="h-8 w-8 animate-spin text-primary/40" />
             <p className="text-sm text-muted-foreground">Loading jobs…</p>
           </div>
+        ) : jobsFailed ? (
+          <QueryErrorState
+            title={showTrash ? "Couldn't load deleted jobs" : "Couldn't load jobs"}
+            error={jobsError}
+            onRetry={refetchJobs}
+          />
         ) : sortedJobs.length === 0 ? (
           /* Empty state */
           <div className="flex flex-col items-center justify-center py-16 gap-4 text-center">
@@ -531,14 +547,18 @@ export default function Jobs() {
               <Wrench className="h-10 w-10 text-muted-foreground/40" strokeWidth={2.5} />
             </div>
             <div>
-              <p className="text-base font-semibold text-foreground">No jobs yet</p>
+              <p className="text-base font-semibold text-foreground">
+                {showTrash ? "Trash is empty" : hasJobFilters ? "No jobs match your filters" : "No jobs yet"}
+              </p>
               <p className="text-sm text-muted-foreground mt-1">
-                {statusFilter !== "all"
-                  ? `No ${statusConfig[statusFilter]?.label ?? statusFilter} jobs found.`
+                {showTrash
+                  ? "Deleted jobs will appear here."
+                  : hasJobFilters
+                  ? "Try a different status, type, or search term."
                   : "Create your first job to get started."}
               </p>
             </div>
-            {canEdit && (
+            {!showTrash && !hasJobFilters && canEdit && (
               <Button
                 onClick={() => navigate("/jobs/new")}
                 className="gap-2 rounded-xl h-11 px-6 bg-primary text-primary-foreground"
@@ -892,11 +912,31 @@ export default function Jobs() {
             <TableBody>
               {loading ? (
                 <TableRow><TableCell colSpan={canBulk ? 7 : 6} className="text-center text-muted-foreground py-12">Loading...</TableCell></TableRow>
+              ) : jobsFailed ? (
+                <TableRow><TableCell colSpan={canBulk ? 7 : 6} className="p-0">
+                  <QueryErrorState
+                    variant="inline"
+                    title={showTrash ? "Couldn't load deleted jobs" : "Couldn't load jobs"}
+                    error={jobsError}
+                    onRetry={refetchJobs}
+                  />
+                </TableCell></TableRow>
               ) : sortedJobs.length === 0 ? (
                 <TableRow><TableCell colSpan={canBulk ? 7 : 6} className="text-center py-12">
                   <Wrench className="mx-auto h-8 w-8 text-muted-foreground/40 mb-2" />
-                  <p className="text-muted-foreground">No jobs found</p>
-                  {canEdit && <Button variant="outline" className="mt-3" onClick={() => navigate("/jobs/new")}>Create First Job</Button>}
+                  <p className="text-sm font-medium text-foreground">
+                    {showTrash ? "Trash is empty" : hasJobFilters ? "No jobs match your filters" : "No jobs yet"}
+                  </p>
+                  <p className="text-xs text-muted-foreground mt-1">
+                    {showTrash
+                      ? "Deleted jobs will appear here."
+                      : hasJobFilters
+                      ? "Try a different status, type, or search term."
+                      : "Create your first job to get started."}
+                  </p>
+                  {!showTrash && !hasJobFilters && canEdit && (
+                    <Button variant="outline" className="mt-3" onClick={() => navigate("/jobs/new")}>Create First Job</Button>
+                  )}
                 </TableCell></TableRow>
               ) : (
                 visibleJobs.map((job) => {

@@ -1,5 +1,7 @@
 import { supabase } from "@/integrations/supabase/client";
 import { cacheGet, cacheSet } from "@/lib/offline-cache";
+import { uploadLocationPhoto } from "@/lib/upload-location-photo";
+import { captureGeotag } from "@/lib/image-compress";
 
 function raceTimeout<T>(p: PromiseLike<T>, ms = 6000): Promise<T | { __timeout: true }> {
   return Promise.race([
@@ -126,36 +128,94 @@ export async function fetchVisit(visitId: string) {
   return data;
 }
 
-// Complete a visit (upload photo + notes)
-export async function completeVisit(visitId: string, photoFile: File | null, notes: string) {
-  let photoUrl: string | undefined;
+export type VisitWorkPayload = {
+  visitId: string;
+  /** Photos are filed against the pool, so this is required whenever photoFiles is non-empty. */
+  propertyId?: string | null;
+  uploadedBy?: string | null;
+  photoFiles?: File[];
+  notes?: string;
+};
 
-  if (photoFile) {
-    const ext = photoFile.name.split(".").pop();
-    const path = `${visitId}/${Date.now()}.${ext}`;
-    const { error: uploadError } = await supabase.storage
-      .from("visit-photos")
-      .upload(path, photoFile);
-    
-    if (uploadError) { console.error(uploadError); return null; }
+export type VisitWorkResult = {
+  photoUrls: string[];
+  visit: any | null;
+};
 
-    photoUrl = `visit-photos/${path}`;
+/**
+ * Uploads every attached photo (not just the first) and files each one against
+ * the visit. Throws on the first failure instead of swallowing it — the caller
+ * needs to know so it can hold on to the technician's files for a retry.
+ */
+async function uploadVisitPhotos(payload: VisitWorkPayload): Promise<string[]> {
+  const files = payload.photoFiles ?? [];
+  if (!files.length) return [];
+  if (!payload.propertyId) throw new Error("This visit has no pool attached — photos can't be saved.");
+
+  // One geo capture for the whole batch, same as the Location Photos uploader.
+  const geoPromise = captureGeotag();
+  const urls: string[] = [];
+  for (const file of files) {
+    const r = await uploadLocationPhoto(file, {
+      locationId: payload.propertyId,
+      uploadedBy: payload.uploadedBy ?? null,
+      category: "general",
+      visitId: payload.visitId,
+    }, geoPromise);
+    if (!r) throw new Error("Photo upload failed");
+    urls.push(r.storedPath);
   }
+  return urls;
+}
+
+function buildVisitWorkUpdate(payload: VisitWorkPayload, photoUrls: string[]) {
+  const update: { notes?: string; photo_url?: string } = {};
+  // Never write an empty string: a tech who leaves the box blank on completion
+  // must not wipe notes that were saved earlier in the visit.
+  if (payload.notes && payload.notes.trim()) update.notes = payload.notes.trim();
+  // visits carries a single cover photo; the full set lives in location_photos.
+  if (photoUrls.length) update.photo_url = photoUrls[0];
+  return update;
+}
+
+/**
+ * Persist the technician's notes and photos WITHOUT touching visit status.
+ * Completing is a separate, explicit action (completeVisit).
+ */
+export async function saveVisitProgress(payload: VisitWorkPayload): Promise<VisitWorkResult> {
+  const photoUrls = await uploadVisitPhotos(payload);
+  const update = buildVisitWorkUpdate(payload, photoUrls);
+  if (!Object.keys(update).length) return { photoUrls, visit: null };
 
   const { data, error } = await supabase
     .from("visits")
-    .update({
-      status: "completed" as const,
-      completed_at: new Date().toISOString(),
-      photo_url: photoUrl || undefined,
-      notes: notes || undefined,
-    })
-    .eq("id", visitId)
+    .update(update)
+    .eq("id", payload.visitId)
     .select()
     .single();
 
-  if (error) { console.error(error); return null; }
-  return data;
+  if (error) { console.error(error); throw new Error(error.message || "Could not save notes"); }
+  return { photoUrls, visit: data };
+}
+
+// Complete a visit (uploads every photo + persists notes, then marks it done)
+export async function completeVisit(payload: VisitWorkPayload): Promise<VisitWorkResult> {
+  const photoUrls = await uploadVisitPhotos(payload);
+  const update = {
+    ...buildVisitWorkUpdate(payload, photoUrls),
+    status: "completed" as const,
+    completed_at: new Date().toISOString(),
+  };
+
+  const { data, error } = await supabase
+    .from("visits")
+    .update(update)
+    .eq("id", payload.visitId)
+    .select()
+    .single();
+
+  if (error) { console.error(error); throw new Error(error.message || "Could not complete the visit"); }
+  return { photoUrls, visit: data };
 }
 
 // Fetch visit history for a location

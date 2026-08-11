@@ -16,6 +16,7 @@ import PullToRefresh from "@/components/PullToRefresh";
 import { cn } from "@/lib/utils";
 import { cacheGet, cacheSet, formatCachedAt } from "@/lib/offline-cache";
 import { cacheVisitDetail } from "@/lib/offline-route-cache";
+import { persistRouteOrder, type RouteStopOrder } from "@/lib/route-order";
 import {
   DndContext,
   closestCenter,
@@ -90,6 +91,9 @@ interface RouteStop {
   isJob: boolean;
   isRequest?: boolean;
   requestType?: string;
+  /** Work orders only: their own title + description, shown under the client name. */
+  title?: string | null;
+  description?: string | null;
   jobType?: string;
   visitType?: string;
   jobId?: string;
@@ -160,9 +164,9 @@ export default function TechRouteDetail() {
           .eq("assigned_agent_id", techId)
           .eq("scheduled_date", date)
           .in("status", ["pending", "scheduled", "in_progress", "completed"]),
-        supabase
-          .from("requests")
-          .select("id, title, request_type, status, scheduled_date, scheduled_time, property_id, locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+        // Cast: requests.route_order exists in the schema but not yet in the generated types.
+        (supabase.from("requests") as any)
+          .select("id, title, request_type, status, scheduled_date, scheduled_time, property_id, description, route_order, locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
           .eq("assigned_to", techId)
           .eq("scheduled_date", date)
           .not("status", "eq", "archived"),
@@ -224,12 +228,15 @@ export default function TechRouteDetail() {
       address: j.locations?.address || "",
       status: j.status,
       locationId: j.property_id || "",
-      routeOrder: 9999,
+      // Jobs now carry a real route_order — only unordered ones sink to the bottom.
+      routeOrder: j.route_order ?? 9999,
       startedAt: null,
       completedAt: j.completed_at,
       scheduledTime: j.scheduled_time,
       isJob: true,
       jobType: VISIT_TYPE_LABELS[j.job_type] || j.job_type,
+      title: j.title ?? null,
+      description: j.description || j.notes || null,
       lat: j.locations?.lat ?? null,
       lng: j.locations?.lng ?? null,
       city: j.locations?.city ?? null,
@@ -245,13 +252,15 @@ export default function TechRouteDetail() {
       address: r.locations?.address || "",
       status: r.status,
       locationId: r.property_id || "",
-      routeOrder: 9998,
+      routeOrder: r.route_order ?? 9998,
       startedAt: null,
       completedAt: null,
       scheduledTime: r.scheduled_time,
       isJob: false,
       isRequest: true,
       requestType: r.request_type,
+      title: r.title ?? null,
+      description: r.description || null,
       lat: r.locations?.lat ?? null,
       lng: r.locations?.lng ?? null,
       city: r.locations?.city ?? null,
@@ -330,8 +339,8 @@ export default function TechRouteDetail() {
   // Next stop = first non-completed visit (skip jobs for directions target)
   const nextStop = stops.find((s) => s.status !== "completed");
 
+  // Jobs and requests are part of the same ordered route, so they're optimizable too.
   const optimizeStops: OptimizeStop[] = stops
-    .filter((s) => !s.isJob)
     .map((s, i) => ({
       id: s.id,
       index: i + 1,
@@ -350,23 +359,17 @@ export default function TechRouteDetail() {
     isReorderingRef.current = true;
     const cacheName = `tech-route-${ROUTE_CACHE_VERSION}-${techId}-${date}`;
     cacheSet(cacheName, { techName, stops: newStops }, techId);
-    // Persist route_order on visits only (jobs/requests don't carry route_order in this view)
-    const visitUpdates = newStops
-      .map((s, i) => ({ s, i }))
-      .filter(({ s }) => !s.isJob && !s.isRequest)
-      .map(({ s, i }) =>
-        supabase
-          .from("visits")
-          .update({ route_order: i })
-          .eq("id", s.id)
-          .eq("agent_id", techId!)
-          .eq("scheduled_date", date!),
-      );
+    // One ordered list across visits, jobs and requests — the shared helper owns
+    // the fan-out and the push down to the assignment's future visits.
+    const orders: RouteStopOrder[] = newStops.map((s, i) => ({
+      kind: s.isRequest ? "request" : s.isJob ? "job" : "visit",
+      id: s.id,
+      order: i,
+    }));
     try {
-      const results = await Promise.all(visitUpdates);
-      const failed = results.find((r: any) => r?.error);
-      if (failed) {
-        toast({ title: "Couldn't save new order", description: (failed as any).error.message, variant: "destructive" });
+      const result = await persistRouteOrder(orders, { agentId: techId, date });
+      if (!result.ok) {
+        toast({ title: "Couldn't save new order", description: result.error?.message, variant: "destructive" });
         loadStops();
       }
     } catch (error: any) {
@@ -422,8 +425,8 @@ export default function TechRouteDetail() {
   }
 
   const handleOptimize = async ({ startId, endId, includeFinished }: { startId: string; endId: string; includeFinished: boolean }) => {
-    const visitStops = stops.filter((s) => !s.isJob);
-    const pool = includeFinished ? visitStops : visitStops.filter((s) => s.status !== "completed" || s.id === startId || s.id === endId);
+    const allStops = stops;
+    const pool = includeFinished ? allStops : allStops.filter((s) => s.status !== "completed" || s.id === startId || s.id === endId);
     if (pool.length < 2) {
       toast({ title: "Not enough stops to optimize" });
       return;
@@ -473,18 +476,22 @@ export default function TechRouteDetail() {
 
     // Stops not in pool keep their relative order at the end
     const handled = new Set(ordered.map((s) => s.id));
-    const trailing = visitStops.filter((s) => !handled.has(s.id));
+    const trailing = allStops.filter((s) => !handled.has(s.id));
     const finalOrder = [...ordered, ...trailing];
 
-    const updates = finalOrder.map((v, i) =>
-      supabase
-        .from("visits")
-        .update({ route_order: i })
-        .eq("id", v.id)
-        .eq("agent_id", techId!)
-        .eq("scheduled_date", date!)
+    const result = await persistRouteOrder(
+      finalOrder.map((s, i) => ({
+        kind: s.isRequest ? "request" : s.isJob ? "job" : "visit",
+        id: s.id,
+        order: i,
+      })) as RouteStopOrder[],
+      { agentId: techId, date },
     );
-    await Promise.all(updates);
+    if (!result.ok) {
+      toast({ title: "Couldn't save the optimized order", description: result.error?.message, variant: "destructive" });
+      loadStops();
+      return;
+    }
 
     toast({ title: "Route optimized", description: `${ordered.length} stops reordered` });
     loadStops();
@@ -717,8 +724,20 @@ function SortableStopRow({
     zIndex: isDragging ? 50 : undefined,
     position: "relative" as const,
   };
+  // RouteStopRow's headline is the client name; a work order also needs its title
+  // and description, so we own that extra line here and move the row divider up.
+  const workOrderDetail = (stop.isJob || stop.isRequest)
+    ? [stop.title, stop.description].filter(Boolean).join(" · ")
+    : "";
   return (
-    <div ref={setNodeRef} style={style} className={cn(isDragging && "bg-card shadow-lg")}>
+    <div
+      ref={setNodeRef}
+      style={style}
+      className={cn(
+        isDragging && "bg-card shadow-lg",
+        workOrderDetail && "border-b border-border [&>div]:border-b-0",
+      )}
+    >
        <RouteStopRow
           index={index + 1}
           locationName={stop.locationName}
@@ -740,6 +759,9 @@ function SortableStopRow({
           notes={stop.notes}
           dragHandleProps={canReorder && stop.status !== "completed" ? { ...attributes, ...listeners } : undefined}
         />
+      {workOrderDetail && (
+        <p className="pl-14 pr-3 pb-2.5 -mt-2 text-xs text-muted-foreground truncate">{workOrderDetail}</p>
+      )}
     </div>
   );
 }

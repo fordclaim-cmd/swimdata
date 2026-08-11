@@ -1,4 +1,5 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useAuth } from "@/hooks/useAuth";
 import {
   LogOut, Users, SlidersHorizontal, Bell, DatabaseBackup, UserCircle, Plug,
@@ -51,8 +52,7 @@ export default function Settings() {
   const { isAdmin, isManager, signOut } = useAuth();
   const showAdminSection = isAdmin || isManager;
   const isMobile = useIsMobile();
-  const [activeSection, setActiveSection] = useState<SettingsSection | null>(null);
-  const effectiveSection: SettingsSection = activeSection ?? "company-settings";
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const accountItems = [
     { id: "profile", label: "Profile", icon: UserCircle },
@@ -66,7 +66,22 @@ export default function Settings() {
   ];
 
   const allItems = [...businessManagementItems, ...accountItems];
+
+  // The section lives in the URL so it can be linked, survives a refresh, and gives the
+  // Android back gesture something to pop. Unknown ids (or admin-only ids for a non-admin,
+  // since accountItems is role-filtered) fall back to the default section.
+  const sectionParam = searchParams.get("section");
+  const activeSection: SettingsSection | null =
+    sectionParam && allItems.some((i) => i.id === sectionParam) ? sectionParam : null;
+  const effectiveSection: SettingsSection = activeSection ?? "company-settings";
   const currentItem = allItems.find((i) => i.id === activeSection);
+
+  const setActiveSection = (id: SettingsSection | null) => {
+    const next = new URLSearchParams(searchParams);
+    if (id) next.set("section", id);
+    else next.delete("section");
+    setSearchParams(next);
+  };
 
   const renderContent = () => {
     switch (effectiveSection) {

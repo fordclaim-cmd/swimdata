@@ -14,11 +14,14 @@ interface ClientPreviewDialogProps {
   companySettings?: any;
 }
 
+// Two formatters because the schema is not uniform: quote/invoice line items and totals are in
+// CENTS, while jobs.estimated_cost / actual_cost are in DOLLARS. Pick by the column, not by feel.
+// Both coerce so a null column renders $0.00 on a client-facing document instead of "$NaN".
 const formatCents = (cents: number) =>
-  `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
+  `$${((Number(cents) || 0) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-const formatDollars = (val: number) =>
-  `$${val.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const formatDollars = (dollars: number) =>
+  `$${(Number(dollars) || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 export function ClientPreviewDialog({ open, onOpenChange, type, data, docSettings }: ClientPreviewDialogProps) {
   if (!data) return null;
@@ -60,10 +63,13 @@ function QuoteClientView({ data, docSettings }: { data: any; docSettings?: any }
   const afterDiscount = subtotalCents - discountCents;
   const taxAmount = data.tax_rate > 0 ? Math.round(afterDiscount * data.tax_rate / 100) : 0;
   const totalCents = afterDiscount + taxAmount;
-  const depositAmountCents = data.deposit_mode === "deposit" && data.deposit_value
+  // deposit_value is a percentage when deposit_type is "percent", otherwise DOLLARS —
+  // matching QuoteDetail.tsx and CollectDeposit.tsx, which is what the client is actually charged.
+  const depositValue = Number(data.deposit_value || 0);
+  const depositAmountCents = data.deposit_mode === "deposit" && depositValue > 0
     ? (data.deposit_type === "percent"
-        ? Math.round(totalCents * Number(data.deposit_value) / 100)
-        : Number(data.deposit_value))
+        ? Math.round(totalCents * depositValue / 100)
+        : Math.round(depositValue * 100))
     : 0;
 
   return (
@@ -197,7 +203,9 @@ function QuoteClientView({ data, docSettings }: { data: any; docSettings?: any }
 function InvoiceClientView({ data, docSettings }: { data: any; docSettings?: any }) {
   const lineItems = data.invoice_line_items || [];
   const subtotal = lineItems.reduce((s: number, li: any) => s + (li.amount || 0), 0);
-  const balance = data.amount_due - (data.amount_paid || 0);
+  const amountDueCents = Number(data.amount_due || 0);
+  const amountPaidCents = Number(data.amount_paid || 0);
+  const balance = amountDueCents - amountPaidCents;
   const isOverdue = data.due_date && data.status !== "paid" && data.status !== "void" && new Date(data.due_date) < new Date();
 
   return (
@@ -259,15 +267,15 @@ function InvoiceClientView({ data, docSettings }: { data: any; docSettings?: any
           <Separator />
           <div className="flex justify-between font-bold">
             <span className="text-foreground">Total</span>
-            <span className="text-foreground">{formatCents(data.amount_due)}</span>
+            <span className="text-foreground">{formatCents(amountDueCents)}</span>
           </div>
-          {data.amount_paid > 0 && (
+          {amountPaidCents > 0 && (
             <div className="flex justify-between">
               <span className="text-muted-foreground">Paid</span>
-              <span className="text-emerald-600 font-medium">-{formatCents(data.amount_paid)}</span>
+              <span className="text-emerald-600 font-medium">-{formatCents(amountPaidCents)}</span>
             </div>
           )}
-          {balance > 0 && balance !== data.amount_due && (
+          {balance > 0 && balance !== amountDueCents && (
             <>
               <Separator />
               <div className="flex justify-between font-bold">

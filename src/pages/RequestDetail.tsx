@@ -127,7 +127,7 @@ export default function RequestDetail() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["request", id] });
       queryClient.invalidateQueries({ queryKey: ["requests"] });
-      queryClient.invalidateQueries({ queryKey: ["my-routes-today-extras"] });
+      queryClient.invalidateQueries({ queryKey: ["my-routes-today-stops"] });
       toast.success("Status updated");
     },
   });
@@ -141,7 +141,7 @@ export default function RequestDetail() {
       queryClient.invalidateQueries({ queryKey: ["request", id] });
       queryClient.invalidateQueries({ queryKey: ["profile"] });
       queryClient.invalidateQueries({ queryKey: ["requests"] });
-      queryClient.invalidateQueries({ queryKey: ["my-routes-today-extras"] });
+      queryClient.invalidateQueries({ queryKey: ["my-routes-today-stops"] });
       toast.success("Tech assigned");
     },
   });
@@ -173,7 +173,7 @@ export default function RequestDetail() {
       toast.success("Work order updated");
       queryClient.invalidateQueries({ queryKey: ["request", id] });
       queryClient.invalidateQueries({ queryKey: ["requests"] });
-      queryClient.invalidateQueries({ queryKey: ["my-routes-today-extras"] });
+      queryClient.invalidateQueries({ queryKey: ["my-routes-today-stops"] });
       setEditing(false);
     }
   };
@@ -198,7 +198,7 @@ export default function RequestDetail() {
       toast.success("Work order deleted");
       queryClient.removeQueries({ queryKey: ["request", id] });
       queryClient.invalidateQueries({ queryKey: ["requests"] });
-      queryClient.invalidateQueries({ queryKey: ["my-routes-today-extras"] });
+      queryClient.invalidateQueries({ queryKey: ["my-routes-today-stops"] });
       navigate("/requests");
     }
   };

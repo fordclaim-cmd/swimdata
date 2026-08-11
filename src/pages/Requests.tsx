@@ -17,6 +17,7 @@ import MobileHeader from "@/components/MobileHeader";
 import DeleteConfirmDialog from "@/components/DeleteConfirmDialog";
 import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { format } from "date-fns";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
 
@@ -55,7 +56,13 @@ export default function Requests() {
   const [sortKey, setSortKey] = useState<SortKey>("scheduled");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
 
-  const { data: requests = [], isLoading } = useQuery({
+  const {
+    data: requests = [],
+    isLoading,
+    isError: requestsFailed,
+    error: requestsError,
+    refetch: refetchRequests,
+  } = useQuery({
     queryKey: ["requests"],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -128,6 +135,9 @@ export default function Requests() {
   }, [withEffective, statusFilter, typeFilter, search, sortKey, sortDir]);
 
   const { visibleItems: visibleRequests, hasMore: requestsHasMore, sentinelRef: requestsSentinel } = useInfiniteScroll(filtered);
+
+  // Distinguishes "your filters hid everything" from "nothing has come in yet".
+  const hasRequestFilters = search.trim() !== "" || statusFilter !== "all" || typeFilter !== "all";
 
   const allVisibleSelected =
     visibleRequests.length > 0 && visibleRequests.every((r: any) => selectedIds.has(r.id));
@@ -358,10 +368,28 @@ export default function Requests() {
           <div className="space-y-2">
             {[1,2,3].map(i => <div key={i} className="h-24 rounded-2xl bg-muted animate-pulse" />)}
           </div>
+        ) : requestsFailed ? (
+          <QueryErrorState
+            title="Couldn't load work orders"
+            error={requestsError}
+            onRetry={refetchRequests}
+          />
         ) : filtered.length === 0 ? (
           <div className="text-center py-16">
             <Inbox className="h-10 w-10 mx-auto text-muted-foreground/30 mb-3" />
-            <p className="text-muted-foreground text-sm">No requests found</p>
+            <p className="text-sm font-medium text-foreground">
+              {hasRequestFilters ? "No work orders match your filters" : "No work orders yet"}
+            </p>
+            <p className="text-xs text-muted-foreground mt-1">
+              {hasRequestFilters
+                ? "Try a different status, type, or search term."
+                : "Create your first work order to get started."}
+            </p>
+            {!hasRequestFilters && (
+              <Button variant="outline" className="mt-4 gap-2" onClick={() => navigate("/requests/new")}>
+                <Plus className="h-4 w-4" /> New Work Order
+              </Button>
+            )}
           </div>
         ) : (
           visibleRequests.map((req) => {
@@ -487,8 +515,32 @@ export default function Requests() {
           <TableBody>
             {isLoading ? (
               <TableRow><TableCell colSpan={canBulk ? 7 : 6} className="text-center py-8 text-muted-foreground">Loading…</TableCell></TableRow>
+            ) : requestsFailed ? (
+              <TableRow><TableCell colSpan={canBulk ? 7 : 6} className="p-0">
+                <QueryErrorState
+                  variant="inline"
+                  title="Couldn't load work orders"
+                  error={requestsError}
+                  onRetry={refetchRequests}
+                />
+              </TableCell></TableRow>
             ) : filtered.length === 0 ? (
-              <TableRow><TableCell colSpan={canBulk ? 7 : 6} className="text-center py-8 text-muted-foreground">No requests found</TableCell></TableRow>
+              <TableRow><TableCell colSpan={canBulk ? 7 : 6} className="text-center py-10">
+                <Inbox className="h-8 w-8 mx-auto text-muted-foreground/40 mb-2" />
+                <p className="text-sm font-medium text-foreground">
+                  {hasRequestFilters ? "No work orders match your filters" : "No work orders yet"}
+                </p>
+                <p className="text-xs text-muted-foreground mt-1">
+                  {hasRequestFilters
+                    ? "Try a different status, type, or search term."
+                    : "Create your first work order to get started."}
+                </p>
+                {!hasRequestFilters && (
+                  <Button variant="outline" className="mt-3 gap-2" onClick={() => navigate("/requests/new")}>
+                    <Plus className="h-4 w-4" /> New Work Order
+                  </Button>
+                )}
+              </TableCell></TableRow>
             ) : (
               visibleRequests.map((req) => {
                 const cfg = statusConfig[req._effectiveStatus] || statusConfig[req.status] || statusConfig.new;

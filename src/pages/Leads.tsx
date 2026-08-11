@@ -26,6 +26,7 @@ import { Input } from "@/components/ui/input";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import MobileHeader from "@/components/MobileHeader";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { useUnreadLeads } from "@/hooks/useUnreadLeads";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
@@ -313,8 +314,24 @@ function LeadListView({ leads, search }: { leads: Lead[]; search: string }) {
           <TableBody>
             {sorted.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={isAdmin ? 9 : 8} className="text-center py-12 text-muted-foreground">
-                  No leads match your search
+                <TableCell colSpan={isAdmin ? 9 : 8} className="text-center py-12">
+                  <p className="text-sm font-medium text-foreground">
+                    {q ? "No leads match your search" : "No leads yet"}
+                  </p>
+                  <p className="text-xs text-muted-foreground mt-1">
+                    {q
+                      ? "Try a different name, phone, or address."
+                      : "Add your first lead to start the pipeline."}
+                  </p>
+                  {!q && (
+                    <Button
+                      variant="outline"
+                      className="mt-4 gap-2"
+                      onClick={() => navigate("/add?status=lead")}
+                    >
+                      <Plus className="h-4 w-4" /> New Lead
+                    </Button>
+                  )}
                 </TableCell>
               </TableRow>
             ) : (
@@ -611,7 +628,13 @@ export default function Leads() {
     useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } })
   );
 
-  const { data: leads = [], isLoading } = useQuery({
+  const {
+    data: leads = [],
+    isLoading,
+    isError: leadsFailed,
+    error: leadsError,
+    refetch: refetchLeads,
+  } = useQuery({
     queryKey: ["leads-pipeline"],
     queryFn: async () => {
       const { data: customers, error } = await supabase
@@ -849,6 +872,12 @@ export default function Leads() {
         <div className="flex items-center justify-center py-20">
           <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
         </div>
+      ) : leadsFailed ? (
+        <QueryErrorState
+          title="Couldn't load leads"
+          error={leadsError}
+          onRetry={refetchLeads}
+        />
       ) : view === "list" ? (
         <LeadListView leads={leads} search={search} />
       ) : (

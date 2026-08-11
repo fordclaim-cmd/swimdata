@@ -37,7 +37,7 @@ Deno.serve(async (req) => {
 
   const { data: visit } = await admin
     .from('visits')
-    .select('id, property_id, agent_id, scheduled_date, completed_at, notes, status, visit_type')
+    .select('id, company_id, property_id, agent_id, scheduled_date, completed_at, notes, status, visit_type')
     .eq('id', tok.visit_id)
     .maybeSingle()
   if (!visit) return json({ error: 'Visit not found' }, 404)
@@ -118,6 +118,15 @@ Deno.serve(async (req) => {
     .select('*')
     .eq('visit_id', visit.id)
 
+  // This runs on the service-role client, which bypasses RLS — so the tenant has to be
+  // named explicitly. Without the filter a customer of one pool company could be shown
+  // another company's name and phone number on their own service report.
+  const { data: companySettings } = await admin
+    .from('company_settings')
+    .select('company_name, phone, email, website')
+    .eq('company_id', visit.company_id)
+    .maybeSingle()
+
   return json({
     visit: {
       id: visit.id,
@@ -135,6 +144,9 @@ Deno.serve(async (req) => {
     technician_name: techName,
     photos: signedPhotos.filter((p) => p.url),
     readings: readings || [],
-    company_name: companySettings?.company_name ?? "",
+    company_name: companySettings?.company_name ?? '',
+    company_phone: companySettings?.phone ?? '',
+    company_email: companySettings?.email ?? '',
+    company_website: companySettings?.website ?? '',
   })
 })

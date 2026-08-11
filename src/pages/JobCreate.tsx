@@ -1014,6 +1014,56 @@ export default function JobCreate() {
   );
 }
 
+/* ─── Money Input ─── */
+// Keeps the user's raw keystrokes in local state while they type. Parsing on
+// every change (the old `parseFloat(e.target.value) || 0` pattern) throws away
+// in-progress entries: "0" collapses to an empty field and the decimal point in
+// "12.50" is swallowed. The parent still receives a parsed number on each
+// keystroke so totals stay live; the text is only normalized on blur.
+function MoneyInput({
+  value, onValueChange, className, placeholder, min = 0, max, step = "0.01",
+}: {
+  value: number;
+  onValueChange: (val: number) => void;
+  className?: string;
+  placeholder?: string;
+  min?: number;
+  max?: number;
+  step?: number | string;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const pushedRef = useRef(value);
+
+  // The parent can replace the value out from under us (picking a catalog
+  // product, prefilling from a source job) — drop the draft so it shows.
+  useEffect(() => {
+    if (value !== pushedRef.current) {
+      pushedRef.current = value;
+      setDraft(null);
+    }
+  }, [value]);
+
+  return (
+    <Input
+      type="number"
+      inputMode="decimal"
+      min={min}
+      max={max}
+      step={step}
+      value={draft ?? (value === 0 ? "" : String(value))}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        const parsed = parseFloat(e.target.value);
+        pushedRef.current = Number.isFinite(parsed) ? parsed : 0;
+        onValueChange(pushedRef.current);
+      }}
+      onBlur={() => setDraft(null)}
+      className={className}
+      placeholder={placeholder}
+    />
+  );
+}
+
 /* ─── Job Line Item Row with Product Search ─── */
 function JobLineItemRow({
   item, isOnly, products, onUpdate, onRemove, onSaveNewProduct,
@@ -1105,17 +1155,17 @@ function JobLineItemRow({
         </div>
         <div className="col-span-2">
           <Label className="text-xs text-muted-foreground">Unit cost</Label>
-          <Input
-            type="number" step="0.01" min={0} value={item.unit_cost || ""}
-            onChange={(e) => onUpdate("unit_cost", parseFloat(e.target.value) || 0)}
+          <MoneyInput
+            value={item.unit_cost}
+            onValueChange={(val) => onUpdate("unit_cost", val)}
             placeholder="$0.00"
           />
         </div>
         <div className="col-span-2">
           <Label className="text-xs text-muted-foreground">Unit price</Label>
-          <Input
-            type="number" step="0.01" min={0} value={item.unit_price || ""}
-            onChange={(e) => onUpdate("unit_price", parseFloat(e.target.value) || 0)}
+          <MoneyInput
+            value={item.unit_price}
+            onValueChange={(val) => onUpdate("unit_price", val)}
             placeholder="$0.00"
           />
         </div>

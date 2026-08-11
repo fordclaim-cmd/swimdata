@@ -25,6 +25,7 @@ import {
   Paperclip, Trash2, Image, Video, X,
 } from "lucide-react";
 import MobileHeader from "@/components/MobileHeader";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { removeStoredPaths } from "@/lib/storage-utils";
 import { PhotoLightbox, type LightboxPhoto } from "@/components/PhotoLightbox";
 
@@ -87,7 +88,13 @@ export default function Tasks() {
   const [assignedTo, setAssignedTo] = useState<string>("");
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
 
-  const { data: tasks = [], isLoading } = useQuery({
+  const {
+    data: tasks = [],
+    isLoading,
+    isError: tasksFailed,
+    error: tasksError,
+    refetch: refetchTasks,
+  } = useQuery({
     queryKey: ["tasks"],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -272,6 +279,9 @@ export default function Tasks() {
   });
 
   const { visibleItems: visibleTasks, hasMore: tasksHasMore, sentinelRef: tasksSentinel } = useInfiniteScroll(filtered);
+
+  // Distinguishes "your filters hid everything" from "no tasks have been created yet".
+  const hasTaskFilters = search.trim() !== "" || statusFilter !== "all";
 
   const getCustomerName = (id: string | null) => customers.find((c) => c.id === id)?.name || "";
   const getLocationName = (id: string | null) => locations.find((l) => l.id === id)?.name || "";
@@ -494,8 +504,33 @@ export default function Tasks() {
         {/* Task List */}
         {isLoading ? (
           <p className="text-muted-foreground text-center py-8">Loading tasks...</p>
+        ) : tasksFailed ? (
+          <QueryErrorState
+            title="Couldn't load tasks"
+            error={tasksError}
+            onRetry={refetchTasks}
+          />
         ) : filtered.length === 0 ? (
-          <p className="text-muted-foreground text-center py-8">No tasks found</p>
+          <div className="text-center py-12">
+            <CheckCircle2 className="h-10 w-10 mx-auto text-muted-foreground/30 mb-3" />
+            <p className="text-sm font-medium text-foreground">
+              {hasTaskFilters ? "No tasks match your filters" : "No tasks yet"}
+            </p>
+            <p className="text-xs text-muted-foreground mt-1">
+              {hasTaskFilters
+                ? "Try a different status or search term."
+                : "Create your first task to get started."}
+            </p>
+            {!hasTaskFilters && canEdit && (
+              <Button
+                variant="outline"
+                className="mt-4 gap-2"
+                onClick={() => (isMobile ? navigate("/tasks/new") : setDialogOpen(true))}
+              >
+                <Plus className="h-4 w-4" /> New Task
+              </Button>
+            )}
+          </div>
         ) : (
           <div className="space-y-2">
             {visibleTasks.map((task) => {

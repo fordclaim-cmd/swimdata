@@ -5,6 +5,29 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version',
 };
 
+// Two distinct Google keys. GOOGLE_MAPS_API_KEY is HTTP-referrer-restricted so it only works
+// from the browser JS SDK; calling the web-service endpoints with it returns REQUEST_DENIED.
+// GOOGLE_API_KEY is unrestricted/IP-restricted and is the one to use for server-side calls.
+// Falling back keeps existing deployments working until the new secret is added.
+function getServerKey(): string | undefined {
+  const serverKey = Deno.env.get('GOOGLE_API_KEY');
+  if (serverKey) return serverKey;
+  const fallback = Deno.env.get('GOOGLE_MAPS_API_KEY');
+  if (fallback) {
+    console.warn(
+      '[maps-api] GOOGLE_API_KEY is not set; falling back to the browser key GOOGLE_MAPS_API_KEY ' +
+      'for server-side Google API calls. If that key is HTTP-referrer-restricted these requests ' +
+      'will fail with REQUEST_DENIED. Set the GOOGLE_API_KEY secret (unrestricted or IP-restricted).',
+    );
+  }
+  return fallback;
+}
+
+// Never returned to the browser — server-side use only.
+const serverKey = getServerKey();
+// Safe to hand to the browser: referrer-restricted, for the Maps JS SDK.
+const browserKey = Deno.env.get('GOOGLE_MAPS_API_KEY');
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, { headers: corsHeaders });
@@ -28,13 +51,26 @@ Deno.serve(async (req) => {
     return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
   }
 
-  const key = Deno.env.get('GOOGLE_MAPS_API_KEY');
-  if (!key) {
+  const url = new URL(req.url);
+  const action = url.searchParams.get('action');
+
+  // Every action below calls a Google *web service* from this server; only the default
+  // (no action) branch vends a key to the browser.
+  const isServerAction = action === 'autocomplete' || action === 'place-details'
+    || action === 'geocode' || action === 'directions';
+
+  if (isServerAction && !serverKey) {
+    console.error('[maps-api] No server-side Google key available. Set the GOOGLE_API_KEY secret.');
+    return new Response(JSON.stringify({ error: 'Maps key not configured' }), { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+  }
+  if (!isServerAction && !browserKey) {
+    console.error('[maps-api] No browser Maps key available. Set the GOOGLE_MAPS_API_KEY secret.');
     return new Response(JSON.stringify({ error: 'Maps key not configured' }), { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
   }
 
-  const url = new URL(req.url);
-  const action = url.searchParams.get('action');
+  // Non-null by the guards above. Server actions never see the browser key unless it is the
+  // fallback, and the browser never sees the server key.
+  const key = (isServerAction ? serverKey : browserKey) as string;
 
   if (action === 'autocomplete') {
     let body: Record<string, unknown>;
@@ -151,7 +187,8 @@ Deno.serve(async (req) => {
     return new Response(JSON.stringify(dirData), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
   }
 
-  // Return API key for Maps JS SDK (only to verified authenticated users)
-  // The key should have HTTP Referrer restrictions in Google Cloud Console
-  return new Response(JSON.stringify({ key }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+  // Return the browser key for the Maps JS SDK (only to verified authenticated users).
+  // This is GOOGLE_MAPS_API_KEY, which must have HTTP Referrer restrictions in Google Cloud
+  // Console. GOOGLE_API_KEY is never sent here — it is unrestricted and server-side only.
+  return new Response(JSON.stringify({ key: browserKey }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
 });

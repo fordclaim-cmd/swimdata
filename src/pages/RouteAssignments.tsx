@@ -10,7 +10,10 @@ import {
 } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
+import { format, nextDay, startOfDay } from "date-fns";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import { isDuplicateAssignmentError } from "@/lib/visit-cadence";
+import { scheduleVisitsForAssignment } from "./RouteBuilder";
 
 interface TechProfile {
   user_id: string;
@@ -154,13 +157,22 @@ export default function RouteAssignments() {
   async function assignLocation(locationId: string, techId: string, day: number) {
     const prevAssignments = allAssignments;
     const location = allLocations.find((l) => l.id === locationId);
+    const frequency = location?.visit_frequency || "weekly_maintenance";
+    // First occurrence of the chosen weekday on/after today. Doubles as the
+    // cadence anchor and as the date the generated visits start from.
+    const today = startOfDay(new Date());
+    const anchorDate = format(
+      today.getDay() === day ? today : nextDay(today, day as 0 | 1 | 2 | 3 | 4 | 5 | 6),
+      "yyyy-MM-dd",
+    );
+    const routeOrder = (allAssignments.filter((a) => a.agent_id === techId && a.day_of_week === day).length || 0) + 1;
     const tempAssignment = {
       id: `temp-${locationId}-${techId}-${day}-${Date.now()}`,
       property_id: locationId,
       agent_id: techId,
       day_of_week: day,
-      visit_frequency: location?.visit_frequency || "weekly_maintenance",
-      route_order: (allAssignments.filter((a) => a.agent_id === techId && a.day_of_week === day).length || 0) + 1,
+      visit_frequency: frequency,
+      route_order: routeOrder,
       locations: location,
     };
     setAllAssignments((curr) => [...curr, tempAssignment]);
@@ -170,18 +182,41 @@ export default function RouteAssignments() {
         property_id: locationId,
         agent_id: techId,
         day_of_week: day,
-        visit_frequency: (location?.visit_frequency || "weekly_maintenance") as any,
-        route_order: tempAssignment.route_order,
+        visit_frequency: frequency as any,
+        route_order: routeOrder,
+        anchor_date: anchorDate,
       })
       .select("id, property_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, lat, lng, customers(name))")
       .single();
     if (error) {
       setAllAssignments(prevAssignments);
-      toast.error("Failed to assign: " + error.message);
+      toast.error(
+        isDuplicateAssignmentError(error)
+          ? "This pool is already on a route for that day."
+          : "Failed to assign: " + error.message,
+      );
       return;
     }
     if (data) setAllAssignments((curr) => curr.map((a) => (a.id === tempAssignment.id ? data : a)));
-    toast.success("Pool assigned");
+    toast.success("Pool assigned", { description: "Scheduling visits in the background…" });
+
+    // Without these rows the tech has nothing to check into until the nightly
+    // materialize-visits run catches up. Same backfill RouteBuilder performs.
+    void (async () => {
+      const ok = await scheduleVisitsForAssignment({
+        propertyId: locationId,
+        agentId: techId,
+        routeAssignmentId: data?.id ?? null,
+        startDate: anchorDate,
+        frequency,
+        routeOrder,
+      });
+      if (!ok) {
+        toast.error("Some visits failed to schedule", {
+          description: "Remove and re-add the stop to fill in any gaps.",
+        });
+      }
+    })();
   }
 
   async function unassignLocation(assignmentId: string) {
@@ -194,6 +229,22 @@ export default function RouteAssignments() {
     if (error) {
       setAllAssignments(prevAssignments);
       toast.error("Failed to remove: " + error.message);
+      return;
+    }
+    // Drop the visits this assignment already generated, otherwise the tech
+    // keeps seeing the stop. Mirrors apply-route-changes' cleanup: only
+    // still-scheduled visits from today forward, so history stays intact.
+    const todayISO = format(startOfDay(new Date()), "yyyy-MM-dd");
+    const { error: visitsError } = await supabase
+      .from("visits")
+      .delete()
+      .eq("route_assignment_id", assignmentId)
+      .gte("scheduled_date", todayISO)
+      .eq("status", "scheduled");
+    if (visitsError) {
+      toast.error("Pool removed, but its upcoming visits could not be cleared.", {
+        description: visitsError.message,
+      });
       return;
     }
     toast.success("Pool removed from route");

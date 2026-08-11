@@ -11,7 +11,7 @@ import { format, addDays, nextDay, startOfDay } from "date-fns";
 import { GoogleMap, useJsApiLoader, Marker, Polyline } from "@react-google-maps/api";
 import {
   Zap, Loader2, Plus, X, UserCheck, Trash2, ChevronsUpDown, Check,
-  RefreshCw, GripVertical,
+  RefreshCw, GripVertical, AlertTriangle,
 } from "lucide-react";
 import {
   DndContext, closestCenter, PointerSensor, KeyboardSensor, useSensor, useSensors,
@@ -63,6 +63,7 @@ interface LocationOption {
   assigned_agent_id: string | null;
   customers: { name: string } | null;
   end_date?: string | null;
+  created_at?: string | null;
 }
 
 interface RouteAssignmentRow {
@@ -90,6 +91,86 @@ const FREQUENCIES = [
   { value: "biweekly_maintenance", label: "Bi-Weekly" },
   { value: "triweekly_maintenance", label: "Tri-Weekly" },
 ];
+
+// How far back the picker looks for a "last service" date. Bounded so the
+// lookup stays a handful of pages instead of the whole visit history; anything
+// older simply reads as "no service in the last 12 months", which is the answer
+// the dispatcher needs anyway.
+const LAST_SERVICE_LOOKBACK_DAYS = 365;
+
+// 1,000-row cap workaround (same shape as Jobs.tsx / Pools.tsx).
+async function paginateAll<T = any>(
+  build: (from: number, to: number) => any,
+  pageSize = 1000,
+): Promise<T[]> {
+  const all: T[] = [];
+  let from = 0;
+  for (;;) {
+    const to = from + pageSize - 1;
+    const { data, error } = await build(from, to);
+    if (error) throw error;
+    const rows = (data as T[]) || [];
+    all.push(...rows);
+    if (rows.length < pageSize) break;
+    from += pageSize;
+  }
+  return all;
+}
+
+/**
+ * Backfill the recurring visits for a freshly created route_assignment.
+ *
+ * Exported because RouteAssignments' quick-assign needs identical behaviour:
+ * without these rows the tech has nothing to check into until the nightly
+ * materialize-visits run catches up. Returns false if any batch failed so the
+ * caller can warn.
+ */
+export async function scheduleVisitsForAssignment({
+  propertyId,
+  agentId,
+  routeAssignmentId,
+  startDate,
+  frequency,
+  routeOrder,
+  endDate = null,
+  occurrences = 52,
+}: {
+  propertyId: string;
+  agentId: string;
+  routeAssignmentId: string | null;
+  startDate: string;
+  frequency: string;
+  routeOrder: number;
+  endDate?: string | null;
+  occurrences?: number;
+}): Promise<boolean> {
+  const intervalDays = visitFrequencyIntervalDays(frequency);
+  const capDate = endDate ? new Date(endDate + "T12:00:00").getTime() : null;
+  const inserts = [] as Array<{
+    property_id: string; agent_id: string; scheduled_date: string; visit_type: string; route_order: number; route_assignment_id: string | null;
+  }>;
+  const start = new Date(startDate + "T12:00:00");
+  for (let w = 0; w < occurrences; w++) {
+    // Step by the frequency's interval so bi-weekly / tri-weekly are respected.
+    const d = addDays(start, w * intervalDays);
+    if (capDate !== null && d.getTime() > capDate) break;
+    inserts.push({
+      property_id: propertyId,
+      agent_id: agentId,
+      scheduled_date: format(d, "yyyy-MM-dd"),
+      visit_type: frequency,
+      route_order: routeOrder,
+      route_assignment_id: routeAssignmentId,
+    });
+  }
+  // Run batches in parallel — much faster than sequential 50/req loop
+  const batches: typeof inserts[] = [];
+  for (let i = 0; i < inserts.length; i += 50) batches.push(inserts.slice(i, i + 50));
+  const results = await Promise.allSettled(
+    batches.map((b) => supabase.from("visits").upsert(b as any, { onConflict: "route_assignment_id,scheduled_date", ignoreDuplicates: true })),
+  );
+  return !results.some((r) => r.status === "rejected" || (r.status === "fulfilled" && r.value.error));
+}
 
 export default function RouteBuilder() {
   const { user, isAdmin, isManager } = useAuth();
@@ -142,7 +223,7 @@ export default function RouteBuilder() {
     queryFn: async () => {
       const { data } = await supabase
         .from("locations")
-        .select("id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name)")
+        .select("id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, created_at, customers(name)")
         .eq("active", true)
         .order("name");
       return (data ?? []) as unknown as LocationOption[];
@@ -150,6 +231,69 @@ export default function RouteBuilder() {
     enabled: !!user,
     staleTime: 0,
     refetchOnMount: "always",
+    gcTime: 30 * 60 * 1000,
+  });
+
+  // Which pools are genuinely on somebody's route. locations.assigned_agent_id
+  // is unreliable — new pools get stamped with whoever created them — so
+  // "unassigned" has to mean "no live route_assignment".
+  const assignedIdsKey = ["route-builder", "assigned-property-ids"] as const;
+  const {
+    data: assignedPropertyIds = [],
+    isError: assignedIdsError,
+    refetch: refetchAssignedIds,
+  } = useQuery<string[]>({
+    queryKey: assignedIdsKey as unknown as any[],
+    queryFn: async () => {
+      const today = format(startOfDay(new Date()), "yyyy-MM-dd");
+      const rows = await paginateAll<{ property_id: string }>((from, to) =>
+        supabase
+          .from("route_assignments")
+          .select("property_id")
+          .eq("active", true)
+          // apply-route-changes retires a stop by stamping end_date, not by
+          // clearing active — an assignment that already ran out is free again.
+          .or(`end_date.is.null,end_date.gte.${today}`)
+          // id breaks ties — range() pagination over a non-unique sort key can
+          // silently skip or repeat rows.
+          .order("property_id")
+          .order("id")
+          .range(from, to),
+      );
+      return Array.from(new Set(rows.map((r) => r.property_id)));
+    },
+    enabled: !!user,
+    staleTime: 60 * 1000,
+    gcTime: 30 * 60 * 1000,
+  });
+  const assignedIdSet = useMemo(() => new Set(assignedPropertyIds), [assignedPropertyIds]);
+
+  // Last completed visit per pool, for the picker. One paginated pass over the
+  // look-back window — never one query per row.
+  const { data: lastServiceByProperty } = useQuery<Record<string, string>>({
+    queryKey: ["route-builder", "last-service"],
+    queryFn: async () => {
+      const cutoff = format(addDays(startOfDay(new Date()), -LAST_SERVICE_LOOKBACK_DAYS), "yyyy-MM-dd");
+      const rows = await paginateAll<{ property_id: string; scheduled_date: string; completed_at: string | null }>((from, to) =>
+        supabase
+          .from("visits")
+          .select("property_id, scheduled_date, completed_at")
+          .eq("status", "completed")
+          .gte("scheduled_date", cutoff)
+          .order("scheduled_date")
+          .order("id")
+          .range(from, to),
+      );
+      const latest: Record<string, string> = {};
+      for (const r of rows) {
+        const day = r.completed_at ? r.completed_at.slice(0, 10) : r.scheduled_date;
+        if (!latest[r.property_id] || day > latest[r.property_id]) latest[r.property_id] = day;
+      }
+      return latest;
+    },
+    // Only worth fetching once the dispatcher actually opens the picker.
+    enabled: !!user && locDropdownOpen,
+    staleTime: 5 * 60 * 1000,
     gcTime: 30 * 60 * 1000,
   });
 
@@ -270,10 +414,19 @@ export default function RouteBuilder() {
   const patchLocations = (updater: (prev: LocationOption[]) => LocationOption[]) => {
     queryClient.setQueryData<LocationOption[]>(["route-builder", "locations"], (prev) => updater(prev ?? []));
   };
+  const patchAssignedIds = (updater: (prev: string[]) => string[]) => {
+    queryClient.setQueryData<string[]>(assignedIdsKey as unknown as any[], (prev) => updater(prev ?? []));
+  };
+  // A pool can sit on several days' routes, so removing one stop doesn't
+  // necessarily free it — refetch rather than guess.
+  const refreshAssignedIds = () => {
+    queryClient.invalidateQueries({ queryKey: assignedIdsKey as unknown as any[] });
+  };
   const rollback = () => {
     queryClient.invalidateQueries({ queryKey: techRouteKey as any });
     queryClient.invalidateQueries({ queryKey: weekVisitsKey as any });
     queryClient.invalidateQueries({ queryKey: ["route-builder", "locations"] });
+    queryClient.invalidateQueries({ queryKey: assignedIdsKey as unknown as any[] });
   };
 
   const computeEndDate = (start: string, stopAfter: string): string | null => {
@@ -342,6 +495,7 @@ export default function RouteBuilder() {
       toast({ title: "Removed from next week's route" });
       try {
         await applyRouteChanges(selectedTechId, desired);
+        refreshAssignedIds();
       } catch (err: any) {
         toast({ title: "Error", description: err?.message || String(err), variant: "destructive" });
         if (removed) patchDisplayStops((prev) => [...prev, removed]);
@@ -358,7 +512,9 @@ export default function RouteBuilder() {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       if (removed) patchDisplayStops((prev) => [...prev, removed]);
       rollback();
+      return;
     }
+    refreshAssignedIds();
   };
 
   const handleReassign = async (assignmentId: string, newTechId: string) => {
@@ -408,6 +564,7 @@ export default function RouteBuilder() {
       toast({ title: `Removed ${snapshot.length} stops from next week's route` });
       try {
         await applyRouteChanges(selectedTechId, []);
+        refreshAssignedIds();
       } catch (err: any) {
         toast({ title: "Error", description: err?.message || String(err), variant: "destructive" });
         patchDisplayStops(() => snapshot);
@@ -425,7 +582,9 @@ export default function RouteBuilder() {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       patchDisplayStops(() => snapshot);
       rollback();
+      return;
     }
+    refreshAssignedIds();
   };
 
   const handleAssignAll = async () => {
@@ -623,6 +782,7 @@ export default function RouteBuilder() {
       };
       const desired = [...displayStops, newStop].map((l, i) => toDesiredStop(l, i + 1));
       patchDisplayStops(() => [...displayStops, newStop]);
+      patchAssignedIds((prev) => (prev.includes(selectedLocationId) ? prev : [...prev, selectedLocationId]));
       setSelectedLocationId("");
       setLoading(false);
       toast({ title: "Added to next week's route", description: "Scheduling visits in the background…" });
@@ -671,40 +831,25 @@ export default function RouteBuilder() {
     if (tempAssignmentId && routeAssignmentId) {
       patchDisplayStops((prev) => prev.map((l) => l.assignmentId === tempAssignmentId ? { ...l, assignmentId: routeAssignmentId } : l));
     }
+    patchAssignedIds((prev) => (prev.includes(selectedLocationId) ? prev : [...prev, selectedLocationId]));
 
     // Free the UI immediately; backfill 52 weeks of visits in the background.
+    const backfillLocationId = selectedLocationId;
     setSelectedLocationId("");
     setLoading(false);
     toast({ title: "Route assignment added", description: "Scheduling visits in the background…" });
 
     void (async () => {
-      const intervalDays = visitFrequencyIntervalDays(frequency);
-      const capDate = endDate ? new Date(endDate + "T12:00:00").getTime() : null;
-      const inserts = [] as Array<{
-        property_id: string; agent_id: string; scheduled_date: string; visit_type: string; route_order: number; route_assignment_id: string | null;
-      }>;
-      const start = new Date(startDate + "T12:00:00");
-      for (let w = 0; w < 52; w++) {
-        // Step by the frequency's interval so bi-weekly / tri-weekly are respected.
-        const d = addDays(start, w * intervalDays);
-        if (capDate !== null && d.getTime() > capDate) break;
-        inserts.push({
-          property_id: selectedLocationId,
-          agent_id: selectedTechId,
-          scheduled_date: format(d, "yyyy-MM-dd"),
-          visit_type: frequency as any,
-          route_order: routeOrder,
-          route_assignment_id: routeAssignmentId,
-        });
-      }
-      // Run batches in parallel — much faster than sequential 50/req loop
-      const batches: typeof inserts[] = [];
-      for (let i = 0; i < inserts.length; i += 50) batches.push(inserts.slice(i, i + 50));
-      const results = await Promise.allSettled(
-        batches.map((b) => supabase.from("visits").upsert(b as any, { onConflict: "route_assignment_id,scheduled_date", ignoreDuplicates: true })),
-      );
-      const failed = results.some((r) => r.status === "rejected" || (r.status === "fulfilled" && r.value.error));
-      if (failed) {
+      const ok = await scheduleVisitsForAssignment({
+        propertyId: backfillLocationId,
+        agentId: selectedTechId,
+        routeAssignmentId,
+        startDate,
+        frequency,
+        routeOrder,
+        endDate,
+      });
+      if (!ok) {
         toast({ title: "Some visits failed to schedule", description: "Retry from the route to fill in any gaps.", variant: "destructive" });
       }
     })();
@@ -777,15 +922,31 @@ export default function RouteBuilder() {
 
   // Counts for the location filter dropdown
   const locationFilterCounts = useMemo(() => ({
-    unassigned: locations.filter((l) => !l.assigned_agent_id).length,
-    assigned: locations.filter((l) => !!l.assigned_agent_id).length,
-  }), [locations]);
+    unassigned: locations.filter((l) => !assignedIdSet.has(l.id)).length,
+    assigned: locations.filter((l) => assignedIdSet.has(l.id)).length,
+  }), [locations, assignedIdSet]);
 
   // Memoize combobox list so each keystroke doesn't re-run filter() over 1000s of rows
   const comboboxLocations = useMemo(
-    () => locations.filter((l) => locFilter === "unassigned" ? !l.assigned_agent_id : !!l.assigned_agent_id),
-    [locations, locFilter],
+    () => locations.filter((l) => locFilter === "unassigned" ? !assignedIdSet.has(l.id) : assignedIdSet.has(l.id)),
+    [locations, locFilter, assignedIdSet],
   );
+
+  // "Added Mar 4, 2026 · Last service Jul 28, 2026" for a picker row.
+  const locationHistoryLabel = (l: LocationOption) => {
+    const added = l.created_at ? `Added ${format(new Date(l.created_at), "MMM d, yyyy")}` : null;
+    let service: string;
+    // undefined = the lookup hasn't resolved yet; {} = resolved with no hits.
+    if (lastServiceByProperty === undefined) {
+      service = "checking service history…";
+    } else {
+      const last = lastServiceByProperty[l.id];
+      service = last
+        ? `Last service ${format(new Date(last + "T12:00:00"), "MMM d, yyyy")}`
+        : "No service in 12 months";
+    }
+    return [added, service].filter(Boolean).join(" · ");
+  };
 
 
   return (
@@ -991,9 +1152,24 @@ export default function RouteBuilder() {
                     <SelectItem value="assigned">Assigned</SelectItem>
                   </SelectContent>
                 </Select>
-                <span className="inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-primary/10 text-[10px] font-bold text-primary">
-                  {locationFilterCounts[locFilter]}
-                </span>
+                {assignedIdsError ? (
+                  // Without this lookup every pool falsely reads as unassigned,
+                  // which invites double-booking — say so instead of showing a
+                  // confident wrong count.
+                  <button
+                    type="button"
+                    onClick={() => refetchAssignedIds()}
+                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-destructive hover:underline"
+                    title="Couldn't check which pools are already on a route"
+                  >
+                    <AlertTriangle className="h-3 w-3" />
+                    Can't tell what's assigned — retry
+                  </button>
+                ) : (
+                  <span className="inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-primary/10 text-[10px] font-bold text-primary">
+                    {locationFilterCounts[locFilter]}
+                  </span>
+                )}
               </div>
 
               <Popover open={locDropdownOpen} onOpenChange={setLocDropdownOpen}>
@@ -1023,11 +1199,16 @@ export default function RouteBuilder() {
                                 setLocDropdownOpen(false);
                               }}
                             >
-                              <Check className={cn("mr-2 h-4 w-4", selectedLocationId === l.id ? "opacity-100" : "opacity-0")} />
-                              <span className="truncate">
-                                {l.customers?.name ? <span className="font-medium">{l.customers.name}</span> : null}
-                                {l.customers?.name ? " — " : ""}{l.name}
-                              </span>
+                              <Check className={cn("mr-2 h-4 w-4 shrink-0", selectedLocationId === l.id ? "opacity-100" : "opacity-0")} />
+                              <div className="min-w-0 flex-1">
+                                <span className="truncate block">
+                                  {l.customers?.name ? <span className="font-medium">{l.customers.name}</span> : null}
+                                  {l.customers?.name ? " — " : ""}{l.name}
+                                </span>
+                                <span className="truncate block text-[10px] text-muted-foreground">
+                                  {locationHistoryLabel(l)}
+                                </span>
+                              </div>
                             </CommandItem>
                           ))}
                       </CommandGroup>

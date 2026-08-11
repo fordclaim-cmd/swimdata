@@ -50,6 +50,7 @@ export default function AddCustomer() {
 
   // Pool/Location fields
   const [address, setAddress] = useState("");
+  const [poolName, setPoolName] = useState("");
   const [city, setCity] = useState("");
   const [state, setState] = useState("");
   const [zip, setZip] = useState("");
@@ -103,6 +104,9 @@ export default function AddCustomer() {
       setStep("pool");
       return;
     }
+    // The client was already inserted earlier in this flow (user stepped back from
+    // the pool step) — advance instead of creating a duplicate customer.
+    if (customerId && !isLeadMode) { setStep("pool"); return; }
     if (!customerName.trim()) { toast.error("Name is required"); return; }
 
     // For clients (non-leads), require email and phone
@@ -151,7 +155,10 @@ export default function AddCustomer() {
 
     toast.success("Client created!");
     logActivity({ action: "created", entityType: "customer", entityId: data.id, entityLabel: data.name });
-    navigate(`/customer/${data.id}`);
+    // A client with no serviceable property is dead weight — continue into the
+    // pool step instead of dropping the user on the customer page.
+    setCustomerId(data.id);
+    setStep("pool");
   }
 
   async function handleSavePool() {
@@ -166,9 +173,11 @@ export default function AddCustomer() {
     const { error } = await supabase
       .from("locations")
       .insert({
+        // No assigned_agent_id: a new pool is genuinely unassigned until someone
+        // routes it — stamping the creator hides it from the Unassigned list.
         customer_id: customerId,
-        assigned_agent_id: user?.id || null,
-        name: address.trim(),
+        // Optional nickname; blank falls back to the street address for display.
+        name: poolName.trim(),
         address: address.trim(),
         city: city.trim(),
         state: normalizeState(state) || state.trim(),
@@ -287,7 +296,7 @@ export default function AddCustomer() {
             )}
 
             <button onClick={handleSaveCustomer} disabled={saving} className="mt-6 flex w-full items-center justify-center gap-2 rounded-lg bg-primary py-3 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50">
-              {saving ? "Saving..." : isLeadMode ? "Save Lead" : useExisting ? "Next: Add Pool →" : "Save Client"}
+              {saving ? "Saving..." : isLeadMode ? "Save Lead" : "Next: Add Pool →"}
             </button>
           </>
         ) : (
@@ -306,6 +315,10 @@ export default function AddCustomer() {
                     {geocoding ? <Loader2 className="h-4 w-4 animate-spin" /> : "Verify"}
                   </button>
                 </div>
+              </div>
+              <div>
+                <label className={labelCls}>Location Name</label>
+                <input type="text" value={poolName} onChange={(e) => setPoolName(e.target.value)} placeholder="Optional nickname, e.g. Clubhouse Pool" className={inputCls} maxLength={100} />
               </div>
               <div className="grid grid-cols-3 gap-3">
                 <div>
@@ -353,6 +366,17 @@ export default function AddCustomer() {
               <Plus className="h-4 w-4" />
               {saving ? "Saving..." : "Save Pool"}
             </button>
+
+            {customerId && (
+              <button
+                type="button"
+                onClick={() => navigate(`/customer/${customerId}`)}
+                disabled={saving}
+                className="mt-3 w-full rounded-lg border border-input py-2.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:opacity-50"
+              >
+                Skip — add the pool later
+              </button>
+            )}
           </>
         )}
       </div>

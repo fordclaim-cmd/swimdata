@@ -5,7 +5,7 @@ import { StorageImage } from "@/components/StorageImage";
 import { PhotoLightbox, type LightboxPhoto } from "@/components/PhotoLightbox";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useParams, useNavigate } from "react-router-dom";
-import { fetchVisit, completeVisit, fetchLocationVisits, getNavigationUrl, VISIT_TYPE_LABELS } from "@/lib/pool-data";
+import { fetchVisit, completeVisit, saveVisitProgress, fetchLocationVisits, getNavigationUrl, VISIT_TYPE_LABELS } from "@/lib/pool-data";
 import { isNearLocation, PROXIMITY_RADIUS_METERS } from "@/lib/geo-utils";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
@@ -329,9 +329,11 @@ export default function VisitDetail() {
             locations: { ...(v?.locations || {}), lat: pos.lat, lng: pos.lng },
           }));
         }
-        await performAction(action, true);
+        // Don't claim success if the write failed — performAction has already
+        // explained why and kept the tech's notes/photos for a retry.
+        if (!(await performAction(action, true))) return;
         toast({
-          title: "Checked in ✓",
+          title: action === "check_in" ? "Checked in ✓" : "Visit completed ✓",
           description: "GPS coordinates saved to this pool — future visits will auto-verify.",
         });
       } catch (err: any) {
@@ -351,11 +353,12 @@ export default function VisitDetail() {
       const result = await isNearLocation(location.lat, location.lng);
       const verified = result.near;
       const distStr = result.distance < 1000 ? `${Math.round(result.distance)}m` : `${(result.distance / 1000).toFixed(1)}km`;
-      await performAction(action, verified);
+      if (!(await performAction(action, verified))) return;
+      const label = action === "check_in" ? "Check-in" : "Visit";
       if (verified) {
-        toast({ title: "Checked in ✓", description: `GPS verified — ${distStr} from location.` });
+        toast({ title: action === "check_in" ? "Checked in ✓" : "Visit completed ✓", description: `GPS verified — ${distStr} from location.` });
       } else {
-        toast({ title: "Checked in ✗", description: `You are ${distStr} away (outside ${PROXIMITY_RADIUS_METERS}m). Check-in saved but not GPS-verified.`, variant: "default" });
+        toast({ title: action === "check_in" ? "Checked in ✗" : "Visit completed ✗", description: `You are ${distStr} away (outside ${PROXIMITY_RADIUS_METERS}m). ${label} saved but not GPS-verified.`, variant: "default" });
       }
     } catch (err: any) {
       toast({ title: "GPS unavailable", description: "Could not verify location. Check-in saved without GPS verification.", variant: "default" });
@@ -365,37 +368,107 @@ export default function VisitDetail() {
     }
   }
 
-  async function performAction(action: "check_in" | "check_out", gpsVerified?: boolean | null) {
+  async function performAction(action: "check_in" | "check_out", gpsVerified?: boolean | null): Promise<boolean> {
     const now = new Date().toISOString();
     if (action === "check_in") {
       const updatePayload: any = { started_at: now, status: "in_progress" as const };
       if (gpsVerified !== undefined) updatePayload.gps_verified = gpsVerified;
       const { error } = await supabase.from("visits").update(updatePayload).eq("id", id!);
-      if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
+      if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return false; }
       setVisit((v: any) => ({ ...v, started_at: now, status: "in_progress", gps_verified: gpsVerified ?? null }));
       logActivity({ action: "started", entityType: "visit", entityId: id!, entityLabel: visit?.locations?.name || "Visit" });
-    } else {
-      const { error } = await supabase.from("visits").update({ completed_at: now, status: "completed" as const }).eq("id", id!);
-      if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
-      setVisit((v: any) => ({ ...v, completed_at: now, status: "completed" }));
-      logActivity({ action: "completed", entityType: "visit", entityId: id!, entityLabel: visit?.locations?.name || "Visit" });
-      // Best-effort: create a draft customer report (only for opted-in pools)
-      try {
-        supabase.functions
-          .invoke("create-visit-report-draft", { body: { visit_id: id } })
-          .then(() => {});
-      } catch (_) { /* non-fatal */ }
-      // Fire-and-forget: AI photo QA review
-      runQa(id!);
+      return true;
+    }
+    return submitCompletion();
+  }
+
+  /**
+   * The one path that marks a visit completed. It writes the notes the tech just
+   * typed and every photo they picked, and on failure keeps both in state so the
+   * work survives a dropped connection and can be retried.
+   */
+  async function submitCompletion(): Promise<boolean> {
+    let result: Awaited<ReturnType<typeof completeVisit>>;
+    try {
+      result = await completeVisit({
+        visitId: id!,
+        propertyId: visit?.property_id,
+        uploadedBy: user?.id || null,
+        photoFiles,
+        notes,
+      });
+    } catch (e: any) {
+      toast({
+        title: "Couldn't complete visit",
+        description: `${e?.message || "Save failed."} Your notes and photos are still here — try again when you have signal.`,
+        variant: "destructive",
+      });
+      return false;
+    }
+    if (result.photoUrls.length) {
+      setPhotoFiles([]);
+      setPhotoPreviews([]);
+      invalidatePhotos();
+    }
+    setVisit((v: any) => ({
+      ...v,
+      status: "completed",
+      completed_at: result.visit?.completed_at ?? new Date().toISOString(),
+      notes: result.visit?.notes ?? v?.notes,
+    }));
+    logActivity({ action: "completed", entityType: "visit", entityId: id!, entityLabel: visit?.locations?.name || "Visit" });
+    // Best-effort: create a draft customer report (only for opted-in pools)
+    try {
+      supabase.functions
+        .invoke("create-visit-report-draft", { body: { visit_id: id } })
+        .then(() => {});
+    } catch (_) { /* non-fatal */ }
+    // Fire-and-forget: AI photo QA review
+    runQa(id!);
+    return true;
+  }
+
+  // "Save Notes" — persists work in progress only. It must never complete the visit.
+  async function handleSaveNotes() {
+    if (!photoFiles.length && !notes.trim()) return;
+    setSubmitting(true);
+    try {
+      const result = await saveVisitProgress({
+        visitId: id!,
+        propertyId: visit?.property_id,
+        uploadedBy: user?.id || null,
+        photoFiles,
+        notes,
+      });
+      const saved = result.photoUrls.length;
+      // Only clear the picker once the files are actually on the server.
+      if (saved) {
+        setPhotoFiles([]);
+        setPhotoPreviews([]);
+        invalidatePhotos();
+      }
+      if (result.visit) setVisit((v: any) => ({ ...v, notes: result.visit.notes }));
+      toast({
+        title: "Saved",
+        description: saved ? `Notes and ${saved} photo${saved !== 1 ? "s" : ""} saved.` : "Notes saved.",
+      });
+    } catch (e: any) {
+      toast({
+        title: "Couldn't save",
+        description: `${e?.message || "Save failed."} Your notes and photos are still here — try again when you have signal.`,
+        variant: "destructive",
+      });
+    } finally {
+      setSubmitting(false);
     }
   }
 
   async function handleSubmit() {
     if (!photoFiles.length && !notes.trim()) return;
     setSubmitting(true);
-    const result = await completeVisit(id!, photoFiles[0] || null, notes.trim());
+    const ok = await submitCompletion();
     setSubmitting(false);
-    if (result) setSubmitted(true);
+    if (ok) setSubmitted(true);
   }
 
   // --- Guide media upload ---
@@ -1513,12 +1586,12 @@ export default function VisitDetail() {
               </button>
               {notes.trim() || photoFiles.length > 0 ? (
                 <button
-                  onClick={handleSubmit}
+                  onClick={handleSaveNotes}
                   disabled={submitting}
                   className="flex-1 flex items-center justify-center gap-1.5 rounded-2xl border border-primary/50 bg-transparent py-3 text-sm font-semibold text-primary min-h-[44px] active:bg-primary/5 transition-colors disabled:opacity-50"
                 >
                   {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                  Save Notes
+                  {submitting ? "Saving…" : "Save Notes"}
                 </button>
               ) : null}
             </div>

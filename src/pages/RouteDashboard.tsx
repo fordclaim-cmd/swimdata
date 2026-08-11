@@ -11,6 +11,7 @@ import { cacheVisitDetail } from "@/lib/offline-route-cache";
 import { haversineDistance } from "@/lib/geo-utils";
 import { visitFrequencyIntervalDays, isValidCadenceDate, isDuplicateAssignmentError } from "@/lib/visit-cadence";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import { persistRouteOrder, toRouteStopOrders } from "@/lib/route-order";
 import PullToRefresh from "@/components/PullToRefresh";
 
 function raceTimeout<T>(p: PromiseLike<T>, ms = 6000): Promise<T | { __timeout: true }> {
@@ -258,6 +259,12 @@ function SortableStopCard({ visit, index, canEditRoute, onStatusChange, onRemove
 
   const StatusIcon = visit.status === "completed" ? CheckCircle2 : visit.status === "in_progress" ? Loader2 : Circle;
 
+  const isWorkOrder = Boolean((visit as any)._isJob || (visit as any)._isRequest);
+  // Work orders often have no property row, so fall back to the client name we
+  // carried over from the job/request itself.
+  const clientName = visit.locations?.customers?.name || (visit as any)._clientName || null;
+  const description = isWorkOrder ? ((visit as any)._description as string | null) : null;
+
   return (
     <div ref={setNodeRef} style={style} className="rounded-lg glass-panel p-3 hover:border-primary/30 transition-colors">
       <div className="flex items-start gap-2">
@@ -288,12 +295,15 @@ function SortableStopCard({ visit, index, canEditRoute, onStatusChange, onRemove
               {VISIT_STATUS_LABELS[visit.status] || visit.status}
             </span>
           </div>
-          <p className="text-xs text-muted-foreground truncate">{visit.locations?.customers?.name}</p>
-          <p className="text-xs text-muted-foreground truncate flex items-center gap-1 mt-0.5">
-            <MapPin className="h-3 w-3 shrink-0" />
-            {visit.locations?.address}
-            {visit.locations?.city && `, ${visit.locations.city}`}
-          </p>
+          {clientName && <p className="text-xs text-muted-foreground truncate">{clientName}</p>}
+          {description && <p className="text-xs text-muted-foreground/80 truncate">{description}</p>}
+          {visit.locations?.address && (
+            <p className="text-xs text-muted-foreground truncate flex items-center gap-1 mt-0.5">
+              <MapPin className="h-3 w-3 shrink-0" />
+              {visit.locations.address}
+              {visit.locations.city && `, ${visit.locations.city}`}
+            </p>
+          )}
           {visit.scheduled_time && (
             <p className="text-xs text-muted-foreground mt-0.5 flex items-center gap-1">
               <Clock className="h-3 w-3" /> {visit.scheduled_time.slice(0, 5)}
@@ -323,7 +333,8 @@ function MobileStopCard({ visit, index, onClick }: {
   const isJob = Boolean((visit as any)._isJob);
   const isRequest = Boolean((visit as any)._isRequest);
   const name = isJob ? (visit as any)._jobTitle : isRequest ? (visit as any)._requestTitle : visit.locations?.name;
-  const customer = visit.locations?.customers?.name;
+  const customer = visit.locations?.customers?.name || (visit as any)._clientName || null;
+  const description = isJob || isRequest ? ((visit as any)._description as string | null) : null;
   const address = [visit.locations?.address, visit.locations?.city].filter(Boolean).join(", ");
 
   const statusConfig: Record<string, { label: string; cls: string }> = {
@@ -354,6 +365,7 @@ function MobileStopCard({ visit, index, onClick }: {
           </span>
         </div>
         {customer && <p className="text-xs text-muted-foreground mt-0.5">{customer}</p>}
+        {description && <p className="text-xs text-muted-foreground/80 mt-0.5 truncate">{description}</p>}
         {address && (
           <p className="flex items-center gap-1 text-xs text-muted-foreground mt-1 truncate">
             <MapPin className="h-3 w-3 shrink-0 text-muted-foreground" strokeWidth={2.5} />
@@ -424,6 +436,19 @@ export default function RouteDashboard() {
   const [optimizing, setOptimizing] = useState(false);
   const [unscheduledQuery, setUnscheduledQuery] = useState("");
   const visitsRequestSeq = useRef(0);
+  // The tech the dispatcher explicitly clicked. Mirrored into a ref so the async
+  // loaders can read it without a stale closure.
+  const [pinnedTechId, setPinnedTechId] = useState<string | null>(null);
+  const pinnedTechIdRef = useRef<string | null>(null);
+  // Suppresses the realtime reload triggered by our own reorder writes, which
+  // would otherwise re-read a half-written order and snap the list back.
+  const isReorderingRef = useRef(false);
+
+  const pinTech = useCallback((techId: string) => {
+    pinnedTechIdRef.current = techId;
+    setPinnedTechId(techId);
+    setSelectedTechId(techId);
+  }, []);
 
   // Dialogs
   const [moveDialog, setMoveDialog] = useState<{ visitId: string; newTechId: string } | null>(null);
@@ -449,21 +474,24 @@ export default function RouteDashboard() {
       if (!user || authLoading || routeAccessLoading) return;
       const cacheKey = `route-dash-${ROUTE_CACHE_VERSION}-techs-all`;
       // Hydrate from cache immediately
+      // Keep an explicitly picked tech selected whenever they're still in the list.
+      const resolveSelection = (rows: TechProfile[]) => (current: string | null) => {
+        const pinned = pinnedTechIdRef.current;
+        if (pinned && rows.some((tech) => tech.user_id === pinned)) return pinned;
+        return current && rows.some((tech) => tech.user_id === current) ? current : rows[0]?.user_id ?? null;
+      };
+
       const cached = cacheGet<TechProfile[]>(cacheKey);
       if (cached) {
         setTechs(cached.data);
-        setSelectedTechId((current) =>
-          current && cached.data.some((tech) => tech.user_id === current) ? current : cached.data[0]?.user_id ?? null
-        );
+        setSelectedTechId(resolveSelection(cached.data));
       }
       if (isOffline()) return;
       const raced = await raceTimeout(fetchRouteTechs(true));
       if ((raced as any).__timeout) return;
       const rows = (raced as any) as TechProfile[];
       setTechs(rows);
-      setSelectedTechId((current) =>
-        current && rows.some((tech) => tech.user_id === current) ? current : rows[0]?.user_id ?? null
-      );
+      setSelectedTechId(resolveSelection(rows));
       cacheSet(cacheKey, rows);
     }
     loadTechs();
@@ -479,11 +507,14 @@ export default function RouteDashboard() {
       scheduled_time: j.scheduled_time,
       status: j.status === "pending" ? "scheduled" : j.status,
       visit_type: j.job_type,
-      route_order: 9999,
+      // Jobs now carry a real route_order — only unordered ones sink to the bottom.
+      route_order: j.route_order ?? 9999,
       notes: j.notes,
       locations: j.locations,
       _isJob: true,
       _jobTitle: j.title,
+      _clientName: j.locations?.customers?.name || null,
+      _description: j.description || j.notes || null,
     })) as unknown as VisitWithLocation[];
   };
 
@@ -496,11 +527,13 @@ export default function RouteDashboard() {
       scheduled_time: r.scheduled_time,
       status: r.status === "new" ? "scheduled" : r.status,
       visit_type: r.request_type || "service_call",
-      route_order: 9998,
+      route_order: r.route_order ?? 9998,
       notes: r.description || null,
       locations: r.locations,
       _isRequest: true,
       _requestTitle: r.title,
+      _clientName: r.locations?.customers?.name || null,
+      _description: r.description || null,
     })) as unknown as VisitWithLocation[];
   };
 
@@ -539,9 +572,9 @@ export default function RouteDashboard() {
       .eq("scheduled_date", dateStr)
       .in("status", ["pending", "scheduled", "in_progress", "completed"]);
 
-    const requestsQuery = supabase
-      .from("requests")
-      .select("id, title, request_type, status, scheduled_date, scheduled_time, property_id, assigned_to, description, locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
+    // Cast: requests.route_order exists in the schema but not yet in the generated types.
+    const requestsQuery = (supabase.from("requests") as any)
+      .select("id, title, request_type, status, scheduled_date, scheduled_time, property_id, assigned_to, description, route_order, locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
       .eq("scheduled_date", dateStr)
       .not("status", "eq", "archived")
       .not("assigned_to", "is", null);
@@ -712,13 +745,13 @@ export default function RouteDashboard() {
     const channel = supabase
       .channel("route-visits")
       .on("postgres_changes", { event: "*", schema: "public", table: "visits", filter: `scheduled_date=eq.${dateStr}` }, () => {
-        loadVisits();
+        if (!isReorderingRef.current) loadVisits();
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "jobs", filter: `scheduled_date=eq.${dateStr}` }, () => {
-        loadVisits();
+        if (!isReorderingRef.current) loadVisits();
       })
       .on("postgres_changes", { event: "*", schema: "public", table: "requests", filter: `scheduled_date=eq.${dateStr}` }, () => {
-        loadVisits();
+        if (!isReorderingRef.current) loadVisits();
       })
       .subscribe();
     return () => { supabase.removeChannel(channel); };
@@ -756,12 +789,23 @@ export default function RouteDashboard() {
         .sort((a, b) => (a.route_order ?? 9999) - (b.route_order ?? 9999));
     });
 
-    // Save new order in parallel — only real visits, skip job pseudo-stops.
-    const updates = reordered
-      .filter((v) => !(v as any)._isJob && !(v as any)._isRequest)
-      .map((v, i) => supabase.from("visits").update({ route_order: i }).eq("id", v.id));
-    await Promise.all(updates);
-    toast({ title: "Route order updated" });
+    // One list, three tables — the shared helper writes visits, jobs and requests
+    // and pushes the visit order down to future occurrences of the assignment.
+    isReorderingRef.current = true;
+    try {
+      const result = await persistRouteOrder(toRouteStopOrders(reordered.map((v) => v.id)), {
+        agentId: selectedTechId,
+        date: dateStr,
+      });
+      if (!result.ok) {
+        toast({ title: "Couldn't save new order", description: result.error?.message, variant: "destructive" });
+        loadVisits();
+        return;
+      }
+      toast({ title: "Route order updated" });
+    } finally {
+      window.setTimeout(() => { isReorderingRef.current = false; }, 750);
+    }
   };
 
   // Optimistic status change
@@ -1003,15 +1047,18 @@ export default function RouteDashboard() {
     const final = [...completedLocked, ...ordered, ...pendingNonLocated];
     setVisits(final);
 
-    const updates = final.map((v, i) =>
-      supabase
-        .from("visits")
-        .update({ route_order: i })
-        .eq("id", v.id)
-        .eq("agent_id", selectedTechId)
-        .eq("scheduled_date", dateStr)
-    );
-    await Promise.all(updates);
+    isReorderingRef.current = true;
+    const result = await persistRouteOrder(toRouteStopOrders(final.map((v) => v.id)), {
+      agentId: selectedTechId,
+      date: dateStr,
+    });
+    window.setTimeout(() => { isReorderingRef.current = false; }, 750);
+    if (!result.ok) {
+      toast({ title: "Couldn't save the optimized order", description: result.error?.message, variant: "destructive" });
+      setOptimizing(false);
+      loadVisits();
+      return;
+    }
 
     setOptimizing(false);
     const techName = techs.find((t) => t.user_id === selectedTechId)?.full_name || "selected tech";
@@ -1034,12 +1081,26 @@ export default function RouteDashboard() {
   const progressPct = total > 0 ? Math.round((completed / total) * 100) : 0;
 
   const activeTechs = useMemo(
-    () => techs.filter((tech) => allDayVisits.some((visit) => visit.agent_id === tech.user_id)),
-    [techs, allDayVisits]
+    () =>
+      techs.filter(
+        (tech) =>
+          allDayVisits.some((visit) => visit.agent_id === tech.user_id) ||
+          // Keep an explicitly picked tech on screen even on a day they have no
+          // stops, so the pinned selection is always visible.
+          tech.user_id === pinnedTechId
+      ),
+    [techs, allDayVisits, pinnedTechId]
   );
 
   useEffect(() => {
     if (!canViewAllRoutes || loading) return;
+    // A refetch briefly repopulates allDayVisits with visits only, so a tech whose
+    // stops are all jobs/requests drops out of activeTechs for a tick. Honour the
+    // pinned tech instead of letting the selection jump to whoever is first.
+    if (pinnedTechId && techs.some((tech) => tech.user_id === pinnedTechId)) {
+      setSelectedTechId(pinnedTechId);
+      return;
+    }
     if (activeTechs.length === 0) {
       setSelectedTechId(null);
       setExpandedTechId(null);
@@ -1051,7 +1112,7 @@ export default function RouteDashboard() {
     setExpandedTechId((current) =>
       current && activeTechs.some((tech) => tech.user_id === current) ? current : null
     );
-  }, [activeTechs, canViewAllRoutes, loading]);
+  }, [activeTechs, techs, pinnedTechId, canViewAllRoutes, loading]);
 
   // Next stop for mobile action bar
   const nextStop = visits.find((v) => v.status === "in_progress") || visits.find((v) => v.status === "scheduled");
@@ -1382,7 +1443,7 @@ export default function RouteDashboard() {
                 >
                   <button
                     onClick={() => {
-                      setSelectedTechId(tech.user_id);
+                      pinTech(tech.user_id);
                       setExpandedTechId((prev) => (prev === tech.user_id ? null : tech.user_id));
                     }}
                     className="w-full p-3 text-left"
@@ -1467,17 +1528,27 @@ export default function RouteDashboard() {
                       ) : (
                         techVisits.map((stop, idx) => {
                           const isJob = Boolean((stop as any)._isJob);
-                          const typeLabel = isJob
-                            ? (VISIT_TYPE_LABELS[stop.visit_type] || "Job")
-                            : (VISIT_TYPE_LABELS[stop.visit_type] || "Maintenance");
-                          const address = stop.locations?.address || "";
-                          const name = isJob ? (stop as any)._jobTitle : (stop.locations?.name || "Unnamed");
+                          const isRequest = Boolean((stop as any)._isRequest);
+                          const typeLabel = isRequest
+                            ? "Work Order"
+                            : isJob
+                              ? (VISIT_TYPE_LABELS[stop.visit_type] || "Job")
+                              : (VISIT_TYPE_LABELS[stop.visit_type] || "Maintenance");
+                          // Work orders lead with the client, then the job title as the detail line.
+                          const clientName = stop.locations?.customers?.name || (stop as any)._clientName || null;
+                          const workOrderTitle = isJob ? (stop as any)._jobTitle : isRequest ? (stop as any)._requestTitle : null;
+                          const name = workOrderTitle
+                            ? (clientName || workOrderTitle)
+                            : (stop.locations?.name || "Unnamed");
+                          const address = workOrderTitle && clientName
+                            ? workOrderTitle
+                            : (stop.locations?.address || "");
 
                           return (
                             <button
                               key={stop.id}
                               onClick={() => {
-                                setSelectedTechId(tech.user_id);
+                                pinTech(tech.user_id);
                                 setActiveView("list");
                               }}
                               className="w-full text-left rounded-md px-2 py-1.5 hover:bg-muted transition-colors flex items-center gap-2"
@@ -1488,7 +1559,7 @@ export default function RouteDashboard() {
                                 {address && <p className="text-[10px] text-muted-foreground truncate">{address}</p>}
                               </div>
                               <span className={`shrink-0 text-[9px] font-semibold px-1.5 py-0.5 rounded-full ${
-                                isJob
+                                isJob || isRequest
                                   ? "bg-accent text-accent-foreground"
                                   : "bg-primary/10 text-primary"
                               }`}>

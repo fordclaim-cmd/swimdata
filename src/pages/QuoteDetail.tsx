@@ -1,4 +1,3 @@
-import { DEFAULT_COMPANY_EMAIL, DEFAULT_COMPANY_NAME } from "@/lib/company";
 import { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { logActivity } from "@/lib/activity-log";
 import { supabase } from "@/integrations/supabase/client";
@@ -141,15 +140,6 @@ export default function QuoteDetail() {
     queryFn: async () => {
       const { data, error } = await supabase.from("document_settings").select("quote_deposit_language, quote_show_qty, quote_show_unit_price, quote_show_total_cost, quote_show_totals_footer, quote_refer_as_estimate, quote_show_signature_line").eq("id", 1).single();
       if (error) throw error;
-      return data;
-    },
-    staleTime: 1000 * 60 * 5,
-  });
-
-  const { data: companySettings } = useQuery({
-    queryKey: ["company-settings"],
-    queryFn: async () => {
-      const { data } = await supabase.from("company_settings").select("company_name, email").limit(1).single();
       return data;
     },
     staleTime: 1000 * 60 * 5,
@@ -622,7 +612,7 @@ export default function QuoteDetail() {
               <Button
                 size="sm"
                 className="gap-1.5 h-9 px-4 text-sm font-semibold bg-primary text-primary-foreground"
-                onClick={() => setSmsDialogOpen(true)}
+                onClick={() => setEmailDialogOpen(true)}
                 disabled={acting}
               >
                 <Send className="h-4 w-4" /> Send Quote
@@ -641,7 +631,7 @@ export default function QuoteDetail() {
                 size="sm"
                 variant="outline"
                 className="gap-1.5 h-9 px-3 text-xs"
-                onClick={() => setSmsDialogOpen(true)}
+                onClick={() => setEmailDialogOpen(true)}
               >
                 <Send className="h-3.5 w-3.5" /> Send
               </Button>
@@ -1318,26 +1308,19 @@ export default function QuoteDetail() {
         customerName={quote.customers?.name || "Customer"}
         customerPhone={quote.customers?.phone || null}
         quoteNumber={quoteNumber}
-        companyName={companySettings?.company_name || DEFAULT_COMPANY_NAME}
-        onSent={async () => {
-          if (quote?.status === "draft" || quote?.status === "changes_requested") {
-            await updateStatus("sent", { sent_at: new Date().toISOString() });
-          }
-        }}
       />
 
       <QuoteEmailDialog
         open={emailDialogOpen}
         onOpenChange={setEmailDialogOpen}
-        onSend={async () => {
-          await updateStatus("sent", { sent_at: new Date().toISOString() });
-        }}
         customerName={quote.customers?.name || "Customer"}
         customerEmail={quote.customers?.email || null}
         quoteNumber={quoteNumber}
-        companyName={companySettings?.company_name || DEFAULT_COMPANY_NAME}
-        companyEmail={companySettings?.email || DEFAULT_COMPANY_EMAIL}
-        totalFormatted={formatCents(quote.amount_total || 0)}
+        // Quote email has no server-side template, so the only honest action is
+        // recording that the user sent it themselves.
+        onMarkSent={async () => {
+          await updateStatus("sent", { sent_at: new Date().toISOString() });
+        }}
       />
 
       {/* Deposit Dialog */}

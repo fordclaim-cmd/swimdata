@@ -19,6 +19,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import MobileHeader from "@/components/MobileHeader";
 import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { Navigate } from "react-router-dom";
 import { format, subDays, startOfWeek, startOfMonth, startOfYear, subMonths, subYears } from "date-fns";
 
@@ -71,7 +72,13 @@ export default function Quotes() {
   const [salespersonFilter, setSalespersonFilter] = useState("all");
   const [salespersonOpen, setSalespersonOpen] = useState(false);
   const [salespersonSearch, setSalespersonSearch] = useState("");
-  const { data: quotes = [], isLoading } = useQuery({
+  const {
+    data: quotes = [],
+    isLoading,
+    isError: quotesFailed,
+    error: quotesError,
+    refetch: refetchQuotes,
+  } = useQuery({
     queryKey: ["quotes"],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -169,6 +176,13 @@ export default function Quotes() {
   }, [quotes, search, statusFilter, salespersonFilter, sortKey, sortDir, dateRange, customFrom, customTo]);
 
   const { visibleItems: visibleQuotes, hasMore: quotesHasMore, sentinelRef: quotesSentinel } = useInfiniteScroll(filtered);
+
+  // Distinguishes "your filters hid everything" from "no quotes have been written yet".
+  const hasQuoteFilters =
+    search.trim() !== "" ||
+    statusFilter !== "all" ||
+    salespersonFilter !== "all" ||
+    dateRange !== "all";
 
   if (!canAccess) return <Navigate to="/" replace />;
 
@@ -514,13 +528,28 @@ export default function Quotes() {
           <div className="flex justify-center py-20">
             <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
           </div>
+        ) : quotesFailed ? (
+          <QueryErrorState
+            title="Couldn't load quotes"
+            error={quotesError}
+            onRetry={refetchQuotes}
+          />
         ) : filtered.length === 0 ? (
           <div className="text-center py-20">
             <FileText className="h-12 w-12 mx-auto text-muted-foreground/30 mb-3" />
-            <p className="text-muted-foreground">No quotes found</p>
-            <Button onClick={() => navigate("/quotes/new")} className="mt-4 gap-2 md:hidden">
-              <Plus className="h-4 w-4" /> Create your first quote
-            </Button>
+            <p className="text-sm font-medium text-foreground">
+              {hasQuoteFilters ? "No quotes match your filters" : "No quotes yet"}
+            </p>
+            <p className="text-xs text-muted-foreground mt-1">
+              {hasQuoteFilters
+                ? "Try a different status, salesperson, date range, or search term."
+                : "Write your first quote to start the estimate pipeline."}
+            </p>
+            {!hasQuoteFilters && canCreateQuote && (
+              <Button onClick={() => navigate("/quotes/new")} className="mt-4 gap-2">
+                <Plus className="h-4 w-4" /> Create your first quote
+              </Button>
+            )}
           </div>
         ) : (
           <>

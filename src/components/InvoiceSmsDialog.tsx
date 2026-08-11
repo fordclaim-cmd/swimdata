@@ -1,12 +1,8 @@
-import { useState, useMemo } from "react";
-import { X, Loader2, Send } from "lucide-react";
+import { Copy, MessageSquareOff } from "lucide-react";
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { Textarea } from "@/components/ui/textarea";
-import { Label } from "@/components/ui/label";
-import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { useToast } from "@/hooks/use-toast";
 
@@ -20,109 +16,77 @@ interface InvoiceSmsDialogProps {
   totalFormatted: string;
 }
 
+/**
+ * No outbound SMS path exists in this workspace — the OpenPhone integration is
+ * inbound only (webhook + backfill). Rather than show a composer behind a
+ * permanently disabled Send button, this explains what is missing.
+ */
 export default function InvoiceSmsDialog({
   open, onOpenChange,
   customerName, customerPhone, invoiceNumber,
-  companyName, totalFormatted,
 }: InvoiceSmsDialogProps) {
   const { toast } = useToast();
-  const [sending, setSending] = useState(false);
 
-  const firstName = customerName.split(" ")[0];
-
-  const defaultMessage = `Hi ${firstName}, Friendly reminder about your invoice from ${companyName} for ${totalFormatted}.`;
-
-  const [message, setMessage] = useState(defaultMessage);
-
-  const previewMessage = useMemo(() => {
-    return `${message}\n\nPay your invoice here https://pay.example.com/inv/${invoiceNumber}`;
-  }, [message, invoiceNumber]);
-
-  const charCount = message.length;
-
-  const handleSend = async () => {
-    if (!customerPhone) {
-      toast({ title: "No phone number", description: "This customer has no phone on file.", variant: "destructive" });
-      return;
-    }
-    toast({
-      title: "SMS sending isn't configured",
-      description: "No SMS provider is connected to this workspace. Nothing was sent. Ask an admin to configure an SMS backend.",
-      variant: "destructive",
-    });
+  const copyPhone = () => {
+    if (!customerPhone) return;
+    navigator.clipboard.writeText(customerPhone);
+    toast({ title: "Phone number copied" });
   };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[700px] p-0 gap-0">
-        <DialogHeader className="p-6 pb-4">
+      <DialogContent className="sm:max-w-[520px] p-0 gap-0">
+        <DialogHeader className="p-6 pb-3">
           <DialogTitle className="text-lg font-semibold">
-            Send invoice #{invoiceNumber} to {customerName} as a text message
+            Text invoice #{invoiceNumber} to {customerName}
           </DialogTitle>
         </DialogHeader>
 
-        <div className="px-6 pb-4 space-y-4">
-          {/* To field */}
-          <div className="flex items-center gap-3">
-            <Label className="text-sm text-muted-foreground w-8 shrink-0">To</Label>
-            <div className="flex-1 flex items-center gap-2 border border-border rounded-md px-3 py-2 bg-background">
-              {customerPhone ? (
-                <Badge variant="secondary" className="gap-1 font-normal">
-                  {customerPhone}
-                  <X className="h-3 w-3 opacity-50" />
-                </Badge>
-              ) : (
-                <span className="text-sm text-muted-foreground">No phone number on file</span>
-              )}
+        <div className="px-6 pb-5 space-y-4">
+          <div className="rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/40 p-4 space-y-1.5">
+            <div className="flex items-center gap-2">
+              <MessageSquareOff className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
+                Text messaging isn't set up yet
+              </p>
             </div>
+            <p className="text-xs text-amber-900/80 dark:text-amber-200/80">
+              Swimdata can receive texts through OpenPhone, but nothing can be sent from here yet.
+            </p>
           </div>
 
-          {/* Message + Preview side by side */}
-          <div className="flex gap-4">
-            {/* Left: editable message */}
-            <div className="flex-1 space-y-1.5">
-              <Label className="text-sm text-muted-foreground">Message</Label>
-              <Textarea
-                value={message}
-                onChange={(e) => setMessage(e.target.value)}
-                rows={6}
-                className="text-sm resize-y"
-              />
-              <div className="flex items-center justify-between">
-                <button className="text-xs text-primary hover:underline font-medium">
-                  Customize your default templates
-                </button>
-                <span className="text-xs text-muted-foreground">{charCount}</span>
-              </div>
-            </div>
+          <div className="space-y-1.5">
+            <p className="text-sm font-medium text-foreground">What an owner needs to set up</p>
+            <ul className="list-disc pl-4 space-y-1 text-xs text-muted-foreground">
+              <li>An SMS provider account with a number approved for business messaging.</li>
+              <li>The provider's API key stored as a Supabase secret.</li>
+              <li>An outbound send function, plus a public pay link to put in the message.</li>
+            </ul>
+          </div>
 
-            {/* Right: SMS bubble preview */}
-            <div className="flex-1 flex flex-col gap-2">
-              <div className="bg-emerald-600 text-white rounded-xl rounded-tr-sm p-3 text-sm whitespace-pre-wrap">
-                {previewMessage}
-              </div>
-              <p className="text-xs text-muted-foreground">
-                Your client can view the invoice in their client hub.
-              </p>
+          <div className="space-y-1.5">
+            <p className="text-sm font-medium text-foreground">In the meantime</p>
+            <p className="text-xs text-muted-foreground">
+              Email the invoice instead — that path works and includes a Pay Invoice button. Or text{" "}
+              {customerName.split(" ")[0]} from your own phone.
+            </p>
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {customerPhone ? (
+                <Button variant="outline" size="sm" className="gap-1.5" onClick={copyPhone}>
+                  <Copy className="h-3.5 w-3.5" /> {customerPhone}
+                </Button>
+              ) : (
+                <span className="text-xs text-muted-foreground">No phone number on file for this customer.</span>
+              )}
             </div>
           </div>
         </div>
 
         <Separator />
 
-        {/* Footer */}
         <div className="flex items-center justify-end gap-2 p-4">
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={sending}>
-            Cancel
-          </Button>
-          <Button
-            onClick={handleSend}
-            disabled
-            title="SMS sending isn't configured"
-            className="gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white"
-          >
-            {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-            Send
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            Close
           </Button>
         </div>
       </DialogContent>

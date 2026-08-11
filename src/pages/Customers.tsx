@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 import MobileHeader from "@/components/MobileHeader";
 import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -214,7 +215,13 @@ export default function Customers() {
   const [showArchiveConfirm, setShowArchiveConfirm] = useState(false);
   const [archiving, setArchiving] = useState(false);
 
-  const { data: customers = [], isLoading: loading } = useQuery({
+  const {
+    data: customers = [],
+    isLoading: loading,
+    isError: customersFailed,
+    error: customersError,
+    refetch: refetchCustomers,
+  } = useQuery({
     queryKey: ["customers-with-locations"],
     queryFn: fetchCustomersData,
     staleTime: 2 * 60 * 1000,
@@ -370,6 +377,14 @@ export default function Customers() {
 
     return result;
   }, [searchable, search, statusFilter, typeFilter, techFilter, routeFilter, routeCustomerIds, sortKey, sortDir, isTech, user]);
+
+  // Distinguishes "your filters hid everything" from "this tenant has no clients yet".
+  const hasActiveFilters =
+    search.trim() !== "" ||
+    statusFilter !== "all" ||
+    typeFilter !== "all" ||
+    techFilter !== "all" ||
+    routeFilter !== "all";
 
   const { visibleItems: desktopItems, hasMore: desktopHasMore, sentinelRef: desktopSentinel } = useInfiniteScroll(filtered);
   const { visibleItems: mobileItems, hasMore: mobileHasMore, sentinelRef: mobileSentinel } = useInfiniteScroll(filtered);
@@ -599,10 +614,31 @@ export default function Customers() {
               <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
               <p className="text-sm text-muted-foreground">Loading clients...</p>
             </div>
+          ) : customersFailed ? (
+            <QueryErrorState
+              variant="inline"
+              title="Couldn't load clients"
+              error={customersError}
+              onRetry={refetchCustomers}
+            />
           ) : filtered.length === 0 ? (
             <div className="py-16 text-center">
-              <p className="text-sm font-medium text-muted-foreground">No clients found</p>
-              <p className="text-xs text-muted-foreground/70 mt-1">Try adjusting your search or filters</p>
+              <div className="h-16 w-16 rounded-full bg-muted/50 flex items-center justify-center mx-auto mb-3">
+                <CheckSquare className="h-7 w-7 text-muted-foreground/40" />
+              </div>
+              <p className="text-sm font-medium text-muted-foreground">
+                {hasActiveFilters ? "No clients match your filters" : "No clients yet"}
+              </p>
+              <p className="text-xs text-muted-foreground/70 mt-1">
+                {hasActiveFilters
+                  ? "Try adjusting your search or filters."
+                  : "Add your first client to get started."}
+              </p>
+              {!hasActiveFilters && canCreateClient && (
+                <Button onClick={() => setShowAdd(true)} className="mt-4 gap-2">
+                  <Plus className="h-4 w-4" /> New Client
+                </Button>
+              )}
             </div>
           ) : (
             <>
@@ -676,14 +712,26 @@ export default function Customers() {
                 </div>
               ))}
             </>
+          ) : customersFailed ? (
+            <QueryErrorState
+              title="Couldn't load clients"
+              error={customersError}
+              onRetry={refetchCustomers}
+            />
           ) : filtered.length === 0 ? (
             <div className="py-16 text-center">
               <div className="h-16 w-16 rounded-full bg-muted/50 flex items-center justify-center mx-auto mb-3">
                 <CheckSquare className="h-7 w-7 text-muted-foreground/40" />
               </div>
-              <p className="text-sm font-medium text-muted-foreground">No clients found</p>
-              <p className="text-xs text-muted-foreground/70 mt-1">Try adjusting your search or filters</p>
-              {canEdit && (
+              <p className="text-sm font-medium text-muted-foreground">
+                {hasActiveFilters ? "No clients match your filters" : "No clients yet"}
+              </p>
+              <p className="text-xs text-muted-foreground/70 mt-1">
+                {hasActiveFilters
+                  ? "Try adjusting your search or filters."
+                  : "Add your first client to get started."}
+              </p>
+              {!hasActiveFilters && canCreateClient && (
                 <button onClick={() => setShowAdd(true)} className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-primary text-primary-foreground text-sm font-medium">
                   <Plus className="h-4 w-4" /> Add Client
                 </button>
