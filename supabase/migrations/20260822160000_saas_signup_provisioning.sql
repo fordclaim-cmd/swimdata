@@ -85,7 +85,7 @@ begin
     insert into public.profiles (id, company_id, full_name, email, role, record_scope)
     values (
       new.id, v_company_id, v_owner_name,
-      coalesce(new.email, null),
+      new.email,
       'owner', 'all'
     )
     on conflict (id) do update
