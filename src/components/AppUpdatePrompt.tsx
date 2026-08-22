@@ -11,6 +11,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { AlertTriangle, Download } from "lucide-react";
+import { safeOpenExternal } from "@/lib/safe-href";
 
 export function AppUpdatePrompt() {
   const { update, checked } = useAppUpdateCheck();
@@ -25,12 +26,18 @@ export function AppUpdatePrompt() {
         ? "https://apps.apple.com"
         : "https://play.google.com/store/apps");
 
+    // storeUrl comes from the app_versions table (admin-entered) — scheme-check
+    // before handing it to the OS. Falls back to the store root if tampered.
+    const fallback =
+      Capacitor.getPlatform() === "ios"
+        ? "https://apps.apple.com"
+        : "https://play.google.com/store/apps";
     if (Capacitor.isNativePlatform()) {
       // In the native webview this opens the store page; the OS then offers
       // the native store app when the user taps the store link.
-      window.open(url, "_blank");
+      safeOpenExternal(url) || window.open(fallback, "_blank");
     } else {
-      window.open(url, "_blank");
+      safeOpenExternal(url) || window.open(fallback, "_blank");
     }
   };
 
