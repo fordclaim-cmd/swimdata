@@ -20,7 +20,14 @@ export default defineConfig(({ mode }) => ({
   build: {
     target: "es2020",
     rollupOptions: {
-      external: ["@capgo/capacitor-video-editor", "@capacitor/filesystem"],
+      // NOTE: only truly-unresolvable native-only packages may be external.
+      // "@capacitor/filesystem" was wrongly listed here once — Rollup emitted
+      // literal `import "@capacitor/filesystem"` statements into every chunk,
+      // which browsers cannot resolve → blank white screen in production
+      // (dev mode ignores `external`, which masked it). It is installed and
+      // must stay bundled. The video-editor plugin is NOT installed; it is
+      // only reached via runtime-guarded optionalImport() on device.
+      external: ["@capgo/capacitor-video-editor"],
       output: {
         manualChunks: {
           // Core vendor libs
