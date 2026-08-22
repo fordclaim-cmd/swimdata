@@ -8,7 +8,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { queryClient } from "@/lib/query-client";
-import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useParams } from "react-router-dom";
 import { AuthProvider, useAuth } from "@/hooks/useAuth";
 import { reportError, isChunkLoadError } from "@/lib/error-reporting";
 import ForcePasswordChange from "@/components/ForcePasswordChange";
@@ -23,6 +23,18 @@ import { useWeekRoutePrewarm } from "@/hooks/useWeekRoutePrewarm";
 import OfflineBanner from "@/components/OfflineBanner";
 import { AppUpdatePrompt } from "@/components/AppUpdatePrompt";
 import { prefetchRoute } from "@/lib/route-prefetch";
+
+// Public marketing pages (lazy — keep the authed bundle lean).
+const Landing = lazy(() => import("@/marketing/Landing"));
+const Pricing = lazy(() => import("@/marketing/Pricing"));
+const SignupStart = lazy(() => import("@/marketing/SignupStart"));
+
+/** Unknown root-level path → same path under /app so legacy links work. */
+function AppForwarder() {
+  const { "*": rest } = useParams();
+  const { search, hash } = useLocation();
+  return <Navigate to={`/app/${rest ?? ""}${search}${hash}`} replace />;
+}
 
 // Eager-load only what's needed for first paint (auth + landing redirect)
 import Index from "./pages/Index";
@@ -233,7 +245,7 @@ function ProtectedRoute({ children, allowPartner = false }: { children: React.Re
 function AuthRoute() {
   const { user, loading, isPartner } = useAuth();
   if (loading) return null;
-  if (user) return <Navigate to={isPartner ? "/partner" : "/"} replace />;
+  if (user) return <Navigate to={isPartner ? "/partner" : "/home"} replace />;
   return <Auth />;
 }
 
@@ -241,7 +253,7 @@ function PartnerOnlyRoute({ children }: { children: React.ReactNode }) {
   const { user, loading, isPartner } = useAuth();
   if (loading) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Loading...</p></div>;
   if (!user) return <Navigate to="/auth" replace />;
-  if (!isPartner) return <Navigate to="/" replace />;
+  if (!isPartner) return <Navigate to="/home" replace />;
   return <>{children}</>;
 }
 
@@ -266,7 +278,7 @@ function HROnlyRoute({ children }: { children: React.ReactNode }) {
   const { user, loading, isHR, isAdmin } = useAuth();
   if (loading) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Loading...</p></div>;
   if (!user) return <Navigate to="/auth" replace />;
-  if (!isHR && !isAdmin) return <Navigate to="/" replace />;
+  if (!isHR && !isAdmin) return <Navigate to="/home" replace />;
   return <>{children}</>;
 }
 
@@ -275,7 +287,7 @@ function AdminManagerRoute({ children }: { children: React.ReactNode }) {
   const { user, loading, isAdmin, isManager } = useAuth();
   if (loading) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Loading...</p></div>;
   if (!user) return <Navigate to="/auth" replace />;
-  if (!isAdmin && !isManager) return <Navigate to="/" replace />;
+  if (!isAdmin && !isManager) return <Navigate to="/home" replace />;
   return <>{children}</>;
 }
 
@@ -327,7 +339,7 @@ function VerifiedAdminRoute({ children }: { children: React.ReactNode }) {
   if (loading) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Loading...</p></div>;
   if (!user) return <Navigate to="/auth" replace />;
   if (privilege === "pending") return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Verifying access…</p></div>;
-  if (privilege !== "admin") return <Navigate to="/" replace />;
+  if (privilege !== "admin") return <Navigate to="/home" replace />;
   return <>{children}</>;
 }
 
@@ -337,7 +349,7 @@ function VerifiedAdminManagerRoute({ children }: { children: React.ReactNode }) 
   if (loading) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Loading...</p></div>;
   if (!user) return <Navigate to="/auth" replace />;
   if (privilege === "pending") return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Verifying access…</p></div>;
-  if (privilege !== "admin" && privilege !== "manager") return <Navigate to="/" replace />;
+  if (privilege !== "admin" && privilege !== "manager") return <Navigate to="/home" replace />;
   return <>{children}</>;
 }
 
@@ -440,7 +452,9 @@ function AppRoutes() {
       <Routes>
         <Route path="/auth" element={<AuthRoute />} />
         <Route path="/accept-invite" element={<AcceptInvite />} />
-        <Route path="/" element={<ProtectedRoute><AppLayout><Index /></AppLayout></ProtectedRoute>} />
+        {/* Public marketing site (OnePolerApp face). CRM routes stay at their
+            historical paths below so shipped native builds & bookmarks work;
+            the /app prefix migration comes with Phase B. */}
         <Route path="/home" element={<ProtectedRoute><AppLayout><HomeDashboard /></AppLayout></ProtectedRoute>} />
 
         <Route path="/pools" element={<ProtectedRoute><AppLayout><Pools /></AppLayout></ProtectedRoute>} />
@@ -521,7 +535,15 @@ function AppRoutes() {
         <Route path="/r/visit/:token" element={<Suspense fallback={<PageLoader />}><PublicVisitReport /></Suspense>} />
         <Route path="/go/:token" element={<Suspense fallback={<PageLoader />}><ShortLinkRedirect /></Suspense>} />
         <Route path="/portal/:token" element={<Suspense fallback={<PageLoader />}><ClientPortal /></Suspense>} />
-        <Route path="*" element={<Suspense fallback={<PageLoader />}><NotFound /></Suspense>} />
+        {/* Public marketing site (OnePolerApp face). Each marketing page owns
+            its MarketingLayout chrome; CRM routes stay at their historical
+            paths so shipped native builds & bookmarks work. */}
+        <Route path="/" element={<Suspense fallback={<PageLoader />}><Landing /></Suspense>} />
+        <Route path="/pricing" element={<Suspense fallback={<PageLoader />}><Pricing /></Suspense>} />
+        <Route path="/signup" element={<SignupStart />} />
+        {/* Unknown root-level paths: forward into the CRM so legacy links
+            (bookmarks, native deep links, emails) keep working. */}
+        <Route path="/*" element={<AppForwarder />} />
       </Routes>
     </>
   );
