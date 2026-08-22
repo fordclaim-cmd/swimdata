@@ -15,6 +15,7 @@ export default function Auth() {
   const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [isOnline, setIsOnline] = useState(true);
   const [forgotOpen, setForgotOpen] = useState(false);
@@ -100,6 +101,10 @@ export default function Auth() {
       }
       const { error } = result as { error: any };
       if (error) {
+        const msg = /invalid login credentials/i.test(error.message)
+          ? "Incorrect email or password. Please try again."
+          : error.message;
+        setLoginError(msg);
         toast({ title: "Error", description: error.message, variant: "destructive" });
       } else if (rememberMe) {
         await Preferences.set({ key: REMEMBER_ME_KEY, value: loginEmail });
@@ -107,6 +112,8 @@ export default function Auth() {
         await Preferences.remove({ key: REMEMBER_ME_KEY });
       }
     } catch (err: any) {
+      const msg = err?.message || "Network error. Try again.";
+      setLoginError(/network/i.test(msg) ? "Network error — check your connection and try again." : msg);
       toast({ title: "Sign-in failed", description: err?.message || "Network error. Try again.", variant: "destructive" });
     } finally {
       setLoading(false);
@@ -198,9 +205,9 @@ export default function Auth() {
               autoComplete="current-password"
               placeholder="Password"
               value={password}
-              onChange={(e) => setPassword(e.target.value)}
+              onChange={(e) => { setPassword(e.target.value); setLoginError(null); }}
               required
-              minLength={6}
+              minLength={8}
               className="w-full rounded-xl border border-input bg-background/80 px-4 py-2.5 pr-11 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-[3px] focus:ring-ring/40 focus:border-ring/50"
             />
             <button
@@ -226,6 +233,15 @@ export default function Auth() {
             />
             <span className="text-sm text-muted-foreground">Remember me</span>
           </label>
+          {loginError && (
+            <p
+              role="alert"
+              data-testid="login-error"
+              className="rounded-lg bg-destructive/10 px-3 py-2 text-sm font-medium text-destructive"
+            >
+              {loginError}
+            </p>
+          )}
           <button
             type="submit"
             disabled={loading || !isOnline}

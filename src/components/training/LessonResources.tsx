@@ -9,6 +9,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Paperclip, Plus, Trash2, Download, ExternalLink, FileText, Loader2 } from "lucide-react";
 import { getSignedUrl } from "@/lib/storage-utils";
+import { safeOpenExternal } from "@/lib/safe-href";
 import { toast } from "sonner";
 
 interface Resource {
@@ -92,10 +93,10 @@ export function LessonResources({ lessonId }: { lessonId: string }) {
   };
 
   const openResource = async (r: Resource) => {
-    if (r.external_url) { window.open(r.external_url, "_blank"); return; }
+    if (r.external_url) { safeOpenExternal(r.external_url); return; }
     if (r.file_path) {
       const signed = await getSignedUrl(r.file_path, 3600);
-      if (signed) window.open(signed, "_blank");
+      safeOpenExternal(signed);
     }
   };
 
