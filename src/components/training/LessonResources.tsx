@@ -60,7 +60,7 @@ export function LessonResources({ lessonId }: { lessonId: string }) {
     if (tab === "file" && !file) { toast.error("Select a file"); return; }
     if (tab === "link" && !url.trim()) { toast.error("Enter a URL"); return; }
     setSaving(true);
-    let payload: any = { lesson_id: lessonId, title: title.trim(), sort_order: items.length };
+    const payload: Record<string, unknown> = { lesson_id: lessonId, title: title.trim(), sort_order: items.length };
     if (tab === "file" && file) {
       const ext = file.name.split(".").pop() || "bin";
       const path = `${lessonId}/${crypto.randomUUID()}.${ext}`;
@@ -72,7 +72,9 @@ export function LessonResources({ lessonId }: { lessonId: string }) {
     } else {
       payload.external_url = url.trim();
     }
-    const { error } = await supabase.from("training_lesson_resources").insert(payload);
+    const { error } = await supabase
+      .from("training_lesson_resources")
+      .insert(payload as { lesson_id: string; title: string; sort_order: number; external_url?: string; file_path?: string; file_size_bytes?: number; mime_type?: string; });
     setSaving(false);
     if (error) { toast.error(error.message); return; }
     setOpen(false); reset(); load();
@@ -154,7 +156,7 @@ export function LessonResources({ lessonId }: { lessonId: string }) {
               <Label>Title <span className="text-destructive">*</span></Label>
               <Input autoFocus value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Pool chemistry handout" />
             </div>
-            <Tabs value={tab} onValueChange={(v: any) => setTab(v)}>
+            <Tabs value={tab} onValueChange={(v: string) => setTab(v as "file" | "link")}>
               <TabsList className="grid w-full grid-cols-2">
                 <TabsTrigger value="file">Upload file</TabsTrigger>
                 <TabsTrigger value="link">External link</TabsTrigger>
