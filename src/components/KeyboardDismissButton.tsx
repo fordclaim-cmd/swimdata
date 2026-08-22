@@ -1,7 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, forwardRef } from "react";
 import { ChevronDown } from "lucide-react";
 
-export default function KeyboardDismissButton() {
+const KeyboardDismissButton = forwardRef<HTMLButtonElement>(function KeyboardDismissButton(_props, ref) {
   const [visible, setVisible] = useState(false);
 
   useEffect(() => {
@@ -26,6 +26,7 @@ export default function KeyboardDismissButton() {
 
   return (
     <button
+      ref={ref}
       onClick={handleDismiss}
       onTouchStart={(e) => { e.preventDefault(); handleDismiss(); }}
       className="fixed right-3 z-[9999] flex items-center justify-center w-8 h-8 rounded-full bg-muted/90 border border-border shadow-md backdrop-blur-sm mobile-keyboard-safe-footer lg:hidden"
@@ -35,4 +36,6 @@ export default function KeyboardDismissButton() {
       <ChevronDown className="h-4 w-4 text-muted-foreground" />
     </button>
   );
-}
+});
+
+export default KeyboardDismissButton;

@@ -1,4 +1,5 @@
-import { isDuplicateEmailError, DUPLICATE_EMAIL_MESSAGE } from "@/lib/duplicate-email";
+import { isDuplicateEmailError, DUPLICATE_EMAIL_MESSAGE, findCustomerByEmail } from "@/lib/duplicate-email";
+import { findCustomerByPhone, DUPLICATE_PHONE_MESSAGE } from "@/lib/duplicate-phone";
 import { useState, useEffect } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
@@ -6,14 +7,20 @@ import { useAuth } from "@/hooks/useAuth";
 import { ArrowLeft, Plus, User, MapPin, Loader2, Megaphone } from "lucide-react";
 import { toast } from "sonner";
 import { logActivity } from "@/lib/activity-log";
-import { geocodeAddress } from "@/lib/geocode";
+import { geocodeAddress, coordsFor } from "@/lib/geocode";
 import PhoneInput from "@/components/PhoneInput";
 import CustomerCombobox from "@/components/CustomerCombobox";
 import { formatZip, formatState } from "@/lib/address-utils";
 import { validateAddressParts, normalizeState } from "@/lib/address-validation";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const LEAD_SOURCES = ["Facebook", "Google", "Website", "Organic", "Phone Call", "Referral", "Other"];
+import { LEAD_SOURCES } from "@/lib/lead-sources";
+import { SERVICE_REQUESTS } from "@/lib/service-requests";
+
 
 export default function AddCustomer() {
   const navigate = useNavigate();
@@ -41,6 +48,7 @@ export default function AddCustomer() {
   const [customerPhone, setCustomerPhone] = useState("");
   const [customerNotes, setCustomerNotes] = useState("");
   const [leadSource, setLeadSource] = useState("");
+  const [serviceRequested, setServiceRequested] = useState("");
 
   // Lead address (stored on customer record)
   const [leadAddress, setLeadAddress] = useState("");
@@ -55,12 +63,15 @@ export default function AddCustomer() {
   const [state, setState] = useState("");
   const [zip, setZip] = useState("");
   const [poolSize, setPoolSize] = useState("");
-  const [dayOfWeek, setDayOfWeek] = useState(1);
+  const [dayOfWeek, setDayOfWeek] = useState<number | null>(null);
   const [serviceCost, setServiceCost] = useState("");
   const [serviceNotes, setServiceNotes] = useState("");
   const [gateCode, setGateCode] = useState("");
   const [petInfo, setPetInfo] = useState("");
   const [geocoding, setGeocoding] = useState(false);
+  const [assignedTechId, setAssignedTechId] = useState("");
+  const [techs, setTechs] = useState<{ user_id: string; full_name: string }[]>([]);
+  const [noRoutePrompt, setNoRoutePrompt] = useState(false);
 
   const handleGeocodeAddress = async () => {
     if (!address.trim()) { toast.error("Enter an address first"); return; }
@@ -98,15 +109,18 @@ export default function AddCustomer() {
     });
   }, []);
 
+  useEffect(() => {
+    supabase.from("profiles").select("user_id, full_name").order("full_name").then(({ data }) => {
+      if (data) setTechs(data as any);
+    });
+  }, []);
+
   async function handleSaveCustomer() {
     if (useExisting && !isLeadMode) {
       if (!customerId) { toast.error("Select a customer"); return; }
       setStep("pool");
       return;
     }
-    // The client was already inserted earlier in this flow (user stepped back from
-    // the pool step) — advance instead of creating a duplicate customer.
-    if (customerId && !isLeadMode) { setStep("pool"); return; }
     if (!customerName.trim()) { toast.error("Name is required"); return; }
 
     // For clients (non-leads), require email and phone
@@ -115,7 +129,26 @@ export default function AddCustomer() {
       if (!customerPhone.trim()) { toast.error("Phone is required"); return; }
     }
 
+    if (!leadSource) { toast.error("Lead source is required"); return; }
+    if (!serviceRequested.trim()) { toast.error("Service requested is required"); return; }
+
     setSaving(true);
+    if (customerPhone.trim()) {
+      const dupe = await findCustomerByPhone(customerPhone);
+      if (dupe) {
+        setSaving(false);
+        toast.error(`${DUPLICATE_PHONE_MESSAGE} (${dupe.name})`);
+        return;
+      }
+    }
+    if (customerEmail.trim()) {
+      const dupeEmail = await findCustomerByEmail(customerEmail);
+      if (dupeEmail) {
+        setSaving(false);
+        toast.error(`${DUPLICATE_EMAIL_MESSAGE} (${dupeEmail.name})`);
+        return;
+      }
+    }
     const insertData: any = {
       name: customerName.trim(),
       email: customerEmail.trim() || null,
@@ -123,14 +156,21 @@ export default function AddCustomer() {
       notes: customerNotes.trim() || null,
     };
 
+    insertData.lead_source = leadSource;
+    insertData.service_requested = serviceRequested.trim();
+
     if (isLeadMode) {
       insertData.status = "lead";
-      insertData.lead_source = leadSource || null;
       insertData.lead_pipeline_status = "lead";
       insertData.address = leadAddress.trim() || null;
       insertData.city = leadCity.trim() || null;
       insertData.state = leadState.trim() || null;
       insertData.zip = leadZip.trim() || null;
+    } else {
+      // A record only becomes an active client once it has an active route
+      // assignment (property + technician). Until then it stays a lead.
+      insertData.status = "lead";
+      insertData.lead_pipeline_status = "lead";
     }
 
     const { data, error } = await supabase
@@ -153,35 +193,34 @@ export default function AddCustomer() {
       return;
     }
 
-    toast.success("Client created!");
     logActivity({ action: "created", entityType: "customer", entityId: data.id, entityLabel: data.name });
-    // A client with no serviceable property is dead weight — continue into the
-    // pool step instead of dropping the user on the customer page.
     setCustomerId(data.id);
+    setCustomerName(data.name);
     setStep("pool");
+    toast.success("Contact saved — add a property and technician to activate as a client");
   }
 
-  async function handleSavePool() {
+  async function handleSavePool(allowNoTech = false) {
     if (!address.trim()) { toast.error("Address is required"); return; }
     if (!city.trim()) { toast.error("City is required"); return; }
     if (!state.trim()) { toast.error("State is required"); return; }
     if (!zip.trim()) { toast.error("Zip is required"); return; }
     const addrError = validateAddressParts({ address, state, zip });
     if (addrError) { toast.error(addrError); return; }
+    if (!assignedTechId && !allowNoTech) { setNoRoutePrompt(true); return; }
 
     setSaving(true);
     const { error } = await supabase
       .from("locations")
       .insert({
-        // No assigned_agent_id: a new pool is genuinely unassigned until someone
-        // routes it — stamping the creator hides it from the Unassigned list.
         customer_id: customerId,
-        // Optional nickname; blank falls back to the street address for display.
-        name: poolName.trim(),
+        assigned_agent_id: assignedTechId || null,
+        name: poolName.trim() || address.trim(),
         address: address.trim(),
         city: city.trim(),
         state: normalizeState(state) || state.trim(),
         zip: zip.trim(),
+        ...(await coordsFor({ address, city, state: normalizeState(state) || state, zip })),
         pool_size: poolSize.trim() || null,
         day_of_week: dayOfWeek,
         // service_cost is stored in cents — convert dollars → cents on save.
@@ -190,11 +229,20 @@ export default function AddCustomer() {
         gate_code: gateCode.trim() || null,
         pet_info: petInfo.trim() || null,
       });
-    setSaving(false);
+    if (error) { setSaving(false); toast.error("Failed to create pool"); console.error(error); return; }
 
-    if (error) { toast.error("Failed to create pool"); console.error(error); return; }
-    toast.success("Pool added!");
-    navigate("/pools");
+    if (assignedTechId) {
+      // Active route assignment exists → this record is a real client.
+      await supabase.from("customers").update({ status: "active" } as any).eq("id", customerId);
+      setSaving(false);
+      toast.success("Client activated with a route assignment");
+      navigate(`/customer/${customerId}`);
+      return;
+    }
+
+    setSaving(false);
+    toast.success("Saved as a lead — no route assignment yet");
+    navigate(`/customer/${customerId}`);
   }
 
   const inputCls = "w-full rounded-lg border border-input bg-card py-2.5 px-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring";
@@ -250,17 +298,36 @@ export default function AddCustomer() {
                   <PhoneInput value={customerPhone} onChange={setCustomerPhone} useNativeStyle nativeClassName={inputCls} />
                 </div>
 
+                <div>
+                  <label className={labelCls}>Lead Source <span className="text-destructive">*</span></label>
+                  <select value={leadSource} onChange={(e) => setLeadSource(e.target.value)} className={inputCls}>
+                    <option value="">Select source...</option>
+                    {LEAD_SOURCES.map((s) => (
+                      <option key={s} value={s}>{s}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className={labelCls}>Service Requested <span className="text-destructive">*</span></label>
+                  <input
+                    type="text"
+                    list="service-requested-options"
+                    value={serviceRequested}
+                    onChange={(e) => setServiceRequested(e.target.value)}
+                    placeholder="Select or type a service..."
+                    className={inputCls}
+                    maxLength={60}
+                  />
+                  <datalist id="service-requested-options">
+                    {SERVICE_REQUESTS.map((s) => (
+                      <option key={s} value={s} />
+                    ))}
+                  </datalist>
+                </div>
+
                 {isLeadMode && (
                   <>
-                    <div>
-                      <label className={labelCls}>Lead Source</label>
-                      <select value={leadSource} onChange={(e) => setLeadSource(e.target.value)} className={inputCls}>
-                        <option value="">Select source...</option>
-                        {LEAD_SOURCES.map((s) => (
-                          <option key={s} value={s}>{s}</option>
-                        ))}
-                      </select>
-                    </div>
 
                     <div>
                       <label className={labelCls}>Address</label>
@@ -296,7 +363,7 @@ export default function AddCustomer() {
             )}
 
             <button onClick={handleSaveCustomer} disabled={saving} className="mt-6 flex w-full items-center justify-center gap-2 rounded-lg bg-primary py-3 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50">
-              {saving ? "Saving..." : isLeadMode ? "Save Lead" : "Next: Add Pool →"}
+              {saving ? "Saving..." : isLeadMode ? "Save Lead" : useExisting ? "Next: Add Pool →" : "Save Client"}
             </button>
           </>
         ) : (
@@ -318,7 +385,7 @@ export default function AddCustomer() {
               </div>
               <div>
                 <label className={labelCls}>Location Name</label>
-                <input type="text" value={poolName} onChange={(e) => setPoolName(e.target.value)} placeholder="Optional nickname, e.g. Clubhouse Pool" className={inputCls} maxLength={100} />
+                <input type="text" value={poolName} onChange={(e) => setPoolName(e.target.value)} placeholder="Optional custom name (defaults to address)" className={inputCls} maxLength={100} />
               </div>
               <div className="grid grid-cols-3 gap-3">
                 <div>
@@ -340,14 +407,25 @@ export default function AddCustomer() {
               </div>
               <div>
                 <label className={labelCls}>Service Day</label>
-                <select value={dayOfWeek} onChange={(e) => setDayOfWeek(Number(e.target.value))} className={inputCls}>
+                <select value={dayOfWeek === null ? "" : dayOfWeek} onChange={(e) => setDayOfWeek(e.target.value === "" ? null : Number(e.target.value))} className={inputCls}>
+                  <option value="">Unassigned</option>
                   {DAYS.map((d, i) => <option key={i} value={i}>{d}</option>)}
                 </select>
               </div>
               <div>
-                <label className={labelCls}>Service Cost ($)</label>
-                <input type="number" value={serviceCost} onChange={(e) => setServiceCost(e.target.value)} placeholder="150" className={inputCls} min="0" step="0.01" />
+                <label className={labelCls}>Assigned Technician <span className="text-destructive">*</span></label>
+                <select value={assignedTechId} onChange={(e) => setAssignedTechId(e.target.value)} className={inputCls}>
+                  <option value="">Select technician...</option>
+                  {techs.map((t) => <option key={t.user_id} value={t.user_id}>{t.full_name}</option>)}
+                </select>
+                <p className="mt-1 text-xs text-muted-foreground">A client must have an active route assignment. Without a technician this stays a lead.</p>
               </div>
+              {canEdit && (
+                <div>
+                  <label className={labelCls}>Service Cost ($)</label>
+                  <input type="number" value={serviceCost} onChange={(e) => setServiceCost(e.target.value)} placeholder="150" className={inputCls} min="0" step="0.01" />
+                </div>
+              )}
               <div>
                 <label className={labelCls}>Gate Code</label>
                 <input type="text" value={gateCode} onChange={(e) => setGateCode(e.target.value)} placeholder="#1234" className={inputCls} maxLength={50} />
@@ -362,24 +440,31 @@ export default function AddCustomer() {
               </div>
             </div>
 
-            <button onClick={handleSavePool} disabled={saving} className="mt-6 flex w-full items-center justify-center gap-2 rounded-lg bg-primary py-3 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50">
+            <button onClick={() => handleSavePool(false)} disabled={saving} className="mt-6 flex w-full items-center justify-center gap-2 rounded-lg bg-primary py-3 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-50">
               <Plus className="h-4 w-4" />
               {saving ? "Saving..." : "Save Pool"}
             </button>
-
-            {customerId && (
-              <button
-                type="button"
-                onClick={() => navigate(`/customer/${customerId}`)}
-                disabled={saving}
-                className="mt-3 w-full rounded-lg border border-input py-2.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:opacity-50"
-              >
-                Skip — add the pool later
-              </button>
-            )}
           </>
         )}
       </div>
+
+      <AlertDialog open={noRoutePrompt} onOpenChange={setNoRoutePrompt}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>No active route assignment</AlertDialogTitle>
+            <AlertDialogDescription>
+              A client needs an assigned technician on a service day. Did you mean to keep
+              {customerName ? ` ${customerName}` : " this contact"} as a lead with no active route assignment?
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Go back and assign a tech</AlertDialogCancel>
+            <AlertDialogAction onClick={() => { setNoRoutePrompt(false); handleSavePool(true); }}>
+              Yes, keep as a lead
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

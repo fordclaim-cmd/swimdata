@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { aiConfig, aiEndpoint, aiHeaders } from "../_shared/ai.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -10,7 +11,7 @@ const corsHeaders = {
 const MAX_PHOTOS = 6;
 
 function stripBucketPrefix(path: string): { bucket: string; key: string } {
-  // photo_url is stored like "location-photos/<property_id>/<file>"
+  // photo_url is stored like "location-photos/<location_id>/<file>"
   const idx = path.indexOf("/");
   if (idx === -1) return { bucket: "location-photos", key: path };
   return { bucket: path.slice(0, idx), key: path.slice(idx + 1) };
@@ -54,15 +55,32 @@ serve(async (req) => {
       });
     }
 
-    const LOVABLE_API_KEY = Deno.env.get("LOVABLE_API_KEY");
-    if (!LOVABLE_API_KEY) throw new Error("LOVABLE_API_KEY not configured");
+    if (!aiConfig()) throw new Error("AI_API_KEY not configured");
+
+    // Ownership pre-check under the CALLER's JWT (RLS-scoped). Without this,
+    // any authenticated user could enumerate visit UUIDs and run paid vision
+    // analysis on — and read QA results for — visits they cannot see.
+    const claimsSub = String((claimsData.claims as { sub?: string }).sub ?? "");
+    if (claimsSub) {
+      const { data: visibleVisit, error: visErr } = await userClient
+        .from("visits")
+        .select("id")
+        .eq("id", visit_id)
+        .maybeSingle();
+      if (visErr || !visibleVisit) {
+        return new Response(JSON.stringify({ error: "Visit not found" }), {
+          status: 404,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+    }
 
     const admin = createClient(supabaseUrl, serviceKey);
 
     // Load visit + photos
     const { data: visit, error: vErr } = await admin
       .from("visits")
-      .select("id, property_id")
+      .select("id, location_id")
       .eq("id", visit_id)
       .maybeSingle();
     if (vErr || !visit) {
@@ -85,7 +103,7 @@ serve(async (req) => {
         .upsert(
           {
             visit_id,
-            property_id: visit.property_id,
+            location_id: visit.location_id,
             photo_count: 0,
             status: "no_photos",
           },
@@ -128,12 +146,9 @@ serve(async (req) => {
     }
 
     const model = "google/gemini-2.5-flash";
-    const aiRes = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
+    const aiRes = await fetch(aiEndpoint(), {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${LOVABLE_API_KEY}`,
-        "Content-Type": "application/json",
-      },
+      headers: aiHeaders(),
       body: JSON.stringify({
         model,
         messages: [
@@ -259,7 +274,7 @@ serve(async (req) => {
       await admin.from("visit_qa_results").upsert(
         {
           visit_id,
-          property_id: visit.property_id,
+          location_id: visit.location_id,
           photo_count: imageContents.length,
           model,
           status: "failed",
@@ -281,7 +296,7 @@ serve(async (req) => {
       .upsert(
         {
           visit_id,
-          property_id: visit.property_id,
+          location_id: visit.location_id,
           photo_count: imageContents.length,
           model,
           overall_score: parsed.overall_score ?? null,

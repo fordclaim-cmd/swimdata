@@ -7,6 +7,13 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { toast } from "sonner";
 import {
   Loader2,
@@ -18,6 +25,7 @@ import {
   Eye,
   Copy,
   Check,
+  FileText,
 } from "lucide-react";
 
 interface Settings {
@@ -29,6 +37,7 @@ interface Settings {
   include_notes: boolean;
   include_photos: boolean;
   max_inline_photos: number;
+  auto_send_enabled: boolean;
 }
 
 interface LocationRow {
@@ -49,7 +58,7 @@ interface SendRow {
   status: string;
   error_message: string | null;
   created_at: string;
-  property_id: string;
+  location_id: string;
 }
 
 const PLACEHOLDER_HELP = [
@@ -69,6 +78,104 @@ export default function CustomerReportsTab() {
   const [search, setSearch] = useState("");
   const [showOnlyOptedIn, setShowOnlyOptedIn] = useState(false);
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
+  const [previewLoc, setPreviewLoc] = useState<LocationRow | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [preview, setPreview] = useState<any | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewVisitId, setPreviewVisitId] = useState<string | null>(null);
+  const [draftSaving, setDraftSaving] = useState(false);
+  const [sendingNow, setSendingNow] = useState(false);
+
+  const addToDrafts = async () => {
+    if (!previewVisitId) return;
+    setDraftSaving(true);
+    const { data, error } = await supabase.functions.invoke(
+      "create-visit-report-draft",
+      { body: { visit_id: previewVisitId } }
+    );
+    setDraftSaving(false);
+    if (error || (data as any)?.error) {
+      toast.error("Could not add to drafts", {
+        description: (data as any)?.error || error?.message,
+      });
+      return;
+    }
+    if ((data as any)?.skipped === "pool_not_opted_in") {
+      toast.error("This pool isn't opted in to visit reports");
+      return;
+    }
+    if ((data as any)?.existed) {
+      toast.info("A draft already exists for this visit", {
+        description: "Find it under the Drafts tab.",
+      });
+      return;
+    }
+    toast.success("Added to Drafts", {
+      description: "Review and send it from the Drafts tab.",
+    });
+  };
+
+  const sendNow = async () => {
+    if (!previewVisitId) return;
+    const to = previewLoc?.customer_email?.trim();
+    if (!to) {
+      toast.error("No email on file for this customer");
+      return;
+    }
+    setSendingNow(true);
+    const { data, error } = await supabase.functions.invoke("send-visit-report", {
+      body: { visit_id: previewVisitId, recipient_email: to },
+    });
+    setSendingNow(false);
+    if (error || (data as any)?.error) {
+      toast.error("Could not send report", {
+        description: (data as any)?.error || error?.message,
+      });
+      return;
+    }
+    toast.success("Visit report sent", { description: `Emailed to ${to}` });
+    setPreviewLoc(null);
+    setPreview(null);
+  };
+
+  const openPreview = async (loc: LocationRow) => {
+    setPreviewLoc(loc);
+    setPreview(null);
+    setPreviewError(null);
+    setPreviewVisitId(null);
+    setPreviewLoading(true);
+
+    const { data: visit, error: vErr } = await supabase
+      .from("visits")
+      .select("id, scheduled_date")
+      .eq("location_id", loc.id)
+      .eq("status", "completed")
+      .order("scheduled_date", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (vErr) {
+      setPreviewLoading(false);
+      setPreviewError(vErr.message);
+      return;
+    }
+    if (!visit) {
+      setPreviewLoading(false);
+      setPreviewError("No completed visit yet for this pool — nothing to preview.");
+      return;
+    }
+    setPreviewVisitId(visit.id);
+
+    const { data, error } = await supabase.functions.invoke("send-visit-report", {
+      body: { visit_id: visit.id, preview: true },
+    });
+    setPreviewLoading(false);
+    if (error || (data as any)?.error) {
+      setPreviewError((data as any)?.error || error?.message || "Could not build preview");
+      return;
+    }
+    setPreview((data as any)?.preview ?? null);
+  };
 
   const copyToken = async (token: string) => {
     try {
@@ -94,7 +201,7 @@ export default function CustomerReportsTab() {
         .order("name"),
       supabase
         .from("customer_report_sends")
-        .select("id, visit_id, recipient_email, status, error_message, created_at, property_id")
+        .select("id, visit_id, recipient_email, status, error_message, created_at, location_id")
         .order("created_at", { ascending: false })
         .limit(25),
     ]);
@@ -133,6 +240,7 @@ export default function CustomerReportsTab() {
         sign_off: settings.sign_off,
         include_notes: settings.include_notes,
         include_photos: settings.include_photos,
+        auto_send_enabled: settings.auto_send_enabled,
         max_inline_photos: Math.max(0, Math.min(12, settings.max_inline_photos || 0)),
       })
       .eq("id", settings.id);
@@ -195,6 +303,45 @@ export default function CustomerReportsTab() {
 
   return (
     <div className="space-y-5">
+      {/* Delivery mode */}
+      <div className="bg-card rounded-xl border border-border p-5">
+        <div className="flex items-start justify-between gap-4 flex-wrap">
+          <div>
+            <h3 className="text-sm font-bold text-foreground">Delivery Mode</h3>
+            <p className="text-xs text-muted-foreground mt-0.5 max-w-xl">
+              {settings.auto_send_enabled
+                ? "Automatic: reports for completed stops are emailed straight to the customer at 6:00 PM the same day."
+                : "Review first: completed stops create a draft in the Drafts tab. Nothing is emailed until someone approves it."}
+            </p>
+          </div>
+          <div className="flex items-center gap-3">
+            <Badge variant={settings.auto_send_enabled ? "default" : "secondary"}>
+              {settings.auto_send_enabled ? "Auto-send at 6 PM" : "Drafts for review"}
+            </Badge>
+            <Switch
+              checked={settings.auto_send_enabled}
+              onCheckedChange={async (v) => {
+                setSettings({ ...settings, auto_send_enabled: v });
+                const { error } = await supabase
+                  .from("customer_report_settings")
+                  .update({ auto_send_enabled: v })
+                  .eq("id", settings.id);
+                if (error) {
+                  setSettings({ ...settings, auto_send_enabled: !v });
+                  toast.error("Could not update", { description: error.message });
+                  return;
+                }
+                toast.success(
+                  v
+                    ? "Auto-send enabled — reports go out at 6 PM"
+                    : "Switched to draft review mode"
+                );
+              }}
+            />
+          </div>
+        </div>
+      </div>
+
       {/* Header KPIs */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <KpiTile label="Eligible Pools" value={optedInCount} icon={Mail} />
@@ -403,10 +550,19 @@ export default function CustomerReportsTab() {
                       )}
                     </p>
                   </div>
-                  <Switch
-                    checked={l.send_visit_reports}
-                    onCheckedChange={(v) => toggleLocation(l, v)}
-                  />
+                  <div className="flex items-center gap-2 shrink-0">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => openPreview(l)}
+                    >
+                      <Eye className="h-3.5 w-3.5 mr-1" /> Preview
+                    </Button>
+                    <Switch
+                      checked={l.send_visit_reports}
+                      onCheckedChange={(v) => toggleLocation(l, v)}
+                    />
+                  </div>
                 </div>
               );
             })
@@ -457,6 +613,139 @@ export default function CustomerReportsTab() {
           </div>
         )}
       </div>
+
+      {/* Report preview dialog */}
+      <Dialog
+        open={!!previewLoc}
+        onOpenChange={(o) => {
+          if (!o) {
+            setPreviewLoc(null);
+            setPreview(null);
+            setPreviewError(null);
+          }
+        }}
+      >
+        <DialogContent className="max-w-2xl max-h-[88vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Report Preview</DialogTitle>
+            <DialogDescription>
+              Based on the most recent completed visit for{" "}
+              {previewLoc?.customer_business || previewLoc?.customer_name || "this pool"}.
+            </DialogDescription>
+          </DialogHeader>
+
+          {previewLoading ? (
+            <div className="flex items-center justify-center py-12">
+              <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+            </div>
+          ) : previewError ? (
+            <div className="rounded-lg border border-dashed border-border p-4 text-xs text-muted-foreground">
+              {previewError}
+            </div>
+          ) : preview ? (
+            <div className="rounded-lg border border-border overflow-hidden">
+              <div className="bg-muted/40 px-4 py-2 border-b border-border space-y-0.5">
+                <p className="text-[11px] text-muted-foreground">
+                  To:{" "}
+                  <span className="font-medium text-foreground">
+                    {previewLoc?.customer_email || "— no email on file —"}
+                  </span>
+                </p>
+                <p className="text-[11px] text-muted-foreground">
+                  Subject:{" "}
+                  <span className="font-medium text-foreground">{preview.subject}</span>
+                </p>
+              </div>
+              <div className="bg-background p-4 space-y-3">
+                <p className="text-xs font-semibold">
+                  {preview.location_name} · {preview.location_address}
+                </p>
+                <p className="text-[11px] text-muted-foreground">
+                  {preview.visit_date}
+                  {preview.technician_name ? ` · ${preview.technician_name}` : ""}
+                </p>
+                {preview.intro_text && (
+                  <p className="text-xs whitespace-pre-wrap leading-relaxed">
+                    {preview.intro_text}
+                  </p>
+                )}
+                {preview.notes && (
+                  <div className="rounded-md bg-muted/40 p-3">
+                    <p className="text-[11px] font-semibold mb-1">Technician notes</p>
+                    <p className="text-xs whitespace-pre-wrap">{preview.notes}</p>
+                  </div>
+                )}
+                {Array.isArray(preview.photo_urls) && preview.photo_urls.length > 0 && (
+                  <div>
+                    <p className="text-[11px] font-semibold mb-1.5">
+                      {preview.photos_heading} ({preview.photo_urls.length})
+                    </p>
+                    <div className="grid grid-cols-3 gap-2">
+                      {preview.photo_urls.map((u: string, i: number) => (
+                        <img
+                          key={i}
+                          src={u}
+                          alt={`Visit photo ${i + 1}`}
+                          loading="lazy"
+                          className="w-full h-24 object-cover rounded-md border border-border"
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {preview.sign_off && (
+                  <p className="text-xs whitespace-pre-wrap text-muted-foreground leading-relaxed">
+                    {preview.sign_off}
+                  </p>
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          {previewVisitId && (
+            <div className="flex items-center justify-between gap-3 flex-wrap pt-1">
+              <Link
+                to={`/visit/${previewVisitId}`}
+                className="text-[11px] text-primary hover:underline"
+              >
+                Open full visit detail →
+              </Link>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={addToDrafts}
+                  disabled={draftSaving || sendingNow}
+                >
+                  {draftSaving ? (
+                    <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  ) : (
+                    <FileText className="h-4 w-4 mr-2" strokeWidth={2.5} />
+                  )}
+                  Add to Drafts
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={sendNow}
+                  disabled={sendingNow || draftSaving || !previewLoc?.customer_email}
+                  title={
+                    !previewLoc?.customer_email
+                      ? "No email on file for this customer"
+                      : undefined
+                  }
+                >
+                  {sendingNow ? (
+                    <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+                  ) : (
+                    <Mail className="h-4 w-4 mr-2" strokeWidth={2.5} />
+                  )}
+                  Send Now
+                </Button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

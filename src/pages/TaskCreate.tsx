@@ -62,8 +62,18 @@ export default function TaskCreate() {
   const { data: profiles = [] } = useQuery({
     queryKey: ["profiles-list"],
     queryFn: async () => {
-      const { data } = await supabase.from("profiles").select("user_id, full_name, agent_type").order("full_name").limit(200);
-      return data || [];
+      // Technicians, managers and admins (admins are dual-rolled techs here)
+      const { fetchRouteTechs } = await import("@/lib/route-techs");
+      const techs = await fetchRouteTechs(true);
+      const { data: mgrs } = await supabase
+        .from("profiles")
+        .select("user_id, full_name, agent_type")
+        .eq("agent_type", "manager");
+      const map = new Map<string, any>();
+      for (const p of [...techs, ...((mgrs as any[]) || [])]) map.set(p.user_id, p);
+      return Array.from(map.values()).sort((a, b) =>
+        (a.full_name || "").localeCompare(b.full_name || "")
+      );
     },
   });
 
@@ -80,7 +90,7 @@ export default function TaskCreate() {
         subject: subject.trim(),
         instructions: instructions || null,
         customer_id: customerId || null,
-        property_id: locationId || null,
+        location_id: locationId || null,
         assigned_to: assignedTo || null,
         due_date: dueDate ? format(dueDate, "yyyy-MM-dd") : null,
         priority,
@@ -297,8 +307,8 @@ export default function TaskCreate() {
                   <SelectValue placeholder="Select team member" />
                 </SelectTrigger>
                 <SelectContent>
-                  {profiles.filter((p) => ["technician", "manager"].includes(p.agent_type)).map((p) => (
-                    <SelectItem key={p.user_id} value={p.user_id}>{p.full_name} ({p.agent_type})</SelectItem>
+                  {profiles.map((p) => (
+                    <SelectItem key={p.user_id} value={p.user_id}>{p.full_name}{p.agent_type ? ` (${p.agent_type})` : ""}</SelectItem>
                   ))}
                 </SelectContent>
               </Select>

@@ -1,0 +1,2 @@
+ALTER TABLE public.customer_comments ADD COLUMN IF NOT EXISTS location_id uuid REFERENCES public.locations(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_customer_comments_location_id ON public.customer_comments(location_id);

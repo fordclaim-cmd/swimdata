@@ -6,6 +6,16 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-webhook-secret",
 };
 
+/** Length-safe constant-time string comparison for shared secrets. */
+function safeEqualSecret(a: string, b: string): boolean {
+  const ea = new TextEncoder().encode(a);
+  const eb = new TextEncoder().encode(b);
+  let diff = ea.length ^ eb.length;
+  const n = Math.min(ea.length, eb.length);
+  for (let i = 0; i < n; i++) diff |= ea[i]! ^ eb[i]!;
+  return diff === 0;
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
@@ -30,7 +40,8 @@ serve(async (req) => {
       const allEnv = Deno.env.toObject();
       for (const [key, value] of Object.entries(allEnv)) {
         if (!key.startsWith("LEAD_INTAKE_SECRET")) continue;
-        if (!value || value !== authHeader) continue;
+        // Constant-time compare so response timing cannot probe the secret.
+        if (!value || !safeEqualSecret(value, authHeader)) continue;
         isAuthorized = true;
         // Extract suffix tag (e.g. LEAD_INTAKE_SECRET_LISTICLE -> "LISTICLE")
         if (key === "LEAD_INTAKE_SECRET") {

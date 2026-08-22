@@ -1,0 +1,2 @@
+UPDATE public.locations SET service_cost = 95, updated_at = now() WHERE id IN ('c030d4ad-c44b-42af-abad-5d6280395d94','7d21d753-1d9c-4e4f-b49d-45a95c428a5d','41dccb47-08e7-4547-8052-8550a0ebde97');
+UPDATE public.locations SET service_cost = 150, updated_at = now() WHERE id IN ('49e9610a-bad1-4790-ab09-1239fe75c70f','fc4ee1eb-19c7-489d-8a1d-7f7e88739fb6');

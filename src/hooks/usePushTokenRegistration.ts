@@ -14,17 +14,36 @@ export function usePushTokenRegistration() {
   useEffect(() => {
     if (!user || !Capacitor.isNativePlatform()) return;
 
-    let cleanup: (() => void) | undefined;
+    // StrictMode (and any fast unmount) can run the cleanup below before the
+    // async registration finishes. Track listener handles as they resolve and
+    // flag cancellation so handles registered after unmount are removed too —
+    // otherwise each mount leaks four listeners and push payloads get handled
+    // once per leaked listener.
+    let cancelled = false;
+    const handles: { remove: () => Promise<void> | void }[] = [];
+
+    const track = async <T extends { remove: () => Promise<void> | void }>(
+      handlePromise: Promise<T>
+    ) => {
+      const handle = await handlePromise;
+      if (cancelled) {
+        await handle.remove();
+        return;
+      }
+      handles.push(handle);
+    };
 
     async function registerPush() {
       const { PushNotifications } = await import("@capacitor/push-notifications");
+      if (cancelled) return;
 
       const permResult = await PushNotifications.requestPermissions();
-      if (permResult.receive !== "granted") return;
+      if (cancelled || permResult.receive !== "granted") return;
 
       await PushNotifications.register();
+      if (cancelled) return;
 
-      const registrationHandle = await PushNotifications.addListener(
+      await track(PushNotifications.addListener(
         "registration",
         async (token) => {
           const platform = Capacitor.getPlatform(); // 'ios' | 'android'
@@ -38,41 +57,39 @@ export function usePushTokenRegistration() {
             { onConflict: "user_id,token" }
           );
         }
-      );
+      ));
 
-      const errorHandle = await PushNotifications.addListener(
+      await track(PushNotifications.addListener(
         "registrationError",
         (err) => {
           console.error("Push registration error:", err);
         }
-      );
+      ));
 
-      const receivedHandle = await PushNotifications.addListener(
+      await track(PushNotifications.addListener(
         "pushNotificationReceived",
         (notification) => {
-          console.log("Push received:", notification);
+          if (import.meta.env.DEV) console.debug("Push received:", notification);
         }
-      );
+      ));
 
-      const actionHandle = await PushNotifications.addListener(
+      await track(PushNotifications.addListener(
         "pushNotificationActionPerformed",
         (action) => {
-          console.log("Push action:", action);
+          if (import.meta.env.DEV) console.debug("Push action:", action);
         }
-      );
-
-      cleanup = () => {
-        registrationHandle.remove();
-        errorHandle.remove();
-        receivedHandle.remove();
-        actionHandle.remove();
-      };
+      ));
     }
 
-    registerPush();
+    registerPush().catch((err) => {
+      console.error("Push registration failed:", err);
+    });
 
     return () => {
-      cleanup?.();
+      cancelled = true;
+      while (handles.length) {
+        void handles.pop()?.remove();
+      }
     };
   }, [user]);
 }

@@ -1,0 +1,1 @@
+ALTER TABLE public.visits ADD COLUMN IF NOT EXISTS navigated_at timestamptz;

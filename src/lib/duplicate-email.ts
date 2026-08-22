@@ -1,9 +1,17 @@
-/** Detects the unique-index violation raised when an email is already used by another client or lead. */
-export function isDuplicateEmailError(error: unknown): boolean {
-  const e = error as { code?: string; message?: string } | null;
-  if (!e) return false;
-  return e.code === "23505" || (e.message ?? "").includes("customers_email_unique_ci");
+/**
+ * Duplicate email checks are intentionally disabled.
+ * The same contact (e.g. a property manager) may be attached to multiple
+ * client or lead accounts, so emails are NOT required to be unique.
+ */
+export function isDuplicateEmailError(_error: unknown): boolean {
+  return false;
 }
 
-export const DUPLICATE_EMAIL_MESSAGE =
-  "That email is already used by another client or lead. Emails must be unique.";
+export const DUPLICATE_EMAIL_MESSAGE = "";
+
+export async function findCustomerByEmail(
+  _email: string,
+  _excludeId?: string,
+): Promise<{ id: string; name: string } | null> {
+  return null;
+}

@@ -1,5 +1,5 @@
 import { Helmet } from "react-helmet-async";
-import { DEFAULT_COMPANY_NAME, DEFAULT_COMPANY_EMAIL, APP_ORIGIN } from "@/lib/company";
+import { DEFAULT_COMPANY_NAME, DEFAULT_COMPANY_EMAIL, DEFAULT_COMPANY_DOMAIN } from "@/lib/company";
 
 const EFFECTIVE_DATE = "June 5, 2026";
 const COMPANY = DEFAULT_COMPANY_NAME;
@@ -14,7 +14,7 @@ export default function PrivacyPolicy() {
           name="description"
           content={`Privacy Policy for the ${COMPANY} field service app — how we collect, use, and protect technician and customer data.`}
         />
-        <link rel="canonical" href={`${APP_ORIGIN}/privacy`} />
+        <link rel="canonical" href={`https://${DEFAULT_COMPANY_DOMAIN}/privacy`} />
       </Helmet>
 
       <main className="mx-auto max-w-3xl px-6 py-12">

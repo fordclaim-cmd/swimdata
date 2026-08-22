@@ -1,0 +1,241 @@
+import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
+};
+
+const QUO_BASE = "https://api.openphone.com";
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+
+const money = (n: number) =>
+  `$${Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+const generateToken = async (supabase: any): Promise<string> => {
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const arr = new Uint8Array(8);
+    crypto.getRandomValues(arr);
+    const token = Array.from(arr).map((b) => chars[b % chars.length]).join("");
+    const { data: existing } = await supabase
+      .from("short_links")
+      .select("id")
+      .eq("token", token)
+      .maybeSingle();
+    if (!existing) return token;
+  }
+  throw new Error("Could not generate a unique short link");
+};
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
+
+  try {
+    const authHeader = req.headers.get("Authorization") || "";
+    const jwt = authHeader.replace("Bearer ", "");
+    if (!jwt) return json({ error: "Not authenticated" }, 401);
+
+    const anon = createClient(
+      Deno.env.get("SUPABASE_URL") ?? "",
+      Deno.env.get("SUPABASE_ANON_KEY") ?? "",
+    );
+    const { data: userData, error: userErr } = await anon.auth.getUser(jwt);
+    if (userErr || !userData.user) return json({ error: "Not authenticated" }, 401);
+
+    const supabase = createClient(
+      Deno.env.get("SUPABASE_URL") ?? "",
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
+    );
+
+    const { data: roles } = await supabase
+      .from("user_roles").select("role").eq("user_id", userData.user.id);
+    const allowed = (roles || []).some((r: any) => ["admin", "manager"].includes(r.role));
+    if (!allowed) return json({ error: "Not authorized to send autopay links" }, 403);
+
+    const body = await req.json().catch(() => ({}));
+    const customerId: string | undefined = body.customer_id;
+    const cardUrl: string | null = body.card_checkout_url ?? body.checkout_url ?? null;
+    const achUrl: string | null = body.ach_checkout_url ?? null;
+    const checkoutUrl: string | undefined = cardUrl || achUrl || undefined;
+    const achDiscountPct: number = Number(body.ach_discount_pct ?? 0) || 0;
+    const achTotalOverride: number | null =
+      body.ach_total === undefined || body.ach_total === null ? null : Number(body.ach_total);
+    const channel: string = body.channel || "email";
+    const items: { name: string; unit_amount: number }[] = Array.isArray(body.items) ? body.items : [];
+    const origin: string = body.origin || "https://swimdata-crm.vercel.app";
+
+    if (!customerId) return json({ error: "customer_id required" }, 400);
+    if (!checkoutUrl) return json({ error: "checkout_url required" }, 400);
+
+
+    const { data: customer } = await supabase
+      .from("customers")
+      .select("id, name, first_name, email, phone")
+      .eq("id", customerId)
+      .maybeSingle();
+    if (!customer) return json({ error: "Client not found" }, 404);
+
+    const { data: settings } = await supabase
+      .from("company_settings")
+      .select("company_name, company_email")
+      .limit(1)
+      .maybeSingle();
+    const companyName = settings?.company_name || "Florida's Best Pools";
+    const companyEmail = settings?.company_email || null;
+
+    const total = items.reduce((s, i) => s + (Number(i.unit_amount) || 0), 0);
+    const achTotal =
+      achTotalOverride !== null && Number.isFinite(achTotalOverride)
+        ? achTotalOverride
+        : Number((total * (1 - achDiscountPct / 100)).toFixed(2));
+    const firstName =
+      customer.first_name || (customer.name || "").split(" ")[0] || "there";
+
+    const results: Record<string, unknown> = {};
+
+    // ---- Email ----
+    if (channel === "email" || channel === "both") {
+      if (!customer.email) return json({ error: "Client has no email on file" }, 400);
+      const { data: emailRes, error: emailErr } = await supabase.functions.invoke(
+        "send-transactional-email",
+        {
+          body: {
+            templateName: "autopay-link",
+            recipientEmail: customer.email,
+            templateData: {
+              customer_first_name: firstName,
+              checkout_url: checkoutUrl,
+              card_checkout_url: cardUrl,
+              ach_checkout_url: achUrl,
+              ach_discount_pct: achDiscountPct,
+              ach_total_formatted: money(achTotal),
+              total_formatted: money(total),
+              items: items.map((i) => ({
+                name: i.name,
+                amount_formatted: money(Number(i.unit_amount)),
+              })),
+              company_name: companyName,
+              company_email: companyEmail,
+            },
+          },
+        },
+      );
+
+      if (emailErr) {
+        console.error("[send-autopay-link] email failed", emailErr);
+        return json({ error: "Email could not be sent", details: String(emailErr.message || emailErr) }, 502);
+      }
+      results.email = emailRes ?? true;
+    }
+
+    // ---- SMS ----
+    if (channel === "sms" || channel === "both") {
+      const quoApiKey = Deno.env.get("QUO_API_KEY");
+      if (!quoApiKey) return json({ error: "SMS provider is not configured" }, 500);
+
+      let digits = (customer.phone || "").replace(/[^\d]/g, "");
+      if (digits.length === 11 && digits.startsWith("1")) digits = digits.slice(1);
+      if (digits.length !== 10) return json({ error: "No valid mobile number on file" }, 400);
+
+      const quoHeaders = { Authorization: quoApiKey, "Content-Type": "application/json" };
+      const phoneRes = await fetch(`${QUO_BASE}/v1/phone-numbers`, { headers: quoHeaders });
+      if (!phoneRes.ok) {
+        const errText = await phoneRes.text();
+        return json({ error: "Could not reach the SMS provider", details: errText }, 502);
+      }
+      const phoneData = await phoneRes.json();
+      const fromId = body.from || phoneData.data?.[0]?.id;
+      if (!fromId) return json({ error: "No SMS phone number available to send from" }, 400);
+
+      // Stripe Payment Links (buy.stripe.com/...) are already short — send them as-is.
+      // Only fall back to our own short link for long checkout-session URLs.
+      const shorten = async (url: string) => {
+        if (url.length <= 90) return url;
+        const token = await generateToken(supabase);
+        const { error: linkErr } = await supabase.from("short_links").insert({
+          token,
+          target_url: url,
+          metadata: { customer_id: customerId, type: "autopay", amount: total },
+        });
+        if (linkErr) throw new Error(String(linkErr.message || linkErr));
+        return `${origin.replace(/\/$/, "")}/go/${token}`;
+      };
+
+      let smsCardUrl: string | null = null;
+      let smsAchUrl: string | null = null;
+      try {
+        if (cardUrl) smsCardUrl = await shorten(cardUrl);
+        if (achUrl) smsAchUrl = await shorten(achUrl);
+      } catch (e) {
+        console.error("[send-autopay-link] short link failed", e);
+        return json({ error: "Could not create short link for text message", details: String(e) }, 500);
+      }
+      const linkForSms = smsCardUrl || smsAchUrl!;
+
+      // Nacha/Reg E: the bank-debit authorization is collected and emailed by our
+      // payment processor on the secure page. Set expectations on verification time.
+      const achNote =
+        " Most banks verify instantly; otherwise 2 small test deposits arrive in 1-2 business days.";
+
+      let text: string;
+      if (smsCardUrl && smsAchUrl) {
+        text =
+          `Hi ${firstName}, set up autopay with ${companyName}. ` +
+          `Bank/ACH${achDiscountPct > 0 ? ` (${achDiscountPct}% off)` : ""} ${money(achTotal)}/mo: ${smsAchUrl} ` +
+          `— Credit card ${money(total)}/mo: ${smsCardUrl}.${achNote}`;
+      } else if (smsAchUrl) {
+        text =
+          `Hi ${firstName}, enroll in autopay with ${companyName} by bank/ACH${achDiscountPct > 0 ? ` (${achDiscountPct}% off)` : ""} (${money(achTotal)}/mo). Click here to enroll: ${smsAchUrl}.${achNote}`;
+      } else {
+        text =
+          `Hi ${firstName}, enroll in autopay with ${companyName} (${money(total)}/mo). Click here to enroll: ${linkForSms}`;
+      }
+
+
+      const sendRes = await fetch(`${QUO_BASE}/v1/messages`, {
+        method: "POST",
+        headers: quoHeaders,
+        body: JSON.stringify({ from: fromId, to: [`+1${digits}`], content: text }),
+      });
+      if (!sendRes.ok) {
+        const errText = await sendRes.text();
+        console.error("[send-autopay-link] sms failed", errText);
+        return json({ error: "Text message could not be sent", details: errText }, 502);
+      }
+      results.sms = { short_url: linkForSms };
+    }
+
+    const sentTo: string[] = [];
+    if (results.email) sentTo.push(customer.email as string);
+    if (results.sms) sentTo.push(String(customer.phone || "text message"));
+
+    await supabase.from("activity_log").insert({
+      user_id: userData.user.id,
+      action: "autopay_link_sent",
+      entity_type: "subscription_link",
+      entity_id: customerId,
+      entity_label: `Subscription link ${money(total)}/mo delivered to ${sentTo.join(" and ")} — sent successfully`,
+      metadata: {
+        amount: total,
+        channel,
+        items,
+        checkout_url: checkoutUrl,
+        sent_to_email: results.email ? customer.email : null,
+        sent_to_phone: results.sms ? customer.phone : null,
+        delivery_status: "sent",
+      },
+    });
+
+
+    return json({ success: true, ...results });
+  } catch (e) {
+    console.error("[send-autopay-link] error", e);
+    return json({ error: e instanceof Error ? e.message : "Unexpected error" }, 500);
+  }
+});

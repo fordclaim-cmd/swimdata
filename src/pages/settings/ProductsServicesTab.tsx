@@ -31,6 +31,7 @@ import AdminImportExport from "@/components/admin/AdminImportExport";
 import AdminDuplicateCustomers from "@/components/admin/AdminDuplicateCustomers";
 import PhotoCompressionBackfill from "@/components/admin/PhotoCompressionBackfill";
 import LocationCoordsBackfill from "@/components/admin/LocationCoordsBackfill";
+import AdminAutomations from "@/components/admin/AdminAutomations";
 import AdminAuditLog from "@/components/admin/AdminAuditLog";
 import AdminEmailLog from "@/components/admin/AdminEmailLog";
 import MobileHeader from "@/components/MobileHeader";
@@ -54,6 +55,7 @@ function ProductsServicesContent() {
   const [formDesc, setFormDesc] = useState("");
   const [formType, setFormType] = useState<"service" | "product">("service");
   const [formCost, setFormCost] = useState("");
+  const [formPrice, setFormPrice] = useState("");
 
   // Load/persist the "Show costs" toggle from company_settings.
   useEffect(() => {
@@ -87,7 +89,7 @@ function ProductsServicesContent() {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("products_services")
-        .select("id, name, description, type, unit_cost")
+        .select("id, name, description, type, unit_cost, unit_price")
         .order("name");
       if (error) throw error;
       return data || [];
@@ -96,12 +98,12 @@ function ProductsServicesContent() {
   });
 
   const saveMutation = useMutation({
-    mutationFn: async (item: { id?: string; name: string; description: string; type: string; unit_cost: number }) => {
+    mutationFn: async (item: { id?: string; name: string; description: string; type: string; unit_cost: number; unit_price: number }) => {
       if (item.id) {
-        const { error } = await supabase.from("products_services").update({ name: item.name, description: item.description, type: item.type, unit_cost: item.unit_cost, updated_at: new Date().toISOString() }).eq("id", item.id);
+        const { error } = await supabase.from("products_services").update({ name: item.name, description: item.description, type: item.type, unit_cost: item.unit_cost, unit_price: item.unit_price, updated_at: new Date().toISOString() }).eq("id", item.id);
         if (error) throw error;
       } else {
-        const { error } = await supabase.from("products_services").insert({ name: item.name, description: item.description, type: item.type, unit_cost: item.unit_cost });
+        const { error } = await supabase.from("products_services").insert({ name: item.name, description: item.description, type: item.type, unit_cost: item.unit_cost, unit_price: item.unit_price });
         if (error) throw error;
       }
     },
@@ -118,15 +120,17 @@ function ProductsServicesContent() {
     onError: (e: any) => toast({ title: "Error", description: e.message, variant: "destructive" }),
   });
 
-  const resetForm = () => { setAddOpen(false); setEditItem(null); setFormName(""); setFormDesc(""); setFormType("service"); setFormCost(""); };
+  const resetForm = () => { setAddOpen(false); setEditItem(null); setFormName(""); setFormDesc(""); setFormType("service"); setFormCost(""); setFormPrice(""); };
 
   const openEdit = (item: any) => {
-    setEditItem(item); setFormName(item.name); setFormDesc(item.description || ""); setFormType(item.type); setFormCost(String(item.unit_cost || "")); setAddOpen(true);
+    setEditItem(item); setFormName(item.name); setFormDesc(item.description || ""); setFormType(item.type); setFormCost(String(item.unit_cost || "")); setFormPrice(String(item.unit_price || item.unit_cost || "")); setAddOpen(true);
   };
 
   const handleSubmit = () => {
     if (!formName.trim()) return;
-    saveMutation.mutate({ id: editItem?.id, name: formName.trim(), description: formDesc.trim(), type: formType, unit_cost: parseFloat(formCost) || 0 });
+    const cost = parseFloat(formCost) || 0;
+    const price = formPrice.trim() === "" ? cost : parseFloat(formPrice) || 0;
+    saveMutation.mutate({ id: editItem?.id, name: formName.trim(), description: formDesc.trim(), type: formType, unit_cost: cost, unit_price: price });
   };
 
   const filtered = useMemo(() => {
@@ -139,7 +143,7 @@ function ProductsServicesContent() {
   const paginated = filtered.slice((page - 1) * perPage, page * perPage);
 
   const handleExport = () => {
-    const csv = ["Name,Description,Type,Unit Cost", ...items.map((i: any) => `"${i.name}","${i.description || ""}","${i.type}","${i.unit_cost || 0}"`)].join("\n");
+    const csv = ["Name,Description,Type,Unit Cost,Unit Price", ...items.map((i: any) => `"${i.name}","${i.description || ""}","${i.type}","${i.unit_cost || 0}","${i.unit_price ?? i.unit_cost ?? 0}"`)].join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a"); a.href = url; a.download = "products_services.csv"; a.click();
@@ -186,7 +190,8 @@ function ProductsServicesContent() {
         name: headers.findIndex(h => h === "name"),
         description: headers.findIndex(h => h === "description"),
         type: headers.findIndex(h => h === "type" || h === "category"),
-        cost: headers.findIndex(h => h === "unit cost" || h === "unit_cost" || h === "cost" || h === "price"),
+        cost: headers.findIndex(h => h === "unit cost" || h === "unit_cost" || h === "cost"),
+        price: headers.findIndex(h => h === "unit price" || h === "unit_price" || h === "price"),
       };
       if (idx.name === -1) throw new Error("CSV must include a 'Name' column");
 
@@ -194,11 +199,14 @@ function ProductsServicesContent() {
         const rawType = (idx.type >= 0 ? r[idx.type] : "service").trim().toLowerCase();
         const type = rawType === "product" ? "product" : "service";
         const costStr = idx.cost >= 0 ? r[idx.cost].replace(/[$,]/g, "").trim() : "0";
+        const priceStr = idx.price >= 0 ? r[idx.price].replace(/[$,]/g, "").trim() : "";
+        const cost = parseFloat(costStr) || 0;
         return {
           name: (r[idx.name] || "").trim(),
           description: idx.description >= 0 ? (r[idx.description] || "").trim() : "",
           type,
-          unit_cost: parseFloat(costStr) || 0,
+          unit_cost: cost,
+          unit_price: priceStr === "" ? cost : parseFloat(priceStr) || 0,
         };
       }).filter(r => r.name.length > 0);
 
@@ -275,9 +283,17 @@ function ProductsServicesContent() {
               <Label className="text-xs text-muted-foreground">Description</Label>
               <Input value={formDesc} onChange={(e) => setFormDesc(e.target.value)} placeholder="Description" />
             </div>
-            <div className="space-y-1.5 max-w-[200px]">
-              <Label className="text-xs text-muted-foreground">Unit Cost ($)</Label>
-              <Input type="number" value={formCost} onChange={(e) => setFormCost(e.target.value)} placeholder="0.00" />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-w-[420px]">
+              <div className="space-y-1.5">
+                <Label className="text-xs text-muted-foreground">Your Cost ($)</Label>
+                <Input type="number" value={formCost} onChange={(e) => setFormCost(e.target.value)} placeholder="0.00" />
+                <p className="text-[11px] text-muted-foreground">Internal only — never shown to clients.</p>
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-xs text-muted-foreground">Client Price ($)</Label>
+                <Input type="number" value={formPrice} onChange={(e) => setFormPrice(e.target.value)} placeholder="0.00" />
+                <p className="text-[11px] text-muted-foreground">Used on quotes, jobs & invoices.</p>
+              </div>
             </div>
             <div className="flex gap-2 justify-end">
               <Button variant="outline" size="sm" onClick={resetForm}>Cancel</Button>
@@ -307,10 +323,11 @@ function ProductsServicesContent() {
 
           {/* Table */}
           <div className="border border-border rounded-lg overflow-hidden">
-            <div className={`grid ${showCosts ? "grid-cols-[1fr_2fr_100px_auto]" : "grid-cols-[1fr_2fr_auto]"} gap-0 text-xs font-semibold text-muted-foreground bg-muted/50 border-b border-border`}>
+            <div className={`grid ${showCosts ? "grid-cols-[1fr_2fr_100px_100px_auto]" : "grid-cols-[1fr_2fr_100px_auto]"} gap-0 text-xs font-semibold text-muted-foreground bg-muted/50 border-b border-border`}>
               <div className="px-3 py-2">Name ↕</div>
               <div className="px-3 py-2">Description</div>
-              {showCosts && <div className="px-3 py-2 text-right">Unit Cost</div>}
+              {showCosts && <div className="px-3 py-2 text-right">Your Cost</div>}
+              <div className="px-3 py-2 text-right">Client Price</div>
               <div className="px-3 py-2 w-24 text-right">Type</div>
             </div>
             {isLoading ? (
@@ -319,7 +336,7 @@ function ProductsServicesContent() {
               <div className="px-3 py-8 text-center text-sm text-muted-foreground">No items found</div>
             ) : (
               paginated.map((item: any) => (
-                <div key={item.id} className={`grid ${showCosts ? "grid-cols-[1fr_2fr_100px_auto]" : "grid-cols-[1fr_2fr_auto]"} gap-0 border-b border-border last:border-0 hover:bg-muted/30 group cursor-pointer`} onClick={() => openEdit(item)}>
+                <div key={item.id} className={`grid ${showCosts ? "grid-cols-[1fr_2fr_100px_100px_auto]" : "grid-cols-[1fr_2fr_100px_auto]"} gap-0 border-b border-border last:border-0 hover:bg-muted/30 group cursor-pointer`} onClick={() => openEdit(item)}>
                   <div className="px-3 py-2.5 text-sm text-foreground flex items-center gap-2">
                     {item.name}
                     <button onClick={(e) => { e.stopPropagation(); deleteMutation.mutate(item.id); }} className="opacity-0 group-hover:opacity-100 transition-opacity">
@@ -328,6 +345,7 @@ function ProductsServicesContent() {
                   </div>
                   <div className="px-3 py-2.5 text-sm text-muted-foreground truncate">{item.description || "—"}</div>
                   {showCosts && <div className="px-3 py-2.5 text-sm text-muted-foreground text-right">${Number(item.unit_cost || 0).toFixed(2)}</div>}
+                  <div className="px-3 py-2.5 text-sm text-foreground text-right">${Number(item.unit_price ?? item.unit_cost ?? 0).toFixed(2)}</div>
                   <div className="px-3 py-2.5 text-sm text-muted-foreground w-24 text-right capitalize">{item.type}</div>
                 </div>
               ))

@@ -1,0 +1,1 @@
+ALTER TABLE public.requests ADD COLUMN request_type TEXT DEFAULT NULL;

@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef } from "react";
+import { isMissedStop } from "@/lib/visit-status";
+import { openNavigation, getNavigationUrl, getMultiStopNavigationUrl } from "@/lib/pool-data";
+import { markVisitNavigated } from "@/lib/visit-start";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
-import { useToast } from "@/hooks/use-toast";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { MapPin, Calendar, ChevronRight, Loader2, Clock, Wrench, ClipboardList, Map as MapIcon, CheckCircle2, PlayCircle, Navigation, GripVertical } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -12,8 +14,9 @@ import MobileHeader from "@/components/MobileHeader";
 import { format } from "date-fns";
 import { cacheGet, cacheSet, formatCachedAt } from "@/lib/offline-cache";
 import { cacheLocationDetail, cacheVisitDetail } from "@/lib/offline-route-cache";
+import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import PullToRefresh from "@/components/PullToRefresh";
-import { persistRouteOrder, type RouteStopKind, type RouteStopOrder } from "@/lib/route-order";
+import { toast } from "sonner";
 import {
   DndContext,
   closestCenter,
@@ -22,13 +25,11 @@ import {
   TouchSensor,
   useSensor,
   useSensors,
-  MeasuringStrategy,
   type DragEndEvent,
 } from "@dnd-kit/core";
-import { restrictToVerticalAxis } from "@dnd-kit/modifiers";
 import {
-  arrayMove,
   SortableContext,
+  arrayMove,
   sortableKeyboardCoordinates,
   useSortable,
   verticalListSortingStrategy,
@@ -55,40 +56,51 @@ interface Loc {
   customers: { name: string } | null;
 }
 
-/** One row of the tech's day, whatever table it came from. */
-interface TodayStop {
-  /** dnd id — unique across the three tables. */
-  key: string;
-  kind: RouteStopKind;
+interface VisitRow {
   id: string;
-  routeOrder: number;
+  scheduled_time: string | null;
   status: string;
-  scheduledTime: string | null;
+  location_id: string;
+  route_order?: number | null;
+  locations: { name: string; address: string; city?: string | null; state?: string | null; zip?: string | null; customers: { name: string } | null } | null;
+}
+
+interface ExtraStop {
+  id: string;
+  kind: "job" | "request";
+  title: string | null;
+  scheduled_time: string | null;
+  locationName: string;
+  address: string;
+  badge: string;
+  description?: string | null;
+  status?: string | null;
+  route_order?: number | null;
+}
+
+// Unified stop shown in the single ordered "Today" list (matches desktop).
+interface UnifiedStop {
+  id: string;
+  kind: "visit" | "job" | "request";
+  recordId: string;
   name: string;
   address: string;
-  city: string | null;
-  state: string | null;
-  zip: string | null;
-  /** Work orders only. */
-  badge: string | null;
-  detail: string | null;
+  description?: string | null;
+  badge?: string | null;
+  status: string;
+  scheduled_time: string | null;
+  route_order: number;
 }
 
 export default function MyRoutes() {
   const { user } = useAuth();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { toast } = useToast();
-  const todayStr = format(new Date(), "yyyy-MM-dd");
-  const stopsKey = useMemo(() => ["my-routes-today-stops", user?.id, todayStr], [user?.id, todayStr]);
-  // Our own reorder writes echo back through realtime; don't re-read mid-write.
-  const isReorderingRef = useRef(false);
 
   // Tech's assigned active locations
   const { data: locations = [], isLoading: locsLoading } = useQuery({
     queryKey: ["my-routes-locations", user?.id],
     enabled: !!user,
-    staleTime: 0,
     queryFn: async () => {
       // Offline-first: skip the network entirely if no connection
       if (typeof navigator !== "undefined" && !navigator.onLine) {
@@ -116,139 +128,140 @@ export default function MyRoutes() {
     retry: false,
   });
 
-  // Today's stops for this tech — visits, jobs and requests in one ordered list.
-  const { data: todayResult, isLoading: stopsLoading } = useQuery({
-    queryKey: stopsKey,
+  // Today's scheduled visits for this tech
+  const todayStr = format(new Date(), "yyyy-MM-dd");
+  const { data: todayVisitsResult, isLoading: visitsLoading } = useQuery({
+    queryKey: ["my-routes-today-visits", user?.id, todayStr],
     enabled: !!user,
-    // The dispatcher reorders this route from the desktop dashboard; a stale
-    // window would show the tech the old order.
-    staleTime: 0,
     queryFn: async () => {
-      const cacheName = `my-routes-today-stops-${todayStr}`;
-      const readCache = () => {
-        const cached = cacheGet<TodayStop[]>(cacheName, { userId: user!.id });
+      const cacheName = `my-routes-today-visits-${todayStr}`;
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        const cached = cacheGet<VisitRow[]>(cacheName, { userId: user!.id });
         if (cached) return { rows: cached.data, fromCache: true, savedAt: cached.savedAt };
-        return { rows: [] as TodayStop[], fromCache: false, savedAt: Date.now() };
-      };
-      if (typeof navigator !== "undefined" && !navigator.onLine) return readCache();
-
-      const [visitsRaced, jobsRaced, reqRaced] = await Promise.all([
-        raceTimeout(
-          supabase
-            .from("visits")
-            .select("id, scheduled_time, status, property_id, route_order, locations(name, address, city, state, zip, customers(name))")
-            .eq("agent_id", user!.id)
-            .eq("scheduled_date", todayStr)
-            .order("route_order", { ascending: true })
-        ),
-        // Cast: jobs/requests carry route_order in the schema but not yet in the generated types.
-        raceTimeout(
-          (supabase.from("jobs") as any)
-            .select("id, title, job_type, description, scheduled_time, status, route_order, locations(name, address, city, state, zip, customers(name))")
-            .eq("assigned_agent_id", user!.id)
-            .eq("scheduled_date", todayStr)
-            .in("status", ["pending", "scheduled", "in_progress", "completed"])
-        ),
-        raceTimeout(
-          (supabase.from("requests") as any)
-            .select("id, title, request_type, description, scheduled_time, status, route_order, locations(name, address, city, state, zip, customers(name))")
-            .eq("assigned_to", user!.id)
-            .eq("scheduled_date", todayStr)
-            .not("status", "eq", "archived")
-        ),
-      ]);
-
-      // Visits are the backbone of the day — without them, fall back to cache.
-      if ((visitsRaced as any).__timeout || (visitsRaced as any).error) return readCache();
-
-      const visitRows = ((visitsRaced as any).data || []) as any[];
-      visitRows.forEach(cacheVisitDetail);
-      const jobRows = (jobsRaced as any).__timeout || (jobsRaced as any).error ? [] : ((jobsRaced as any).data || []);
-      const reqRows = (reqRaced as any).__timeout || (reqRaced as any).error ? [] : ((reqRaced as any).data || []);
-
-      const visitStops: TodayStop[] = visitRows.map((v: any) => ({
-        key: `visit-${v.id}`,
-        kind: "visit",
-        id: v.id,
-        routeOrder: v.route_order ?? 9999,
-        status: v.status,
-        scheduledTime: v.scheduled_time,
-        name: v.locations?.customers?.name || v.locations?.name || "—",
-        address: v.locations?.address || "",
-        city: v.locations?.city ?? null,
-        state: v.locations?.state ?? null,
-        zip: v.locations?.zip ?? null,
-        badge: null,
-        detail: null,
-      }));
-
-      const jobStops: TodayStop[] = jobRows.map((j: any) => ({
-        key: `job-${j.id}`,
-        kind: "job",
-        id: j.id,
-        routeOrder: j.route_order ?? 9999,
-        status: j.status === "pending" ? "scheduled" : j.status,
-        scheduledTime: j.scheduled_time,
-        name: j.locations?.customers?.name || j.locations?.name || j.title || "Job",
-        address: j.locations?.address || "",
-        city: j.locations?.city ?? null,
-        state: j.locations?.state ?? null,
-        zip: j.locations?.zip ?? null,
-        badge: j.job_type || "Job",
-        detail: [j.title, j.description].filter(Boolean).join(" · ") || null,
-      }));
-
-      const reqStops: TodayStop[] = reqRows.map((r: any) => ({
-        key: `request-${r.id}`,
-        kind: "request",
-        id: r.id,
-        routeOrder: r.route_order ?? 9998,
-        status: r.status === "new" ? "scheduled" : r.status,
-        scheduledTime: r.scheduled_time,
-        name: r.locations?.customers?.name || r.locations?.name || r.title || "Work Order",
-        address: r.locations?.address || "",
-        city: r.locations?.city ?? null,
-        state: r.locations?.state ?? null,
-        zip: r.locations?.zip ?? null,
-        badge: r.request_type || "Work Order",
-        detail: [r.title, r.description].filter(Boolean).join(" · ") || null,
-      }));
-
-      const rows = [...visitStops, ...jobStops, ...reqStops].sort((a, b) => a.routeOrder - b.routeOrder);
+        return { rows: [], fromCache: false, savedAt: Date.now() };
+      }
+      const raced = await raceTimeout(
+        supabase
+          .from("visits")
+          .select("id, scheduled_time, status, location_id, route_order, locations(name, address, city, state, zip, customers(name))")
+          .eq("agent_id", user!.id)
+          .eq("scheduled_date", todayStr)
+          .order("route_order", { ascending: true })
+      );
+      if ((raced as any).__timeout || (raced as any).error) {
+        const cached = cacheGet<VisitRow[]>(cacheName, { userId: user!.id });
+        if (cached) return { rows: cached.data, fromCache: true, savedAt: cached.savedAt };
+        return { rows: [], fromCache: false, savedAt: Date.now() };
+      }
+      const { data } = raced as { data: any };
+      const rows = (data || []) as unknown as VisitRow[];
+      rows.forEach(cacheVisitDetail);
       cacheSet(cacheName, rows, user!.id);
       return { rows, fromCache: false, savedAt: Date.now() };
     },
     retry: false,
+    staleTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: true,
+  });
+  const todayVisits = todayVisitsResult?.rows ?? [];
+  const fromCache = todayVisitsResult?.fromCache ?? false;
+  const cachedAt = todayVisitsResult?.savedAt;
+
+  const sensors = useSensors(
+    useSensor(MouseSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 160, tolerance: 8 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
+
+  // Today's assigned jobs + requests (work orders) for this tech
+  const { data: extras = [] } = useQuery({
+    queryKey: ["my-routes-today-extras", user?.id, todayStr],
+    enabled: !!user,
+    queryFn: async () => {
+      const cacheName = `my-routes-today-extras-${todayStr}`;
+      const cached = cacheGet<ExtraStop[]>(cacheName, {
+        userId: user!.id,
+        ttlMs: 7 * 24 * 60 * 60 * 1000,
+      });
+      if (typeof navigator !== "undefined" && !navigator.onLine) return cached?.data ?? [];
+      const raced = await raceTimeout(Promise.all([
+        supabase
+          .from("jobs")
+          .select("id, title, job_type, scheduled_time, status, route_order, customers(name, address, city, state, zip), locations(name, address, city, state, zip, customers(name))")
+          .eq("assigned_agent_id", user!.id)
+          .eq("scheduled_date", todayStr)
+          .in("status", ["pending", "scheduled", "in_progress", "completed"]),
+        supabase
+          .from("requests")
+          .select("id, title, description, request_type, scheduled_time, status, route_order, location_override, customers(name, address, city, state, zip), locations(name, address, city, state, zip, customers(name))")
+          .eq("assigned_to", user!.id)
+          .eq("scheduled_date", todayStr)
+          .not("status", "eq", "archived"),
+      ]));
+      if ((raced as any).__timeout) return cached?.data ?? [];
+      const [jobsRes, reqRes] = raced as any;
+      if (jobsRes.error && reqRes.error) return cached?.data ?? [];
+      const jobs: ExtraStop[] = ((jobsRes.data as any[]) || []).map((j) => ({
+        id: j.id,
+        kind: "job",
+        title: j.title,
+        scheduled_time: j.scheduled_time,
+        locationName: j.customers?.name || j.locations?.customers?.name || j.locations?.name || j.title || "Job",
+        // Fall back to the customer's own address when no property is linked.
+        address: j.locations?.address || j.customers?.address || "",
+        badge: j.job_type || "Job",
+        status: j.status,
+        route_order: j.route_order ?? 9999,
+      }));
+      const reqs: ExtraStop[] = ((reqRes.data as any[]) || []).map((r) => ({
+        id: r.id,
+        kind: "request",
+        title: r.title,
+        scheduled_time: r.scheduled_time,
+        locationName: r.customers?.name || r.locations?.customers?.name || r.locations?.name || r.title || "Work Order",
+        address:
+          (r.location_override as any)?.address ||
+          r.locations?.address ||
+          r.customers?.address ||
+          "",
+        badge: r.request_type || "Work Order",
+        description: r.description ?? null,
+        status: r.status,
+        route_order: r.route_order ?? 9998,
+      }));
+      const rows = [...jobs, ...reqs];
+      cacheSet(cacheName, rows, user!.id);
+      return rows;
+    },
+    retry: false,
+    staleTime: 0,
+    refetchOnMount: "always",
+    refetchOnWindowFocus: true,
   });
 
-  const todayStops = useMemo(() => todayResult?.rows ?? [], [todayResult]);
-  const fromCache = todayResult?.fromCache ?? false;
-  const cachedAt = todayResult?.savedAt;
-
-  // A dispatcher's change on the desktop dashboard has to land here immediately.
+  // Live-sync: reorders made on desktop should appear immediately here.
   useEffect(() => {
     if (!user) return;
-    const mine = (payload: any, column: string) =>
-      (payload?.new as any)?.[column] === user.id || (payload?.old as any)?.[column] === user.id;
     const refresh = () => {
-      if (isReorderingRef.current) return;
-      queryClient.invalidateQueries({ queryKey: stopsKey });
+      queryClient.invalidateQueries({ queryKey: ["my-routes-today-visits", user.id, todayStr] });
+      queryClient.invalidateQueries({ queryKey: ["my-routes-today-extras", user.id, todayStr] });
     };
     const channel = supabase
       .channel(`my-routes-${user.id}-${todayStr}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "visits", filter: `scheduled_date=eq.${todayStr}` }, (p) => {
-        // postgres_changes takes a single filter, so scope to the tech here.
-        if (mine(p, "agent_id")) refresh();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "jobs", filter: `scheduled_date=eq.${todayStr}` }, (p) => {
-        if (mine(p, "assigned_agent_id")) refresh();
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "requests", filter: `scheduled_date=eq.${todayStr}` }, (p) => {
-        if (mine(p, "assigned_to")) refresh();
-      })
+      .on("postgres_changes", { event: "*", schema: "public", table: "visits" }, refresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "jobs" }, refresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "requests" }, refresh)
       .subscribe();
-    return () => { supabase.removeChannel(channel); };
-  }, [user, todayStr, queryClient, stopsKey]);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      supabase.removeChannel(channel);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [user?.id, todayStr, queryClient]);
 
   const todayDay = new Date().getDay();
 
@@ -261,65 +274,82 @@ export default function MyRoutes() {
     return groups;
   }, [locations]);
 
-  const loading = locsLoading || stopsLoading;
-  const hasToday = todayStops.length > 0 || byDay[todayDay].length > 0;
+  const loading = locsLoading || visitsLoading;
 
-  const todayDoneCount = todayStops.filter((s) => s.status === "completed").length;
-  const todayProgress =
-    todayStops.length > 0 ? Math.round((todayDoneCount / todayStops.length) * 100) : 0;
+  // One ordered list of every stop (visits + jobs + work orders), like desktop.
+  const serverStops: UnifiedStop[] = useMemo(() => {
+    const v: UnifiedStop[] = todayVisits.map((row) => ({
+      id: `visit-${row.id}`,
+      kind: "visit",
+      recordId: row.id,
+      name: row.locations?.customers?.name || row.locations?.name || "—",
+      address: row.locations
+        ? [row.locations.address, row.locations.city, [row.locations.state || "FL", row.locations.zip].filter(Boolean).join(" "), "USA"].filter(Boolean).join(", ")
+        : "",
+      status: row.status,
+      scheduled_time: row.scheduled_time,
+      route_order: row.route_order ?? 9999,
+    }));
+    const e: UnifiedStop[] = (extras as ExtraStop[]).map((x) => ({
+      id: `${x.kind}-${x.id}`,
+      kind: x.kind,
+      recordId: x.id,
+      name: x.locationName,
+      address: x.address,
+      description: x.description,
+      badge: x.badge,
+      status: x.status || "scheduled",
+      scheduled_time: x.scheduled_time,
+      route_order: x.route_order ?? 9999,
+    }));
+    // Tiebreak on the raw record id (not the prefixed one) so this list numbers
+    // stops exactly like the Route Dashboard and the map.
+    return [...v, ...e].sort(
+      (a, b) => a.route_order - b.route_order || String(a.recordId).localeCompare(String(b.recordId))
+    );
+  }, [todayVisits, extras]);
 
-  const buildDirectionsUrl = (addr: string) =>
-    `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(addr)}`;
-  const fullAddr = (s: TodayStop) =>
-    [s.address, s.city, [s.state || "FL", s.zip].filter(Boolean).join(" "), "USA"].filter(Boolean).join(", ");
-
-  const openStop = (s: TodayStop) => {
-    if (s.kind === "job") return navigate(`/jobs/${s.id}`);
-    if (s.kind === "request") return navigate(`/requests/${s.id}`);
-    return navigate(`/visit/${s.id}`);
-  };
-
-  const sensors = useSensors(
-    useSensor(MouseSensor, { activationConstraint: { distance: 5 } }),
-    useSensor(TouchSensor, { activationConstraint: { delay: 140, tolerance: 8 } }),
-    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
-  );
+  const [orderedStops, setOrderedStops] = useState<UnifiedStop[]>([]);
+  useEffect(() => {
+    setOrderedStops(serverStops);
+  }, [serverStops]);
 
   const handleDragEnd = async (event: DragEndEvent) => {
     const { active, over } = event;
-    if (!over || active.id === over.id || !user) return;
-    const oldIndex = todayStops.findIndex((s) => s.key === active.id);
-    const newIndex = todayStops.findIndex((s) => s.key === over.id);
+    if (!over || active.id === over.id) return;
+    const oldIndex = orderedStops.findIndex((s) => s.id === active.id);
+    const newIndex = orderedStops.findIndex((s) => s.id === over.id);
     if (oldIndex < 0 || newIndex < 0) return;
-
-    // Completed stops are locked in place — same invariant as the desktop dashboard.
-    const firstIncompleteIndex = todayStops.findIndex((s) => s.status !== "completed");
-    const lockedUntil = firstIncompleteIndex === -1 ? todayStops.length : firstIncompleteIndex;
-    if (todayStops[oldIndex].status === "completed") {
-      toast({ title: "Completed stops can't be moved" });
-      return;
-    }
-    if (newIndex < lockedUntil) {
-      toast({ title: "Can't move a stop above completed ones" });
-      return;
-    }
-
-    const next = arrayMove(todayStops, oldIndex, newIndex).map((s, i) => ({ ...s, routeOrder: i }));
-    queryClient.setQueryData(stopsKey, (prev: any) => ({ ...(prev ?? {}), rows: next, fromCache: false }));
-    cacheSet(`my-routes-today-stops-${todayStr}`, next, user.id);
-
-    isReorderingRef.current = true;
+    const next = arrayMove(orderedStops, oldIndex, newIndex);
+    setOrderedStops(next);
     try {
-      const orders: RouteStopOrder[] = next.map((s, i) => ({ kind: s.kind, id: s.id, order: i }));
-      const result = await persistRouteOrder(orders, { agentId: user.id, date: todayStr });
-      if (!result.ok) {
-        toast({ title: "Couldn't save new order", description: result.error?.message, variant: "destructive" });
-        queryClient.invalidateQueries({ queryKey: stopsKey });
-      }
-    } finally {
-      window.setTimeout(() => { isReorderingRef.current = false; }, 750);
+      const results = await Promise.all(
+        next.map((s, i) => {
+          if (s.kind === "job") {
+            return supabase.from("jobs").update({ route_order: i }).eq("id", s.recordId).eq("assigned_agent_id", user!.id).eq("scheduled_date", todayStr);
+          }
+          if (s.kind === "request") {
+            return supabase.from("requests").update({ route_order: i }).eq("id", s.recordId).eq("assigned_to", user!.id).eq("scheduled_date", todayStr);
+          }
+          return supabase.from("visits").update({ route_order: i }).eq("id", s.recordId).eq("agent_id", user!.id).eq("scheduled_date", todayStr);
+        }),
+      );
+      const failed = results.find((r: any) => r?.error);
+      if (failed) throw (failed as any).error;
+    } catch (e: any) {
+      toast.error("Couldn't save new order", { description: e?.message || "Please try again." });
+      invalidateWorkOrderRelated(queryClient);
     }
   };
+
+  const hasToday = orderedStops.length > 0 || byDay[todayDay].length > 0;
+  const todayDoneCount = orderedStops.filter((s) => s.status === "completed").length;
+  const todayProgress =
+    orderedStops.length > 0 ? Math.round((todayDoneCount / orderedStops.length) * 100) : 0;
+
+  const buildDirectionsUrl = (addr: string) => getNavigationUrl(addr);
+  const fullAddr = (l: VisitRow["locations"]) =>
+    l ? [l.address, l.city, [l.state || "FL", l.zip].filter(Boolean).join(" "), "USA"].filter(Boolean).join(", ") : "";
 
   return (
     <div className="min-h-screen bg-background">
@@ -329,7 +359,8 @@ export default function MyRoutes() {
           // Refetch — each queryFn writes back to the offline cache, so this
           // updates the cache rather than bypassing it.
           await queryClient.invalidateQueries({ queryKey: ["my-routes-locations", user?.id] });
-          await queryClient.invalidateQueries({ queryKey: stopsKey });
+          await queryClient.invalidateQueries({ queryKey: ["my-routes-today-visits", user?.id, todayStr] });
+          await queryClient.invalidateQueries({ queryKey: ["my-routes-today-extras", user?.id, todayStr] });
         }}
       >
       <div className="p-4 md:p-6 max-w-[1200px] mx-auto">
@@ -346,14 +377,14 @@ export default function MyRoutes() {
         </div>
 
         {/* Today's progress */}
-        {todayStops.length > 0 && (
+        {orderedStops.length > 0 && (
           <div className="mb-4 rounded-xl border border-border bg-card p-3">
             <div className="flex items-center justify-between mb-2">
               <p className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
                 Today's progress
               </p>
               <p className="text-xs font-semibold text-foreground">
-                {todayDoneCount}/{todayStops.length} done · {todayProgress}%
+                {todayDoneCount}/{orderedStops.length} done · {todayProgress}%
               </p>
             </div>
             <div className="h-2 bg-muted rounded-full overflow-hidden">
@@ -382,37 +413,45 @@ export default function MyRoutes() {
               </div>
             ) : (
               <div className="space-y-4">
-                {todayStops.length > 0 && (
+                {orderedStops.length > 0 && (
                   <div>
                     <h2 className="text-sm font-bold text-muted-foreground uppercase tracking-wider mb-2">
-                      Today's Route ({todayStops.length})
+                      Today's Stops ({orderedStops.length})
                       {fromCache && cachedAt && (
                         <span className="ml-2 text-[10px] font-medium normal-case tracking-normal text-[hsl(38,92%,40%)]">
                           · offline, cached {formatCachedAt(cachedAt)}
                         </span>
                       )}
                     </h2>
-                    <div className="rounded-xl border border-border bg-card overflow-hidden divide-y divide-border">
-                      <DndContext
-                        sensors={sensors}
-                        collisionDetection={closestCenter}
-                        modifiers={[restrictToVerticalAxis]}
-                        measuring={{ droppable: { strategy: MeasuringStrategy.Always } }}
-                        onDragEnd={handleDragEnd}
-                      >
-                        <SortableContext items={todayStops.map((s) => s.key)} strategy={verticalListSortingStrategy}>
-                          {todayStops.map((s, idx) => (
+                    <p className="text-[11px] text-muted-foreground mb-2">
+                      Press and hold the grip handle to drag a stop into a new order.
+                    </p>
+                    <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
+                      <SortableContext items={orderedStops.map((s) => s.id)} strategy={verticalListSortingStrategy}>
+                        <div className="rounded-xl border border-border bg-card overflow-hidden divide-y divide-border">
+                          {orderedStops.map((s, idx) => (
                             <SortableStopRow
-                              key={s.key}
+                              key={s.id}
                               stop={s}
                               index={idx}
-                              onOpen={openStop}
-                              onDirections={(stop) => window.open(buildDirectionsUrl(fullAddr(stop)), "_blank")}
+                              onOpen={() =>
+                                navigate(
+                                  s.kind === "visit"
+                                    ? `/visit/${s.recordId}`
+                                    : s.kind === "job"
+                                    ? `/jobs/${s.recordId}`
+                                    : `/requests/${s.recordId}`,
+                                )
+                              }
+                              onNavigate={() => {
+                                if (s.kind === "visit") markVisitNavigated(s.recordId);
+                                openNavigation(s.address);
+                              }}
                             />
                           ))}
-                        </SortableContext>
-                      </DndContext>
-                    </div>
+                        </div>
+                      </SortableContext>
+                    </DndContext>
                   </div>
                 )}
 
@@ -464,104 +503,6 @@ export default function MyRoutes() {
   );
 }
 
-function SortableStopRow({
-  stop,
-  index,
-  onOpen,
-  onDirections,
-}: {
-  stop: TodayStop;
-  index: number;
-  onOpen: (stop: TodayStop) => void;
-  onDirections: (stop: TodayStop) => void;
-}) {
-  const isDone = stop.status === "completed";
-  const isInProg = stop.status === "in_progress";
-  const isWorkOrder = stop.kind !== "visit";
-  const KindIcon = stop.kind === "request" ? ClipboardList : Wrench;
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
-    id: stop.key,
-    disabled: isDone,
-  });
-  const style = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-    zIndex: isDragging ? 50 : undefined,
-    position: "relative" as const,
-  };
-
-  return (
-    <div ref={setNodeRef} style={style} className={cn("flex items-stretch bg-card", isDragging && "shadow-lg ring-1 ring-primary/30")}>
-      {/* Number badge doubles as the drag handle so a plain tap still opens the stop. */}
-      <div
-        {...(isDone ? {} : { ...attributes, ...listeners })}
-        className={cn(
-          "shrink-0 pl-4 pr-1 flex items-center gap-1",
-          !isDone && "touch-none cursor-grab active:cursor-grabbing select-none"
-        )}
-      >
-        {!isDone && <GripVertical className="h-3.5 w-3.5 text-muted-foreground/40" strokeWidth={2.5} />}
-        <span
-          className={cn(
-            "flex items-center justify-center h-7 w-7 rounded-full text-xs font-bold shrink-0 border-2",
-            isDone
-              ? "bg-[hsl(142,71%,38%)] text-white border-[hsl(142,71%,38%)]"
-              : isInProg
-              ? "bg-[hsl(38,92%,50%)] text-white border-[hsl(38,92%,50%)]"
-              : "bg-card text-foreground border-border"
-          )}
-        >
-          {isDone ? <CheckCircle2 className="h-4 w-4" /> : index + 1}
-        </span>
-      </div>
-
-      <button
-        onClick={() => onOpen(stop)}
-        className="flex-1 flex items-center gap-3 pl-2 pr-4 py-3 text-left hover:bg-muted/40 transition-colors min-w-0"
-      >
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2">
-            {isWorkOrder && <KindIcon className="h-4 w-4 text-muted-foreground shrink-0" />}
-            <p className={cn("text-sm font-semibold text-foreground truncate", isDone && "text-muted-foreground line-through")}>
-              {stop.name}
-            </p>
-            {stop.badge && (
-              <span className="shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-accent text-accent-foreground">
-                {stop.badge}
-              </span>
-            )}
-            {isInProg && (
-              <span className="shrink-0 text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-[hsl(38,92%,50%)/0.15] text-[hsl(38,92%,40%)] inline-flex items-center gap-1">
-                <PlayCircle className="h-3 w-3" /> Now
-              </span>
-            )}
-          </div>
-          {stop.detail && <p className="text-xs text-muted-foreground truncate">{stop.detail}</p>}
-          {stop.address && <p className="text-xs text-muted-foreground truncate">{stop.address}</p>}
-        </div>
-        {stop.scheduledTime && (
-          <span className="text-xs text-muted-foreground inline-flex items-center gap-1">
-            <Clock className="h-3 w-3" />{stop.scheduledTime.slice(0, 5)}
-          </span>
-        )}
-      </button>
-      {!isDone && stop.address && (
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onDirections(stop);
-          }}
-          className="shrink-0 px-3 border-l border-border text-primary inline-flex items-center justify-center active:bg-muted/40"
-          aria-label="Get directions"
-          title="Get directions"
-        >
-          <Navigation className="h-4 w-4" />
-        </button>
-      )}
-    </div>
-  );
-}
-
 function LocationList({ locations, onClick }: { locations: Loc[]; onClick: (id: string) => void }) {
   return (
     <div className="rounded-xl border border-border bg-card overflow-hidden divide-y divide-border">
@@ -583,6 +524,108 @@ function LocationList({ locations, onClick }: { locations: Loc[]; onClick: (id: 
           <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
         </button>
       ))}
+    </div>
+  );
+}
+
+function SortableStopRow({
+  stop,
+  index,
+  onOpen,
+  onNavigate,
+}: {
+  stop: UnifiedStop;
+  index: number;
+  onOpen: () => void;
+  onNavigate: () => void;
+}) {
+  const todayStr = format(new Date(), "yyyy-MM-dd");
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: stop.id });
+  const isDone = stop.status === "completed";
+  // This screen shows TODAY's route only, so a stop counts as missed when it
+  // is still scheduled/in-progress and today isn't the scheduled date — i.e.
+  // the list was rendered from cache for a date that has passed.
+  const isMissed = isMissedStop(stop.status, todayStr);
+  const isInProg = stop.status === "in_progress";
+  const Icon = stop.kind === "request" ? ClipboardList : stop.kind === "job" ? Wrench : null;
+  return (
+    <div
+      ref={setNodeRef}
+      style={{ transform: CSS.Transform.toString(transform), transition }}
+      className={cn("flex items-stretch bg-card", isDragging && "opacity-70 shadow-lg z-10 relative")}
+    >
+      <button
+        {...attributes}
+        {...listeners}
+        className="shrink-0 px-2 text-muted-foreground touch-none cursor-grab active:cursor-grabbing"
+        aria-label="Reorder stop"
+      >
+        <GripVertical className="h-4 w-4" />
+      </button>
+      <button
+        onClick={onOpen}
+        className="flex-1 flex items-center gap-3 pr-4 py-3 text-left hover:bg-muted/40 transition-colors min-w-0"
+      >
+        <span
+          className={cn(
+            "flex items-center justify-center h-7 w-7 rounded-full text-xs font-bold shrink-0 border-2",
+            isDone
+              ? "bg-[hsl(142,71%,38%)] text-white border-[hsl(142,71%,38%)]"
+              : isInProg
+              ? "bg-[hsl(38,92%,50%)] text-white border-[hsl(38,92%,50%)]"
+              : isMissed
+              ? "bg-destructive/10 text-destructive border-destructive/40"
+              : "bg-card text-foreground border-border"
+          )}
+        >
+          {isDone ? <CheckCircle2 className="h-4 w-4" /> : index + 1}
+        </span>
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2">
+            {Icon && <Icon className="h-3.5 w-3.5 text-muted-foreground shrink-0" />}
+            <p className={cn("text-sm font-semibold text-foreground truncate", isDone && "text-muted-foreground line-through")}>
+              {stop.name}
+            </p>
+            {stop.badge && (
+              <span className="shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-accent text-accent-foreground">
+                {stop.badge}
+              </span>
+            )}
+            {isInProg && (
+              <span className="shrink-0 text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-[hsl(38,92%,50%)/0.15] text-[hsl(38,92%,40%)] inline-flex items-center gap-1">
+                <PlayCircle className="h-3 w-3" /> Now
+              </span>
+            )}
+            {isMissed && (
+              <span className="shrink-0 text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-destructive/10 text-destructive border border-destructive/30">
+                Missed
+              </span>
+            )}
+          </div>
+          {stop.address && <p className="text-xs text-muted-foreground truncate">{stop.address}</p>}
+          {stop.description && (
+            <p className="text-xs text-foreground/70 mt-1 line-clamp-2">{stop.description}</p>
+          )}
+        </div>
+        {stop.scheduled_time && (
+          <span className="text-xs text-muted-foreground inline-flex items-center gap-1">
+            <Clock className="h-3 w-3" />{stop.scheduled_time.slice(0, 5)}
+          </span>
+        )}
+      </button>
+      {!isDone && stop.address && (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            onNavigate();
+          }}
+          className="shrink-0 px-3 border-l border-border text-primary inline-flex items-center justify-center active:bg-muted/40"
+          aria-label="Get directions"
+          title="Get directions"
+        >
+          <Navigation className="h-4 w-4" />
+        </button>
+      )}
     </div>
   );
 }

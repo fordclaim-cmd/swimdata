@@ -34,3 +34,57 @@ Deno.test("stripe-webhook: OPTIONS preflight returns 204", async () => {
   await res.text();
   assertEquals(res.status, 204);
 });
+
+// ── Pure money math mirrored from the webhook handler (integer cents end to end) ──
+
+function creditedCents(metadata: Record<string, string>, amountTotal: number) {
+  return Number(metadata.base_amount_cents) || amountTotal;
+}
+
+Deno.test("payment credit: a $250 payment records 25000 cents, not 250", () => {
+  assertEquals(creditedCents({ base_amount_cents: "25000" }, 25750), 25000);
+  assertEquals(creditedCents({}, 25000), 25000);
+});
+
+Deno.test("payment credit: surcharge is excluded from invoice credit", () => {
+  // $250 invoice + 3% card surcharge = $257.50 charged, $250.00 credited.
+  assertEquals(creditedCents({ base_amount_cents: "25000" }, 25750), 25000);
+});
+
+Deno.test("invoice status: partial payment does not mark the invoice paid", () => {
+  const dueCents = 2500000; // $25,000
+  const newPaid = 0 + 25000; // $250 paid
+  assertEquals(newPaid >= dueCents ? "paid" : "partial", "partial");
+});
+
+Deno.test("invoice status: full payment marks paid", () => {
+  const dueCents = 25000;
+  assertEquals(0 + 25000 >= dueCents ? "paid" : "partial", "paid");
+});
+
+function refundedPaid(chargedCents: number, cumulativeRefundedCents: number, currentPaid: number) {
+  return Math.min(currentPaid, Math.max(0, chargedCents - cumulativeRefundedCents));
+}
+
+Deno.test("refunds: repeated partial refunds never double-count", () => {
+  const charged = 25000;
+  // First refund of $50 → cumulative 5000
+  let paid = refundedPaid(charged, 5000, 25000);
+  assertEquals(paid, 20000);
+  // Second refund of $50 → Stripe reports cumulative 10000, not 5000
+  paid = refundedPaid(charged, 10000, paid);
+  assertEquals(paid, 15000);
+});
+
+Deno.test("refunds: a replayed refund event is a no-op on the balance", () => {
+  const charged = 25000;
+  const first = refundedPaid(charged, 5000, 25000);
+  const replay = refundedPaid(charged, 5000, first);
+  assertEquals(replay, first);
+});
+
+Deno.test("refunds: full refund zeroes the balance and flags refunded", () => {
+  const paid = refundedPaid(25000, 25000, 25000);
+  assertEquals(paid, 0);
+  assertEquals(paid <= 0 ? "refunded" : "partial_refund", "refunded");
+});

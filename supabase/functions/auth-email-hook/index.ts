@@ -35,21 +35,18 @@ const EMAIL_TEMPLATES: Record<string, React.ComponentType<any>> = {
   reauthentication: ReauthenticationEmail,
 }
 
-// Configuration — supplied via Edge Function secrets, never hardcoded. Sending
-// from a domain this project does not own will fail SPF/DKIM (and would be
-// sending mail as someone else). Set with:
-//   supabase secrets set SITE_NAME=... SENDER_DOMAIN=... ROOT_DOMAIN=... FROM_DOMAIN=...
-const SITE_NAME = Deno.env.get("SITE_NAME") ?? "swimdata"
-const SENDER_DOMAIN = Deno.env.get("SENDER_DOMAIN") ?? ""
-const ROOT_DOMAIN = Deno.env.get("ROOT_DOMAIN") ?? ""
-const FROM_DOMAIN = Deno.env.get("FROM_DOMAIN") ?? SENDER_DOMAIN // shown in From address
+// Configuration
+const SITE_NAME = "floridasbestpools"
+const SENDER_DOMAIN = "notify.floridasbestpools.com"
+const ROOT_DOMAIN = "floridasbestpools.com"
+const FROM_DOMAIN = "notify.floridasbestpools.com" // Domain shown in From address (may be root or sender subdomain)
 
 // Sample data for preview mode ONLY (not used in actual email sending).
 // URLs are baked in at scaffold time from the project's real data.
 // The sample email uses a fixed placeholder (RFC 6761 .test TLD) so the Go backend
 // can always find-and-replace it with the actual recipient when sending test emails,
 // even if the project's domain has changed since the template was scaffolded.
-const SAMPLE_PROJECT_URL = Deno.env.get("APP_BASE_URL") ?? ""
+const SAMPLE_PROJECT_URL = "https://swimdata-crm.vercel.app"
 const SAMPLE_EMAIL = "user@example.test"
 const SAMPLE_DATA: Record<string, object> = {
   signup: {

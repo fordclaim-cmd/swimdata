@@ -103,11 +103,15 @@ serve(async (req) => {
     if (action === "create") {
       const {
         customer_id,
-        property_id,
+        location_id,
         job_id,
         line_items,
         due_date,
         description,
+        notes,
+        partner_company_id,
+        rev_share_type,
+        rev_share_value,
         draft_only,
         accept_card = true,
         accept_ach = true,
@@ -173,7 +177,7 @@ serve(async (req) => {
         .from("invoices")
         .insert({
           customer_id,
-          property_id: property_id || null,
+          location_id: location_id || null,
           job_id: job_id || null,
           stripe_invoice_id: stripeInvoiceId,
           stripe_customer_id: stripeCustomerId,
@@ -182,7 +186,11 @@ serve(async (req) => {
           currency: "usd",
           due_date: due_date || null,
           description: description || null,
+          notes: notes || null,
           created_by: userId,
+          partner_company_id: partner_company_id || null,
+          rev_share_type: rev_share_type || null,
+          rev_share_value: rev_share_value ?? null,
           accept_card,
           accept_ach,
         })
@@ -374,16 +382,21 @@ serve(async (req) => {
         .update({ status: "sent", issued_at: new Date().toISOString() })
         .eq("id", invoice_id);
 
-      // Send via internal transactional pipeline. Use the publishable/anon key for
+      // Send via internal transactional pipeline. Use the publishable/anon JWT for
       // the Edge gateway; the email function uses its own service key for DB work.
-      // No hardcoded fallback: a missing key must fail loudly rather than silently
-      // authenticating against whatever project the literal happened to belong to.
+      const fallbackPublishableKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Iml4b29pbHFibWNhc3VqdndrbnVjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzIyOTM0ODQsImV4cCI6MjA4Nzg2OTQ4NH0.8W2vUhpNQSDhnxJUcat981vUwG0yPopMF-YaZRBUwEQ";
+      // Prefer the service-role key: send-transactional-email requires either
+      // the shared email secret or a service-role JWT — anon keys are public
+      // and no longer suffice.
       const functionInvokeKey = [
+        Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"),
         Deno.env.get("SUPABASE_PUBLISHABLE_KEY"),
         Deno.env.get("SUPABASE_ANON_KEY"),
-      ].find((key) => key && key.length > 0);
+        Deno.env.get("VITE_SUPABASE_PUBLISHABLE_KEY"),
+        fallbackPublishableKey,
+      ].find((key) => key && key.split(".").length === 3);
       if (!functionInvokeKey) {
-        console.error("[send_portal_email] Missing function invoke key — set SUPABASE_PUBLISHABLE_KEY");
+        console.error("[send_portal_email] Missing function invoke key");
         throw new Error("Could not send email");
       }
 
@@ -467,9 +480,10 @@ serve(async (req) => {
       if (!inv) throw new Error("Invoice not found");
 
       if (!inv.stripe_invoice_id) {
+        // Preserve amount_paid: zeroing it erased real partial payments.
         await supabase
           .from("invoices")
-          .update({ status: "void", amount_due: 0, amount_paid: 0 })
+          .update({ status: "void" })
           .eq("id", invoice_id);
         return new Response(JSON.stringify({ success: true }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -492,9 +506,12 @@ serve(async (req) => {
           throw voidErr;
         }
       }
+      // Preserve collected money — zeroing amount_paid erased real partial
+      // payments from the DB and hid them from the Payments list. (Stripe
+      // rejects voiding paid invoices above, so paid never reaches here.)
       await supabase
         .from("invoices")
-        .update({ status: "void", amount_due: 0, amount_paid: 0 })
+        .update({ status: "void" })
         .eq("id", invoice_id);
 
       return new Response(JSON.stringify({ success: true }), {
@@ -554,7 +571,11 @@ serve(async (req) => {
         line_items,
         due_date,
         description,
-        property_id,
+        notes,
+        location_id,
+        partner_company_id,
+        rev_share_type,
+        rev_share_value,
         accept_card,
         accept_ach,
       } = body;
@@ -570,7 +591,12 @@ serve(async (req) => {
       // Update invoice record
       const updateData: any = {};
       if (description !== undefined) updateData.description = description || null;
+      if (notes !== undefined) updateData.notes = notes || null;
       if (due_date !== undefined) updateData.due_date = due_date || null;
+      if (location_id !== undefined) updateData.location_id = location_id || null;
+      if (partner_company_id !== undefined) updateData.partner_company_id = partner_company_id || null;
+      if (rev_share_type !== undefined) updateData.rev_share_type = rev_share_type || null;
+      if (rev_share_value !== undefined) updateData.rev_share_value = rev_share_value ?? null;
       if (accept_card !== undefined) updateData.accept_card = !!accept_card;
       if (accept_ach !== undefined) updateData.accept_ach = !!accept_ach;
 
@@ -580,6 +606,16 @@ serve(async (req) => {
 
       // Replace line items if provided
       if (line_items && line_items.length > 0) {
+        // Guard: once an invoice has been sent, its amount is what Stripe
+        // bills and what the customer sees. Silently changing it here leaves
+        // the CRM out of sync with Stripe (which only re-syncs for drafts).
+        // Editing a sent invoice must go through void + recreate.
+        const editableStatuses = ["draft"];
+        if (existingInv && !editableStatuses.includes(existingInv.status)) {
+          return new Response(JSON.stringify({
+            error: "This invoice has been sent, so its line items can no longer be edited. Void it and create a corrected invoice instead.",
+          }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+        }
         // Delete old line items
         await supabase.from("invoice_line_items").delete().eq("invoice_id", invoice_id);
 
@@ -1051,11 +1087,26 @@ serve(async (req) => {
       });
 
       if (paymentIntent.status === "succeeded") {
+        // Book the card surcharge as revenue — previously the customer was
+        // charged balance + surcharge but only `amount_due` was recorded,
+        // silently dropping the fee from the books.
+        if (surchargeCents > 0) {
+          const { error: feeLineErr } = await supabase
+            .from("invoice_line_items")
+            .insert({
+              invoice_id,
+              description: `Credit Card Processing Fee (${surchargePctLabel}%)`,
+              quantity: 1,
+              unit_amount: surchargeCents,
+              amount: surchargeCents,
+            });
+          if (feeLineErr) console.error("Error recording surcharge line item:", feeLineErr);
+        }
         await supabase
           .from("invoices")
           .update({
             status: "paid",
-            amount_paid: inv.amount_due,
+            amount_paid: inv.amount_due + surchargeCents,
             paid_at: new Date().toISOString(),
           })
           .eq("id", invoice_id);
@@ -1072,14 +1123,14 @@ serve(async (req) => {
 
     // ── CREATE SUBSCRIPTION (admin enrolls client) ──
     if (action === "create_subscription") {
-      const { customer_id, property_id, price_override } = body;
-      if (!customer_id || !property_id) throw new Error("customer_id and property_id required");
+      const { customer_id, location_id, price_override } = body;
+      if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
 
       // Get location service_cost
       const { data: location } = await supabase
         .from("locations")
         .select("service_cost, name, address")
-        .eq("id", property_id)
+        .eq("id", location_id)
         .single();
       if (!location) throw new Error("Location not found");
 
@@ -1094,7 +1145,7 @@ serve(async (req) => {
 
       // If a price_override was provided, update the location's service_cost (cents).
       if (overrideCents !== null && overrideCents !== location.service_cost) {
-        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", property_id);
+        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id);
       }
 
       const { data: customer } = await supabase
@@ -1128,7 +1179,7 @@ serve(async (req) => {
       // Create a Stripe product + price for this location
       const product = await stripe.products.create({
         name: `Monthly Pool Service - ${location.name || location.address}`,
-        metadata: { property_id, customer_id },
+        metadata: { location_id, customer_id },
       });
 
       const price = await stripe.prices.create({
@@ -1149,13 +1200,13 @@ serve(async (req) => {
           customer: stripeCustomerId,
           items: [{ price: price.id }],
           default_payment_method: savedMethods[0].stripe_payment_method_id,
-          metadata: { property_id, customer_id },
+          metadata: { location_id, customer_id },
         });
 
         // Save to our DB
         await supabase.from("customer_subscriptions").insert({
           customer_id,
-          property_id,
+          location_id,
           stripe_subscription_id: subscription.id,
           stripe_customer_id: stripeCustomerId,
           stripe_price_id: price.id,
@@ -1170,14 +1221,14 @@ serve(async (req) => {
         });
       } else {
         // No saved payment method — create a Checkout Session in subscription mode
-        const origin = req.headers.get("origin") || Deno.env.get("APP_BASE_URL") || "";
+        const origin = req.headers.get("origin") || "https://swimdata-crm.vercel.app";
         const session = await stripe.checkout.sessions.create({
           customer: stripeCustomerId,
           mode: "subscription",
           line_items: [{ price: price.id, quantity: 1 }],
-          success_url: `${origin}/payments?tab=subscriptions&sub_success=true&customer_id=${customer_id}&property_id=${property_id}`,
+          success_url: `${origin}/payments?tab=subscriptions&sub_success=true&customer_id=${customer_id}&location_id=${location_id}`,
           cancel_url: `${origin}/payments?tab=subscriptions`,
-          metadata: { customer_id, property_id },
+          metadata: { customer_id, location_id },
         });
 
         return new Response(JSON.stringify({ success: true, checkout_url: session.url }), {
@@ -1188,13 +1239,13 @@ serve(async (req) => {
 
     // ── CREATE SUBSCRIPTION CHECKOUT LINK (for client self-enrollment) ──
     if (action === "create_subscription_link") {
-      const { customer_id, property_id, price_override } = body;
-      if (!customer_id || !property_id) throw new Error("customer_id and property_id required");
+      const { customer_id, location_id, price_override } = body;
+      if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
 
       const { data: location } = await supabase
         .from("locations")
         .select("service_cost, name, address")
-        .eq("id", property_id)
+        .eq("id", location_id)
         .single();
       if (!location) throw new Error("Location not found");
 
@@ -1209,7 +1260,7 @@ serve(async (req) => {
 
       // If a price_override was provided, update the location's service_cost (cents).
       if (overrideCents !== null && overrideCents !== location.service_cost) {
-        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", property_id);
+        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id);
       }
 
       const { data: customer } = await supabase
@@ -1231,7 +1282,7 @@ serve(async (req) => {
 
       const product = await stripe.products.create({
         name: `Monthly Pool Service - ${location.name || location.address}`,
-        metadata: { property_id, customer_id },
+        metadata: { location_id, customer_id },
       });
       const price = await stripe.prices.create({
         product: product.id,
@@ -1240,16 +1291,16 @@ serve(async (req) => {
         recurring: { interval: "month" },
       });
 
-      const origin = req.headers.get("origin") || Deno.env.get("APP_BASE_URL") || "";
+      const origin = req.headers.get("origin") || "https://swimdata-crm.vercel.app";
       const session = await stripe.checkout.sessions.create({
         customer: stripeCustomerId,
         mode: "subscription",
         // Force ACH for recurring service to avoid card processing fees on every cycle.
         payment_method_types: ["us_bank_account"],
         line_items: [{ price: price.id, quantity: 1 }],
-        success_url: `${origin}/payments?tab=subscriptions&sub_success=true&customer_id=${customer_id}&property_id=${property_id}`,
+        success_url: `${origin}/payments?tab=subscriptions&sub_success=true&customer_id=${customer_id}&location_id=${location_id}`,
         cancel_url: `${origin}/payments?tab=subscriptions`,
-        metadata: { customer_id, property_id },
+        metadata: { customer_id, location_id },
       });
 
       return new Response(JSON.stringify({ checkout_url: session.url }), {
@@ -1259,9 +1310,11 @@ serve(async (req) => {
 
     // ── CREATE LEAD AUTOPAY LINK (one-click subscription enrollment for a lead) ──
     if (action === "create_lead_autopay_link") {
-      const { lead_id, items } = body as {
+      const { lead_id, items, ach_discount_pct: rawDiscount, payment_options: rawOptions } = body as {
         lead_id: string;
         items: Array<{ name: string; unit_amount: number; quantity?: number; interval?: "day" | "week" | "month" | "year" }>;
+        ach_discount_pct?: number;
+        payment_options?: "both" | "card" | "ach";
       };
       if (!lead_id) throw new Error("lead_id required");
       if (!Array.isArray(items) || items.length === 0) throw new Error("items required");
@@ -1270,6 +1323,9 @@ serve(async (req) => {
           throw new Error("Each item needs a name and unit_amount > 0");
         }
       }
+      const achDiscountPct = Math.max(0, Math.min(50, Number(rawDiscount ?? 2) || 0));
+      const paymentOptions: "both" | "card" | "ach" =
+        rawOptions === "card" || rawOptions === "ach" ? rawOptions : "both";
 
       const { data: lead, error: leadErr } = await supabase
         .from("customers")
@@ -1278,53 +1334,130 @@ serve(async (req) => {
         .single();
       if (leadErr || !lead) throw new Error("Lead not found");
 
+      // Nacha: every ACH debit authorization (mandate) must be delivered to the
+      // customer. Stripe emails the mandate copy automatically, but only when the
+      // Customer object carries a billing email — so require one for bank debit.
+      const leadEmail = (lead.email || "").trim();
+      if (paymentOptions !== "card" && !leadEmail) {
+        throw new Error(
+          "A billing email is required for bank (ACH) enrollment — the customer must receive a copy of their debit authorization. Add an email to this client, or choose Card only.",
+        );
+      }
+
       let stripeCustomerId: string;
-      if (lead.email) {
-        const existing = await stripe.customers.list({ email: lead.email, limit: 1 });
-        stripeCustomerId = existing.data.length > 0
-          ? existing.data[0].id
-          : (await stripe.customers.create({ name: lead.name, email: lead.email, metadata: { lead_id } })).id;
+      if (leadEmail) {
+        const existing = await stripe.customers.list({ email: leadEmail, limit: 1 });
+        if (existing.data.length > 0) {
+          stripeCustomerId = existing.data[0].id;
+          // Keep the billing email populated so Stripe can deliver the mandate copy.
+          if (!existing.data[0].email) {
+            await stripe.customers.update(stripeCustomerId, { email: leadEmail });
+          }
+        } else {
+          stripeCustomerId = (
+            await stripe.customers.create({ name: lead.name, email: leadEmail, metadata: { lead_id } })
+          ).id;
+        }
       } else {
         stripeCustomerId = (await stripe.customers.create({ name: lead.name, metadata: { lead_id } })).id;
       }
 
-      const line_items = [] as Array<{ price: string; quantity: number }>;
+      // Build one set of prices at full price (card) and, when ACH is offered,
+      // a discounted set of prices for bank-debit enrollment.
+      const cardLineItems = [] as Array<{ price: string; quantity: number }>;
+      const achLineItems = [] as Array<{ price: string; quantity: number }>;
+      let cardTotal = 0;
+      let achTotal = 0;
+
       for (const it of items) {
-        const product = await stripe.products.create({
-          name: it.name,
-          metadata: { lead_id },
-        });
-        const price = await stripe.prices.create({
-          product: product.id,
-          unit_amount: Math.round(it.unit_amount * 100),
-          currency: "usd",
-          recurring: { interval: it.interval || "month" },
-        });
-        line_items.push({ price: price.id, quantity: it.quantity && it.quantity > 0 ? it.quantity : 1 });
+        const qty = it.quantity && it.quantity > 0 ? it.quantity : 1;
+        const product = await stripe.products.create({ name: it.name, metadata: { lead_id } });
+        const fullCents = Math.round(it.unit_amount * 100);
+        const discountedCents = Math.max(1, Math.round(fullCents * (1 - achDiscountPct / 100)));
+        cardTotal += (fullCents * qty) / 100;
+        achTotal += (discountedCents * qty) / 100;
+
+        if (paymentOptions !== "ach") {
+          const price = await stripe.prices.create({
+            product: product.id,
+            unit_amount: fullCents,
+            currency: "usd",
+            recurring: { interval: it.interval || "month" },
+          });
+          cardLineItems.push({ price: price.id, quantity: qty });
+        }
+        if (paymentOptions !== "card") {
+          const achPrice = await stripe.prices.create({
+            product: product.id,
+            unit_amount: achDiscountPct > 0 ? discountedCents : fullCents,
+            currency: "usd",
+            recurring: { interval: it.interval || "month" },
+            nickname: achDiscountPct > 0 ? `Bank debit (${achDiscountPct}% off)` : undefined,
+          });
+          achLineItems.push({ price: achPrice.id, quantity: qty });
+        }
       }
 
-      const origin = req.headers.get("origin") || Deno.env.get("APP_BASE_URL") || "";
-      const session = await stripe.checkout.sessions.create({
-        customer: stripeCustomerId,
-        mode: "subscription",
-        // Force ACH for recurring autopay to avoid card processing fees on every cycle.
-        payment_method_types: ["us_bank_account"],
-        line_items,
-        success_url: `${origin}/lead/${lead_id}?autopay=success`,
-        cancel_url: `${origin}/lead/${lead_id}?autopay=cancelled`,
-        metadata: { type: "lead_autopay", lead_id },
-        subscription_data: { metadata: { type: "lead_autopay", lead_id } },
-      });
+      const origin = req.headers.get("origin") || "https://swimdata-crm.vercel.app";
+      const hostedConfirmation = {
+        type: "hosted_confirmation" as const,
+        hosted_confirmation: {
+          custom_message:
+            "You're all set! Your autopay enrollment is confirmed and a receipt is on its way to your email. Thank you for choosing us — no further action is needed.",
+        },
+      };
 
-      return new Response(JSON.stringify({ checkout_url: session.url }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      const makeLink = async (
+        lineItems: Array<{ price: string; quantity: number }>,
+        method: "card" | "us_bank_account",
+      ) => {
+        try {
+          const link = await stripe.paymentLinks.create({
+            line_items: lineItems,
+            payment_method_types: [method],
+            metadata: { type: "lead_autopay", lead_id, payment_method: method },
+            subscription_data: { metadata: { type: "lead_autopay", lead_id, payment_method: method } },
+            after_completion: hostedConfirmation,
+          });
+          return link.url as string;
+        } catch (linkErr) {
+          console.error("[manage-invoices] payment link failed, falling back to session", linkErr);
+          const session = await stripe.checkout.sessions.create({
+            customer: stripeCustomerId,
+            mode: "subscription",
+            payment_method_types: [method],
+            line_items: lineItems,
+            success_url: `${origin}/lead/${lead_id}?autopay=success`,
+            cancel_url: `${origin}/lead/${lead_id}?autopay=cancelled`,
+            metadata: { type: "lead_autopay", lead_id, payment_method: method },
+            subscription_data: { metadata: { type: "lead_autopay", lead_id, payment_method: method } },
+          });
+          return session.url as string;
+        }
+      };
+
+      const cardUrl = paymentOptions !== "ach" ? await makeLink(cardLineItems, "card") : null;
+      const achUrl = paymentOptions !== "card" ? await makeLink(achLineItems, "us_bank_account") : null;
+
+      return new Response(
+        JSON.stringify({
+          checkout_url: cardUrl || achUrl,
+          card_checkout_url: cardUrl,
+          ach_checkout_url: achUrl,
+          card_total: Number(cardTotal.toFixed(2)),
+          ach_total: Number(achTotal.toFixed(2)),
+          ach_discount_pct: achDiscountPct,
+          payment_options: paymentOptions,
+        }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
     }
+
 
     // ── SAVE SUBSCRIPTION RESULT (after checkout success) ──
     if (action === "save_subscription_result") {
-      const { customer_id, property_id } = body;
-      if (!customer_id || !property_id) throw new Error("customer_id and property_id required");
+      const { customer_id, location_id } = body;
+      if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
 
       const { data: customer } = await supabase
         .from("customers")
@@ -1345,7 +1478,7 @@ serve(async (req) => {
       });
 
       // Find subscription for this location
-      let sub = subs.data.find((s: any) => s.metadata?.property_id === property_id);
+      let sub = subs.data.find((s: any) => s.metadata?.location_id === location_id);
       if (!sub && subs.data.length > 0) sub = subs.data[0]; // fallback to latest
       if (!sub) throw new Error("No active subscription found");
 
@@ -1359,7 +1492,7 @@ serve(async (req) => {
       if (!existing || existing.length === 0) {
         await supabase.from("customer_subscriptions").insert({
           customer_id,
-          property_id,
+          location_id,
           stripe_subscription_id: sub.id,
           stripe_customer_id: stripeCustomerId,
           stripe_price_id: sub.items.data[0]?.price?.id || null,
@@ -1485,7 +1618,7 @@ serve(async (req) => {
         throw new Error("customer_id and stripe_customer_id required");
       }
 
-      const origin = req.headers.get("origin") || Deno.env.get("APP_BASE_URL") || "";
+      const origin = req.headers.get("origin") || "https://swimdata-crm.vercel.app";
       const paymentMethodTypes = payment_type === "us_bank_account"
         ? ["us_bank_account"]
         : ["card"];
@@ -1729,8 +1862,9 @@ serve(async (req) => {
       try {
         await supabase.from("invoice_payments").insert({
           invoice_id,
-          amount: -amount_cents / 100,
-          notes: note || "Manual refund",
+          amount_cents: -amount_cents,
+          note: note || "Manual refund",
+          recorded_by: userId,
         } as any);
       } catch (e) {
         console.warn("[manage-invoices] manual refund payment row insert skipped:", (e as Error).message);

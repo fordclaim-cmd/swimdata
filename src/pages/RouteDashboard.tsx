@@ -3,16 +3,19 @@ import { supabase } from "@/integrations/supabase/client";
 import { useMapKey as __useMapKey } from "@/hooks/useMapKey";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
-import { getDayName, getNavigationUrl, VISIT_TYPE_LABELS, VISIT_STATUS_LABELS } from "@/lib/pool-data";
+import { isMissedVisit, MISSED_LABEL, MISSED_CLASS } from "@/lib/visit-status";
+import { getDayName, openNavigation, getNavigationUrl, VISIT_TYPE_LABELS, VISIT_STATUS_LABELS } from "@/lib/pool-data";
 import { geocodeAddress } from "@/lib/geocode";
 import { format, addDays, startOfWeek, isSameDay } from "date-fns";
 import { cacheGet, cacheSet } from "@/lib/offline-cache";
 import { cacheVisitDetail } from "@/lib/offline-route-cache";
 import { haversineDistance } from "@/lib/geo-utils";
-import { visitFrequencyIntervalDays, isValidCadenceDate, isDuplicateAssignmentError } from "@/lib/visit-cadence";
+import { visitFrequencyIntervalDays, isDuplicateAssignmentError } from "@/lib/visit-cadence";
 import { fetchRouteTechs } from "@/lib/route-techs";
-import { persistRouteOrder, toRouteStopOrders } from "@/lib/route-order";
 import PullToRefresh from "@/components/PullToRefresh";
+import StopDetailsDrawer from "@/components/StopDetailsDrawer";
+import BulkMoveStopsDialog from "@/components/BulkMoveStopsDialog";
+import ReassignTechDialog from "@/components/ReassignTechDialog";
 
 function raceTimeout<T>(p: PromiseLike<T>, ms = 6000): Promise<T | { __timeout: true }> {
   return Promise.race([
@@ -21,7 +24,14 @@ function raceTimeout<T>(p: PromiseLike<T>, ms = 6000): Promise<T | { __timeout: 
   ]) as any;
 }
 const isOffline = () => typeof navigator !== "undefined" && navigator.onLine === false;
-const ROUTE_CACHE_VERSION = "v6";
+const ROUTE_CACHE_VERSION = "v7";
+
+/** Full display address: street, city, ST ZIP — used for both display and navigation. */
+function fullAddress(loc?: { address?: string | null; city?: string | null; state?: string | null; zip?: string | null } | null): string {
+  if (!loc?.address) return "";
+  const stateZip = [loc.state?.trim(), loc.zip?.trim()].filter(Boolean).join(" ");
+  return [loc.address.trim(), loc.city?.trim(), stateZip].filter(Boolean).join(", ");
+}
 import {
   DndContext, closestCenter, PointerSensor, useSensor, useSensors,
   DragEndEvent, DragOverEvent, DragStartEvent, DragOverlay,
@@ -32,11 +42,12 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { GoogleMap, useJsApiLoader, Marker, InfoWindow } from "@react-google-maps/api";
 import {
-  ChevronLeft, ChevronRight, ChevronDown, MapPin, Navigation, Clock, User, Users,
-  Plus, Trash2, Zap, GripVertical, ArrowRight, Eye, RotateCcw,
-  CheckCircle2, Circle, Loader2, Map as MapIcon, List, Calendar as CalendarIcon, Settings2, Search,
+  RefreshCw, ChevronLeft, ChevronRight, ChevronDown, MapPin, Navigation, Clock, User, Users,
+  Plus, Trash2, Zap, ArrowRight, Eye, RotateCcw,
+  CheckCircle2, Circle, Loader2, Map as MapIcon, List, Calendar as CalendarIcon, Settings2, Search, Package, AlertCircle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
@@ -52,6 +63,17 @@ import { useNavigate } from "react-router-dom";
 import { Calendar } from "@/components/ui/calendar";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
+import { toDateOnlyString } from "@/lib/date-only";
+import { paginateAll } from "@/lib/paginate";
+import { useTechNames, type TechNameMap } from "@/hooks/useTechNames";
+
+/** "Added Aug 7, 2026 by Brian Reilly" — creation provenance for a route stop. */
+function stopCreatedLabel(visit: any, techNames: TechNameMap): string | null {
+  if (!visit?.created_at) return null;
+  const when = format(new Date(visit.created_at), "MMM d, yyyy 'at' h:mm a");
+  const who = visit.created_by ? techNames[visit.created_by] : null;
+  return `Added ${when}${who ? ` by ${who}` : ""}`;
+}
 
 interface BrowserGeocodeResult {
   address_components?: { long_name: string; short_name: string; types?: string[] }[];
@@ -98,8 +120,6 @@ async function loadGoogleMapsForGeocoding(apiKey: string): Promise<BrowserMapsNa
 
       win.__poolieGoogleMapsReady = () => resolve();
       const params = new URLSearchParams({ key: apiKey, loading: "async", callback: "__poolieGoogleMapsReady" });
-      const trackingId = import.meta.env.VITE_LOVABLE_CONNECTOR_GOOGLE_MAPS_TRACKING_ID;
-      if (trackingId) params.set("channel", trackingId);
 
       const script = document.createElement("script");
       script.id = "google-maps-script";
@@ -151,7 +171,7 @@ async function geocodeAddressInBrowser(address: string, apiKey: string): Promise
 interface VisitWithLocation {
   id: string;
   agent_id: string;
-  property_id: string;
+  location_id: string;
   route_assignment_id?: string | null;
   scheduled_date: string;
   scheduled_time: string | null;
@@ -181,7 +201,7 @@ interface TechProfile {
   agent_type: string;
 }
 
-const ROUTE_VISIT_SELECT = "id,agent_id,property_id,route_assignment_id,scheduled_date,scheduled_time,status,visit_type,notes,route_order,started_at,completed_at,locations(id,name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))";
+const ROUTE_VISIT_SELECT = "id,agent_id,location_id,route_assignment_id,scheduled_date,scheduled_time,status,visit_type,notes,skip_reason,missed_reason,route_order,started_at,completed_at,no_photo_confirmed,created_at,created_by,locations(id,name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))";
 // Route Map View - isolated component to avoid Google Maps Loader conflicts
 function RouteMapView({ apiKey, visits, mapCenter, selectedMapPin, setSelectedMapPin }: {
   apiKey: string;
@@ -195,6 +215,26 @@ function RouteMapView({ apiKey, visits, mapCenter, selectedMapPin, setSelectedMa
     id: "google-maps-script",
   });
 
+  const mapRef = useRef<any>(null);
+  const located = visits.filter((v) => v.locations?.lat && v.locations?.lng);
+  const unmapped = visits.length - located.length;
+  const boundsKey = located.map((v) => `${v.locations!.lat},${v.locations!.lng}`).join("|");
+
+  // Fit every located stop into view — a fixed zoom left far-flung stops off-screen.
+  useEffect(() => {
+    const map = mapRef.current;
+    const maps = (window as any).google?.maps;
+    if (!map || !maps || located.length === 0) return;
+    if (located.length === 1) {
+      map.setCenter({ lat: located[0].locations!.lat!, lng: located[0].locations!.lng! });
+      map.setZoom(14);
+      return;
+    }
+    const bounds = new maps.LatLngBounds();
+    located.forEach((v) => bounds.extend({ lat: v.locations!.lat!, lng: v.locations!.lng! }));
+    map.fitBounds(bounds, 48);
+  }, [boundsKey, isLoaded]);
+
   if (!isLoaded) {
     return (
       <div className="flex items-center justify-center h-full text-muted-foreground">
@@ -204,7 +244,14 @@ function RouteMapView({ apiKey, visits, mapCenter, selectedMapPin, setSelectedMa
   }
 
   return (
-    <GoogleMap mapContainerStyle={{ width: "100%", height: "100%" }} center={mapCenter} zoom={11}>
+    <div className="relative h-full w-full">
+    <GoogleMap
+      mapContainerStyle={{ width: "100%", height: "100%" }}
+      center={mapCenter}
+      zoom={11}
+      onLoad={(map) => { mapRef.current = map; }}
+      onUnmount={() => { mapRef.current = null; }}
+    >
       {visits.map((v, i) => v.locations?.lat && v.locations?.lng && (
         <Marker
           key={v.id}
@@ -226,26 +273,37 @@ function RouteMapView({ apiKey, visits, mapCenter, selectedMapPin, setSelectedMa
           <div className="text-xs max-w-[200px]">
             <p className="font-bold">{selectedMapPin.locations.name}</p>
             <p>{selectedMapPin.locations.customers?.name}</p>
-            <p className="mt-1">{selectedMapPin.locations.address}</p>
+            <p className="mt-1">{fullAddress(selectedMapPin.locations)}</p>
             <p className="mt-1 font-medium">{VISIT_STATUS_LABELS[selectedMapPin.status]}</p>
-            <a href={getNavigationUrl(selectedMapPin.locations.address)} target="_blank" rel="noopener noreferrer" className="text-blue-600 underline mt-1 inline-block">Navigate →</a>
+            <a href={getNavigationUrl(fullAddress(selectedMapPin.locations))} onClick={(e) => openNavigation(fullAddress(selectedMapPin.locations), e)} target="_blank" rel="noopener noreferrer" className="text-blue-600 underline mt-1 inline-block">Navigate →</a>
           </div>
         </InfoWindow>
       )}
     </GoogleMap>
+      {unmapped > 0 && (
+        <div className="absolute bottom-3 left-3 z-10 rounded-md bg-background/95 border border-border px-3 py-1.5 text-xs font-medium text-muted-foreground shadow">
+          {unmapped} stop{unmapped === 1 ? "" : "s"} not mapped yet — locating addresses…
+        </div>
+      )}
+    </div>
   );
 }
 
 // Sortable Stop Card
-function SortableStopCard({ visit, index, canEditRoute, onStatusChange, onRemove, onClick }: {
+function SortableStopCard({ visit, index, canEditRoute, onStatusChange, onRemove, onClick, selectMode, selected, onToggleSelect }: {
   visit: VisitWithLocation;
   index: number;
   canEditRoute: boolean;
   onStatusChange: (id: string, status: string) => void;
   onRemove: (id: string) => void;
   onClick: (visit: VisitWithLocation) => void;
+  selectMode?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (visit: VisitWithLocation) => void;
 }) {
   const isLocked = visit.status === "completed";
+  const techNames = useTechNames();
+  const addedLabel = stopCreatedLabel(visit, techNames);
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: visit.id, disabled: isLocked });
   const style = { transform: CSS.Transform.toString(transform), transition, opacity: isDragging ? 0.5 : 1 };
 
@@ -256,29 +314,37 @@ function SortableStopCard({ visit, index, canEditRoute, onStatusChange, onRemove
     skipped: "bg-gray-100 text-gray-500",
     cancelled: "bg-red-100 text-red-700",
   }[visit.status] || "bg-gray-100 text-gray-500";
+  const missed = isMissedVisit(visit);
+  const badgeColor = missed ? "bg-red-100 text-red-700" : statusColor;
 
   const StatusIcon = visit.status === "completed" ? CheckCircle2 : visit.status === "in_progress" ? Loader2 : Circle;
 
-  const isWorkOrder = Boolean((visit as any)._isJob || (visit as any)._isRequest);
-  // Work orders often have no property row, so fall back to the client name we
-  // carried over from the job/request itself.
-  const clientName = visit.locations?.customers?.name || (visit as any)._clientName || null;
-  const description = isWorkOrder ? ((visit as any)._description as string | null) : null;
-
   return (
-    <div ref={setNodeRef} style={style} className="rounded-lg glass-panel p-3 hover:border-primary/30 transition-colors">
-      <div className="flex items-start gap-2">
-        {isLocked ? (
-          <div className="mt-1 text-muted-foreground/40" title="Completed stops can't be reordered">
-            <GripVertical className="h-4 w-4" />
-          </div>
-        ) : (
-          <div {...attributes} {...listeners} className="mt-1 cursor-grab text-muted-foreground hover:text-foreground">
-            <GripVertical className="h-4 w-4" />
+    <div ref={setNodeRef} style={style} className="rounded-lg glass-panel overflow-hidden hover:border-primary/30 transition-colors">
+      <div className="flex items-stretch gap-2 p-3 pl-0">
+        {selectMode ? (
+          <Checkbox
+            className="mt-1.5 ml-3"
+            checked={Boolean(selected)}
+            onCheckedChange={() => onToggleSelect?.(visit)}
+            aria-label="Select stop"
+          />
+        ) : null}
+        {!selectMode && (
+          <div
+            {...(isLocked ? {} : attributes)}
+            {...(isLocked ? {} : listeners)}
+            title={isLocked ? "Completed stops can't be reordered" : "Drag to reorder"}
+            className={`-my-3 mr-1 flex w-12 shrink-0 select-none items-center justify-center self-stretch text-xl font-bold transition-colors ${
+              isLocked
+                ? "bg-muted/60 text-muted-foreground/50 cursor-not-allowed"
+                : "bg-muted text-muted-foreground hover:bg-muted/80 hover:text-foreground cursor-grab active:cursor-grabbing"
+            }`}
+          >
+            {index + 1}
           </div>
         )}
-        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary/10 text-xs font-bold text-primary">{index + 1}</span>
-          <div className="flex-1 min-w-0 cursor-pointer" onClick={() => onClick(visit)}>
+          <div className="flex-1 min-w-0 cursor-pointer" onClick={() => (selectMode ? onToggleSelect?.(visit) : onClick(visit))}>
           <div className="flex items-center gap-2">
             <p className="font-medium text-sm text-card-foreground truncate">{(visit as any)._isJob ? (visit as any)._jobTitle : (visit as any)._isRequest ? (visit as any)._requestTitle : visit.locations?.name}</p>
             {(visit as any)._isJob && (
@@ -291,19 +357,21 @@ function SortableStopCard({ visit, index, canEditRoute, onStatusChange, onRemove
                 Work Order
               </span>
             )}
-            <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${statusColor}`}>
-              {VISIT_STATUS_LABELS[visit.status] || visit.status}
+            <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${badgeColor}`}>
+              {missed ? MISSED_LABEL : (VISIT_STATUS_LABELS[visit.status] || visit.status)}
             </span>
+            {visit.status === "completed" && (visit as any).no_photo_confirmed && (
+              <AlertCircle className="h-4 w-4 shrink-0 text-destructive" strokeWidth={2.5} aria-label="Completed without a photo" />
+            )}
           </div>
-          {clientName && <p className="text-xs text-muted-foreground truncate">{clientName}</p>}
-          {description && <p className="text-xs text-muted-foreground/80 truncate">{description}</p>}
-          {visit.locations?.address && (
-            <p className="text-xs text-muted-foreground truncate flex items-center gap-1 mt-0.5">
-              <MapPin className="h-3 w-3 shrink-0" />
-              {visit.locations.address}
-              {visit.locations.city && `, ${visit.locations.city}`}
-            </p>
+          <p className="text-xs text-muted-foreground truncate">{(visit as any)._customerName || visit.locations?.customers?.name}</p>
+          {(visit as any)._isRequest && (visit as any)._requestDescription && (
+            <p className="text-xs text-foreground/70 mt-0.5 line-clamp-2">{(visit as any)._requestDescription}</p>
           )}
+          <p className="text-xs text-muted-foreground truncate flex items-center gap-1 mt-0.5">
+            <MapPin className="h-3 w-3 shrink-0" />
+            {fullAddress(visit.locations)}
+          </p>
           {visit.scheduled_time && (
             <p className="text-xs text-muted-foreground mt-0.5 flex items-center gap-1">
               <Clock className="h-3 w-3" /> {visit.scheduled_time.slice(0, 5)}
@@ -311,6 +379,7 @@ function SortableStopCard({ visit, index, canEditRoute, onStatusChange, onRemove
           )}
           {visit.locations?.gate_code && <p className="text-[10px] text-muted-foreground mt-0.5">🔑 {visit.locations.gate_code}</p>}
           {visit.locations?.pet_info && <p className="text-[10px] text-muted-foreground">🐾 {visit.locations.pet_info}</p>}
+          {addedLabel && <p className="text-[10px] text-muted-foreground mt-1 italic">{addedLabel}</p>}
         </div>
         <div className="flex flex-col gap-1 shrink-0">
           {visit.status === "in_progress" && (
@@ -325,17 +394,21 @@ function SortableStopCard({ visit, index, canEditRoute, onStatusChange, onRemove
 }
 
 // Mobile Stop Card
-function MobileStopCard({ visit, index, onClick }: {
+function MobileStopCard({ visit, index, onClick, selectMode, selected, onToggleSelect }: {
   visit: VisitWithLocation;
   index: number;
   onClick: (visit: VisitWithLocation) => void;
+  selectMode?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (visit: VisitWithLocation) => void;
 }) {
   const isJob = Boolean((visit as any)._isJob);
   const isRequest = Boolean((visit as any)._isRequest);
   const name = isJob ? (visit as any)._jobTitle : isRequest ? (visit as any)._requestTitle : visit.locations?.name;
-  const customer = visit.locations?.customers?.name || (visit as any)._clientName || null;
-  const description = isJob || isRequest ? ((visit as any)._description as string | null) : null;
-  const address = [visit.locations?.address, visit.locations?.city].filter(Boolean).join(", ");
+  const customer = (visit as any)._customerName || visit.locations?.customers?.name;
+  const address = fullAddress(visit.locations);
+  const techNames = useTechNames();
+  const addedLabel = stopCreatedLabel(visit, techNames);
 
   const statusConfig: Record<string, { label: string; cls: string }> = {
     completed:   { label: "Completed",   cls: "bg-green-100 text-green-700 border border-green-200" },
@@ -344,13 +417,22 @@ function MobileStopCard({ visit, index, onClick }: {
     skipped:     { label: "Skipped",     cls: "bg-gray-100 text-gray-500 border border-gray-200" },
     cancelled:   { label: "Cancelled",   cls: "bg-red-50 text-red-600 border border-red-200" },
   };
-  const statusCfg = statusConfig[visit.status] || { label: visit.status, cls: "bg-gray-100 text-gray-500 border border-gray-200" };
+  const statusCfg = isMissedVisit(visit)
+    ? { label: MISSED_LABEL, cls: MISSED_CLASS }
+    : statusConfig[visit.status] || { label: visit.status, cls: "bg-gray-100 text-gray-500 border border-gray-200" };
 
   return (
     <button
-      onClick={() => onClick(visit)}
-      className="w-full text-left rounded-2xl glass-panel p-4 active:scale-[0.98] transition-transform flex items-start gap-3 min-h-[56px]"
+      onClick={() => (selectMode ? onToggleSelect?.(visit) : onClick(visit))}
+      className={`w-full text-left rounded-2xl glass-panel p-4 active:scale-[0.98] transition-transform flex items-start gap-3 min-h-[56px] ${selectMode && selected ? "ring-2 ring-primary" : ""}`}
     >
+      {selectMode && (
+        <Checkbox
+          className="mt-2 pointer-events-none"
+          checked={Boolean(selected)}
+          aria-label="Select stop"
+        />
+      )}
       {/* Route order badge */}
       <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground text-xs font-bold">
         {index + 1}
@@ -365,7 +447,9 @@ function MobileStopCard({ visit, index, onClick }: {
           </span>
         </div>
         {customer && <p className="text-xs text-muted-foreground mt-0.5">{customer}</p>}
-        {description && <p className="text-xs text-muted-foreground/80 mt-0.5 truncate">{description}</p>}
+        {isRequest && (visit as any)._requestDescription && (
+          <p className="text-xs text-foreground/70 mt-0.5 line-clamp-2">{(visit as any)._requestDescription}</p>
+        )}
         {address && (
           <p className="flex items-center gap-1 text-xs text-muted-foreground mt-1 truncate">
             <MapPin className="h-3 w-3 shrink-0 text-muted-foreground" strokeWidth={2.5} />
@@ -378,6 +462,7 @@ function MobileStopCard({ visit, index, onClick }: {
             {visit.scheduled_time.slice(0, 5)}
           </p>
         )}
+        {addedLabel && <p className="text-[10px] text-muted-foreground mt-1 italic">{addedLabel}</p>}
       </div>
 
       {/* Chevron */}
@@ -386,26 +471,75 @@ function MobileStopCard({ visit, index, onClick }: {
   );
 }
 
-// Unscheduled Location Card (for the bin)
-function UnscheduledCard({ location, onAssign, selectedTechId, techName }: { location: any; onAssign: (loc: any, recurring: boolean) => void; selectedTechId: string | null; techName: string | null }) {
+// Unscheduled Location Card (for the bin) — rows of data, no columns
+function UnscheduledCard({ location, onAssign, selectedTechId, techName, techs }: { location: any; onAssign: (loc: any, recurring: boolean, techId: string) => void; selectedTechId: string | null; techName: string | null; techs: any[] }) {
   const [recurring, setRecurring] = useState(true);
+  const [cardTechId, setCardTechId] = useState<string | null>(null);
+  const effectiveTechId = selectedTechId || cardTechId;
+  const effectiveTechName = selectedTechId ? techName : techs.find((t) => t.user_id === cardTechId)?.full_name || null;
+  const customerName = location.customers?.name || "No customer";
+  const address = fullAddress(location) || "No address";
+  const regularDay = getDayName(location.day_of_week);
   return (
-    <div className="rounded-lg border border-dashed border-border/60 bg-muted/25 p-2.5 text-sm">
-      <div className="flex items-center justify-between gap-2">
-        <div className="min-w-0">
-          <p className="font-medium text-card-foreground truncate">{location.name}</p>
-          <p className="text-xs text-muted-foreground truncate">{location.customers?.name} • {location.address}</p>
-          <p className="text-xs text-muted-foreground">{getDayName(location.day_of_week)}</p>
+    <div className="rounded-xl border border-dashed border-border bg-muted/20 p-3 text-sm">
+      {/* Pool name */}
+      <p className="font-semibold text-foreground text-sm leading-tight">{location.name}</p>
+
+      {/* Data rows */}
+      <div className="mt-2 space-y-1">
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <User className="h-3 w-3 shrink-0" strokeWidth={2.5} />
+          <span className="text-foreground/80">{customerName}</span>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <div className="flex items-center gap-1.5" title="Recurring weekly">
-            <Switch checked={recurring} onCheckedChange={setRecurring} className="scale-75" />
-            <span className="text-[10px] text-muted-foreground leading-tight">{recurring ? "Weekly" : "Once"}</span>
-          </div>
-          <Button size="sm" variant="outline" onClick={() => onAssign(location, recurring)} disabled={!selectedTechId} title={selectedTechId ? `Assign to ${techName}` : "Select a tech first"}>
-            <Plus className="h-3 w-3 mr-1" /> Assign
-          </Button>
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <MapPin className="h-3 w-3 shrink-0" strokeWidth={2.5} />
+          <span className="text-foreground/80">{address}</span>
         </div>
+        <div className="flex items-center gap-2 text-xs">
+          <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-100">
+            Regular day: {regularDay}
+          </span>
+          {location.visit_frequency && (
+            <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-muted text-muted-foreground border border-border">
+              {VISIT_TYPE_LABELS[location.visit_frequency] || location.visit_frequency}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Action row */}
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        {!selectedTechId && (
+          <Select value={cardTechId ?? undefined} onValueChange={setCardTechId}>
+            <SelectTrigger className="h-8 text-xs flex-1 min-w-[140px] max-w-[200px]">
+              <SelectValue placeholder="Choose technician" />
+            </SelectTrigger>
+            <SelectContent className="bg-background z-50">
+              {techs.map((t) => (
+                <SelectItem key={t.user_id} value={t.user_id} className="text-xs">{t.full_name}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
+        {selectedTechId && (
+          <span className="text-xs text-foreground/80 px-2 py-1 rounded-md bg-muted border border-border">
+            Assign to: {techName || "—"}
+          </span>
+        )}
+        <div className="flex items-center gap-1.5" title="Add to route every week (recurring) or only for the selected date (one-time)">
+          <Switch checked={recurring} onCheckedChange={setRecurring} className="scale-75" />
+          <span className="text-[10px] text-muted-foreground leading-tight">{recurring ? "Weekly" : "Once"}</span>
+        </div>
+        <Button
+          size="sm"
+          variant={effectiveTechId ? "default" : "outline"}
+          onClick={() => effectiveTechId && onAssign(location, recurring, effectiveTechId)}
+          disabled={!effectiveTechId}
+          className="h-8 text-xs ml-auto"
+          title={effectiveTechId ? `Assign to ${effectiveTechName}` : "Choose a technician first"}
+        >
+          <Plus className="h-3 w-3 mr-1" /> Assign
+        </Button>
       </div>
     </div>
   );
@@ -413,9 +547,9 @@ function UnscheduledCard({ location, onAssign, selectedTechId, techName }: { loc
 
 export default function RouteDashboard() {
   const { user, isAdmin, isManager, loading: authLoading } = useAuth();
-  // Role is on the session (JWT claim) — no fetch, so no loading state and no
-  // window where an admin is treated as a tech.
-  const routeAccessRole: "admin" | "manager" | "agent" = isAdmin ? "admin" : isManager ? "manager" : "agent";
+  // Auth already hydrates the last verified role from local storage. A second
+  // role query here used to block every route read (including cache hydration)
+  // whenever cellular service was weak.
   const routeAccessLoading = false;
   const canViewAllRoutes = isAdmin || isManager;
   const canEditRoute = canViewAllRoutes;
@@ -424,11 +558,39 @@ export default function RouteDashboard() {
 
   const [selectedDate, setSelectedDate] = useState(new Date());
   const [techs, setTechs] = useState<TechProfile[]>([]);
+  const [drawerStop, setDrawerStop] = useState<VisitWithLocation | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedStopIds, setSelectedStopIds] = useState<Set<string>>(new Set());
+  const [bulkMoveOpen, setBulkMoveOpen] = useState(false);
+  const [reassignTech, setReassignTech] = useState<{ user_id: string; full_name: string; count: number } | null>(null);
   const [selectedTechId, setSelectedTechId] = useState<string | null>(null);
-  const [expandedTechId, setExpandedTechId] = useState<string | null>(null);
+  // True once the manager taps a tech: their choice is then never auto-overridden.
+  const techSelectedByUserRef = useRef(false);
+  const [expandedTechIds, setExpandedTechIds] = useState<Set<string>>(new Set());
   const [visits, setVisits] = useState<VisitWithLocation[]>([]);
+  const selectedStops = useMemo(
+    () => visits.filter((v) => selectedStopIds.has(v.id)),
+    [visits, selectedStopIds]
+  );
   const [allDayVisits, setAllDayVisits] = useState<VisitWithLocation[]>([]);
   const [unscheduledLocations, setUnscheduledLocations] = useState<any[]>([]);
+  // Bumped whenever a mutation frees up / consumes a pool for the week.
+  const [unscheduledTick, setUnscheduledTick] = useState(0);
+
+  // Bulk move: only real visit rows can be shifted (work orders / jobs are
+  // synthetic stops and keep their own edit screens).
+  const isMovableStop = (v: VisitWithLocation) => !(v as any)._isRequest && !(v as any)._isJob;
+  const toggleStopSelected = useCallback((v: VisitWithLocation) => {
+    if (!isMovableStop(v)) return;
+    setSelectedStopIds((prev) => {
+      const next = new Set(prev);
+      next.has(v.id) ? next.delete(v.id) : next.add(v.id);
+      return next;
+    });
+  }, []);
+  const toggleSelectMode = useCallback(() => {
+    setSelectMode((m) => { if (m) setSelectedStopIds(new Set()); return !m; });
+  }, []);
   const [loading, setLoading] = useState(true);
   const [mapKey, setMapKey] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<"list" | "map">("list");
@@ -436,19 +598,7 @@ export default function RouteDashboard() {
   const [optimizing, setOptimizing] = useState(false);
   const [unscheduledQuery, setUnscheduledQuery] = useState("");
   const visitsRequestSeq = useRef(0);
-  // The tech the dispatcher explicitly clicked. Mirrored into a ref so the async
-  // loaders can read it without a stale closure.
-  const [pinnedTechId, setPinnedTechId] = useState<string | null>(null);
-  const pinnedTechIdRef = useRef<string | null>(null);
-  // Suppresses the realtime reload triggered by our own reorder writes, which
-  // would otherwise re-read a half-written order and snap the list back.
   const isReorderingRef = useRef(false);
-
-  const pinTech = useCallback((techId: string) => {
-    pinnedTechIdRef.current = techId;
-    setPinnedTechId(techId);
-    setSelectedTechId(techId);
-  }, []);
 
   // Dialogs
   const [moveDialog, setMoveDialog] = useState<{ visitId: string; newTechId: string } | null>(null);
@@ -466,32 +616,27 @@ export default function RouteDashboard() {
 
   // Maps loader moved to RouteMapView child component
 
-
-
   // Fetch techs
   useEffect(() => {
     async function loadTechs() {
       if (!user || authLoading || routeAccessLoading) return;
       const cacheKey = `route-dash-${ROUTE_CACHE_VERSION}-techs-all`;
       // Hydrate from cache immediately
-      // Keep an explicitly picked tech selected whenever they're still in the list.
-      const resolveSelection = (rows: TechProfile[]) => (current: string | null) => {
-        const pinned = pinnedTechIdRef.current;
-        if (pinned && rows.some((tech) => tech.user_id === pinned)) return pinned;
-        return current && rows.some((tech) => tech.user_id === current) ? current : rows[0]?.user_id ?? null;
-      };
-
       const cached = cacheGet<TechProfile[]>(cacheKey);
       if (cached) {
         setTechs(cached.data);
-        setSelectedTechId(resolveSelection(cached.data));
+        setSelectedTechId((current) =>
+          current && cached.data.some((tech) => tech.user_id === current) ? current : cached.data[0]?.user_id ?? null
+        );
       }
       if (isOffline()) return;
       const raced = await raceTimeout(fetchRouteTechs(true));
       if ((raced as any).__timeout) return;
       const rows = (raced as any) as TechProfile[];
       setTechs(rows);
-      setSelectedTechId(resolveSelection(rows));
+      setSelectedTechId((current) =>
+        current && rows.some((tech) => tech.user_id === current) ? current : rows[0]?.user_id ?? null
+      );
       cacheSet(cacheKey, rows);
     }
     loadTechs();
@@ -502,43 +647,101 @@ export default function RouteDashboard() {
     return (jobsData || []).map((j: any) => ({
       id: `job-${j.id}`,
       agent_id: j.assigned_agent_id || "",
-      property_id: j.property_id || "",
+      location_id: j.location_id || "",
       scheduled_date: j.scheduled_date,
       scheduled_time: j.scheduled_time,
       status: j.status === "pending" ? "scheduled" : j.status,
       visit_type: j.job_type,
-      // Jobs now carry a real route_order — only unordered ones sink to the bottom.
       route_order: j.route_order ?? 9999,
       notes: j.notes,
-      locations: j.locations,
+      locations:
+        j.locations ||
+        (j.customers?.address
+          ? {
+              id: null,
+              name: j.customers.name || null,
+              address: j.customers.address,
+              city: j.customers.city || null,
+              state: j.customers.state || null,
+              zip: j.customers.zip || null,
+              lat: null,
+              lng: null,
+              customers: { name: j.customers.name },
+            }
+          : null),
       _isJob: true,
       _jobTitle: j.title,
-      _clientName: j.locations?.customers?.name || null,
-      _description: j.description || j.notes || null,
+      _customerName: j.customers?.name || j.locations?.customers?.name || null,
     })) as unknown as VisitWithLocation[];
   };
 
   const mapRequestsToVisits = (reqData: any[] | null): VisitWithLocation[] => {
-    return (reqData || []).map((r: any) => ({
+    return (reqData || []).map((r: any) => {
+      // Address hierarchy: work-order override → linked property → customer/lead address
+      const ov = r.location_override as any;
+      const cust = r.customers as any;
+      const resolvedLocation =
+        (ov && ov.address
+          ? {
+              id: r.location_id || null,
+              name: ov.name || cust?.name || null,
+              address: ov.address,
+              city: ov.city || null,
+              state: ov.state || null,
+              zip: ov.zip || null,
+              lat: typeof ov.lat === "number" ? ov.lat : null,
+              lng: typeof ov.lng === "number" ? ov.lng : null,
+              customers: cust ? { name: cust.name } : null,
+            }
+          : null) ||
+        r.locations ||
+        (cust?.address
+          ? {
+              id: null,
+              name: cust.name || null,
+              address: cust.address,
+              city: cust.city || null,
+              state: cust.state || null,
+              zip: cust.zip || null,
+              lat: null,
+              lng: null,
+              customers: { name: cust.name },
+            }
+          : null);
+      return {
       id: `request-${r.id}`,
       agent_id: r.assigned_to || "",
-      property_id: r.property_id || "",
+      location_id: r.location_id || "",
       scheduled_date: r.scheduled_date,
       scheduled_time: r.scheduled_time,
-      status: r.status === "new" ? "scheduled" : r.status,
+      status:
+        r.status === "new"
+          ? "scheduled"
+          : r.status === "assessment_complete" || r.status === "converted"
+            ? "completed"
+            : r.status,
       visit_type: r.request_type || "service_call",
       route_order: r.route_order ?? 9998,
       notes: r.description || null,
-      locations: r.locations,
+      locations: resolvedLocation,
       _isRequest: true,
       _requestTitle: r.title,
-      _clientName: r.locations?.customers?.name || null,
-      _description: r.description || null,
-    })) as unknown as VisitWithLocation[];
+      _requestDescription: r.description || null,
+      _customerName: r.customers?.name || r.locations?.customers?.name || null,
+      };
+    }) as unknown as VisitWithLocation[];
   };
 
+  // Tiebreak on the raw record id (prefixes stripped) so the dashboard, the
+  // mobile route list and the map all resolve tied route_order values the
+  // same way and show identical stop numbers.
+  const rawStopId = (id: string) => String(id).replace(/^(job|request|visit)-/, "");
   const sortStops = (stops: VisitWithLocation[]): VisitWithLocation[] =>
-    [...stops].sort((a, b) => (a.route_order ?? 9999) - (b.route_order ?? 9999));
+    [...stops].sort(
+      (a, b) =>
+        ((a.route_order ?? 9999) - (b.route_order ?? 9999)) ||
+        rawStopId(a.id).localeCompare(rawStopId(b.id))
+    );
 
   // Fetch visits + jobs for the selected date
   const loadVisits = useCallback(async () => {
@@ -546,7 +749,10 @@ export default function RouteDashboard() {
     const requestId = ++visitsRequestSeq.current;
     const cacheKey = `route-dash-${ROUTE_CACHE_VERSION}-day-${dateStr}-visible-${user.id}`;
     // Hydrate from cache immediately so the page paints even with no signal
-    const cached = cacheGet<VisitWithLocation[]>(cacheKey, { ttlMs: 5 * 60 * 1000 });
+    // Always paint the latest saved route first. A weak connection often still
+    // reports navigator.onLine=true, so a five-minute TTL caused a blank spinner
+    // while the refresh request struggled. The live request below still runs.
+    const cached = cacheGet<VisitWithLocation[]>(cacheKey, { ttlMs: 7 * 24 * 60 * 60 * 1000 });
     if (cached) {
       setAllDayVisits(cached.data);
       setLoading(false);
@@ -558,32 +764,27 @@ export default function RouteDashboard() {
       return;
     }
 
-    const selectedDayOfWeek = new Date(dateStr + "T12:00:00").getDay();
-
     const query = supabase
       .from("visits")
       .select(ROUTE_VISIT_SELECT)
       .eq("scheduled_date", dateStr)
+      // Cancelled stops are not work: counting them inflated the day totals and
+      // the completion percentage, and surfaced stops for deactivated techs.
+      .neq("status", "cancelled")
       .order("route_order", { ascending: true });
 
     const jobsQuery = supabase
       .from("jobs")
-      .select("*, locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
+      .select("*, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
       .eq("scheduled_date", dateStr)
       .in("status", ["pending", "scheduled", "in_progress", "completed"]);
 
-    // Cast: requests.route_order exists in the schema but not yet in the generated types.
-    const requestsQuery = (supabase.from("requests") as any)
-      .select("id, title, request_type, status, scheduled_date, scheduled_time, property_id, assigned_to, description, route_order, locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
+    const requestsQuery = supabase
+      .from("requests")
+      .select("id, title, request_type, status, scheduled_date, scheduled_time, route_order, location_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
       .eq("scheduled_date", dateStr)
       .not("status", "eq", "archived")
       .not("assigned_to", "is", null);
-
-    const locsQuery = supabase
-      .from("route_assignments")
-      .select("id, property_id, agent_id, visit_frequency, route_order, anchor_date")
-      .eq("day_of_week", selectedDayOfWeek)
-      .eq("active", true);
 
     const visitsRaced = await raceTimeout(query, 8000);
     if (requestId !== visitsRequestSeq.current) return;
@@ -591,63 +792,34 @@ export default function RouteDashboard() {
     const { data, error } = visitsRaced as any;
     if (error) { console.error(error); setLoading(false); return; }
 
-    let visitsForRender = (data || []) as any[];
+    const visitsForRender = (data || []) as any[];
     const initialCombined = sortStops(visitsForRender as unknown as VisitWithLocation[]);
     visitsForRender.forEach(cacheVisitDetail);
     setAllDayVisits(initialCombined);
     cacheSet(cacheKey, initialCombined);
-    setLoading(false);
 
-    const [jobsResult, locsResult, requestsResult] = await Promise.allSettled([
+    const [jobsResult, requestsResult] = await Promise.allSettled([
       raceTimeout(jobsQuery, 4000),
-      raceTimeout(locsQuery, 4000),
       raceTimeout(requestsQuery, 4000),
     ]);
     if (requestId !== visitsRequestSeq.current) return;
 
     const jobsRes = jobsResult.status === "fulfilled" && !(jobsResult.value as any).__timeout ? jobsResult.value as any : null;
-    const locsRes = locsResult.status === "fulfilled" && !(locsResult.value as any).__timeout ? locsResult.value as any : null;
     const reqRes = requestsResult.status === "fulfilled" && !(requestsResult.value as any).__timeout ? requestsResult.value as any : null;
     if (jobsRes?.error) console.warn("Route dashboard work orders failed to load", jobsRes.error);
-    if (locsRes?.error) console.warn("Route dashboard assignments failed to load", locsRes.error);
     if (reqRes?.error) console.warn("Route dashboard requests failed to load", reqRes.error);
-    const jobsData = jobsRes?.error ? [] : jobsRes?.data || [];
-    const assignedLocs = locsRes?.error ? [] : locsRes?.data || [];
-    const requestsData = reqRes?.error ? [] : reqRes?.data || [];
+    // A partial refresh must not erase cached jobs/work orders. If either
+    // secondary request times out, retain that record type from the cache.
+    const cachedJobs = (cached?.data || []).filter((v) => (v as any)._isJob);
+    const cachedRequests = (cached?.data || []).filter((v) => (v as any)._isRequest);
+    const jobsData = jobsRes?.error || !jobsRes ? null : jobsRes.data || [];
+    const requestsData = reqRes?.error || !reqRes ? null : reqRes.data || [];
 
-    // Auto-generate missing visits once per weekly route assignment for this date.
-    const existingAssignmentIds = new Set((data || []).map((v: any) => v.route_assignment_id).filter(Boolean));
-    // Only auto-create a visit when the selected date is a valid occurrence for the
-    // assignment's cadence (anchor_date + frequency interval).
-    const maybeMissing = (assignedLocs || [])
-      .filter((l: any) => !existingAssignmentIds.has(l.id))
-      .filter((l: any) => isValidCadenceDate(dateStr, l.anchor_date, l.visit_frequency, selectedDayOfWeek));
-
-    if (maybeMissing.length > 0) {
-      // Upsert with ignoreDuplicates handles race conditions atomically — no pre-check needed.
-      const baseOrder = visitsForRender.length;
-      const newVisits = maybeMissing.map((loc, i) => ({
-        property_id: loc.property_id,
-        agent_id: loc.agent_id!,
-        route_assignment_id: loc.id,
-        scheduled_date: dateStr,
-        visit_type: (loc as any).visit_frequency || "weekly_maintenance",
-        route_order: loc.route_order ?? baseOrder + i,
-        status: "scheduled" as const,
-      }));
-      const { data: inserted } = await supabase
-        .from("visits")
-        .upsert(newVisits, { onConflict: "route_assignment_id,scheduled_date", ignoreDuplicates: true })
-        .select(ROUTE_VISIT_SELECT);
-      if (requestId !== visitsRequestSeq.current) return;
-      if (inserted && inserted.length) {
-        visitsForRender = [...visitsForRender, ...inserted];
-      }
-    }
-
+    // Visits are materialized server-side (materialize_route_visits). The dashboard
+    // is read-only and must never create visits, or cancelled stops reappear.
     const filteredVisits = visitsForRender;
-    const jobsAsVisits = mapJobsToVisits(jobsData);
-    const requestsAsVisits = mapRequestsToVisits(requestsData);
+    const jobsAsVisits = jobsData === null ? cachedJobs : mapJobsToVisits(jobsData);
+    const requestsAsVisits = requestsData === null ? cachedRequests : mapRequestsToVisits(requestsData);
     const combined = sortStops([...(filteredVisits as any[]), ...jobsAsVisits, ...requestsAsVisits] as unknown as VisitWithLocation[]);
     filteredVisits.forEach(cacheVisitDetail);
     setAllDayVisits(combined);
@@ -663,28 +835,41 @@ export default function RouteDashboard() {
           if (!byTech.has(v.agent_id)) byTech.set(v.agent_id, []);
           byTech.get(v.agent_id)!.push(v);
         }
-        for (const j of (jobsData || []) as any[]) {
+         for (const j of (jobsData || []) as any[]) {
           const aid = j.assigned_agent_id;
           if (!aid) continue;
           if (!byTech.has(aid)) byTech.set(aid, []);
           byTech.get(aid)!.push({ ...j, _isJob: true });
         }
+        // Work orders MUST be included too: this cache is what TechRouteDetail
+        // loads offline, and writing visits+jobs only made request stops vanish
+        // from a tech's offline route after a manager scrolled the dashboard.
+        for (const r of (requestsData || []) as any[]) {
+          const aid = r.assigned_to ?? r.assigned_agent_id;
+          if (!aid) continue;
+          if (!byTech.has(aid)) byTech.set(aid, []);
+          byTech.get(aid)!.push({ ...r, _isRequest: true });
+        }
         for (const [techId, items] of byTech.entries()) {
           const techName = techs.find((t) => t.user_id === techId)?.full_name || "Technician";
           const stops = items.map((it: any) => {
             const isJob = !!it._isJob;
+            const isRequest = !!it._isRequest;
             return {
               id: it.id,
-              locationName: it.locations?.customers?.name || it.locations?.name || it.title || "Unknown",
+            locationName: it.customers?.name || it.locations?.customers?.name || it.locations?.name || it.title || "Unknown",
               address: it.locations?.address || "",
               status: it.status,
-              locationId: it.property_id || "",
-              routeOrder: isJob ? 9999 : (it.route_order ?? 999),
+              locationId: it.location_id || "",
+              routeOrder: it.route_order ?? (isJob ? 9999 : isRequest ? 9998 : 999),
               startedAt: it.started_at ?? null,
               completedAt: it.completed_at ?? null,
               scheduledTime: it.scheduled_time ?? null,
               isJob,
-              visitType: isJob ? undefined : it.visit_type,
+              isRequest,
+              requestType: isRequest ? it.request_type : undefined,
+              description: isRequest ? (it.description ?? null) : undefined,
+              visitType: !isJob && !isRequest ? it.visit_type : undefined,
               jobType: isJob ? (VISIT_TYPE_LABELS[it.job_type] || it.job_type) : undefined,
               jobId: it.job_id ?? undefined,
               gpsVerified: it.gps_verified ?? null,
@@ -694,7 +879,7 @@ export default function RouteDashboard() {
               state: it.locations?.state ?? null,
               zip: it.locations?.zip ?? null,
             };
-          }).sort((a: any, b: any) => a.routeOrder - b.routeOrder);
+          }).sort((a: any, b: any) => a.routeOrder - b.routeOrder || String(a.id).localeCompare(String(b.id)));
           cacheSet(`tech-route-${ROUTE_CACHE_VERSION}-${techId}-${dateStr}`, { techName, stops }, techId);
         }
       } catch (e) { /* non-fatal */ }
@@ -717,7 +902,7 @@ export default function RouteDashboard() {
     const d = selectedDate.getDay();
     const ws = new Date(selectedDate);
     ws.setDate(selectedDate.getDate() - d);
-    return ws.toISOString().split("T")[0];
+    return toDateOnlyString(ws);
   }, [selectedDate]);
 
   useEffect(() => {
@@ -726,19 +911,34 @@ export default function RouteDashboard() {
       const weekStart = new Date(weekKey + "T00:00:00");
       const weekEnd = new Date(weekStart);
       weekEnd.setDate(weekStart.getDate() + 6);
-      const weekEndStr = weekEnd.toISOString().split("T")[0];
+      const weekEndStr = toDateOnlyString(weekEnd);
 
-      const [{ data: allLocs }, { data: weekVisits }] = await Promise.all([
-        supabase.from("locations").select("*, customers(name)").eq("active", true),
-        supabase.from("visits").select("property_id").gte("scheduled_date", weekKey).lte("scheduled_date", weekEndStr),
-      ]);
+      // Paged — PostgREST caps at 1000 rows, which would silently hide pools
+      // or make already-scheduled ones look unscheduled.
+      const [allLocs, weekVisits] = await Promise.all([
+        paginateAll((from, to) =>
+          supabase.from("locations").select("*, customers(name)").eq("active", true).range(from, to)
+        ),
+        paginateAll((from, to) =>
+          supabase
+            .from("visits")
+            .select("location_id")
+            .gte("scheduled_date", weekKey)
+            .lte("scheduled_date", weekEndStr)
+            .neq("status", "cancelled")
+            .range(from, to)
+        ),
+      ]).catch((err) => {
+        console.error("[RouteDashboard] unscheduled load failed", err);
+        return [null, null] as any;
+      });
       if (cancelled || !allLocs) return;
-      const scheduledLocIds = new Set((weekVisits || []).map((v) => v.property_id));
+      const scheduledLocIds = new Set((weekVisits || []).map((v: any) => v.location_id));
       setUnscheduledLocations(allLocs.filter((l) => !scheduledLocIds.has(l.id)));
     }
     loadUnscheduled();
     return () => { cancelled = true; };
-  }, [weekKey]);
+  }, [weekKey, unscheduledTick]);
 
   // Real-time updates
   useEffect(() => {
@@ -766,20 +966,21 @@ export default function RouteDashboard() {
     const newIndex = visits.findIndex((v) => v.id === over.id);
     if (oldIndex === -1 || newIndex === -1) return;
 
-    // Completed stops are locked — they can't be dragged, and incomplete stops
-    // can't be moved into the completed prefix of the list.
-    const firstIncompleteIndex = visits.findIndex((v) => v.status !== "completed");
-    const lockedUntil = firstIncompleteIndex === -1 ? visits.length : firstIncompleteIndex;
+    // Completed stops are locked in: they can't be dragged, and no active stop
+    // can land before or between them — only after the last completed stop.
+    let lastCompletedIndex = -1;
+    visits.forEach((v, i) => { if (v.status === "completed") lastCompletedIndex = i; });
     if (visits[oldIndex].status === "completed") {
       toast({ title: "Completed stops can't be moved" });
       return;
     }
-    if (newIndex < lockedUntil) {
-      toast({ title: "Can't move a stop above completed ones" });
+    if (newIndex <= lastCompletedIndex) {
+      toast({ title: "Can't move a stop before or between completed ones" });
       return;
     }
 
     const reordered = arrayMove(visits, oldIndex, newIndex);
+    isReorderingRef.current = true;
     setVisits(reordered);
     // Optimistically patch the parent list too so a realtime ping doesn't clobber it.
     setAllDayVisits((curr) => {
@@ -789,23 +990,27 @@ export default function RouteDashboard() {
         .sort((a, b) => (a.route_order ?? 9999) - (b.route_order ?? 9999));
     });
 
-    // One list, three tables — the shared helper writes visits, jobs and requests
-    // and pushes the visit order down to future occurrences of the assignment.
-    isReorderingRef.current = true;
-    try {
-      const result = await persistRouteOrder(toRouteStopOrders(reordered.map((v) => v.id)), {
-        agentId: selectedTechId,
-        date: dateStr,
-      });
-      if (!result.ok) {
-        toast({ title: "Couldn't save new order", description: result.error?.message, variant: "destructive" });
-        loadVisits();
-        return;
+    // Save one shared order across visits, jobs, and work orders.
+    const updates = reordered.map((v, i) => {
+      if ((v as any)._isJob) {
+        return supabase.from("jobs").update({ route_order: i }).eq("id", String(v.id).replace(/^job-/, ""));
       }
-      toast({ title: "Route order updated" });
-    } finally {
-      window.setTimeout(() => { isReorderingRef.current = false; }, 750);
+      if ((v as any)._isRequest) {
+        return supabase.from("requests").update({ route_order: i }).eq("id", String(v.id).replace(/^request-/, ""));
+      }
+      return supabase.from("visits").update({ route_order: i }).eq("id", v.id);
+    });
+    const results = await Promise.all(updates);
+    const failed = results.find((result) => result.error);
+    if (failed?.error) {
+      toast({ title: "Couldn't save route order", description: failed.error.message, variant: "destructive" });
+      isReorderingRef.current = false;
+      await loadVisits();
+      return;
     }
+    await loadVisits();
+    isReorderingRef.current = false;
+    toast({ title: "Route order updated" });
   };
 
   // Optimistic status change
@@ -828,11 +1033,10 @@ export default function RouteDashboard() {
   const handleRemoveVisit = async (visitId: string) => {
     const prev = allDayVisits;
     setAllDayVisits((curr) => curr.filter((v) => v.id !== visitId));
-    // Collect linked location_photos storage paths before delete (visit_id is SET NULL on cascade,
-    // so we look up ahead of time to avoid orphaning bucket objects).
+    // Collect linked location_photos BEFORE delete (visit_id is SET NULL on cascade).
     const { data: linkedPhotos } = await supabase
       .from("location_photos")
-      .select("photo_url")
+      .select("id")
       .eq("visit_id", visitId);
     const { error } = await supabase.from("visits").delete().eq("id", visitId);
     if (error) {
@@ -840,17 +1044,29 @@ export default function RouteDashboard() {
       toast({ title: "Error", variant: "destructive" });
       return;
     }
-    const paths = (linkedPhotos || []).map((p: any) => p.photo_url).filter(Boolean);
-    if (paths.length) {
-      const { removeStoredPaths } = await import("@/lib/storage-utils");
-      removeStoredPaths(paths).catch(() => {});
+    // Soft-delete the linked photo rows instead of deleting storage objects:
+    // hard-deleting bytes left live rows behind that rendered broken images in
+    // every gallery. Soft-delete keeps rows consistent and reversible.
+    const photoIds = (linkedPhotos || []).map((p: any) => p.id).filter(Boolean);
+    if (photoIds.length) {
+      const { softDeletePhotos } = await import("@/lib/photo-trash");
+      const userId = user?.id ?? null;
+      softDeletePhotos(photoIds, userId).then(({ error: delErr }) => {
+        if (delErr) console.error("Failed to hide removed stop's photos:", delErr);
+      });
     }
+    // Removing a stop frees the pool up for the week again.
+    setUnscheduledTick((t) => t + 1);
     toast({ title: "Stop removed" });
   };
 
   // Direct assign location to selected tech (no dialog)
-  const handleDirectAssign = async (loc: any, recurring: boolean) => {
-    if (!selectedTechId) return;
+  const handleDirectAssign = async (loc: any, recurring: boolean, techId?: string) => {
+    const assignTechId = techId || selectedTechId;
+    if (!assignTechId) {
+      toast({ title: "Choose a technician first", variant: "destructive" });
+      return;
+    }
 
     // Optimistically remove from unscheduled bin so the UI updates immediately.
     setUnscheduledLocations((curr) => curr.filter((l) => l.id !== loc.id));
@@ -862,8 +1078,8 @@ export default function RouteDashboard() {
       const { data: assignment, error: assignmentError } = await supabase
         .from("route_assignments")
         .insert({
-          property_id: loc.id,
-          agent_id: selectedTechId,
+          location_id: loc.id,
+          agent_id: assignTechId,
           day_of_week: dayOfWeek,
           visit_frequency: frequency,
           route_order: visits.length,
@@ -886,8 +1102,8 @@ export default function RouteDashboard() {
       for (let w = 0; w < 52; w++) {
         const d = addDays(selectedDate, w * intervalDays);
         inserts.push({
-          property_id: loc.id,
-          agent_id: selectedTechId,
+          location_id: loc.id,
+          agent_id: assignTechId,
           route_assignment_id: assignment?.id ?? null,
           scheduled_date: format(d, "yyyy-MM-dd"),
           visit_type: frequency,
@@ -908,8 +1124,8 @@ export default function RouteDashboard() {
       }
     } else {
       const { error } = await supabase.from("visits").insert({
-        property_id: loc.id,
-        agent_id: selectedTechId,
+        location_id: loc.id,
+        agent_id: assignTechId,
         scheduled_date: dateStr,
         visit_type: loc.visit_frequency || "weekly_maintenance",
         route_order: visits.length,
@@ -974,7 +1190,7 @@ export default function RouteDashboard() {
           v.locations.lat = geo.lat;
           v.locations.lng = geo.lng;
           dbUpdates.push(
-            supabase.from("locations").update({ lat: geo.lat, lng: geo.lng }).eq("id", v.property_id)
+            supabase.from("locations").update({ lat: geo.lat, lng: geo.lng }).eq("id", v.location_id)
           );
         } else {
           failed++;
@@ -1047,20 +1263,33 @@ export default function RouteDashboard() {
     const final = [...completedLocked, ...ordered, ...pendingNonLocated];
     setVisits(final);
 
-    isReorderingRef.current = true;
-    const result = await persistRouteOrder(toRouteStopOrders(final.map((v) => v.id)), {
-      agentId: selectedTechId,
-      date: dateStr,
+    // Persist per entity kind — job/request ids written against `visits`
+    // matched zero rows silently and the order snapped back after reload.
+    const updates = final.map((v, i) => {
+      if ((v as any)._isJob) {
+        return supabase.from("jobs").update({ route_order: i }).eq("id", String(v.id).replace(/^job-/, ""));
+      }
+      if ((v as any)._isRequest) {
+        return supabase.from("requests").update({ route_order: i }).eq("id", String(v.id).replace(/^request-/, ""));
+      }
+      return supabase.from("visits").update({ route_order: i }).eq("id", v.id).eq("agent_id", selectedTechId).eq("scheduled_date", dateStr);
     });
-    window.setTimeout(() => { isReorderingRef.current = false; }, 750);
-    if (!result.ok) {
-      toast({ title: "Couldn't save the optimized order", description: result.error?.message, variant: "destructive" });
-      setOptimizing(false);
-      loadVisits();
-      return;
+    let failedMsg: string | null = null;
+    try {
+      const results = await Promise.all(updates);
+      const failedUpdate = results.find((r) => (r as { error?: { message?: string } | null }).error);
+      if (failedUpdate) failedMsg = (failedUpdate as { error?: { message?: string } }).error?.message || "Some stops kept their old order.";
+    } catch (err) {
+      failedMsg = err instanceof Error ? err.message : "Please try again.";
     }
 
     setOptimizing(false);
+    if (failedMsg) {
+      toast({ title: "Optimize partially failed", description: failedMsg, variant: "destructive" });
+      await loadVisits();
+      return;
+    }
+    await loadVisits();
     const techName = techs.find((t) => t.user_id === selectedTechId)?.full_name || "selected tech";
     toast({ title: `Route optimized for ${techName}`, description: `${ordered.length} stops on ${dateStr}` });
   };
@@ -1081,42 +1310,38 @@ export default function RouteDashboard() {
   const progressPct = total > 0 ? Math.round((completed / total) * 100) : 0;
 
   const activeTechs = useMemo(
-    () =>
-      techs.filter(
-        (tech) =>
-          allDayVisits.some((visit) => visit.agent_id === tech.user_id) ||
-          // Keep an explicitly picked tech on screen even on a day they have no
-          // stops, so the pinned selection is always visible.
-          tech.user_id === pinnedTechId
-      ),
-    [techs, allDayVisits, pinnedTechId]
+    () => techs.filter((tech) => allDayVisits.some((visit) => visit.agent_id === tech.user_id)),
+    [techs, allDayVisits]
   );
 
   useEffect(() => {
     if (!canViewAllRoutes || loading) return;
-    // A refetch briefly repopulates allDayVisits with visits only, so a tech whose
-    // stops are all jobs/requests drops out of activeTechs for a tick. Honour the
-    // pinned tech instead of letting the selection jump to whoever is first.
-    if (pinnedTechId && techs.some((tech) => tech.user_id === pinnedTechId)) {
-      setSelectedTechId(pinnedTechId);
-      return;
-    }
     if (activeTechs.length === 0) {
-      setSelectedTechId(null);
-      setExpandedTechId(null);
+      setExpandedTechIds(new Set());
       return;
     }
-    setSelectedTechId((current) =>
-      current && activeTechs.some((tech) => tech.user_id === current) ? current : activeTechs[0].user_id
-    );
-    setExpandedTechId((current) =>
-      current && activeTechs.some((tech) => tech.user_id === current) ? current : null
-    );
-  }, [activeTechs, techs, pinnedTechId, canViewAllRoutes, loading]);
+    // Keep the technician the user explicitly selected pinned while route data
+    // refreshes. Visits, jobs, and work orders arrive in separate batches, so
+    // briefly falling out of activeTechs must not jump the screen to another tech.
+    // But an auto-picked tech (alphabetical first, often with zero stops) must
+    // follow the day: otherwise changing the date shows an empty route while
+    // other techs clearly have work.
+    setSelectedTechId((current) => {
+      if (!current) return activeTechs[0].user_id;
+      if (techSelectedByUserRef.current) return current;
+      return activeTechs.some((tech) => tech.user_id === current) ? current : activeTechs[0].user_id;
+    });
+    setExpandedTechIds((current) => {
+      const valid = new Set(
+        Array.from(current).filter((id) => activeTechs.some((tech) => tech.user_id === id))
+      );
+      return valid.size === current.size ? current : valid;
+    });
+  }, [activeTechs, canViewAllRoutes, loading]);
 
   // Next stop for mobile action bar
   const nextStop = visits.find((v) => v.status === "in_progress") || visits.find((v) => v.status === "scheduled");
-  const nextStopAddress = nextStop?.locations?.address || "";
+  const nextStopAddress = fullAddress(nextStop?.locations);
 
 
   // Map center
@@ -1133,49 +1358,91 @@ export default function RouteDashboard() {
   // Auto-geocode visible visits/locations missing lat/lng so pins appear on the map.
   const geocodingRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (!mapKey) return;
     const pool = [...visits, ...allDayVisits];
     const missing = pool.filter(
       (v) =>
         v.locations &&
         v.locations.address &&
         (v.locations.lat == null || v.locations.lng == null) &&
-        !geocodingRef.current.has(v.locations.id)
+        !geocodingRef.current.has(v.locations.id || v.id)
     );
     if (missing.length === 0) return;
 
-    // Dedup by location id and cap to 8 per pass to respect API quotas
+    // Dedup by location id and cap per pass to respect API quotas
     const seen = new Set<string>();
     const batch = missing.filter((v) => {
-      const id = v.locations!.id;
+      const id = v.locations!.id || v.id;
       if (seen.has(id)) return false;
       seen.add(id);
       return true;
-    }).slice(0, 8);
+    }).slice(0, 25);
 
     let cancelled = false;
     (async () => {
       for (const v of batch) {
         const loc = v.locations!;
-        geocodingRef.current.add(loc.id);
-        const fullAddr = [loc.address, loc.city, loc.state, loc.zip].filter(Boolean).join(", ");
+        const key = loc.id || v.id;
+        geocodingRef.current.add(key);
+        const fullAddr = [fullAddress(loc), "USA"].filter(Boolean).join(", ");
         try {
-          const result = await geocodeAddressInBrowser(fullAddr, mapKey);
-          if (cancelled || !result?.lat || !result?.lng) continue;
-          await supabase
-            .from("locations")
-            .update({ lat: result.lat, lng: result.lng })
-            .eq("id", loc.id);
-          if (cancelled) return;
+          const browserResult = mapKey
+            ? await geocodeAddressInBrowser(fullAddr, mapKey)
+            : null;
+          const result = browserResult || await geocodeAddress(fullAddr);
+          if (cancelled) {
+            geocodingRef.current.delete(key);
+            return;
+          }
+          if (!result?.lat || !result?.lng) {
+            // A Maps loader race or temporary network failure must not prevent
+            // this stop from being retried on the next render.
+            geocodingRef.current.delete(key);
+            continue;
+          }
+          if (loc.id) {
+            await supabase
+              .from("locations")
+              .update({ lat: result.lat, lng: result.lng })
+              .eq("id", loc.id);
+          } else if (String(v.id).startsWith("request-")) {
+            // Work order without a linked property: persist coords on the override
+            const reqId = String(v.id).replace("request-", "");
+            const { data: reqRow } = await supabase
+              .from("requests")
+              .select("location_override")
+              .eq("id", reqId)
+              .maybeSingle();
+            const prev = (reqRow?.location_override as any) || {};
+            await supabase
+              .from("requests")
+              .update({
+                location_override: {
+                  ...prev,
+                  name: prev.name ?? loc.name ?? null,
+                  address: prev.address ?? loc.address,
+                  city: prev.city ?? loc.city ?? null,
+                  state: prev.state ?? loc.state ?? null,
+                  zip: prev.zip ?? loc.zip ?? null,
+                  lat: result.lat,
+                  lng: result.lng,
+                },
+              })
+              .eq("id", reqId);
+          }
+          if (cancelled) {
+            geocodingRef.current.delete(key);
+            return;
+          }
           const apply = (list: VisitWithLocation[]) =>
             list.map((row) =>
-              row.locations?.id === loc.id
+              (loc.id ? row.locations?.id === loc.id : row.id === v.id)
                 ? { ...row, locations: { ...row.locations, lat: result.lat, lng: result.lng } }
                 : row
             );
           setVisits((prev) => apply(prev));
           setAllDayVisits((prev) => apply(prev));
         } catch (err) {
+          geocodingRef.current.delete(key);
           console.warn("[route-dashboard] geocode failed", loc.address, err);
         }
       }
@@ -1210,11 +1477,16 @@ export default function RouteDashboard() {
             />
           </div>
           {/* Date nav strip */}
-          <div className="mt-2 flex items-center gap-1">
-            <button onClick={() => setSelectedDate((d) => addDays(d, -1))} className="p-2 rounded-lg hover:bg-muted min-h-[44px] min-w-[44px] flex items-center justify-center">
+          <div className="mt-2 flex items-center justify-center gap-0.5">
+            <button
+              onClick={() => setSelectedDate((d) => addDays(d, -7))}
+              title="Previous week"
+              aria-label="Previous week"
+              className="p-1.5 rounded-lg hover:bg-muted min-h-[44px] w-8 flex items-center justify-center shrink-0"
+            >
               <ChevronLeft className="h-4 w-4" strokeWidth={2.5} />
             </button>
-            <div className="flex gap-1 overflow-x-auto flex-1 no-scrollbar">
+            <div className="flex gap-1 overflow-x-auto no-scrollbar">
               {weekDays.map((d) => (
                 <button
                   key={d.toISOString()}
@@ -1228,7 +1500,12 @@ export default function RouteDashboard() {
                 </button>
               ))}
             </div>
-            <button onClick={() => setSelectedDate((d) => addDays(d, 1))} className="p-2 rounded-lg hover:bg-muted min-h-[44px] min-w-[44px] flex items-center justify-center">
+            <button
+              onClick={() => setSelectedDate((d) => addDays(d, 7))}
+              title="Next week"
+              aria-label="Next week"
+              className="p-1.5 rounded-lg hover:bg-muted min-h-[44px] w-8 flex items-center justify-center shrink-0"
+            >
               <ChevronRight className="h-4 w-4" strokeWidth={2.5} />
             </button>
           </div>
@@ -1238,6 +1515,23 @@ export default function RouteDashboard() {
       {/* ─── MOBILE STOP LIST ─────────────────────────────────── */}
       <PullToRefresh onRefresh={loadVisits} className="md:hidden">
       <div className="pb-28 pt-3 px-3 space-y-2">
+        {canEditRoute && visits.length > 0 && (
+          <div className="flex items-center justify-between gap-2 rounded-xl glass-panel px-3 py-2">
+            <span className="text-xs font-semibold text-muted-foreground">
+              {selectMode ? `${selectedStopIds.size} selected` : "Bulk move stops"}
+            </span>
+            <div className="flex items-center gap-2">
+              {selectMode && (
+                <Button size="sm" disabled={selectedStopIds.size === 0} onClick={() => setBulkMoveOpen(true)}>
+                  Move
+                </Button>
+              )}
+              <Button size="sm" variant="outline" onClick={toggleSelectMode}>
+                {selectMode ? "Cancel" : "Select"}
+              </Button>
+            </div>
+          </div>
+        )}
         {loading ? (
           <div className="flex flex-col items-center justify-center py-20 gap-3">
             <Loader2 className="h-8 w-8 animate-spin text-primary" strokeWidth={2.5} />
@@ -1259,10 +1553,13 @@ export default function RouteDashboard() {
               key={visit.id}
               visit={visit}
               index={i}
+              selectMode={selectMode}
+              selected={selectedStopIds.has(visit.id)}
+              onToggleSelect={toggleStopSelected}
               onClick={(v) => {
                 if ((v as any)._isRequest) return navigate(`/requests/${String(v.id).replace(/^request-/, "")}`);
                 if ((v as any)._isJob) return navigate(`/jobs/${String(v.id).replace(/^job-/, "")}`);
-                return navigate(`/visit/${v.id}`);
+                setDrawerStop(v);
               }}
             />
           ))
@@ -1275,7 +1572,7 @@ export default function RouteDashboard() {
         <div className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-background border-t border-border px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))]">
           {nextStop ? (
             <a
-              href={getNavigationUrl(nextStopAddress)}
+              href={getNavigationUrl(nextStopAddress)} onClick={(e) => openNavigation(nextStopAddress, e)}
               target="_blank"
               rel="noopener noreferrer"
               className="flex items-center justify-center gap-2 w-full rounded-2xl bg-primary text-primary-foreground font-semibold text-sm min-h-[52px] shadow-md active:opacity-90 transition-opacity"
@@ -1284,7 +1581,7 @@ export default function RouteDashboard() {
               {nextStop.status === "in_progress" ? "Continue Route" : "Start Route"}
             </a>
           ) : completed === total && total > 0 ? (
-            <div className="flex items-center justify-center gap-2 w-full rounded-2xl bg-green-600 text-white font-semibold text-sm min-h-[52px]">
+            <div className="flex items-center justify-center gap-2 w-full rounded-2xl bg-primary text-white font-semibold text-sm min-h-[52px]">
               <CheckCircle2 className="h-4 w-4" strokeWidth={2.5} /> Route Complete!
             </div>
           ) : null}
@@ -1293,7 +1590,7 @@ export default function RouteDashboard() {
 
       {/* ─── DESKTOP LAYOUT ───────────────────────────────────── */}
       <div className="hidden md:block">
-      <div className="mx-auto max-w-[1400px] px-4 pb-20 pt-4">
+      <div className="w-full px-4 pb-20 pt-4">
         {/* Page title */}
         <div className="flex items-start justify-between flex-wrap gap-2 mb-3">
           <div>
@@ -1308,86 +1605,114 @@ export default function RouteDashboard() {
         </div>
 
         {/* Gradient banner card: day nav + calendar */}
-        <div className="pool-gradient rounded-2xl shadow-[0_10px_30px_-10px_hsl(211_60%_20%/0.35)] p-4 space-y-3">
-          {/* Day pills row */}
-          <div className="flex items-center gap-2">
+        <div className="pool-gradient rounded-2xl shadow-[0_10px_30px_-10px_hsl(211_60%_20%/0.35)] px-4 py-3">
+          {/* Single row: selected date · week nav · actions */}
+          <div className="flex items-center gap-3">
+            <span className="text-sm font-semibold text-primary-foreground whitespace-nowrap">
+              {format(selectedDate, "EEE, MMM do, yyyy")}
+            </span>
+            <div className="flex items-center gap-1.5 mx-auto">
             <button
-              onClick={() => setSelectedDate((d) => addDays(d, -1))}
-              className="p-2 rounded-xl bg-primary-foreground/10 border border-primary-foreground/20 text-primary-foreground hover:bg-primary-foreground/15 transition-colors"
-              title="Previous day"
-              aria-label="Previous day"
+              onClick={() => setSelectedDate((d) => addDays(d, -7))}
+              className="p-2 rounded-xl bg-primary-foreground/10 border border-primary-foreground/20 text-primary-foreground hover:bg-primary-foreground/15 transition-colors shrink-0"
+              title="Previous week"
+              aria-label="Previous week"
             >
               <ChevronLeft className="h-4 w-4" />
             </button>
-            <div className="flex gap-1.5 overflow-x-auto flex-1">
+            <div className="flex gap-1.5 overflow-x-auto">
               {weekDays.map((d) => {
                 const active = isSameDay(d, selectedDate);
                 return (
                   <button
                     key={d.toISOString()}
                     onClick={() => setSelectedDate(d)}
-                    className={`flex flex-col items-center px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all min-w-[56px] border ${
+                    className={`flex flex-col items-center px-3 py-1 rounded-xl text-xs font-semibold transition-all min-w-[48px] border ${
                       active
                         ? "bg-primary-foreground text-primary border-primary-foreground shadow-md"
                         : "bg-primary-foreground/10 text-primary-foreground/85 border-primary-foreground/15 hover:bg-primary-foreground/15"
                     }`}
                   >
                     <span className="opacity-90">{format(d, "EEE")}</span>
-                    <span className="text-base font-extrabold leading-tight">{format(d, "d")}</span>
+                    <span className="text-sm font-extrabold leading-tight">{format(d, "d")}</span>
                   </button>
                 );
               })}
             </div>
             <button
-              onClick={() => setSelectedDate((d) => addDays(d, 1))}
-              className="p-2 rounded-xl bg-primary-foreground/10 border border-primary-foreground/20 text-primary-foreground hover:bg-primary-foreground/15 transition-colors"
-              title="Next day"
-              aria-label="Next day"
+              onClick={() => setSelectedDate((d) => addDays(d, 7))}
+              className="p-2 rounded-xl bg-primary-foreground/10 border border-primary-foreground/20 text-primary-foreground hover:bg-primary-foreground/15 transition-colors shrink-0"
+              title="Next week"
+              aria-label="Next week"
             >
               <ChevronRight className="h-4 w-4" />
             </button>
-          </div>
+            </div>
 
-          {/* Meta row: today + date picker + selected day */}
-          <div className="flex items-center gap-2 flex-wrap">
-            <button
-              onClick={() => setSelectedDate(new Date())}
-              className="h-8 px-3 rounded-full text-xs font-semibold bg-primary-foreground text-primary hover:bg-primary-foreground/90 transition-colors"
-            >
-              Today
-            </button>
-            <Popover>
-              <PopoverTrigger asChild>
-                <button className="h-8 inline-flex items-center gap-1.5 px-3 rounded-full text-xs font-semibold bg-primary-foreground/10 text-primary-foreground border border-primary-foreground/20 hover:bg-primary-foreground/15 transition-colors">
-                  <CalendarIcon className="h-3.5 w-3.5" /> {format(selectedDate, "MMM d, yyyy")}
-                </button>
-              </PopoverTrigger>
-              <PopoverContent className="w-auto p-0" align="start">
-                <Calendar
-                  mode="single"
-                  selected={selectedDate}
-                  onSelect={(d) => d && setSelectedDate(d)}
-                  initialFocus
-                  className={cn("p-3 pointer-events-auto")}
-                />
-              </PopoverContent>
-            </Popover>
-            <span className="ml-auto text-xs font-medium text-primary-foreground/85 truncate">
-              {format(selectedDate, "EEEE, MMMM d, yyyy")}
-            </span>
+            {/* Actions */}
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                onClick={() => setSelectedDate(new Date())}
+                className="h-8 px-3 rounded-lg text-xs font-semibold bg-primary-foreground text-primary hover:bg-primary-foreground/90 transition-colors"
+              >
+                Today
+              </button>
+              <Popover>
+                <PopoverTrigger asChild>
+                  <button
+                    title="Pick a date"
+                    aria-label="Pick a date"
+                    className="h-8 w-9 inline-flex items-center justify-center rounded-lg bg-primary-foreground text-primary hover:bg-primary-foreground/90 transition-colors"
+                  >
+                    <CalendarIcon className="h-4 w-4" />
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent className="w-auto p-0" align="end">
+                  <Calendar
+                    mode="single"
+                    selected={selectedDate}
+                    onSelect={(d) => d && setSelectedDate(d)}
+                    initialFocus
+                    className={cn("p-3 pointer-events-auto")}
+                  />
+                </PopoverContent>
+              </Popover>
+              <button
+                onClick={() => loadVisits()}
+                className="h-8 px-3 inline-flex items-center gap-1.5 rounded-lg text-xs font-semibold bg-primary-foreground text-primary hover:bg-primary-foreground/90 transition-colors"
+              >
+                <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} /> Refresh
+              </button>
+            </div>
           </div>
         </div>
 
         <div className="mt-4 grid grid-cols-1 lg:grid-cols-[280px_minmax(340px,1fr)_minmax(0,1.6fr)] gap-4 items-start">
-          {/* Left: Tech List */}
           <div className="rounded-2xl glass-panel overflow-hidden">
-            <div className="pool-gradient px-4 py-3 flex items-center justify-between gap-2">
-              <h2 className="text-sm font-bold text-primary-foreground flex items-center gap-1.5 tracking-tight">
-                <Users className="h-4 w-4" strokeWidth={2.5} /> {canViewAllRoutes ? "Technicians" : "My Route"}
-              </h2>
+            <div className="pool-gradient px-4 py-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-bold text-primary-foreground flex items-center gap-1.5 tracking-tight">
+                  <Users className="h-4 w-4" strokeWidth={2.5} /> {canViewAllRoutes ? "Technicians" : "My Route"}
+                </h2>
+                {canViewAllRoutes && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExpandedTechIds((prev) =>
+                        prev.size >= activeTechs.length && activeTechs.length > 0
+                          ? new Set()
+                          : new Set(activeTechs.map((t) => t.user_id))
+                      )
+                    }
+                    className="text-[11px] font-semibold text-primary-foreground/85 bg-primary-foreground/10 border border-primary-foreground/20 rounded-full px-2 py-0.5 hover:bg-primary-foreground/20 transition-colors whitespace-nowrap"
+                  >
+                    {expandedTechIds.size >= activeTechs.length && activeTechs.length > 0 ? "Collapse all" : "Expand all"}
+                  </button>
+                )}
+              </div>
               {canViewAllRoutes && (
-                <span className="text-[11px] font-semibold text-primary-foreground/85 bg-primary-foreground/10 border border-primary-foreground/20 rounded-full px-2 py-0.5">
-                  {activeTechs.length} techs · {allDayVisits.length} stops
+                <span className="text-[11px] font-semibold text-primary-foreground/85 bg-primary-foreground/10 border border-primary-foreground/20 rounded-full px-2 py-0.5 inline-block">
+                  {activeTechs.length} techs - {allDayVisits.length} stops
                 </span>
               )}
             </div>
@@ -1401,8 +1726,9 @@ export default function RouteDashboard() {
               const techCompleted = techVisits.filter((v) => v.status === "completed").length;
               const techInProgress = techVisits.filter((v) => v.status === "in_progress").length;
               const techSkipped = techVisits.filter((v) => v.status === "skipped" || v.status === "cancelled").length;
+              const techMissed = techVisits.filter((v) => isMissedVisit(v)).length;
               const techTotal = techVisits.length;
-              const techRemaining = Math.max(techTotal - techCompleted - techSkipped, 0);
+              const techRemaining = Math.max(techTotal - techCompleted - techSkipped - techMissed, 0);
               const pct = techTotal > 0 ? (techCompleted / techTotal) * 100 : 0;
               const allDone = techTotal > 0 && techCompleted === techTotal;
               const ringRadius = 18;
@@ -1432,7 +1758,7 @@ export default function RouteDashboard() {
               const endTime = times[times.length - 1] ? fmtTime(times[times.length - 1]) : null;
 
               const isSelected = selectedTechId === tech.user_id;
-              const isExpanded = expandedTechId === tech.user_id;
+              const isExpanded = expandedTechIds.has(tech.user_id);
 
               return (
                 <div
@@ -1443,8 +1769,14 @@ export default function RouteDashboard() {
                 >
                   <button
                     onClick={() => {
-                      pinTech(tech.user_id);
-                      setExpandedTechId((prev) => (prev === tech.user_id ? null : tech.user_id));
+                      techSelectedByUserRef.current = true;
+                      setSelectedTechId(tech.user_id);
+                      setExpandedTechIds((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(tech.user_id)) next.delete(tech.user_id);
+                        else next.add(tech.user_id);
+                        return next;
+                      });
                     }}
                     className="w-full p-3 text-left"
                   >
@@ -1489,6 +1821,11 @@ export default function RouteDashboard() {
                               <Circle className="h-2.5 w-2.5" strokeWidth={2.5} /> {techRemaining}
                             </span>
                           )}
+                          {techMissed > 0 && (
+                            <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-red-100 text-red-700" title="Past-date stops never completed">
+                              <AlertCircle className="h-2.5 w-2.5" strokeWidth={2.5} /> {techMissed} missed
+                            </span>
+                          )}
                           {techSkipped > 0 && (
                             <span className="inline-flex items-center gap-0.5 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
                               · {techSkipped}
@@ -1523,32 +1860,33 @@ export default function RouteDashboard() {
                       >
                         Open full route <ChevronRight className="ml-1 h-3.5 w-3.5" strokeWidth={2.5} />
                       </Button>
+                      {isAdmin && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="mb-2 h-8 w-full justify-center text-xs"
+                          onClick={() => setReassignTech({ user_id: tech.user_id, full_name: tech.full_name || "Unnamed", count: techVisits.filter(isMovableStop).length })}
+                        >
+                          <Users className="mr-1 h-3.5 w-3.5" strokeWidth={2.5} /> Reassign all stops
+                        </Button>
+                      )}
                       {techVisits.length === 0 ? (
                         <p className="text-xs text-muted-foreground py-1">No stops scheduled</p>
                       ) : (
                         techVisits.map((stop, idx) => {
                           const isJob = Boolean((stop as any)._isJob);
-                          const isRequest = Boolean((stop as any)._isRequest);
-                          const typeLabel = isRequest
-                            ? "Work Order"
-                            : isJob
-                              ? (VISIT_TYPE_LABELS[stop.visit_type] || "Job")
-                              : (VISIT_TYPE_LABELS[stop.visit_type] || "Maintenance");
-                          // Work orders lead with the client, then the job title as the detail line.
-                          const clientName = stop.locations?.customers?.name || (stop as any)._clientName || null;
-                          const workOrderTitle = isJob ? (stop as any)._jobTitle : isRequest ? (stop as any)._requestTitle : null;
-                          const name = workOrderTitle
-                            ? (clientName || workOrderTitle)
-                            : (stop.locations?.name || "Unnamed");
-                          const address = workOrderTitle && clientName
-                            ? workOrderTitle
-                            : (stop.locations?.address || "");
+                          const typeLabel = isJob
+                            ? (VISIT_TYPE_LABELS[stop.visit_type] || "Job")
+                            : (VISIT_TYPE_LABELS[stop.visit_type] || "Maintenance");
+                          const address = stop.locations?.address || "";
+                          const name = isJob ? (stop as any)._jobTitle : (stop.locations?.name || "Unnamed");
 
                           return (
                             <button
                               key={stop.id}
                               onClick={() => {
-                                pinTech(tech.user_id);
+                                techSelectedByUserRef.current = true;
+                                setSelectedTechId(tech.user_id);
                                 setActiveView("list");
                               }}
                               className="w-full text-left rounded-md px-2 py-1.5 hover:bg-muted transition-colors flex items-center gap-2"
@@ -1559,7 +1897,7 @@ export default function RouteDashboard() {
                                 {address && <p className="text-[10px] text-muted-foreground truncate">{address}</p>}
                               </div>
                               <span className={`shrink-0 text-[9px] font-semibold px-1.5 py-0.5 rounded-full ${
-                                isJob || isRequest
+                                isJob
                                   ? "bg-accent text-accent-foreground"
                                   : "bg-primary/10 text-primary"
                               }`}>
@@ -1577,17 +1915,23 @@ export default function RouteDashboard() {
 
             {/* Unscheduled Stops Bin - admin/manager only */}
             {canEditRoute && (
-            <div className="mt-4">
-              <h2 className="text-sm font-semibold text-foreground mb-2 flex items-center gap-1.5">
-                📦 Unscheduled ({unscheduledLocations.length})
-              </h2>
+            <div className="mt-4 rounded-xl border border-dashed border-border bg-muted/10 p-3">
+              <div className="mb-2">
+                <h2 className="text-sm font-semibold text-foreground flex items-center gap-1.5">
+                  <Package className="h-4 w-4 text-muted-foreground" strokeWidth={2.5} />
+                  Pools not scheduled this week ({unscheduledLocations.length})
+                </h2>
+                <p className="text-[11px] text-muted-foreground mt-1 leading-snug">
+                  These active pools have a regular route day but are not assigned on this 7-day week. Select a technician above, then click Assign to add them to a route.
+                </p>
+              </div>
               <div className="relative mb-2">
                 <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground pointer-events-none" strokeWidth={2.5} />
                 <Input
                   value={unscheduledQuery}
                   onChange={(e) => setUnscheduledQuery(e.target.value)}
-                  placeholder="Search unscheduled..."
-                  className="h-8 pl-8 text-xs"
+                  placeholder="Search unscheduled pools..."
+                  className="h-8 pl-8 text-xs bg-background"
                 />
               </div>
               {(() => {
@@ -1600,13 +1944,13 @@ export default function RouteDashboard() {
                     )
                   : unscheduledLocations;
                 return (
-                  <div className="max-h-60 overflow-y-auto space-y-2">
+                  <div className="max-h-60 overflow-y-auto space-y-2 pr-1">
                     {filtered.slice(0, 20).map((loc) => (
-                      <UnscheduledCard key={loc.id} location={loc} selectedTechId={selectedTechId} techName={selectedTech?.full_name || null} onAssign={handleDirectAssign} />
+                      <UnscheduledCard key={loc.id} location={loc} selectedTechId={selectedTechId} techName={selectedTech?.full_name || null} techs={techs} onAssign={handleDirectAssign} />
                     ))}
                     {filtered.length === 0 && (
                       <p className="text-xs text-muted-foreground text-center py-4">
-                        {q ? "No matches" : "All locations scheduled"}
+                        {q ? "No matches" : "All active pools are scheduled this week"}
                       </p>
                     )}
                   </div>
@@ -1641,6 +1985,28 @@ export default function RouteDashboard() {
                   </div>
                 )}
               </div>
+              {canEditRoute && visits.length > 0 && (
+                <div className="flex items-center gap-2">
+                  {selectMode && (
+                    <>
+                      <span className="text-[11px] font-semibold text-primary-foreground/85">{selectedStopIds.size} selected</span>
+                      <button
+                        onClick={() => setBulkMoveOpen(true)}
+                        disabled={selectedStopIds.size === 0}
+                        className="h-8 inline-flex items-center gap-1 px-3 rounded-full text-xs font-semibold bg-gold text-primary hover:opacity-90 disabled:opacity-50 transition-opacity"
+                      >
+                        <ArrowRight className="h-3.5 w-3.5" strokeWidth={2.5} /> Move
+                      </button>
+                    </>
+                  )}
+                  <button
+                    onClick={toggleSelectMode}
+                    className="h-8 inline-flex items-center gap-1 px-3 rounded-full text-xs font-semibold bg-primary-foreground/15 border border-primary-foreground/25 text-primary-foreground hover:bg-primary-foreground/25 transition-colors"
+                  >
+                    {selectMode ? "Cancel" : "Select"}
+                  </button>
+                </div>
+              )}
               {selectedTech && canEditRoute && (
                 <button
                   onClick={optimizeRoute}
@@ -1665,12 +2031,15 @@ export default function RouteDashboard() {
                           visit={visit}
                           index={i}
                           canEditRoute={canEditRoute}
+                          selectMode={selectMode}
+                          selected={selectedStopIds.has(visit.id)}
+                          onToggleSelect={toggleStopSelected}
                           onStatusChange={handleStatusChange}
                           onRemove={handleRemoveVisit}
                           onClick={(v) => {
                             if ((v as any)._isRequest) return navigate(`/requests/${String(v.id).replace(/^request-/, "")}`);
                             if ((v as any)._isJob) return navigate(`/jobs/${String(v.id).replace(/^job-/, "")}`);
-                            return navigate(`/visit/${v.id}`);
+                            setDrawerStop(v);
                           }}
                         />
                       ))}
@@ -1700,6 +2069,32 @@ export default function RouteDashboard() {
       </div>
       </div>
 
+      <BulkMoveStopsDialog
+        open={bulkMoveOpen}
+        onOpenChange={setBulkMoveOpen}
+        stops={selectedStops as any}
+        techs={techs}
+        defaultDate={dateStr}
+        onMoved={() => { setSelectedStopIds(new Set()); setSelectMode(false); loadVisits(); setUnscheduledTick((t) => t + 1); }}
+      />
+
+      <StopDetailsDrawer
+        visit={drawerStop as any}
+        open={Boolean(drawerStop)}
+        onOpenChange={(o) => { if (!o) setDrawerStop(null); }}
+        techName={techs.find((t) => t.user_id === drawerStop?.agent_id)?.full_name || null}
+        onSaved={() => loadVisits()}
+      />
+
+      <ReassignTechDialog
+        open={Boolean(reassignTech)}
+        onOpenChange={(o) => { if (!o) setReassignTech(null); }}
+        fromTech={reassignTech}
+        techs={techs as any}
+        dateStr={dateStr}
+        stopCount={reassignTech?.count ?? 0}
+        onReassigned={() => loadVisits()}
+      />
     </div>
   );
 }

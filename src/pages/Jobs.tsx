@@ -31,7 +31,6 @@ import {
 import MobileHeader from "@/components/MobileHeader";
 import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
-import QueryErrorState from "@/components/patterns/QueryErrorState";
 import React from "react";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
@@ -62,7 +61,7 @@ type Job = {
   title: string;
   description: string | null;
   customer_id: string | null;
-  property_id: string | null;
+  location_id: string | null;
   assigned_agent_id: string | null;
   job_type: string;
   status: string;
@@ -171,13 +170,7 @@ export default function Jobs() {
   const [showMobileSearch, setShowMobileSearch] = useState(false);
   const [restoring, setRestoring] = useState(false);
 
-  const {
-    data: jobs = [],
-    isLoading: loading,
-    isError: jobsFailed,
-    error: jobsError,
-    refetch: refetchJobs,
-  } = useQuery<Job[]>({
+  const { data: jobs = [], isLoading: loading } = useQuery<Job[]>({
     queryKey: ["jobs", showTrash],
     queryFn: () => fetchJobs(showTrash),
     enabled: !!user,
@@ -291,9 +284,6 @@ export default function Jobs() {
   }, [searchableJobs, search, statusFilter, typeFilter, sortKey, sortDir, isLateJob, isActionRequiredJob, isUnscheduledJob, isRequiresInvoicingJob]);
 
   const { visibleItems: visibleJobs, hasMore: jobsHasMore, sentinelRef: jobsSentinel } = useInfiniteScroll(sortedJobs);
-
-  // Distinguishes "your filters hid everything" from "no jobs have been created yet".
-  const hasJobFilters = search.trim() !== "" || statusFilter !== "all" || typeFilter !== "all";
 
   const handleSort = useCallback((key: SortKey) => {
     if (sortKey === key) setSortDir(d => d === "asc" ? "desc" : "asc");
@@ -413,27 +403,27 @@ export default function Jobs() {
         rightActions={
           <div className="flex items-center gap-1">
             {/* count badge */}
-            <span className="inline-flex items-center justify-center rounded-full bg-white/20 px-2 py-0.5 text-[11px] font-bold text-primary-foreground min-w-[22px]">
+            <span className="inline-flex items-center justify-center rounded-full bg-muted px-2 py-0.5 text-[11px] font-bold text-muted-foreground min-w-[22px]">
               {sortedJobs.length}
             </span>
             {/* search toggle */}
             <button
               aria-label="Search"
               onClick={() => setShowMobileSearch(v => !v)}
-              className={`p-2 rounded-xl transition-colors ${showMobileSearch ? "bg-white/20" : "hover:bg-white/10 active:bg-white/20"}`}
+              className={`p-2 rounded-xl transition-colors ${showMobileSearch ? "bg-muted" : "hover:bg-muted active:bg-muted"}`}
             >
-              <Search className="h-[18px] w-[18px] text-primary-foreground" strokeWidth={2.5} />
+              <Search className="h-[18px] w-[18px] text-foreground" strokeWidth={2} />
             </button>
             {/* filter popover */}
             <Popover open={statusPopoverOpen} onOpenChange={setStatusPopoverOpen}>
               <PopoverTrigger asChild>
                 <button
                   aria-label="Filter"
-                  className={`p-2 rounded-xl transition-colors relative hover:bg-white/10 active:bg-white/20 ${statusFilter !== "all" ? "bg-white/20" : ""}`}
+                  className={`p-2 rounded-xl transition-colors relative hover:bg-muted active:bg-muted ${statusFilter !== "all" ? "bg-muted" : ""}`}
                 >
-                  <SlidersHorizontal className="h-[18px] w-[18px] text-primary-foreground" strokeWidth={2.5} />
+                  <SlidersHorizontal className="h-[18px] w-[18px] text-foreground" strokeWidth={2} />
                   {statusFilter !== "all" && (
-                    <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-[hsl(var(--gold,45_93%_47%))]" />
+                    <span className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-warning" />
                   )}
                 </button>
               </PopoverTrigger>
@@ -517,7 +507,7 @@ export default function Jobs() {
               >
                 {tab.label}
                 <span className={`inline-flex items-center justify-center rounded-full text-[10px] font-bold min-w-[18px] h-[18px] px-1 ${
-                  active ? "bg-white/20 text-primary-foreground" : "bg-muted text-muted-foreground"
+                  active ? "bg-heading text-white" : "bg-muted text-muted-foreground"
                 }`}>
                   {count}
                 </span>
@@ -534,12 +524,6 @@ export default function Jobs() {
             <Loader2 className="h-8 w-8 animate-spin text-primary/40" />
             <p className="text-sm text-muted-foreground">Loading jobs…</p>
           </div>
-        ) : jobsFailed ? (
-          <QueryErrorState
-            title={showTrash ? "Couldn't load deleted jobs" : "Couldn't load jobs"}
-            error={jobsError}
-            onRetry={refetchJobs}
-          />
         ) : sortedJobs.length === 0 ? (
           /* Empty state */
           <div className="flex flex-col items-center justify-center py-16 gap-4 text-center">
@@ -547,18 +531,14 @@ export default function Jobs() {
               <Wrench className="h-10 w-10 text-muted-foreground/40" strokeWidth={2.5} />
             </div>
             <div>
-              <p className="text-base font-semibold text-foreground">
-                {showTrash ? "Trash is empty" : hasJobFilters ? "No jobs match your filters" : "No jobs yet"}
-              </p>
+              <p className="text-base font-semibold text-foreground">No jobs yet</p>
               <p className="text-sm text-muted-foreground mt-1">
-                {showTrash
-                  ? "Deleted jobs will appear here."
-                  : hasJobFilters
-                  ? "Try a different status, type, or search term."
+                {statusFilter !== "all"
+                  ? `No ${statusConfig[statusFilter]?.label ?? statusFilter} jobs found.`
                   : "Create your first job to get started."}
               </p>
             </div>
-            {!showTrash && !hasJobFilters && canEdit && (
+            {canEdit && (
               <Button
                 onClick={() => navigate("/jobs/new")}
                 className="gap-2 rounded-xl h-11 px-6 bg-primary text-primary-foreground"
@@ -667,28 +647,17 @@ export default function Jobs() {
         )}
       </div>
 
-      {/* ── Mobile FAB ───────────────────────────────────────────── */}
-      {canEdit && (
-        <button
-          onClick={() => navigate("/jobs/new")}
-          className="md:hidden fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] right-5 z-40 h-14 w-14 rounded-2xl pool-gradient-gold text-gold-foreground shadow-lg flex items-center justify-center active:scale-95 transition-transform"
-          aria-label="New Job"
-        >
-          <Plus className="h-6 w-6" strokeWidth={2.5} />
-        </button>
-      )}
-
       {/* ══════════════════════════════════════════════════════════
           DESKTOP LAYOUT  (hidden on mobile)
          ══════════════════════════════════════════════════════════ */}
-      <div className="hidden md:block p-6 space-y-6 max-w-[1400px] mx-auto">
+      <div className="hidden md:block p-6 space-y-6 w-full">
         {/* Header */}
         <PageHeader
           title="Jobs"
           subtitle="Scheduled and unscheduled work"
           className="mb-0"
           actions={canEdit && canCreateJob ? (
-            <Button onClick={() => navigate("/jobs/new")} variant="hero" className="gap-2">
+            <Button onClick={() => navigate("/jobs/new")} className="gap-2">
               <Plus className="h-4 w-4" /> New Job
             </Button>
           ) : undefined}
@@ -704,7 +673,7 @@ export default function Jobs() {
                 { color: "bg-amber-500", label: `Action Required (${overviewStats.actionRequired})` },
                 { color: "bg-amber-400", label: `Unscheduled (${overviewStats.unscheduled})` },
                 {
-                  color: "bg-emerald-500",
+                  color: "bg-success",
                   label: `Requires Invoicing (${invoicedLoading ? "—" : (statusCounts.requires_invoicing || 0)})`,
                 },
               ].map((item) => (
@@ -733,15 +702,15 @@ export default function Jobs() {
 
         <GradientPanelHeader className="rounded-xl shadow-md space-y-3">
           <div className="flex items-center justify-between">
-            <h2 className="text-lg font-extrabold text-primary-foreground tracking-tight">
-              {showTrash ? "Trash" : "All jobs"} <span className="text-primary-foreground/70 font-normal text-sm">({sortedJobs.length} results)</span>
+            <h2 className="text-lg font-extrabold text-heading tracking-normal">
+              {showTrash ? "Trash" : "All jobs"} <span className="text-muted-foreground font-normal text-sm">({sortedJobs.length} results)</span>
             </h2>
             {isAdmin && (
               <Button
                 size="sm"
                 variant="outline"
                 onClick={() => { setShowTrash(v => !v); setSelectedIds(new Set()); }}
-                className="h-8 text-xs gap-1.5 border-primary-foreground/30 bg-primary-foreground/10 text-primary-foreground hover:bg-primary-foreground/20 hover:text-primary-foreground"
+                className="h-8 text-xs gap-1.5 bg-card"
               >
                 <Trash className="h-3.5 w-3.5" />
                 {showTrash ? "Back to Jobs" : "Trash"}
@@ -751,9 +720,9 @@ export default function Jobs() {
           <div className="flex flex-wrap items-center gap-3">
             <Popover>
               <PopoverTrigger asChild>
-                <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden cursor-pointer">
-                  <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">Status</span>
-                  <span className="px-3 py-1.5 text-xs font-medium text-primary-foreground">
+                <div className="flex items-center rounded-full bg-muted overflow-hidden cursor-pointer">
+                  <span className="px-3 py-1.5 text-xs font-semibold text-muted-foreground border-r border-white/60">Status</span>
+                  <span className="px-3 py-1.5 text-xs font-medium text-foreground">
                     {statusFilter === "all" ? "All" : (statusConfig[statusFilter]?.label || statusFilter)}
                   </span>
                 </div>
@@ -796,10 +765,10 @@ export default function Jobs() {
               </PopoverContent>
             </Popover>
 
-            <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden">
-              <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">Job Type</span>
+            <div className="flex items-center rounded-full bg-muted overflow-hidden">
+              <span className="px-3 py-1.5 text-xs font-semibold text-muted-foreground border-r border-white/60">Job Type</span>
               <Select value={typeFilter} onValueChange={setTypeFilter}>
-                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-primary-foreground focus:ring-primary-foreground/40">
+                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-foreground focus:ring-ring/40">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -812,13 +781,13 @@ export default function Jobs() {
             </div>
 
             <div className="relative ml-auto">
-              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-primary-foreground/60" />
+              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <input
                 type="text"
                 placeholder="Search jobs..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                className="w-[220px] rounded-lg border border-primary-foreground/20 bg-primary-foreground/10 py-2 pl-9 pr-3 text-sm text-primary-foreground placeholder:text-primary-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary-foreground/40"
+                className="w-[220px] rounded-full border border-transparent bg-muted/70 py-2 pl-9 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus-visible:ring-[3px] focus-visible:ring-ring/20"
               />
             </div>
           </div>
@@ -912,31 +881,11 @@ export default function Jobs() {
             <TableBody>
               {loading ? (
                 <TableRow><TableCell colSpan={canBulk ? 7 : 6} className="text-center text-muted-foreground py-12">Loading...</TableCell></TableRow>
-              ) : jobsFailed ? (
-                <TableRow><TableCell colSpan={canBulk ? 7 : 6} className="p-0">
-                  <QueryErrorState
-                    variant="inline"
-                    title={showTrash ? "Couldn't load deleted jobs" : "Couldn't load jobs"}
-                    error={jobsError}
-                    onRetry={refetchJobs}
-                  />
-                </TableCell></TableRow>
               ) : sortedJobs.length === 0 ? (
                 <TableRow><TableCell colSpan={canBulk ? 7 : 6} className="text-center py-12">
                   <Wrench className="mx-auto h-8 w-8 text-muted-foreground/40 mb-2" />
-                  <p className="text-sm font-medium text-foreground">
-                    {showTrash ? "Trash is empty" : hasJobFilters ? "No jobs match your filters" : "No jobs yet"}
-                  </p>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {showTrash
-                      ? "Deleted jobs will appear here."
-                      : hasJobFilters
-                      ? "Try a different status, type, or search term."
-                      : "Create your first job to get started."}
-                  </p>
-                  {!showTrash && !hasJobFilters && canEdit && (
-                    <Button variant="outline" className="mt-3" onClick={() => navigate("/jobs/new")}>Create First Job</Button>
-                  )}
+                  <p className="text-muted-foreground">No jobs found</p>
+                  {canEdit && <Button variant="outline" className="mt-3" onClick={() => navigate("/jobs/new")}>Create First Job</Button>}
                 </TableCell></TableRow>
               ) : (
                 visibleJobs.map((job) => {

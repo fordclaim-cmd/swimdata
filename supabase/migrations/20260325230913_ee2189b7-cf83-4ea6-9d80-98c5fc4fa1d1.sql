@@ -1,0 +1,1 @@
+ALTER TYPE public.visit_type ADD VALUE IF NOT EXISTS 'pool_startup';

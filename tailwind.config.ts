@@ -14,8 +14,9 @@ export default {
     },
     extend: {
       fontFamily: {
-        sans: ["DM Sans", "Plus Jakarta Sans", "system-ui", "sans-serif"],
-        display: ["Space Grotesk", "DM Sans", "system-ui", "sans-serif"],
+        // Jobber Atlantis typography
+        sans: ["Inter", "Helvetica Neue", "Arial", "system-ui", "sans-serif"],
+        display: ["Poppins", "Inter", "Helvetica Neue", "system-ui", "sans-serif"],
       },
       colors: {
         border: "hsl(var(--border))",
@@ -23,9 +24,13 @@ export default {
         ring: "hsl(var(--ring))",
         background: "hsl(var(--background))",
         foreground: "hsl(var(--foreground))",
+        heading: "hsl(197 90% 12%)",
         primary: {
           DEFAULT: "hsl(var(--primary))",
           foreground: "hsl(var(--primary-foreground))",
+          // Blue--dark / blue--800 for pressed states
+          hover: "hsl(207 70% 26%)",
+          active: "hsl(207 74% 19%)",
         },
         secondary: {
           DEFAULT: "hsl(var(--secondary))",
@@ -51,6 +56,29 @@ export default {
           DEFAULT: "hsl(var(--card))",
           foreground: "hsl(var(--card-foreground))",
         },
+        success: {
+          DEFAULT: "hsl(107 58% 33%)",
+          foreground: "hsl(0 0% 100%)",
+          surface: "hsl(109 28% 92%)",
+          "on-surface": "hsl(107 64% 16%)",
+        },
+        warning: {
+          DEFAULT: "hsl(51 64% 49%)",
+          foreground: "hsl(51 64% 24%)",
+          surface: "hsl(52 64% 89%)",
+          "on-surface": "hsl(51 64% 24%)",
+        },
+        critical: {
+          DEFAULT: "hsl(6 64% 51%)",
+          surface: "hsl(7 63% 95%)",
+          "on-surface": "hsl(6 100% 24%)",
+        },
+        info: {
+          DEFAULT: "hsl(207 79% 57%)",
+          foreground: "hsl(0 0% 100%)",
+          surface: "hsl(207 87% 94%)",
+          "on-surface": "hsl(207 61% 34%)",
+        },
         gold: {
           DEFAULT: "hsl(var(--gold))",
           foreground: "hsl(var(--gold-foreground))",
@@ -73,9 +101,18 @@ export default {
         },
       },
       borderRadius: {
-        lg: "var(--radius)",
-        md: "calc(var(--radius) - 2px)",
-        sm: "calc(var(--radius) - 4px)",
+        lg: "0.5rem",   // 8px  — Atlantis radius-base (buttons/inputs)
+        md: "6px",
+        sm: "4px",      // 4px  — Atlantis radius-small
+        xl: "12px",
+        "2xl": "16px",  // 16px — Atlantis radius-large
+        "3xl": "24px",  // 24px — Atlantis radius-larger
+      },
+      boxShadow: {
+        // Jobber Atlantis elevation scale
+        low: "0px 1px 2px rgba(0, 0, 0, 0.25), 0px 0px 2px rgba(0, 0, 0, 0.1)",
+        base: "0px 1px 4px 0px rgba(0, 0, 0, 0.1), 0px 4px 12px 0px rgba(0, 0, 0, 0.05)",
+        high: "0px 16px 16px 0px rgba(0, 0, 0, 0.075), 0px 0px 8px 0px rgba(0, 0, 0, 0.05)",
       },
       keyframes: {
         "accordion-down": {

@@ -1,3 +1,4 @@
+import { RecordProvenance } from "@/components/RecordProvenance";
 import { useState } from "react";
 import { MobileLineItem } from "@/components/MobileLineItem";
 import { useIsMobile } from "@/hooks/use-mobile";
@@ -11,7 +12,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
 import {
   ArrowLeft, MoreHorizontal, Mail, CheckCircle, Eye, Download, Printer,
-  Ban, Send, Loader2, FileText, Pencil, MessageSquare, CreditCard, RefreshCw,
+  Ban, Send, Loader2, FileText, Pencil, MessageSquare, CreditCard,
 } from "lucide-react";
 import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
 import { Button } from "@/components/ui/button";
@@ -22,20 +23,23 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem,
   DropdownMenuSeparator, DropdownMenuTrigger, DropdownMenuLabel,
 } from "@/components/ui/dropdown-menu";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import MobileHeader from "@/components/MobileHeader";
+import StatusStripe from "@/components/patterns/StatusStripe";
 import InvoiceEmailDialog from "@/components/InvoiceEmailDialog";
 import InvoiceSmsDialog from "@/components/InvoiceSmsDialog";
 import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { useOfflineSync } from "@/hooks/useOfflineSync";
 import { WifiOff } from "lucide-react";
+import { parseDateOnly } from "@/lib/date-only";
 
 const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: string }> = {
   draft: { label: "Draft", dotColor: "bg-muted-foreground", bgColor: "bg-muted" },
-  sent: { label: "Sent", dotColor: "bg-amber-500", bgColor: "bg-amber-50" },
-  open: { label: "Open", dotColor: "bg-amber-500", bgColor: "bg-amber-50" },
-  paid: { label: "Paid", dotColor: "bg-emerald-500", bgColor: "bg-emerald-50" },
-  void: { label: "Void", dotColor: "bg-destructive", bgColor: "bg-destructive/10" },
-  uncollectible: { label: "Uncollectible", dotColor: "bg-destructive", bgColor: "bg-destructive/10" },
+  sent: { label: "Awaiting Payment", dotColor: "bg-warning", bgColor: "bg-warning-surface" },
+  open: { label: "Awaiting Payment", dotColor: "bg-warning", bgColor: "bg-warning-surface" },
+  paid: { label: "Paid", dotColor: "bg-success", bgColor: "bg-success-surface text-success-on-surface" },
+  void: { label: "Void", dotColor: "bg-destructive", bgColor: "bg-critical-surface text-critical-on-surface" },
+  uncollectible: { label: "Uncollectible", dotColor: "bg-destructive", bgColor: "bg-critical-surface text-critical-on-surface" },
 };
 
 export default function InvoiceDetail() {
@@ -53,6 +57,8 @@ export default function InvoiceDetail() {
   const [smsDialogOpen, setSmsDialogOpen] = useState(false);
   const [autoChargeLoading, setAutoChargeLoading] = useState(false);
   const [clientPreviewOpen, setClientPreviewOpen] = useState(false);
+  // Void is destructive — confirm first.
+  const [confirmVoidOpen, setConfirmVoidOpen] = useState(false);
 
   const { data: invoice, isLoading } = useQuery({
     queryKey: ["invoice", id],
@@ -148,17 +154,17 @@ export default function InvoiceDetail() {
 
   // Fetch location if linked
   const { data: location } = useQuery({
-    queryKey: ["invoice-location", invoice?.property_id],
+    queryKey: ["invoice-location", invoice?.location_id],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("locations")
         .select("name, address, city, state, zip")
-        .eq("id", invoice!.property_id!)
+        .eq("id", invoice!.location_id!)
         .single();
       if (error) throw error;
       return data;
     },
-    enabled: !!invoice?.property_id,
+    enabled: !!invoice?.location_id,
   });
 
   // Fetch company settings
@@ -257,6 +263,8 @@ export default function InvoiceDetail() {
       />
 
       <div className="p-4 md:p-6 lg:p-8 pb-24 max-w-5xl mx-auto space-y-6">
+        <StatusStripe status={status} className="-mt-2 md:-mt-3" />
+
         {/* Top bar */}
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
@@ -287,19 +295,20 @@ export default function InvoiceDetail() {
               <Button
                 onClick={() => setSmsDialogOpen(true)}
                 disabled={!!actionLoading}
-                className="gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white"
+                variant="outline"
+                className="gap-1.5"
               >
                 <MessageSquare className="h-4 w-4" />
                 Send Text Message
               </Button>
             )}
-            <Button variant="outline" size="sm" className="gap-1.5" onClick={() => navigate(`/invoices/new?edit=${id}`)}>
+            <Button variant="outline" size="sm" className="gap-1.5 bg-card" onClick={() => navigate(`/invoices/new?edit=${id}`)}>
               <Pencil className="h-4 w-4" /> Edit
             </Button>
 
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="outline" size="sm" className="gap-1.5">
+                <Button variant="outline" size="sm" className="gap-1.5 bg-card">
                   <MoreHorizontal className="h-4 w-4" /> More Actions
                 </Button>
               </DropdownMenuTrigger>
@@ -335,7 +344,7 @@ export default function InvoiceDetail() {
                   <>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
-                      onClick={() => handleAction("void")}
+                      onClick={() => setConfirmVoidOpen(true)}
                       disabled={!!actionLoading}
                       className="text-destructive focus:text-destructive"
                     >
@@ -348,11 +357,8 @@ export default function InvoiceDetail() {
           </div>
         </div>
 
-        {/* Invoice document card */}
+        {/* Invoice document card — Jobber: plain white sheet, no accent stripe */}
         <Card className="border-border overflow-hidden print:shadow-none print:border-0">
-          {/* Status stripe */}
-          <div className="h-1.5 bg-primary" />
-
           <CardContent className="p-6 md:p-8 space-y-8">
             {/* Company header */}
             <DocumentCompanyHeader />
@@ -388,7 +394,7 @@ export default function InvoiceDetail() {
                 <div className="flex justify-between gap-6">
                   <span className="text-muted-foreground">Due</span>
                   <span className="text-foreground">
-                    {invoice.due_date ? format(new Date(invoice.due_date), "MMM dd, yyyy") : "—"}
+                    {invoice.due_date ? format(parseDateOnly(invoice.due_date), "MMM dd, yyyy") : "—"}
                   </span>
                 </div>
                 <div className="flex justify-between gap-6">
@@ -398,12 +404,12 @@ export default function InvoiceDetail() {
                 {docSettings?.invoice_show_paid_date !== false && invoice.paid_at && (
                   <div className="flex justify-between gap-6">
                     <span className="text-muted-foreground">Paid</span>
-                    <span className="text-emerald-600 font-medium">
+                    <span className="text-foreground font-medium">
                       {format(new Date(invoice.paid_at), "MMM dd, yyyy")}
                     </span>
                   </div>
                 )}
-                {docSettings?.invoice_late_stamp && invoice.due_date && invoice.status !== "paid" && invoice.status !== "void" && new Date(invoice.due_date) < new Date() && (
+                {docSettings?.invoice_late_stamp && invoice.due_date && invoice.status !== "paid" && invoice.status !== "void" && parseDateOnly(invoice.due_date) < new Date() && (
                   <div className="mt-2 inline-block bg-destructive/10 text-destructive text-xs font-bold uppercase px-2.5 py-1 rounded border border-destructive/20">
                     Past Due
                   </div>
@@ -488,7 +494,7 @@ export default function InvoiceDetail() {
               )}
             </div>
 
-            {/* Totals */}
+            {/* Totals — Jobber style: right-aligned block, green Total due */}
             <div className="flex md:justify-end">
               <div className="w-full md:w-64 space-y-2 text-sm">
                 <div className="flex justify-between">
@@ -503,7 +509,7 @@ export default function InvoiceDetail() {
                 {invoice.amount_paid > 0 && (
                   <div className="flex justify-between">
                     <span className="text-muted-foreground">Paid</span>
-                    <span className="text-emerald-600 font-medium">-{formatCents(invoice.amount_paid)}</span>
+                    <span className="text-foreground font-medium">-{formatCents(invoice.amount_paid)}</span>
                   </div>
                 )}
                 {balance > 0 && balance !== invoice.amount_due && (
@@ -584,6 +590,8 @@ export default function InvoiceDetail() {
             )}
           </CardContent>
         </Card>
+
+        <RecordProvenance record={invoice as any} className="px-1" />
       </div>
 
       {/* Mobile sticky action bar */}
@@ -607,8 +615,8 @@ export default function InvoiceDetail() {
             onClick={() => handleAction("sync")}
             disabled={!!actionLoading}
           >
-            {actionLoading === "sync" ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-            Refresh payment status
+            {actionLoading === "sync" ? <Loader2 className="h-4 w-4 animate-spin" /> : <CreditCard className="h-4 w-4" />}
+            Sync Status
           </Button>
         )}
         {status === "paid" && (
@@ -649,7 +657,7 @@ export default function InvoiceDetail() {
               <>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
-                  onClick={() => handleAction("void")}
+                  onClick={() => setConfirmVoidOpen(true)}
                   disabled={!!actionLoading}
                   className="text-destructive focus:text-destructive"
                 >
@@ -661,6 +669,32 @@ export default function InvoiceDetail() {
         </DropdownMenu>
       </div>
 
+
+      {/* Void confirmation */}
+      <AlertDialog open={confirmVoidOpen} onOpenChange={setConfirmVoidOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Void this invoice?</AlertDialogTitle>
+            <AlertDialogDescription>
+              The invoice will be voided and the customer will no longer be able to pay it. Payments already recorded stay on the books. This can't be undone from the app.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={!!actionLoading}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={!!actionLoading}
+              onClick={(e) => {
+                e.preventDefault();
+                setConfirmVoidOpen(false);
+                handleAction("void");
+              }}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              Void Invoice
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <InvoiceEmailDialog
         open={emailDialogOpen}
@@ -688,7 +722,7 @@ export default function InvoiceDetail() {
         companyEmail={company?.email}
         totalFormatted={formatCents(invoice.amount_due)}
         balanceFormatted={formatCents(balance)}
-        dueDate={invoice.due_date ? format(new Date(invoice.due_date), "MMM dd, yyyy") : null}
+        dueDate={invoice.due_date ? format(parseDateOnly(invoice.due_date), "MMM dd, yyyy") : null}
       />
 
       <InvoiceSmsDialog
@@ -697,6 +731,7 @@ export default function InvoiceDetail() {
         customerName={invoice.customers?.name || "Customer"}
         customerPhone={invoice.customers?.phone || null}
         invoiceNumber={String(invoice.invoice_number || invoice.id.slice(0, 6).toUpperCase())}
+        invoiceId={invoice.id}
         companyName={company?.company_name || "Your Company"}
         totalFormatted={formatCents(invoice.amount_due)}
       />

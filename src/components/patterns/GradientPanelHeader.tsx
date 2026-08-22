@@ -6,15 +6,16 @@ interface GradientPanelHeaderProps {
 }
 
 /**
- * Route Builder navy→teal panel header for card-top filter clusters.
+ * List filter row — Jobber style: transparent, sits directly on the white
+ * page canvas below the page title. Filter controls render as grey pill
+ * chips (bg-muted, rounded-full).
  *
- * Translucent controls inside should use:
- *   bg-primary-foreground/10 border-primary-foreground/20 text-primary-foreground
- *   placeholder:text-primary-foreground/60
+ * Controls inside should use:
+ *   rounded-full bg-muted text-foreground border-transparent
  */
 export default function GradientPanelHeader({ children, className = "" }: GradientPanelHeaderProps) {
   return (
-    <div className={`pool-gradient px-4 py-4 ${className}`}>
+    <div className={`space-y-3 ${className}`}>
       {children}
     </div>
   );

@@ -1,0 +1,1 @@
+ALTER TABLE public.automation_steps ADD COLUMN image_url text DEFAULT NULL;

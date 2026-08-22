@@ -1,3 +1,4 @@
+import { isSamePasswordError } from "@/lib/password-errors";
 import { useEffect, useState } from "react";
 import { useAuth } from "@/hooks/useAuth";
 import { fetchProfile, AGENT_TYPE_LABELS } from "@/lib/pool-data";
@@ -211,7 +212,7 @@ export default function Profile() {
     setChangingPassword(true);
     const { error } = await supabase.auth.updateUser({ password: newPassword });
     setChangingPassword(false);
-    if (error) {
+    if (error && !isSamePasswordError(error)) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
     } else {
       toast({ title: "Password updated" });
@@ -255,21 +256,6 @@ export default function Profile() {
             <PhoneInput value={phone} onChange={setPhone} placeholder="(555) 123-4567" />
           </div>
 
-          <div>
-            <Label>Username (optional)</Label>
-            <Input
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="e.g. floridamatt"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-            />
-            <p className="mt-1 text-xs text-muted-foreground">
-              3–30 letters, numbers, or underscores. Use this instead of your email to sign in.
-            </p>
-          </div>
-
           {isAdmin && (
             <div>
               <Label>Role</Label>
@@ -293,24 +279,6 @@ export default function Profile() {
           </Button>
         </div>
 
-        {/* Change email */}
-        <div className="mt-6 rounded-xl border border-border bg-card p-5 card-shadow space-y-4">
-          <div className="flex items-center gap-2">
-            <Mail className="h-5 w-5 text-primary" />
-            <h2 className="font-semibold text-card-foreground">Change Email</h2>
-          </div>
-          <p className="text-sm text-muted-foreground">
-            We'll send a confirmation link to your new email. Your address won't change until you click it.
-          </p>
-          <div>
-            <Label>New email</Label>
-            <Input type="email" value={newEmail} onChange={(e) => setNewEmail(e.target.value)} placeholder="new@example.com" />
-          </div>
-          <Button onClick={handleChangeEmail} disabled={changingEmail} variant="outline" className="w-full">
-            {changingEmail ? "Sending..." : "Send confirmation link"}
-          </Button>
-        </div>
-
         {/* Change password */}
         <div className="mt-6 rounded-xl border border-border bg-card p-5 card-shadow space-y-4">
           <div className="flex items-center gap-2">
@@ -327,6 +295,24 @@ export default function Profile() {
           </div>
           <Button onClick={handleChangePassword} disabled={changingPassword} variant="outline" className="w-full">
             {changingPassword ? "Updating..." : "Update password"}
+          </Button>
+        </div>
+
+        {/* Change email */}
+        <div className="mt-6 rounded-xl border border-border bg-card p-5 card-shadow space-y-4">
+          <div className="flex items-center gap-2">
+            <Mail className="h-5 w-5 text-primary" />
+            <h2 className="font-semibold text-card-foreground">Change Email</h2>
+          </div>
+          <p className="text-sm text-muted-foreground">
+            We'll send a confirmation link to your new email. Your address won't change until you click it.
+          </p>
+          <div>
+            <Label>New email</Label>
+            <Input type="email" value={newEmail} onChange={(e) => setNewEmail(e.target.value)} placeholder="new@example.com" />
+          </div>
+          <Button onClick={handleChangeEmail} disabled={changingEmail} variant="outline" className="w-full">
+            {changingEmail ? "Sending..." : "Send confirmation link"}
           </Button>
         </div>
 

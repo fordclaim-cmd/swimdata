@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS public.customers_email_unique_ci;

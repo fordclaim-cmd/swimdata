@@ -31,6 +31,7 @@ import AdminImportExport from "@/components/admin/AdminImportExport";
 import AdminDuplicateCustomers from "@/components/admin/AdminDuplicateCustomers";
 import PhotoCompressionBackfill from "@/components/admin/PhotoCompressionBackfill";
 import LocationCoordsBackfill from "@/components/admin/LocationCoordsBackfill";
+import AdminAutomations from "@/components/admin/AdminAutomations";
 import AdminAuditLog from "@/components/admin/AdminAuditLog";
 import AdminEmailLog from "@/components/admin/AdminEmailLog";
 import MobileHeader from "@/components/MobileHeader";
@@ -116,9 +117,10 @@ function GoogleAdsWebhookCard() {
   const handleSave = async () => {
     setSaving(true);
     const { error } = await supabase.from("company_settings").upsert({
+      id: 1,
       google_ads_webhook_url: webhookUrl || null,
       updated_at: new Date().toISOString(),
-    } as any, { onConflict: "company_id" });
+    } as any);
     setSaving(false);
     if (error) toast({ title: "Error", description: error.message, variant: "destructive" });
     else toast({ title: "Webhook saved", description: "Google Ads conversion webhook URL updated." });

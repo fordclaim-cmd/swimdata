@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
+import { useTelHref } from "@/hooks/use-phone-href";
 import { useParams, useSearchParams, Link } from "react-router-dom";
+
 import { Loader2, FileText, Calendar, Inbox, Wallet, Phone, LogOut, ThumbsUp, Plus, ArrowLeft, FileCheck, Printer, CreditCard, Landmark, Trash2, Lock, ShieldCheck, Clock, MapPin, Copy } from "lucide-react";
 import { loadStripe, Stripe } from "@stripe/stripe-js";
 import { Elements, PaymentElement, useStripe, useElements } from "@stripe/react-stripe-js";
@@ -10,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "@/hooks/use-toast";
+import { parseDateOnly } from "@/lib/date-only";
 
 const FN_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/client-portal`;
 const ANON = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
@@ -98,7 +101,7 @@ export default function ClientPortal() {
           <div className="text-xs text-muted-foreground mt-0.5">{customer?.business_name || customer?.name}</div>
         </div>
         <div className="p-3">
-          <Button onClick={() => switchTab("requests")} className="w-full gap-2 bg-emerald-600 hover:bg-emerald-700 text-white">
+          <Button onClick={() => switchTab("requests")} className="w-full gap-2 bg-primary hover:bg-primary-hover text-white">
             <Plus className="h-4 w-4" /> New Request
           </Button>
         </div>
@@ -166,7 +169,7 @@ export default function ClientPortal() {
         {activeTab === "requests" && <Requests token={token} />}
         {activeTab === "wallet" && <WalletView token={token} company={company} stripePromise={stripePromise} />}
         {activeTab === "contact" && <Contact company={company} />}
-        {activeTab === "refer" && <ReferFriend company={company} />}
+        {activeTab === "refer" && <ReferFriend token={token} company={company} />}
       </main>
     </div>
   );
@@ -194,7 +197,7 @@ function InvoicesList({ token, onOpen }: { token: string; onOpen: (id: string) =
     const remaining = (inv.amount_due || 0) - (inv.amount_paid || 0);
     const paid = inv.status === "paid" || remaining <= 0;
     if (paid) return "paid";
-    if (inv.due_date && new Date(inv.due_date).getTime() < now) return "past_due";
+    if (inv.due_date && parseDateOnly(inv.due_date).getTime() < now) return "past_due";
     return "open";
   };
   const groups: Record<string, any[]> = { past_due: [], open: [], paid: [] };
@@ -222,7 +225,7 @@ function InvoicesList({ token, onOpen }: { token: string; onOpen: (id: string) =
             Sent {inv.issued_at ? new Date(inv.issued_at).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" }) : new Date(inv.created_at).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" })}
             {inv.due_date && (
               <>
-                {" | "}Due {new Date(inv.due_date).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" })}
+                {" | "}Due {parseDateOnly(inv.due_date).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" })}
               </>
             )}
           </span>
@@ -352,12 +355,12 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
             </div>
             <div className="grid grid-cols-2 gap-2 text-sm">
               <div><div className="text-muted-foreground text-xs">Issued</div><div>{inv.issued_at ? new Date(inv.issued_at).toLocaleDateString() : "—"}</div></div>
-              <div><div className="text-muted-foreground text-xs">Due</div><div>{inv.due_date ? new Date(inv.due_date).toLocaleDateString() : "—"}</div></div>
+              <div><div className="text-muted-foreground text-xs">Due</div><div>{inv.due_date ? parseDateOnly(inv.due_date).toLocaleDateString() : "—"}</div></div>
             </div>
           </div>
           <div className="hidden">
             <div><div className="text-muted-foreground text-xs">Issued</div><div>{inv.issued_at ? new Date(inv.issued_at).toLocaleDateString() : "—"}</div></div>
-            <div><div className="text-muted-foreground text-xs">Due</div><div>{inv.due_date ? new Date(inv.due_date).toLocaleDateString() : "—"}</div></div>
+            <div><div className="text-muted-foreground text-xs">Due</div><div>{inv.due_date ? parseDateOnly(inv.due_date).toLocaleDateString() : "—"}</div></div>
           </div>
           <table className="w-full mt-4 text-sm">
             <thead><tr className="text-xs text-muted-foreground border-b"><th className="text-left py-2">Product / Service</th><th className="text-right">Qty.</th><th className="text-right">Unit Price</th><th className="text-right">Total</th></tr></thead>
@@ -494,7 +497,7 @@ function PayForm({ clientSecret, amountLabel, token, intentId, savedMethod, onTo
           )}
         </div>
       )}
-      <Button type="submit" disabled={!stripe || submitting} className="w-full bg-emerald-600 hover:bg-emerald-700 text-white">
+      <Button type="submit" disabled={!stripe || submitting} className="w-full bg-primary hover:bg-primary-hover text-white">
         {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : `Pay ${amountLabel}`}
       </Button>
       <p className="text-[10px] text-muted-foreground text-center">
@@ -644,7 +647,7 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
             </div>
             <div>
               <div className="text-muted-foreground text-xs">Valid Until</div>
-              <div>{q.valid_until ? new Date(q.valid_until).toLocaleDateString() : "—"}</div>
+              <div>{q.valid_until ? parseDateOnly(q.valid_until).toLocaleDateString() : "—"}</div>
             </div>
           </div>
           <table className="w-full mt-4 text-sm">
@@ -728,12 +731,12 @@ function Appointments({ token }: { token: string }) {
   const upcoming: any[] = [];
   const past: any[] = [];
   items.forEach((v) => {
-    const d = v.scheduled_date ? new Date(v.scheduled_date) : null;
+    const d = v.scheduled_date ? parseDateOnly(v.scheduled_date) : null;
     if (d && d.getTime() >= today.getTime()) upcoming.push(v);
     else past.push(v);
   });
-  upcoming.sort((a, b) => new Date(a.scheduled_date).getTime() - new Date(b.scheduled_date).getTime());
-  past.sort((a, b) => new Date(b.scheduled_date).getTime() - new Date(a.scheduled_date).getTime());
+  upcoming.sort((a, b) => parseDateOnly(a.scheduled_date).getTime() - parseDateOnly(b.scheduled_date).getTime());
+  past.sort((a, b) => parseDateOnly(b.scheduled_date).getTime() - parseDateOnly(a.scheduled_date).getTime());
 
   const fmtDate = (d: string | null) => d
     ? new Date(d).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "2-digit", year: "numeric" })
@@ -807,7 +810,7 @@ function Requests({ token }: { token: string }) {
     <div className="max-w-3xl">
       <div className="flex items-center justify-between mb-6">
         <h1 className="text-2xl font-bold">Your Requests</h1>
-        <Button onClick={() => setOpen(true)} className="bg-emerald-600 hover:bg-emerald-700 text-white">New</Button>
+        <Button onClick={() => setOpen(true)} className="bg-primary hover:bg-primary-hover text-white">New</Button>
       </div>
       {!items ? <Loader2 className="h-5 w-5 animate-spin" /> : items.length === 0 ? (
         <p className="text-sm text-muted-foreground">No requests yet.</p>
@@ -843,7 +846,7 @@ function Requests({ token }: { token: string }) {
             <div className="space-y-1"><Label>Title <span className="text-destructive">*</span></Label><Input value={title} onChange={(e) => setTitle(e.target.value)} required /></div>
             <div className="space-y-1"><Label>Details</Label><Textarea rows={4} value={description} onChange={(e) => setDescription(e.target.value)} /></div>
             <div className="flex justify-end">
-              <Button type="submit" className="bg-emerald-600 hover:bg-emerald-700 text-white">Send Request</Button>
+              <Button type="submit" className="bg-primary hover:bg-primary-hover text-white">Send Request</Button>
             </div>
           </form>
         </DialogContent>
@@ -987,7 +990,7 @@ function AddPaymentMethodForm({ setupIntentId, onSaved }: { setupIntentId: strin
   return (
     <form onSubmit={submit} className="space-y-4">
       <PaymentElement options={{ layout: "tabs" }} />
-      <Button type="submit" disabled={!stripe || submitting} className="w-full bg-emerald-600 hover:bg-emerald-700 text-white">
+      <Button type="submit" disabled={!stripe || submitting} className="w-full bg-primary hover:bg-primary-hover text-white">
         {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save Payment Method"}
       </Button>
     </form>
@@ -995,13 +998,16 @@ function AddPaymentMethodForm({ setupIntentId, onSaved }: { setupIntentId: strin
 }
 
 function Contact({ company }: { company: any }) {
+  const phoneHref = useTelHref(company?.phone);
   return (
     <div className="max-w-2xl">
+
       <h1 className="text-2xl font-bold mb-4">Contact Us</h1>
       <div className="bg-card border rounded-lg p-5 space-y-2 text-sm">
         <div className="font-semibold">{company?.company_name}</div>
-        {company?.phone && <div><a href={`tel:${company.phone}`} className="text-emerald-700">{company.phone}</a></div>}
+        {company?.phone && <div><a href={phoneHref} className="text-emerald-700">{company.phone}</a></div>}
         {company?.email && <div><a href={`mailto:${company.email}`} className="text-emerald-700">{company.email}</a></div>}
+
         {company?.website && <div><a href={company.website} className="text-emerald-700" target="_blank" rel="noreferrer">{company.website}</a></div>}
         {(company?.street1 || company?.city) && (
           <div className="text-muted-foreground">{[company.street1, company.city, company.state, company.zip].filter(Boolean).join(", ")}</div>
@@ -1011,11 +1017,11 @@ function Contact({ company }: { company: any }) {
   );
 }
 
-function ReferFriend({ company }: { company: any }) {
-  // NEVER share the portal token here. That token IS the customer's credential —
-  // anyone holding it can read their invoices and service address and manage their
-  // saved cards. A referral points at the company, not at the customer's account.
-  const shareUrl = (company?.website || "").trim() || window.location.origin;
+function ReferFriend({ token, company }: { token: string; company: any }) {
+  // SECURITY: never share the portal token — it is the customer's credential
+  // (grants access to their invoices, address and saved payment methods).
+  // Referrals point at the public site instead.
+  const shareUrl = company?.website || window.location.origin;
   const subject = encodeURIComponent(`Check out ${company?.company_name || "this service"}`);
   const body = encodeURIComponent(
     `Hey,\n\nI've been using ${company?.company_name || "this company"} and thought you might like them too. Check them out:\n\n${shareUrl}\n`

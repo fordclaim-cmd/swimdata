@@ -11,11 +11,17 @@ export interface TemplateEntry {
 
 import { template as visitReport } from './visit-report.tsx'
 import { template as invoicePortalLink } from './invoice-portal-link.tsx'
+import { template as quotePortalLink } from './quote-portal-link.tsx'
 import { internalTemplate as paymentNotificationInternal, receiptTemplate as paymentReceipt } from './payment-notifications.tsx'
+import { missedVisitsTemplate } from './missed-visits.tsx'
+import { template as autopayLink } from './autopay-link.tsx'
 
 export const TEMPLATES: Record<string, TemplateEntry> = {
   'visit-report': visitReport,
   'invoice-portal-link': invoicePortalLink,
+  'quote-portal-link': quotePortalLink,
   'payment-notification-internal': paymentNotificationInternal,
   'payment-receipt': paymentReceipt,
+  'missed-visits-internal': missedVisitsTemplate,
+  'autopay-link': autopayLink,
 }

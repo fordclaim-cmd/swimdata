@@ -1,0 +1,2 @@
+UPDATE public.route_assignments SET visit_frequency = 'weekly_maintenance' WHERE visit_frequency IN ('biweekly_maintenance','triweekly_maintenance');
+UPDATE public.visits SET visit_type = 'weekly_maintenance' WHERE visit_type IN ('biweekly_maintenance','triweekly_maintenance');

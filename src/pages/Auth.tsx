@@ -1,19 +1,18 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
-import { lovable } from "@/integrations/lovable";
-import { Droplets, WifiOff } from "lucide-react";
+import { signInWithGoogle } from "@/lib/oauth";
+import { Droplets, Eye, EyeOff, WifiOff } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { Helmet } from "react-helmet-async";
 import { Preferences } from "@capacitor/preferences";
-import { DEFAULT_COMPANY_NAME as COMPANY_NAME, APP_ORIGIN } from "@/lib/company";
+import { DEFAULT_COMPANY_NAME as COMPANY_NAME, DEFAULT_COMPANY_DOMAIN } from "@/lib/company";
 
 const REMEMBER_ME_KEY = "auth_remember_email";
-// Same wording whether the username is unknown or the password is wrong — never confirm an account exists.
-const INVALID_LOGIN_MESSAGE = "Incorrect email/username or password.";
 
 export default function Auth() {
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [rememberMe, setRememberMe] = useState(false);
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
@@ -54,43 +53,18 @@ export default function Auth() {
     ]);
   }
 
-  // Techs sign in with the username shown on their Profile page; only the edge function
-  // (service role) can map it to an email. Returns "" when it can't be resolved.
-  async function resolveToEmail(value: string): Promise<string> {
-    if (value.includes("@")) return value;
-    const { data, error } = await withTimeout(
-      supabase.functions.invoke("resolve-username", { body: { username: value } }),
-      10000,
-      "Lookup"
-    );
-    if (data?.email) return data.email;
-    // A 4xx means "no such username"; anything else is a transport failure and must not be
-    // reported as a bad login.
-    if (error && error.name !== "FunctionsHttpError") throw error;
-    return "";
-  }
-
   async function handleGoogleSignIn() {
     setGoogleLoading(true);
     try {
-      const result = await withTimeout(
-        lovable.auth.signInWithOAuth("google", { redirect_uri: window.location.origin }),
-        15000,
-        "Google sign-in"
-      );
-
-      if (result.error) {
-        toast({ title: "Error", description: result.error.message, variant: "destructive" });
+      // Redirect-based OAuth through our own Supabase project. The browser
+      // navigates away; the session is picked up on return by onAuthStateChange.
+      const { error } = await signInWithGoogle(window.location.origin);
+      if (error) {
+        toast({ title: "Error", description: error.message, variant: "destructive" });
         setGoogleLoading(false);
         return;
       }
-
-      if (result.redirected) {
-        // Browser will redirect to Google - don't reset loading
-        return;
-      }
-
-      // Tokens received and session set - user is authenticated
+      // Redirect in progress - don't reset loading state.
     } catch (err: any) {
       toast({ title: "Error", description: err?.message || "Google sign-in failed", variant: "destructive" });
       setGoogleLoading(false);
@@ -101,31 +75,34 @@ export default function Auth() {
     e.preventDefault();
     setLoading(true);
 
-    const typed = identifier.trim();
+    let loginEmail = identifier.trim();
     try {
-      const loginEmail = await resolveToEmail(typed);
-      if (!loginEmail) {
-        toast({ title: "Sign-in failed", description: INVALID_LOGIN_MESSAGE, variant: "destructive" });
+      if (!loginEmail.includes("@")) {
+        toast({ title: "Invalid login", description: "Enter your email address.", variant: "destructive" });
         setLoading(false);
         return;
       }
 
-      const { error } = await withTimeout(
+      let result = await withTimeout(
         supabase.auth.signInWithPassword({ email: loginEmail, password }),
-        15000,
+        30000,
         "Sign in"
-      );
+      ).catch((err) => ({ error: err as any, retryable: true } as any));
+
+      // One silent retry: the backend can be briefly slow right after a restart.
+      if ((result as any)?.retryable) {
+        await new Promise((r) => setTimeout(r, 1200));
+        result = await withTimeout(
+          supabase.auth.signInWithPassword({ email: loginEmail, password }),
+          30000,
+          "Sign in"
+        );
+      }
+      const { error } = result as { error: any };
       if (error) {
-        // Collapse credential errors into one message; still surface rate limits / unconfirmed email as-is.
-        const isCredentialError = error.status === 400 || /invalid login/i.test(error.message);
-        toast({
-          title: "Sign-in failed",
-          description: isCredentialError ? INVALID_LOGIN_MESSAGE : error.message,
-          variant: "destructive",
-        });
+        toast({ title: "Error", description: error.message, variant: "destructive" });
       } else if (rememberMe) {
-        // Remember what they typed, not the resolved email — a tech expects their username back.
-        await Preferences.set({ key: REMEMBER_ME_KEY, value: typed });
+        await Preferences.set({ key: REMEMBER_ME_KEY, value: loginEmail });
       } else {
         await Preferences.remove({ key: REMEMBER_ME_KEY });
       }
@@ -138,22 +115,23 @@ export default function Auth() {
 
   async function handleForgotSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const typed = forgotEmail.trim();
-    if (!typed) return;
+    let email = forgotEmail.trim();
+    if (!email) return;
     setForgotLoading(true);
     try {
-      const email = await resolveToEmail(typed);
-      // An unresolved username gets the same confirmation as a real one — no enumeration.
-      if (email) {
-        const { error } = await withTimeout(
-          supabase.auth.resetPasswordForEmail(email, {
-            redirectTo: `${window.location.origin}/reset-password`,
-          }),
-          15000,
-          "Send reset email"
-        );
-        if (error) throw error;
+      if (!email.includes("@")) {
+        toast({ title: "Enter your email", description: "Please enter the email address on your account.", variant: "destructive" });
+        setForgotLoading(false);
+        return;
       }
+      const { error } = await withTimeout(
+        supabase.auth.resetPasswordForEmail(email, {
+          redirectTo: `${window.location.origin}/reset-password`,
+        }),
+        15000,
+        "Send reset email"
+      );
+      if (error) throw error;
       toast({ title: "Check your inbox", description: "If an account exists, a reset link has been sent." });
       setForgotOpen(false);
       setForgotEmail("");
@@ -175,10 +153,10 @@ export default function Auth() {
       <Helmet>
         <title>{`Sign in to ${COMPANY_NAME}`}</title>
         <meta name="description" content={`Sign in to the ${COMPANY_NAME} staff CRM to manage routes, customers, invoices, and crew schedules.`} />
-        <link rel="canonical" href={`${APP_ORIGIN}/auth`} />
+        <link rel="canonical" href={`https://${DEFAULT_COMPANY_DOMAIN}/auth`} />
         <meta property="og:title" content={`Sign in to ${COMPANY_NAME}`} />
         <meta property="og:description" content={`Staff sign-in for the ${COMPANY_NAME} CRM.`} />
-        <meta property="og:url" content={`${APP_ORIGIN}/auth`} />
+        <meta property="og:url" content={`https://${DEFAULT_COMPANY_DOMAIN}/auth`} />
       </Helmet>
       <div className="relative w-full max-w-sm">
         {!isOnline && (
@@ -198,11 +176,12 @@ export default function Auth() {
         <div className="glass-panel rounded-2xl p-6">
         <form onSubmit={handleSubmit} className="space-y-4" method="post" action="#">
           <input
-            type="text"
+            type="email"
+            inputMode="email"
             name="username"
             id="username"
             autoComplete="username"
-            placeholder="Email or username"
+            placeholder="Email address"
             value={identifier}
             onChange={(e) => setIdentifier(e.target.value)}
             required
@@ -211,18 +190,33 @@ export default function Auth() {
             spellCheck={false}
             className="w-full rounded-xl border border-input bg-background/80 px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-[3px] focus:ring-ring/40 focus:border-ring/50"
           />
-          <input
-            type="password"
-            name="password"
-            id="password"
-            autoComplete="current-password"
-            placeholder="Password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-            minLength={6}
-            className="w-full rounded-xl border border-input bg-background/80 px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-[3px] focus:ring-ring/40 focus:border-ring/50"
-          />
+          <div className="relative">
+            <input
+              type={showPassword ? "text" : "password"}
+              name="password"
+              id="password"
+              autoComplete="current-password"
+              placeholder="Password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+              minLength={6}
+              className="w-full rounded-xl border border-input bg-background/80 px-4 py-2.5 pr-11 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-[3px] focus:ring-ring/40 focus:border-ring/50"
+            />
+            <button
+              type="button"
+              onClick={() => setShowPassword((v) => !v)}
+              aria-label={showPassword ? "Hide password" : "Show password"}
+              aria-pressed={showPassword}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded-lg p-1.5 text-muted-foreground hover:text-foreground hover:bg-muted/60 focus:outline-none focus:ring-2 focus:ring-ring"
+            >
+              {showPassword ? (
+                <EyeOff className="h-4 w-4" strokeWidth={2.5} />
+              ) : (
+                <Eye className="h-4 w-4" strokeWidth={2.5} />
+              )}
+            </button>
+          </div>
           <label className="flex items-center gap-2 cursor-pointer select-none">
             <input
               type="checkbox"
@@ -235,7 +229,7 @@ export default function Auth() {
           <button
             type="submit"
             disabled={loading || !isOnline}
-            className="w-full rounded-xl pool-gradient py-2.5 text-sm font-semibold text-primary-foreground shadow-[0_8px_24px_-8px_hsl(212_100%_18%/0.45)] transition-all hover:shadow-[0_12px_30px_-10px_hsl(188_92%_42%/0.5)] hover:-translate-y-px disabled:opacity-50 disabled:hover:translate-y-0"
+            className="w-full rounded-lg bg-primary py-2.5 text-sm font-semibold text-white transition-colors duration-150 hover:bg-primary-hover active:bg-primary-active disabled:opacity-50"
           >
             {loading ? "Signing in..." : "Sign In"}
           </button>
@@ -285,13 +279,14 @@ export default function Auth() {
           <div className="glass-panel w-full max-w-sm rounded-2xl p-6" onClick={(e) => e.stopPropagation()}>
             <h2 className="text-lg font-bold text-foreground">Reset your password</h2>
             <p className="mt-1 text-sm text-muted-foreground">
-              Enter your email address or username. We'll send a link to set a new password.
+              Enter your email address. We'll send a link to set a new password.
             </p>
             <form onSubmit={handleForgotSubmit} className="mt-4 space-y-3">
               <input
-                type="text"
-                autoComplete="username"
-                placeholder="Email or username"
+                type="email"
+                inputMode="email"
+                autoComplete="email"
+                placeholder="Email address"
                 value={forgotEmail}
                 onChange={(e) => setForgotEmail(e.target.value)}
                 required

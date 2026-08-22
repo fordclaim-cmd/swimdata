@@ -2,7 +2,7 @@ import { useState, useMemo, useRef, useEffect } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { Search, Package, Plus } from "lucide-react";
-import { useProductsServices, useInvalidateProductsServices, type ProductService } from "@/hooks/use-products-services";
+import { useProductsServices, useInvalidateProductsServices, productPrice, type ProductService } from "@/hooks/use-products-services";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -119,11 +119,9 @@ export default function InlineProductPicker({
                       <Badge variant="secondary" className="text-[10px] capitalize">
                         {p.type}
                       </Badge>
-                      {p.unit_cost != null && (
-                        <span className="text-xs font-medium text-foreground">
-                          ${Number(p.unit_cost).toFixed(2)}
-                        </span>
-                      )}
+                      <span className="text-xs font-medium text-foreground">
+                        ${productPrice(p).toFixed(2)}
+                      </span>
                     </div>
                   </button>
                 ))}

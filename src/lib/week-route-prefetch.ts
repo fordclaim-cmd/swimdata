@@ -1,0 +1,337 @@
+/**
+ * Warms the offline cache with the CURRENT WEEK's routes + stops for a tech
+ * as soon as the app opens (and again on resume / when connectivity returns).
+ *
+ * It writes into the exact same cache keys the route screens read, so once
+ * this has run the tech can go fully offline (airplane mode) and still open:
+ *   - /my-routes            (today's list)
+ *   - /route/:techId/:date  (any day of the current week)
+ *   - /visit/:id            (each stop's detail page — where photos are taken)
+ *
+ * Photo uploads while offline are already durable via the photo outbox.
+ */
+import { supabase } from "@/integrations/supabase/client";
+import { cacheSet } from "@/lib/offline-cache";
+import { cacheVisitDetail } from "@/lib/offline-route-cache";
+import { VISIT_TYPE_LABELS } from "@/lib/pool-data";
+import { fetchRouteTechs } from "@/lib/route-techs";
+
+const ROUTE_CACHE_VERSION = "v7";
+const MIN_INTERVAL_MS = 10 * 60 * 1000; // don't re-warm more than every 10 min
+let lastRun = 0;
+let inFlight: Promise<void> | null = null;
+let dashboardLastRun = 0;
+let dashboardInFlight: Promise<void> | null = null;
+
+function iso(d: Date) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+/** Monday → Sunday of the week containing `ref`. */
+export function currentWeekDates(ref = new Date()): string[] {
+  const start = new Date(ref);
+  const dow = start.getDay(); // 0 = Sun
+  start.setDate(start.getDate() - (dow === 0 ? 6 : dow - 1));
+  return Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(start);
+    d.setDate(start.getDate() + i);
+    return iso(d);
+  });
+}
+
+interface RouteStop {
+  id: string;
+  locationName: string;
+  address: string;
+  status: string;
+  locationId: string;
+  routeOrder: number;
+  startedAt: string | null;
+  completedAt: string | null;
+  scheduledTime: string | null;
+  isJob: boolean;
+  isRequest?: boolean;
+  requestType?: string;
+  jobType?: string;
+  visitType?: string;
+  jobId?: string;
+  gpsVerified?: boolean | null;
+  noPhoto?: boolean;
+  lat?: number | null;
+  lng?: number | null;
+  city?: string | null;
+  state?: string | null;
+  zip?: string | null;
+  gate_code?: string | null;
+  notes?: string | null;
+  description?: string | null;
+}
+
+export async function prefetchCurrentWeekRoutes(techId: string | null | undefined, opts?: { force?: boolean }) {
+  if (!techId) return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  if (!opts?.force && Date.now() - lastRun < MIN_INTERVAL_MS) return;
+  if (inFlight) return inFlight;
+
+  inFlight = (async () => {
+    const dates = currentWeekDates();
+    const from = dates[0];
+    const to = dates[dates.length - 1];
+
+    const [profileRes, visitsRes, jobsRes, requestsRes] = await Promise.all([
+      supabase.from("profiles").select("full_name").eq("user_id", techId).maybeSingle(),
+      supabase
+        .from("visits")
+        .select("*, locations(*, customers(*))")
+        .eq("agent_id", techId)
+        .gte("scheduled_date", from)
+        .lte("scheduled_date", to)
+        .order("route_order", { ascending: true }),
+      supabase
+        .from("jobs")
+        .select("*, customers(name), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+        .eq("assigned_agent_id", techId)
+        .gte("scheduled_date", from)
+        .lte("scheduled_date", to)
+        .in("status", ["pending", "scheduled", "in_progress", "completed"]),
+      supabase
+        .from("requests")
+        .select("id, title, description, request_type, status, updated_at, scheduled_date, scheduled_time, route_order, location_id, customers(name), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+        .eq("assigned_to", techId)
+        .gte("scheduled_date", from)
+        .lte("scheduled_date", to)
+        .not("status", "eq", "archived"),
+    ]);
+
+    if (visitsRes.error) return; // leave any previous cache intact
+
+    const techName = profileRes.data?.full_name || "Technician";
+    const visits = (visitsRes.data || []) as any[];
+    visits.forEach(cacheVisitDetail);
+
+    const byDate: Record<string, RouteStop[]> = {};
+    const push = (date: string | null, stop: RouteStop) => {
+      if (!date) return;
+      (byDate[date] ||= []).push(stop);
+    };
+
+    visits.forEach((v: any) =>
+      push(v.scheduled_date, {
+        id: v.id,
+        locationName: v.locations?.customers?.name || v.locations?.name || "Unknown",
+        address: v.locations?.address || "",
+        status: v.status,
+        locationId: v.location_id,
+        routeOrder: v.route_order ?? 999,
+        startedAt: v.started_at,
+        completedAt: v.completed_at,
+        scheduledTime: v.scheduled_time,
+        isJob: false,
+        visitType: v.visit_type,
+        jobId: v.job_id ?? undefined,
+        gpsVerified: v.gps_verified,
+        noPhoto: !!v.no_photo_confirmed,
+        lat: v.locations?.lat ?? null,
+        lng: v.locations?.lng ?? null,
+        city: v.locations?.city ?? null,
+        state: v.locations?.state ?? null,
+        zip: v.locations?.zip ?? null,
+        gate_code: v.locations?.gate_code ?? null,
+        notes: v.locations?.notes ?? null,
+      }),
+    );
+
+    (jobsRes.error ? [] : jobsRes.data || []).forEach((j: any) =>
+      push(j.scheduled_date, {
+        id: j.id,
+        locationName: j.customers?.name || j.locations?.customers?.name || j.locations?.name || j.title,
+        address: j.locations?.address || "",
+        status: j.status,
+        locationId: j.location_id || "",
+        routeOrder: j.route_order ?? 9999,
+        startedAt: null,
+        completedAt: j.completed_at,
+        scheduledTime: j.scheduled_time,
+        isJob: true,
+        jobType: VISIT_TYPE_LABELS[j.job_type] || j.job_type,
+        lat: j.locations?.lat ?? null,
+        lng: j.locations?.lng ?? null,
+        city: j.locations?.city ?? null,
+        state: j.locations?.state ?? null,
+        zip: j.locations?.zip ?? null,
+        gate_code: j.locations?.gate_code ?? null,
+        notes: j.locations?.notes ?? null,
+      }),
+    );
+
+    (requestsRes.error ? [] : requestsRes.data || []).forEach((r: any) =>
+      push(r.scheduled_date, {
+        id: r.id,
+        locationName: r.customers?.name || r.locations?.customers?.name || r.locations?.name || r.title || "Work Order",
+        address: r.locations?.address || "",
+        status: r.status === "assessment_complete" || r.status === "converted" ? "completed" : r.status,
+        locationId: r.location_id || "",
+        routeOrder: r.route_order ?? 9998,
+        startedAt: null,
+        completedAt: r.status === "assessment_complete" || r.status === "converted" ? r.updated_at ?? null : null,
+        scheduledTime: r.scheduled_time,
+        isJob: false,
+        isRequest: true,
+        requestType: r.request_type,
+        description: r.description ?? null,
+        lat: r.locations?.lat ?? null,
+        lng: r.locations?.lng ?? null,
+        city: r.locations?.city ?? null,
+        state: r.locations?.state ?? null,
+        zip: r.locations?.zip ?? null,
+        gate_code: r.locations?.gate_code ?? null,
+        notes: r.locations?.notes ?? null,
+      }),
+    );
+
+    for (const date of dates) {
+      const stops = (byDate[date] || []).sort(
+        (a, b) => a.routeOrder - b.routeOrder || String(a.id).localeCompare(String(b.id)),
+      );
+      cacheSet(`tech-route-${ROUTE_CACHE_VERSION}-${techId}-${date}`, { techName, stops }, techId);
+    }
+
+    // MyRoutes "today" list reads its own key.
+    const today = iso(new Date());
+    cacheSet(
+      `my-routes-today-visits-${today}`,
+      visits.filter((v) => v.scheduled_date === today),
+      techId,
+    );
+
+    // MyRoutes reads jobs/work orders separately from visits. Previously those
+    // vanished offline even though the full route-detail cache contained them.
+    const todayExtras = [
+      ...(jobsRes.error ? [] : jobsRes.data || []).filter((j: any) => j.scheduled_date === today).map((j: any) => ({
+        id: j.id,
+        kind: "job" as const,
+        title: j.title ?? null,
+        scheduled_time: j.scheduled_time ?? null,
+        locationName: j.customers?.name || j.locations?.customers?.name || j.locations?.name || j.title || "Job",
+        address: j.locations?.address || "",
+        badge: j.job_type || "Job",
+        status: j.status,
+        route_order: j.route_order ?? 9999,
+      })),
+      ...(requestsRes.error ? [] : requestsRes.data || []).filter((r: any) => r.scheduled_date === today).map((r: any) => ({
+        id: r.id,
+        kind: "request" as const,
+        title: r.title ?? null,
+        scheduled_time: r.scheduled_time ?? null,
+        locationName: r.customers?.name || r.locations?.customers?.name || r.locations?.name || r.title || "Work Order",
+        address: r.locations?.address || "",
+        badge: r.request_type || "Work Order",
+        description: r.description ?? null,
+        status: r.status,
+        route_order: r.route_order ?? 9998,
+      })),
+    ];
+    cacheSet(`my-routes-today-extras-${today}`, todayExtras, techId);
+
+    lastRun = Date.now();
+  })()
+    .catch(() => {})
+    .finally(() => {
+      inFlight = null;
+    });
+
+  return inFlight;
+}
+
+/**
+ * Saves the manager/admin all-technician dashboard for every day this week.
+ * The normal tech prewarm is intentionally user-scoped, so without this cache
+ * the dashboard had no offline data even though individual route pages did.
+ */
+export async function prefetchCurrentWeekDashboard(userId: string | null | undefined, opts?: { force?: boolean }) {
+  if (!userId) return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+  if (!opts?.force && Date.now() - dashboardLastRun < MIN_INTERVAL_MS) return;
+  if (dashboardInFlight) return dashboardInFlight;
+
+  dashboardInFlight = (async () => {
+    const dates = currentWeekDates();
+    const from = dates[0];
+    const to = dates[dates.length - 1];
+    const [techsResult, visitsRes, jobsRes, requestsRes] = await Promise.all([
+      fetchRouteTechs(true).catch(() => []),
+      supabase
+        .from("visits")
+        .select("id,agent_id,location_id,route_assignment_id,scheduled_date,scheduled_time,status,visit_type,notes,skip_reason,missed_reason,route_order,started_at,completed_at,no_photo_confirmed,created_at,created_by,locations(id,name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))")
+        .gte("scheduled_date", from)
+        .lte("scheduled_date", to)
+        .neq("status", "cancelled")
+        .order("route_order", { ascending: true }),
+      supabase
+        .from("jobs")
+        .select("*, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
+        .gte("scheduled_date", from)
+        .lte("scheduled_date", to)
+        .in("status", ["pending", "scheduled", "in_progress", "completed"]),
+      supabase
+        .from("requests")
+        .select("id, title, request_type, status, scheduled_date, scheduled_time, route_order, location_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))")
+        .gte("scheduled_date", from)
+        .lte("scheduled_date", to)
+        .not("status", "eq", "archived")
+        .not("assigned_to", "is", null),
+    ]);
+
+    if (visitsRes.error) return;
+    if (techsResult.length > 0) cacheSet(`route-dash-${ROUTE_CACHE_VERSION}-techs-all`, techsResult);
+
+    for (const date of dates) {
+      const visits = ((visitsRes.data || []) as any[]).filter((v) => v.scheduled_date === date);
+      const jobs = (jobsRes.error ? [] : (jobsRes.data || []) as any[])
+        .filter((j) => j.scheduled_date === date)
+        .map((j) => ({
+          id: `job-${j.id}`,
+          agent_id: j.assigned_agent_id || "",
+          location_id: j.location_id || "",
+          scheduled_date: j.scheduled_date,
+          scheduled_time: j.scheduled_time,
+          status: j.status === "pending" ? "scheduled" : j.status,
+          visit_type: j.job_type,
+          route_order: j.route_order ?? 9999,
+          notes: j.notes,
+          locations: j.locations,
+          _isJob: true,
+          _jobTitle: j.title,
+          _customerName: j.customers?.name || j.locations?.customers?.name || null,
+        }));
+      const requests = (requestsRes.error ? [] : (requestsRes.data || []) as any[])
+        .filter((r) => r.scheduled_date === date)
+        .map((r) => ({
+          id: `request-${r.id}`,
+          agent_id: r.assigned_to || "",
+          location_id: r.location_id || "",
+          scheduled_date: r.scheduled_date,
+          scheduled_time: r.scheduled_time,
+          status: r.status === "new" ? "scheduled" : r.status === "assessment_complete" || r.status === "converted" ? "completed" : r.status,
+          visit_type: r.request_type || "service_call",
+          route_order: r.route_order ?? 9998,
+          notes: r.description || null,
+          locations: r.locations,
+          _isRequest: true,
+          _requestTitle: r.title,
+          _requestDescription: r.description || null,
+          _customerName: r.customers?.name || r.locations?.customers?.name || null,
+        }));
+      const combined = [...visits, ...jobs, ...requests].sort(
+        (a, b) => (a.route_order ?? 9999) - (b.route_order ?? 9999) || String(a.id).localeCompare(String(b.id)),
+      );
+      cacheSet(`route-dash-${ROUTE_CACHE_VERSION}-day-${date}-visible-${userId}`, combined);
+    }
+    dashboardLastRun = Date.now();
+  })().catch(() => {}).finally(() => { dashboardInFlight = null; });
+
+  return dashboardInFlight;
+}

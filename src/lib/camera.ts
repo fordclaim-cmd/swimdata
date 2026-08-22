@@ -2,6 +2,15 @@ import { Capacitor } from "@capacitor/core";
 import { Camera, CameraResultType, CameraSource } from "@capacitor/camera";
 import { supabase } from "@/integrations/supabase/client";
 import { compressImage, captureGeotag } from "@/lib/image-compress";
+import { toast as sonnerToast } from "sonner";
+
+/** Uploads here are silent-failure hazards: make every rejection visible. */
+function reportFailure(where: string, err: unknown) {
+  console.error(`[takePhoto] ${where}:`, err);
+  sonnerToast.error("Photo could not be saved", {
+    description: "Check your connection and try attaching it again.",
+  });
+}
 
 export type PhotoMeta = {
   path: string;
@@ -28,25 +37,28 @@ export async function takePhotoWithMeta(source: "camera" | "library" = "camera")
       const image = await Camera.getPhoto({
         quality: 75,
         allowEditing: false,
-        resultType: CameraResultType.Base64,
+        // Uri keeps multi-MB images off the JS bridge: we read the file
+        // straight from disk instead of round-tripping base64.
+        resultType: CameraResultType.Uri,
         source: source === "library" ? CameraSource.Photos : CameraSource.Camera,
         width: 1600,
         height: 1600,
       });
 
-      if (!image.base64String) return null;
+      const src = image.webPath || image.path;
+      if (!src) return null;
 
       // Upload to storage
       const fileName = `${Date.now()}.jpg`;
       const path = `mobile/${fileName}`;
-      const rawBlob = base64ToBlob(image.base64String, `image/${image.format || "jpeg"}`);
+      const rawBlob = await (await fetch(src)).blob();
       const blob = await compressImage(rawBlob, { maxEdge: 1600, quality: 0.75 });
 
       const { error } = await supabase.storage
         .from("visit-photos")
         .upload(path, blob, { contentType: "image/jpeg" });
 
-      if (error) { console.error("Upload error:", error); return null; }
+      if (error) { reportFailure("native upload", error); return null; }
 
       const geo = await geoPromise;
       return { path: `visit-photos/${path}`, lat: geo?.lat ?? null, lng: geo?.lng ?? null, takenAt: new Date().toISOString() };
@@ -67,7 +79,7 @@ export async function takePhotoWithMeta(source: "camera" | "library" = "camera")
             .from("visit-photos")
             .upload(path, compressed, { contentType: "image/jpeg" });
 
-          if (error) { console.error(error); resolve(null); return; }
+          if (error) { reportFailure("web upload", error); resolve(null); return; }
 
           const geo = await geoPromise;
           resolve({ path: `visit-photos/${path}`, lat: geo?.lat ?? null, lng: geo?.lng ?? null, takenAt: new Date().toISOString() });
@@ -81,11 +93,3 @@ export async function takePhotoWithMeta(source: "camera" | "library" = "camera")
   }
 }
 
-function base64ToBlob(base64: string, mime: string): Blob {
-  const byteChars = atob(base64);
-  const byteNumbers = new Uint8Array(byteChars.length);
-  for (let i = 0; i < byteChars.length; i++) {
-    byteNumbers[i] = byteChars.charCodeAt(i);
-  }
-  return new Blob([byteNumbers], { type: mime });
-}

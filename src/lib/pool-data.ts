@@ -1,7 +1,6 @@
 import { supabase } from "@/integrations/supabase/client";
 import { cacheGet, cacheSet } from "@/lib/offline-cache";
-import { uploadLocationPhoto } from "@/lib/upload-location-photo";
-import { captureGeotag } from "@/lib/image-compress";
+import { toDateOnlyString } from "@/lib/date-only";
 
 function raceTimeout<T>(p: PromiseLike<T>, ms = 6000): Promise<T | { __timeout: true }> {
   return Promise.race([
@@ -16,8 +15,70 @@ export function getDayName(day: number) {
   return DAYS[day];
 }
 
+export function isIOSDevice() {
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
+  // Capacitor native shell reports its platform reliably
+  const cap = typeof window !== "undefined" ? (window as any).Capacitor : undefined;
+  if (cap?.getPlatform?.() === "ios") return true;
+  const platform = typeof navigator !== "undefined" ? (navigator as any).platform || "" : "";
+  return (
+    /iPad|iPhone|iPod/.test(ua) ||
+    /iPad|iPhone|iPod/.test(platform) ||
+    // iPadOS 13+ reports as Mac with touch support
+    ((/Macintosh/.test(ua) || /MacIntel/.test(platform)) &&
+      typeof navigator !== "undefined" &&
+      (navigator as any).maxTouchPoints > 1)
+  );
+}
+
 export function getNavigationUrl(address: string) {
-  return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(address)}`;
+  const dest = encodeURIComponent(address || "");
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
+  const isAndroid = /Android/.test(ua);
+
+  // Apple devices: maps:// forces the native Apple Maps app (never Google Maps)
+  if (isIOSDevice()) return `maps://?daddr=${dest}&dirflg=d`;
+  // Android: google.navigation: starts turn-by-turn directions immediately in
+  // Google Maps. (geo:0,0?q= only drops a search pin — techs then had to tap
+  // "Directions" manually, and in some launchers it opened a browser instead.)
+  if (isAndroid) return `google.navigation:q=${dest}`;
+  // Desktop / other: web Google Maps
+  return `https://www.google.com/maps/dir/?api=1&destination=${dest}`;
+}
+
+/**
+ * Opens turn-by-turn directions. On iOS we must navigate the current window to
+ * the maps:// scheme — `target="_blank"` / `window.open` gets swallowed by the
+ * in-app browser and can fall back to Google Maps on the web.
+ */
+export function openNavigation(address: string, e?: { preventDefault: () => void; stopPropagation: () => void }) {
+  const url = getNavigationUrl(address);
+  if (isIOSDevice() || url.startsWith("geo:") || url.startsWith("google.navigation:")) {
+    e?.preventDefault();
+    e?.stopPropagation();
+    window.location.href = url;
+    return;
+  }
+  if (e) {
+    e.stopPropagation();
+    return; // let the anchor/handler do its thing
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+// Multi-stop directions. Apple Maps has no waypoint support, so on iOS we
+// route to the final destination only (from current location).
+export function getMultiStopNavigationUrl(
+  origin: string,
+  destination: string,
+  waypoints: string[] = []
+) {
+  if (isIOSDevice()) {
+    return `maps://?saddr=${encodeURIComponent(origin)}&daddr=${encodeURIComponent(destination)}&dirflg=d`;
+  }
+  let url = `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(destination)}`;
+  if (waypoints.length) url += `&waypoints=${encodeURIComponent(waypoints.join("|"))}`;
+  return url;
 }
 
 export const VISIT_TYPE_LABELS: Record<string, string> = {
@@ -47,7 +108,7 @@ export const AGENT_TYPE_LABELS: Record<string, string> = {
 
 // Fetch today's visits for the logged-in agent
 export async function fetchTodayVisits() {
-  const today = new Date().toISOString().split("T")[0];
+  const today = toDateOnlyString(new Date());
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return [];
 
@@ -56,7 +117,9 @@ export async function fetchTodayVisits() {
     .select("*, locations(*, customers(*))")
     .eq("agent_id", user.id)
     .eq("scheduled_date", today)
-    .order("scheduled_time", { ascending: true, nullsFirst: false });
+    // Route position comes from route_order only; scheduled_time is a suggestion.
+    .order("route_order", { ascending: true, nullsFirst: false })
+    .order("id", { ascending: true });
 
   if (error) { console.error(error); return []; }
   return data || [];
@@ -72,7 +135,8 @@ export async function fetchVisitsByDate(date: string) {
     .select("*, locations(*, customers(*))")
     .eq("agent_id", user.id)
     .eq("scheduled_date", date)
-    .order("scheduled_time", { ascending: true, nullsFirst: false });
+    .order("route_order", { ascending: true, nullsFirst: false })
+    .order("id", { ascending: true });
 
   if (error) { console.error(error); return []; }
   return data || [];
@@ -128,94 +192,36 @@ export async function fetchVisit(visitId: string) {
   return data;
 }
 
-export type VisitWorkPayload = {
-  visitId: string;
-  /** Photos are filed against the pool, so this is required whenever photoFiles is non-empty. */
-  propertyId?: string | null;
-  uploadedBy?: string | null;
-  photoFiles?: File[];
-  notes?: string;
-};
+// Complete a visit (upload photo + notes)
+export async function completeVisit(visitId: string, photoFile: File | null, notes: string) {
+  let photoUrl: string | undefined;
 
-export type VisitWorkResult = {
-  photoUrls: string[];
-  visit: any | null;
-};
+  if (photoFile) {
+    const ext = photoFile.name.split(".").pop();
+    const path = `${visitId}/${Date.now()}.${ext}`;
+    const { error: uploadError } = await supabase.storage
+      .from("visit-photos")
+      .upload(path, photoFile);
+    
+    if (uploadError) { console.error(uploadError); return null; }
 
-/**
- * Uploads every attached photo (not just the first) and files each one against
- * the visit. Throws on the first failure instead of swallowing it — the caller
- * needs to know so it can hold on to the technician's files for a retry.
- */
-async function uploadVisitPhotos(payload: VisitWorkPayload): Promise<string[]> {
-  const files = payload.photoFiles ?? [];
-  if (!files.length) return [];
-  if (!payload.propertyId) throw new Error("This visit has no pool attached — photos can't be saved.");
-
-  // One geo capture for the whole batch, same as the Location Photos uploader.
-  const geoPromise = captureGeotag();
-  const urls: string[] = [];
-  for (const file of files) {
-    const r = await uploadLocationPhoto(file, {
-      locationId: payload.propertyId,
-      uploadedBy: payload.uploadedBy ?? null,
-      category: "general",
-      visitId: payload.visitId,
-    }, geoPromise);
-    if (!r) throw new Error("Photo upload failed");
-    urls.push(r.storedPath);
+    photoUrl = `visit-photos/${path}`;
   }
-  return urls;
-}
-
-function buildVisitWorkUpdate(payload: VisitWorkPayload, photoUrls: string[]) {
-  const update: { notes?: string; photo_url?: string } = {};
-  // Never write an empty string: a tech who leaves the box blank on completion
-  // must not wipe notes that were saved earlier in the visit.
-  if (payload.notes && payload.notes.trim()) update.notes = payload.notes.trim();
-  // visits carries a single cover photo; the full set lives in location_photos.
-  if (photoUrls.length) update.photo_url = photoUrls[0];
-  return update;
-}
-
-/**
- * Persist the technician's notes and photos WITHOUT touching visit status.
- * Completing is a separate, explicit action (completeVisit).
- */
-export async function saveVisitProgress(payload: VisitWorkPayload): Promise<VisitWorkResult> {
-  const photoUrls = await uploadVisitPhotos(payload);
-  const update = buildVisitWorkUpdate(payload, photoUrls);
-  if (!Object.keys(update).length) return { photoUrls, visit: null };
 
   const { data, error } = await supabase
     .from("visits")
-    .update(update)
-    .eq("id", payload.visitId)
+    .update({
+      status: "completed" as const,
+      completed_at: new Date().toISOString(),
+      photo_url: photoUrl || undefined,
+      notes: notes || undefined,
+    })
+    .eq("id", visitId)
     .select()
     .single();
 
-  if (error) { console.error(error); throw new Error(error.message || "Could not save notes"); }
-  return { photoUrls, visit: data };
-}
-
-// Complete a visit (uploads every photo + persists notes, then marks it done)
-export async function completeVisit(payload: VisitWorkPayload): Promise<VisitWorkResult> {
-  const photoUrls = await uploadVisitPhotos(payload);
-  const update = {
-    ...buildVisitWorkUpdate(payload, photoUrls),
-    status: "completed" as const,
-    completed_at: new Date().toISOString(),
-  };
-
-  const { data, error } = await supabase
-    .from("visits")
-    .update(update)
-    .eq("id", payload.visitId)
-    .select()
-    .single();
-
-  if (error) { console.error(error); throw new Error(error.message || "Could not complete the visit"); }
-  return { photoUrls, visit: data };
+  if (error) { console.error(error); return null; }
+  return data;
 }
 
 // Fetch visit history for a location
@@ -223,7 +229,7 @@ export async function fetchLocationVisits(locationId: string) {
   const { data, error } = await supabase
     .from("visits")
     .select("*")
-    .eq("property_id", locationId)
+    .eq("location_id", locationId)
     .order("scheduled_date", { ascending: false })
     .limit(20);
 

@@ -30,3 +30,26 @@ project_id = "nehptsmfefgekpbjflqg"
 
   [functions.client-portal]
     verify_jwt = false
+
+  # --- Security pins (audit 2026-08-22) ---
+  # Cron/automation wrappers: gateway must reject anonymous callers; the
+  # in-code guards are secondary defense.
+  [functions.missed-visit-alerts]
+    verify_jwt = true
+
+  [functions.auto-send-visit-reports]
+    verify_jwt = true
+
+  [functions.materialize-visits]
+    verify_jwt = true
+
+  [functions.process-automations]
+    verify_jwt = true
+
+  [functions.generate-recurring-invoices]
+    verify_jwt = true
+
+  # Trigger-invoked via pg_net with x-trigger-secret auth; must stay open at
+  # the gateway or the booking-conversion trigger silently breaks.
+  [functions.ga-book-appointment]
+    verify_jwt = false

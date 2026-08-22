@@ -2,6 +2,7 @@ import { useState, useMemo } from "react";
 import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
 import { ScrollSentinel } from "@/components/ScrollSentinel";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { useAuth } from "@/hooks/useAuth";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -19,7 +20,6 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import MobileHeader from "@/components/MobileHeader";
 import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
-import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { Navigate } from "react-router-dom";
 import { format, subDays, startOfWeek, startOfMonth, startOfYear, subMonths, subYears } from "date-fns";
 
@@ -72,20 +72,16 @@ export default function Quotes() {
   const [salespersonFilter, setSalespersonFilter] = useState("all");
   const [salespersonOpen, setSalespersonOpen] = useState(false);
   const [salespersonSearch, setSalespersonSearch] = useState("");
-  const {
-    data: quotes = [],
-    isLoading,
-    isError: quotesFailed,
-    error: quotesError,
-    refetch: refetchQuotes,
-  } = useQuery({
+  const { data: quotes = [], isLoading } = useQuery({
     queryKey: ["quotes"],
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from("quotes")
-        .select("*, customers(name, email), locations(name, address, city, state, zip)")
-        .order("created_at", { ascending: false });
-      if (error) throw error;
+      const data = await paginateAll<any>((from, to) =>
+        supabase
+          .from("quotes")
+          .select("*, customers(name, email), locations(name, address, city, state, zip)")
+          .order("created_at", { ascending: false })
+          .range(from, to)
+      );
       return data as any[];
     },
     enabled: canAccess,
@@ -177,13 +173,6 @@ export default function Quotes() {
 
   const { visibleItems: visibleQuotes, hasMore: quotesHasMore, sentinelRef: quotesSentinel } = useInfiniteScroll(filtered);
 
-  // Distinguishes "your filters hid everything" from "no quotes have been written yet".
-  const hasQuoteFilters =
-    search.trim() !== "" ||
-    statusFilter !== "all" ||
-    salespersonFilter !== "all" ||
-    dateRange !== "all";
-
   if (!canAccess) return <Navigate to="/" replace />;
 
   const handleSort = (key: SortKey) => {
@@ -255,7 +244,7 @@ export default function Quotes() {
     <div className="min-h-screen bg-background pb-20">
       <MobileHeader title="Quotes" />
 
-      <div className="p-4 md:p-6 space-y-6 max-w-[1400px] mx-auto">
+      <div className="p-4 md:p-6 space-y-6 w-full">
         {/* Header */}
         <PageHeader
           title="Quotes"
@@ -263,7 +252,7 @@ export default function Quotes() {
           className="hidden md:flex mb-0"
           actions={
             canCreateQuote ? (
-              <Button onClick={() => navigate("/quotes/new")} variant="hero" className="gap-2">
+              <Button onClick={() => navigate("/quotes/new")} className="gap-2">
                 <Plus className="h-4 w-4" /> New Quote
               </Button>
             ) : null
@@ -323,17 +312,17 @@ export default function Quotes() {
         {/* All quotes heading + filters */}
         <GradientPanelHeader className="rounded-xl shadow-md space-y-3">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            <h2 className="text-lg font-extrabold text-primary-foreground tracking-tight">
-              All quotes <span className="text-primary-foreground/70 font-normal text-sm">({filtered.length} results)</span>
+            <h2 className="text-lg font-extrabold text-heading tracking-normal">
+              All quotes <span className="text-muted-foreground font-normal text-sm">({filtered.length} results)</span>
             </h2>
             <div className="relative max-w-xs w-full">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-primary-foreground/60" />
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
               <input
                 type="text"
                 placeholder="Search quotes..."
                 value={search}
                 onChange={e => setSearch(e.target.value)}
-                className="w-full rounded-lg border border-primary-foreground/20 bg-primary-foreground/10 py-2 pl-9 pr-3 text-sm text-primary-foreground placeholder:text-primary-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary-foreground/40"
+                className="w-full rounded-lg border border-border bg-card py-2 pl-9 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring/40"
               />
             </div>
           </div>
@@ -344,8 +333,8 @@ export default function Quotes() {
                 <button
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-full border transition-colors ${
                     statusFilter !== "all"
-                      ? "bg-primary-foreground text-primary border-primary-foreground"
-                      : "bg-primary-foreground/10 text-primary-foreground border-primary-foreground/20 hover:bg-primary-foreground/20"
+                      ? "bg-heading text-white border-heading"
+                      : "bg-card text-foreground border-input hover:bg-muted"
                   }`}
                 >
                   Status | {currentStatusLabel}
@@ -392,8 +381,8 @@ export default function Quotes() {
                 <button
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-full border transition-colors ${
                     dateRange !== "all"
-                      ? "bg-primary-foreground text-primary border-primary-foreground"
-                      : "bg-primary-foreground/10 text-primary-foreground border-primary-foreground/20 hover:bg-primary-foreground/20"
+                      ? "bg-heading text-white border-heading"
+                      : "bg-card text-foreground border-input hover:bg-muted"
                   }`}
                 >
                   <Calendar className="h-3 w-3" />
@@ -454,8 +443,8 @@ export default function Quotes() {
                 <button
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-full border transition-colors ${
                     salespersonFilter !== "all"
-                      ? "bg-primary-foreground text-primary border-primary-foreground"
-                      : "bg-primary-foreground/10 text-primary-foreground border-primary-foreground/20 hover:bg-primary-foreground/20"
+                      ? "bg-heading text-white border-heading"
+                      : "bg-card text-foreground border-input hover:bg-muted"
                   }`}
                 >
                   Salesperson | {salespersonFilter === "all" ? "All" : (profileMap[salespersonFilter] || "Unknown")}
@@ -528,28 +517,13 @@ export default function Quotes() {
           <div className="flex justify-center py-20">
             <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
           </div>
-        ) : quotesFailed ? (
-          <QueryErrorState
-            title="Couldn't load quotes"
-            error={quotesError}
-            onRetry={refetchQuotes}
-          />
         ) : filtered.length === 0 ? (
           <div className="text-center py-20">
             <FileText className="h-12 w-12 mx-auto text-muted-foreground/30 mb-3" />
-            <p className="text-sm font-medium text-foreground">
-              {hasQuoteFilters ? "No quotes match your filters" : "No quotes yet"}
-            </p>
-            <p className="text-xs text-muted-foreground mt-1">
-              {hasQuoteFilters
-                ? "Try a different status, salesperson, date range, or search term."
-                : "Write your first quote to start the estimate pipeline."}
-            </p>
-            {!hasQuoteFilters && canCreateQuote && (
-              <Button onClick={() => navigate("/quotes/new")} className="mt-4 gap-2">
-                <Plus className="h-4 w-4" /> Create your first quote
-              </Button>
-            )}
+            <p className="text-muted-foreground">No quotes found</p>
+            <Button onClick={() => navigate("/quotes/new")} className="mt-4 gap-2 md:hidden">
+              <Plus className="h-4 w-4" /> Create your first quote
+            </Button>
           </div>
         ) : (
           <>
@@ -667,14 +641,6 @@ export default function Quotes() {
         )}
       </div>
 
-      {/* Gold FAB */}
-      <button
-        onClick={() => navigate("/quotes/new")}
-        className="md:hidden fixed bottom-[calc(4rem+env(safe-area-inset-bottom)+0.75rem)] right-4 z-50 h-14 w-14 rounded-full bg-amber-400 text-white shadow-lg flex items-center justify-center active:scale-95 transition-transform"
-        aria-label="New Quote"
-      >
-        <Plus className="h-6 w-6" />
-      </button>
     </div>
   );
 }

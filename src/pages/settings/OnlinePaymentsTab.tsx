@@ -31,6 +31,7 @@ import AdminImportExport from "@/components/admin/AdminImportExport";
 import AdminDuplicateCustomers from "@/components/admin/AdminDuplicateCustomers";
 import PhotoCompressionBackfill from "@/components/admin/PhotoCompressionBackfill";
 import LocationCoordsBackfill from "@/components/admin/LocationCoordsBackfill";
+import AdminAutomations from "@/components/admin/AdminAutomations";
 import AdminAuditLog from "@/components/admin/AdminAuditLog";
 import AdminEmailLog from "@/components/admin/AdminEmailLog";
 import MobileHeader from "@/components/MobileHeader";
@@ -61,6 +62,7 @@ Thank you!`;
     },
     staleTime: 1000 * 60 * 30,
   });
+
 
   const [template, setTemplate] = useState("");
   const [saving, setSaving] = useState(false);
@@ -125,10 +127,58 @@ function OnlinePaymentsContent() {
   const [paymentNotificationEmail, setPaymentNotificationEmail] = useState("");
   const [sendReceipts, setSendReceipts] = useState(true);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
+  // Load failure guard: never save defaults over settings we couldn't read.
+  const [settingsLoadError, setSettingsLoadError] = useState<string | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [stripeConnected, setStripeConnected] = useState<boolean | null>(null);
   const [stripeInfo, setStripeInfo] = useState<{ key_type?: string; mode?: string; warning?: string } | null>(null);
   const [checkingStripe, setCheckingStripe] = useState(true);
+
+  // Live payout/receivable totals for the summary cards. Previously these were
+  // hardcoded "$0.00" rendered as if they were real figures.
+  const { data: payoutTotals } = useQuery({
+    queryKey: ["online-payments-totals"],
+    enabled: stripeConnected === true,
+    queryFn: async () => {
+      const monthStart = new Date();
+      monthStart.setDate(1);
+      monthStart.setHours(0, 0, 0, 0);
+      const createdGte = Math.floor(monthStart.getTime() / 1000);
+
+      const { data: payoutData, error: payoutErr } = await supabase.functions.invoke("manage-invoices", {
+        body: { action: "list_payouts", limit: 100, created_gte: createdGte },
+      });
+      if (payoutErr || payoutData?.error) throw new Error(payoutData?.error || payoutErr?.message || "Stripe error");
+
+      const payouts: any[] = payoutData?.payouts || [];
+      const deposited = payouts.filter((p) => p.status === "paid").reduce((s, p) => s + (p.amount || 0), 0);
+      const depositedThisMonth = payouts
+        .filter((p) => p.status === "paid" && p.created >= createdGte)
+        .reduce((s, p) => s + (p.amount || 0), 0);
+      const upcomingList = payouts.filter((p) => ["pending", "in_transit"].includes(p.status));
+      const upcoming = upcomingList.reduce((s, p) => s + (p.amount || 0), 0);
+
+      // Receivables come from our invoices table — outstanding balances only.
+      const { data: invs, error: invErr } = await supabase
+        .from("invoices")
+        .select("amount_due, amount_paid")
+        .in("status", ["sent", "open", "partial"]);
+      if (invErr) throw invErr;
+      const receivablesCents = (invs || []).reduce((s, i: any) => s + Math.max(0, (i.amount_due || 0) - (i.amount_paid || 0)), 0);
+
+      return {
+        deposited,
+        depositedThisMonth,
+        upcoming,
+        upcomingCount: upcomingList.length,
+        receivables: receivablesCents,
+        receivableCount: (invs || []).length,
+      };
+    },
+  });
+
+  const formatCents = (c: number | undefined) =>
+    c === undefined ? "…" : `$${(Math.abs(c) / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
 
   const runStripeCheck = async () => {
     setCheckingStripe(true);
@@ -158,11 +208,14 @@ function OnlinePaymentsContent() {
   // Load persisted online-payments settings
   useEffect(() => {
     (async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("company_settings")
         .select("default_payment_option, accept_online_invoice_payments, accept_online_quote_deposits, allow_deposits, default_deposit_type, default_deposit_value, payment_notification_email, send_payment_receipts")
         .eq("id", 1)
         .maybeSingle();
+      // On load failure keep Save disabled: a failed read followed by save
+      // would overwrite the real payment settings with the defaults below.
+      if (error) setSettingsLoadError(error.message);
       if (data) {
         setDefaultPaymentOption((data.default_payment_option as any) || "both");
         setAcceptInvoicePayments(data.accept_online_invoice_payments ?? true);
@@ -280,8 +333,8 @@ function OnlinePaymentsContent() {
         <Card className="border-border">
           <CardContent className="pt-5">
             <p className="text-xs text-muted-foreground">Deposited payouts</p>
-            <p className="text-2xl font-bold text-foreground mt-1">$0.00</p>
-            <p className="text-xs text-muted-foreground mt-1">This month: $0.00</p>
+            <p className="text-2xl font-bold text-foreground mt-1">{formatCents(payoutTotals?.deposited)}</p>
+            <p className="text-xs text-muted-foreground mt-1">This month: {formatCents(payoutTotals?.depositedThisMonth)}</p>
             <Button
               variant="default"
               size="sm"
@@ -303,14 +356,15 @@ function OnlinePaymentsContent() {
         <Card className="border-border">
           <CardContent className="pt-5">
             <p className="text-xs text-muted-foreground">Upcoming payouts</p>
-            <p className="text-2xl font-bold text-foreground mt-1">$0.00</p>
+            <p className="text-2xl font-bold text-foreground mt-1">{formatCents(payoutTotals?.upcoming)}</p>
+            <p className="text-xs text-muted-foreground mt-1">{payoutTotals?.upcomingCount ?? 0} payout{payoutTotals?.upcomingCount === 1 ? "" : "s"} on the way</p>
           </CardContent>
         </Card>
         <Card className="border-border">
           <CardContent className="pt-5">
             <p className="text-xs text-muted-foreground">Receivables</p>
-            <p className="text-2xl font-bold text-foreground mt-1">$0.00</p>
-            <p className="text-xs text-muted-foreground mt-1">Outstanding or due invoices</p>
+            <p className="text-2xl font-bold text-foreground mt-1">{formatCents(payoutTotals?.receivables)}</p>
+            <p className="text-xs text-muted-foreground mt-1">{payoutTotals?.receivableCount ?? 0} outstanding invoice{payoutTotals?.receivableCount === 1 ? "" : "s"}</p>
           </CardContent>
         </Card>
       </div>
@@ -478,7 +532,12 @@ function OnlinePaymentsContent() {
       <SubscriptionEmailTemplateCard />
 
       <div className="sticky bottom-0 -mx-4 -mb-4 flex justify-end gap-2 border-t border-border bg-background px-4 py-3">
-        <Button onClick={savePaymentSettings} disabled={savingSettings || !settingsLoaded}>
+        {settingsLoadError && (
+          <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+            Couldn't load your current payment settings ({settingsLoadError}). Saving is disabled so your real settings aren't overwritten with defaults — reload the page to retry.
+          </div>
+        )}
+        <Button onClick={savePaymentSettings} disabled={savingSettings || !settingsLoaded || !!settingsLoadError}>
           {savingSettings ? "Saving..." : "Save payment settings"}
         </Button>
       </div>
@@ -490,7 +549,7 @@ function OnlinePaymentsContent() {
           <CardDescription className="text-xs">Get paid in person with a Card Reader. Swipe for fees, Tap or Chip transaction. Same low rate at 2.9% + $0.30.</CardDescription>
         </CardHeader>
         <CardContent>
-          <Button variant="outline" size="sm">Buy Card Reader</Button>
+          <Button variant="outline" size="sm" onClick={() => window.open("https://shop.stripe.com/products/stripe-reader", "_blank", "noopener")}>Buy Card Reader</Button>
         </CardContent>
       </Card>
     </div>

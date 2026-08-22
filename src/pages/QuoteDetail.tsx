@@ -1,5 +1,7 @@
+import { RecordProvenance } from "@/components/RecordProvenance";
 import { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { logActivity } from "@/lib/activity-log";
+import { productPrice } from "@/hooks/use-products-services";
 import { supabase } from "@/integrations/supabase/client";
 import { compressImage } from "@/lib/image-compress";
 import { fetchRouteTechs } from "@/lib/route-techs";
@@ -22,6 +24,8 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
+import { MoneyInput } from "@/components/ui/money-input";
+import { toCents, toDollars, toNumber } from "@/lib/money";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger, DropdownMenuLabel } from "@/components/ui/dropdown-menu";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
@@ -35,6 +39,7 @@ import { Label } from "@/components/ui/label";
 import ProductServicePicker from "@/components/ProductServicePicker";
 import MobileHeader from "@/components/MobileHeader";
 import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
+import { parseDateOnly } from "@/lib/date-only";
 
 const statusConfig: Record<string, { label: string; color: string }> = {
   draft: { label: "Draft", color: "bg-muted text-muted-foreground border-border" },
@@ -145,20 +150,28 @@ export default function QuoteDetail() {
     staleTime: 1000 * 60 * 5,
   });
 
+  const { data: companySettings } = useQuery({
+    queryKey: ["company-settings"],
+    queryFn: async () => {
+      const { data } = await supabase.from("company_settings").select("company_name, email").limit(1).single();
+      return data;
+    },
+    staleTime: 1000 * 60 * 5,
+  });
+
   // Query deposit payments (invoices) linked to this quote
   const { data: depositPayments = [] } = useQuery({
     queryKey: ["quote-deposit-payments", id],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("invoices")
-        .select("id, invoice_number, amount_paid, status, paid_at, description")
-        .eq("customer_id", quote?.customer_id)
-        .ilike("description", `%Deposit for Quote%${id?.slice(0, 8).toUpperCase()}%`)
+        .select("id, invoice_number, amount_paid, status, paid_at, notes, description")
+        .eq("quote_id", id!)
         .order("created_at", { ascending: false });
       if (error) throw error;
       return data || [];
     },
-    enabled: !!id && !!quote?.customer_id,
+    enabled: !!id,
   });
 
   const totalDepositPaidCents = depositPayments.reduce((sum, inv) => sum + (inv.amount_paid || 0), 0);
@@ -356,6 +369,7 @@ export default function QuoteDetail() {
         name,
         description: description || null,
         unit_cost: unitCost,
+        unit_price: unitCost,
         type: "service",
       });
       if (error) throw error;
@@ -377,7 +391,7 @@ export default function QuoteDetail() {
         title: quote.subject || `Job from Quote`,
         description: `Converted from quote. ${quote.notes || ""}`,
         customer_id: quote.customer_id,
-        property_id: quote.property_id,
+        location_id: quote.location_id,
         quote_id: quote.id,
         job_type: "service_call" as any,
         status: "pending" as any,
@@ -408,7 +422,7 @@ export default function QuoteDetail() {
       const { data: newQuote, error: qErr } = await supabase.from("quotes").insert({
         subject: `${quote.subject || "Quote"} (Copy)`,
         customer_id: quote.customer_id,
-        property_id: quote.property_id,
+        location_id: quote.location_id,
         notes: quote.notes,
         contract_text: quote.contract_text,
         internal_notes: quote.internal_notes,
@@ -612,7 +626,7 @@ export default function QuoteDetail() {
               <Button
                 size="sm"
                 className="gap-1.5 h-9 px-4 text-sm font-semibold bg-primary text-primary-foreground"
-                onClick={() => setEmailDialogOpen(true)}
+                onClick={() => setSmsDialogOpen(true)}
                 disabled={acting}
               >
                 <Send className="h-4 w-4" /> Send Quote
@@ -620,7 +634,7 @@ export default function QuoteDetail() {
             ) : quote.status === "approved" ? (
               <Button
                 size="sm"
-                className="gap-1.5 h-9 px-3 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+                className="gap-1.5 h-9 px-3 text-xs bg-primary hover:bg-primary-hover text-white"
                 onClick={handleConvertToJob}
                 disabled={acting || quote.status === "converted"}
               >
@@ -631,7 +645,7 @@ export default function QuoteDetail() {
                 size="sm"
                 variant="outline"
                 className="gap-1.5 h-9 px-3 text-xs"
-                onClick={() => setEmailDialogOpen(true)}
+                onClick={() => setSmsDialogOpen(true)}
               >
                 <Send className="h-3.5 w-3.5" /> Send
               </Button>
@@ -697,7 +711,7 @@ export default function QuoteDetail() {
                 )}
               </DropdownMenuContent>
             </DropdownMenu>
-            <Button size="sm" className="gap-1 h-8 px-2.5 text-xs bg-emerald-600 hover:bg-emerald-700 text-white"
+            <Button size="sm" className="gap-1 h-8 px-2.5 text-xs bg-primary hover:bg-primary-hover text-white"
               onClick={() => navigate(`/quotes/${id}/collect-deposit`)}>
               <CreditCard className="h-3.5 w-3.5" /> Collect D.
             </Button>
@@ -705,7 +719,7 @@ export default function QuoteDetail() {
         </div>
       </div>
 
-      <div className="max-w-6xl mx-auto px-4 md:px-6 py-6 grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-6">
+      <div className="w-full px-4 md:px-6 py-6 grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-6">
         {/* Main content */}
         <div className="space-y-6" ref={printRef}>
 
@@ -861,7 +875,7 @@ export default function QuoteDetail() {
                   {quote.valid_until && (
                     <div className="flex justify-between">
                       <span className="text-muted-foreground">Valid Until</span>
-                      <span>{format(new Date(quote.valid_until), "MMM dd, yyyy")}</span>
+                      <span>{format(parseDateOnly(quote.valid_until), "MMM dd, yyyy")}</span>
                     </div>
                   )}
                 </div>
@@ -909,7 +923,7 @@ export default function QuoteDetail() {
                           name: product.name,
                           description: product.description || "",
                           quantity: 1,
-                          unit_amount: Number(product.unit_cost) || 0,
+                          unit_amount: productPrice(product),
                           optional: false,
                           image_url: null,
                           image_file: null,
@@ -926,7 +940,7 @@ export default function QuoteDetail() {
                   <Separator />
                   <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-6">
                     <div className="text-sm text-muted-foreground flex items-center gap-2">
-                      <Eye className="h-4 w-4" /> Client view <button className="text-primary underline text-xs font-medium">Change</button>
+                      <Eye className="h-4 w-4" /> Client view <button type="button" onClick={() => setClientPreviewOpen(true)} className="text-primary underline text-xs font-medium">Change</button>
                     </div>
                     <div className="w-full md:w-80 space-y-3">
                       <div className="flex justify-between text-sm">
@@ -937,9 +951,12 @@ export default function QuoteDetail() {
                       <div className="flex justify-between text-sm items-center">
                         <span className="text-muted-foreground">Discount</span>
                         {editShowDiscount ? (
-                          <div className="relative w-28">
-                            <span className="absolute left-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">$</span>
-                            <Input type="number" min={0} step="0.01" value={editDiscount || ""} onChange={e => setEditDiscount(parseFloat(e.target.value) || 0)} className="h-8 text-xs text-right pl-5" />
+                          <div className="w-28">
+                            <MoneyInput
+                              valueCents={toCents(editDiscount)}
+                              onChangeCents={c => setEditDiscount(toDollars(c))}
+                              className="h-8 text-xs text-right"
+                            />
                           </div>
                         ) : (
                           <button onClick={() => setEditShowDiscount(true)} className="text-primary underline text-xs font-medium">Add Discount</button>
@@ -950,7 +967,7 @@ export default function QuoteDetail() {
                         <span className="text-muted-foreground">Tax</span>
                         {editShowTax ? (
                           <div className="relative w-20">
-                            <Input type="number" min={0} max={100} step="0.5" value={editTaxRate || ""} onChange={e => setEditTaxRate(parseFloat(e.target.value) || 0)} className="h-8 text-xs text-right" />
+                            <Input type="number" min={0} max={100} step="0.5" value={editTaxRate || ""} onChange={e => setEditTaxRate(toNumber(e.target.value, 0))} className="h-8 text-xs text-right" />
                             <span className="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">%</span>
                           </div>
                         ) : (
@@ -1228,8 +1245,8 @@ export default function QuoteDetail() {
                         {inv.paid_at && (
                           <p className="text-xs text-muted-foreground">{format(new Date(inv.paid_at), "MMM d, yyyy")}</p>
                         )}
-                        {inv.description && (
-                          <p className="text-xs text-muted-foreground">{inv.description}</p>
+                        {inv.notes && (
+                          <p className="text-xs text-muted-foreground">{inv.notes}</p>
                         )}
                       </div>
                       <Badge variant="secondary" className="bg-emerald-100 text-emerald-800 text-xs">
@@ -1288,6 +1305,7 @@ export default function QuoteDetail() {
                 {quote.approved_at && <p className="text-emerald-600">Approved: {format(new Date(quote.approved_at), "MMM d, yyyy h:mm a")}</p>}
                 {quote.converted_at && <p className="text-primary">Converted: {format(new Date(quote.converted_at), "MMM d, yyyy h:mm a")}</p>}
                 {quote.rejected_at && <p className="text-destructive">Rejected: {format(new Date(quote.rejected_at), "MMM d, yyyy h:mm a")}</p>}
+                <RecordProvenance record={quote as any} createdLabel="Created" />
               </div>
             </CardContent>
           </Card>
@@ -1308,19 +1326,42 @@ export default function QuoteDetail() {
         customerName={quote.customers?.name || "Customer"}
         customerPhone={quote.customers?.phone || null}
         quoteNumber={quoteNumber}
+        quoteId={quote.id}
+        companyName={companySettings?.company_name || "Florida's Best Pools"}
+        onSent={async () => {
+          if (quote?.status === "draft" || quote?.status === "changes_requested") {
+            await updateStatus("sent", { sent_at: new Date().toISOString() });
+          }
+        }}
       />
 
       <QuoteEmailDialog
         open={emailDialogOpen}
         onOpenChange={setEmailDialogOpen}
+        onSend={async ({ subject, message, sendCopy }) => {
+          const { data, error } = await supabase.functions.invoke("send-quote-email", {
+            body: {
+              quote_id: id,
+              subject,
+              message,
+              send_copy: sendCopy,
+              origin: window.location.origin,
+            },
+          });
+          if (error || (data as any)?.error) {
+            const msg = (data as any)?.error || error?.message || "Could not send email";
+            toast({ title: "Email not sent", description: msg, variant: "destructive" });
+            throw new Error(msg);
+          }
+          toast({ title: `Quote emailed to ${(data as any)?.recipient || "client"}` });
+          queryClient.invalidateQueries({ queryKey: ["quote", id] });
+        }}
         customerName={quote.customers?.name || "Customer"}
         customerEmail={quote.customers?.email || null}
         quoteNumber={quoteNumber}
-        // Quote email has no server-side template, so the only honest action is
-        // recording that the user sent it themselves.
-        onMarkSent={async () => {
-          await updateStatus("sent", { sent_at: new Date().toISOString() });
-        }}
+        companyName={companySettings?.company_name || "Florida's Best Pools"}
+        companyEmail={companySettings?.email || "Info@floridasbestpools.com"}
+        totalFormatted={formatCents(quote.amount_total || 0)}
       />
 
       {/* Deposit Dialog */}
@@ -1356,16 +1397,24 @@ export default function QuoteDetail() {
                   $
                 </button>
               </div>
-              <Input
-                type="number"
-                min={0}
-                max={dialogDepositType === "percent" ? 100 : undefined}
-                step={dialogDepositType === "percent" ? 1 : 0.01}
-                value={dialogDepositValue || ""}
-                onChange={e => setDialogDepositValue(parseFloat(e.target.value) || 0)}
-                className="h-10 w-32 text-sm text-right"
-                placeholder={dialogDepositType === "percent" ? "0%" : "$0.00"}
-              />
+              {dialogDepositType === "percent" ? (
+                <Input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={dialogDepositValue || ""}
+                  onChange={e => setDialogDepositValue(toNumber(e.target.value, 0))}
+                  className="h-10 w-32 text-sm text-right"
+                  placeholder="0%"
+                />
+              ) : (
+                <MoneyInput
+                  valueCents={toCents(dialogDepositValue)}
+                  onChangeCents={c => setDialogDepositValue(toDollars(c))}
+                  className="h-10 w-32 text-sm text-right"
+                />
+              )}
             </div>
           </div>
           <DialogFooter className="flex items-center justify-between sm:justify-between">
@@ -1468,7 +1517,7 @@ function EditableLineItemRow({
                     e.preventDefault();
                     onUpdate("name", p.name);
                     onUpdate("description", p.description || "");
-                    onUpdate("unit_amount", Number(p.unit_cost) || 0);
+                    onUpdate("unit_amount", productPrice(p));
                     setNameOpen(false);
                   }}
                 >
@@ -1476,9 +1525,7 @@ function EditableLineItemRow({
                     <p className="text-sm font-medium text-foreground truncate">{p.name}</p>
                     {p.description && <p className="text-xs text-muted-foreground truncate">{p.description}</p>}
                   </div>
-                  {p.unit_cost != null && (
-                    <span className="text-xs font-medium text-foreground shrink-0">${Number(p.unit_cost).toFixed(2)}</span>
-                  )}
+                  <span className="text-xs font-medium text-foreground shrink-0">${productPrice(p).toFixed(2)}</span>
                 </button>
               ))}
               {item.name.trim() && !products.some((p: any) => p.name.toLowerCase() === item.name.trim().toLowerCase()) && (
@@ -1510,12 +1557,10 @@ function EditableLineItemRow({
         <div>
           <Label className="text-xs text-muted-foreground">Unit price</Label>
           <div className="relative mt-1">
-            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground">$</span>
-            <Input
-              type="number" min={0} step="0.01"
-              value={item.unit_amount || ""}
-              onChange={e => onUpdate("unit_amount", parseFloat(e.target.value) || 0)}
-              className="h-11 pl-7 text-right"
+            <MoneyInput
+              valueCents={toCents(item.unit_amount)}
+              onChangeCents={c => onUpdate("unit_amount", toDollars(c))}
+              className="h-11 text-right"
             />
           </div>
         </div>

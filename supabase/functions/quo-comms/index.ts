@@ -38,6 +38,27 @@ serve(async (req) => {
       });
     }
 
+    // Role gate: only office staff and up may use the company's phone line.
+    // Previously ANY authenticated user (e.g. a technician login) could send
+    // SMS as the business and read any customer's call/message transcripts.
+    const admin = createClient(
+      Deno.env.get("SUPABASE_URL")!,
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+    );
+    const { data: roles } = await admin
+      .from("user_roles")
+      .select("role")
+      .eq("user_id", user.id);
+    const allowedRole = (roles || []).some((r: any) =>
+      ["admin", "manager", "office"].includes(r.role)
+    );
+    if (!allowedRole) {
+      return new Response(JSON.stringify({ error: "Not authorized" }), {
+        status: 403,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
     const quoApiKey = Deno.env.get("QUO_API_KEY");
     if (!quoApiKey) {
       return new Response(JSON.stringify({ error: "QUO_API_KEY not configured" }), {

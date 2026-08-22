@@ -21,34 +21,11 @@ function buildAddress(l: Loc): string {
     .join(", ");
 }
 
-// This function only ever geocodes server-side, so it needs the unrestricted/IP-restricted
-// GOOGLE_API_KEY. GOOGLE_MAPS_API_KEY is HTTP-referrer-restricted for the browser JS SDK and
-// makes the geocoding web service answer REQUEST_DENIED; it is kept only as a fallback so the
-// function keeps working until the new secret is added.
-function getServerKey(): string | undefined {
-  const serverKey = Deno.env.get("GOOGLE_API_KEY");
-  if (serverKey) return serverKey;
-  const fallback = Deno.env.get("GOOGLE_MAPS_API_KEY");
-  if (fallback) {
-    console.warn(
-      "[backfill-location-coords] GOOGLE_API_KEY is not set; falling back to the browser key " +
-      "GOOGLE_MAPS_API_KEY. If that key is HTTP-referrer-restricted every geocode will fail with " +
-      "REQUEST_DENIED. Set the GOOGLE_API_KEY secret (unrestricted or IP-restricted).",
-    );
-  }
-  return fallback;
-}
-
 async function geocode(address: string, key: string): Promise<{ lat: number; lng: number } | null> {
   const params = new URLSearchParams({ address, key, components: "country:us" });
   const res = await fetch(`https://maps.googleapis.com/maps/api/geocode/json?${params}`);
-  if (!res.ok) throw new Error(`http_${res.status}`);
+  if (!res.ok) return null;
   const data = await res.json();
-  // Google answers HTTP 200 even for key problems, with the detail in `status`. Surfacing it
-  // keeps a misconfigured key from being reported as "address had no result".
-  if (data?.status && data.status !== "OK" && data.status !== "ZERO_RESULTS") {
-    throw new Error(data.error_message ? `${data.status}: ${data.error_message}` : String(data.status));
-  }
   const loc = data?.results?.[0]?.geometry?.location;
   if (!loc || typeof loc.lat !== "number" || typeof loc.lng !== "number") return null;
   return { lat: loc.lat, lng: loc.lng };
@@ -98,9 +75,9 @@ Deno.serve(async (req) => {
     });
   }
 
-  const key = getServerKey();
+  // Prefer the unrestricted server key; fall back to the legacy (browser-restricted) key.
+  const key = Deno.env.get("GOOGLE_API_KEY") || Deno.env.get("GOOGLE_MAPS_API_KEY");
   if (!key) {
-    console.error("[backfill-location-coords] No server-side Google key. Set the GOOGLE_API_KEY secret.");
     return new Response(JSON.stringify({ error: "Maps key not configured" }), {
       status: 500,
       headers: { ...corsHeaders, "Content-Type": "application/json" },

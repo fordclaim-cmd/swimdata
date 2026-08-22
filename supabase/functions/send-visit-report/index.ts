@@ -46,14 +46,38 @@ Deno.serve(async (req) => {
 
   // Auth: require a logged-in user
   const authHeader = req.headers.get('Authorization') || ''
-  const userClient = createClient(supabaseUrl, anonKey, {
-    global: { headers: { Authorization: authHeader } },
-  })
-  const {
-    data: { user },
-    error: userErr,
-  } = await userClient.auth.getUser()
-  if (userErr || !user) return json({ error: 'Unauthorized' }, 401)
+  const bearer = authHeader.replace(/^Bearer\s+/i, '').trim()
+  const isSystem = !!serviceKey && bearer === serviceKey
+  let userId: string | null = null
+  let bodyOwnsVisitOnly = false
+  if (!isSystem) {
+    const userClient = createClient(supabaseUrl, anonKey, {
+      global: { headers: { Authorization: authHeader } },
+    })
+    const {
+      data: { user },
+      error: userErr,
+    } = await userClient.auth.getUser()
+    if (userErr || !user) return json({ error: 'Unauthorized' }, 401)
+    userId = user.id
+
+    // Role gate: sending company-branded customer emails is an office action.
+    // Any-authenticated access turned this into a phishing relay (attacker-
+    // chosen recipient) and a cross-visit read via `preview`.
+    const adminEarly = createClient(supabaseUrl, serviceKey)
+    const { data: roles } = await adminEarly
+      .from('user_roles')
+      .select('role')
+      .eq('user_id', user.id)
+    const allowedRole = (roles || []).some((r: any) =>
+      ['admin', 'manager', 'office'].includes(r.role)
+    )
+    if (!allowedRole) {
+      // Techs may still send reports for their OWN visits; office+ may send
+      // for any visit. Enforced by the ownership pre-check below.
+      bodyOwnsVisitOnly = true
+    }
+  }
 
   let body: any
   try {
@@ -63,7 +87,15 @@ Deno.serve(async (req) => {
   }
   const visitId: string | undefined = body?.visit_id
   const overrideEmail: string | undefined = body?.recipient_email
+  const previewOnly: boolean = body?.preview === true
   if (!visitId) return json({ error: 'visit_id is required' }, 400)
+
+  // Caller-supplied recipient override is admin/manager-only — otherwise any
+  // staff token could point the branded report at an arbitrary address.
+  const overrideAllowed = isSystem || !bodyOwnsVisitOnly
+  if (overrideEmail && !overrideAllowed) {
+    delete body.recipient_email
+  }
 
   const admin = createClient(supabaseUrl, serviceKey)
 
@@ -71,18 +103,24 @@ Deno.serve(async (req) => {
   const { data: visit, error: vErr } = await admin
     .from('visits')
     .select(
-      'id, property_id, agent_id, scheduled_date, completed_at, notes, status'
+      'id, location_id, agent_id, scheduled_date, completed_at, notes, status'
     )
     .eq('id', visitId)
     .maybeSingle()
   if (vErr || !visit) return json({ error: 'Visit not found' }, 404)
+
+  // Ownership pre-check for non-privileged callers: a tech may only touch
+  // visits assigned to them (mirrors what RLS would allow them to see).
+  if (bodyOwnsVisitOnly && userId && visit.agent_id !== userId) {
+    return json({ error: 'Not authorized for this visit' }, 403)
+  }
 
   const { data: location } = await admin
     .from('locations')
     .select(
       'id, name, address, customer_id, send_visit_reports'
     )
-    .eq('id', visit.property_id)
+    .eq('id', visit.location_id)
     .maybeSingle()
   if (!location) return json({ error: 'Location not found' }, 404)
 
@@ -94,9 +132,21 @@ Deno.serve(async (req) => {
 
   const recipientEmail =
     overrideEmail?.trim() || customer?.email?.trim() || null
-  if (!recipientEmail) {
-    return json({ error: 'No recipient email available for this customer' }, 400)
+  const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/
+  if (!previewOnly) {
+    if (!recipientEmail) {
+      return json({ error: 'No recipient email available for this customer' }, 400)
+    }
+    if (!EMAIL_RE.test(recipientEmail)) {
+      return json(
+        {
+          error: `"${recipientEmail}" is not a valid email address. Fix the customer's email before sending reports.`,
+        },
+        400
+      )
+    }
   }
+
 
   // Settings
   const { data: settings } = await admin
@@ -123,7 +173,7 @@ Deno.serve(async (req) => {
   const { data: visitPhotos } = await admin
     .from('location_photos')
     .select('id, photo_url, created_at')
-    .eq('property_id', visit.property_id)
+    .eq('location_id', visit.location_id)
     .eq('visit_id', visit.id)
     .order('created_at', { ascending: false })
 
@@ -134,7 +184,7 @@ Deno.serve(async (req) => {
     const { data: dayPhotos } = await admin
       .from('location_photos')
       .select('id, photo_url, created_at')
-      .eq('property_id', visit.property_id)
+      .eq('location_id', visit.location_id)
       .gte('created_at', dayStart)
       .lte('created_at', dayEnd)
       .order('created_at', { ascending: false })
@@ -169,54 +219,172 @@ Deno.serve(async (req) => {
   }
 
   // Magic-link token for the public viewer page
-  const token = generateToken()
-  const { error: tokErr } = await admin
-    .from('visit_report_tokens')
-    .insert({ token, visit_id: visit.id })
-  if (tokErr) console.error('token insert error', tokErr)
+  const token = previewOnly ? '' : generateToken()
+  if (!previewOnly) {
+    const { error: tokErr } = await admin
+      .from('visit_report_tokens')
+      .insert({ token, visit_id: visit.id })
+    if (tokErr) console.error('token insert error', tokErr)
+  }
 
   const origin = req.headers.get('origin') || ''
   const viewAllUrl = origin
     ? `${origin}/r/visit/${token}`
-    : `${Deno.env.get("APP_BASE_URL") ?? ""}/r/visit/${token}`
+    : `https://swimdata-crm.vercel.app/r/visit/${token}`
 
   // Substitution helpers
   const customerName =
     customer?.business_name?.trim() || customer?.name?.trim() || 'there'
-  const { data: companySettings } = await admin
-    .from('company_settings')
-    .select('company_name')
-    .maybeSingle()
-  const companyName = companySettings?.company_name || 'Your pool service'
+  const customerFirstName =
+    (customer?.name?.trim()?.split(/\s+/)[0]) ||
+    customer?.business_name?.trim() ||
+    'there'
+  const companyName = "Florida's Best Pools"
   const visitDateStr = fmtDate(visit.completed_at || visit.scheduled_date)
+
+  // ---- Tense-aware wording (today vs. a past service day) ----
+  const TZ = 'America/New_York'
+  const ymd = (d: Date) =>
+    new Intl.DateTimeFormat('en-CA', {
+      timeZone: TZ,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(d)
+  const rawVisitDate = visit.completed_at || visit.scheduled_date
+  let visitYmd = ''
+  try {
+    visitYmd = rawVisitDate
+      ? String(rawVisitDate).length === 10
+        ? String(rawVisitDate)
+        : ymd(new Date(rawVisitDate))
+      : ''
+  } catch {
+    visitYmd = ''
+  }
+  const todayYmd = ymd(new Date())
+  const isToday = !!visitYmd && visitYmd === todayYmd
+  let visitDayName = ''
+  if (visitYmd) {
+    const [y, m, d] = visitYmd.split('-').map(Number)
+    visitDayName = new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-US', {
+      weekday: 'long',
+      timeZone: 'UTC',
+    })
+  }
+  // "today" | "on Tuesday, August 4, 2026"
+  const servicedWhen = isToday
+    ? 'today'
+    : `on ${visitDayName ? `${visitDayName}, ` : ''}${visitDateStr}`
+  const visitWhenLabel = isToday
+    ? "today's visit"
+    : `${visitDayName ? `${visitDayName}'s` : 'that'} visit`
+
+  // Recommendations for this pool
+  const { data: upgrades } = await admin
+    .from('recommended_upgrades')
+    .select('title, description')
+    .eq('location_id', location.id)
+    .order('created_at', { ascending: false })
+    .limit(5)
+  const recommendationsStr =
+    (upgrades || [])
+      .map((u) =>
+        `- ${u.title}${u.description ? ` — ${u.description}` : ''}`
+      )
+      .join('\n') || 'No recommendations at this time.'
+
+  // Next scheduled visit for this pool
+  const { data: nextVisit } = await admin
+    .from('visits')
+    .select('scheduled_date')
+    .eq('location_id', visit.location_id)
+    .gt('scheduled_date', visit.scheduled_date)
+    .in('status', ['scheduled', 'in_progress'])
+    .order('scheduled_date', { ascending: true })
+    .limit(1)
+    .maybeSingle()
+  const nextVisitStr = nextVisit?.scheduled_date
+    ? fmtDate(nextVisit.scheduled_date)
+    : 'To be scheduled'
+
+  const visitNotesStr = (visit.notes || '').trim() || 'No additional notes.'
 
   function fill(t: string | null | undefined): string {
     if (!t) return ''
     return t
       .replaceAll('{{customer_name}}', customerName)
+      .replaceAll('{{customer_first_name}}', customerFirstName)
       .replaceAll('{{company_name}}', companyName)
       .replaceAll('{{visit_date}}', visitDateStr)
+      .replaceAll('{{visit_day}}', visitDayName)
+      .replaceAll('{{serviced_when}}', servicedWhen)
       .replaceAll('{{technician_name}}', techName || 'our technician')
       .replaceAll('{{location_name}}', location.name || '')
+      .replaceAll('{{location_address}}', location.address || '')
+      .replaceAll('{{visit_notes}}', visitNotesStr)
+      .replaceAll('{{recommendations}}', recommendationsStr)
+      .replaceAll('{{next_visit_date}}', nextVisitStr)
   }
 
   const subject = fill(
     settings?.email_subject ||
       'Your pool service report from {{company_name}}'
   )
-  const intro = fill(settings?.intro_text || '')
+  const rawIntro = settings?.intro_text || ''
+  // Rewrite "today" phrasing when the report is sent for a past service day.
+  function retense(t: string): string {
+    if (isToday || !t) return t
+    return t
+      .replace(/\bserviced today\b/gi, `serviced ${servicedWhen}`)
+      .replace(/\bwas serviced\b(?! on)/gi, `was serviced ${servicedWhen}`)
+      .replace(/\bNotes from today\b/gi, `Notes from ${visitWhenLabel}`)
+      .replace(/\bfrom today's visit\b/gi, `from ${visitWhenLabel}`)
+      .replace(/\btoday's visit\b/gi, visitWhenLabel)
+      .replace(/\bfrom today\b/gi, `from ${visitWhenLabel}`)
+      .replace(/\btoday\b/g, servicedWhen)
+  }
+  const intro = retense(fill(rawIntro))
   const signOff = fill(settings?.sign_off || '')
-  const notes = (settings?.include_notes ?? true) ? visit.notes || '' : ''
+  // Only show a separate notes block when the intro template doesn't already
+  // embed the visit notes via {{visit_notes}}.
+  const notes =
+    (settings?.include_notes ?? true) && !rawIntro.includes('{{visit_notes}}')
+      ? visit.notes || ''
+      : ''
+
+  if (previewOnly) {
+    return json({
+      ok: true,
+      preview: {
+        subject,
+        intro_text: intro,
+        sign_off: signOff,
+        notes,
+        photo_urls: signedUrls,
+        photos_heading: isToday
+          ? "Photos from Today's Visit"
+          : `Photos from ${visitDayName ? `${visitDayName}, ` : ''}${visitDateStr}`,
+        recipient_email: recipientEmail,
+        customer_name: customerName,
+        technician_name: techName,
+        visit_date: visitDateStr,
+        location_name: location.name,
+        location_address: location.address,
+        company_name: companyName,
+      },
+    })
+  }
 
   // Insert audit record (queued)
   const { data: sendRow } = await admin
     .from('customer_report_sends')
     .insert({
       visit_id: visit.id,
-      property_id: location.id,
+      location_id: location.id,
       customer_id: customer?.id ?? null,
       recipient_email: recipientEmail,
-      sent_by: user.id,
+      sent_by: userId,
       status: 'queued',
       token,
     })
@@ -242,8 +410,10 @@ Deno.serve(async (req) => {
             intro_text: intro,
             sign_off: signOff,
             notes,
+            photos_heading: isToday
+              ? "Photos from Today's Visit"
+              : `Photos from ${visitDayName ? `${visitDayName}, ` : ''}${visitDateStr}`,
             photo_urls: signedUrls,
-            view_all_url: viewAllUrl,
           },
         },
       }

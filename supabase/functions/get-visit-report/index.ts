@@ -37,7 +37,7 @@ Deno.serve(async (req) => {
 
   const { data: visit } = await admin
     .from('visits')
-    .select('id, company_id, property_id, agent_id, scheduled_date, completed_at, notes, status, visit_type')
+    .select('id, location_id, agent_id, scheduled_date, completed_at, notes, status, visit_type')
     .eq('id', tok.visit_id)
     .maybeSingle()
   if (!visit) return json({ error: 'Visit not found' }, 404)
@@ -45,7 +45,7 @@ Deno.serve(async (req) => {
   const { data: location } = await admin
     .from('locations')
     .select('id, name, address, customer_id')
-    .eq('id', visit.property_id)
+    .eq('id', visit.location_id)
     .maybeSingle()
 
   const { data: customer } = location
@@ -70,7 +70,7 @@ Deno.serve(async (req) => {
   let { data: photos } = await admin
     .from('location_photos')
     .select('id, photo_url, caption, created_at')
-    .eq('property_id', visit.property_id)
+    .eq('location_id', visit.location_id)
     .eq('visit_id', visit.id)
     .order('created_at', { ascending: false })
 
@@ -81,7 +81,7 @@ Deno.serve(async (req) => {
       const r = await admin
         .from('location_photos')
         .select('id, photo_url, caption, created_at')
-        .eq('property_id', visit.property_id)
+        .eq('location_id', visit.location_id)
         .gte('created_at', dayStart)
         .lte('created_at', dayEnd)
         .order('created_at', { ascending: false })
@@ -118,15 +118,6 @@ Deno.serve(async (req) => {
     .select('*')
     .eq('visit_id', visit.id)
 
-  // This runs on the service-role client, which bypasses RLS — so the tenant has to be
-  // named explicitly. Without the filter a customer of one pool company could be shown
-  // another company's name and phone number on their own service report.
-  const { data: companySettings } = await admin
-    .from('company_settings')
-    .select('company_name, phone, email, website')
-    .eq('company_id', visit.company_id)
-    .maybeSingle()
-
   return json({
     visit: {
       id: visit.id,
@@ -144,9 +135,6 @@ Deno.serve(async (req) => {
     technician_name: techName,
     photos: signedPhotos.filter((p) => p.url),
     readings: readings || [],
-    company_name: companySettings?.company_name ?? '',
-    company_phone: companySettings?.phone ?? '',
-    company_email: companySettings?.email ?? '',
-    company_website: companySettings?.website ?? '',
+    company_name: "Florida's Best Pools",
   })
 })

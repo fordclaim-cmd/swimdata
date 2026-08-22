@@ -137,7 +137,12 @@ export default function DesktopTopBar() {
     .toUpperCase();
 
   return (
-    <div className="hidden md:flex items-center justify-end gap-3 h-12 px-6 bg-card/70 backdrop-blur-xl border-b border-border/40 sticky top-0 z-30">
+    <div className="hidden md:flex items-center justify-between gap-3 h-12 px-6 bg-card border-b border-border sticky top-0 z-30">
+      {/* Left: signed-in user name (Jobber pattern) */}
+      <div className="text-sm text-muted-foreground truncate">
+        {profile?.full_name || ""}
+      </div>
+      <div className="flex items-center gap-3">
       <div ref={containerRef} className="relative w-[320px]">
         <form onSubmit={handleSubmit}>
           <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground pointer-events-none" />
@@ -152,7 +157,7 @@ export default function DesktopTopBar() {
               setOpen(true);
             }}
             onFocus={() => setOpen(true)}
-            className="w-full rounded-xl border border-border/50 bg-muted/50 py-1.5 pl-9 pr-8 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:bg-background/90 focus-visible:ring-[3px] focus-visible:ring-ring/25 focus-visible:border-ring/50 transition-[background-color,box-shadow,border-color] duration-200"
+            className="w-full rounded-lg border border-input bg-card py-1.5 pl-9 pr-8 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:border-primary focus-visible:ring-[3px] focus-visible:ring-ring/20 transition-[border-color,box-shadow] duration-150"
           />
           {query && (
             <button
@@ -166,7 +171,7 @@ export default function DesktopTopBar() {
         </form>
 
         {showDropdown && (
-          <div className="absolute top-full right-0 mt-1 w-[380px] rounded-xl border border-border/50 bg-popover/85 backdrop-blur-xl shadow-[var(--elevation-3)] overflow-hidden z-50 animate-in fade-in-0 zoom-in-95 duration-200 ease-[cubic-bezier(0.32,0.72,0,1)]">
+          <div className="absolute top-full right-0 mt-1 w-[380px] rounded-lg border border-border bg-popover shadow-high overflow-hidden z-50 animate-in fade-in-0 zoom-in-95 duration-150 ease-out">
             {results.length > 0 ? (
               <div className="max-h-[400px] overflow-y-auto py-1 px-1">
                 {results.map((r) => (
@@ -233,7 +238,7 @@ export default function DesktopTopBar() {
           <DropdownMenuTrigger asChild>
             <button
               aria-label="Account menu"
-              className="h-9 w-9 rounded-full bg-primary text-primary-foreground text-xs font-bold flex items-center justify-center hover:opacity-90 transition-[transform,opacity] duration-150 active:scale-95 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30"
+              className="h-9 w-9 rounded-full bg-heading text-white text-xs font-bold flex items-center justify-center hover:opacity-90 transition-opacity duration-150 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30"
             >
               {initials}
             </button>
@@ -256,6 +261,7 @@ export default function DesktopTopBar() {
           </DropdownMenuContent>
         </DropdownMenu>
       ) : null}
+      </div>
     </div>
   );
 }

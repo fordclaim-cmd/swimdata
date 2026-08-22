@@ -25,10 +25,11 @@ export interface Permissions {
   /**
    * Explicit per-key check that reads from public.user_permissions.
    *
-   * PERMISSIVE default: if the current user has NO row for the given key,
-   * hasPermission returns true. Access only becomes false when an admin
-   * explicitly saves a row with granted=false. Admins/managers/owners
-   * bypass entirely and always receive true.
+   * FAIL-CLOSED: no `granted = true` row means denied, and the check also
+   * denies while the query is still loading or has errored. Admins and
+   * managers bypass entirely. This mirrors `public.has_permission()`, which
+   * enforces the same keys in RLS — the UI gate is a convenience, the
+   * database is the authority.
    */
   hasPermission: (key: PermissionKey) => boolean;
   /** True while the underlying user_permissions query is still loading. */
@@ -64,8 +65,8 @@ export function usePermissions(): Permissions {
   const hasPermission = (key: PermissionKey): boolean => {
     // Admins & managers always bypass permission checks.
     if (isAdmin || isManager) return true;
-    if (!permMap) return true; // permissive while loading / before first fetch
-    if (!(key in permMap)) return true; // PERMISSIVE default (see note above)
+    // Fail closed: unknown map (loading/error) or a missing row means denied.
+    if (!permMap) return false;
     return permMap[key] === true;
   };
 

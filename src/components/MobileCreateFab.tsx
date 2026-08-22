@@ -14,21 +14,14 @@ const hiddenRoutes = [
   "/auth",
   "/accept-invite",
   "/reset-password",
-  "/my-routes",
-  "/map",
-  // List pages that render their own page-specific FAB — avoid double FABs
-  "/requests",
-  "/quotes",
-  "/invoices",
-  "/jobs",
 ];
 
 const hiddenPrefixes = [
-  "/visit/",
   "/portal/",
+  "/partner/",
   "/public/",
-  "/routes/",
-  "/route/",
+  "/request/",
+  "/visit/",
 ];
 
 const items = [
@@ -45,14 +38,16 @@ export default function MobileCreateFab() {
   const [open, setOpen] = useState(false);
   const navigate = useNavigate();
   const location = useLocation();
-  const { isAdmin, isManager, isOffice, loading } = useAuth();
+  const { isAdmin, isManager, loading } = useAuth();
 
   if (loading) return null;
-  if (!(isAdmin || isManager || isOffice)) return null;
+  if (!(isAdmin || isManager)) return null;
+
 
   if (
     hiddenRoutes.some((r) => location.pathname === r || location.pathname.startsWith(r + "?")) ||
-    hiddenPrefixes.some((p) => location.pathname.startsWith(p))
+    hiddenPrefixes.some((p) => location.pathname.startsWith(p)) ||
+    /^\/requests\/(?!new)[^/]+/.test(location.pathname)
   ) {
     return null;
   }
@@ -89,11 +84,11 @@ export default function MobileCreateFab() {
           onClick={() => setOpen(!open)}
           aria-label="Create new"
           className={cn(
-            "h-14 w-14 rounded-full flex items-center justify-center shadow-lg transition-all duration-200",
-            open ? "bg-foreground rotate-45" : "bg-[hsl(200,40%,25%)]"
+            "h-14 w-14 rounded-full flex items-center justify-center shadow-base transition-all duration-200",
+            open ? "bg-heading rotate-45" : "bg-primary"
           )}
         >
-          <Plus className="h-7 w-7 text-white" />
+          <Plus className="h-7 w-7 text-white" strokeWidth={2.5} />
         </button>
       </div>
     </div>

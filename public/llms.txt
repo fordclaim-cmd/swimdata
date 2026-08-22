@@ -1,6 +1,6 @@
-# Swimdata
+# Florida's Best Pools — CRM
 
-> Swimdata is a CRM for pool service companies — routes, customers, invoicing, photos, and crew scheduling. The application is gated behind staff authentication; only the pages below are intended for public visitors.
+> Internal CRM for Florida's Best Pools, a pool service company. Most of the application is gated behind staff authentication; only the pages below are intended for public visitors.
 
 ## Pages
 

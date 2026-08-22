@@ -1,0 +1,1 @@
+UPDATE public.locations SET lat = 26.3563598, lng = -80.1072323 WHERE id = '27e3824a-82e1-4d0f-9078-f216db982def';

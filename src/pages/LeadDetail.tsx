@@ -1,5 +1,7 @@
+import { RecordProvenance } from "@/components/RecordProvenance";
 import { validateAddressParts, normalizeState } from "@/lib/address-validation";
-import { isDuplicateEmailError, DUPLICATE_EMAIL_MESSAGE } from "@/lib/duplicate-email";
+import { isDuplicateEmailError, DUPLICATE_EMAIL_MESSAGE, findCustomerByEmail } from "@/lib/duplicate-email";
+import { findCustomerByPhone, DUPLICATE_PHONE_MESSAGE } from "@/lib/duplicate-phone";
 import { useState, useEffect } from "react";
 import { formatZip, formatState } from "@/lib/address-utils";
 import { logActivity } from "@/lib/activity-log";
@@ -24,19 +26,29 @@ import MobileHeader from "@/components/MobileHeader";
 import AutopayLinkDialog from "@/components/AutopayLinkDialog";
 import DeleteConfirmDialog from "@/components/DeleteConfirmDialog";
 import { cn } from "@/lib/utils";
+import { useAuth } from "@/hooks/useAuth";
+import { archiveCustomers } from "@/lib/archive-customer";
+import { usePhoneHref } from "@/hooks/use-phone-href";
+import { PhoneLink } from "@/components/PhoneLink";
 
-const LEAD_SOURCES = ["Facebook", "Google", "Website", "Organic", "Phone Call", "Referral", "Webhook", "Zapier", "n8n", "Other"];
+
+
+import { LEAD_SOURCES } from "@/lib/lead-sources";
+import { SERVICE_REQUESTS } from "@/lib/service-requests";
+
 const PIPELINE_LABELS: Record<string, { label: string; color: string }> = {
   lead: { label: "Lead", color: "bg-blue-500" },
   contacted: { label: "Contacted", color: "bg-amber-500" },
   scheduled: { label: "Scheduled", color: "bg-purple-500" },
+  quote_sent: { label: "Quote Sent", color: "bg-cyan-500" },
+  job_created: { label: "Job Created", color: "bg-indigo-500" },
   invoice_sent: { label: "Invoice Sent", color: "bg-emerald-500" },
   closed: { label: "Closed", color: "bg-emerald-500" },
   archived: { label: "Archived", color: "bg-muted-foreground" },
 };
 
 // Forward-only pipeline order. Leads cannot move backward (e.g. scheduled → contacted).
-const PIPELINE_ORDER = ["lead", "contacted", "scheduled", "invoice_sent", "closed"] as const;
+const PIPELINE_ORDER = ["lead", "contacted", "scheduled", "quote_sent", "job_created", "invoice_sent", "closed"] as const;
 const pipelineRank = (s: string) => {
   const i = (PIPELINE_ORDER as readonly string[]).indexOf(s);
   return i === -1 ? -1 : i;
@@ -52,10 +64,12 @@ const FAB_ITEMS = [
   { label: "Client", icon: Users, color: "text-foreground", bg: "bg-primary/10", path: "/add" },
 ];
 
-export default function LeadDetail() {
-  const { id } = useParams<{ id: string }>();
+export default function LeadDetail({ leadId, embedded = false }: { leadId?: string; embedded?: boolean } = {}) {
+  const { id: routeId } = useParams<{ id: string }>();
+  const id = leadId ?? routeId;
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { isAdmin, isManager, user } = useAuth();
   const [convertOpen, setConvertOpen] = useState(false);
   const [converting, setConverting] = useState(false);
   const [deleteDialog, setDeleteDialog] = useState(false);
@@ -70,7 +84,7 @@ export default function LeadDetail() {
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState({
-    name: "", email: "", phone: "", notes: "", lead_source: "",
+    name: "", email: "", phone: "", notes: "", lead_source: "", service_requested: "",
     address: "", city: "", state: "", zip: "", lead_pipeline_status: "lead",
   });
 
@@ -88,6 +102,27 @@ export default function LeadDetail() {
     enabled: !!id,
   });
 
+  const phoneHref = usePhoneHref(lead?.phone);
+
+  // Last contacted (most recent call or text tied to this lead)
+
+  const { data: lastContactedAt } = useQuery({
+    queryKey: ["lead-last-contact", id],
+    queryFn: async () => {
+      const [calls, msgs] = await Promise.all([
+        supabase.from("comm_calls").select("created_at, completed_at").eq("customer_id", id!).order("created_at", { ascending: false }).limit(1),
+        supabase.from("comm_messages").select("created_at").eq("customer_id", id!).order("created_at", { ascending: false }).limit(1),
+      ]);
+      const times: number[] = [];
+      (calls.data || []).forEach((c: any) => times.push(new Date(c.completed_at || c.created_at).getTime()));
+      (msgs.data || []).forEach((m: any) => times.push(new Date(m.created_at).getTime()));
+      if (!times.length) return null;
+      return new Date(Math.max(...times)).toISOString();
+    },
+    enabled: !!id,
+    staleTime: 0,
+  });
+
   // Sync form state with lead data
   useEffect(() => {
     if (lead) {
@@ -97,6 +132,7 @@ export default function LeadDetail() {
         phone: lead.phone || "",
         notes: lead.notes || "",
         lead_source: (lead as any).lead_source || "",
+        service_requested: (lead as any).service_requested || "",
         address: (lead as any).address || "",
         city: (lead as any).city || "",
         state: (lead as any).state || "",
@@ -115,6 +151,7 @@ export default function LeadDetail() {
         phone: lead.phone || "",
         notes: lead.notes || "",
         lead_source: (lead as any).lead_source || "",
+        service_requested: (lead as any).service_requested || "",
         address: (lead as any).address || "",
         city: (lead as any).city || "",
         state: (lead as any).state || "",
@@ -138,6 +175,14 @@ export default function LeadDetail() {
     const addrError = validateAddressParts({ address: form.address, state: form.state, zip: form.zip });
     if (addrError) { toast.error(addrError); return; }
     setSaving(true);
+    if (form.email.trim()) {
+      const dupeEmail = await findCustomerByEmail(form.email, id!);
+      if (dupeEmail) { setSaving(false); toast.error(`${DUPLICATE_EMAIL_MESSAGE} (${dupeEmail.name})`); return; }
+    }
+    if (form.phone.trim()) {
+      const dupePhone = await findCustomerByPhone(form.phone, id!);
+      if (dupePhone) { setSaving(false); toast.error(`${DUPLICATE_PHONE_MESSAGE} (${dupePhone.name})`); return; }
+    }
     const { error } = await supabase
       .from("customers")
       .update({
@@ -146,6 +191,7 @@ export default function LeadDetail() {
         phone: form.phone.trim() || null,
         notes: form.notes.trim() || null,
         lead_source: form.lead_source || null,
+        service_requested: form.service_requested.trim() || null,
         address: form.address.trim() || null,
         city: form.city.trim() || null,
         state: normalizeState(form.state) || null,
@@ -168,11 +214,15 @@ export default function LeadDetail() {
   async function handleArchive() {
     if (!id) return;
     if (!confirm("Archive this lead? It will be removed from the pipeline.")) return;
-    const { error } = await supabase
-      .from("customers")
-      .update({ lead_pipeline_status: "archived", status: "archived" } as any)
-      .eq("id", id);
-    if (error) { toast.error("Failed to archive lead"); return; }
+    try {
+      // Use the shared archive flow so properties, routes, visits, work orders
+      // and jobs are cleaned up instead of being orphaned.
+      await archiveCustomers([id], "Other", "Archived from lead detail", user?.id);
+      await supabase.from("customers").update({ lead_pipeline_status: "archived" } as any).eq("id", id);
+    } catch (e: any) {
+      toast.error("Failed to archive lead", { description: e?.message });
+      return;
+    }
     toast.success("Lead archived");
     logActivity({ action: "archived", entityType: "customer", entityId: id, entityLabel: form.name || (lead as any)?.name || "Lead" });
     queryClient.invalidateQueries({ queryKey: ["lead-detail", id] });
@@ -233,18 +283,31 @@ export default function LeadDetail() {
     }
     let poolCreated = false;
     if (createProperty && (lead as any).address) {
+      // Don't create a duplicate property if one already exists at this address
+      const addr = String((lead as any).address).trim();
+      const { data: existing } = await supabase
+        .from("locations")
+        .select("id, address")
+        .eq("customer_id", id!);
+      const dupe = (existing || []).find((l: any) =>
+        (l.address || "").trim().toLowerCase() === addr.toLowerCase()
+      );
+      if (dupe || (existing && existing.length > 0)) {
+        poolCreated = true;
+      } else {
       const { error: locErr } = await supabase
         .from("locations")
         .insert({
           customer_id: id!,
           name: poolName.trim() || "Main Pool",
-          address: (lead as any).address,
+          address: addr,
           city: (lead as any).city || null,
           state: (lead as any).state || null,
           zip: (lead as any).zip || null,
         });
       if (locErr) toast.error("Client created but failed to create property");
       else poolCreated = true;
+      }
     }
     setConverting(false);
     toast.success("Lead converted to client!");
@@ -302,8 +365,9 @@ export default function LeadDetail() {
   const hasWebhookMeta = Object.values(webhookMeta).some(Boolean);
 
   return (
-    <div className="min-h-screen bg-background pb-24">
+    <div className={embedded ? "bg-background pb-6" : "min-h-screen bg-background pb-24"}>
       {/* Mobile header */}
+      {!embedded && (
       <MobileHeader
         title={lead.name}
         onBack={() => navigate(-1)}
@@ -335,13 +399,16 @@ export default function LeadDetail() {
           </div>
         }
       />
+      )}
 
       {/* Desktop back + edit controls */}
-      <div className="hidden md:block p-6 max-w-3xl mx-auto">
+      <div className={embedded ? "block px-4 pt-2" : "hidden md:block p-6 max-w-3xl mx-auto"}>
         <div className="flex items-center justify-between mb-4">
-          <button onClick={() => navigate(-1)} className="flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
-            <ArrowLeft className="h-4 w-4" /> Back to Pipeline
-          </button>
+          {embedded ? <div /> : (
+            <button onClick={() => navigate(-1)} className="flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
+              <ArrowLeft className="h-4 w-4" /> Back to Pipeline
+            </button>
+          )}
           <div className="flex items-center gap-2">
             {editing ? (
               <>
@@ -406,25 +473,29 @@ export default function LeadDetail() {
           <Button
             size="sm"
             onClick={() => navigate(`/requests/new?lead=${id}`)}
-            className="bg-[hsl(25,80%,50%)] hover:bg-[hsl(25,80%,45%)] h-8 text-xs"
+            className="bg-primary hover:bg-primary/90 text-primary-foreground h-8 text-xs"
           >
             <Inbox className="h-3.5 w-3.5 mr-1" /> Schedule Work Order
           </Button>
         </div>
 
 
-        {/* One-click Autopay enrollment */}
-        <Button
-          size="sm"
-          onClick={() => setAutopayOpen(true)}
-          className="w-full mb-4 h-9 bg-amber-500 hover:bg-amber-600 text-white gap-1.5"
-        >
-          <Zap className="h-4 w-4" /> Send Autopay Setup Link
-        </Button>
+        {/* One-click Autopay enrollment (Admins & managers) */}
+        {(isAdmin || isManager) && (
+          <Button
+            size="sm"
+            onClick={() => setAutopayOpen(true)}
+            className="w-full mb-4 h-9 bg-primary hover:bg-primary/90 text-primary-foreground gap-1.5"
+          >
+            <Zap className="h-4 w-4" /> Send Autopay Setup Link
+          </Button>
+        )}
 
         {/* Created date */}
         <p className="text-xs text-muted-foreground mb-4">
           Created {format(new Date(lead.created_at), "MMM d, yyyy 'at' h:mm a")}
+          {" · "}Last Contacted:{" "}
+          {lastContactedAt ? format(new Date(lastContactedAt), "MMM d, yyyy 'at' h:mm a") : "—"}
         </p>
 
         {/* Tabs */}
@@ -448,8 +519,8 @@ export default function LeadDetail() {
         {/* Details tab */}
         {activeTab === "details" && (
           <div className="space-y-3">
-            {/* Name (editable) */}
-            {editing && (
+            {/* Name */}
+            {editing ? (
               <div className="bg-card rounded-2xl border border-border p-4">
                 <label className={labelCls}>Name *</label>
                 <input
@@ -459,6 +530,16 @@ export default function LeadDetail() {
                   className={inputCls}
                   placeholder="Lead name"
                 />
+              </div>
+            ) : (
+              <div className="bg-card rounded-2xl border border-border p-4">
+                <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider mb-1">Name</h3>
+                <p className="text-lg font-semibold text-foreground">
+                  {(lead as any).business_name || lead.name}
+                </p>
+                {(lead as any).business_name && lead.name && (lead as any).business_name !== lead.name && (
+                  <p className="text-sm text-muted-foreground">{lead.name}</p>
+                )}
               </div>
             )}
 
@@ -492,15 +573,13 @@ export default function LeadDetail() {
                 <>
                   {lead.phone && (
                     <div className="flex items-center gap-2">
-                      <a
-                        href={`openphone://dial?number=${encodeURIComponent(lead.phone)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
+                      <PhoneLink
+                        phone={lead.phone}
                         className="flex items-center gap-3 text-sm text-primary"
                       >
                         <Phone className="h-4 w-4 shrink-0" />
                         <span>{lead.phone}</span>
-                      </a>
+                      </PhoneLink>
                       <button
                         onClick={() => { navigator.clipboard.writeText(lead.phone!); toast.success("Phone number copied"); }}
                         className="p-1 rounded hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
@@ -510,6 +589,7 @@ export default function LeadDetail() {
                       </button>
                     </div>
                   )}
+
                   {lead.email && (
                     <a href={`mailto:${lead.email}`} className="flex items-center gap-3 text-sm text-primary">
                       <Mail className="h-4 w-4 shrink-0" />
@@ -684,18 +764,37 @@ export default function LeadDetail() {
             <div className="bg-card rounded-2xl border border-border p-4 space-y-3">
               <h3 className="text-xs font-bold text-muted-foreground uppercase tracking-wider">Lead Info</h3>
               {editing ? (
-                <div>
-                  <label className={labelCls}>Lead Source</label>
-                  <select
-                    value={form.lead_source}
-                    onChange={(e) => setForm(f => ({ ...f, lead_source: e.target.value }))}
-                    className={inputCls}
-                  >
-                    <option value="">Select source...</option>
-                    {LEAD_SOURCES.map((s) => (
-                      <option key={s} value={s}>{s}</option>
-                    ))}
-                  </select>
+                <div className="space-y-3">
+                  <div>
+                    <label className={labelCls}>Lead Source</label>
+                    <select
+                      value={form.lead_source}
+                      onChange={(e) => setForm(f => ({ ...f, lead_source: e.target.value }))}
+                      className={inputCls}
+                    >
+                      <option value="">Select source...</option>
+                      {LEAD_SOURCES.map((s) => (
+                        <option key={s} value={s}>{s}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className={labelCls}>Service Requested <span className="text-destructive">*</span></label>
+                    <input
+                      type="text"
+                      list="lead-service-requested-options"
+                      value={form.service_requested}
+                      onChange={(e) => setForm(f => ({ ...f, service_requested: e.target.value }))}
+                      placeholder="Select or type a service..."
+                      className={inputCls}
+                      maxLength={60}
+                    />
+                    <datalist id="lead-service-requested-options">
+                      {SERVICE_REQUESTS.map((s) => (
+                        <option key={s} value={s} />
+                      ))}
+                    </datalist>
+                  </div>
                 </div>
               ) : (
                 <>
@@ -705,9 +804,21 @@ export default function LeadDetail() {
                     <span className="text-foreground font-medium">{(lead as any).lead_source || "—"}</span>
                   </div>
                   <div className="flex items-center gap-3 text-sm">
+                    <Wrench className="h-4 w-4 text-muted-foreground shrink-0" />
+                    <span className="text-muted-foreground">Service:</span>
+                    <span className="text-foreground font-medium">{(lead as any).service_requested || "—"}</span>
+                  </div>
+                  <div className="flex items-center gap-3 text-sm">
                     <Calendar className="h-4 w-4 text-muted-foreground shrink-0" />
                     <span className="text-muted-foreground">Created:</span>
                     <span className="text-foreground font-medium">{format(new Date(lead.created_at), "MMM d, yyyy")}</span>
+                  </div>
+                  <div className="flex items-center gap-3 text-sm">
+                    <Calendar className="h-4 w-4 text-muted-foreground shrink-0" />
+                    <span className="text-muted-foreground">Last Contacted:</span>
+                    <span className="text-foreground font-medium">
+                      {lastContactedAt ? format(new Date(lastContactedAt), "MMM d, yyyy h:mm a") : "—"}
+                    </span>
                   </div>
                 </>
               )}
@@ -733,6 +844,8 @@ export default function LeadDetail() {
               )}
             </div>
 
+            <RecordProvenance record={lead as any} className="px-1" createdLabel="Created" />
+
             {/* Archive / Activate / Delete */}
             <div className="flex gap-2">
               {isLeadArchived ? (
@@ -741,7 +854,7 @@ export default function LeadDetail() {
                     size="sm"
                     variant="outline"
                     onClick={handleActivateLead}
-                    className="flex-1 h-10 border-emerald-600/40 bg-emerald-600/10 text-emerald-600 hover:bg-emerald-600/20 gap-1.5"
+                    className="flex-1 h-10 border-emerald-600/40 bg-primary/10 text-emerald-600 hover:bg-primary/20 gap-1.5"
                   >
                     <RotateCcw className="h-4 w-4" /> Activate Lead
                   </Button>
@@ -771,7 +884,7 @@ export default function LeadDetail() {
               <Button
                 size="sm"
                 onClick={() => setConvertOpen(true)}
-                className="w-full h-10 bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5"
+                className="w-full h-10 bg-primary hover:bg-primary/90 text-primary-foreground gap-1.5"
               >
                 <UserCheck className="h-4 w-4" /> Convert to Client
               </Button>
@@ -793,6 +906,8 @@ export default function LeadDetail() {
       </div>
 
       {/* FAB */}
+      {!embedded && (
+      <>
       {fabOpen && (
         <div className="fixed inset-0 z-40 bg-background/80 backdrop-blur-sm" onClick={() => setFabOpen(false)} />
       )}
@@ -823,6 +938,8 @@ export default function LeadDetail() {
           <Plus className="h-7 w-7 text-white" />
         </button>
       </div>
+      </>
+      )}
 
       {/* Convert Dialog */}
       <Dialog open={convertOpen} onOpenChange={setConvertOpen}>
@@ -865,7 +982,7 @@ export default function LeadDetail() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setConvertOpen(false)}>Cancel</Button>
-            <Button onClick={handleConvert} disabled={converting} className="bg-emerald-600 hover:bg-emerald-700">
+            <Button onClick={handleConvert} disabled={converting} className="bg-primary hover:bg-primary/90 text-primary-foreground">
               {converting ? <Loader2 className="h-4 w-4 animate-spin mr-1.5" /> : <UserCheck className="h-4 w-4 mr-1.5" />}
               Convert to Client
             </Button>
@@ -881,14 +998,16 @@ export default function LeadDetail() {
         onConfirm={handleDeleteLead}
       />
 
-      <AutopayLinkDialog
-        open={autopayOpen}
-        onOpenChange={setAutopayOpen}
-        leadId={id!}
-        leadName={lead.name}
-        leadEmail={lead.email}
-        leadPhone={lead.phone}
-      />
+      {(isAdmin || isManager) && (
+        <AutopayLinkDialog
+          open={autopayOpen}
+          onOpenChange={setAutopayOpen}
+          leadId={id!}
+          leadName={lead.name}
+          leadEmail={lead.email}
+          leadPhone={lead.phone}
+        />
+      )}
     </div>
   );
 }

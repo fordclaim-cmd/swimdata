@@ -15,6 +15,16 @@ async function verifySignature(rawBody: string, header: string | null, secret: s
     const parts = header.split(";");
     if (parts.length !== 4) return false;
     const [, , timestamp, providedSig] = parts;
+    // Freshness window: reject deliveries older than ±5 minutes so a captured
+    // valid request cannot be replayed indefinitely. OpenPhone timestamps are
+    // unix seconds.
+    const tsSeconds = Number.parseInt(timestamp, 10);
+    if (!Number.isFinite(tsSeconds)) return false;
+    const skew = Math.abs(Date.now() / 1000 - tsSeconds);
+    if (skew > 300) {
+      console.error("Rejected stale webhook delivery", { ageSeconds: Math.round(skew) });
+      return false;
+    }
     const signedData = `${timestamp}.${rawBody}`;
     const secretBytes = Uint8Array.from(atob(secret), c => c.charCodeAt(0));
     const key = await crypto.subtle.importKey(
@@ -22,7 +32,13 @@ async function verifySignature(rawBody: string, header: string | null, secret: s
     );
     const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(signedData));
     const computed = btoa(String.fromCharCode(...new Uint8Array(sig)));
-    return computed === providedSig;
+    // Constant-time comparison.
+    const a = new TextEncoder().encode(computed);
+    const b = new TextEncoder().encode(providedSig);
+    let diff = a.length ^ b.length;
+    const n = Math.min(a.length, b.length);
+    for (let i = 0; i < n; i++) diff |= a[i]! ^ b[i]!;
+    return diff === 0;
   } catch (e) {
     console.error("Signature verify error:", e);
     return false;

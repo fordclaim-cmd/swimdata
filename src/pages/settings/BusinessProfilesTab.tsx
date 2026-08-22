@@ -31,6 +31,7 @@ import AdminImportExport from "@/components/admin/AdminImportExport";
 import AdminDuplicateCustomers from "@/components/admin/AdminDuplicateCustomers";
 import PhotoCompressionBackfill from "@/components/admin/PhotoCompressionBackfill";
 import LocationCoordsBackfill from "@/components/admin/LocationCoordsBackfill";
+import AdminAutomations from "@/components/admin/AdminAutomations";
 import AdminAuditLog from "@/components/admin/AdminAuditLog";
 import AdminEmailLog from "@/components/admin/AdminEmailLog";
 import MobileHeader from "@/components/MobileHeader";
@@ -496,7 +497,7 @@ function BusinessProfileContent() {
               <div className="flex-1 flex items-center justify-center py-4">
                 <div className="w-28 h-36 rounded-lg bg-muted/60 border border-border flex flex-col items-center justify-center gap-2">
                   <span className="text-xs text-muted-foreground">preview</span>
-                  <Button size="sm" variant="default">Open</Button>
+                  <Button size="sm" variant="default" onClick={() => setDocSettingsOpen(true)}>Open</Button>
                 </div>
               </div>
               <Button variant="outline" size="sm" className="w-full" onClick={() => setDocSettingsOpen(true)}>Edit Settings</Button>
@@ -618,10 +619,18 @@ function BusinessProfileContent() {
                 <p className="text-xs text-muted-foreground">Appears when deposit requested</p>
               </div>
 
-              <button className="text-sm text-primary hover:underline">Reset to default message</button>
+              <button
+                type="button"
+                onClick={() => setDepositLanguage("A deposit is required to begin work. The remaining balance is due upon completion.")}
+                className="text-sm text-primary hover:underline"
+              >
+                Reset to default message
+              </button>
 
               <div>
-                <Button variant="outline" size="sm"><Plus className="h-3.5 w-3.5 mr-1.5" /> Select fields to display</Button>
+                <Button variant="outline" size="sm" onClick={() => setDocTab("style")}>
+                  <Plus className="h-3.5 w-3.5 mr-1.5" /> Select fields to display
+                </Button>
                 <p className="text-xs text-muted-foreground mt-1">Selected fields will display on the quote and will also show up in Client Hub</p>
               </div>
             </TabsContent>
@@ -640,7 +649,9 @@ function BusinessProfileContent() {
               </div>
 
               <div>
-                <Button variant="outline" size="sm"><Plus className="h-3.5 w-3.5 mr-1.5" /> Select fields to display</Button>
+                <Button variant="outline" size="sm" onClick={() => setDocTab("style")}>
+                  <Plus className="h-3.5 w-3.5 mr-1.5" /> Select fields to display
+                </Button>
                 <p className="text-xs text-muted-foreground mt-1">Selected fields will display on the job and will also show up in Client Hub</p>
               </div>
             </TabsContent>
@@ -692,7 +703,9 @@ function BusinessProfileContent() {
               </div>
 
               <div>
-                <Button variant="outline" size="sm"><Plus className="h-3.5 w-3.5 mr-1.5" /> Select fields to display</Button>
+                <Button variant="outline" size="sm" onClick={() => setDocTab("style")}>
+                  <Plus className="h-3.5 w-3.5 mr-1.5" /> Select fields to display
+                </Button>
                 <p className="text-xs text-muted-foreground mt-1">Selected fields will display on the invoice and will also show up in Client Hub</p>
               </div>
             </TabsContent>
@@ -788,7 +801,7 @@ function BusinessProfileContent() {
               <Button variant="outline" onClick={() => setDocSettingsOpen(false)}>Cancel</Button>
               <Button onClick={saveDocSettings}>Save Changes</Button>
             </div>
-            <Button variant="outline">Preview PDF</Button>
+            <Button variant="outline" onClick={() => window.print()}>Preview PDF</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

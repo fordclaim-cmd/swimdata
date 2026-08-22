@@ -42,11 +42,10 @@ Deno.serve(async (req) => {
     let body: { password?: string; user_ids?: string[] } = {};
     try { body = await req.json(); } catch { /* optional body */ }
 
-    // No default password. A shared literal here is a working credential for every
-    // technician account, and committing one puts it in every clone of this repo.
+    // SECURITY: no server-side default password. The admin client must
+    // generate and pass an explicit temporary password for this run.
     const password = typeof body.password === "string" ? body.password : "";
-    if (!password) return json({ error: "A password must be supplied" }, 400);
-    if (password.length < 12) return json({ error: "Password must be at least 12 characters" }, 400);
+    if (password.length < 8) return json({ error: "Password must be at least 8 characters" }, 400);
 
     // Target: technicians (agent_type = technician) who are plain agents (not admins/managers).
     let targets: string[] = [];

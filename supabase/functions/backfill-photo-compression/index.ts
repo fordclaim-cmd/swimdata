@@ -11,7 +11,7 @@ const corsHeaders = {
  * One-time (re-runnable) backfill that resizes every existing photo in the
  * `location-photos` bucket to max 1600px JPEG q75. Overwrites the file at
  * the same storage path so DB rows + metadata (caption, tag, uploader,
- * taken_at, lat/lng, visit_id, property_id) are untouched.
+ * taken_at, lat/lng, visit_id, location_id) are untouched.
  *
  * Idempotent via `location_photos.compressed_at` — rows with a non-null
  * value are skipped. Runs in batches; call repeatedly until `remaining=0`.

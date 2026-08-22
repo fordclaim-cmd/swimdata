@@ -15,7 +15,7 @@ interface TechCardProps {
   onClick: () => void;
 }
 
-const TechCard = React.memo(function TechCard({ name, completed, total, startTime, endTime, photoCount, visitCount = 0, jobCount = 0, requestCount = 0, onClick }: TechCardProps) {
+const TechCard = React.memo(React.forwardRef<HTMLButtonElement, TechCardProps>(function TechCard({ name, completed, total, startTime, endTime, photoCount, visitCount = 0, jobCount = 0, requestCount = 0, onClick }, ref) {
   const pct = total > 0 ? (completed / total) * 100 : 0;
   const isComplete = completed === total && total > 0;
 
@@ -32,6 +32,7 @@ const TechCard = React.memo(function TechCard({ name, completed, total, startTim
 
   return (
     <button
+      ref={ref}
       onClick={onClick}
       className="w-full rounded-2xl border border-border bg-card p-4 card-shadow flex items-center gap-4 text-left transition-all duration-200 hover:card-shadow-hover active:scale-[0.98] group"
     >
@@ -109,6 +110,6 @@ const TechCard = React.memo(function TechCard({ name, completed, total, startTim
       <ChevronRight className="h-5 w-5 text-muted-foreground/40 group-hover:text-muted-foreground transition-colors shrink-0" />
     </button>
   );
-});
+}));
 
 export default TechCard;

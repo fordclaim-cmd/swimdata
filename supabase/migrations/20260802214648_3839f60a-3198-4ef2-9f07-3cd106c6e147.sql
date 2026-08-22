@@ -1,0 +1,2 @@
+ALTER TABLE public.location_photos DROP CONSTRAINT IF EXISTS location_photos_media_type_check;
+ALTER TABLE public.location_photos ADD CONSTRAINT location_photos_media_type_check CHECK (media_type = ANY (ARRAY['photo'::text, 'video'::text, 'audio'::text]));

@@ -1,7 +1,9 @@
 import { useState, useMemo, useEffect, useRef } from "react";
 import { logActivity } from "@/lib/activity-log";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { useTelHref } from "@/hooks/use-phone-href";
 import { useNavigate, useSearchParams, Link } from "react-router-dom";
+
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
@@ -11,10 +13,12 @@ import { Wrench, Plus, Trash2, Clock, ChevronDown, Mail, MessageSquare, Copy, X,
 import { cn } from "@/lib/utils";
 import ProductServicePicker from "@/components/ProductServicePicker";
 import LineItemPickerSheet from "@/components/LineItemPickerSheet";
-import { useProductsServices, useInvalidateProductsServices } from "@/hooks/use-products-services";
+import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
+import PartnerReferralSelector, { type PartnerReferralValue } from "@/components/PartnerReferralSelector";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import CustomerCombobox from "@/components/CustomerCombobox";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -106,6 +110,11 @@ export default function JobCreate() {
   const [notes, setNotes] = useState("");
 
   // Partner referral
+  const [partnerReferral, setPartnerReferral] = useState<PartnerReferralValue>({
+    partner_company_id: null,
+    rev_share_type: null,
+    rev_share_value: null,
+  });
 
   const queryClient = useQueryClient();
 
@@ -115,7 +124,7 @@ export default function JobCreate() {
 
   const saveNewProduct = useMutation({
     mutationFn: async ({ name, description, unitCost }: { name: string; description: string; unitCost: number }) => {
-      const { error } = await supabase.from("products_services").insert({ name, description: description || null, unit_cost: unitCost || null });
+      const { error } = await supabase.from("products_services").insert({ name, description: description || null, unit_cost: unitCost || null, unit_price: unitCost || 0 });
       if (error) throw error;
     },
     onSuccess: () => invalidateProducts(),
@@ -142,7 +151,7 @@ export default function JobCreate() {
     queryFn: async () => {
       const { data } = await supabase
         .from("requests")
-        .select("id, title, description, customer_id, property_id")
+        .select("id, title, description, customer_id, location_id")
         .eq("id", requestId)
         .single();
       return data;
@@ -156,7 +165,7 @@ export default function JobCreate() {
     setInstructions((prev) => prev || sourceRequest.description || "");
     setNotes((prev) => prev || sourceRequest.description || "");
     setCustomerId((prev) => prev || sourceRequest.customer_id || "");
-    setLocationId((prev) => prev || sourceRequest.property_id || "");
+    setLocationId((prev) => prev || sourceRequest.location_id || "");
   }, [sourceRequest]);
 
   // Load job data for edit/clone mode
@@ -180,11 +189,18 @@ export default function JobCreate() {
     if (!sourceJob || loaded) return;
     setTitle(sourceJob.title || "");
     setCustomerId(sourceJob.customer_id || "");
-    setLocationId(sourceJob.property_id || "");
+    setLocationId(sourceJob.location_id || "");
     setPriority(sourceJob.priority || "normal");
     setTeamMembers(sourceJob.assigned_agent_id ? [sourceJob.assigned_agent_id] : []);
     setSalespersonId(sourceJob.created_by || "");
     setNotes(sourceJob.notes || "");
+    if ((sourceJob as any).partner_company_id) {
+      setPartnerReferral({
+        partner_company_id: (sourceJob as any).partner_company_id,
+        rev_share_type: (sourceJob as any).rev_share_type ?? null,
+        rev_share_value: (sourceJob as any).rev_share_value ?? null,
+      });
+    }
     if (sourceJob.scheduled_date) {
       setScheduledDate(sourceJob.scheduled_date);
     }
@@ -218,7 +234,9 @@ export default function JobCreate() {
     : locations;
 
   const selectedCustomer = customers.find(c => c.id === customerId);
+  const customerPhoneHref = useTelHref(selectedCustomer?.phone);
   const selectedLocation = locations.find(l => l.id === locationId);
+
   const toggleTeamMember = (id: string) => {
     if (teamMembers.includes(id)) {
       setTeamMembers(teamMembers.filter(m => m !== id));
@@ -290,7 +308,7 @@ export default function JobCreate() {
       title,
       description: lineItems.filter((li) => li.description).map((li) => li.description).join("\n") || null,
       customer_id: customerId || null,
-      property_id: locationId || null,
+      location_id: locationId || null,
       assigned_agent_id: teamMembers[0] || null,
       job_type: mapJobSubType() as any,
       priority: priority as any,
@@ -300,6 +318,9 @@ export default function JobCreate() {
       actual_cost: totalCost || null,
       notes: notes || null,
       status: (finalDate ? "scheduled" : "pending") as any,
+      partner_company_id: partnerReferral.partner_company_id,
+      rev_share_type: partnerReferral.rev_share_type,
+      rev_share_value: partnerReferral.rev_share_value,
     };
 
     let error;
@@ -328,8 +349,7 @@ export default function JobCreate() {
 
     if (!isEditMode && requestId) {
       await supabase.from("requests").update({ status: "converted" as any }).eq("id", requestId);
-      await queryClient.invalidateQueries({ queryKey: ["requests"] });
-      await queryClient.invalidateQueries({ queryKey: ["request", requestId] });
+      invalidateWorkOrderRelated(queryClient, requestId);
     }
     if (isEditMode) {
       navigate(`/jobs/${editId}`);
@@ -350,7 +370,7 @@ export default function JobCreate() {
           <span className="text-lg font-bold text-foreground">Edit Job</span>
         </div>
 
-        <div className="mx-auto max-w-4xl px-4 pt-4 lg:pt-8">
+        <div className="w-full px-4 md:px-8 pt-4 lg:pt-8">
           {/* Main card */}
           <div className="bg-card border border-border rounded-lg p-6 mb-6">
             {/* Title: "Job for [Customer]" */}
@@ -452,8 +472,9 @@ export default function JobCreate() {
                 <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-1">Contact details</p>
                 <div className="space-y-1 text-sm">
                   {selectedCustomer?.phone && (
-                    <a href={`tel:${selectedCustomer.phone}`} className="text-primary hover:underline block">{selectedCustomer.phone}</a>
+                    <a href={customerPhoneHref} className="text-primary hover:underline block">{selectedCustomer.phone}</a>
                   )}
+
                   {selectedCustomer?.email && (
                     <a href={`mailto:${selectedCustomer.email}`} className="text-primary hover:underline block">{selectedCustomer.email}</a>
                   )}
@@ -546,7 +567,7 @@ export default function JobCreate() {
                           >
                             <div className={cn(
                               "h-4.5 w-4.5 rounded border flex items-center justify-center shrink-0",
-                              selected ? "bg-emerald-600 border-emerald-600" : "border-border"
+                              selected ? "bg-primary border-emerald-600" : "border-border"
                             )} style={{ width: 18, height: 18 }}>
                               {selected && <Check className="h-3 w-3 text-white" />}
                             </div>
@@ -675,7 +696,7 @@ export default function JobCreate() {
         <span className="text-lg font-bold text-foreground">New Job</span>
       </div>
 
-      <div className="mx-auto max-w-3xl px-4 pt-4 lg:pt-8">
+      <div className="w-full px-4 md:px-8 pt-4 lg:pt-8">
         {/* Header */}
         <div className="border-t-4 border-primary rounded-t-lg" />
         <div className="bg-card border border-t-0 border-border rounded-b-lg p-6 mb-6">
@@ -943,7 +964,7 @@ export default function JobCreate() {
                       description: product.description || "",
                       quantity: 1,
                       unit_cost: Number(product.unit_cost) || 0,
-                      unit_price: Number(product.unit_cost) || 0,
+                      unit_price: productPrice(product),
                     },
                   ]);
                 }}
@@ -971,6 +992,7 @@ export default function JobCreate() {
 
         {/* Partner Referral */}
         <div className="mb-6">
+          <PartnerReferralSelector value={partnerReferral} onChange={setPartnerReferral} />
         </div>
 
         {/* Spacer for mobile sticky footer */}
@@ -1014,62 +1036,12 @@ export default function JobCreate() {
   );
 }
 
-/* ─── Money Input ─── */
-// Keeps the user's raw keystrokes in local state while they type. Parsing on
-// every change (the old `parseFloat(e.target.value) || 0` pattern) throws away
-// in-progress entries: "0" collapses to an empty field and the decimal point in
-// "12.50" is swallowed. The parent still receives a parsed number on each
-// keystroke so totals stay live; the text is only normalized on blur.
-function MoneyInput({
-  value, onValueChange, className, placeholder, min = 0, max, step = "0.01",
-}: {
-  value: number;
-  onValueChange: (val: number) => void;
-  className?: string;
-  placeholder?: string;
-  min?: number;
-  max?: number;
-  step?: number | string;
-}) {
-  const [draft, setDraft] = useState<string | null>(null);
-  const pushedRef = useRef(value);
-
-  // The parent can replace the value out from under us (picking a catalog
-  // product, prefilling from a source job) — drop the draft so it shows.
-  useEffect(() => {
-    if (value !== pushedRef.current) {
-      pushedRef.current = value;
-      setDraft(null);
-    }
-  }, [value]);
-
-  return (
-    <Input
-      type="number"
-      inputMode="decimal"
-      min={min}
-      max={max}
-      step={step}
-      value={draft ?? (value === 0 ? "" : String(value))}
-      onChange={(e) => {
-        setDraft(e.target.value);
-        const parsed = parseFloat(e.target.value);
-        pushedRef.current = Number.isFinite(parsed) ? parsed : 0;
-        onValueChange(pushedRef.current);
-      }}
-      onBlur={() => setDraft(null)}
-      className={className}
-      placeholder={placeholder}
-    />
-  );
-}
-
 /* ─── Job Line Item Row with Product Search ─── */
 function JobLineItemRow({
   item, isOnly, products, onUpdate, onRemove, onSaveNewProduct,
 }: {
   item: LineItem; isOnly: boolean;
-  products: { id: string; name: string; description: string | null; type: string; unit_cost: number | null }[];
+  products: { id: string; name: string; description: string | null; type: string; unit_cost: number | null; unit_price?: number | null }[];
   onUpdate: (field: keyof LineItem, value: any) => void;
   onRemove: () => void;
   onSaveNewProduct: (name: string, description: string, unitCost: number) => void;
@@ -1114,7 +1086,7 @@ function JobLineItemRow({
                       e.preventDefault();
                       onUpdate("name", p.name);
                       onUpdate("description", p.description || "");
-                      onUpdate("unit_price", Number(p.unit_cost) || 0);
+                      onUpdate("unit_price", productPrice(p));
                       onUpdate("unit_cost", Number(p.unit_cost) || 0);
                       setNameOpen(false);
                     }}
@@ -1123,9 +1095,7 @@ function JobLineItemRow({
                       <p className="text-sm font-medium text-foreground truncate">{p.name}</p>
                       {p.description && <p className="text-xs text-muted-foreground truncate">{p.description}</p>}
                     </div>
-                    {p.unit_cost != null && (
-                      <span className="text-xs font-medium text-foreground shrink-0">${Number(p.unit_cost).toFixed(2)}</span>
-                    )}
+                    <span className="text-xs font-medium text-foreground shrink-0">${productPrice(p).toFixed(2)}</span>
                   </button>
                 ))}
                 {item.name.trim() && !products.some(p => p.name.toLowerCase() === item.name.trim().toLowerCase()) && (
@@ -1155,17 +1125,17 @@ function JobLineItemRow({
         </div>
         <div className="col-span-2">
           <Label className="text-xs text-muted-foreground">Unit cost</Label>
-          <MoneyInput
-            value={item.unit_cost}
-            onValueChange={(val) => onUpdate("unit_cost", val)}
+          <Input
+            type="number" step="0.01" min={0} value={item.unit_cost || ""}
+            onChange={(e) => onUpdate("unit_cost", parseFloat(e.target.value) || 0)}
             placeholder="$0.00"
           />
         </div>
         <div className="col-span-2">
           <Label className="text-xs text-muted-foreground">Unit price</Label>
-          <MoneyInput
-            value={item.unit_price}
-            onValueChange={(val) => onUpdate("unit_price", val)}
+          <Input
+            type="number" step="0.01" min={0} value={item.unit_price || ""}
+            onChange={(e) => onUpdate("unit_price", parseFloat(e.target.value) || 0)}
             placeholder="$0.00"
           />
         </div>

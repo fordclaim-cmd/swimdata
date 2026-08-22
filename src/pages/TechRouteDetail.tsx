@@ -7,7 +7,7 @@ import { useToast } from "@/hooks/use-toast";
 import { format, addDays, parseISO, isToday } from "date-fns";
 import { VISIT_STATUS_LABELS, VISIT_TYPE_LABELS } from "@/lib/pool-data";
 import { Plus, CalendarDays, CheckCircle2, Zap, ChevronRight, ChevronLeft, GripVertical } from "lucide-react";
-import { getNavigationUrl } from "@/lib/pool-data";
+import { openNavigation, getNavigationUrl } from "@/lib/pool-data";
 import { geocodeAddress } from "@/lib/geocode";
 import MobileHeader from "@/components/MobileHeader";
 import RouteStopRow from "@/components/route/RouteStopRow";
@@ -16,7 +16,6 @@ import PullToRefresh from "@/components/PullToRefresh";
 import { cn } from "@/lib/utils";
 import { cacheGet, cacheSet, formatCachedAt } from "@/lib/offline-cache";
 import { cacheVisitDetail } from "@/lib/offline-route-cache";
-import { persistRouteOrder, type RouteStopOrder } from "@/lib/route-order";
 import {
   DndContext,
   closestCenter,
@@ -43,7 +42,7 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 
-const ROUTE_CACHE_VERSION = "v6";
+const ROUTE_CACHE_VERSION = "v7";
 
 const pointerFirstCollisionDetection: CollisionDetection = (args) => {
   const pointerCollisions = pointerWithin(args);
@@ -53,7 +52,7 @@ const pointerFirstCollisionDetection: CollisionDetection = (args) => {
 interface VisitRow {
   id: string;
   agent_id: string;
-  property_id: string;
+  location_id: string;
   scheduled_date: string;
   scheduled_time: string | null;
   status: string;
@@ -63,6 +62,7 @@ interface VisitRow {
   completed_at: string | null;
   job_id: string | null;
   gps_verified: boolean | null;
+  no_photo_confirmed?: boolean | null;
   locations: {
     id: string;
     name: string;
@@ -91,13 +91,11 @@ interface RouteStop {
   isJob: boolean;
   isRequest?: boolean;
   requestType?: string;
-  /** Work orders only: their own title + description, shown under the client name. */
-  title?: string | null;
-  description?: string | null;
   jobType?: string;
   visitType?: string;
   jobId?: string;
   gpsVerified?: boolean | null;
+  noPhoto?: boolean;
   lat?: number | null;
   lng?: number | null;
   city?: string | null;
@@ -105,6 +103,7 @@ interface RouteStop {
   zip?: string | null;
   gate_code?: string | null;
   notes?: string | null;
+  description?: string | null;
 }
 
 export default function TechRouteDetail() {
@@ -129,7 +128,15 @@ export default function TechRouteDetail() {
     const cacheName = `tech-route-${ROUTE_CACHE_VERSION}-${techId}-${date}`;
 
     // 1. Render cache immediately if available (no spinner)
-    const cached = cacheGet<{ techName: string; stops: RouteStop[] }>(cacheName, { userId: techId, ttlMs: 5 * 60 * 1000 });
+    const isOffline = typeof navigator !== "undefined" && navigator.onLine === false;
+    // Always accept the current week's saved route and refresh it in the
+    // background. Phones with unusable cellular service frequently still report
+    // navigator.onLine=true, which made the former five-minute cache disappear.
+    const cached =
+      cacheGet<{ techName: string; stops: RouteStop[] }>(cacheName, {
+        userId: techId,
+        ttlMs: 7 * 24 * 60 * 60 * 1000,
+      });
     if (cached) {
       setTechName(cached.data.techName);
       setStops(cached.data.stops);
@@ -140,7 +147,7 @@ export default function TechRouteDetail() {
     }
 
     // 2. If offline, don't even try the network — keep cache (or empty state)
-    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    if (isOffline) {
       setLoading(false);
       return;
     }
@@ -160,13 +167,13 @@ export default function TechRouteDetail() {
           .order("route_order", { ascending: true }),
         supabase
           .from("jobs")
-          .select("*, locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+          .select("*, customers(name), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
           .eq("assigned_agent_id", techId)
           .eq("scheduled_date", date)
           .in("status", ["pending", "scheduled", "in_progress", "completed"]),
-        // Cast: requests.route_order exists in the schema but not yet in the generated types.
-        (supabase.from("requests") as any)
-          .select("id, title, request_type, status, scheduled_date, scheduled_time, property_id, description, route_order, locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+        supabase
+          .from("requests")
+          .select("id, title, description, request_type, status, updated_at, scheduled_date, scheduled_time, route_order, location_id, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
           .eq("assigned_to", techId)
           .eq("scheduled_date", date)
           .not("status", "eq", "archived"),
@@ -204,7 +211,7 @@ export default function TechRouteDetail() {
       locationName: (v.locations as any)?.customers?.name || v.locations?.name || "Unknown",
       address: v.locations?.address || "",
       status: v.status,
-      locationId: v.property_id,
+      locationId: v.location_id,
       routeOrder: v.route_order ?? 999,
       startedAt: v.started_at,
       completedAt: v.completed_at,
@@ -213,6 +220,7 @@ export default function TechRouteDetail() {
       visitType: v.visit_type,
       jobId: v.job_id ?? undefined,
       gpsVerified: v.gps_verified,
+      noPhoto: !!v.no_photo_confirmed,
       lat: v.locations?.lat ?? null,
       lng: v.locations?.lng ?? null,
       city: v.locations?.city ?? null,
@@ -224,19 +232,16 @@ export default function TechRouteDetail() {
 
     const jobStops: RouteStop[] = (jobsRes?.error ? [] : jobsRes?.data || []).map((j: any) => ({
       id: j.id,
-      locationName: j.locations?.customers?.name || j.locations?.name || j.title,
+      locationName: j.customers?.name || j.locations?.customers?.name || j.locations?.name || j.title,
       address: j.locations?.address || "",
       status: j.status,
-      locationId: j.property_id || "",
-      // Jobs now carry a real route_order — only unordered ones sink to the bottom.
+      locationId: j.location_id || "",
       routeOrder: j.route_order ?? 9999,
       startedAt: null,
       completedAt: j.completed_at,
       scheduledTime: j.scheduled_time,
       isJob: true,
       jobType: VISIT_TYPE_LABELS[j.job_type] || j.job_type,
-      title: j.title ?? null,
-      description: j.description || j.notes || null,
       lat: j.locations?.lat ?? null,
       lng: j.locations?.lng ?? null,
       city: j.locations?.city ?? null,
@@ -246,31 +251,39 @@ export default function TechRouteDetail() {
       notes: j.locations?.notes ?? null,
     }));
 
-    const requestStops: RouteStop[] = (requestsRes?.error ? [] : requestsRes?.data || []).map((r: any) => ({
+    const requestStops: RouteStop[] = (requestsRes?.error ? [] : requestsRes?.data || []).map((r: any) => {
+      const ov = r.location_override as null | { name?: string; address?: string; city?: string; state?: string; zip?: string };
+      return {
       id: r.id,
-      locationName: r.locations?.customers?.name || r.locations?.name || r.title || "Work Order",
-      address: r.locations?.address || "",
-      status: r.status,
-      locationId: r.property_id || "",
+      locationName:
+        r.customers?.name ||
+        r.locations?.customers?.name ||
+        ov?.name ||
+        r.locations?.name ||
+        r.title ||
+        "Work Order",
+      address: ov?.address || r.locations?.address || r.customers?.address || "",
+      status: (r.status === "assessment_complete" || r.status === "converted") ? "completed" : r.status,
+      locationId: r.location_id || "",
       routeOrder: r.route_order ?? 9998,
       startedAt: null,
-      completedAt: null,
+      completedAt: (r.status === "assessment_complete" || r.status === "converted") ? (r.updated_at ?? null) : null,
       scheduledTime: r.scheduled_time,
       isJob: false,
       isRequest: true,
       requestType: r.request_type,
-      title: r.title ?? null,
-      description: r.description || null,
+      description: r.description ?? null,
       lat: r.locations?.lat ?? null,
       lng: r.locations?.lng ?? null,
-      city: r.locations?.city ?? null,
-      state: r.locations?.state ?? null,
-      zip: r.locations?.zip ?? null,
+      city: ov?.city ?? r.locations?.city ?? r.customers?.city ?? null,
+      state: ov?.state ?? r.locations?.state ?? r.customers?.state ?? null,
+      zip: ov?.zip ?? r.locations?.zip ?? r.customers?.zip ?? null,
       gate_code: r.locations?.gate_code ?? null,
       notes: r.locations?.notes ?? null,
-    }));
+      };
+    });
 
-    const allStops = [...visitStops, ...jobStops, ...requestStops].sort((a, b) => a.routeOrder - b.routeOrder);
+    const allStops = [...visitStops, ...jobStops, ...requestStops].sort((a, b) => a.routeOrder - b.routeOrder || String(a.id).localeCompare(String(b.id)));
     setStops(allStops);
     cacheSet(cacheName, { techName: resolvedTechName, stops: allStops }, techId);
     setLoading(false);
@@ -291,7 +304,10 @@ export default function TechRouteDetail() {
   }, [date, loadStops]);
 
   const completed = stops.filter(v => v.status === "completed").length;
-  const total = stops.length;
+  // Skipped/cancelled stops are resolved — they don't count as outstanding
+  // work, and they must not block "Route Complete" or pin the directions bar.
+  const actionableStops = stops.filter((s) => !["skipped", "cancelled"].includes(s.status));
+  const total = actionableStops.length;
   const pct = total > 0 ? (completed / total) * 100 : 0;
 
   const formattedDate = date ? format(new Date(date + "T12:00:00"), "EEE, MMMM d, yyyy") : "";
@@ -336,11 +352,11 @@ export default function TechRouteDetail() {
 
   const allComplete = completed === total && total > 0;
 
-  // Next stop = first non-completed visit (skip jobs for directions target)
-  const nextStop = stops.find((s) => s.status !== "completed");
+  // Next stop = first non-completed, non-skipped visit (skip jobs for directions target)
+  const nextStop = actionableStops.find((s) => s.status !== "completed");
 
-  // Jobs and requests are part of the same ordered route, so they're optimizable too.
   const optimizeStops: OptimizeStop[] = stops
+    .filter((s) => !s.isJob)
     .map((s, i) => ({
       id: s.id,
       index: i + 1,
@@ -359,17 +375,21 @@ export default function TechRouteDetail() {
     isReorderingRef.current = true;
     const cacheName = `tech-route-${ROUTE_CACHE_VERSION}-${techId}-${date}`;
     cacheSet(cacheName, { techName, stops: newStops }, techId);
-    // One ordered list across visits, jobs and requests — the shared helper owns
-    // the fan-out and the push down to the assignment's future visits.
-    const orders: RouteStopOrder[] = newStops.map((s, i) => ({
-      kind: s.isRequest ? "request" : s.isJob ? "job" : "visit",
-      id: s.id,
-      order: i,
-    }));
+    // Persist one shared order across pool visits, jobs and work orders.
+    const updates = newStops.map((s, i) => {
+      if (s.isJob) {
+        return supabase.from("jobs").update({ route_order: i }).eq("id", s.id).eq("assigned_agent_id", techId).eq("scheduled_date", date);
+      }
+      if (s.isRequest) {
+        return supabase.from("requests").update({ route_order: i }).eq("id", s.id).eq("assigned_to", techId).eq("scheduled_date", date);
+      }
+      return supabase.from("visits").update({ route_order: i }).eq("id", s.id).eq("agent_id", techId).eq("scheduled_date", date);
+    });
     try {
-      const result = await persistRouteOrder(orders, { agentId: techId, date });
-      if (!result.ok) {
-        toast({ title: "Couldn't save new order", description: result.error?.message, variant: "destructive" });
+      const results = await Promise.all(updates);
+      const failed = results.find((r: any) => r?.error);
+      if (failed) {
+        toast({ title: "Couldn't save new order", description: (failed as any).error.message, variant: "destructive" });
         loadStops();
       }
     } catch (error: any) {
@@ -425,12 +445,18 @@ export default function TechRouteDetail() {
   }
 
   const handleOptimize = async ({ startId, endId, includeFinished }: { startId: string; endId: string; includeFinished: boolean }) => {
-    const allStops = stops;
-    const pool = includeFinished ? allStops : allStops.filter((s) => s.status !== "completed" || s.id === startId || s.id === endId);
+    const visitStops = stops.filter((s) => !s.isJob);
+    const pool = includeFinished ? visitStops : visitStops.filter((s) => s.status !== "completed" || s.id === startId || s.id === endId);
     if (pool.length < 2) {
       toast({ title: "Not enough stops to optimize" });
       return;
     }
+
+    // Optimize only geocodable stops; jobs/work orders keep their relative slots.
+    // The final order must cover EVERY stop (visits, jobs, requests) so the
+    // persistence below can rewrite each row in its own table.
+    const jobStops = stops.filter((s) => s.isJob);
+    const requestStops = stops.filter((s) => s.isRequest);
 
     // Geocode any missing lat/lng
     const needGeo = pool.filter((s) => (!s.lat || !s.lng) && s.address);
@@ -474,21 +500,38 @@ export default function TechRouteDetail() {
     }
     if (end) ordered.push(end);
 
-    // Stops not in pool keep their relative order at the end
+    // Stops not in pool keep their relative order at the end. Jobs/work orders
+    // are re-appended after the optimized visits in their original relative
+    // order, so every stop gets a fresh, collision-free route_order.
     const handled = new Set(ordered.map((s) => s.id));
-    const trailing = allStops.filter((s) => !handled.has(s.id));
-    const finalOrder = [...ordered, ...trailing];
+    const trailingVisits = visitStops.filter((s) => !handled.has(s.id));
+    const others = [...jobStops, ...requestStops].sort((a, b) => a.routeOrder - b.routeOrder);
+    const finalOrder = [...ordered, ...trailingVisits, ...others];
 
-    const result = await persistRouteOrder(
-      finalOrder.map((s, i) => ({
-        kind: s.isRequest ? "request" : s.isJob ? "job" : "visit",
-        id: s.id,
-        order: i,
-      })) as RouteStopOrder[],
-      { agentId: techId, date },
-    );
-    if (!result.ok) {
-      toast({ title: "Couldn't save the optimized order", description: result.error?.message, variant: "destructive" });
+    setStops(finalOrder);
+
+    // Persist per entity kind — each stop lives in its own table. Writing job/
+    // request ids against `visits` matched zero rows silently and the order
+    // snapped back on reload.
+    const updates = finalOrder.map((s, i) => {
+      if (s.isJob) {
+        return supabase.from("jobs").update({ route_order: i }).eq("id", s.id).eq("assigned_agent_id", techId).eq("scheduled_date", date);
+      }
+      if (s.isRequest) {
+        return supabase.from("requests").update({ route_order: i }).eq("id", s.id).eq("assigned_to", techId).eq("scheduled_date", date);
+      }
+      return supabase.from("visits").update({ route_order: i }).eq("id", s.id).eq("agent_id", techId).eq("scheduled_date", date);
+    });
+    try {
+      const results = await Promise.all(updates);
+      const failedUpdate = results.find((r) => (r as { error?: { message?: string } | null }).error);
+      if (failedUpdate) {
+        toast({ title: "Optimize partially failed", description: (failedUpdate as { error?: { message?: string } }).error?.message || "Some stops kept their old order.", variant: "destructive" });
+        loadStops();
+        return;
+      }
+    } catch (err) {
+      toast({ title: "Couldn't optimize", description: err instanceof Error ? err.message : "Please try again.", variant: "destructive" });
       loadStops();
       return;
     }
@@ -629,8 +672,10 @@ export default function TechRouteDetail() {
                       visitType={s.visitType}
                       jobId={s.jobId}
                       gpsVerified={s.gpsVerified}
+                      noPhoto={s.noPhoto}
                       gate_code={s.gate_code}
                       notes={s.notes}
+                      description={s.description}
                     />
                   </div>
                 );
@@ -658,7 +703,7 @@ export default function TechRouteDetail() {
           style={{ bottom: "calc(4.25rem + env(safe-area-inset-bottom))" }}
         >
           <a
-            href={getNavigationUrl(nextStop.address)}
+            href={getNavigationUrl(nextStop.address)} onClick={(e) => openNavigation(nextStop.address, e)}
             target="_blank"
             rel="noopener noreferrer"
             className="flex-1 min-w-0 px-4 py-3 flex items-center gap-2 active:bg-white/10 transition-colors"
@@ -724,20 +769,8 @@ function SortableStopRow({
     zIndex: isDragging ? 50 : undefined,
     position: "relative" as const,
   };
-  // RouteStopRow's headline is the client name; a work order also needs its title
-  // and description, so we own that extra line here and move the row divider up.
-  const workOrderDetail = (stop.isJob || stop.isRequest)
-    ? [stop.title, stop.description].filter(Boolean).join(" · ")
-    : "";
   return (
-    <div
-      ref={setNodeRef}
-      style={style}
-      className={cn(
-        isDragging && "bg-card shadow-lg",
-        workOrderDetail && "border-b border-border [&>div]:border-b-0",
-      )}
-    >
+    <div ref={setNodeRef} style={style} className={cn(isDragging && "bg-card shadow-lg")}>
        <RouteStopRow
           index={index + 1}
           locationName={stop.locationName}
@@ -755,13 +788,12 @@ function SortableStopRow({
           visitType={stop.visitType}
           jobId={stop.jobId}
           gpsVerified={stop.gpsVerified}
+          noPhoto={stop.noPhoto}
           gate_code={stop.gate_code}
           notes={stop.notes}
+          description={stop.description}
           dragHandleProps={canReorder && stop.status !== "completed" ? { ...attributes, ...listeners } : undefined}
         />
-      {workOrderDetail && (
-        <p className="pl-14 pr-3 pb-2.5 -mt-2 text-xs text-muted-foreground truncate">{workOrderDetail}</p>
-      )}
     </div>
   );
 }

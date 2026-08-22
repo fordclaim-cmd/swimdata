@@ -4,6 +4,7 @@ import { Separator } from "@/components/ui/separator";
 import { X } from "lucide-react";
 import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { format } from "date-fns";
+import { parseDateOnly } from "@/lib/date-only";
 
 interface ClientPreviewDialogProps {
   open: boolean;
@@ -14,14 +15,11 @@ interface ClientPreviewDialogProps {
   companySettings?: any;
 }
 
-// Two formatters because the schema is not uniform: quote/invoice line items and totals are in
-// CENTS, while jobs.estimated_cost / actual_cost are in DOLLARS. Pick by the column, not by feel.
-// Both coerce so a null column renders $0.00 on a client-facing document instead of "$NaN".
 const formatCents = (cents: number) =>
-  `$${((Number(cents) || 0) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
 
-const formatDollars = (dollars: number) =>
-  `$${(Number(dollars) || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const formatDollars = (val: number) =>
+  `$${val.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 export function ClientPreviewDialog({ open, onOpenChange, type, data, docSettings }: ClientPreviewDialogProps) {
   if (!data) return null;
@@ -63,13 +61,11 @@ function QuoteClientView({ data, docSettings }: { data: any; docSettings?: any }
   const afterDiscount = subtotalCents - discountCents;
   const taxAmount = data.tax_rate > 0 ? Math.round(afterDiscount * data.tax_rate / 100) : 0;
   const totalCents = afterDiscount + taxAmount;
-  // deposit_value is a percentage when deposit_type is "percent", otherwise DOLLARS —
-  // matching QuoteDetail.tsx and CollectDeposit.tsx, which is what the client is actually charged.
-  const depositValue = Number(data.deposit_value || 0);
-  const depositAmountCents = data.deposit_mode === "deposit" && depositValue > 0
+  const depositAmountCents = data.deposit_mode === "deposit" && data.deposit_value
     ? (data.deposit_type === "percent"
-        ? Math.round(totalCents * depositValue / 100)
-        : Math.round(depositValue * 100))
+        ? Math.round(totalCents * Number(data.deposit_value) / 100)
+        // Flat deposits are stored in DOLLARS — convert to cents like CollectDeposit does.
+        : Math.round(Number(data.deposit_value) * 100))
     : 0;
 
   return (
@@ -89,7 +85,7 @@ function QuoteClientView({ data, docSettings }: { data: any; docSettings?: any }
         <div className="text-sm space-y-1 text-right">
           <p className="text-muted-foreground">{docLabel} # <span className="font-medium text-foreground">{quoteNumber}</span></p>
           {data.valid_until && (
-            <p className="text-muted-foreground">Valid until <span className="font-medium text-foreground">{format(new Date(data.valid_until), "MMM d, yyyy")}</span></p>
+            <p className="text-muted-foreground">Valid until <span className="font-medium text-foreground">{format(parseDateOnly(data.valid_until), "MMM d, yyyy")}</span></p>
           )}
         </div>
       </div>
@@ -203,10 +199,8 @@ function QuoteClientView({ data, docSettings }: { data: any; docSettings?: any }
 function InvoiceClientView({ data, docSettings }: { data: any; docSettings?: any }) {
   const lineItems = data.invoice_line_items || [];
   const subtotal = lineItems.reduce((s: number, li: any) => s + (li.amount || 0), 0);
-  const amountDueCents = Number(data.amount_due || 0);
-  const amountPaidCents = Number(data.amount_paid || 0);
-  const balance = amountDueCents - amountPaidCents;
-  const isOverdue = data.due_date && data.status !== "paid" && data.status !== "void" && new Date(data.due_date) < new Date();
+  const balance = data.amount_due - (data.amount_paid || 0);
+  const isOverdue = data.due_date && data.status !== "paid" && data.status !== "void" && parseDateOnly(data.due_date) < new Date();
 
   return (
     <>
@@ -227,7 +221,7 @@ function InvoiceClientView({ data, docSettings }: { data: any; docSettings?: any
             <p className="text-muted-foreground">Issued <span className="font-medium text-foreground">{format(new Date(data.issued_at), "MMM d, yyyy")}</span></p>
           )}
           {data.due_date && (
-            <p className="text-muted-foreground">Due <span className="font-medium text-foreground">{format(new Date(data.due_date), "MMM d, yyyy")}</span></p>
+            <p className="text-muted-foreground">Due <span className="font-medium text-foreground">{format(parseDateOnly(data.due_date), "MMM d, yyyy")}</span></p>
           )}
           {docSettings?.invoice_late_stamp && isOverdue && (
             <div className="inline-block bg-destructive/10 text-destructive text-xs font-bold uppercase px-2.5 py-1 rounded border border-destructive/20 mt-1">
@@ -267,15 +261,15 @@ function InvoiceClientView({ data, docSettings }: { data: any; docSettings?: any
           <Separator />
           <div className="flex justify-between font-bold">
             <span className="text-foreground">Total</span>
-            <span className="text-foreground">{formatCents(amountDueCents)}</span>
+            <span className="text-foreground">{formatCents(data.amount_due)}</span>
           </div>
-          {amountPaidCents > 0 && (
+          {data.amount_paid > 0 && (
             <div className="flex justify-between">
               <span className="text-muted-foreground">Paid</span>
-              <span className="text-emerald-600 font-medium">-{formatCents(amountPaidCents)}</span>
+              <span className="text-emerald-600 font-medium">-{formatCents(data.amount_paid)}</span>
             </div>
           )}
-          {balance > 0 && balance !== amountDueCents && (
+          {balance > 0 && balance !== data.amount_due && (
             <>
               <Separator />
               <div className="flex justify-between font-bold">

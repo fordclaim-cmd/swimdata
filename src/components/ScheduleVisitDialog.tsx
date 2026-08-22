@@ -2,7 +2,9 @@ import { useState } from "react";
 import { format } from "date-fns";
 import { supabase } from "@/integrations/supabase/client";
 import { useQueryClient } from "@tanstack/react-query";
+import { useTelHref } from "@/hooks/use-phone-href";
 import { useToast } from "@/hooks/use-toast";
+
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -35,7 +37,9 @@ const jobTypeLabels: Record<string, string> = {
 export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }: ScheduleVisitDialogProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
+  const customerPhoneHref = useTelHref(job?.customers?.phone);
   const today = format(new Date(), "yyyy-MM-dd");
+
 
   const [visitTitle, setVisitTitle] = useState("");
   const [instructions, setInstructions] = useState("");
@@ -81,7 +85,7 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
   };
 
   const handleSave = async () => {
-    if (!job?.property_id) {
+    if (!job?.location_id) {
       toast({ title: "No property assigned to this job", variant: "destructive" });
       return;
     }
@@ -99,7 +103,7 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
       // Create a single visit with the first selected agent as primary
       const primaryAgentId = selectedAgentIds[0];
       const { data: visitData, error: visitError } = await supabase.from("visits").insert({
-        property_id: job.property_id,
+        location_id: job.location_id,
         agent_id: primaryAgentId,
         scheduled_date: scheduleLater ? today : startDate,
         visit_type: job.job_type || "service_call",
@@ -179,11 +183,12 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
               {job?.customers?.phone && (
                 <div className="flex justify-between text-sm">
                   <span className="text-muted-foreground">Phone</span>
-                  <a href={`tel:${job.customers.phone}`} className="text-primary hover:underline font-medium">
+                  <a href={customerPhoneHref} className="text-primary hover:underline font-medium">
                     {job.customers.phone}
                   </a>
                 </div>
               )}
+
               {job?.locations && (
                 <div className="flex justify-between text-sm">
                   <span className="text-muted-foreground">Address</span>

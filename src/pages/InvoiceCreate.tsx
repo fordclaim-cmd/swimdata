@@ -1,5 +1,6 @@
 import { useState, useMemo, useEffect, useRef } from "react";
 import { logActivity } from "@/lib/activity-log";
+import { productPrice } from "@/hooks/use-products-services";
 import { supabase } from "@/integrations/supabase/client";
 import { extractEdgeFunctionError } from "@/lib/edge-errors";
 import { useAuth } from "@/hooks/useAuth";
@@ -8,7 +9,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   Plus, Loader2, X, Trash2, Search, UserPlus, User,
   ChevronDown, ChevronRight, Mail, MessageSquare, CreditCard,
-  MapPin, Phone,
+  MapPin, Phone, ReceiptText as ReceiptTextIcon,
 } from "lucide-react";
 import InlineProductPicker from "@/components/InlineProductPicker";
 import { Button } from "@/components/ui/button";
@@ -31,8 +32,11 @@ import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
 import { cn } from "@/lib/utils";
 import { useKeyboardVisible } from "@/hooks/useKeyboardVisible";
 import LineItemPickerSheet from "@/components/LineItemPickerSheet";
+import PartnerReferralSelector, { type PartnerReferralValue } from "@/components/PartnerReferralSelector";
 import SubscriptionLinkEmailDialog from "@/components/SubscriptionLinkEmailDialog";
 import NewClientDialog from "@/components/NewClientDialog";
+import { MoneyInput } from "@/components/ui/money-input";
+import { toCents, toDollars, toNumber } from "@/lib/money";
 
 interface LineItemInput {
   description: string;
@@ -74,6 +78,27 @@ export default function InvoiceCreate() {
     );
   const [dueDate, setDueDate] = useState("");
   const [paymentDue, setPaymentDue] = useState("upon_receipt");
+
+  // Net terms must actually produce a due date — selecting Net 15/30/60 used to
+  // persist due_date = null, so aging/past-due logic silently skipped the invoice.
+  const handlePaymentDueChange = (value: string) => {
+    setPaymentDue(value);
+    if (value === "upon_receipt") {
+      setDueDate("");
+      return;
+    }
+    if (value === "custom") return; // user picks the date in the date input
+    const days = { net_15: 15, net_30: 30, net_60: 60 }[value];
+    if (!days) return;
+    const d = new Date();
+    d.setDate(d.getDate() + days);
+    // yyyy-MM-dd in local time (matches date-only convention used app-wide)
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    setDueDate(`${y}-${m}-${day}`);
+  };
+
   const [subject, setSubject] = useState("");
   const [notes, setNotes] = useState("");
   const [internalNotes, setInternalNotes] = useState("");
@@ -84,6 +109,7 @@ export default function InvoiceCreate() {
   const [emailDialogOpen, setEmailDialogOpen] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const [smsDialogOpen, setSmsDialogOpen] = useState(false);
+  const [savedInvoiceId, setSavedInvoiceId] = useState<string | null>(editId ?? null);
   const [clientPreviewOpen, setClientPreviewOpen] = useState(false);
   const [acceptCard, setAcceptCard] = useState(true);
   const [acceptACH, setAcceptACH] = useState(true);
@@ -99,11 +125,11 @@ export default function InvoiceCreate() {
   const [discountType, setDiscountType] = useState<"percent" | "dollar">("dollar");
   const [discountValue, setDiscountValue] = useState(0);
   const [showDiscount, setShowDiscount] = useState(false);
-  // Percentage, e.g. 7.5 — carried over from a source quote's tax_rate.
-  const [taxRate, setTaxRate] = useState(0);
-  const [showTax, setShowTax] = useState(false);
   const [depositAmount, setDepositAmount] = useState(0);
   const [showDeposit, setShowDeposit] = useState(false);
+  const [taxRate, setTaxRate] = useState(0);
+  const [showTax, setShowTax] = useState(false);
+  const [linkedQuoteId, setLinkedQuoteId] = useState<string | null>(null);
 
   // Subscription enrollment invite (admin-only)
   const [enrollSubscription, setEnrollSubscription] = useState(false);
@@ -112,6 +138,11 @@ export default function InvoiceCreate() {
   const [generatingSubLink, setGeneratingSubLink] = useState(false);
 
   // Partner referral
+  const [partnerReferral, setPartnerReferral] = useState<PartnerReferralValue>({
+    partner_company_id: null,
+    rev_share_type: null,
+    rev_share_value: null,
+  });
 
   // Pre-populate from job
   const { data: jobData } = useQuery({
@@ -129,6 +160,7 @@ export default function InvoiceCreate() {
       let quoteTotal = 0;
       let quoteTaxRate = 0;
       let quoteDiscountCents = 0;
+      const quoteId: string | null = (job as any).quote_id || null;
 
       if ((job as any).quote_id) {
         // Fetch quote line items
@@ -138,14 +170,10 @@ export default function InvoiceCreate() {
           .eq("quote_id", (job as any).quote_id)
           .order("sort_order");
         if (qli && qli.length > 0) {
-          items = qli
-            // Optional lines the customer declined are excluded from the quote's
-            // amount_total, so billing them here would overcharge.
-            .filter((li: any) => !String(li.description || "").startsWith("[OPTIONAL] "))
-            .map((li: any) => ({ description: li.description, detailDescription: "", quantity: li.quantity, unit_amount: li.unit_amount / 100 }));
+          items = qli.map((li: any) => ({ description: li.description, detailDescription: "", quantity: li.quantity, unit_amount: li.unit_amount / 100 }));
         }
 
-        // Fetch quote to get total, tax and discount
+        // Fetch quote to get total
         const { data: quote } = await supabase
           .from("quotes")
           .select("amount_total, deposit_mode, deposit_type, deposit_value, tax_rate, discount_amount")
@@ -153,9 +181,8 @@ export default function InvoiceCreate() {
           .single();
         if (quote) {
           quoteTotal = quote.amount_total;
-          quoteTaxRate = Number((quote as any).tax_rate) || 0;
-          // discount_amount is stored in CENTS on quotes.
-          quoteDiscountCents = Number((quote as any).discount_amount) || 0;
+          quoteTaxRate = toNumber((quote as any).tax_rate, 0);
+          quoteDiscountCents = Math.round(toNumber((quote as any).discount_amount, 0));
         }
 
         // Check for existing paid invoices linked to this job (deposits already collected)
@@ -169,14 +196,13 @@ export default function InvoiceCreate() {
           depositPaidCents = paidInvoices.reduce((sum: number, inv: any) => sum + (inv.amount_paid || 0), 0);
         }
 
-        // Also check invoices with description matching deposit for this quote
+        // Also check invoices linked to this quote (deposits collected directly)
         if (depositPaidCents === 0) {
           const { data: depositInvoices } = await supabase
             .from("invoices")
             .select("amount_paid")
-            .eq("customer_id", job.customer_id)
             .eq("status", "paid")
-            .ilike("description", `%Deposit for Quote%${(job as any).quote_id.slice(0, 8).toUpperCase()}%`);
+            .eq("quote_id", (job as any).quote_id);
           if (depositInvoices && depositInvoices.length > 0) {
             depositPaidCents = depositInvoices.reduce((sum: number, inv: any) => sum + (inv.amount_paid || 0), 0);
           }
@@ -185,29 +211,30 @@ export default function InvoiceCreate() {
       if (items.length === 0 && job.estimated_cost) {
         items = [{ description: job.title, detailDescription: "", quantity: 1, unit_amount: Number(job.estimated_cost) }];
       }
-      return { job, items, depositPaidCents, quoteTotal, quoteTaxRate, quoteDiscountCents };
+      return { job, items, depositPaidCents, quoteTotal, quoteId, quoteTaxRate, quoteDiscountCents };
     },
     enabled: !!jobId && canAccess,
   });
 
   useEffect(() => {
     if (jobData && !prepopulated) {
-      const { job, items, depositPaidCents, quoteTaxRate, quoteDiscountCents } = jobData;
+      const { job, items, depositPaidCents, quoteId, quoteTaxRate, quoteDiscountCents } = jobData;
       setSelectedCustomerId(job.customer_id || "");
-      setSelectedLocationId(job.property_id || "");
+      setSelectedLocationId(job.location_id || "");
       setSubject(`Invoice for Job #${job.job_number}`);
       setLinkedJobId(job.id);
+      setLinkedQuoteId(quoteId || null);
 
-      // Carry the quote's discount and tax across — otherwise the invoice
-      // silently bills the pre-tax, pre-discount subtotal.
-      if (quoteDiscountCents > 0) {
-        setDiscountType("dollar");
-        setDiscountValue(quoteDiscountCents / 100);
-        setShowDiscount(true);
-      }
+      // Carry the quote's tax and discount over so the invoice total matches
+      // what the customer approved.
       if (quoteTaxRate > 0) {
         setTaxRate(quoteTaxRate);
         setShowTax(true);
+      }
+      if (quoteDiscountCents > 0) {
+        setDiscountType("dollar");
+        setDiscountValue(toDollars(quoteDiscountCents));
+        setShowDiscount(true);
       }
 
       if (depositPaidCents > 0 && items.length > 0) {
@@ -243,14 +270,26 @@ export default function InvoiceCreate() {
     if (editData && !editPrepopulated) {
       setSelectedCustomerId(editData.customer_id);
       // Will be replaced with junction rows below if any exist
-      setSelectedLocationIds(editData.property_id ? [editData.property_id] : []);
+      setSelectedLocationIds(editData.location_id ? [editData.location_id] : []);
       setSubject(editData.description || "");
       setNotes("");
       setInternalNotes(editData.notes || "");
       setLinkedJobId(editData.job_id || null);
+      setLinkedQuoteId((editData as any).quote_id || null);
+      if (toNumber((editData as any).tax_rate, 0) > 0) {
+        setTaxRate(toNumber((editData as any).tax_rate, 0));
+        setShowTax(true);
+      }
       if (editData.due_date) {
         setPaymentDue("custom");
         setDueDate(editData.due_date);
+      }
+      if ((editData as any).partner_company_id) {
+        setPartnerReferral({
+          partner_company_id: (editData as any).partner_company_id,
+          rev_share_type: (editData as any).rev_share_type ?? null,
+          rev_share_value: (editData as any).rev_share_value ?? null,
+        });
       }
       if ((editData as any).accept_card !== undefined && (editData as any).accept_card !== null) {
         setAcceptCard(!!(editData as any).accept_card);
@@ -274,10 +313,10 @@ export default function InvoiceCreate() {
       (async () => {
         const { data: links } = await supabase
           .from("invoice_locations")
-          .select("property_id")
+          .select("location_id")
           .eq("invoice_id", editData.id);
         if (links && links.length > 0) {
-          setSelectedLocationIds(links.map((l: any) => l.property_id));
+          setSelectedLocationIds(links.map((l: any) => l.location_id));
         }
       })();
     }
@@ -405,12 +444,10 @@ export default function InvoiceCreate() {
     return discountType === "percent" ? subtotal * (discountValue / 100) : discountValue;
   }, [subtotal, discountType, discountValue]);
 
-  // Tax applies to the discounted subtotal; the deposit is a payment credit, so
-  // it comes off after tax (same order as QuoteCreate).
-  const taxDollars = useMemo(
-    () => (taxRate > 0 ? Math.max(0, subtotal - discountDollars) * (taxRate / 100) : 0),
-    [subtotal, discountDollars, taxRate]
-  );
+  const taxDollars = useMemo(() => {
+    if (taxRate <= 0) return 0;
+    return toDollars(Math.round(toCents(Math.max(0, subtotal - discountDollars)) * taxRate / 100));
+  }, [subtotal, discountDollars, taxRate]);
 
   const total = useMemo(
     () => Math.max(0, subtotal - discountDollars + taxDollars - depositAmount),
@@ -445,7 +482,7 @@ export default function InvoiceCreate() {
             body: {
               action: "create_subscription_link",
               customer_id: selectedCustomerId,
-              property_id: loc.id,
+              location_id: loc.id,
             },
           });
           if (error) throw error;
@@ -477,6 +514,16 @@ export default function InvoiceCreate() {
       return;
     }
 
+    // Deposit must never exceed the invoice total (would persist a negative total).
+    if (depositAmount > 0 && depositAmount > subtotal - discountDollars + taxDollars + 0.005) {
+      toast({
+        title: "Deposit exceeds total",
+        description: "The deposit applied must not exceed the invoice total.",
+        variant: "destructive",
+      });
+      return;
+    }
+
     // Build final line items: base items + discount + deposit as line items
     const finalItems = [...allValidItems];
     if (discountDollars > 0) {
@@ -497,7 +544,7 @@ export default function InvoiceCreate() {
           body: {
             action: "update",
             invoice_id: editId,
-            property_id: selectedLocationId || null,
+            location_id: selectedLocationId || null,
             line_items: finalItems.map((li) => ({
               description: li.detailDescription?.trim()
                 ? `${li.description} — ${li.detailDescription.trim()}`
@@ -508,6 +555,9 @@ export default function InvoiceCreate() {
             due_date: dueDate || null,
             description: subject,
             notes: internalNotes,
+            partner_company_id: partnerReferral.partner_company_id,
+            rev_share_type: partnerReferral.rev_share_type,
+            rev_share_value: partnerReferral.rev_share_value,
             accept_card: acceptCard,
             accept_ach: acceptACH,
           },
@@ -517,9 +567,15 @@ export default function InvoiceCreate() {
         }
         // Sync property links
         await supabase.from("invoice_locations").delete().eq("invoice_id", editId);
+        // Persist document-level totals metadata
+        await supabase.from("invoices").update({
+          tax_rate: taxRate,
+          discount_amount: toCents(discountDollars),
+          quote_id: linkedQuoteId,
+        } as any).eq("id", editId);
         if (selectedLocationIds.length > 0) {
           await supabase.from("invoice_locations").insert(
-            selectedLocationIds.map((lid) => ({ invoice_id: editId, property_id: lid }))
+            selectedLocationIds.map((lid) => ({ invoice_id: editId, location_id: lid }))
           );
         }
         toast({ title: "Invoice updated" });
@@ -527,12 +583,13 @@ export default function InvoiceCreate() {
         queryClient.invalidateQueries({ queryKey: ["invoice", editId] });
         if (enrollSubscription) await generateSubscriptionInvite();
         if (!stayOnPage && !enrollSubscription) navigate(`/invoices/${editId}`);
+        return editId as string;
       } else {
         const { data, error } = await supabase.functions.invoke("manage-invoices", {
           body: {
             action: "create",
             customer_id: selectedCustomerId,
-            property_id: selectedLocationId || null,
+            location_id: selectedLocationId || null,
             job_id: linkedJobId || null,
             // When saving as a draft we skip Stripe entirely. This lets us save
             // invoices for customers without an email — Stripe is created
@@ -548,6 +605,9 @@ export default function InvoiceCreate() {
             due_date: dueDate || null,
             description: subject,
             notes: internalNotes,
+            partner_company_id: partnerReferral.partner_company_id,
+            rev_share_type: partnerReferral.rev_share_type,
+            rev_share_value: partnerReferral.rev_share_value,
             accept_card: acceptCard,
             accept_ach: acceptACH,
           },
@@ -557,18 +617,34 @@ export default function InvoiceCreate() {
         }
 
         const newInvoiceId = data?.invoice?.id;
+        if (newInvoiceId) {
+          await supabase.from("invoices").update({
+            tax_rate: taxRate,
+            discount_amount: toCents(discountDollars),
+            quote_id: linkedQuoteId,
+          } as any).eq("id", newInvoiceId);
+        }
         if (newInvoiceId && selectedLocationIds.length > 0) {
           await supabase.from("invoice_locations").insert(
-            selectedLocationIds.map((lid) => ({ invoice_id: newInvoiceId, property_id: lid }))
+            selectedLocationIds.map((lid) => ({ invoice_id: newInvoiceId, location_id: lid }))
           );
         }
 
         if (andSend && data?.invoice?.id) {
-          await supabase.functions.invoke("manage-invoices", {
+          // Finalize actually sends the invoice — a failure here must not
+          // report success, or the customer never gets an email that the
+          // office thinks went out.
+          const { data: finalizeData, error: finalizeError } = await supabase.functions.invoke("manage-invoices", {
             body: { action: "finalize", invoice_id: data.invoice.id },
           });
-          toast({ title: "Invoice created and sent" });
-          logActivity({ action: "created", entityType: "invoice", entityId: data.invoice.id, entityLabel: subject || "Invoice", metadata: { sent: true } });
+          if (finalizeError || (finalizeData as any)?.error) {
+            const msg = (finalizeError as any)?.message || (finalizeData as any)?.error || "Unknown error";
+            toast({ title: "Invoice saved, but sending failed", description: `The invoice exists as a draft. Try sending it from the invoice screen. (${msg})`, variant: "destructive" });
+            logActivity({ action: "created", entityType: "invoice", entityId: data.invoice.id, entityLabel: subject || "Invoice", metadata: { sendFailed: true } });
+          } else {
+            toast({ title: "Invoice created and sent" });
+            logActivity({ action: "created", entityType: "invoice", entityId: data.invoice.id, entityLabel: subject || "Invoice", metadata: { sent: true } });
+          }
         } else {
           toast({ title: "Invoice saved as draft" });
           logActivity({ action: "created", entityType: "invoice", entityId: data?.invoice?.id, entityLabel: subject || "Invoice" });
@@ -578,15 +654,17 @@ export default function InvoiceCreate() {
         if (enrollSubscription) {
           await generateSubscriptionInvite();
           // stay on the page so the user can send the enrollment email
-        } else {
+        } else if (!stayOnPage) {
           navigate("/invoices");
         }
+        return (newInvoiceId as string) || null;
       }
     } catch (err: any) {
       toast({ title: "Error", description: err.message, variant: "destructive" });
     } finally {
       setCreating(false);
     }
+    return null;
   };
 
   const handleDelete = async () => {
@@ -654,12 +732,12 @@ export default function InvoiceCreate() {
   const mobileForm = (
     <div className="lg:hidden min-h-screen mobile-keyboard-safe-page bg-card pb-[calc(9rem+env(safe-area-inset-bottom)+var(--keyboard-inset-height))]">
       {/* Header bar */}
-      <div className="sticky top-0 z-10 bg-card border-b border-border px-4 py-3 flex items-center justify-between">
+      <div className="sticky top-0 z-10 bg-card border-b border-border px-4 py-3 flex items-center justify-between pt-[max(0.75rem,env(safe-area-inset-top))]">
         <div className="flex items-center gap-3">
           <button onClick={() => editId ? navigate(`/invoices/${editId}`) : navigate(-1)} className="p-1">
             <X className="h-5 w-5 text-foreground" />
           </button>
-          <span className="text-lg font-bold text-foreground">
+          <span className="font-display text-lg font-bold text-heading tracking-normal">
             {editId ? "Edit Invoice" : "New Invoice"}
           </span>
         </div>
@@ -676,7 +754,7 @@ export default function InvoiceCreate() {
       </div>
 
       {/* Accent bar */}
-      <div className="h-1 bg-primary" />
+      
 
       {/* Billed to section */}
       <div className="px-4 pt-5 pb-5">
@@ -706,7 +784,7 @@ export default function InvoiceCreate() {
       </div>
 
       {/* Accent bar */}
-      <div className="h-1 bg-primary" />
+      
 
       {/* Overview section */}
       <div className="px-4 pt-5 pb-5">
@@ -769,7 +847,7 @@ export default function InvoiceCreate() {
           {/* Payment due */}
           <div className="border border-border rounded-lg px-4 py-3">
             <p className="text-[11px] text-muted-foreground mb-0.5">Payment due</p>
-            <Select value={paymentDue} onValueChange={setPaymentDue}>
+            <Select value={paymentDue} onValueChange={handlePaymentDueChange}>
               <SelectTrigger className="border-0 p-0 h-auto shadow-none text-sm focus:ring-0 bg-transparent [&>svg]:text-foreground">
                 <SelectValue />
               </SelectTrigger>
@@ -808,7 +886,7 @@ export default function InvoiceCreate() {
       </div>
 
       {/* Accent bar */}
-      <div className="h-1 bg-primary" />
+      
 
       {/* Product / Service */}
       <div className="px-4 pt-5 pb-2">
@@ -857,7 +935,7 @@ export default function InvoiceCreate() {
       </div>
 
       {/* Accent bar */}
-      <div className="h-1 bg-primary" />
+      
 
       {/* Totals */}
       <div className="px-4 py-4 space-y-3">
@@ -878,11 +956,23 @@ export default function InvoiceCreate() {
                   <SelectItem value="percent">%</SelectItem>
                 </SelectContent>
               </Select>
-              <MoneyInput
-                value={discountValue}
-                onValueChange={setDiscountValue}
-                className="h-8 w-20 text-sm text-right"
-              />
+              {discountType === "percent" ? (
+                <Input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step="0.5"
+                  value={discountValue || ""}
+                  onChange={(e) => setDiscountValue(toNumber(e.target.value, 0))}
+                  className="h-8 w-20 text-sm text-right"
+                />
+              ) : (
+                <MoneyInput
+                  valueCents={toCents(discountValue)}
+                  onChangeCents={(c) => setDiscountValue(toDollars(c))}
+                  className="h-8 w-24 text-sm text-right"
+                />
+              )}
               <button onClick={() => { setShowDiscount(false); setDiscountValue(0); }} className="text-muted-foreground hover:text-destructive">
                 <X className="h-4 w-4" />
               </button>
@@ -901,11 +991,13 @@ export default function InvoiceCreate() {
           <span className="text-foreground">Tax</span>
           {showTax ? (
             <div className="flex items-center gap-2">
-              <MoneyInput
-                value={taxRate}
-                onValueChange={setTaxRate}
+              <Input
+                type="number"
+                min={0}
                 max={100}
                 step="0.5"
+                value={taxRate || ""}
+                onChange={(e) => setTaxRate(toNumber(e.target.value, 0))}
                 className="h-8 w-20 text-sm text-right"
               />
               <span className="text-sm text-muted-foreground">%</span>
@@ -920,17 +1012,16 @@ export default function InvoiceCreate() {
         {showTax && taxDollars > 0 && (
           <div className="flex justify-between text-[13px] text-muted-foreground pl-4">
             <span />
-            <span>{formatDollars(taxDollars)}</span>
+            <span>+{formatDollars(taxDollars)}</span>
           </div>
         )}
         <div className="flex justify-between text-[15px]">
           <span className="text-foreground">Deposit</span>
           {showDeposit ? (
             <div className="flex items-center gap-2">
-              <span className="text-sm text-muted-foreground">$</span>
               <MoneyInput
-                value={depositAmount}
-                onValueChange={setDepositAmount}
+                valueCents={toCents(depositAmount)}
+                onChangeCents={(c) => setDepositAmount(toDollars(c))}
                 className="h-8 w-24 text-sm text-right"
               />
               <button onClick={() => { setShowDeposit(false); setDepositAmount(0); }} className="text-muted-foreground hover:text-destructive">
@@ -996,7 +1087,7 @@ export default function InvoiceCreate() {
       </div>
 
       {/* Accent bar */}
-      <div className="h-1 bg-primary" />
+      
 
       {/* Contract / Disclaimer */}
       <div className="px-4">
@@ -1031,7 +1122,7 @@ export default function InvoiceCreate() {
                   <DropdownMenuItem onClick={() => { handleSave(false, true).then(() => setEmailDialogOpen(true)); }}>
                     <Mail className="h-4 w-4 mr-2" /> Send as Email
                   </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => { handleSave(false, true).then(() => setSmsDialogOpen(true)); }}>
+                  <DropdownMenuItem onClick={() => { handleSave(false, true).then((id) => { if (id) { setSavedInvoiceId(id); setSmsDialogOpen(true); } }); }}>
                     <MessageSquare className="h-4 w-4 mr-2" /> Send as Text Message
                   </DropdownMenuItem>
                 </DropdownMenuContent>
@@ -1058,12 +1149,17 @@ export default function InvoiceCreate() {
             onOpenChange={setEmailDialogOpen}
             onSend={async () => {
               try {
-                await supabase.functions.invoke("manage-invoices", { body: { action: "finalize", invoice_id: editId } });
+                // invoke throws on function/HTTP errors, but a 200 body with
+                // {error} still means the send failed — check both.
+                const { data: finData, error: finError } = await supabase.functions.invoke("manage-invoices", { body: { action: "finalize", invoice_id: editId } });
+                if (finError || (finData as any)?.error) {
+                  throw new Error((finError as any)?.message || (finData as any)?.error || "Send failed");
+                }
                 toast({ title: "Invoice sent" });
                 queryClient.invalidateQueries({ queryKey: ["invoice", editId] });
                 navigate(`/invoices/${editId}`);
               } catch (err: any) {
-                toast({ title: "Error", description: err.message, variant: "destructive" });
+                toast({ title: "Invoice saved, but sending failed", description: err.message, variant: "destructive" });
               }
             }}
             customerName={selectedCustomer.name}
@@ -1082,6 +1178,7 @@ export default function InvoiceCreate() {
             invoiceNumber={invoiceNumber}
             companyName={company?.company_name || "Your Company"}
             totalFormatted={formatDollars(total)}
+            invoiceId={savedInvoiceId || editId || null}
           />
         </>
       )}
@@ -1117,23 +1214,19 @@ export default function InvoiceCreate() {
   // ── DESKTOP INVOICE FORM (Jobber-style) ──
   const desktopForm = (
     <div className="hidden lg:block min-h-screen bg-background pb-32">
-      {/* Top accent strip */}
-      <div className="h-1.5 bg-primary" />
-
-      <div className="max-w-[1400px] mx-auto px-8 py-6">
+      <div className="w-full px-8 py-6">
         {/* Page title */}
         <div className="flex items-center gap-3 mb-5">
-          <div className="h-9 w-9 rounded-md bg-primary/10 flex items-center justify-center">
-            <span className="text-primary font-bold text-lg">$</span>
+          <div className="h-9 w-9 rounded-lg bg-primary flex items-center justify-center">
+            <ReceiptTextIcon className="h-5 w-5 text-white" />
           </div>
-          <h1 className="text-2xl font-bold text-primary">
+          <h1 className="font-display text-[26px] font-bold text-heading tracking-normal">
             {editId ? `Invoice #${invoiceNumber}` : "New Invoice"}
           </h1>
         </div>
 
         {/* Header card */}
-        <div className="bg-secondary/40 rounded-lg border border-border shadow-sm overflow-hidden">
-          <div className="h-1.5 bg-primary" />
+        <div className="bg-card rounded-lg border border-border shadow-low overflow-hidden">
           <div className="p-6 space-y-5">
             {/* Subject (floating label, full width) */}
             <div className="relative">
@@ -1212,7 +1305,7 @@ export default function InvoiceCreate() {
                 </div>
                 <div className="flex items-center justify-between gap-4">
                   <span className="text-sm font-semibold text-foreground">Payment terms</span>
-                  <Select value={paymentDue} onValueChange={setPaymentDue}>
+                  <Select value={paymentDue} onValueChange={handlePaymentDueChange}>
                     <SelectTrigger className="h-10 max-w-[260px] w-full text-sm">
                       <SelectValue />
                     </SelectTrigger>
@@ -1272,10 +1365,9 @@ export default function InvoiceCreate() {
         <div className="h-6" />
 
         {/* Product / Service card */}
-        <div className="bg-card rounded-lg border border-border shadow-sm overflow-hidden">
-          <div className="h-1.5 bg-primary" />
+        <div className="bg-card rounded-lg border border-border shadow-low overflow-hidden">
           <div className="p-6">
-            <h2 className="text-lg font-bold text-foreground mb-4">Product / Service</h2>
+            <h2 className="font-display text-lg font-bold text-heading tracking-normal mb-4">Product / Service</h2>
 
             {lineItems.length === 0 && (
               <p className="text-sm text-muted-foreground mb-4">No line items yet. Add your first one below.</p>
@@ -1296,7 +1388,7 @@ export default function InvoiceCreate() {
                         onProductSelect={(product) => {
                           updateLineItem(idx, "description", product.name);
                           updateLineItem(idx, "detailDescription", product.description || "");
-                          updateLineItem(idx, "unit_amount", Number(product.unit_cost) || 0);
+                          updateLineItem(idx, "unit_amount", productPrice(product));
                         }}
                         placeholder=""
                         className="h-14 pt-6 pb-2 text-[15px] font-medium"
@@ -1319,9 +1411,8 @@ export default function InvoiceCreate() {
                         Unit price
                       </Label>
                       <MoneyInput
-                        value={li.unit_amount}
-                        onValueChange={(val) => updateLineItem(idx, "unit_amount", val)}
-                        placeholder="$0.00"
+                        valueCents={toCents(li.unit_amount)}
+                        onChangeCents={(c) => updateLineItem(idx, "unit_amount", toDollars(c))}
                         className="h-14 pt-6 pb-2 text-[15px]"
                       />
                     </div>
@@ -1402,11 +1493,23 @@ export default function InvoiceCreate() {
                           <SelectItem value="percent">%</SelectItem>
                         </SelectContent>
                       </Select>
-                      <MoneyInput
-                        value={discountValue}
-                        onValueChange={setDiscountValue}
-                        className="h-7 w-20 text-sm text-right"
-                      />
+                      {discountType === "percent" ? (
+                        <Input
+                          type="number"
+                          min={0}
+                          max={100}
+                          step="0.5"
+                          value={discountValue || ""}
+                          onChange={(e) => setDiscountValue(toNumber(e.target.value, 0))}
+                          className="h-7 w-20 text-sm text-right"
+                        />
+                      ) : (
+                        <MoneyInput
+                          valueCents={toCents(discountValue)}
+                          onChangeCents={(c) => setDiscountValue(toDollars(c))}
+                          className="h-7 w-24 text-sm text-right"
+                        />
+                      )}
                       <button onClick={() => { setShowDiscount(false); setDiscountValue(0); }} className="text-muted-foreground hover:text-destructive">
                         <X className="h-3.5 w-3.5" />
                       </button>
@@ -1425,11 +1528,13 @@ export default function InvoiceCreate() {
                   <span className="text-muted-foreground">Tax</span>
                   {showTax ? (
                     <div className="flex items-center gap-2">
-                      <MoneyInput
-                        value={taxRate}
-                        onValueChange={setTaxRate}
+                      <Input
+                        type="number"
+                        min={0}
                         max={100}
                         step="0.5"
+                        value={taxRate || ""}
+                        onChange={(e) => setTaxRate(toNumber(e.target.value, 0))}
                         className="h-7 w-20 text-sm text-right"
                       />
                       <span className="text-xs text-muted-foreground">%</span>
@@ -1444,7 +1549,7 @@ export default function InvoiceCreate() {
                 {showTax && taxDollars > 0 && (
                   <div className="flex justify-between text-xs text-muted-foreground">
                     <span />
-                    <span>{formatDollars(taxDollars)}</span>
+                    <span>+{formatDollars(taxDollars)}</span>
                   </div>
                 )}
                 <div className="flex justify-between text-sm pt-2 border-t border-border">
@@ -1455,10 +1560,9 @@ export default function InvoiceCreate() {
                   <span className="text-muted-foreground">Deposits</span>
                   {showDeposit ? (
                     <div className="flex items-center gap-2">
-                      <span className="text-xs text-muted-foreground">$</span>
                       <MoneyInput
-                        value={depositAmount}
-                        onValueChange={setDepositAmount}
+                        valueCents={toCents(depositAmount)}
+                        onChangeCents={(c) => setDepositAmount(toDollars(c))}
                         className="h-7 w-24 text-sm text-right"
                       />
                       <button onClick={() => { setShowDeposit(false); setDepositAmount(0); }} className="text-muted-foreground hover:text-destructive">
@@ -1549,10 +1653,6 @@ export default function InvoiceCreate() {
           </div>
         </div>
 
-        {/* Partner Referral */}
-        <div className="mt-6">
-        </div>
-
       </div>
 
       {/* Sticky bottom action bar */}
@@ -1560,7 +1660,7 @@ export default function InvoiceCreate() {
         "fixed bottom-0 left-0 right-0 bg-card border-t border-border z-30 shadow-[0_-4px_12px_-4px_hsl(var(--foreground)/0.06)]",
         keyboardVisible && "hidden"
       )}>
-        <div className="max-w-[1400px] mx-auto px-8 py-3 flex items-center justify-between gap-3">
+        <div className="w-full px-8 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             {editId && (
               <button
@@ -1611,9 +1711,9 @@ export default function InvoiceCreate() {
                   </DropdownMenuItem>
                   <DropdownMenuItem onClick={() => {
                     if (editId) {
-                      handleSave(false, true).then(() => setSmsDialogOpen(true));
+                      handleSave(false, true).then((id) => { if (id) { setSavedInvoiceId(id); setSmsDialogOpen(true); } });
                     } else {
-                      handleSave(false);
+                      handleSave(false, true).then((id) => { if (id) { setSavedInvoiceId(id); setSmsDialogOpen(true); } });
                     }
                   }}>
                     <MessageSquare className="h-4 w-4 mr-2" /> Save and Send as Text
@@ -1633,12 +1733,17 @@ export default function InvoiceCreate() {
             onOpenChange={setEmailDialogOpen}
             onSend={async () => {
               try {
-                await supabase.functions.invoke("manage-invoices", { body: { action: "finalize", invoice_id: editId } });
+                // invoke throws on function/HTTP errors, but a 200 body with
+                // {error} still means the send failed — check both.
+                const { data: finData, error: finError } = await supabase.functions.invoke("manage-invoices", { body: { action: "finalize", invoice_id: editId } });
+                if (finError || (finData as any)?.error) {
+                  throw new Error((finError as any)?.message || (finData as any)?.error || "Send failed");
+                }
                 toast({ title: "Invoice sent" });
                 queryClient.invalidateQueries({ queryKey: ["invoice", editId] });
                 navigate(`/invoices/${editId}`);
               } catch (err: any) {
-                toast({ title: "Error", description: err.message, variant: "destructive" });
+                toast({ title: "Invoice saved, but sending failed", description: err.message, variant: "destructive" });
               }
             }}
             customerName={selectedCustomer.name}
@@ -1657,6 +1762,7 @@ export default function InvoiceCreate() {
             invoiceNumber={invoiceNumber}
             companyName={company?.company_name || "Your Company"}
             totalFormatted={formatDollars(total)}
+            invoiceId={savedInvoiceId || editId || null}
           />
         </>
       )}
@@ -1669,10 +1775,12 @@ export default function InvoiceCreate() {
     invoice_line_items: lineItems.map(li => ({
       description: li.description,
       quantity: li.quantity,
-      unit_amount: li.unit_amount * 100,
-      amount: li.quantity * li.unit_amount * 100,
+      // Integer cents — raw float math here produced fractional-cent amounts
+      // (e.g. 4.1 * 100 = 409.99999…) that poisoned payment matching.
+      unit_amount: Math.round(li.unit_amount * 100),
+      amount: Math.round(li.quantity * li.unit_amount * 100),
     })),
-    amount_due: total * 100,
+    amount_due: Math.round(total * 100),
     amount_paid: 0,
     status: editData?.status || "draft",
     due_date: dueDate || null,
@@ -1720,55 +1828,5 @@ export default function InvoiceCreate() {
         }}
       />
     </>
-  );
-}
-
-/* ─── Money Input ─── */
-// Keeps the user's raw keystrokes in local state while they type. Parsing on
-// every change (the old `parseFloat(e.target.value) || 0` pattern) throws away
-// in-progress entries: "0" collapses to an empty field and the decimal point in
-// "12.50" is swallowed. The parent still receives a parsed number on each
-// keystroke so totals stay live; the text is only normalized on blur.
-function MoneyInput({
-  value, onValueChange, className, placeholder, min = 0, max, step = "0.01",
-}: {
-  value: number;
-  onValueChange: (val: number) => void;
-  className?: string;
-  placeholder?: string;
-  min?: number;
-  max?: number;
-  step?: number | string;
-}) {
-  const [draft, setDraft] = useState<string | null>(null);
-  const pushedRef = useRef(value);
-
-  // The parent can replace the value out from under us (picking a catalog
-  // product, prefilling from a job) — drop the draft so the new number shows.
-  useEffect(() => {
-    if (value !== pushedRef.current) {
-      pushedRef.current = value;
-      setDraft(null);
-    }
-  }, [value]);
-
-  return (
-    <Input
-      type="number"
-      inputMode="decimal"
-      min={min}
-      max={max}
-      step={step}
-      value={draft ?? (value === 0 ? "" : String(value))}
-      onChange={(e) => {
-        setDraft(e.target.value);
-        const parsed = parseFloat(e.target.value);
-        pushedRef.current = Number.isFinite(parsed) ? parsed : 0;
-        onValueChange(pushedRef.current);
-      }}
-      onBlur={() => setDraft(null)}
-      className={className}
-      placeholder={placeholder}
-    />
   );
 }

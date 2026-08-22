@@ -1,0 +1,1 @@
+ALTER TABLE public.visits ADD COLUMN IF NOT EXISTS no_photo_confirmed boolean NOT NULL DEFAULT false;

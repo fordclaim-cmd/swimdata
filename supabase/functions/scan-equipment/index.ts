@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { aiConfig, aiEndpoint, aiHeaders } from "../_shared/ai.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -37,8 +38,7 @@ serve(async (req) => {
       });
     }
 
-    const LOVABLE_API_KEY = Deno.env.get("LOVABLE_API_KEY");
-    if (!LOVABLE_API_KEY) throw new Error("LOVABLE_API_KEY is not configured");
+    if (!aiConfig()) throw new Error("AI_API_KEY is not configured");
 
     const { imageBase64 } = await req.json();
     if (!imageBase64 || typeof imageBase64 !== "string") {
@@ -47,29 +47,51 @@ serve(async (req) => {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
+    // Payload cap: the client compresses to ~1600px JPEG (well under 2 MB).
+    // Anything larger is abuse of the paid vision endpoint, not real traffic.
+    if (imageBase64.length > 4 * 1024 * 1024) {
+      return new Response(JSON.stringify({ error: "Image too large" }), {
+        status: 413,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+    // Only inline data URLs are accepted — a remote URL here would make this
+    // function an SSRF-by-proxy through the AI gateway's fetcher.
+    if (!imageBase64.startsWith("data:image/")) {
+      return new Response(JSON.stringify({ error: "imageBase64 must be an inline data:image/* payload" }), {
+        status: 400,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
 
     const response = await fetch(
-      "https://ai.gateway.lovable.dev/v1/chat/completions",
+      aiEndpoint(),
       {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${LOVABLE_API_KEY}`,
-          "Content-Type": "application/json",
-        },
+        headers: aiHeaders(),
         body: JSON.stringify({
           model: "google/gemini-2.5-flash",
           messages: [
             {
               role: "system",
               content:
-                "You are a pool equipment identification expert. Analyze the photo and identify all pool-related equipment visible. For each piece of equipment, extract as much detail as possible including name, brand, model, serial number (if visible), and condition assessment.",
+                [
+                  "You are a pool equipment identification expert. Analyze the photo (equipment pad, data plates, labels) and identify the pool equipment visible.",
+                  "Read data plates/nameplates carefully and transcribe every rating you can see: horsepower, voltage, amperage, RPM/speed, BTU, filter square footage, salt cell plate count/output, capacity, model, serial, manufacture date/year.",
+                  "CRITICAL RULES:",
+                  "1. One entry per physical device. A pump wet-end label and its motor nameplate belong to the SAME pump — return a single pump entry that combines both, never two. Same for a heater cabinet and its compressor plate.",
+                  "2. Never return a copyright notice as the manufacture year. '© 2018 Zodiac Pool Systems' is the label design year, not the build date. Only fill `year` from a real manufacture date or date code; otherwise omit it and mention the copyright in notes.",
+                  "3. If a label shows a family/spec table listing several models side by side (e.g. C900 / C1200 / C1750), do NOT guess — omit `model` and note that the model identifier was not captured.",
+                  "4. Never invent values. Omit any field that is not legible; if a value is partly obscured, omit it rather than guessing the missing characters.",
+                  "5. Note anything that blocks sizing: unreadable pipe size, missing pool dimensions/volume, illegible pressure gauge.",
+                ].join(" "),
             },
             {
               role: "user",
               content: [
                 {
                   type: "text",
-                  text: "Identify all pool equipment in this photo. Return structured data for each piece of equipment found.",
+                  text: "Identify all pool equipment in this photo and return every specification you can read from labels or data plates.",
                 },
                 {
                   type: "image_url",
@@ -98,6 +120,11 @@ serve(async (req) => {
                             description:
                               "Equipment name/type (e.g. Variable Speed Pump, Sand Filter, Salt Chlorinator, Heater)",
                           },
+                          equipment_type: {
+                            type: "string",
+                            enum: ["pump", "filter", "heater", "salt_cell", "automation", "cleaner", "other"],
+                            description: "Normalized equipment category",
+                          },
                           brand: {
                             type: "string",
                             description:
@@ -110,6 +137,43 @@ serve(async (req) => {
                           serial_number: {
                             type: "string",
                             description: "Serial number if visible",
+                          },
+                          horsepower: {
+                            type: "string",
+                            description: "Horsepower / total HP rating as printed (e.g. 1.5 HP, 2.7 THP)",
+                          },
+                          voltage: {
+                            type: "string",
+                            description: "Voltage rating as printed (e.g. 115/230V)",
+                          },
+                          amperage: {
+                            type: "string",
+                            description: "Amperage rating as printed (e.g. 12.0/6.0 A)",
+                          },
+                          speed_type: {
+                            type: "string",
+                            description: "Speed type or RPM (e.g. Variable Speed, Single Speed, 3450 RPM)",
+                          },
+                          size: {
+                            type: "string",
+                            description: "Size/capacity (e.g. 420 sq ft filter, 400k BTU heater, 40k gal salt cell)",
+                          },
+                          year: {
+                            type: "string",
+                            description: "Manufacture year or date code if visible",
+                          },
+                          specs: {
+                            type: "array",
+                            description: "Any other readable ratings from the data plate",
+                            items: {
+                              type: "object",
+                              properties: {
+                                label: { type: "string" },
+                                value: { type: "string" },
+                              },
+                              required: ["label", "value"],
+                              additionalProperties: false,
+                            },
                           },
                           condition: {
                             type: "string",

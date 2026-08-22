@@ -12,8 +12,10 @@ import { SortableContext, verticalListSortingStrategy, useSortable, arrayMove } 
 import { CSS } from "@dnd-kit/utilities";
 import ProductServicePicker from "@/components/ProductServicePicker";
 import LineItemPickerSheet from "@/components/LineItemPickerSheet";
+import PartnerReferralSelector, { type PartnerReferralValue } from "@/components/PartnerReferralSelector";
 import QuoteSmsDialog from "@/components/QuoteSmsDialog";
 import QuoteEmailDialog from "@/components/QuoteEmailDialog";
+import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -25,9 +27,12 @@ import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Separator } from "@/components/ui/separator";
+import { MoneyInput } from "@/components/ui/money-input";
+import { toCents, toDollars, toNumber } from "@/lib/money";
 import { useToast } from "@/hooks/use-toast";
 import { removeStoredPaths } from "@/lib/storage-utils";
-import { useProductsServices, useInvalidateProductsServices } from "@/hooks/use-products-services";
+import { invalidateWorkOrderRelated } from "@/lib/query-keys";
+import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
 
 let nextLineId = 1;
 function makeLineId() { return `li-${nextLineId++}`; }
@@ -56,9 +61,13 @@ export default function QuoteCreate() {
   const preselectedLocationId = searchParams.get("location") || "";
   const requestId = searchParams.get("requestId") || "";
   const [saving, setSaving] = useState(false);
+  // Guards the Convert-to-Job flow (save + job insert) against double-taps.
+  const [acting, setActing] = useState(false);
   const [validationErrors, setValidationErrors] = useState<{ client?: boolean; location?: boolean; lineItemName?: boolean }>({});
   const [smsDialogOpen, setSmsDialogOpen] = useState(false);
+  const [savedQuoteId, setSavedQuoteId] = useState<string | null>(null);
   const [emailDialogOpen, setEmailDialogOpen] = useState(false);
+  const [clientPreviewOpen, setClientPreviewOpen] = useState(false);
   const [title, setTitle] = useState("");
   const [selectedCustomerId, setSelectedCustomerId] = useState(preselectedCustomerId);
   const [selectedLocationId, setSelectedLocationId] = useState(preselectedLocationId);
@@ -84,6 +93,11 @@ export default function QuoteCreate() {
     { id: makeLineId(), name: "", description: "", quantity: 1, unit_amount: 0, optional: false, image_file: null, image_preview: null },
   ]);
   const [addLineItemOpen, setAddLineItemOpen] = useState(false);
+  const [partnerReferral, setPartnerReferral] = useState<PartnerReferralValue>({
+    partner_company_id: null,
+    rev_share_type: null,
+    rev_share_value: null,
+  });
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
   const handleDragEnd = (event: DragEndEvent) => {
@@ -166,7 +180,7 @@ export default function QuoteCreate() {
     queryFn: async () => {
       const { data } = await supabase
         .from("requests")
-        .select("id, title, description, customer_id, property_id")
+        .select("id, title, description, customer_id, location_id")
         .eq("id", requestId)
         .single();
       return data;
@@ -179,7 +193,7 @@ export default function QuoteCreate() {
     setTitle((prev) => prev || sourceRequest.title || "");
     setNotes((prev) => prev || sourceRequest.description || "");
     setSelectedCustomerId((prev) => prev || sourceRequest.customer_id || "");
-    setSelectedLocationId((prev) => prev || sourceRequest.property_id || "");
+    setSelectedLocationId((prev) => prev || sourceRequest.location_id || "");
   }, [sourceRequest]);
 
   const { data: locations = [] } = useQuery({
@@ -220,6 +234,7 @@ export default function QuoteCreate() {
         name,
         description: description || null,
         unit_cost: unitCost,
+        unit_price: unitCost,
         type: "service",
       });
       if (error) throw error;
@@ -267,7 +282,13 @@ export default function QuoteCreate() {
     return stored;
   };
 
-  const handleSave = async (andSend = false) => {
+  const handleSave = async (andSend = false, stayOnPage = false) => {
+    // Email/SMS retry guard: if the quote was already saved this session,
+    // reuse it — re-running the insert created a duplicate quote row on every
+    // retry after a failed send.
+    if (savedQuoteId) {
+      return savedQuoteId;
+    }
     const errors: typeof validationErrors = {};
     if (!selectedCustomerId) errors.client = true;
     if (selectedCustomerId && locations.length > 0 && !selectedLocationId) errors.location = true;
@@ -297,7 +318,7 @@ export default function QuoteCreate() {
     try {
       const { data: quote, error: qErr } = await supabase.from("quotes").insert({
         customer_id: selectedCustomerId,
-        property_id: selectedLocationId || null,
+        location_id: selectedLocationId || null,
         subject: title || null,
         notes: notes || null,
         internal_notes: internalNotes || null,
@@ -311,6 +332,9 @@ export default function QuoteCreate() {
         deposit_mode: depositMode,
         deposit_type: depositMode === "deposit" ? depositType : depositMode === "schedule" ? scheduleType : "percent",
         deposit_value: depositMode === "deposit" ? depositValue : 0,
+        partner_company_id: partnerReferral.partner_company_id,
+        rev_share_type: partnerReferral.rev_share_type,
+        rev_share_value: partnerReferral.rev_share_value,
       } as any).select("id").single();
 
       if (qErr) throw qErr;
@@ -336,17 +360,18 @@ export default function QuoteCreate() {
       if (liErr) throw liErr;
 
       quoteSavedRef.current = true;
+      setSavedQuoteId(quote.id); // enables retry guard + SMS dialog target
       toast({ title: andSend ? "Quote created and sent" : "Quote saved as draft" });
       logActivity({ action: "created", entityType: "quote", entityId: quote.id, entityLabel: title || "Quote", metadata: { sent: andSend } });
       queryClient.invalidateQueries({ queryKey: ["quotes"] });
 
       if (requestId) {
         await supabase.from("requests").update({ status: "converted" as any }).eq("id", requestId);
-        queryClient.invalidateQueries({ queryKey: ["requests"] });
-        queryClient.invalidateQueries({ queryKey: ["request", requestId] });
+        invalidateWorkOrderRelated(queryClient, requestId);
       }
 
-      navigate("/quotes");
+      if (!stayOnPage) navigate("/quotes");
+      return quote.id as string;
     } catch (err: any) {
       toast({ title: "Error", description: err.message, variant: "destructive" });
     } finally {
@@ -369,7 +394,7 @@ export default function QuoteCreate() {
       {/* Top accent bar */}
       <div className="h-1 bg-destructive/60 w-full hidden lg:block" />
 
-      <div className="max-w-5xl mx-auto px-4 md:px-8 py-4 lg:py-6 space-y-6">
+      <div className="w-full px-4 md:px-8 py-4 lg:py-6 space-y-6">
         {/* Header section */}
         <div className="bg-card rounded-xl border border-border p-6 md:p-8 space-y-6">
           <h1 className="text-xl md:text-2xl font-extrabold text-foreground flex items-center gap-2">
@@ -522,7 +547,7 @@ export default function QuoteCreate() {
                         name: product.name,
                         description: product.description || "",
                         quantity: 1,
-                        unit_amount: Number(product.unit_cost) || 0,
+                        unit_amount: productPrice(product),
                         optional: false,
                         image_file: null,
                         image_preview: null,
@@ -542,7 +567,7 @@ export default function QuoteCreate() {
           <div className="p-6 md:p-8">
             <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-6">
               <div className="text-sm text-muted-foreground flex items-center gap-2">
-                👁 Client view <button className="text-primary underline text-xs font-medium">Change</button>
+                👁 Client view <button type="button" onClick={() => setClientPreviewOpen(true)} className="text-primary underline text-xs font-medium">Change</button>
               </div>
               <div className="w-full md:w-80 space-y-3">
                 <div className="flex justify-between text-sm">
@@ -553,9 +578,12 @@ export default function QuoteCreate() {
                 <div className="flex justify-between text-sm items-center">
                   <span className="text-muted-foreground">Discount</span>
                   {showDiscount ? (
-                    <div className="relative w-28">
-                      <span className="absolute left-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">$</span>
-                      <MoneyInput value={discountAmount} onValueChange={setDiscountAmount} className="h-8 text-xs text-right pl-5" />
+                    <div className="w-28">
+                      <MoneyInput
+                        valueCents={toCents(discountAmount)}
+                        onChangeCents={c => setDiscountAmount(toDollars(c))}
+                        className="h-8 text-xs text-right"
+                      />
                     </div>
                   ) : (
                     <button onClick={() => setShowDiscount(true)} className="text-primary underline text-xs font-medium">Add Discount</button>
@@ -566,7 +594,7 @@ export default function QuoteCreate() {
                   <span className="text-muted-foreground">Tax</span>
                   {showTax ? (
                     <div className="relative w-20">
-                      <MoneyInput value={taxRate} onValueChange={setTaxRate} max={100} step="0.5" className="h-8 text-xs text-right" />
+                      <Input type="number" min={0} max={100} step="0.5" value={taxRate || ""} onChange={e => setTaxRate(toNumber(e.target.value, 0))} className="h-8 text-xs text-right" />
                       <span className="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">%</span>
                     </div>
                   ) : (
@@ -693,12 +721,11 @@ export default function QuoteCreate() {
           />
         </div>
 
-        {/* Partner Referral */}
       </div>
 
       {/* Sticky footer */}
       <div className="fixed left-0 right-0 mobile-keyboard-safe-footer bg-card border-t border-border px-4 md:px-6 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] z-20">
-        <div className="max-w-5xl mx-auto flex items-center justify-end gap-3">
+        <div className="w-full flex items-center justify-end gap-3">
           <Button variant="outline" onClick={() => navigate(-1)} disabled={saving}>
             Cancel
           </Button>
@@ -718,11 +745,46 @@ export default function QuoteCreate() {
                   <Mail className="h-4 w-4 text-muted-foreground" />
                   Send as Email
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => setSmsDialogOpen(true)} className="gap-2 cursor-pointer">
+                <DropdownMenuItem onClick={() => { handleSave(false, true).then((id) => { if (id) { setSavedQuoteId(id); setSmsDialogOpen(true); } }); }} className="gap-2 cursor-pointer">
                   <MessageSquare className="h-4 w-4 text-muted-foreground" />
                   Send as Text Message
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => handleSave(false)} className="gap-2 cursor-pointer">
+                <DropdownMenuItem
+                  onClick={async () => {
+                    // Save the quote, then run the real conversion (same as
+                    // QuoteDetail): create the job, mark converted, open it.
+                    const id = await handleSave(false);
+                    if (!id) return;
+                    setActing(true);
+                    try {
+                      const { data: quote } = await supabase.from("quotes").select("subject, notes, customer_id, location_id, amount_total").eq("id", id).single();
+                      const { data: job, error: jobErr } = await supabase.from("jobs").insert({
+                        title: (quote as any)?.subject || "Job from Quote",
+                        description: `Converted from quote. ${(quote as any)?.notes || ""}`,
+                        customer_id: (quote as any)?.customer_id,
+                        location_id: (quote as any)?.location_id,
+                        quote_id: id,
+                        job_type: "service_call" as any,
+                        status: "pending" as any,
+                        priority: "normal" as any,
+                        estimated_cost: ((quote as any)?.amount_total || 0) / 100,
+                        created_by: user?.id,
+                      } as any).select("id").single();
+                      if (jobErr) throw jobErr;
+                      await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() } as any).eq("id", id);
+                      queryClient.invalidateQueries({ queryKey: ["quotes"] });
+                      queryClient.invalidateQueries({ queryKey: ["jobs"] });
+                      toast({ title: "Quote converted to job" });
+                      navigate(`/jobs/${job.id}`);
+                    } catch (err: any) {
+                      toast({ title: "Conversion failed", description: err.message, variant: "destructive" });
+                    } finally {
+                      setActing(false);
+                    }
+                  }}
+                  disabled={saving || acting}
+                  className="gap-2 cursor-pointer"
+                >
                   <ArrowRightLeft className="h-4 w-4 text-muted-foreground" />
                   Convert to Job
                 </DropdownMenuItem>
@@ -738,20 +800,64 @@ export default function QuoteCreate() {
 
       {selectedCustomer && (
         <>
+          <ClientPreviewDialog
+            open={clientPreviewOpen}
+            onOpenChange={setClientPreviewOpen}
+            type="quote"
+            data={{
+              subject: title || null,
+              customers: { name: selectedCustomer.name },
+              amount_total: totalCents,
+              quote_line_items: lineItems
+                .filter((li) => li.name.trim())
+                .map((li) => ({
+                  description: li.optional ? `[OPTIONAL] ${li.name}: ${li.description}` : `${li.name}: ${li.description}`,
+                  quantity: li.quantity,
+                  unit_amount: Math.round(li.unit_amount * 100),
+                  image_url: li.image_preview || null,
+                })),
+            }}
+          />
           <QuoteSmsDialog
             open={smsDialogOpen}
             onOpenChange={setSmsDialogOpen}
             customerName={selectedCustomer.name}
             customerPhone={selectedCustomer.phone || null}
             quoteNumber="Auto"
+            companyName={companySettings?.company_name || "Florida's Best Pools"}
+            quoteId={savedQuoteId}
           />
           <QuoteEmailDialog
             open={emailDialogOpen}
             onOpenChange={setEmailDialogOpen}
-            onMarkSent={async () => { await handleSave(true); }}
+            onSend={async ({ subject, message, sendCopy }) => {
+              // Save first (so the quote exists), then actually email it via
+              // the same edge function QuoteDetail uses. Previously this only
+              // flipped status to "sent" and never sent an email.
+              const savedId = await handleSave(true);
+              if (!savedId) throw new Error("Quote could not be saved");
+              const { data, error } = await supabase.functions.invoke("send-quote-email", {
+                body: {
+                  quote_id: savedId,
+                  subject,
+                  message,
+                  send_copy: sendCopy,
+                  origin: window.location.origin,
+                },
+              });
+              if (error || (data as any)?.error) {
+                const msg = (data as any)?.error || error?.message || "Could not send email";
+                toast({ title: "Quote saved, but email not sent", description: msg, variant: "destructive" });
+                throw new Error(msg);
+              }
+              toast({ title: `Quote emailed to ${(data as any)?.recipient || "client"}` });
+            }}
             customerName={selectedCustomer.name}
             customerEmail={selectedCustomer.email || null}
             quoteNumber="Auto"
+            companyName={companySettings?.company_name || "Florida's Best Pools"}
+            companyEmail={companySettings?.email || "Info@floridasbestpools.com"}
+            totalFormatted={formatDollars(totalCents / 100)}
           />
         </>
       )}
@@ -804,14 +910,24 @@ export default function QuoteCreate() {
                   </button>
                 </div>
                 {/* Value input */}
-                <MoneyInput
-                  value={depositValue}
-                  onValueChange={setDepositValue}
-                  max={depositType === "percent" ? 100 : undefined}
-                  step={depositType === "percent" ? 1 : 0.01}
-                  className="h-10 w-32 text-sm text-right"
-                  placeholder={depositType === "percent" ? "0%" : "$0.00"}
-                />
+                {depositType === "percent" ? (
+                  <Input
+                    type="number"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={depositValue || ""}
+                    onChange={e => setDepositValue(toNumber(e.target.value, 0))}
+                    className="h-10 w-32 text-sm text-right"
+                    placeholder="0%"
+                  />
+                ) : (
+                  <MoneyInput
+                    valueCents={toCents(depositValue)}
+                    onChangeCents={c => setDepositValue(toDollars(c))}
+                    className="h-10 w-32 text-sm text-right"
+                  />
+                )}
               </div>
             )}
 
@@ -870,9 +986,12 @@ export default function QuoteCreate() {
                   return (
                     <div key={idx} className="space-y-2">
                       <div className="grid grid-cols-[80px_1fr_100px_32px] gap-2 items-center">
-                        <MoneyInput
-                          value={payment.amount}
-                          onValueChange={val => {
+                        <Input
+                          type="number"
+                          min={0}
+                          value={payment.amount || ""}
+                          onChange={e => {
+                            const val = toNumber(e.target.value, 0);
                             setSchedulePayments(prev => prev.map((p, i) => i === idx ? { ...p, amount: val } : p));
                           }}
                           className="h-9 text-sm"
@@ -978,56 +1097,6 @@ export default function QuoteCreate() {
   );
 }
 
-/* ─── Money Input ─── */
-// Keeps the user's raw keystrokes in local state while they type. Parsing on
-// every change (the old `parseFloat(e.target.value) || 0` pattern) throws away
-// in-progress entries: "0" collapses to an empty field and the decimal point in
-// "12.50" is swallowed. The parent still receives a parsed number on each
-// keystroke so totals stay live; the text is only normalized on blur.
-function MoneyInput({
-  value, onValueChange, className, placeholder, min = 0, max, step = "0.01",
-}: {
-  value: number;
-  onValueChange: (val: number) => void;
-  className?: string;
-  placeholder?: string;
-  min?: number;
-  max?: number;
-  step?: number | string;
-}) {
-  const [draft, setDraft] = useState<string | null>(null);
-  const pushedRef = useRef(value);
-
-  // The parent can replace the value out from under us (picking a catalog
-  // product, clearing the form) — drop the draft so the new number shows.
-  useEffect(() => {
-    if (value !== pushedRef.current) {
-      pushedRef.current = value;
-      setDraft(null);
-    }
-  }, [value]);
-
-  return (
-    <Input
-      type="number"
-      inputMode="decimal"
-      min={min}
-      max={max}
-      step={step}
-      value={draft ?? (value === 0 ? "" : String(value))}
-      onChange={e => {
-        setDraft(e.target.value);
-        const parsed = parseFloat(e.target.value);
-        pushedRef.current = Number.isFinite(parsed) ? parsed : 0;
-        onValueChange(pushedRef.current);
-      }}
-      onBlur={() => setDraft(null)}
-      className={className}
-      placeholder={placeholder}
-    />
-  );
-}
-
 /* ─── Line Item Row ─── */
 function LineItemRow({
   item, index, isOnly, showNameError, onUpdate, onRemove, onImageSelect, onImageRemove, products, onSaveNewProduct,
@@ -1037,7 +1106,7 @@ function LineItemRow({
   onRemove: () => void;
   onImageSelect: (file: File) => void;
   onImageRemove: () => void;
-  products: { id: string; name: string; description: string | null; type: string; unit_cost: number | null }[];
+  products: { id: string; name: string; description: string | null; type: string; unit_cost: number | null; unit_price?: number | null }[];
   onSaveNewProduct: (name: string, description: string, unitCost: number) => void;
 }) {
   const fileRef = useRef<HTMLInputElement>(null);
@@ -1094,7 +1163,7 @@ function LineItemRow({
                     e.preventDefault();
                     onUpdate("name", p.name);
                     onUpdate("description", p.description || "");
-                    onUpdate("unit_amount", Number(p.unit_cost) || 0);
+                    onUpdate("unit_amount", productPrice(p));
                     setNameOpen(false);
                   }}
                 >
@@ -1102,9 +1171,7 @@ function LineItemRow({
                     <p className="text-sm font-medium text-foreground truncate">{p.name}</p>
                     {p.description && <p className="text-xs text-muted-foreground truncate">{p.description}</p>}
                   </div>
-                  {p.unit_cost != null && (
-                    <span className="text-xs font-medium text-foreground shrink-0">${Number(p.unit_cost).toFixed(2)}</span>
-                  )}
+                  <span className="text-xs font-medium text-foreground shrink-0">${productPrice(p).toFixed(2)}</span>
                 </button>
               ))}
               {item.name.trim() && !products.some(p => p.name.toLowerCase() === item.name.trim().toLowerCase()) && (
@@ -1139,11 +1206,10 @@ function LineItemRow({
         <div>
           <Label className="text-xs text-muted-foreground">Unit price</Label>
           <div className="relative mt-1">
-            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground">$</span>
             <MoneyInput
-              value={item.unit_amount}
-              onValueChange={val => onUpdate("unit_amount", val)}
-              className="h-11 pl-7 text-right"
+              valueCents={toCents(item.unit_amount)}
+              onChangeCents={c => onUpdate("unit_amount", toDollars(c))}
+              className="h-11 text-right"
             />
           </div>
         </div>

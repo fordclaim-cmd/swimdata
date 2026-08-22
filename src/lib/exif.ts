@@ -7,7 +7,12 @@ import piexif from "piexifjs";
  */
 export async function injectExif(
   jpegBlob: Blob,
-  meta: { lat?: number | null; lng?: number | null; takenAt?: string | null },
+  meta: {
+    lat?: number | null;
+    lng?: number | null;
+    takenAt?: string | null;
+    caption?: string | null;
+  },
 ): Promise<Blob> {
   // Coerce to image/jpeg — storage downloads sometimes come back as
   // application/octet-stream which would otherwise skip EXIF injection.
@@ -40,7 +45,27 @@ export async function injectExif(
       exifObj.GPS[piexif.GPSIFD.GPSLatitude] = piexif.GPSHelper.degToDmsRational(Math.abs(meta.lat));
       exifObj.GPS[piexif.GPSIFD.GPSLongitudeRef] = meta.lng >= 0 ? "E" : "W";
       exifObj.GPS[piexif.GPSIFD.GPSLongitude] = piexif.GPSHelper.degToDmsRational(Math.abs(meta.lng));
+      // GPS timestamp (UTC) so Photos/Lightroom/Google Photos read a complete GPS block.
+      if (meta.takenAt) {
+        const d = new Date(meta.takenAt);
+        if (!isNaN(d.getTime())) {
+          exifObj.GPS[piexif.GPSIFD.GPSDateStamp] =
+            `${d.getUTCFullYear()}:${pad(d.getUTCMonth() + 1)}:${pad(d.getUTCDate())}`;
+          exifObj.GPS[piexif.GPSIFD.GPSTimeStamp] = [
+            [d.getUTCHours(), 1],
+            [d.getUTCMinutes(), 1],
+            [d.getUTCSeconds(), 1],
+          ];
+        }
+      }
     }
+
+    if (meta.caption) {
+      // ASCII-only tags: strip anything piexifjs can't encode.
+      const ascii = meta.caption.replace(/[^\x20-\x7E]/g, "").slice(0, 200);
+      if (ascii) exifObj["0th"][piexif.ImageIFD.ImageDescription] = ascii;
+    }
+    exifObj["0th"][piexif.ImageIFD.Software] = "Florida's Best Pools CRM";
 
     const exifBytes = piexif.dump(exifObj);
     const newDataUrl = piexif.insert(exifBytes, dataUrl);

@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
@@ -7,11 +7,15 @@ import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { getDayName } from "@/lib/pool-data";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import { RouteRebuildWizard } from "@/components/routes/RouteRebuildWizard";
+import RouteSyncIssuesPanel, { SyncIssuesButton } from "@/components/routes/RouteSyncIssuesPanel";
+import { MoveRouteDayDialog } from "@/components/routes/MoveRouteDayDialog";
+import { DayCrewDialog, UNASSIGNED_TECH } from "@/components/routes/DayCrewDialog";
 import { format, addDays, nextDay, startOfDay } from "date-fns";
 import { GoogleMap, useJsApiLoader, Marker, Polyline } from "@react-google-maps/api";
 import {
-  Zap, Loader2, Plus, X, UserCheck, Trash2, ChevronsUpDown, Check,
-  RefreshCw, GripVertical, AlertTriangle,
+  Zap, Loader2, Plus, X, UserCheck, Trash2, ChevronsUpDown, Check, Wand2,
+  RefreshCw, GripVertical, ArrowRightLeft, CalendarDays,
 } from "lucide-react";
 import {
   DndContext, closestCenter, PointerSensor, KeyboardSensor, useSensor, useSensors,
@@ -25,9 +29,11 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { visitFrequencyIntervalDays, isDuplicateAssignmentError } from "@/lib/visit-cadence";
 import { haversineDistance } from "@/lib/geo-utils";
+import { estimateRoute, SERVICE_MINUTES, type StopEstimate } from "@/lib/route-eta";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { cn } from "@/lib/utils";
+import { logActivity } from "@/lib/activity-log";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
@@ -61,14 +67,16 @@ interface LocationOption {
   day_of_week: number;
   visit_frequency: string;
   assigned_agent_id: string | null;
+  monthly_service_client?: boolean | null;
   customers: { name: string } | null;
   end_date?: string | null;
   created_at?: string | null;
+  last_service_date?: string | null;
 }
 
 interface RouteAssignmentRow {
   id: string;
-  property_id: string;
+  location_id: string;
   agent_id: string;
   day_of_week: number;
   visit_frequency: string;
@@ -86,94 +94,19 @@ const DAYS = [
   { value: "6", label: "Saturday" },
 ];
 
-const FREQUENCIES = [
-  { value: "weekly_maintenance", label: "Weekly" },
-  { value: "biweekly_maintenance", label: "Bi-Weekly" },
-  { value: "triweekly_maintenance", label: "Tri-Weekly" },
-];
+const DEFAULT_FREQUENCY = "weekly_maintenance";
 
-// How far back the picker looks for a "last service" date. Bounded so the
-// lookup stays a handful of pages instead of the whole visit history; anything
-// older simply reads as "no service in the last 12 months", which is the answer
-// the dispatcher needs anyway.
-const LAST_SERVICE_LOOKBACK_DAYS = 365;
-
-// 1,000-row cap workaround (same shape as Jobs.tsx / Pools.tsx).
-async function paginateAll<T = any>(
-  build: (from: number, to: number) => any,
-  pageSize = 1000,
-): Promise<T[]> {
-  const all: T[] = [];
-  let from = 0;
-  for (;;) {
-    const to = from + pageSize - 1;
-    const { data, error } = await build(from, to);
-    if (error) throw error;
-    const rows = (data as T[]) || [];
-    all.push(...rows);
-    if (rows.length < pageSize) break;
-    from += pageSize;
+const fmtDate = (d: string | null | undefined) => {
+  if (!d) return null;
+  try {
+    return format(new Date(d.includes("T") ? d : `${d}T12:00:00`), "MM/dd/yyyy");
+  } catch {
+    return null;
   }
-  return all;
-}
-
-/**
- * Backfill the recurring visits for a freshly created route_assignment.
- *
- * Exported because RouteAssignments' quick-assign needs identical behaviour:
- * without these rows the tech has nothing to check into until the nightly
- * materialize-visits run catches up. Returns false if any batch failed so the
- * caller can warn.
- */
-export async function scheduleVisitsForAssignment({
-  propertyId,
-  agentId,
-  routeAssignmentId,
-  startDate,
-  frequency,
-  routeOrder,
-  endDate = null,
-  occurrences = 52,
-}: {
-  propertyId: string;
-  agentId: string;
-  routeAssignmentId: string | null;
-  startDate: string;
-  frequency: string;
-  routeOrder: number;
-  endDate?: string | null;
-  occurrences?: number;
-}): Promise<boolean> {
-  const intervalDays = visitFrequencyIntervalDays(frequency);
-  const capDate = endDate ? new Date(endDate + "T12:00:00").getTime() : null;
-  const inserts = [] as Array<{
-    property_id: string; agent_id: string; scheduled_date: string; visit_type: string; route_order: number; route_assignment_id: string | null;
-  }>;
-  const start = new Date(startDate + "T12:00:00");
-  for (let w = 0; w < occurrences; w++) {
-    // Step by the frequency's interval so bi-weekly / tri-weekly are respected.
-    const d = addDays(start, w * intervalDays);
-    if (capDate !== null && d.getTime() > capDate) break;
-    inserts.push({
-      property_id: propertyId,
-      agent_id: agentId,
-      scheduled_date: format(d, "yyyy-MM-dd"),
-      visit_type: frequency,
-      route_order: routeOrder,
-      route_assignment_id: routeAssignmentId,
-    });
-  }
-  // Run batches in parallel — much faster than sequential 50/req loop
-  const batches: typeof inserts[] = [];
-  for (let i = 0; i < inserts.length; i += 50) batches.push(inserts.slice(i, i + 50));
-  const results = await Promise.allSettled(
-    batches.map((b) => supabase.from("visits").upsert(b as any, { onConflict: "route_assignment_id,scheduled_date", ignoreDuplicates: true })),
-  );
-  return !results.some((r) => r.status === "rejected" || (r.status === "fulfilled" && r.value.error));
-}
+};
 
 export default function RouteBuilder() {
-  const { user, isAdmin, isManager } = useAuth();
+  const { user, isAdmin, isManager, role } = useAuth();
   const canEditRoute = isAdmin || isManager;
   const { toast } = useToast();
   const [searchParams] = useSearchParams();
@@ -181,15 +114,22 @@ export default function RouteBuilder() {
 
   const [selectedTechId, setSelectedTechId] = useState("");
   const [selectedDay, setSelectedDay] = useState("");
+  const [rebuildOpen, setRebuildOpen] = useState(false);
+  const [moveDayOpen, setMoveDayOpen] = useState(false);
+  const [dayCrewOpen, setDayCrewOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
   const [weekView, setWeekView] = useState<"this" | "next">("this");
+
   const [selectedLocationId, setSelectedLocationId] = useState("");
-  const [locFilter, setLocFilter] = useState<"unassigned" | "assigned">("unassigned");
+  const [locFilter, setLocFilter] = useState<"unassigned" | "unassigned_monthly" | "assigned">("unassigned");
   const [locSearch, setLocSearch] = useState("");
   const [locDropdownOpen, setLocDropdownOpen] = useState(false);
-  const [frequency, setFrequency] = useState("weekly_maintenance");
+  const frequency = DEFAULT_FREQUENCY;
   const [startDate, setStartDate] = useState("");
-  const [stopAfter, setStopAfter] = useState<"never" | "3months" | "6months" | "1year">("never");
+  const [stopAfter, setStopAfter] = useState<string>("never");
   const [optimizing, setOptimizing] = useState(false);
+  // Serializes edge-function route writes so rapid drags can't interleave.
+  const applyChainRef = useRef<Promise<void>>(Promise.resolve());
   const [loading, setLoading] = useState(false);
   const [mapKey, setMapKey] = useState<string | null>(null);
   const [assignAllTechId, setAssignAllTechId] = useState("");
@@ -204,16 +144,19 @@ export default function RouteBuilder() {
   // ---- React Query caches (Skimmer-style: switching tech/day reuses cached
   // results instantly, then revalidates in the background) ----
   const { data: techs = [] } = useQuery<TechProfile[]>({
-    queryKey: ["route-builder", "techs", isAdmin ? "all" : user?.id],
+    // Key on the resolved role so the list is refetched once the role loads —
+    // otherwise a manager who lands before role hydration gets stuck on the
+    // "just me" cache entry.
+    queryKey: ["route-builder", "techs", role ?? "pending", canEditRoute ? "all" : user?.id],
     queryFn: async () => {
-      if (isAdmin) {
+      if (canEditRoute) {
         const rows = await fetchRouteTechs(false);
         return rows as TechProfile[];
       }
       const { data } = await supabase.from("profiles").select("user_id, full_name").eq("user_id", user!.id);
       return (data ?? []) as TechProfile[];
     },
-    enabled: !!user,
+    enabled: !!user && !!role,
     staleTime: 5 * 60 * 1000,
     gcTime: 30 * 60 * 1000,
   });
@@ -223,7 +166,7 @@ export default function RouteBuilder() {
     queryFn: async () => {
       const { data } = await supabase
         .from("locations")
-        .select("id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, created_at, customers(name)")
+        .select("id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, monthly_service_client, created_at, customers(name)")
         .eq("active", true)
         .order("name");
       return (data ?? []) as unknown as LocationOption[];
@@ -234,84 +177,99 @@ export default function RouteBuilder() {
     gcTime: 30 * 60 * 1000,
   });
 
-  // Which pools are genuinely on somebody's route. locations.assigned_agent_id
-  // is unreliable — new pools get stamped with whoever created them — so
-  // "unassigned" has to mean "no live route_assignment".
-  const assignedIdsKey = ["route-builder", "assigned-property-ids"] as const;
-  const {
-    data: assignedPropertyIds = [],
-    isError: assignedIdsError,
-    refetch: refetchAssignedIds,
-  } = useQuery<string[]>({
-    queryKey: assignedIdsKey as unknown as any[],
+  // Most recent completed visit date per location (used in the customer dropdown).
+  const { data: lastServiceDates = {} } = useQuery<Record<string, string>>({
+    queryKey: ["route-builder", "last-service-dates"],
     queryFn: async () => {
-      const today = format(startOfDay(new Date()), "yyyy-MM-dd");
-      const rows = await paginateAll<{ property_id: string }>((from, to) =>
-        supabase
-          .from("route_assignments")
-          .select("property_id")
-          .eq("active", true)
-          // apply-route-changes retires a stop by stamping end_date, not by
-          // clearing active — an assignment that already ran out is free again.
-          .or(`end_date.is.null,end_date.gte.${today}`)
-          // id breaks ties — range() pagination over a non-unique sort key can
-          // silently skip or repeat rows.
-          .order("property_id")
-          .order("id")
-          .range(from, to),
-      );
-      return Array.from(new Set(rows.map((r) => r.property_id)));
+      const { data } = await supabase
+        .from("visits")
+        .select("location_id, scheduled_date")
+        .eq("status", "completed")
+        .order("scheduled_date", { ascending: false });
+      const result: Record<string, string> = {};
+      (data ?? []).forEach((v) => {
+        if (!result[v.location_id]) result[v.location_id] = v.scheduled_date;
+      });
+      return result;
     },
     enabled: !!user,
-    staleTime: 60 * 1000,
-    gcTime: 30 * 60 * 1000,
-  });
-  const assignedIdSet = useMemo(() => new Set(assignedPropertyIds), [assignedPropertyIds]);
-
-  // Last completed visit per pool, for the picker. One paginated pass over the
-  // look-back window — never one query per row.
-  const { data: lastServiceByProperty } = useQuery<Record<string, string>>({
-    queryKey: ["route-builder", "last-service"],
-    queryFn: async () => {
-      const cutoff = format(addDays(startOfDay(new Date()), -LAST_SERVICE_LOOKBACK_DAYS), "yyyy-MM-dd");
-      const rows = await paginateAll<{ property_id: string; scheduled_date: string; completed_at: string | null }>((from, to) =>
-        supabase
-          .from("visits")
-          .select("property_id, scheduled_date, completed_at")
-          .eq("status", "completed")
-          .gte("scheduled_date", cutoff)
-          .order("scheduled_date")
-          .order("id")
-          .range(from, to),
-      );
-      const latest: Record<string, string> = {};
-      for (const r of rows) {
-        const day = r.completed_at ? r.completed_at.slice(0, 10) : r.scheduled_date;
-        if (!latest[r.property_id] || day > latest[r.property_id]) latest[r.property_id] = day;
-      }
-      return latest;
-    },
-    // Only worth fetching once the dispatcher actually opens the picker.
-    enabled: !!user && locDropdownOpen,
     staleTime: 5 * 60 * 1000,
     gcTime: 30 * 60 * 1000,
   });
+
+  // Existing active assignments for the picked property (all techs / all days).
+  const {
+    data: locAssignments = [],
+    refetch: refetchLocAssignments,
+  } = useQuery<{ id: string; agent_id: string; day_of_week: number; visit_frequency: string; tech_name: string }[]>({
+    queryKey: ["route-builder", "loc-assignments", selectedLocationId],
+    enabled: !!selectedLocationId,
+    staleTime: 0,
+    queryFn: async () => {
+      const { data } = await supabase
+        .from("route_assignments")
+        .select("id, agent_id, day_of_week, visit_frequency")
+        .eq("location_id", selectedLocationId)
+        .eq("active", true)
+        .or(`end_date.is.null,end_date.gte.${format(new Date(), "yyyy-MM-dd")}`)
+        .order("day_of_week");
+      const rows = data ?? [];
+      const ids = [...new Set(rows.map((r) => r.agent_id).filter(Boolean))] as string[];
+      let names: Record<string, string> = {};
+      if (ids.length > 0) {
+        const { data: profs } = await supabase.from("profiles").select("user_id, full_name").in("user_id", ids);
+        names = Object.fromEntries((profs ?? []).map((p) => [p.user_id, p.full_name as string]));
+      }
+      return rows.map((r) => ({ ...r, tech_name: names[r.agent_id] || "Unassigned" }));
+    },
+  });
+
+  const removeLocationAssignment = async (assignmentId: string) => {
+    const today = format(new Date(), "yyyy-MM-dd");
+    const { error } = await supabase
+      .from("route_assignments")
+      .update({ active: false, end_date: today })
+      .eq("id", assignmentId);
+    if (error) {
+      toast({ title: "Error removing assignment", description: error.message, variant: "destructive" });
+      return;
+    }
+    // Drop future scheduled visits tied to this assignment.
+    const { error: visitError } = await supabase
+      .from("visits")
+      .delete()
+      .eq("route_assignment_id", assignmentId)
+      .gte("scheduled_date", today)
+      .eq("status", "scheduled");
+    toast(
+      visitError
+        ? { title: "Assignment removed, but scheduled visits remain", description: visitError.message, variant: "destructive" }
+        : { title: "Assignment removed" }
+    );
+    refetchLocAssignments();
+    queryClient.invalidateQueries({ queryKey: ["route-builder"] });
+  };
 
   const techRouteKey = ["route-builder", "tech-route", selectedTechId, selectedDay] as const;
   const { data: techLocations = [] } = useQuery<LocationOption[]>({
     queryKey: techRouteKey,
     queryFn: async () => {
       const dayNum = parseInt(selectedDay);
-      const { data } = await supabase
+      let q = supabase
         .from("route_assignments")
-        .select("id, property_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
-        .eq("agent_id", selectedTechId)
+        .select("id, location_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
         .eq("day_of_week", dayNum)
         .eq("active", true)
-        .order("route_order");
+        // Assignments closed at a past boundary are still flagged active until
+        // their last visit passes — showing them duplicates every stop.
+        .or(`end_date.is.null,end_date.gte.${format(new Date(), "yyyy-MM-dd")}`);
+      q = selectedTechId === UNASSIGNED_TECH
+        ? q.is("agent_id", null)
+        : q.eq("agent_id", selectedTechId);
+      const { data } = await q.order("route_order");
       return ((data ?? []) as unknown as RouteAssignmentRow[]).map((row) => ({
         ...(row.locations || { name: "Unnamed Pool", address: "", lat: null, lng: null, customers: null } as LocationOption),
-        id: row.property_id,
+        id: row.location_id,
         assignmentId: row.id,
         assigned_agent_id: row.agent_id,
         day_of_week: row.day_of_week,
@@ -327,6 +285,12 @@ export default function RouteBuilder() {
 
   // First-load defaults (tech + day) once techs land
   useEffect(() => {
+    // Unassigned stops have no visits yet, so next-week planning does not apply.
+    if (selectedTechId === UNASSIGNED_TECH && weekView === "next") setWeekView("this");
+  }, [selectedTechId, weekView]);
+
+  useEffect(() => {
+    if (selectedTechId === UNASSIGNED_TECH) return;
     if (!techs.length) return;
     if (!selectedTechId) {
       const techParam = searchParams.get("tech");
@@ -360,6 +324,25 @@ export default function RouteBuilder() {
     return dates;
   }, [selectedDay]);
 
+  // Stop After options: "No End" plus the selected start date and the next 24 same-weekday dates after it.
+  const stopAfterOptions = useMemo(() => {
+    if (!startDate) return [];
+    const start = new Date(startDate + "T12:00:00");
+    const dates: { value: string; label: string }[] = [];
+    for (let i = 0; i <= 24; i++) {
+      const d = addDays(start, i * 7);
+      dates.push({ value: format(d, "yyyy-MM-dd"), label: format(d, "EEEE, MMM d, yyyy") });
+    }
+    return dates;
+  }, [startDate]);
+
+  // Keep Stop After valid whenever the start date changes
+  useEffect(() => {
+    if (stopAfter !== "never" && !stopAfterOptions.some((o) => o.value === stopAfter)) {
+      setStopAfter("never");
+    }
+  }, [stopAfterOptions]);
+
   // The date the left-panel route list is currently being planned for
   const viewDate = useMemo(() => {
     if (!selectedDay || startDateOptions.length === 0) return null;
@@ -381,14 +364,14 @@ export default function RouteBuilder() {
       const dayNum = parseInt(selectedDay);
       const { data } = await (supabase as any)
         .from("visits")
-        .select("id, property_id, route_order, route_assignment_id, scheduled_date, visit_type, route_assignments(end_date), locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
+        .select("id, location_id, route_order, route_assignment_id, scheduled_date, visit_type, route_assignments(end_date), locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
         .eq("agent_id", selectedTechId)
         .eq("scheduled_date", viewDate)
         .not("status", "eq", "cancelled")
         .order("route_order");
       return ((data ?? []) as any[]).map((row) => ({
         ...(row.locations || { name: "Unnamed Pool", address: "", lat: null, lng: null, customers: null } as LocationOption),
-        id: row.property_id,
+        id: row.location_id,
         visitId: row.id,
         assignmentId: row.route_assignment_id,
         assigned_agent_id: selectedTechId,
@@ -397,7 +380,7 @@ export default function RouteBuilder() {
         end_date: row.route_assignments?.end_date ?? null,
       }));
     },
-    enabled: weekView === "next" && !!selectedTechId && !!selectedDay && !!viewDate,
+    enabled: weekView === "next" && !!selectedTechId && selectedTechId !== UNASSIGNED_TECH && !!selectedDay && !!viewDate,
     placeholderData: keepPreviousData,
     staleTime: 30 * 1000,
     gcTime: 10 * 60 * 1000,
@@ -414,68 +397,104 @@ export default function RouteBuilder() {
   const patchLocations = (updater: (prev: LocationOption[]) => LocationOption[]) => {
     queryClient.setQueryData<LocationOption[]>(["route-builder", "locations"], (prev) => updater(prev ?? []));
   };
-  const patchAssignedIds = (updater: (prev: string[]) => string[]) => {
-    queryClient.setQueryData<string[]>(assignedIdsKey as unknown as any[], (prev) => updater(prev ?? []));
-  };
-  // A pool can sit on several days' routes, so removing one stop doesn't
-  // necessarily free it — refetch rather than guess.
-  const refreshAssignedIds = () => {
-    queryClient.invalidateQueries({ queryKey: assignedIdsKey as unknown as any[] });
-  };
   const rollback = () => {
     queryClient.invalidateQueries({ queryKey: techRouteKey as any });
     queryClient.invalidateQueries({ queryKey: weekVisitsKey as any });
     queryClient.invalidateQueries({ queryKey: ["route-builder", "locations"] });
-    queryClient.invalidateQueries({ queryKey: assignedIdsKey as unknown as any[] });
   };
 
-  const computeEndDate = (start: string, stopAfter: string): string | null => {
-    if (stopAfter === "never") return null;
-    const d = new Date(start + "T12:00:00");
-    if (stopAfter === "3months") d.setMonth(d.getMonth() + 3);
-    else if (stopAfter === "6months") d.setMonth(d.getMonth() + 6);
-    else if (stopAfter === "1year") d.setFullYear(d.getFullYear() + 1);
-    return format(d, "yyyy-MM-dd");
+  const computeEndDate = (_start: string, stopAfter: string): string | null => {
+    // "never" = open-ended; otherwise the value is the last service date (yyyy-MM-dd).
+    if (!stopAfter || stopAfter === "never") return null;
+    return stopAfter;
   };
 
   const toDesiredStop = (l: LocationOption, route_order: number) => ({
-    property_id: l.id,
+    location_id: l.id,
     route_order,
     agent_id: l.assigned_agent_id || selectedTechId,
     visit_frequency: l.visit_frequency,
     end_date: l.end_date || null,
   });
 
+  // Stable identity for a stop row. Next-week stops come from `visits`, and
+  // ad-hoc visits have no route_assignment_id — keying on assignmentId alone
+  // made those rows undraggable and their Remove/Reassign buttons dead.
+  const stopKey = (l: LocationOption) =>
+    l.assignmentId || (l.visitId ? `visit:${l.visitId}` : l.id);
+
   const applyRouteChanges = async (
     techId: string,
-    stops: Array<{ property_id: string; route_order: number; agent_id: string; visit_frequency: string; end_date: string | null }>,
+    stops: Array<{ location_id: string; route_order: number; agent_id: string; visit_frequency: string; end_date: string | null }>,
   ) => {
     if (!selectedDay || !viewDate) throw new Error("Missing day or date");
+    if (techId === UNASSIGNED_TECH) {
+      throw new Error("Assign a technician to this day before editing its stops.");
+    }
+    // Serialize: two overlapping applies for the same tech/day race each other
+    // and can resurrect a stop that the first call just closed.
+    const run = applyChainRef.current.then(async () => {
     const boundaryDate = format(addDays(new Date(viewDate + "T12:00:00"), -7), "yyyy-MM-dd");
+    // A stop row can inherit the end_date of an assignment that a previous edit
+    // already closed (closing stamps end_date = that edit's boundary). Re-sending
+    // that stale date caps the brand-new assignment on its very first service
+    // date, so the pool silently stops repeating. Only forward end dates that are
+    // still in the future relative to the week being planned.
+    const safeStops = stops.map((s) => ({
+      ...s,
+      end_date: s.end_date && s.end_date > viewDate ? s.end_date : null,
+    }));
     const { data, error } = await supabase.functions.invoke("apply-route-changes", {
       body: {
         tech_id: techId,
         day_of_week: parseInt(selectedDay),
         boundary_date: boundaryDate,
-        stops,
+        stops: safeStops,
         default_stop_after: "never",
       },
     });
     if (error) throw error;
     return data;
+    });
+    // Keep the chain alive even if this call rejects.
+    applyChainRef.current = run.then(() => undefined, () => undefined);
+    return run;
   };
+
+  // ---- Audit logging for schedule/route changes ----
+  const techNameOf = (id: string) => techs.find((t) => t.user_id === id)?.full_name || "Unassigned";
+  const logRoute = (
+    action: string,
+    label: string,
+    metadata: Record<string, unknown> = {},
+    entityId?: string,
+  ) =>
+    logActivity({
+      action,
+      entityType: "route_assignment",
+      entityId,
+      entityLabel: label,
+      metadata: {
+        tech: techNameOf(selectedTechId),
+        tech_id: selectedTechId,
+        day: selectedDay ? getDayName(parseInt(selectedDay)) : null,
+        week: weekView === "next" ? "next week" : "this week",
+        date: viewDate || null,
+        ...metadata,
+      },
+    });
 
   const fetchNextWeekStops = async (techId: string, dayNum: number, date: string) => {
     const { data } = await (supabase as any)
       .from("visits")
-      .select("id, route_order, route_assignment_id, scheduled_date, visit_type, route_assignments(end_date), locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
+      .select("id, location_id, route_order, route_assignment_id, scheduled_date, visit_type, route_assignments(end_date), locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
       .eq("agent_id", techId)
       .eq("scheduled_date", date)
       .not("status", "eq", "cancelled")
       .order("route_order");
     return ((data ?? []) as any[]).map((row) => ({
       ...(row.locations || { name: "Unnamed Pool", address: "", lat: null, lng: null, customers: null } as LocationOption),
-      id: row.property_id,
+      id: row.location_id,
       visitId: row.id,
       assignmentId: row.route_assignment_id,
       assigned_agent_id: techId,
@@ -485,17 +504,17 @@ export default function RouteBuilder() {
     }));
   };
 
-  const handleRemoveFromRoute = async (assignmentId: string) => {
+  const handleRemoveFromRoute = async (stopKeyValue: string) => {
     if (weekView === "next") {
-      const removed = displayStops.find((l) => l.assignmentId === assignmentId);
+      const removed = displayStops.find((l) => stopKey(l) === stopKeyValue);
       const desired = displayStops
-        .filter((l) => l.assignmentId !== assignmentId)
+        .filter((l) => stopKey(l) !== stopKeyValue)
         .map((l, i) => toDesiredStop(l, i + 1));
-      patchDisplayStops((prev) => prev.filter((l) => l.assignmentId !== assignmentId));
+      patchDisplayStops((prev) => prev.filter((l) => stopKey(l) !== stopKeyValue));
       toast({ title: "Removed from next week's route" });
       try {
         await applyRouteChanges(selectedTechId, desired);
-        refreshAssignedIds();
+        logRoute("removed stop from route", removed?.name || "Stop", { location_id: removed?.id }, removed?.assignmentId);
       } catch (err: any) {
         toast({ title: "Error", description: err?.message || String(err), variant: "destructive" });
         if (removed) patchDisplayStops((prev) => [...prev, removed]);
@@ -503,30 +522,47 @@ export default function RouteBuilder() {
       }
       return;
     }
+    const assignmentId = displayStops.find((l) => stopKey(l) === stopKeyValue)?.assignmentId || stopKeyValue;
 
     const removed = displayStops.find((l) => l.assignmentId === assignmentId);
     patchDisplayStops((prev) => prev.filter((l) => l.assignmentId !== assignmentId));
     toast({ title: "Removed from route" });
-    const { error } = await supabase.from("route_assignments").update({ active: false }).eq("id", assignmentId);
+    const today = format(new Date(), "yyyy-MM-dd");
+    const { error } = await supabase
+      .from("route_assignments")
+      .update({ active: false, end_date: today })
+      .eq("id", assignmentId);
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       if (removed) patchDisplayStops((prev) => [...prev, removed]);
       rollback();
-      return;
+    } else {
+      // Already-materialized future visits must go too, otherwise the tech app
+      // keeps showing a "removed" stop for weeks.
+      const { error: visitError } = await supabase
+        .from("visits")
+        .delete()
+        .eq("route_assignment_id", assignmentId)
+        .eq("status", "scheduled")
+        .gte("scheduled_date", today);
+      if (visitError) {
+        toast({ title: "Removed from the route, but the tech's scheduled visits remain", description: visitError.message, variant: "destructive" });
+        rollback();
+      }
+      logRoute("removed stop from route", removed?.name || "Stop", { location_id: removed?.id }, assignmentId);
     }
-    refreshAssignedIds();
   };
 
-  const handleReassign = async (assignmentId: string, newTechId: string) => {
+  const handleReassign = async (stopKeyValue: string, newTechId: string) => {
     if (weekView === "next") {
       if (newTechId === selectedTechId) return;
       const techName = techs.find((t) => t.user_id === newTechId)?.full_name || "tech";
-      const moved = displayStops.find((l) => l.assignmentId === assignmentId);
+      const moved = displayStops.find((l) => stopKey(l) === stopKeyValue);
       if (!moved) return;
       const oldDesired = displayStops
-        .filter((l) => l.assignmentId !== assignmentId)
+        .filter((l) => stopKey(l) !== stopKeyValue)
         .map((l, i) => toDesiredStop(l, i + 1));
-      patchDisplayStops((prev) => prev.filter((l) => l.assignmentId !== assignmentId));
+      patchDisplayStops((prev) => prev.filter((l) => stopKey(l) !== stopKeyValue));
       toast({ title: `Reassigned to ${techName}` });
       try {
         const newTechStops = await fetchNextWeekStops(newTechId, parseInt(selectedDay), viewDate!);
@@ -537,9 +573,12 @@ export default function RouteBuilder() {
           const newDesired = [...newTechStops, { ...moved, assigned_agent_id: newTechId, end_date: moved.end_date || null }].map((l, i) =>
             toDesiredStop(l, i + 1)
           );
-          await applyRouteChanges(newTechId, newDesired);
+          // Close the stop on the current tech FIRST so the new assignment does
+          // not collide with the still-open one (one open assignment per pool/day).
           await applyRouteChanges(selectedTechId, oldDesired);
+          await applyRouteChanges(newTechId, newDesired);
         }
+        logRoute("reassigned stop", `${moved.name || "Stop"} → ${techName}`, { to_tech: techName, to_tech_id: newTechId, location_id: moved.id }, moved.assignmentId);
       } catch (err: any) {
         toast({ title: "Error", description: err?.message || String(err), variant: "destructive" });
         rollback();
@@ -548,12 +587,20 @@ export default function RouteBuilder() {
     }
 
     const techName = techs.find((t) => t.user_id === newTechId)?.full_name || "tech";
-    patchDisplayStops((prev) => prev.filter((l) => l.assignmentId !== assignmentId));
+    const assignmentId = displayStops.find((l) => stopKey(l) === stopKeyValue)?.assignmentId || stopKeyValue;
+    patchDisplayStops((prev) => prev.filter((l) => stopKey(l) !== stopKeyValue));
     toast({ title: `Reassigned to ${techName}` });
-    const { error } = await supabase.from("route_assignments").update({ agent_id: newTechId }).eq("id", assignmentId);
+    const { error } = await supabase.rpc("reassign_route_stops", {
+      _agent: selectedTechId,
+      _day: Number(selectedDay),
+      _ids: [assignmentId],
+      _new_agent: newTechId,
+    });
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       rollback();
+    } else {
+      logRoute("reassigned stop", `Stop → ${techName}`, { to_tech: techName, to_tech_id: newTechId }, assignmentId);
     }
   };
 
@@ -564,7 +611,7 @@ export default function RouteBuilder() {
       toast({ title: `Removed ${snapshot.length} stops from next week's route` });
       try {
         await applyRouteChanges(selectedTechId, []);
-        refreshAssignedIds();
+        logRoute("cleared route", `${snapshot.length} stops removed`, { count: snapshot.length });
       } catch (err: any) {
         toast({ title: "Error", description: err?.message || String(err), variant: "destructive" });
         patchDisplayStops(() => snapshot);
@@ -577,14 +624,20 @@ export default function RouteBuilder() {
     const snapshot = displayStops;
     patchDisplayStops(() => []);
     toast({ title: `Removed ${assignmentIds.length} stops from route` });
-    const { error } = await supabase.from("route_assignments").update({ active: false }).in("id", assignmentIds);
+    // One atomic call: deactivating rows and deleting future visits must not
+    // half-apply, or the tech app keeps showing removed stops.
+    const { error } = await supabase.rpc("clear_route_stops", {
+      _agent: selectedTechId,
+      _day: Number(selectedDay),
+      _ids: assignmentIds,
+    });
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       patchDisplayStops(() => snapshot);
       rollback();
-      return;
+    } else {
+      logRoute("cleared route", `${assignmentIds.length} stops removed`, { count: assignmentIds.length });
     }
-    refreshAssignedIds();
   };
 
   const handleAssignAll = async () => {
@@ -608,6 +661,9 @@ export default function RouteBuilder() {
         );
         await applyRouteChanges(selectedTechId, []);
         await applyRouteChanges(targetTechId, newDesired);
+        logRoute("reassigned route", `${snapshot.length} stops → ${techName}`, {
+          count: snapshot.length, to_tech: techName, to_tech_id: targetTechId,
+        });
       } catch (err: any) {
         toast({ title: "Error", description: err?.message || String(err), variant: "destructive" });
         patchDisplayStops(() => snapshot);
@@ -627,12 +683,23 @@ export default function RouteBuilder() {
     toast({ title: `Reassigned ${assignmentIds.length} stops to ${techName}` });
     setShowAssignAllConfirm(false);
     setAssignAllTechId("");
-    const { error } = await supabase.from("route_assignments").update({ agent_id: targetTechId }).in("id", assignmentIds);
+    // Atomic: move assignments and their future visits in one transaction and
+    // renumber them at the end of the target tech's day.
+    const { error } = await supabase.rpc("reassign_route_stops", {
+      _agent: selectedTechId,
+      _day: Number(selectedDay),
+      _ids: assignmentIds,
+      _new_agent: targetTechId,
+    });
     setAssigningAll(false);
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       patchDisplayStops(() => snapshot);
       rollback();
+    } else {
+      logRoute("reassigned route", `${assignmentIds.length} stops → ${techName}`, {
+        count: assignmentIds.length, to_tech: techName, to_tech_id: targetTechId,
+      });
     }
   };
 
@@ -645,8 +712,8 @@ export default function RouteBuilder() {
   const handleReorderEnd = async (event: DragEndEvent) => {
     const { active, over } = event;
     if (!over || active.id === over.id) return;
-    const oldIndex = displayStops.findIndex((l) => (l.assignmentId || l.id) === active.id);
-    const newIndex = displayStops.findIndex((l) => (l.assignmentId || l.id) === over.id);
+    const oldIndex = displayStops.findIndex((l) => stopKey(l) === active.id);
+    const newIndex = displayStops.findIndex((l) => stopKey(l) === over.id);
     if (oldIndex < 0 || newIndex < 0) return;
     const snapshot = displayStops;
     const reordered = arrayMove(displayStops, oldIndex, newIndex);
@@ -656,6 +723,10 @@ export default function RouteBuilder() {
       const desired = reordered.map((l, i) => toDesiredStop(l, i + 1));
       try {
         await applyRouteChanges(selectedTechId, desired);
+        logRoute("reordered route", `${reordered.length} stops reordered`, {
+          count: reordered.length, moved: reordered[newIndex]?.name,
+          from_position: oldIndex + 1, to_position: newIndex + 1,
+        });
       } catch (err: any) {
         toast({ title: "Couldn't save new order", variant: "destructive" });
         patchDisplayStops(() => snapshot);
@@ -667,12 +738,41 @@ export default function RouteBuilder() {
     const updates = reordered
       .map((l, i) => (l.assignmentId ? { id: l.assignmentId, route_order: i + 1 } : null))
       .filter(Boolean) as { id: string; route_order: number }[];
-    const results = await Promise.all(
-      updates.map((u) => supabase.from("route_assignments").update({ route_order: u.route_order }).eq("id", u.id)),
-    );
-    if (results.some((r) => r.error)) {
+    // One atomic call: renumbering row-by-row let the completed-stop trigger
+    // fire mid-drag and rebuild ranks from a half-applied order.
+    const { error: reorderError } = await supabase.rpc("reorder_route_stops", {
+      _agent: selectedTechId,
+      _day: Number(selectedDay),
+      _ids: updates.map((u) => u.id),
+    });
+    if (reorderError) {
       toast({ title: "Couldn't save new order", variant: "destructive" });
       patchDisplayStops(() => snapshot);
+      rollback();
+    } else {
+      logRoute("reordered route", `${reordered.length} stops reordered`, {
+        count: reordered.length, moved: reordered[newIndex]?.name,
+        from_position: oldIndex + 1, to_position: newIndex + 1,
+      });
+    }
+  };
+
+  // Keep already-generated future visits in sync with the assignment order so
+  // the route map, dashboard and tech app show the same numbering.
+  const syncVisitOrder = async (updates: { id: string; route_order: number }[]) => {
+    const today = format(new Date(), "yyyy-MM-dd");
+    const results = await Promise.all(
+      updates.map((u) =>
+        supabase
+          .from("visits")
+          .update({ route_order: u.route_order })
+          .eq("route_assignment_id", u.id)
+          .eq("status", "scheduled")
+          .gte("scheduled_date", today),
+      ),
+    );
+    if (results.some((r) => r.error)) {
+      toast({ title: "Order saved, but some stops kept their old number", variant: "destructive" });
       rollback();
     }
   };
@@ -682,16 +782,40 @@ export default function RouteBuilder() {
   // haversineDistance helper (same math as RouteDashboard).
   const handleOptimizeRoute = async () => {
     if (displayStops.length < 2) return;
-    const withCoords = displayStops.filter((l) => l.lat != null && l.lng != null && l.assignmentId);
-    const withoutCoords = displayStops.filter((l) => !(l.lat != null && l.lng != null) && l.assignmentId);
+    // Stops the tech already finished (or started) keep their position and
+    // number — re-ranking them would rewrite history on the route sheet.
+    let lockedIds = new Set<string>();
+    if (viewDate && selectedTechId) {
+      const { data: doneVisits } = await supabase
+        .from("visits")
+        .select("location_id, status")
+        .eq("agent_id", selectedTechId)
+        .eq("scheduled_date", viewDate)
+        .in("status", ["completed", "in_progress", "skipped"]);
+      lockedIds = new Set(((doneVisits as any[]) || []).map((v) => v.location_id).filter(Boolean));
+    }
+    const locked = displayStops.filter((l) => lockedIds.has(l.id) && l.assignmentId);
+    const movable = displayStops.filter((l) => !lockedIds.has(l.id));
+    const withCoords = movable.filter((l) => l.lat != null && l.lng != null && l.assignmentId);
+    const withoutCoords = movable.filter((l) => !(l.lat != null && l.lng != null) && l.assignmentId);
     if (withCoords.length < 2) {
       toast({ title: "Not enough stops have coordinates to optimize.", variant: "destructive" });
       return;
     }
     setOptimizing(true);
-    // Seed: start at the first stop that has coords.
+    // Seed: continue from the last completed stop when there is one, so the
+    // optimized tail picks up where the tech actually is.
     const remaining = [...withCoords];
-    const ordered: typeof withCoords = [remaining.shift()!];
+    const anchor = [...locked].reverse().find((l) => l.lat != null && l.lng != null);
+    let seedIdx = 0;
+    if (anchor) {
+      let best = Infinity;
+      remaining.forEach((r, i) => {
+        const d = haversineDistance(anchor.lat!, anchor.lng!, r.lat!, r.lng!);
+        if (d < best) { best = d; seedIdx = i; }
+      });
+    }
+    const ordered: typeof withCoords = [remaining.splice(seedIdx, 1)[0]];
     while (remaining.length > 0) {
       const last = ordered[ordered.length - 1];
       let bestIdx = 0;
@@ -702,7 +826,7 @@ export default function RouteBuilder() {
       }
       ordered.push(remaining.splice(bestIdx, 1)[0]);
     }
-    const finalOrder = [...ordered, ...withoutCoords];
+    const finalOrder = [...locked, ...ordered, ...withoutCoords];
     const snapshot = displayStops;
     patchDisplayStops(() => finalOrder);
 
@@ -733,6 +857,7 @@ export default function RouteBuilder() {
       patchDisplayStops(() => snapshot);
       rollback();
     } else {
+      await syncVisitOrder(updates);
       toast({ title: "Route optimized", description: `Reordered ${withCoords.length} stops by nearest-neighbor.` });
     }
   };
@@ -748,8 +873,8 @@ export default function RouteBuilder() {
     }
     setLoading(true);
 
-    // Number.isNaN guard, not `||`: parseInt("0") is 0 and falsy, which silently
-    // reassigned every Sunday route to today.
+    // parseInt("0") is 0 (falsy), so a plain || fallback silently turned Sunday
+    // assignments into today's weekday. NaN-check instead.
     const parsedDay = parseInt(selectedDay, 10);
     const dayNum = Number.isNaN(parsedDay) ? new Date().getDay() : parsedDay;
     const addedLoc = locations.find((l) => l.id === selectedLocationId);
@@ -782,12 +907,14 @@ export default function RouteBuilder() {
       };
       const desired = [...displayStops, newStop].map((l, i) => toDesiredStop(l, i + 1));
       patchDisplayStops(() => [...displayStops, newStop]);
-      patchAssignedIds((prev) => (prev.includes(selectedLocationId) ? prev : [...prev, selectedLocationId]));
       setSelectedLocationId("");
       setLoading(false);
       toast({ title: "Added to next week's route", description: "Scheduling visits in the background…" });
       try {
         await applyRouteChanges(selectedTechId, desired);
+        logRoute("added stop to route", addedLoc.name || "Stop", {
+          location_id: selectedLocationId, frequency, start_date: startDate, end_date: endDate,
+        }, selectedLocationId);
       } catch (err: any) {
         toast({ title: "Error", description: err?.message || String(err), variant: "destructive" });
         rollback();
@@ -806,7 +933,7 @@ export default function RouteBuilder() {
     const { data: routeAssignment, error: updateErr } = await supabase
       .from("route_assignments")
       .insert({
-        property_id: selectedLocationId,
+        location_id: selectedLocationId,
         agent_id: selectedTechId,
         day_of_week: dayNum,
         visit_frequency: frequency as any,
@@ -831,25 +958,43 @@ export default function RouteBuilder() {
     if (tempAssignmentId && routeAssignmentId) {
       patchDisplayStops((prev) => prev.map((l) => l.assignmentId === tempAssignmentId ? { ...l, assignmentId: routeAssignmentId } : l));
     }
-    patchAssignedIds((prev) => (prev.includes(selectedLocationId) ? prev : [...prev, selectedLocationId]));
 
     // Free the UI immediately; backfill 52 weeks of visits in the background.
-    const backfillLocationId = selectedLocationId;
     setSelectedLocationId("");
     setLoading(false);
     toast({ title: "Route assignment added", description: "Scheduling visits in the background…" });
+    logRoute("added stop to route", addedLoc?.name || "Stop", {
+      location_id: selectedLocationId, frequency, start_date: startDate, end_date: endDate,
+    }, routeAssignmentId || undefined);
 
     void (async () => {
-      const ok = await scheduleVisitsForAssignment({
-        propertyId: backfillLocationId,
-        agentId: selectedTechId,
-        routeAssignmentId,
-        startDate,
-        frequency,
-        routeOrder,
-        endDate,
-      });
-      if (!ok) {
+      const intervalDays = visitFrequencyIntervalDays(frequency);
+      const capDate = endDate ? new Date(endDate + "T12:00:00").getTime() : null;
+      const inserts = [] as Array<{
+        location_id: string; agent_id: string; scheduled_date: string; visit_type: string; route_order: number; route_assignment_id: string | null;
+      }>;
+      const start = new Date(startDate + "T12:00:00");
+      for (let w = 0; w < 52; w++) {
+        // Step by the frequency's interval so bi-weekly / tri-weekly are respected.
+        const d = addDays(start, w * intervalDays);
+        if (capDate !== null && d.getTime() > capDate) break;
+        inserts.push({
+          location_id: selectedLocationId,
+          agent_id: selectedTechId,
+          scheduled_date: format(d, "yyyy-MM-dd"),
+          visit_type: frequency as any,
+          route_order: routeOrder,
+          route_assignment_id: routeAssignmentId,
+        });
+      }
+      // Run batches in parallel — much faster than sequential 50/req loop
+      const batches: typeof inserts[] = [];
+      for (let i = 0; i < inserts.length; i += 50) batches.push(inserts.slice(i, i + 50));
+      const results = await Promise.allSettled(
+        batches.map((b) => supabase.from("visits").upsert(b as any, { onConflict: "route_assignment_id,scheduled_date", ignoreDuplicates: true })),
+      );
+      const failed = results.some((r) => r.status === "rejected" || (r.status === "fulfilled" && r.value.error));
+      if (failed) {
         toast({ title: "Some visits failed to schedule", description: "Retry from the route to fill in any gaps.", variant: "destructive" });
       }
     })();
@@ -866,6 +1011,12 @@ export default function RouteBuilder() {
   }, [displayStops]);
 
   // Build the full single-line address (street, city, state zip) for geocoding/display.
+  // Estimated arrival times + drive distances (8am start, 25 min per pool).
+  const routeEstimate = useMemo(
+    () => estimateRoute(displayStops.map((l) => ({ lat: l.lat, lng: l.lng }))),
+    [displayStops]
+  );
+
   const fullAddress = (l: LocationOption) =>
     [l.address, l.city, [l.state, l.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
 
@@ -922,57 +1073,112 @@ export default function RouteBuilder() {
 
   // Counts for the location filter dropdown
   const locationFilterCounts = useMemo(() => ({
-    unassigned: locations.filter((l) => !assignedIdSet.has(l.id)).length,
-    assigned: locations.filter((l) => assignedIdSet.has(l.id)).length,
-  }), [locations, assignedIdSet]);
+    unassigned: locations.filter((l) => !l.assigned_agent_id).length,
+    unassigned_monthly: locations.filter((l) => !l.assigned_agent_id && !!l.monthly_service_client).length,
+    assigned: locations.filter((l) => !!l.assigned_agent_id).length,
+  }), [locations]);
 
   // Memoize combobox list so each keystroke doesn't re-run filter() over 1000s of rows
   const comboboxLocations = useMemo(
-    () => locations.filter((l) => locFilter === "unassigned" ? !assignedIdSet.has(l.id) : assignedIdSet.has(l.id)),
-    [locations, locFilter, assignedIdSet],
+    () => locations
+      .filter((l) =>
+        locFilter === "unassigned"
+          ? !l.assigned_agent_id
+          : locFilter === "unassigned_monthly"
+            ? !l.assigned_agent_id && !!l.monthly_service_client
+            : !!l.assigned_agent_id,
+      )
+      .map((l) => ({ ...l, last_service_date: lastServiceDates[l.id] || null })),
+    [locations, locFilter, lastServiceDates],
   );
-
-  // "Added Mar 4, 2026 · Last service Jul 28, 2026" for a picker row.
-  const locationHistoryLabel = (l: LocationOption) => {
-    const added = l.created_at ? `Added ${format(new Date(l.created_at), "MMM d, yyyy")}` : null;
-    let service: string;
-    // undefined = the lookup hasn't resolved yet; {} = resolved with no hits.
-    if (lastServiceByProperty === undefined) {
-      service = "checking service history…";
-    } else {
-      const last = lastServiceByProperty[l.id];
-      service = last
-        ? `Last service ${format(new Date(last + "T12:00:00"), "MMM d, yyyy")}`
-        : "No service in 12 months";
-    }
-    return [added, service].filter(Boolean).join(" · ");
-  };
 
 
   return (
-    <div className="p-4 max-w-7xl mx-auto">
+    <div className="p-4 w-full md:h-[calc(100vh-1rem)] md:flex md:flex-col md:overflow-hidden">
       {/* Header */}
-      <div className="flex items-center justify-between mb-6">
+      <div className="flex items-center justify-between mb-4 shrink-0">
         <div>
           <h1 className="text-2xl font-extrabold text-foreground tracking-tight">Route Builder</h1>
           <p className="text-sm text-muted-foreground mt-0.5">Manage technician route assignments</p>
         </div>
-        {displayStops.length > 1 && canEditRoute && (
-          <Button
-            size="sm"
-            className="pool-gradient text-primary-foreground gap-1.5 shadow-md"
-            disabled={optimizing}
-            onClick={handleOptimizeRoute}
-          >
-            {optimizing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
-            {optimizing ? "Optimizing…" : "Optimize Route"}
-          </Button>
-        )}
+        <div className="flex items-center gap-2">
+          {canEditRoute && (
+            <SyncIssuesButton onClick={() => setSyncOpen(true)} />
+          )}
+          {canEditRoute && (
+            <Button size="sm" variant="outline" className="gap-1.5" onClick={() => setMoveDayOpen(true)}>
+              <ArrowRightLeft className="h-3.5 w-3.5" />
+              Move Day
+            </Button>
+          )}
+          {canEditRoute && (
+            <Button size="sm" variant="outline" className="gap-1.5" onClick={() => setDayCrewOpen(true)}>
+              <CalendarDays className="h-3.5 w-3.5" />
+              Day Crews
+            </Button>
+          )}
+          {isAdmin && (
+            <Button size="sm" variant="outline" className="gap-1.5" onClick={() => setRebuildOpen(true)}>
+              <Wand2 className="h-3.5 w-3.5" />
+              Rebuild Route
+            </Button>
+          )}
+          {displayStops.length > 1 && canEditRoute && (
+            <Button
+              size="sm"
+              className="pool-gradient text-primary-foreground gap-1.5 shadow-md"
+              disabled={optimizing}
+              onClick={handleOptimizeRoute}
+            >
+              {optimizing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
+              {optimizing ? "Optimizing…" : "Optimize Route"}
+            </Button>
+          )}
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-[1fr_1fr] gap-6">
+      {canEditRoute && (
+        <MoveRouteDayDialog
+          open={moveDayOpen}
+          onOpenChange={setMoveDayOpen}
+          techs={techs}
+          defaultTechId={selectedTechId}
+          defaultDay={selectedDay}
+          onMoved={() => queryClient.invalidateQueries({ queryKey: ["route-builder"] })}
+        />
+      )}
+
+      {canEditRoute && (
+        <DayCrewDialog
+          open={dayCrewOpen}
+          onOpenChange={setDayCrewOpen}
+          techs={techs}
+          onChanged={() => queryClient.invalidateQueries({ queryKey: ["route-builder"] })}
+        />
+      )}
+
+      {canEditRoute && (
+        <RouteSyncIssuesPanel
+          open={syncOpen}
+          onOpenChange={setSyncOpen}
+          onFixed={() => queryClient.invalidateQueries({ queryKey: ["route-builder"] })}
+        />
+      )}
+
+      {isAdmin && (
+        <RouteRebuildWizard
+          open={rebuildOpen}
+          onOpenChange={setRebuildOpen}
+          techs={techs}
+          defaultTechId={selectedTechId}
+          defaultDay={selectedDay}
+          onRebuilt={() => queryClient.invalidateQueries({ queryKey: ["route-builder"] })}
+        />
+      )}
+
+      <div className="grid grid-cols-1 md:grid-cols-[minmax(340px,26rem)_1fr] gap-4 md:flex-1 md:min-h-0">
         {/* Left Panel: Route List — on mobile, show below assignment form */}
-        <div className="rounded-xl border border-border bg-card overflow-hidden shadow-sm order-2 md:order-1">
+        <div className="rounded-xl border border-border bg-card overflow-hidden shadow-sm order-2 md:order-1 md:h-full md:flex md:flex-col md:min-h-0">
           {/* Tech + Day selectors with dark blue header */}
           <div className="pool-gradient px-4 py-4 space-y-3">
             <div className="flex items-center gap-3">
@@ -984,6 +1190,7 @@ export default function RouteBuilder() {
                   {techs.map((t) => (
                     <SelectItem key={t.user_id} value={t.user_id}>{t.full_name}</SelectItem>
                   ))}
+                  <SelectItem value={UNASSIGNED_TECH}>Unassigned stops</SelectItem>
                 </SelectContent>
               </Select>
               <Select value={selectedDay} onValueChange={setSelectedDay}>
@@ -1099,7 +1306,16 @@ export default function RouteBuilder() {
           )}
 
           {/* Route stops list */}
-          <div className="max-h-[500px] overflow-y-auto divide-y divide-border">
+          {displayStops.length > 0 && (
+            <div className="flex items-center justify-between px-3 py-2 border-b border-border bg-muted/40 text-xs font-semibold text-muted-foreground">
+              <span>{displayStops.length} pools</span>
+              <span title={`Assumes ${SERVICE_MINUTES} min per pool, 8:00 am start, 30 mph average drive`}>
+                {routeEstimate.totalDuration}
+              </span>
+              <span>{routeEstimate.totalMiles.toFixed(1)} mi</span>
+            </div>
+          )}
+          <div className="max-h-[500px] md:max-h-none md:flex-1 md:min-h-0 overflow-y-auto divide-y divide-border">
             <DndContext
               sensors={sensors}
               collisionDetection={closestCenter}
@@ -1107,15 +1323,16 @@ export default function RouteBuilder() {
               onDragEnd={handleReorderEnd}
             >
               <SortableContext
-                items={displayStops.map((l) => l.assignmentId || l.id)}
+                items={displayStops.map((l) => stopKey(l))}
                 strategy={verticalListSortingStrategy}
               >
                 {displayStops.map((loc, i) => (
                   <SortableStopRow
-                    key={loc.assignmentId || loc.id}
-                    id={loc.assignmentId || loc.id}
+                    key={stopKey(loc)}
+                    id={stopKey(loc)}
                     loc={loc}
                     index={i}
+                    estimate={routeEstimate.stops[i]}
                     canEdit={canEditRoute}
                     techs={techs}
                     selectedTechId={selectedTechId}
@@ -1136,40 +1353,26 @@ export default function RouteBuilder() {
 
         {/* Right Panel: Assignment + Map */}
         {/* Right Panel: Assignment form */}
-        <div className="space-y-4 order-1 md:order-2">
+        <div className="space-y-4 order-1 md:order-2 md:h-full md:flex md:flex-col md:min-h-0 md:overflow-y-auto">
           {/* Customer / Location */}
-          <div className="rounded-xl border border-border bg-card p-5 shadow-sm space-y-4">
+          <div className={`rounded-xl border border-border bg-card p-5 shadow-sm space-y-4 md:shrink-0 ${canEditRoute ? "" : "hidden"}`}>
             <h3 className="text-sm font-bold text-foreground tracking-tight">Add Route Assignment</h3>
             <div>
               <div className="flex items-center gap-2 mb-1.5">
                 <Label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Customer / Location</Label>
                 <Select value={locFilter} onValueChange={(v) => { setLocFilter(v as any); setSelectedLocationId(""); }}>
-                  <SelectTrigger className="h-6 w-[110px] text-[10px] px-2 py-0 border-dashed">
+                  <SelectTrigger className="h-6 w-[170px] text-[10px] px-2 py-0 border-dashed">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="unassigned">Unassigned</SelectItem>
+                    <SelectItem value="unassigned_monthly">Unassigned — Monthly Active</SelectItem>
                     <SelectItem value="assigned">Assigned</SelectItem>
                   </SelectContent>
                 </Select>
-                {assignedIdsError ? (
-                  // Without this lookup every pool falsely reads as unassigned,
-                  // which invites double-booking — say so instead of showing a
-                  // confident wrong count.
-                  <button
-                    type="button"
-                    onClick={() => refetchAssignedIds()}
-                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-destructive hover:underline"
-                    title="Couldn't check which pools are already on a route"
-                  >
-                    <AlertTriangle className="h-3 w-3" />
-                    Can't tell what's assigned — retry
-                  </button>
-                ) : (
-                  <span className="inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-primary/10 text-[10px] font-bold text-primary">
-                    {locationFilterCounts[locFilter]}
-                  </span>
-                )}
+                <span className="inline-flex items-center justify-center min-w-[1.25rem] h-5 px-1.5 rounded-full bg-primary/10 text-[10px] font-bold text-primary">
+                  {locationFilterCounts[locFilter]}
+                </span>
               </div>
 
               <Popover open={locDropdownOpen} onOpenChange={setLocDropdownOpen}>
@@ -1201,13 +1404,15 @@ export default function RouteBuilder() {
                             >
                               <Check className={cn("mr-2 h-4 w-4 shrink-0", selectedLocationId === l.id ? "opacity-100" : "opacity-0")} />
                               <div className="min-w-0 flex-1">
-                                <span className="truncate block">
+                                <p className="truncate text-sm">
                                   {l.customers?.name ? <span className="font-medium">{l.customers.name}</span> : null}
                                   {l.customers?.name ? " — " : ""}{l.name}
-                                </span>
-                                <span className="truncate block text-[10px] text-muted-foreground">
-                                  {locationHistoryLabel(l)}
-                                </span>
+                                </p>
+                                <p className="text-xs text-muted-foreground truncate">
+                                  {[l.address, l.city, [l.state, l.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ")}
+                                  {l.created_at && ` • Created ${fmtDate(l.created_at)}`}
+                                  {l.last_service_date ? ` • Last service ${fmtDate(l.last_service_date)}` : " • Last service: Never"}
+                                </p>
                               </div>
                             </CommandItem>
                           ))}
@@ -1218,19 +1423,43 @@ export default function RouteBuilder() {
               </Popover>
             </div>
 
-            {/* Frequency / Start On / Stop After */}
-            <div className="grid grid-cols-3 gap-3">
-              <div>
-                <Label className="text-xs text-muted-foreground mb-1 block uppercase tracking-wider">Frequency</Label>
-                <Select value={frequency} onValueChange={setFrequency}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    {FREQUENCIES.map((f) => (
-                      <SelectItem key={f.value} value={f.value}>{f.label}</SelectItem>
+            {/* Current assignments for the picked property */}
+            {selectedLocationId && (
+              <div className="rounded-lg border border-border bg-muted/30 p-3">
+                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+                  Currently Assigned
+                </p>
+                {locAssignments.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">Not assigned to any route yet.</p>
+                ) : (
+                  <ul className="space-y-1.5">
+                    {locAssignments.map((a) => (
+                      <li key={a.id} className="flex items-center justify-between gap-2 rounded-md bg-card border border-border px-2.5 py-1.5">
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-foreground truncate">
+                            {DAYS.find((d) => d.value === String(a.day_of_week))?.label ?? "—"} — {a.tech_name}
+                          </p>
+                          <p className="text-[11px] text-muted-foreground">Weekly</p>
+                        </div>
+                        {canEditRoute && (
+                          <button
+                            type="button"
+                            aria-label={`Remove ${a.tech_name} assignment`}
+                            onClick={() => removeLocationAssignment(a.id)}
+                            className="shrink-0 rounded-md p-1 text-muted-foreground hover:text-destructive hover:bg-destructive/10 transition-colors"
+                          >
+                            <X className="h-4 w-4" />
+                          </button>
+                        )}
+                      </li>
                     ))}
-                  </SelectContent>
-                </Select>
+                  </ul>
+                )}
               </div>
+            )}
+
+            {/* Start On / Stop After */}
+            <div className="grid grid-cols-2 gap-3">
               <div>
                 <Label className="text-xs text-muted-foreground mb-1 block uppercase tracking-wider">Start On</Label>
                 <div className="flex gap-1.5 mb-1.5">
@@ -1261,25 +1490,25 @@ export default function RouteBuilder() {
               </div>
               <div>
                 <Label className="text-xs text-muted-foreground mb-1 block uppercase tracking-wider">Stop After</Label>
-                <Select value={stopAfter} onValueChange={(v) => setStopAfter(v as any)}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
+                <Select value={stopAfter} onValueChange={(v) => setStopAfter(v)}>
+                  <SelectTrigger><SelectValue placeholder="No End" /></SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="never">no end</SelectItem>
-                    <SelectItem value="3months">3 Months</SelectItem>
-                    <SelectItem value="6months">6 Months</SelectItem>
-                    <SelectItem value="1year">1 Year</SelectItem>
+                    <SelectItem value="never">No End</SelectItem>
+                    {stopAfterOptions.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </div>
             </div>
 
-            <Button className="w-full pool-gradient-gold text-gold-foreground h-11 text-sm font-bold shadow-md hover:opacity-90 transition-opacity" onClick={handleAddAssignment} disabled={loading || !selectedTechId || !selectedLocationId}>
+            <Button className="w-full h-11 text-sm" onClick={handleAddAssignment} disabled={loading || !selectedTechId || !selectedLocationId}>
               <Plus className="mr-1.5 h-4 w-4" /> {loading ? "Adding..." : "Add Route Assignment"}
             </Button>
           </div>
 
           {/* Map — visible on md+ inside right panel */}
-          <div className="hidden md:block rounded-xl border border-border overflow-hidden shadow-sm" style={{ height: 400 }}>
+          <div className="hidden md:block rounded-xl border border-border overflow-hidden shadow-sm md:flex-1 md:min-h-[320px]">
             {mapKey ? (
               <BuilderMap apiKey={mapKey} locations={mapLocations as any} center={mapCenter} />
             ) : (
@@ -1305,15 +1534,16 @@ export default function RouteBuilder() {
   );
 }
 
-function SortableStopRow({ id, loc, index, canEdit, techs, selectedTechId, onReassign, onRemove }: {
+function SortableStopRow({ id, loc, index, estimate, canEdit, techs, selectedTechId, onReassign, onRemove }: {
   id: string;
   loc: LocationOption;
   index: number;
+  estimate?: StopEstimate;
   canEdit: boolean;
   techs: TechProfile[];
   selectedTechId: string;
-  onReassign: (assignmentId: string, newTechId: string) => void;
-  onRemove: (assignmentId: string) => void;
+  onReassign: (stopKey: string, newTechId: string) => void;
+  onRemove: (stopKey: string) => void;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id });
   const style = {
@@ -1329,7 +1559,7 @@ function SortableStopRow({ id, loc, index, canEdit, techs, selectedTechId, onRea
       className="flex items-center gap-0 group hover:bg-muted/40 transition-colors bg-card"
     >
       {/* Drag handle */}
-      {canEdit && loc.assignmentId && (
+      {canEdit && (
         <button
           {...attributes}
           {...listeners}
@@ -1340,9 +1570,9 @@ function SortableStopRow({ id, loc, index, canEdit, techs, selectedTechId, onRea
           <GripVertical className="h-4 w-4" />
         </button>
       )}
-      {/* Number badge — gold */}
-      <div className="flex items-center justify-center w-14 shrink-0 self-stretch pool-gradient-gold">
-        <span className="text-lg font-extrabold text-gold-foreground">{index + 1}</span>
+      {/* Number badge — muted neutral */}
+      <div className="flex items-center justify-center w-14 shrink-0 self-stretch bg-muted">
+        <span className="text-lg font-extrabold text-muted-foreground">{index + 1}</span>
       </div>
       {/* Content */}
       <div className="flex-1 min-w-0 px-3 py-3">
@@ -1355,9 +1585,16 @@ function SortableStopRow({ id, loc, index, canEdit, techs, selectedTechId, onRea
         <p className="text-xs text-muted-foreground truncate mt-0.5">
           {[loc.address, loc.city, [loc.state, loc.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ")}
         </p>
+        {estimate && (
+          <p className="text-[11px] text-muted-foreground mt-1 flex items-center gap-3">
+            <span>est {estimate.arrival}</span>
+            {estimate.driveMiles != null && <span>&gt; {estimate.driveMiles.toFixed(1)} mi</span>}
+          </p>
+        )}
       </div>
       {/* Actions — always visible on touch, hover-reveal on desktop */}
       <div className="flex items-center gap-1 pr-3 shrink-0 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
+        {canEdit && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button size="icon" variant="ghost" className="h-11 w-11 md:h-7 md:w-7" title="Reassign">
@@ -1366,14 +1603,15 @@ function SortableStopRow({ id, loc, index, canEdit, techs, selectedTechId, onRea
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             {techs.filter((t) => t.user_id !== selectedTechId).map((t) => (
-              <DropdownMenuItem key={t.user_id} onClick={() => loc.assignmentId && onReassign(loc.assignmentId, t.user_id)}>
+              <DropdownMenuItem key={t.user_id} onClick={() => onReassign(id, t.user_id)}>
                 {t.full_name}
               </DropdownMenuItem>
             ))}
           </DropdownMenuContent>
         </DropdownMenu>
+        )}
         {canEdit && (
-          <Button size="icon" variant="ghost" className="h-11 w-11 md:h-7 md:w-7 text-destructive hover:text-destructive" title="Remove" onClick={() => loc.assignmentId && onRemove(loc.assignmentId)}>
+          <Button size="icon" variant="ghost" className="h-11 w-11 md:h-7 md:w-7 text-destructive hover:text-destructive" title="Remove" onClick={() => onRemove(id)}>
             <X className="h-3.5 w-3.5" />
           </Button>
         )}

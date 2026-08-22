@@ -1,20 +1,32 @@
+import { isMissedVisit } from "@/lib/visit-status";
+import { RecordProvenance } from "@/components/RecordProvenance";
+import { useTechNames } from "@/hooks/useTechNames";
 import { useState, useRef, useEffect, useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { logActivity } from "@/lib/activity-log";
 import { StorageImage } from "@/components/StorageImage";
 import { PhotoLightbox, type LightboxPhoto } from "@/components/PhotoLightbox";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { PhoneLink } from "@/components/PhoneLink";
+
 import { useParams, useNavigate } from "react-router-dom";
-import { fetchVisit, completeVisit, saveVisitProgress, fetchLocationVisits, getNavigationUrl, VISIT_TYPE_LABELS } from "@/lib/pool-data";
-import { isNearLocation, PROXIMITY_RADIUS_METERS } from "@/lib/geo-utils";
+import { mutateWithOutbox } from "@/lib/offline-outbox";
+import { markVisitNavigated } from "@/lib/visit-start";
+import { fetchVisit, fetchLocationVisits, openNavigation, getNavigationUrl, VISIT_TYPE_LABELS } from "@/lib/pool-data";
+import { isNearLocation } from "@/lib/geo-utils";
 import { supabase } from "@/integrations/supabase/client";
+import { parseDateOnly } from "@/lib/date-only";
 import { useAuth } from "@/hooks/useAuth";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useToast } from "@/hooks/use-toast";
-import { Navigation, Camera, Send, MapPin, Clock, CheckCircle2, MessageCircle, LogIn, LogOut, Loader2, AlertTriangle, ImagePlus, X, BookOpen, Video, Mic, Plus, Wrench, ScanSearch, Pencil, Trash2, Paperclip, Sparkles, Key, FileText } from "lucide-react";
+import { Navigation, Camera, Send, MapPin, Clock, CheckCircle2, MessageCircle, LogIn, Loader2, AlertTriangle, AlertCircle, ImagePlus, X, BookOpen, Video, Mic, Plus, Wrench, ScanSearch, Pencil, Trash2, Paperclip, Key, FileText } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { takePhoto } from "@/lib/camera";
-import { uploadLocationPhoto } from "@/lib/upload-location-photo";
+import WaterBodySelector, { MAIN_BODY, bodyIdFor, filterByBody, useWaterBodies } from "@/components/WaterBodySelector";
+import { uploadPhotoWithOutbox } from "@/lib/photo-outbox";
+import { cacheGet } from "@/lib/offline-cache";
+import { cacheVisitDetail } from "@/lib/offline-route-cache";
+import { RecommendedUpgrades } from "@/components/RecommendedUpgrades";
 import { captureGeotag } from "@/lib/image-compress";
 import { Capacitor } from "@capacitor/core";
 import { Input } from "@/components/ui/input";
@@ -33,18 +45,67 @@ import SendVisitReportButton from "@/components/SendVisitReportButton";
 import { Skeleton } from "@/components/ui/skeleton";
 import { removeStoredPaths } from "@/lib/storage-utils";
 
+const DAY_NAMES: Record<number, string> = {
+  0: "Sunday",
+  1: "Monday",
+  2: "Tuesday",
+  3: "Wednesday",
+  4: "Thursday",
+  5: "Friday",
+  6: "Saturday",
+};
+
+const FIELD_LABELS: Record<string, string> = {
+  status: "Status",
+  scheduled_date: "Scheduled date",
+  scheduled_time: "Scheduled time",
+  agent_id: "Technician",
+  notes: "Notes",
+  skip_reason: "Skip reason",
+  missed_reason: "Missed reason",
+  route_order: "Route order",
+  visit_type: "Visit type",
+  checked_in_at: "Checked in",
+  completed_at: "Completed",
+  started_at: "Started",
+  navigated_at: "Navigated",
+  location_id: "Property",
+  route_assignment_id: "Route assignment",
+  duration_minutes: "Duration (min)",
+};
+
+function fieldLabel(f: string) {
+  return FIELD_LABELS[f] ?? f.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+}
+
+function fmtVal(v: unknown, field?: string, names?: Record<string, string>): string {
+  if (v === null || v === undefined || v === "") return "empty";
+  if (field && (field === "agent_id" || field.endsWith("_by")) && names) {
+    return names[String(v)] || "Unknown user";
+  }
+  if (typeof v === "boolean") return v ? "Yes" : "No";
+  if (typeof v === "object") return JSON.stringify(v);
+  const s = String(v);
+  return s.length > 60 ? `${s.slice(0, 60)}…` : s;
+}
+
 export default function VisitDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, isAdmin, isManager } = useAuth();
+  const canViewStaffTools = isAdmin || isManager;
   const { toast } = useToast();
   const { canEditFields } = usePermissions();
   const fileRef = useRef<HTMLInputElement>(null);
+  const cameraFileRef = useRef<HTMLInputElement>(null);
+  const [photoSourceOpen, setPhotoSourceOpen] = useState(false);
   const queryClient = useQueryClient();
 
   const [visit, setVisit] = useState<any>(null);
   const [photoFiles, setPhotoFiles] = useState<File[]>([]);
   const [photoPreviews, setPhotoPreviews] = useState<string[]>([]);
+  // Count of photos uploaded or queued during this visit session.
+  const photosAddedRef = useRef(0);
   const [uploading, setUploading] = useState(false);
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -59,6 +120,13 @@ export default function VisitDetail() {
   const [readingForm, setReadingForm] = useState({ free_chlorine: "", ph: "", alkalinity: "", cya: "", salt_level: "", calcium_hardness: "", water_temperature: "", notes: "" });
   const [savingReading, setSavingReading] = useState(false);
   const [skipConfirmOpen, setSkipConfirmOpen] = useState(false);
+  const [skipReason, setSkipReason] = useState("");
+  const [skipSaving, setSkipSaving] = useState(false);
+  const [missedReasonOpen, setMissedReasonOpen] = useState(false);
+  const [missedReason, setMissedReason] = useState("");
+  const [missedSaving, setMissedSaving] = useState(false);
+  const [reopenOpen, setReopenOpen] = useState(false);
+  const [noPhotoOpen, setNoPhotoOpen] = useState(false);
   const [baDialogOpen, setBaDialogOpen] = useState(false);
   const [baType, setBaType] = useState<"before" | "after">("before");
   const [baFile, setBaFile] = useState<File | null>(null);
@@ -68,31 +136,61 @@ export default function VisitDetail() {
   const baFileRef = useRef<HTMLInputElement>(null);
 
   // Consolidated location_photos query — derives before/after client-side.
-  const photosQueryKey = ["visit-location-photos", visit?.property_id];
+  const photosQueryKey = ["visit-location-photos", visit?.location_id];
   const { data: photosData = [] } = useQuery({
     queryKey: photosQueryKey,
     queryFn: async () => {
-      if (!visit?.property_id) return [];
+      if (!visit?.location_id) return [];
       const { data } = await supabase
         .from("location_photos")
         .select("*")
-        .eq("property_id", visit.property_id)
+        .eq("location_id", visit.location_id)
+        .is("deleted_at", null)
         .order("created_at", { ascending: false });
       return data || [];
     },
-    enabled: !!visit?.property_id,
+    enabled: !!visit?.location_id,
     staleTime: 30 * 1000,
   });
-  const photos = photosData;
+  // Photos count as "this stop" when tagged with the visit, or (for older
+  // uploads that never got tagged) taken at this pool on the visit's date.
+  const isThisVisit = (p: any) => {
+    if (p.visit_id) return p.visit_id === visit?.id;
+    if (p.visit_id === null && !p.job_id && !p.request_id && visit?.scheduled_date) {
+      // Compare against the scheduled calendar day with a small tolerance so a
+      // photo taken just past midnight (or in another timezone) still matches.
+      const taken = new Date(p.taken_at || p.created_at).getTime();
+      const scheduled = parseDateOnly(String(visit.scheduled_date).slice(0, 10)).getTime();
+      const diff = Math.abs(taken - scheduled);
+      return diff < 36 * 60 * 60 * 1000;
+    }
+    return false;
+  };
+  const visitPhotos = useMemo(
+    () => photosData.filter(isThisVisit),
+    [photosData, visit?.id, visit?.scheduled_date]
+  );
+  const [activeBody, setActiveBody] = useState<string>(MAIN_BODY);
+  const { data: waterBodies = [] } = useWaterBodies(visit?.location_id);
+  // When the pool has extra bodies of water, the grid shows only the selected one.
+  const shownVisitPhotos = useMemo(
+    () => (waterBodies.length ? filterByBody(visitPhotos as any[], activeBody) : visitPhotos),
+    [visitPhotos, waterBodies.length, activeBody]
+  );
+  const shownReadings = useMemo(
+    () => (waterBodies.length ? filterByBody(readings as any[], activeBody) : readings),
+    [readings, waterBodies.length, activeBody]
+  );
+
   const beforePhotos = useMemo(
-    () => photosData.filter((p: any) => p.visit_id === visit?.id && p.category === "before"),
-    [photosData, visit?.id]
+    () => photosData.filter((p: any) => isThisVisit(p) && p.category === "before"),
+    [photosData, visit?.id, visit?.scheduled_date]
   );
   const afterPhotos = useMemo(
-    () => photosData.filter((p: any) => p.visit_id === visit?.id && p.category === "after"),
-    [photosData, visit?.id]
+    () => photosData.filter((p: any) => isThisVisit(p) && p.category === "after"),
+    [photosData, visit?.id, visit?.scheduled_date]
   );
-  const invalidatePhotos = () => queryClient.invalidateQueries({ queryKey: ["visit-location-photos", visit?.property_id] });
+  const invalidatePhotos = () => queryClient.invalidateQueries({ queryKey: ["visit-location-photos", visit?.location_id] });
 
   // Guide state
   const [poolGuide, setPoolGuide] = useState<any>(null);
@@ -112,50 +210,105 @@ export default function VisitDetail() {
   const [equipForm, setEquipForm] = useState({ name: "", brand: "", model: "", serial_number: "", condition: "", notes: "", install_date: "" });
   const [scanning, setScanning] = useState(false);
   const equipScanRef = useRef<HTMLInputElement>(null);
+  const shownEquipment = useMemo(
+    () => (waterBodies.length ? filterByBody(equipmentList as any[], activeBody) : equipmentList),
+    [equipmentList, waterBodies.length, activeBody]
+  );
 
   // Opportunities (checklist templates) state
   const [templates, setTemplates] = useState<any[]>([]);
   const [checklistDialog, setChecklistDialog] = useState(false);
   const [checklistForm, setChecklistForm] = useState<{ name: string; items: { label: string; requires_photo: boolean; photo_path?: string | null }[] }>({ name: "", items: [{ label: "", requires_photo: false, photo_path: null }] });
   const [deleteOppId, setDeleteOppId] = useState<string | null>(null);
+  const techNames = useTechNames();
+  const [stopInfoOpen, setStopInfoOpen] = useState(false);
 
-  // AI photo QA
-  const [qaResult, setQaResult] = useState<any>(null);
-  const [qaRunning, setQaRunning] = useState(false);
-  const [gpsProximity, setGpsProximity] = useState<{ distance: number; near: boolean } | null>(null);
+  const { data: stopChanges = [] } = useQuery({
+    queryKey: ["visit-changes", id],
+    enabled: !!id && stopInfoOpen,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("activity_log")
+        .select("id, action, created_at, user_id, metadata")
+        .eq("entity_type", "visit")
+        .eq("entity_id", id)
+        .order("created_at", { ascending: false })
+        .limit(50);
+      if (error) throw error;
+      return data ?? [];
+    },
+  });
 
-  async function reloadQa(visitId: string) {
-    const { data } = await supabase
-      .from("visit_qa_results")
-      .select("*")
-      .eq("visit_id", visitId)
-      .maybeSingle();
-    setQaResult(data || null);
-  }
+  const { data: routeAssignment } = useQuery({
+    queryKey: ["visit-route-assignment", visit?.route_assignment_id],
+    enabled: !!visit?.route_assignment_id && stopInfoOpen,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("route_assignments")
+        .select("id, agent_id, day_of_week, anchor_date, created_at, created_by, updated_at, updated_by")
+        .eq("id", visit!.route_assignment_id as string)
+        .maybeSingle();
+      if (error) throw error;
+      return data;
+    },
+  });
 
-  async function runQa(visitId: string) {
-    setQaRunning(true);
-    try {
-      await supabase.functions.invoke("analyze-visit-photos", { body: { visit_id: visitId } });
-      await reloadQa(visitId);
-    } catch (e: any) {
-      toast({ title: "AI review failed", description: e?.message || "Try again later", variant: "destructive" });
-    } finally {
-      setQaRunning(false);
+  const assignmentHistory = useMemo(() => {
+    const asc = [...(stopChanges as any[])].sort(
+      (a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime()
+    );
+    const out: { tech: string; date: string; at: string; by: string; verb: string }[] = [];
+    let tech: string | null = null;
+    let date: string | null = null;
+    const nameOf = (id: string | null) => (id ? techNames[id] || "Unknown tech" : "Unassigned");
+    for (const e of asc) {
+      const by = e.user_id ? techNames[e.user_id] || "Unknown user" : "System";
+      if (e.action === "create") {
+        tech = e.metadata?.agent_id ?? null;
+        date = e.metadata?.scheduled_date ?? null;
+        out.push({ tech: nameOf(tech), date: date ?? "—", at: e.created_at, by, verb: "added" });
+        continue;
+      }
+      const changes = Array.isArray(e.metadata?.changes) ? e.metadata.changes : [];
+      const agentChange = changes.find((c: any) => c.field === "agent_id");
+      const dateChange = changes.find((c: any) => c.field === "scheduled_date");
+      if (!agentChange && !dateChange) continue;
+      if (agentChange) tech = agentChange.to ?? null;
+      if (dateChange) date = dateChange.to ?? null;
+      out.push({
+        tech: nameOf(tech),
+        date: date ?? "—",
+        at: e.created_at,
+        by,
+        verb: agentChange ? "reassigned" : "moved",
+      });
     }
-  }
+    return out.reverse();
+  }, [stopChanges, techNames]);
+
 
   useEffect(() => {
-    if (id) {
-      fetchVisit(id).then((v) => {
-        setVisit(v);
+    if (!id) return;
+    // Stale-guard: navigating visit A → B quickly must never let A's slow
+    // response overwrite B's data (or cache A under B's id).
+    let cancelled = false;
+    fetchVisit(id).then((v) => {
+      if (cancelled) return;
+      if (v) {
+          setVisit(v);
+          cacheVisitDetail(v);
+        } else {
+          // Offline (or failed fetch): fall back to the copy cached when the
+          // tech last loaded their route so they can still work the stop.
+          const cached = cacheGet<any>(`visit-detail-${id}`);
+          if (cached?.data) setVisit(cached.data);
+        }
         setLoading(false);
-        if (v?.property_id) {
-          reloadQa(v.id);
-          supabase.from("chemical_readings").select("*").eq("property_id", v.property_id).order("reading_date", { ascending: false }).limit(10).then(({ data }) => setReadings(data || []));
-          supabase.from("equipment").select("*").eq("property_id", v.property_id).order("created_at").then(({ data }) => setEquipmentList(data || []));
-          supabase.from("checklist_templates").select("*, checklist_items(*)").or(`property_id.eq.${v.property_id},is_global.eq.true`).order("created_at").then(({ data }) => setTemplates(data || []));
-          supabase.from("pool_guides").select("*").eq("property_id", v.property_id).order("updated_at", { ascending: false }).limit(1).then(async ({ data }) => {
+        if (v?.location_id) {
+          supabase.from("chemical_readings").select("*").eq("location_id", v.location_id).order("reading_date", { ascending: false }).limit(10).then(({ data }) => setReadings(data || []));
+          supabase.from("equipment").select("*").eq("location_id", v.location_id).eq("status", "active").order("created_at").then(({ data }) => setEquipmentList(data || []));
+          supabase.from("checklist_templates").select("*, checklist_items(*)").or(`location_id.eq.${v.location_id},is_global.eq.true`).order("created_at").then(({ data }) => setTemplates(data || []));
+          supabase.from("pool_guides").select("*").eq("location_id", v.location_id).order("updated_at", { ascending: false }).limit(1).then(async ({ data }) => {
             const guide = data?.[0] || null;
             setPoolGuide(guide);
             setGuideNotes(guide?.content || "");
@@ -165,16 +318,9 @@ export default function VisitDetail() {
             }
           });
         }
-      });
-    }
+    });
+    return () => { cancelled = true; };
   }, [id]);
-
-  useEffect(() => {
-    if (!visit?.locations?.lat || !visit?.locations?.lng) return;
-    isNearLocation(visit.locations.lat, visit.locations.lng)
-      .then(setGpsProximity)
-      .catch(() => {});
-  }, [visit?.locations?.lat, visit?.locations?.lng]);
 
   if (loading) return (
     <div className="min-h-screen bg-background">
@@ -204,6 +350,9 @@ export default function VisitDetail() {
       reader.readAsDataURL(file);
     });
     e.target.value = "";
+    // Upload right away — techs were selecting photos and leaving the stop
+    // without pressing "Upload", so the photos never reached the server.
+    void uploadPhotos(files);
   }
 
   function removePhoto(index: number) {
@@ -211,33 +360,67 @@ export default function VisitDetail() {
     setPhotoPreviews((prev) => prev.filter((_, i) => i !== index));
   }
 
-  async function uploadPhotos() {
-    if (!photoFiles.length || !visit?.property_id) return;
+  async function uploadPhotos(filesArg?: File[]) {
+    const files = filesArg && filesArg.length ? filesArg : photoFiles;
+    if (!files.length) return;
+    if (!visit?.location_id) {
+      // Never swallow a capture silently — the tech must know it didn't stick.
+      toast({
+        title: "Can't attach photos",
+        description: "This stop has no property linked. Add a property first.",
+        variant: "destructive",
+      });
+      return;
+    }
     setUploading(true);
     const geoPromise = captureGeotag();
     let uploaded = 0;
+    let queued = 0;
     let lastErr: string | null = null;
-    for (const file of photoFiles) {
+    for (const file of files) {
       try {
-        const r = await uploadLocationPhoto(file, {
-          locationId: visit.property_id,
+        const r = await uploadPhotoWithOutbox(file, {
+          locationId: visit.location_id,
           uploadedBy: user?.id || null,
           category: "general",
+          visitId: visit.id,
+          waterBodyId: bodyIdFor(activeBody),
         }, geoPromise);
-        if (r) uploaded++;
+        if (r.queued) queued++;
+        else if (r.ok) uploaded++;
+        else lastErr = r.error?.message || "Upload failed";
       } catch (e: any) {
         lastErr = e?.message || "Upload failed";
       }
     }
     invalidatePhotos();
     setUploading(false);
-    if (lastErr && uploaded === 0) {
+    photosAddedRef.current += uploaded + queued;
+    // A photo arrived (or is queued) — clear the "no photos" red flag.
+    if ((uploaded > 0 || queued > 0) && visit?.no_photo_confirmed) {
+      try {
+        await supabase.from("visits").update({ no_photo_confirmed: false }).eq("id", visit.id);
+        setVisit((v: any) => (v ? { ...v, no_photo_confirmed: false } : v));
+      } catch { /* flag clears on next successful update */ }
+    }
+    if (lastErr && uploaded === 0 && queued === 0) {
       // Keep the files in the picker so the tech can retry once they have signal.
       toast({ title: "Upload failed", description: lastErr, variant: "destructive" });
     } else {
       setPhotoFiles([]);
       setPhotoPreviews([]);
       const geo = await geoPromise;
+      if (queued > 0) {
+        toast({
+          title: navigator.onLine
+            ? `${queued} photo${queued !== 1 ? "s" : ""} saved`
+            : `${queued} photo${queued !== 1 ? "s" : ""} saved offline`,
+          description: navigator.onLine
+            ? "Uploading in the background — you can keep working."
+            : "They'll upload automatically when you're back in range.",
+        });
+      }
+      if (uploaded > 0 || (queued === 0 && !lastErr))
       toast({
         title: `${uploaded} photo${uploaded !== 1 ? "s" : ""} uploaded`,
         description: lastErr
@@ -261,37 +444,49 @@ export default function VisitDetail() {
   }
 
   async function uploadBaPhoto() {
-    if (!baFile || !visit?.property_id) return;
+    if (!baFile || !visit?.location_id) return;
     setBaUploading(true);
-    let r: Awaited<ReturnType<typeof uploadLocationPhoto>> | null = null;
-    try {
-      r = await uploadLocationPhoto(baFile, {
-        locationId: visit.property_id,
-        uploadedBy: user?.id || null,
-        category: baType,
-        visitId: visit.id,
-        caption: `${baType === "before" ? "Before" : "After"} - ${new Date().toLocaleDateString()}`,
-      });
-    } catch (e: any) {
-      toast({ title: "Upload failed", description: e?.message, variant: "destructive" });
+    const baOpts = {
+      locationId: visit.location_id,
+      uploadedBy: user?.id || null,
+      category: baType,
+      visitId: visit.id,
+      waterBodyId: bodyIdFor(activeBody),
+      caption: `${baType === "before" ? "Before" : "After"} - ${new Date().toLocaleDateString()}`,
+    };
+    // Same path as general photos: native background queue on device, offline
+    // outbox on the web, so a weak signal never hangs the tech.
+    const res = await uploadPhotoWithOutbox(baFile, baOpts);
+    if (!res.ok) {
+      toast({ title: "Upload failed", description: res.error?.message, variant: "destructive" });
       setBaUploading(false);
       return;
     }
-    if (!r) { toast({ title: "Upload failed", variant: "destructive" }); setBaUploading(false); return; }
+    photosAddedRef.current += 1;
+    if (res.queued) {
+      invalidatePhotos();
+      setBaFile(null); setBaPreview(null); setBaUploading(false); setBaDialogOpen(false);
+      toast({ title: "Saved — will upload when signal returns" });
+      return;
+    }
     invalidatePhotos();
     setBaFile(null); setBaPreview(null); setBaUploading(false); setBaDialogOpen(false);
+    if (visit?.no_photo_confirmed) {
+      try {
+        await supabase.from("visits").update({ no_photo_confirmed: false }).eq("id", visit.id);
+        setVisit((v: any) => (v ? { ...v, no_photo_confirmed: false } : v));
+      } catch { /* ignore */ }
+    }
     toast({
       title: `${baType === "before" ? "Before" : "After"} photo uploaded`,
-      description: r.lat != null && r.lng != null
-        ? `GPS: ${r.lat.toFixed(5)}, ${r.lng.toFixed(5)}`
-        : "No GPS — enable Location permission so downloaded photos carry coordinates.",
+      description: "Saved to this stop.",
     });
   }
 
   async function saveReading() {
-    if (!visit?.property_id) return;
+    if (!visit?.location_id) return;
     const numFields = ["free_chlorine", "ph", "alkalinity", "cya", "salt_level", "calcium_hardness", "water_temperature"] as const;
-    const payload: any = { property_id: visit.property_id, visit_id: visit.id, recorded_by: user?.id || null };
+    const payload: any = { location_id: visit.location_id, visit_id: visit.id, recorded_by: user?.id || null, water_body_id: bodyIdFor(activeBody) };
     let anyValue = false;
     for (const f of numFields) {
       const raw = (readingForm as any)[f];
@@ -300,185 +495,251 @@ export default function VisitDetail() {
     if (readingForm.notes.trim()) { payload.notes = readingForm.notes.trim(); anyValue = true; }
     if (!anyValue) { toast({ title: "Enter at least one value", variant: "destructive" }); return; }
     setSavingReading(true);
-    const { error } = await supabase.from("chemical_readings").insert(payload);
+    const res = await mutateWithOutbox({ table: "chemical_readings", action: "insert", data: payload, label: "Chemical reading" });
     setSavingReading(false);
-    if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
-    const { data } = await supabase.from("chemical_readings").select("*").eq("property_id", visit.property_id).order("reading_date", { ascending: false }).limit(10);
-    setReadings(data || []);
+    if (!res.ok) { toast({ title: "Error", description: res.error?.message || "Could not save reading", variant: "destructive" }); return; }
     setReadingDialogOpen(false);
+    if (res.queued) {
+      toast({ title: "Saved offline", description: "Reading will sync when you're back in range." });
+      return;
+    }
+    const { data } = await supabase.from("chemical_readings").select("*").eq("location_id", visit.location_id).order("reading_date", { ascending: false }).limit(10);
+    setReadings(data || []);
     toast({ title: "Reading logged" });
   }
 
-  async function verifyProximityAndAct(action: "check_in" | "check_out") {
-    const location = visit?.locations;
-    if (!location?.lat || !location?.lng) {
-      // No coords saved on the location yet — try to capture them from the
-      // technician's phone (they're standing at the pool). Stamps the location
-      // so every future visit gets GPS-verified.
-      setGpsChecking(true);
-      try {
-        const { getCurrentPosition } = await import("@/lib/geo-utils");
-        const pos = await getCurrentPosition();
-        if (visit?.property_id) {
-          await supabase
-            .from("locations")
-            .update({ lat: pos.lat, lng: pos.lng })
-            .eq("id", visit.property_id);
-          setVisit((v: any) => ({
-            ...v,
-            locations: { ...(v?.locations || {}), lat: pos.lat, lng: pos.lng },
-          }));
-        }
-        // Don't claim success if the write failed — performAction has already
-        // explained why and kept the tech's notes/photos for a retry.
-        if (!(await performAction(action, true))) return;
-        toast({
-          title: action === "check_in" ? "Checked in ✓" : "Visit completed ✓",
-          description: "GPS coordinates saved to this pool — future visits will auto-verify.",
-        });
-      } catch (err: any) {
-        toast({
-          title: "No GPS available",
-          description: "Couldn't read your phone's location. Check-in saved without GPS verification.",
-          variant: "default",
-        });
-        await performAction(action, null);
-      } finally {
-        setGpsChecking(false);
-      }
+  /** Past-due stops require a written reason before the tech can check in. */
+  function requestCheckIn() {
+    if (isMissedVisit(visit) && !visit?.missed_reason) {
+      setMissedReasonOpen(true);
       return;
     }
-    setGpsChecking(true);
-    try {
-      const result = await isNearLocation(location.lat, location.lng);
-      const verified = result.near;
-      const distStr = result.distance < 1000 ? `${Math.round(result.distance)}m` : `${(result.distance / 1000).toFixed(1)}km`;
-      if (!(await performAction(action, verified))) return;
-      const label = action === "check_in" ? "Check-in" : "Visit";
-      if (verified) {
-        toast({ title: action === "check_in" ? "Checked in ✓" : "Visit completed ✓", description: `GPS verified — ${distStr} from location.` });
-      } else {
-        toast({ title: action === "check_in" ? "Checked in ✗" : "Visit completed ✗", description: `You are ${distStr} away (outside ${PROXIMITY_RADIUS_METERS}m). ${label} saved but not GPS-verified.`, variant: "default" });
-      }
-    } catch (err: any) {
-      toast({ title: "GPS unavailable", description: "Could not verify location. Check-in saved without GPS verification.", variant: "default" });
-      await performAction(action, null);
-    } finally {
-      setGpsChecking(false);
-    }
+    verifyProximityAndAct("check_in");
   }
 
-  async function performAction(action: "check_in" | "check_out", gpsVerified?: boolean | null): Promise<boolean> {
-    const now = new Date().toISOString();
+  async function verifyProximityAndAct(action: "check_in" | "check_out", opts?: { confirmedNoPhoto?: boolean }): Promise<boolean> {
+    const location = visit?.locations;
+
+    // Check-in must feel instant: flip the UI immediately and do GPS +
+    // persistence in the background. Never block the technician on network.
     if (action === "check_in") {
-      const updatePayload: any = { started_at: now, status: "in_progress" as const };
-      if (gpsVerified !== undefined) updatePayload.gps_verified = gpsVerified;
-      const { error } = await supabase.from("visits").update(updatePayload).eq("id", id!);
-      if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return false; }
-      setVisit((v: any) => ({ ...v, started_at: now, status: "in_progress", gps_verified: gpsVerified ?? null }));
-      logActivity({ action: "started", entityType: "visit", entityId: id!, entityLabel: visit?.locations?.name || "Visit" });
+      const now = new Date().toISOString();
+      setVisit((v: any) => ({ ...v, started_at: now, status: "in_progress" }));
+      void (async () => {
+        try {
+          if (!location?.lat || !location?.lng) {
+            const { getCurrentPosition } = await import("@/lib/geo-utils");
+            const pos = await getCurrentPosition();
+            if (visit?.location_id) {
+              void mutateWithOutbox({
+                table: "locations",
+                action: "update",
+                data: { lat: pos.lat, lng: pos.lng },
+                match: { column: "id", value: visit.location_id },
+                label: "Pool GPS location",
+              });
+            }
+            await performAction("check_in", true, { lat: pos.lat, lng: pos.lng, distance: 0 }, now);
+          } else {
+            const result = await isNearLocation(location.lat, location.lng);
+            await performAction("check_in", result.near, {
+              lat: result.userLat,
+              lng: result.userLng,
+              distance: result.distance,
+            }, now);
+          }
+        } catch (_) {
+          // Silent: GPS is monitoring-only, never block or alert the technician.
+          await performAction("check_in", null, undefined, now);
+        }
+      })();
       return true;
     }
-    return submitCompletion();
-  }
 
-  /**
-   * The one path that marks a visit completed. It writes the notes the tech just
-   * typed and every photo they picked, and on failure keeps both in state so the
-   * work survives a dropped connection and can be retried.
-   */
-  async function submitCompletion(): Promise<boolean> {
-    let result: Awaited<ReturnType<typeof completeVisit>>;
-    try {
-      result = await completeVisit({
-        visitId: id!,
-        propertyId: visit?.property_id,
-        uploadedBy: user?.id || null,
-        photoFiles,
-        notes,
-      });
-    } catch (e: any) {
-      toast({
-        title: "Couldn't complete visit",
-        description: `${e?.message || "Save failed."} Your notes and photos are still here — try again when you have signal.`,
-        variant: "destructive",
-      });
+    // Check-out: save right away, resolve GPS afterwards. Location services can
+    // be off, denied, or slow — that must never delay completing the visit.
+    // Photos uploaded (or queued offline) during this visit count even when the
+    // photos query hasn't refetched yet — otherwise a tech who just shot a photo
+    // gets the red "no photos" flag on check-out.
+    const noPhoto =
+      visitPhotos.length === 0 && !photoFiles.length && photosAddedRef.current === 0;
+    if (noPhoto && !opts?.confirmedNoPhoto) {
+      setNoPhotoOpen(true);
       return false;
     }
-    if (result.photoUrls.length) {
-      setPhotoFiles([]);
-      setPhotoPreviews([]);
-      invalidatePhotos();
-    }
-    setVisit((v: any) => ({
-      ...v,
-      status: "completed",
-      completed_at: result.visit?.completed_at ?? new Date().toISOString(),
-      notes: result.visit?.notes ?? v?.notes,
-    }));
-    logActivity({ action: "completed", entityType: "visit", entityId: id!, entityLabel: visit?.locations?.name || "Visit" });
-    // Best-effort: create a draft customer report (only for opted-in pools)
-    try {
-      supabase.functions
-        .invoke("create-visit-report-draft", { body: { visit_id: id } })
-        .then(() => {});
-    } catch (_) { /* non-fatal */ }
-    // Fire-and-forget: AI photo QA review
-    runQa(id!);
+
+    const now = new Date().toISOString();
+    // Flip the UI instantly; persistence happens in the background (and queues
+    // to the offline outbox if the connection is bad or missing).
+    setVisit((v: any) => ({ ...v, completed_at: now, status: "completed", no_photo_confirmed: noPhoto }));
+    void performAction("check_out", undefined, undefined, now, noPhoto);
+    void (async () => {
+      try {
+        if (!location?.lat || !location?.lng) {
+          const { getCurrentPosition } = await import("@/lib/geo-utils");
+          const pos = await getCurrentPosition();
+          if (visit?.location_id) {
+            void mutateWithOutbox({
+              table: "locations",
+              action: "update",
+              data: { lat: pos.lat, lng: pos.lng },
+              match: { column: "id", value: visit.location_id },
+              label: "Pool GPS location",
+            });
+          }
+          void stampVisitGps(true, { lat: pos.lat, lng: pos.lng, distance: 0 }, now);
+        } else {
+          const result = await isNearLocation(location.lat, location.lng);
+          void stampVisitGps(result.near, { lat: result.userLat, lng: result.userLng, distance: result.distance }, now);
+        }
+      } catch (_) {
+        // Silent: GPS is monitoring-only, never surface problems to the tech.
+      }
+    })();
     return true;
   }
 
-  // "Save Notes" — persists work in progress only. It must never complete the visit.
-  async function handleSaveNotes() {
-    if (!photoFiles.length && !notes.trim()) return;
-    setSubmitting(true);
-    try {
-      const result = await saveVisitProgress({
-        visitId: id!,
-        propertyId: visit?.property_id,
-        uploadedBy: user?.id || null,
-        photoFiles,
-        notes,
-      });
-      const saved = result.photoUrls.length;
-      // Only clear the picker once the files are actually on the server.
-      if (saved) {
-        setPhotoFiles([]);
-        setPhotoPreviews([]);
-        invalidatePhotos();
+  /** Background-only GPS stamp for reporting. Never blocks or alerts the tech. */
+  async function stampVisitGps(
+    gpsVerified: boolean | null,
+    gps: { lat: number; lng: number; distance: number },
+    checkedAt: string
+  ) {
+    if (!id) return;
+    void mutateWithOutbox({
+      table: "visits",
+      action: "update",
+      data: {
+        gps_verified: gpsVerified,
+        gps_lat: gps.lat,
+        gps_lng: gps.lng,
+        gps_distance_meters: Math.round(gps.distance),
+        gps_checked_at: checkedAt,
+      },
+      match: { column: "id", value: id },
+      label: "Visit GPS",
+    });
+  }
+
+  async function performAction(
+    action: "check_in" | "check_out",
+    gpsVerified?: boolean | null,
+    gps?: { lat: number; lng: number; distance: number },
+    timestamp?: string,
+    noPhoto?: boolean
+  ) {
+    const now = timestamp || new Date().toISOString();
+    if (action === "check_in") {
+      const updatePayload: any = { started_at: now, status: "in_progress" as const };
+      if (gpsVerified !== undefined) updatePayload.gps_verified = gpsVerified;
+      if (gps) {
+        updatePayload.gps_lat = gps.lat;
+        updatePayload.gps_lng = gps.lng;
+        updatePayload.gps_distance_meters = Math.round(gps.distance);
+        updatePayload.gps_checked_at = now;
       }
-      if (result.visit) setVisit((v: any) => ({ ...v, notes: result.visit.notes }));
-      toast({
-        title: "Saved",
-        description: saved ? `Notes and ${saved} photo${saved !== 1 ? "s" : ""} saved.` : "Notes saved.",
-      });
-    } catch (e: any) {
-      toast({
-        title: "Couldn't save",
-        description: `${e?.message || "Save failed."} Your notes and photos are still here — try again when you have signal.`,
-        variant: "destructive",
-      });
-    } finally {
-      setSubmitting(false);
+      const res = await mutateWithOutbox({ table: "visits", action: "update", data: updatePayload, match: { column: "id", value: id! }, label: "Check-in" });
+      if (!res.ok) {
+        toast({ title: "Error", description: res.error?.message || "Could not check in", variant: "destructive" });
+        // The UI was flipped optimistically before persisting — restore the
+        // authoritative row so a rejected check-in doesn't look saved.
+        const { data: current } = await supabase.from("visits").select("*").eq("id", id!).maybeSingle();
+        if (current) setVisit(current);
+        return;
+      }
+      if (res.queued) toast({ title: "Saved offline", description: "Check-in will sync when you're back in range." });
+      setVisit((v: any) => ({ ...v, started_at: now, status: "in_progress", gps_verified: gpsVerified ?? null }));
+      logActivity({ action: "started", entityType: "visit", entityId: id!, entityLabel: visit?.locations?.name || "Visit" });
+    } else {
+      const res = await mutateWithOutbox({ table: "visits", action: "update", data: { completed_at: now, status: "completed", no_photo_confirmed: !!noPhoto }, match: { column: "id", value: id! }, label: "Visit completion" });
+      if (!res.ok) {
+        toast({ title: "Error", description: res.error?.message || "Could not complete visit", variant: "destructive" });
+        // The UI was flipped optimistically before persisting — restore the
+        // authoritative row so a rejected completion doesn't look saved.
+        const { data: current } = await supabase.from("visits").select("*").eq("id", id!).maybeSingle();
+        if (current) setVisit(current);
+        return;
+      }
+      setVisit((v: any) => ({ ...v, completed_at: now, status: "completed", no_photo_confirmed: !!noPhoto }));
+      if (res.queued) {
+        toast({ title: "Saved offline", description: "Visit completion will sync when you're back in range." });
+        return;
+      }
+      logActivity({ action: "completed", entityType: "visit", entityId: id!, entityLabel: visit?.locations?.name || "Visit" });
+      // Best-effort: create a draft customer report (only for opted-in pools)
+      try {
+        supabase.functions
+          .invoke("create-visit-report-draft", { body: { visit_id: id } })
+          .then(() => {});
+      } catch (_) { /* non-fatal */ }
     }
+  }
+
+  const canReopen = canViewStaffTools || visit?.agent_id === user?.id;
+
+  async function reopenVisit() {
+    if (!id) return;
+    const res = await mutateWithOutbox({
+      table: "visits",
+      action: "update",
+      data: { status: "in_progress", completed_at: null, no_photo_confirmed: false },
+      match: { column: "id", value: id },
+      label: "Reopen visit",
+    });
+    if (!res.ok) { toast({ title: "Error", description: res.error?.message || "Could not reopen stop", variant: "destructive" }); return; }
+    setVisit((v: any) => ({ ...v, status: "in_progress", completed_at: null, no_photo_confirmed: false }));
+    setReopenOpen(false);
+    toast({ title: res.queued ? "Saved offline" : "Stop reopened", description: res.queued ? "Will sync when you're back in range." : "You can complete it again when done." });
+    if (!res.queued) logActivity({ action: "reopened", entityType: "visit", entityId: id, entityLabel: visit?.locations?.name || "Visit" });
   }
 
   async function handleSubmit() {
     if (!photoFiles.length && !notes.trim()) return;
     setSubmitting(true);
-    const ok = await submitCompletion();
+    try {
+      if (notes.trim()) await saveNotesOnly({ silent: true });
+      if (photoFiles.length) await uploadPhotos();
+      // Route completion through the same guarded path as "Complete Visit":
+      // it enforces the photo-less confirmation, stamps GPS and queues offline.
+      const done = await verifyProximityAndAct("check_out");
+      if (done) setSubmitted(true);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  /** Persist service notes without completing the stop. */
+  async function saveNotesOnly(opts?: { silent?: boolean }) {
+    if (!id) return;
+    setSubmitting(true);
+    const res = await mutateWithOutbox({
+      table: "visits",
+      action: "update",
+      data: { notes: notes.trim() || null },
+      match: { column: "id", value: id },
+      label: "Service notes",
+    });
     setSubmitting(false);
-    if (ok) setSubmitted(true);
+    if (!res.ok) {
+      toast({ title: "Error", description: res.error?.message || "Could not save notes", variant: "destructive" });
+      return;
+    }
+    setVisit((v: any) => (v ? { ...v, notes: notes.trim() || null } : v));
+    if (opts?.silent) return;
+    toast({
+      title: res.queued ? "Saved offline" : "Notes saved",
+      description: res.queued ? "They'll sync when you're back in range." : undefined,
+    });
   }
 
   // --- Guide media upload ---
   const handleGuideMediaUpload = async (e: React.ChangeEvent<HTMLInputElement>, mediaType: string) => {
     const file = e.target.files?.[0];
-    if (!file || !visit?.property_id) return;
+    if (!file || !visit?.location_id) return;
     let guideId = poolGuide?.id;
     if (!guideId) {
       const { data, error } = await supabase.from("pool_guides").insert({
-        property_id: visit.property_id, content: guideNotes.trim() || "", created_by: user?.id!,
+        location_id: visit.location_id, content: guideNotes.trim() || "", created_by: user?.id!,
       }).select().single();
       if (error || !data) { toast({ title: "Error creating guide", variant: "destructive" }); return; }
       guideId = data.id;
@@ -497,12 +758,12 @@ export default function VisitDetail() {
         setGuideMediaUploading(false); return;
       }
     }
-    const path = `${visit.property_id}/${Date.now()}.${ext}`;
+    const path = `${visit.location_id}/${Date.now()}.${ext}`;
     const { error: upErr } = await supabase.storage.from("guide-media").upload(path, blob, { contentType: blob.type || file.type });
     if (upErr) { toast({ title: "Upload failed", description: upErr.message, variant: "destructive" }); setGuideMediaUploading(false); return; }
     const storedPath = `guide-media/${path}`;
     await supabase.from("guide_media").insert({
-      guide_id: guideId, property_id: visit.property_id, media_url: storedPath, media_type: mediaType, uploaded_by: user?.id,
+      guide_id: guideId, location_id: visit.location_id, media_url: storedPath, media_type: mediaType, uploaded_by: user?.id,
     });
     const { data: mediaData } = await supabase.from("guide_media").select("*").eq("guide_id", guideId).order("created_at", { ascending: false });
     setGuideMedia(mediaData || []);
@@ -517,7 +778,7 @@ export default function VisitDetail() {
     if (poolGuide) {
       ({ error } = await supabase.from("pool_guides").update(payload).eq("id", poolGuide.id));
     } else {
-      const res = await supabase.from("pool_guides").insert({ ...payload, property_id: visit.property_id, created_by: user?.id! }).select().single();
+      const res = await supabase.from("pool_guides").insert({ ...payload, location_id: visit.location_id, created_by: user?.id! }).select().single();
       error = res.error;
       if (res.data) setPoolGuide(res.data);
     }
@@ -549,11 +810,11 @@ export default function VisitDetail() {
 
   // --- Opportunities (checklist templates) ---
   const reloadTemplates = async () => {
-    if (!visit?.property_id) return;
+    if (!visit?.location_id) return;
     const { data } = await supabase
       .from("checklist_templates")
       .select("*, checklist_items(*)")
-      .or(`property_id.eq.${visit.property_id},is_global.eq.true`)
+      .or(`location_id.eq.${visit.location_id},is_global.eq.true`)
       .order("created_at");
     setTemplates(data || []);
   };
@@ -563,7 +824,7 @@ export default function VisitDetail() {
     const validItems = checklistForm.items.filter(i => i.label.trim() || i.photo_path);
     if (!validItems.length) { toast({ title: "Add at least one note", variant: "destructive" }); return; }
     const { data: tmpl, error } = await supabase.from("checklist_templates").insert({
-      name: checklistForm.name.trim(), property_id: visit!.property_id, created_by: user?.id,
+      name: checklistForm.name.trim(), location_id: visit!.location_id, created_by: user?.id,
     } as any).select().single();
     if (error || !tmpl) { toast({ title: "Error", variant: "destructive" }); return; }
     await supabase.from("checklist_items").insert(validItems.map((item, i) => ({
@@ -587,10 +848,11 @@ export default function VisitDetail() {
   const saveEquipment = async () => {
     if (!equipForm.name.trim()) { toast({ title: "Name required", variant: "destructive" }); return; }
     const payload = {
-      property_id: visit.property_id, name: equipForm.name.trim(),
+      location_id: visit.location_id, name: equipForm.name.trim(),
       brand: equipForm.brand.trim() || null, model: equipForm.model.trim() || null,
       serial_number: equipForm.serial_number.trim() || null, condition: equipForm.condition.trim() || null,
       notes: equipForm.notes.trim() || null, install_date: equipForm.install_date || null,
+      water_body_id: bodyIdFor(activeBody),
     };
     const { error } = editEquip
       ? await supabase.from("equipment").update(payload).eq("id", editEquip.id)
@@ -598,13 +860,13 @@ export default function VisitDetail() {
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     toast({ title: editEquip ? "Equipment updated" : "Equipment added" });
     setEquipDialog(false);
-    const { data } = await supabase.from("equipment").select("*").eq("property_id", visit.property_id).order("created_at");
+    const { data } = await supabase.from("equipment").select("*").eq("location_id", visit.location_id).eq("status", "active").order("created_at");
     setEquipmentList(data || []);
   };
 
   const handleEquipmentScan = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !visit?.property_id) return;
+    if (!file || !visit?.location_id) return;
     e.target.value = "";
     setScanning(true);
     try {
@@ -620,13 +882,14 @@ export default function VisitDetail() {
       let created = 0;
       for (const eq of data.equipment) {
         const { error: insertError } = await supabase.from("equipment").insert({
-          property_id: visit.property_id, name: eq.name, brand: eq.brand || null, model: eq.model || null,
+          location_id: visit.location_id, name: eq.name, brand: eq.brand || null, model: eq.model || null,
           serial_number: eq.serial_number || null, condition: eq.condition === "unknown" ? null : eq.condition || null, notes: eq.notes || null,
+          water_body_id: bodyIdFor(activeBody),
         });
         if (!insertError) created++;
       }
       toast({ title: `${created} equipment item${created !== 1 ? "s" : ""} added`, description: data.equipment.map((eq: any) => eq.name).join(", ") });
-      const { data: eqData } = await supabase.from("equipment").select("*").eq("property_id", visit.property_id).order("created_at");
+      const { data: eqData } = await supabase.from("equipment").select("*").eq("location_id", visit.location_id).eq("status", "active").order("created_at");
       setEquipmentList(eqData || []);
     } catch (err: any) {
       toast({ title: "Scan failed", description: err?.message || "Could not analyze the photo.", variant: "destructive" });
@@ -660,7 +923,7 @@ export default function VisitDetail() {
           <div className="flex items-center gap-2">
             {location?.address && (
               <a
-                href={getNavigationUrl([location?.address, location?.city, location?.state, location?.zip].filter(Boolean).join(", "))}
+                href={getNavigationUrl([location?.address, location?.city, location?.state, location?.zip].filter(Boolean).join(", "))} onClick={(e) => { markVisitNavigated(visit?.id); openNavigation([location?.address, location?.city, location?.state, location?.zip].filter(Boolean).join(", "), e); }}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 rounded-full bg-white/20 px-3 py-1 text-[11px] font-semibold text-primary-foreground backdrop-blur-sm border border-white/30 active:bg-white/30 transition-colors"
@@ -672,9 +935,9 @@ export default function VisitDetail() {
             {visit.status === "skipped" ? (
               <button
                 onClick={async () => {
-                  const { error } = await supabase.from("visits").update({ status: "scheduled" }).eq("id", id!);
+                  const { error } = await supabase.from("visits").update({ status: "scheduled", skip_reason: null } as any).eq("id", id!);
                   if (error) { toast({ title: "Error", variant: "destructive" }); return; }
-                  setVisit((v: any) => ({ ...v, status: "scheduled" }));
+                  setVisit((v: any) => ({ ...v, status: "scheduled", skip_reason: null }));
                   toast({ title: "Stop restored" });
                 }}
                 className="text-primary-foreground text-sm font-medium"
@@ -707,55 +970,53 @@ export default function VisitDetail() {
             {visit.status === "skipped" && (
               <Badge variant="secondary" className="text-[11px]">Skipped</Badge>
             )}
+            {isMissedVisit(visit) && (
+              <Badge className="bg-destructive/15 text-destructive border-destructive/20 text-[11px] gap-1"><AlertCircle className="h-3 w-3" />Missed</Badge>
+            )}
           </div>
         </div>
 
-        {/* GPS proximity + service info row */}
+        {isMissedVisit(visit) && visit.missed_reason && (
+          <div className="mt-2 rounded-lg border border-destructive/20 bg-destructive/5 p-2">
+            <p className="text-[11px] font-semibold text-destructive">Missed reason</p>
+            <p className="text-sm text-foreground whitespace-pre-wrap">{visit.missed_reason}</p>
+          </div>
+        )}
+
+        {/* Service info row (GPS is silent monitoring — never shown to techs) */}
         <div className="flex items-center gap-2 flex-wrap">
-          {gpsProximity !== null ? (
-            <span className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold border ${gpsProximity.near ? "bg-[hsl(var(--success))]/10 text-[hsl(var(--success))] border-[hsl(var(--success))]/20" : "bg-amber-50 text-amber-700 border-amber-200"}`}>
-              <MapPin className="h-3 w-3" />
-              {gpsProximity.distance < 1000
-                ? `${Math.round(gpsProximity.distance)}m away`
-                : `${(gpsProximity.distance / 1000).toFixed(1)}km away`}
-              {gpsProximity.near ? " · In range" : " · Out of range"}
-            </span>
-          ) : location?.lat ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-medium bg-muted text-muted-foreground border border-border">
-              <MapPin className="h-3 w-3 animate-pulse" /> Locating…
-            </span>
-          ) : null}
           {location?.gate_code && (
             <span className="inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-medium bg-amber-50 text-amber-700 border border-amber-200">
               🔑 {location.gate_code}
             </span>
           )}
         </div>
+
+        {visit.status === "skipped" && visit.skip_reason && (
+          <div className="rounded-xl border border-border bg-muted/50 px-3 py-2">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Skip reason</p>
+            <p className="text-sm text-foreground mt-0.5">{visit.skip_reason}</p>
+          </div>
+        )}
       </div>
 
       <Tabs defaultValue="info" className="bg-card">
-        <TabsList className="w-full grid grid-cols-3 bg-card border-b border-border rounded-none h-auto p-0">
+        <TabsList className={`w-full grid ${canEditFields ? "grid-cols-3" : "grid-cols-2"} bg-card border-b border-border rounded-none h-auto p-0`}>
           <TabsTrigger value="info" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent py-3 text-sm font-medium">Info</TabsTrigger>
           <TabsTrigger value="pool" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent py-3 text-sm font-medium">Pool</TabsTrigger>
-          <TabsTrigger value="guide" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent py-3 text-sm font-medium">Guide</TabsTrigger>
+          {canEditFields && (
+            <TabsTrigger value="guide" className="rounded-none border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent py-3 text-sm font-medium">Guide</TabsTrigger>
+          )}
         </TabsList>
 
         {/* ===== INFO TAB ===== */}
         <TabsContent value="info" className="mt-0 p-0 pb-40 md:pb-0">
-          {customer && (
-            <div className="mx-3 mt-3 rounded-2xl border border-border bg-card p-4">
-              <h3 className="font-semibold text-primary mb-3">Customer</h3>
-              <div className="border-t border-border pt-3">
-                <button onClick={() => navigate(`/customer/${customer.id}`)} className="text-sm font-medium text-primary underline underline-offset-2">{customer.name}</button>
-              </div>
-            </div>
-          )}
-
           <div className="mx-3 mt-3 rounded-2xl border border-border bg-card p-4">
-            <h3 className="font-semibold text-primary mb-3">Location Info</h3>
-            <div className="border-t border-border pt-3 space-y-2">
+            <div className="space-y-2">
+              {customer && (
+                <button onClick={() => navigate(`/customer/${customer.id}`)} className="text-sm font-semibold text-primary underline underline-offset-2">{customer.name}</button>
+              )}
               <div>
-                <p className="text-xs font-medium text-primary">address</p>
                 <div className="flex items-start justify-between gap-2">
                   <button onClick={() => navigate(`/location/${location?.id}`)} className="text-left text-sm text-primary underline underline-offset-2">
                     <span>{location?.address}</span>
@@ -763,7 +1024,7 @@ export default function VisitDetail() {
                   </button>
                   {location?.address && (
                     <a
-                      href={getNavigationUrl([location?.address, location?.city, location?.state, location?.zip].filter(Boolean).join(", "))}
+                      href={getNavigationUrl([location?.address, location?.city, location?.state, location?.zip].filter(Boolean).join(", "))} onClick={(e) => { markVisitNavigated(visit?.id); openNavigation([location?.address, location?.city, location?.state, location?.zip].filter(Boolean).join(", "), e); }}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="shrink-0 inline-flex h-8 w-8 items-center justify-center rounded-lg bg-primary text-primary-foreground transition-colors hover:bg-primary/90"
@@ -774,42 +1035,35 @@ export default function VisitDetail() {
                   )}
                 </div>
               </div>
-              <div className={`flex items-start gap-2 rounded-lg ${location?.gate_code ? "p-2 bg-[hsl(var(--gold))]/10 border border-[hsl(var(--gold))]/20" : ""}`}>
-                {location?.gate_code && <Key className="h-4 w-4 text-[hsl(var(--gold))] mt-0.5 shrink-0" />}
-                <div>
-                  <p className="text-xs font-medium text-primary">gate code</p>
-                  <p className="text-sm text-foreground font-semibold">{location?.gate_code || "—"}</p>
+              {location?.gate_code && (
+                <div className="flex items-start gap-2 rounded-lg p-2 bg-[hsl(var(--gold))]/10 border border-[hsl(var(--gold))]/20">
+                  <Key className="h-4 w-4 text-[hsl(var(--gold))] mt-0.5 shrink-0" />
+                  <p className="text-sm text-foreground font-semibold">Gate code: {location.gate_code}</p>
                 </div>
-              </div>
-              <div className={`flex items-start gap-2 rounded-lg ${location?.notes ? "p-2 bg-[hsl(var(--gold))]/10 border border-[hsl(var(--gold))]/20" : ""}`}>
-                {location?.notes && <FileText className="h-4 w-4 text-[hsl(var(--gold))] mt-0.5 shrink-0" />}
-                <div>
-                  <p className="text-xs font-medium text-primary">notes</p>
-                  <p className="text-sm text-foreground whitespace-pre-wrap">{location?.notes || "—"}</p>
+              )}
+              {location?.notes && (
+                <div className="flex items-start gap-2 rounded-lg p-2 bg-[hsl(var(--gold))]/10 border border-[hsl(var(--gold))]/20">
+                  <FileText className="h-4 w-4 text-[hsl(var(--gold))] mt-0.5 shrink-0" />
+                  <p className="text-sm text-foreground whitespace-pre-wrap">{location.notes}</p>
                 </div>
-              </div>
-              {location?.pet_info && <div><p className="text-xs font-medium text-primary">pet info</p><p className="text-sm text-foreground">{location.pet_info}</p></div>}
-              {location?.service_notes && <div><p className="text-xs font-medium text-primary">service notes</p><p className="text-sm text-foreground">{location.service_notes}</p></div>}
+              )}
+              {location?.pet_info && <p className="text-sm text-foreground"><span className="text-xs font-medium text-primary">pet info: </span>{location.pet_info}</p>}
+              {location?.service_notes && <p className="text-sm text-foreground"><span className="text-xs font-medium text-primary">service notes: </span>{location.service_notes}</p>}
+
+              {customer && (customer.phone || customer.email) && (
+                <div className="flex flex-wrap items-center gap-2 border-t border-border pt-2">
+                  {customer.phone && (
+                    <>
+                      <PhoneLink phone={customer.phone} className="text-sm text-foreground">{customer.phone}</PhoneLink>
+                      <a href={`sms:${customer.phone}`} className="text-primary border border-primary rounded-lg p-1.5"><MessageCircle className="h-4 w-4" /></a>
+                    </>
+                  )}
+
+                  {customer.email && <a href={`mailto:${customer.email}`} className="text-sm text-foreground underline underline-offset-2 break-all">{customer.email}</a>}
+                </div>
+              )}
             </div>
           </div>
-
-          {customer && (customer.phone || customer.email) && (
-            <div className="mx-3 mt-3 rounded-2xl border border-border bg-card p-4">
-              <h3 className="font-semibold text-primary mb-3">Contact Info</h3>
-              <div className="border-t border-border pt-3 space-y-3">
-                {customer.phone && (
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-xs font-medium text-primary">mobile phone</p>
-                      <a href={`openphone://dial?number=${encodeURIComponent(customer.phone)}`} target="_blank" rel="noopener noreferrer" className="text-sm text-foreground">{customer.phone}</a>
-                    </div>
-                    <a href={`sms:${customer.phone}`} className="text-primary border border-primary rounded-lg p-1.5"><MessageCircle className="h-4 w-4" /></a>
-                  </div>
-                )}
-                {customer.email && <div><p className="text-xs font-medium text-primary">email</p><a href={`mailto:${customer.email}`} className="text-sm text-foreground underline underline-offset-2">{customer.email}</a></div>}
-              </div>
-            </div>
-          )}
 
           <div className="mx-3 mt-3 rounded-2xl border border-border bg-card p-4">
             <h3 className="font-semibold text-primary mb-3">Service Time</h3>
@@ -835,41 +1089,56 @@ export default function VisitDetail() {
             {visit.status !== "completed" && (
               <div className="mt-4">
                 {!visit.started_at ? (
-                  <button onClick={() => verifyProximityAndAct("check_in")} disabled={gpsChecking} className="w-full flex items-center justify-center gap-2 rounded-lg bg-[hsl(var(--success))] py-3 text-sm font-semibold text-white disabled:opacity-50">
+                  <button onClick={requestCheckIn} disabled={gpsChecking} className="w-full flex items-center justify-center gap-2 rounded-lg bg-[hsl(var(--success))] py-3 text-sm font-semibold text-white disabled:opacity-50">
                     {gpsChecking ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogIn className="h-4 w-4" />}
-                    {gpsChecking ? "Verifying location..." : "Check In (GPS Verified)"}
+                    {gpsChecking ? "Checking in…" : "Check In"}
                   </button>
                 ) : (
-                  <button onClick={() => verifyProximityAndAct("check_out")} disabled={gpsChecking} className="w-full flex items-center justify-center gap-2 rounded-lg bg-destructive py-3 text-sm font-semibold text-destructive-foreground disabled:opacity-50">
-                    {gpsChecking ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogOut className="h-4 w-4" />}
-                    {gpsChecking ? "Verifying location..." : "Check Out (GPS Verified)"}
+                  <button onClick={() => verifyProximityAndAct("check_out")} disabled={gpsChecking} className="w-full flex items-center justify-center gap-2 rounded-lg bg-primary py-3 text-sm font-semibold text-primary-foreground disabled:opacity-50">
+                    {gpsChecking ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                    {gpsChecking ? "Saving…" : "Complete Visit"}
                   </button>
                 )}
-                <p className="mt-1.5 text-[11px] text-muted-foreground text-center flex items-center justify-center gap-1">
-                  <MapPin className="h-3 w-3" /> Must be within {PROXIMITY_RADIUS_METERS}m of the property
-                </p>
+              </div>
+            )}
+            {visit.status === "completed" && canReopen && (
+              <div className="mt-4">
+                <button
+                  onClick={() => setReopenOpen(true)}
+                  className="w-full flex items-center justify-center gap-2 rounded-lg border border-border py-2.5 text-sm font-semibold text-foreground hover:bg-muted transition-colors"
+                >
+                  Uncomplete Stop
+                </button>
               </div>
             )}
           </div>
 
-          {/* Location Photos */}
+          {/* Visit Photos (this stop only) */}
           <div className="mx-3 mt-3 mb-6">
-            <h3 className="font-semibold text-primary mb-3">Location Photos {photos.length > 0 && <span className="text-muted-foreground font-normal text-xs">({photos.length})</span>}</h3>
-            {photos.length > 0 && (
+            <h3 className="font-semibold text-primary mb-3">Visit Photos {shownVisitPhotos.length > 0 && <span className="text-muted-foreground font-normal text-xs">({shownVisitPhotos.length})</span>}</h3>
+            {waterBodies.length > 0 && visit?.location_id && (
+              <WaterBodySelector
+                locationId={visit.location_id}
+                value={activeBody}
+                onChange={setActiveBody}
+                className="mb-3"
+              />
+            )}
+            {shownVisitPhotos.length > 0 && (
               <div className="overflow-x-auto pb-2 -mx-1">
                 <div className="flex gap-2 px-1" style={{ minWidth: "min-content" }}>
-                  {photos.map((p) => (
+                  {shownVisitPhotos.map((p) => (
                     <button
                       key={p.id}
                       type="button"
                       onClick={() => {
-                        const list: LightboxPhoto[] = photos.map((x) => ({
+                        const list: LightboxPhoto[] = shownVisitPhotos.map((x) => ({
                           id: x.id,
                           photo_url: x.photo_url,
                           caption: x.caption ?? null,
                           category: x.category ?? null,
                           created_at: x.created_at,
-                          property_id: x.property_id,
+                          location_id: x.location_id,
                           uploaded_by: x.uploaded_by ?? null,
                           media_type: x.media_type === "video" ? "video" : "photo",
                           taken_at: x.taken_at ?? null,
@@ -890,10 +1159,51 @@ export default function VisitDetail() {
             )}
 
             <input ref={fileRef} type="file" accept="image/*" multiple className="hidden" onChange={handlePhotos} />
-            <button onClick={() => fileRef.current?.click()} className="mt-3 w-full rounded-xl border-2 border-dashed border-border bg-card py-6 flex flex-col items-center text-primary">
+            <input ref={cameraFileRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={handlePhotos} />
+            <Dialog open={photoSourceOpen} onOpenChange={setPhotoSourceOpen}>
+              <DialogContent className="max-w-xs">
+                <DialogHeader>
+                  <DialogTitle>Add photos</DialogTitle>
+                  <DialogDescription>Choose where to get the photos from.</DialogDescription>
+                </DialogHeader>
+                <div className="space-y-2">
+                  <Button
+                    className="w-full"
+                    onClick={() => { setPhotoSourceOpen(false); setTimeout(() => cameraFileRef.current?.click(), 50); }}
+                  >
+                    <Camera className="mr-2 h-4 w-4" /> Take Photo
+                  </Button>
+                  <Button
+                    variant="outline"
+                    className="w-full"
+                    onClick={() => { setPhotoSourceOpen(false); setTimeout(() => fileRef.current?.click(), 50); }}
+                  >
+                    <ImagePlus className="mr-2 h-4 w-4" /> Photo Library
+                  </Button>
+                </div>
+              </DialogContent>
+            </Dialog>
+            {visit.status === "completed" && visit.no_photo_confirmed && (
+              <div className="mt-3 flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3">
+                <AlertCircle className="h-4 w-4 mt-0.5 text-destructive shrink-0" />
+                <p className="text-xs text-destructive">
+                  This stop was closed with no photos. Upload a photo now to clear the flag.
+                </p>
+              </div>
+            )}
+            <button
+              onClick={() => {
+                // iOS shows a native "Take Photo / Photo Library" sheet for file inputs;
+                // Android jumps straight to the picker, so offer the choice ourselves.
+                if (Capacitor.getPlatform() === "android") setPhotoSourceOpen(true);
+                else fileRef.current?.click();
+              }}
+              className="mt-3 w-full rounded-xl border-2 border-dashed border-border bg-card py-6 flex flex-col items-center text-primary"
+            >
               <ImagePlus className="h-8 w-8" />
               <span className="mt-1 text-sm font-medium">Upload Photos</span>
-              <span className="text-xs text-muted-foreground">Select multiple from your library</span>
+              <span className="text-xs text-muted-foreground">Take a photo or select from your library</span>
+              <span className="text-xs text-amber-600 font-medium">Every stop needs a photo.</span>
             </button>
 
             {photoPreviews.length > 0 && (
@@ -906,7 +1216,7 @@ export default function VisitDetail() {
                     </div>
                   ))}
                 </div>
-                <button onClick={uploadPhotos} disabled={uploading} className="w-full rounded-lg pool-gradient-gold py-3 text-sm font-semibold text-white disabled:opacity-50 flex items-center justify-center gap-2">
+                <button onClick={() => uploadPhotos()} disabled={uploading} className="w-full rounded-lg bg-primary py-3 text-sm font-semibold text-white disabled:opacity-50 flex items-center justify-center gap-2">
                   {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <ImagePlus className="h-4 w-4" />}
                   {uploading ? "Uploading..." : `Upload ${photoFiles.length} Photo${photoFiles.length !== 1 ? "s" : ""}`}
                 </button>
@@ -915,6 +1225,7 @@ export default function VisitDetail() {
           </div>
 
           {/* Before & After Photos */}
+          {canEditFields && (
           <div className="mx-3 mt-3 mb-6 rounded-2xl border border-border bg-card p-4">
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-semibold text-primary">Before &amp; After</h3>
@@ -940,6 +1251,7 @@ export default function VisitDetail() {
               </div>
             </div>
           </div>
+          )}
 
           {/* Before/After Upload Dialog */}
           <Dialog open={baDialogOpen} onOpenChange={setBaDialogOpen}>
@@ -979,6 +1291,15 @@ export default function VisitDetail() {
               <button onClick={handleSubmit} disabled={submitting || (!photoFiles.length && !notes.trim())} className="mt-3 w-full rounded-lg pool-gradient py-3 text-sm font-semibold text-primary-foreground disabled:opacity-50">
                 {submitting ? "Submitting..." : "Complete Check-in"}
               </button>
+              {canViewStaffTools && (
+                <button
+                  type="button"
+                  onClick={() => setStopInfoOpen(true)}
+                  className="mt-2 w-full rounded-lg border border-border bg-transparent py-2.5 text-xs font-semibold text-muted-foreground active:bg-muted transition-colors"
+                >
+                  Stop details
+                </button>
+              )}
             </div>
           )}
 
@@ -990,137 +1311,50 @@ export default function VisitDetail() {
               </div>
               {visit.notes && <p className="mt-2 text-sm text-foreground">{visit.notes}</p>}
               {visit.completed_at && <p className="mt-1 text-xs text-muted-foreground">{new Date(visit.completed_at).toLocaleString()}</p>}
-              <SendVisitReportButton
-                visitId={visit.id}
-                optedIn={!!location?.send_visit_reports}
-                customerEmail={customer?.email || null}
-              />
-            </div>
-          )}
-
-          {visit.status === "completed" && (
-            <div className="mx-3 mb-6 rounded-2xl border border-border bg-card p-4">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Sparkles className="h-5 w-5 text-primary" />
-                  <h3 className="font-semibold text-foreground">AI Photo QA</h3>
-                  {qaResult?.overall_score != null && (
-                    <Badge
-                      className={
-                        qaResult.overall_score >= 4
-                          ? "bg-[hsl(var(--success))] text-white"
-                          : qaResult.overall_score === 3
-                          ? "bg-yellow-500 text-white"
-                          : "bg-destructive text-destructive-foreground"
-                      }
-                    >
-                      {qaResult.overall_score}/5
-                    </Badge>
-                  )}
-                </div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => runQa(visit.id)}
-                  disabled={qaRunning}
+              {canViewStaffTools && (
+                <button
+                  type="button"
+                  onClick={() => setStopInfoOpen(true)}
+                  className="mt-3 w-full rounded-lg border border-border bg-transparent py-2.5 text-xs font-semibold text-muted-foreground active:bg-muted transition-colors"
                 >
-                  {qaRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : qaResult ? "Re-run" : "Run"}
-                </Button>
-              </div>
-
-              {!qaResult && !qaRunning && (
-                <p className="mt-2 text-xs text-muted-foreground">
-                  Runs automatically on checkout. Reviews after photos for water clarity, debris, equipment readings, and test strip values.
-                </p>
+                  Stop details
+                </button>
               )}
-
-              {qaResult?.status === "no_photos" && (
-                <p className="mt-2 text-xs text-muted-foreground">No photos on this visit to analyze.</p>
-              )}
-
-              {qaResult?.status === "complete" && (
-                <div className="mt-3 space-y-2 text-sm">
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <div className="rounded-md border border-border p-2">
-                      <div className="text-muted-foreground">Water</div>
-                      <div className="font-medium capitalize">{(qaResult.water_clarity || "—").replace("_", " ")}</div>
-                    </div>
-                    <div className="rounded-md border border-border p-2">
-                      <div className="text-muted-foreground">Debris</div>
-                      <div className="font-medium capitalize">{qaResult.debris_severity || "—"}</div>
-                    </div>
-                  </div>
-
-                  {Array.isArray(qaResult.flags) && qaResult.flags.length > 0 && (
-                    <div className="flex flex-wrap gap-1">
-                      {qaResult.flags.map((f: string, i: number) => (
-                        <Badge key={i} variant="outline" className="text-xs">
-                          {f}
-                        </Badge>
-                      ))}
-                    </div>
-                  )}
-
-                  {Array.isArray(qaResult.equipment_issues) && qaResult.equipment_issues.length > 0 && (
-                    <div className="rounded-md border border-border p-2 text-xs">
-                      <div className="text-muted-foreground mb-1">Equipment</div>
-                      <ul className="space-y-1">
-                        {qaResult.equipment_issues.map((eq: any, i: number) => (
-                          <li key={i}>
-                            <span className="font-medium">{eq.item}</span>
-                            {eq.reading ? ` — ${eq.reading}` : ""}
-                            {eq.concern ? ` (${eq.concern})` : ""}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-
-                  {qaResult.test_strip_detected && qaResult.test_strip_readings && (
-                    <div className="rounded-md border border-border p-2 text-xs">
-                      <div className="text-muted-foreground mb-1">Test strip</div>
-                      <ul className="grid grid-cols-2 gap-x-3">
-                        {Object.entries(qaResult.test_strip_readings).map(([k, v]) =>
-                          v ? (
-                            <li key={k}>
-                              <span className="text-muted-foreground capitalize">{k.replace(/_/g, " ")}: </span>
-                              <span className="font-medium">{String(v)}</span>
-                            </li>
-                          ) : null
-                        )}
-                      </ul>
-                    </div>
-                  )}
-
-                  {qaResult.tech_coaching_notes && (
-                    <div className="rounded-md bg-muted p-2 text-xs">
-                      <div className="font-medium mb-1">Coaching</div>
-                      <p className="text-muted-foreground">{qaResult.tech_coaching_notes}</p>
-                    </div>
-                  )}
-
-                  <p className="text-[10px] text-muted-foreground italic">
-                    AI-generated flag for technician/admin review. Not a safety certification.
-                  </p>
-                </div>
-              )}
-
-              {qaResult?.status === "failed" && (
-                <p className="mt-2 text-xs text-destructive">Analysis failed. Tap Re-run to try again.</p>
+              {canViewStaffTools && (
+                <SendVisitReportButton
+                  visitId={visit.id}
+                  optedIn={!!location?.send_visit_reports}
+                  customerEmail={customer?.email || null}
+                />
               )}
             </div>
           )}
+
         </TabsContent>
 
         {/* ===== POOL TAB ===== */}
         <TabsContent value="pool" className="mt-0 p-0 pb-40 md:pb-0">
+          {visit?.location_id && (
+            <div className="mx-3 mt-3">
+              <WaterBodySelector
+                locationId={visit.location_id}
+                value={activeBody}
+                onChange={setActiveBody}
+                canEdit={canViewStaffTools}
+              />
+            </div>
+          )}
           <div className="mx-3 mt-3 rounded-2xl border border-border bg-card p-4">
             <div className="flex justify-between items-center mb-3">
-              <h3 className="font-semibold text-primary">Pool Info</h3>
+              <h3 className="font-semibold text-primary">
+                {waterBodies.find((b) => b.id === activeBody)?.name || "Pool Info"}
+              </h3>
             </div>
             <div className="border-t border-border pt-3">
               <p className="text-xs font-medium text-primary">gallons</p>
-              <p className="text-sm text-foreground">{location?.pool_size || "0"}</p>
+              <p className="text-sm text-foreground">
+                {(waterBodies.find((b) => b.id === activeBody)?.pool_size ?? location?.pool_size) || "0"}
+              </p>
             </div>
           </div>
 
@@ -1133,9 +1367,9 @@ export default function VisitDetail() {
               </button>
             </div>
             <div className="border-t border-border pt-3">
-              {readings.length > 0 ? (
+              {shownReadings.length > 0 ? (
                 <div className="space-y-3">
-                  {readings.slice(0, 3).map((r: any) => (
+                  {shownReadings.slice(0, 3).map((r: any) => (
                     <div key={r.id} className="space-y-2">
                       <p className="text-[11px] font-medium text-muted-foreground">{new Date(r.reading_date).toLocaleDateString()}</p>
                       <div className="grid grid-cols-3 gap-2">
@@ -1178,9 +1412,9 @@ export default function VisitDetail() {
               </div>
             </div>
             <div className="border-t border-border pt-3">
-              {equipmentList.length > 0 ? (
+              {shownEquipment.length > 0 ? (
                 <div className="space-y-2">
-                  {equipmentList.map((eq) => (
+                  {shownEquipment.map((eq) => (
                     <div key={eq.id} className="flex items-center justify-between py-2 border-b border-border last:border-0 cursor-pointer" onClick={() => canEditFields ? openEquipForm(eq) : undefined}>
                       <div className="flex items-center gap-2.5">
                         <Wrench className="h-4 w-4 text-muted-foreground shrink-0" />
@@ -1199,6 +1433,13 @@ export default function VisitDetail() {
             </div>
           </div>
 
+          {canEditFields && visit?.location_id && (
+            <RecommendedUpgrades
+              locationId={visit.location_id}
+              canAdd={canEditFields || (location as any)?.assigned_agent_id === user?.id}
+            />
+          )}
+
           <div className="mx-3 mt-3 rounded-2xl border border-border bg-card p-4">
             <div className="flex justify-between items-center mb-3">
               <h3 className="font-semibold text-primary">Opportunities</h3>
@@ -1213,7 +1454,7 @@ export default function VisitDetail() {
                 <div key={t.id} className="rounded-lg border border-border p-3">
                   <div className="flex items-center justify-between mb-2">
                     <p className="font-medium text-sm text-foreground">{t.name}</p>
-                    {canEditFields && t.property_id === location?.id && (
+                    {canEditFields && t.location_id === location?.id && (
                       <button
                         onClick={() => setDeleteOppId(t.id)}
                         aria-label="Delete opportunity"
@@ -1247,6 +1488,7 @@ export default function VisitDetail() {
         </TabsContent>
 
         {/* ===== GUIDE TAB ===== */}
+        {canEditFields && (
         <TabsContent value="guide" className="mt-0 p-0 pb-40 md:pb-0">
           <div className="mx-3 mt-3 mb-20 space-y-3">
             {/* Admin/Manager: Upload media */}
@@ -1341,6 +1583,7 @@ export default function VisitDetail() {
             )}
           </div>
         </TabsContent>
+        )}
       </Tabs>
 
       {/* Log Reading Dialog (hoisted outside Tabs so it works from any tab) */}
@@ -1424,21 +1667,116 @@ export default function VisitDetail() {
       </Dialog>
 
       {/* Skip Confirmation */}
-      <AlertDialog open={skipConfirmOpen} onOpenChange={setSkipConfirmOpen}>
+      {/* Missed stop — reason required before working a past-due stop */}
+      <AlertDialog open={missedReasonOpen} onOpenChange={(o) => { setMissedReasonOpen(o); if (!o) setMissedReason(""); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>This stop was missed</AlertDialogTitle>
+            <AlertDialogDescription>
+              It was scheduled for {visit?.scheduled_date ? new Date(`${String(visit.scheduled_date).slice(0, 10)}T12:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric" }) : "an earlier date"} and never completed. A reason is required before you can work it.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="space-y-1.5">
+            <Label>Why was this stop missed? <span className="text-destructive">*</span></Label>
+            <Textarea
+              value={missedReason}
+              onChange={(e) => setMissedReason(e.target.value)}
+              rows={3}
+              maxLength={500}
+              placeholder="e.g. Ran out of daylight, truck broke down, storm…"
+            />
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={missedReason.trim().length < 3 || missedSaving}
+              onClick={async (e) => {
+                const reason = missedReason.trim();
+                if (reason.length < 3) { e.preventDefault(); toast({ title: "Please enter a reason", variant: "destructive" }); return; }
+                setMissedSaving(true);
+                const { error } = await supabase.from("visits").update({ missed_reason: reason } as any).eq("id", id!);
+                setMissedSaving(false);
+                if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
+                setVisit((v: any) => ({ ...v, missed_reason: reason }));
+                setMissedReason("");
+                setMissedReasonOpen(false);
+                logActivity({ action: "missed_reason", entityType: "visit", entityId: id!, entityLabel: visit?.locations?.name || "Visit", metadata: { reason } });
+                verifyProximityAndAct("check_in");
+              }}
+            >Save & Check In</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={skipConfirmOpen} onOpenChange={(o) => { setSkipConfirmOpen(o); if (!o) setSkipReason(""); }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Skip this stop?</AlertDialogTitle>
-            <AlertDialogDescription>This will mark the stop as skipped. You can undo this later.</AlertDialogDescription>
+            <AlertDialogDescription>A reason is required so management knows why this stop was skipped.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="space-y-1.5">
+            <Label>Reason for skipping <span className="text-destructive">*</span></Label>
+            <Textarea
+              value={skipReason}
+              onChange={(e) => setSkipReason(e.target.value)}
+              rows={3}
+              maxLength={500}
+              placeholder="e.g. Gate locked, dog in yard, customer requested skip…"
+            />
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={skipReason.trim().length < 3 || skipSaving}
+              onClick={async (e) => {
+                const reason = skipReason.trim();
+                if (reason.length < 3) { e.preventDefault(); toast({ title: "Please enter a reason", variant: "destructive" }); return; }
+                setSkipSaving(true);
+                const { error } = await supabase.from("visits").update({ status: "skipped", skip_reason: reason } as any).eq("id", id!);
+                setSkipSaving(false);
+                if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
+                setVisit((v: any) => ({ ...v, status: "skipped", skip_reason: reason }));
+                setSkipReason("");
+                toast({ title: "Stop skipped" });
+                logActivity({ action: "skipped", entityType: "visit", entityId: id!, entityLabel: visit?.locations?.name || "Visit", metadata: { reason } });
+              }}
+            >Skip</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* No-photo completion confirmation */}
+      <AlertDialog open={noPhotoOpen} onOpenChange={setNoPhotoOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>No photos on this stop</AlertDialogTitle>
+            <AlertDialogDescription>
+              Are you sure there are no photos for this stop? Every stop should have at least one photo. If you continue, this stop will be flagged as photo-less for your manager.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Add a photo</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => { setNoPhotoOpen(false); verifyProximityAndAct("check_out", { confirmedNoPhoto: true }); }}
+            >
+              Yes, complete without photos
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Reopen (uncomplete) Confirmation */}
+      <AlertDialog open={reopenOpen} onOpenChange={setReopenOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Reopen this stop?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This clears the finish time and puts the stop back in progress so it can be completed again.
+            </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={async () => {
-              const { error } = await supabase.from("visits").update({ status: "skipped" }).eq("id", id!);
-              if (error) { toast({ title: "Error", variant: "destructive" }); return; }
-              setVisit((v: any) => ({ ...v, status: "skipped" }));
-              toast({ title: "Stop skipped" });
-              logActivity({ action: "skipped", entityType: "visit", entityId: id!, entityLabel: visit?.locations?.name || "Visit" });
-            }}>Skip</AlertDialogAction>
+            <AlertDialogAction onClick={reopenVisit}>Reopen stop</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -1558,16 +1896,26 @@ export default function VisitDetail() {
       {/* ===== MOBILE STICKY BOTTOM ACTION BAR (md:hidden) ===== */}
       <div className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-card/95 backdrop-blur-lg border-t border-border px-4 pt-3" style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 0.75rem)' }}>
         {visit.status === "completed" ? (
-          <div className="flex items-center justify-center gap-2 py-2.5">
-            <CheckCircle2 className="h-5 w-5 text-[hsl(var(--success))]" />
-            <span className="font-semibold text-[hsl(var(--success))]">Visit Completed</span>
+          <div className="py-2 space-y-2">
+            <div className="flex items-center justify-center gap-2">
+              <CheckCircle2 className="h-5 w-5 text-[hsl(var(--success))]" />
+              <span className="font-semibold text-[hsl(var(--success))]">Visit Completed</span>
+            </div>
+            {canReopen && (
+              <button
+                onClick={() => setReopenOpen(true)}
+                className="w-full flex items-center justify-center gap-2 rounded-2xl border border-border bg-transparent py-3 text-sm font-semibold text-foreground min-h-[44px] active:bg-muted transition-colors"
+              >
+                Uncomplete Stop
+              </button>
+            )}
           </div>
         ) : visit.status === "skipped" ? (
           <button
             onClick={async () => {
-              const { error } = await supabase.from("visits").update({ status: "scheduled" }).eq("id", id!);
+              const { error } = await supabase.from("visits").update({ status: "scheduled", skip_reason: null } as any).eq("id", id!);
               if (error) { toast({ title: "Error", variant: "destructive" }); return; }
-              setVisit((v: any) => ({ ...v, status: "scheduled" }));
+              setVisit((v: any) => ({ ...v, status: "scheduled", skip_reason: null }));
               toast({ title: "Stop restored" });
             }}
             className="w-full flex items-center justify-center gap-2 rounded-2xl border border-border bg-muted py-3 text-sm font-semibold text-foreground"
@@ -1586,24 +1934,24 @@ export default function VisitDetail() {
               </button>
               {notes.trim() || photoFiles.length > 0 ? (
                 <button
-                  onClick={handleSaveNotes}
+                  onClick={() => saveNotesOnly()}
                   disabled={submitting}
                   className="flex-1 flex items-center justify-center gap-1.5 rounded-2xl border border-primary/50 bg-transparent py-3 text-sm font-semibold text-primary min-h-[44px] active:bg-primary/5 transition-colors disabled:opacity-50"
                 >
                   {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-                  {submitting ? "Saving…" : "Save Notes"}
+                  Save Notes
                 </button>
               ) : null}
             </div>
             {/* Primary action */}
             {!visit.started_at ? (
               <button
-                onClick={() => verifyProximityAndAct("check_in")}
+                onClick={requestCheckIn}
                 disabled={gpsChecking}
                 className="w-full flex items-center justify-center gap-2 rounded-2xl bg-[hsl(var(--success))] py-3.5 text-sm font-bold text-white min-h-[48px] disabled:opacity-50 active:opacity-80 transition-opacity shadow-sm"
               >
                 {gpsChecking ? <Loader2 className="h-4 w-4 animate-spin" /> : <LogIn className="h-4 w-4" />}
-                {gpsChecking ? "Verifying GPS…" : "Check In"}
+                {gpsChecking ? "Checking in…" : "Check In"}
               </button>
             ) : (
               <button
@@ -1612,12 +1960,150 @@ export default function VisitDetail() {
                 className="w-full flex items-center justify-center gap-2 rounded-2xl pool-gradient py-3.5 text-sm font-bold text-primary-foreground min-h-[48px] disabled:opacity-50 active:opacity-80 transition-opacity shadow-sm"
               >
                 {gpsChecking ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
-                {gpsChecking ? "Verifying GPS…" : "Complete Visit"}
+                {gpsChecking ? "Saving…" : "Complete Visit"}
               </button>
             )}
           </>
         )}
       </div>
+      <Dialog open={stopInfoOpen && canViewStaffTools} onOpenChange={setStopInfoOpen}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Stop details</DialogTitle>
+            <DialogDescription>Record history for this stop.</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 text-sm">
+            <div className="flex justify-between gap-3">
+              <span className="text-muted-foreground">Date created</span>
+              <span className="font-medium text-right">
+                {visit?.created_at ? new Date(visit.created_at).toLocaleString() : "—"}
+              </span>
+            </div>
+            <div className="flex justify-between gap-3">
+              <span className="text-muted-foreground">Created by</span>
+              <span className="font-medium text-right">
+                {visit?.created_by
+                  ? techNames[visit.created_by] || "Unknown user"
+                  : visit?.route_assignment_id
+                    ? "Route scheduler (auto)"
+                    : "System"}
+              </span>
+            </div>
+            <div className="flex justify-between gap-3">
+              <span className="text-muted-foreground">Last modified</span>
+              <span className="font-medium text-right">
+                {visit?.updated_at ? new Date(visit.updated_at).toLocaleString() : "—"}
+              </span>
+            </div>
+            <div className="flex justify-between gap-3">
+              <span className="text-muted-foreground">Modified by</span>
+              <span className="font-medium text-right">
+                {visit?.updated_by
+                  ? techNames[visit.updated_by] || "Unknown user"
+                  : visit?.created_by
+                    ? techNames[visit.created_by] || "Unknown user"
+                    : "Route scheduler (auto)"}
+              </span>
+            </div>
+            <RecordProvenance record={visit as any} variant="panel" createdLabel="Stop added" />
+            <div className="pt-2 border-t">
+              <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-2">
+                Assignment history
+              </p>
+              <div className="rounded-lg bg-muted/50 p-2 mb-2">
+                <p className="text-[11px] leading-snug">
+                  <span className="font-medium">
+                    {visit?.agent_id ? techNames[visit.agent_id] || "Unknown tech" : "Unassigned"}
+                  </span>{" "}
+                  has had this stop since{" "}
+                  <span className="font-medium">
+                    {routeAssignment?.created_at
+                      ? new Date(routeAssignment.created_at).toLocaleString()
+                      : visit?.created_at
+                        ? new Date(visit.created_at).toLocaleString()
+                        : "—"}
+                  </span>
+                  .
+                </p>
+                <p className="text-[11px] text-muted-foreground leading-snug mt-1">
+                  {routeAssignment
+                    ? `Came from the recurring ${DAY_NAMES[routeAssignment.day_of_week] ?? ""} route${
+                        routeAssignment.created_by
+                          ? ` set up by ${techNames[routeAssignment.created_by] || "an unknown user"}`
+                          : " (route scheduler)"
+                      }, which generated this stop on ${
+                        visit?.created_at ? new Date(visit.created_at).toLocaleString() : "—"
+                      }.`
+                    : "Created as a one-off stop, not from a recurring route."}
+                </p>
+              </div>
+              {assignmentHistory.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  Never reassigned or rescheduled — the tech and the date ({visit?.scheduled_date ?? "—"})
+                  have not changed since the stop was created. Any later edit to the tech or date would
+                  be listed here with who made it and when.
+                </p>
+              ) : (
+                <ul className="space-y-1.5">
+                  {assignmentHistory.map((h, i) => (
+                    <li key={i} className="text-[11px] leading-snug">
+                      <span className="font-medium">{h.tech}</span> · {h.date}
+                      <span className="text-muted-foreground">
+                        {" "}— {h.verb} {new Date(h.at).toLocaleString()} by {h.by}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+            <div className="pt-2 border-t">
+              <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-2">
+                What changed
+              </p>
+              {stopChanges.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  No field-level changes recorded for this stop. Detailed change tracking
+                  (field, old value, new value and who made it) records every edit from
+                  Aug 7, 2026 onward — edits made before then only appear in the activity log.
+                </p>
+              ) : (
+                <div className="space-y-3 max-h-64 overflow-y-auto pr-1">
+                  {stopChanges.map((entry: any) => {
+                    const changes = Array.isArray(entry?.metadata?.changes) ? entry.metadata.changes : [];
+                    const who = entry.user_id ? techNames[entry.user_id] || "Unknown user" : "System";
+                    return (
+                      <div key={entry.id} className="rounded-lg bg-muted/50 p-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium capitalize">{entry.action}</span>
+                          <span className="text-[11px] text-muted-foreground">
+                            {new Date(entry.created_at).toLocaleString()}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-muted-foreground">by {who}</p>
+                        {changes.length > 0 && (
+                          <ul className="mt-1.5 space-y-1">
+                            {changes.map((c: any, i: number) => (
+                              <li key={i} className="text-[11px] leading-snug">
+                                <span className="font-medium">{fieldLabel(c.field)}</span>:{" "}
+                                <span className="text-muted-foreground line-through">{fmtVal(c.from, c.field, techNames)}</span>{" "}
+                                <span aria-hidden>→</span>{" "}
+                                <span className="font-medium">{fmtVal(c.to, c.field, techNames)}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setStopInfoOpen(false)}>Close</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <PhotoLightbox
         photos={lightboxPhotos ?? undefined}
         index={lightboxPhotos && lightboxPhoto ? Math.max(0, lightboxPhotos.findIndex((p) => p.id === lightboxPhoto.id)) : 0}

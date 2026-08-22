@@ -2,7 +2,7 @@ import { useState } from "react";
 import { logActivity } from "@/lib/activity-log";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams, Navigate } from "react-router-dom";
 import { ArrowLeft, CreditCard, Building, Info, Loader2, Banknote, CircleDollarSign, FileCheck, Smartphone, Wallet, Mail } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -22,6 +22,7 @@ export default function CollectDeposit() {
   const canAccess = isAdmin || isManager;
   const { toast } = useToast();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [paymentMethod, setPaymentMethod] = useState("ach");
   const [charging, setCharging] = useState(false);
   const [enteredAmount, setEnteredAmount] = useState<number | null>(null);
@@ -80,13 +81,12 @@ export default function CollectDeposit() {
         : Math.round(depositValue * 100)
       : 0;
 
-  // Never fall back to the full quote total. A quote with no deposit configured has no
-  // deposit due, and pre-filling the entire job under a heading of "Required Deposit" is
-  // exactly how someone charges a customer the whole amount by accident.
-  const displayDepositCents = depositAmountCents;
-  const depositPaidCents = Number((quote as any).deposit_paid_cents || 0);
-  const outstandingCents = Math.max(0, displayDepositCents - depositPaidCents);
-  const chargeAmountCents = enteredAmount !== null ? Math.round(enteredAmount * 100) : outstandingCents;
+  // When no deposit is configured this screen collects the FULL quote total —
+  // it must not be labelled as a "required deposit".
+  const hasConfiguredDeposit = depositAmountCents > 0;
+  const displayDepositCents = hasConfiguredDeposit ? depositAmountCents : quote.amount_total;
+  const outstandingCents = displayDepositCents;
+  const chargeAmountCents = enteredAmount !== null ? Math.round(enteredAmount * 100) : displayDepositCents;
 
   // Credit-card surcharge — configurable in Admin → Settings; applies to card payments only
   const CC_SURCHARGE_PCT = Number((companySettings as any)?.cc_surcharge_pct ?? 3) / 100;
@@ -153,7 +153,8 @@ export default function CollectDeposit() {
       // Create an invoice for this deposit
       const { data: invoice, error: invoiceErr } = await supabase.from("invoices").insert({
         customer_id: quote.customer_id,
-        property_id: quote.property_id,
+        location_id: quote.location_id,
+        quote_id: id,
         amount_due: totalWithSurchargeCents,
         amount_paid: totalWithSurchargeCents,
         status: "paid",
@@ -198,6 +199,10 @@ export default function CollectDeposit() {
           description: `Payment of ${formatCents(chargeAmountCents)} saved as Invoice #${invoice.invoice_number}.`,
         });
         logActivity({ action: "created", entityType: "invoice", entityId: invoice.id, entityLabel: `Deposit Invoice #${invoice.invoice_number}`, metadata: { deposit: true, amount: chargeAmountCents } });
+        // Refresh deposit data before QuoteDetail renders — otherwise it shows
+        // a stale (pre-payment) deposit balance from the fresh cache entry.
+        await queryClient.invalidateQueries({ queryKey: ["quote-deposit-payments", id] });
+        await queryClient.invalidateQueries({ queryKey: ["quote", id] });
         navigate(`/quotes/${id}`);
       }
     } catch (err: any) {
@@ -209,7 +214,9 @@ export default function CollectDeposit() {
 
   const handleSendReceipt = async (subject: string, body: string) => {
     if (!quote.customers?.email) throw new Error("No customer email");
-    await supabase.rpc("enqueue_email", {
+    // rpc returns {data, error} rather than throwing — check it, or a failed
+    // queue insert still reports "Receipt email sent".
+    const { error: rpcError } = await supabase.rpc("enqueue_email", {
       queue_name: "email_queue",
       payload: {
         to: quote.customers.email,
@@ -225,6 +232,7 @@ export default function CollectDeposit() {
         },
       },
     });
+    if (rpcError) throw new Error(rpcError.message);
     toast({ title: "Receipt email sent", description: `Receipt emailed to ${quote.customers.email}` });
     navigate(`/quotes/${id}`);
   };
@@ -396,7 +404,7 @@ export default function CollectDeposit() {
                   <TableHead className="w-24">Quote #</TableHead>
                   <TableHead>Property Address</TableHead>
                   <TableHead className="text-right">Total</TableHead>
-                  <TableHead className="text-right">Required Deposit</TableHead>
+                  <TableHead className="text-right">{hasConfiguredDeposit ? "Required Deposit" : "Full Amount Due"}</TableHead>
                   <TableHead className="text-right">Outstanding Deposit</TableHead>
                   <TableHead className="text-right w-36">Enter Payment</TableHead>
                 </TableRow>
@@ -446,7 +454,7 @@ export default function CollectDeposit() {
             <Button
               onClick={handleStripeCharge}
               disabled={charging || chargeAmountCents <= 0}
-              className="gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-6"
+              className="gap-2 bg-primary hover:bg-primary-hover text-white px-6"
             >
               {charging ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -471,7 +479,7 @@ export default function CollectDeposit() {
               <Button
                 onClick={() => handleManualPayment(true)}
                 disabled={charging || chargeAmountCents <= 0}
-                className="gap-2 bg-emerald-600 hover:bg-emerald-700 text-white"
+                className="gap-2 bg-primary hover:bg-primary-hover text-white"
               >
                 {charging ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
                 Save & Email Receipt

@@ -126,14 +126,32 @@ Deno.serve(async (req) => {
   });
 
   // ============================================================
-  // 2. REQUEST (happy path: new -> converted)
+  // 2. PARTNER COMPANY (to exercise rev-share trigger)
+  // ============================================================
+  await run("Create partner company w/ default rev-share", async () => {
+    const { data, error } = await admin
+      .from("partner_companies")
+      .insert({
+        name: `${TEST_TAG} Partner`,
+        default_rev_share_type: "percent",
+        default_rev_share_value: 10,
+      })
+      .select()
+      .single();
+    if (error) throw error;
+    ctx.partnerId = data.id;
+    return { id: data.id };
+  });
+
+  // ============================================================
+  // 3. REQUEST (happy path: new -> converted)
   // ============================================================
   await run("Create request (status=new)", async () => {
     const { data, error } = await admin
       .from("requests")
       .insert({
         customer_id: ctx.customerId,
-        property_id: ctx.locationId,
+        location_id: ctx.locationId,
         title: `${TEST_TAG} Request`,
         request_type: "quote",
         status: "new",
@@ -155,7 +173,7 @@ Deno.serve(async (req) => {
       .from("quotes")
       .insert({
         customer_id: ctx.customerId,
-        property_id: ctx.locationId,
+        location_id: ctx.locationId,
         subject: `${TEST_TAG} Quote`,
         status: "draft",
         tax_rate: 0,
@@ -216,7 +234,7 @@ Deno.serve(async (req) => {
       .from("quotes")
       .insert({
         customer_id: ctx.customerId,
-        property_id: ctx.locationId,
+        location_id: ctx.locationId,
         subject: `${TEST_TAG} Rejected Quote`,
         status: "rejected",
         amount_total: 9999,
@@ -245,7 +263,7 @@ Deno.serve(async (req) => {
         title: quote!.subject || "Job",
         description: "Converted from quote (QA)",
         customer_id: quote!.customer_id,
-        property_id: quote!.property_id,
+        location_id: quote!.location_id,
         quote_id: quote!.id,
         job_type: "service_call",
         status: "pending",
@@ -294,7 +312,7 @@ Deno.serve(async (req) => {
   await run("Create invoice from job (line items copied from quote)", async () => {
     const { data: job } = await admin
       .from("jobs")
-      .select("id, customer_id, property_id, quote_id")
+      .select("id, customer_id, location_id, quote_id")
       .eq("id", ctx.jobId)
       .single();
 
@@ -312,11 +330,12 @@ Deno.serve(async (req) => {
       .from("invoices")
       .insert({
         customer_id: job!.customer_id,
-        property_id: job!.property_id,
+        location_id: job!.location_id,
         job_id: job!.id,
         status: "draft",
         amount_due: amountDue,
         amount_paid: 0,
+        partner_company_id: ctx.partnerId,
         created_by: user.id,
       })
       .select()
@@ -337,7 +356,7 @@ Deno.serve(async (req) => {
     // invoice_locations junction
     const { error: jErr } = await admin
       .from("invoice_locations")
-      .insert({ invoice_id: inv.id, property_id: job!.property_id });
+      .insert({ invoice_id: inv.id, location_id: job!.location_id });
     if (jErr) throw jErr;
 
     assert(inv.amount_due === amountDue, "amount_due matches sum of line items");
@@ -372,20 +391,58 @@ Deno.serve(async (req) => {
     return { partialPaidCents: partial };
   });
 
-  // Full payment
-  await run("Invoice: full payment -> status paid", async () => {
+  // Full payment — should fire trg_partner_invoice_payment
+  await run("Invoice: paid -> partner_payouts row created by trigger", async () => {
     const { data: inv } = await admin
-      .from("invoices").select("amount_due").eq("id", ctx.invoiceId).single();
+      .from("invoices")
+      .select("amount_due")
+      .eq("id", ctx.invoiceId)
+      .single();
     const { error } = await admin
       .from("invoices")
-      .update({ status: "paid", amount_paid: inv!.amount_due, paid_at: new Date().toISOString() })
+      .update({
+        status: "paid",
+        amount_paid: inv!.amount_due,
+        paid_at: new Date().toISOString(),
+      })
       .eq("id", ctx.invoiceId);
     if (error) throw error;
-    const { data: after } = await admin
-      .from("invoices").select("status, amount_paid, amount_due").eq("id", ctx.invoiceId).single();
-    assert(after!.status === "paid", "status is paid");
-    assert(after!.amount_paid === after!.amount_due, "amount_paid equals amount_due");
-    return { paidCents: after!.amount_paid };
+
+    const { data: payout, error: pErr } = await admin
+      .from("partner_payouts")
+      .select("*")
+      .eq("invoice_id", ctx.invoiceId)
+      .maybeSingle();
+    if (pErr) throw pErr;
+    assert(payout, "partner_payouts row exists");
+    const expected = Math.round((inv!.amount_due * 10) / 100); // 10% default
+    assert(
+      payout!.amount_owed === expected,
+      `amount_owed=${payout!.amount_owed} expected ${expected}`
+    );
+    assert(payout!.status === "owed", "payout status owed");
+    return { payoutId: payout!.id, amountOwedCents: payout!.amount_owed };
+  });
+
+  // Idempotency: re-update paid invoice should NOT create another payout
+  await run("Trigger idempotency (re-save paid invoice)", async () => {
+    // Touch the row without changing amount_paid. Trigger should skip because OLD.status='paid'.
+    const { data: cur } = await admin
+      .from("invoices")
+      .select("amount_paid")
+      .eq("id", ctx.invoiceId)
+      .single();
+    const { error } = await admin
+      .from("invoices")
+      .update({ amount_paid: cur!.amount_paid, status: "paid" })
+      .eq("id", ctx.invoiceId);
+    if (error) throw error;
+    const { count } = await admin
+      .from("partner_payouts")
+      .select("*", { count: "exact", head: true })
+      .eq("invoice_id", ctx.invoiceId);
+    assert(count === 1, `expected 1 payout, got ${count}`);
+    return { payoutCount: count };
   });
 
   // ============================================================
@@ -396,7 +453,7 @@ Deno.serve(async (req) => {
       .from("recurring_invoice_configs")
       .insert({
         customer_id: ctx.customerId,
-        property_id: ctx.locationId,
+        location_id: ctx.locationId,
         description: `${TEST_TAG} Monthly Service`,
         amount: 15000,
         day_of_month: 1,
@@ -435,7 +492,7 @@ Deno.serve(async (req) => {
       .from("customer_subscriptions")
       .insert({
         customer_id: ctx.customerId,
-        property_id: ctx.locationId,
+        location_id: ctx.locationId,
         stripe_subscription_id: `sub_${TEST_TAG}`,
         stripe_customer_id: `cus_${TEST_TAG}`,
         stripe_price_id: `price_${TEST_TAG}`,
@@ -480,6 +537,7 @@ Deno.serve(async (req) => {
         await admin.from(table).delete().eq(col, val);
       };
       // children first
+      await safeDel("partner_payouts", "invoice_id", ctx.invoiceId);
       await safeDel("invoice_locations", "invoice_id", ctx.invoiceId);
       await safeDel("invoice_line_items", "invoice_id", ctx.invoiceId);
       await safeDel("invoices", "id", ctx.invoiceId);
@@ -496,6 +554,7 @@ Deno.serve(async (req) => {
       await safeDel("quotes", "id", ctx.rejectedQuoteId);
 
       await safeDel("requests", "id", ctx.requestId);
+      await safeDel("partner_companies", "id", ctx.partnerId);
       await safeDel("locations", "id", ctx.locationId);
       await safeDel("customers", "id", ctx.customerId);
       return { cleaned: true };

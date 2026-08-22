@@ -2,6 +2,7 @@ import { useState, useMemo } from "react";
 import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
 import { ScrollSentinel } from "@/components/ScrollSentinel";
 import { supabase } from "@/integrations/supabase/client";
+import { sbData } from "@/lib/sb";
 import { useAuth } from "@/hooks/useAuth";
 import { usePermissions } from "@/hooks/usePermissions";
 import { PERMISSION_KEYS } from "@/lib/permission-keys";
@@ -18,17 +19,21 @@ import { useToast } from "@/hooks/use-toast";
 import MobileHeader from "@/components/MobileHeader";
 import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
-import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { Navigate, useNavigate } from "react-router-dom";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
+import { parseDateOnly } from "@/lib/date-only";
 
+// Jobber invoice status language: Draft, Awaiting Payment (sent/open/partial),
+// Paid, Past due. Colors follow Atlantis status semantics. "partial" is the
+// status stripe-webhook writes for partially paid invoices.
 const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: string }> = {
   draft: { label: "Draft", dotColor: STATUS_DOT.neutral, bgColor: STATUS_BADGE.neutral },
-  sent: { label: "Sent", dotColor: STATUS_DOT.warning, bgColor: STATUS_BADGE.warning },
-  open: { label: "Open", dotColor: STATUS_DOT.warning, bgColor: STATUS_BADGE.warning },
+  sent: { label: "Awaiting Payment", dotColor: STATUS_DOT.warning, bgColor: STATUS_BADGE.warning },
+  open: { label: "Awaiting Payment", dotColor: STATUS_DOT.warning, bgColor: STATUS_BADGE.warning },
+  partial: { label: "Partially Paid", dotColor: STATUS_DOT.warning, bgColor: STATUS_BADGE.warning },
   paid: { label: "Paid", dotColor: STATUS_DOT.success, bgColor: STATUS_BADGE.success },
   void: { label: "Void", dotColor: STATUS_DOT.destructive, bgColor: STATUS_BADGE.destructive },
   uncollectible: { label: "Uncollectible", dotColor: STATUS_DOT.destructive, bgColor: STATUS_BADGE.destructive },
@@ -71,6 +76,9 @@ export default function Invoices() {
   const [deletingRecurring, setDeletingRecurring] = useState(false);
   // Per-invoice pending guard so a double-tap on Send/Void can't fire twice.
   const [actionPendingId, setActionPendingId] = useState<string | null>(null);
+  // Void confirmation — voiding is destructive and can't be undone from here.
+  const [confirmVoidId, setConfirmVoidId] = useState<string | null>(null);
+  const [confirmBulkVoid, setConfirmBulkVoid] = useState(false);
   // Mass actions (multi-select / select all) are admin-only.
   const canBulk = isAdmin;
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -86,34 +94,34 @@ export default function Invoices() {
     return d.toISOString();
   }, []);
 
-  const {
-    data: invoices = [],
-    isLoading,
-    isError: invoicesFailed,
-    error: invoicesError,
-    refetch: refetchInvoices,
-  } = useQuery({
+  const { data: invoices = [], isLoading } = useQuery({
     queryKey: ["invoices"],
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from("invoices")
-        .select("id, status, description, invoice_number, amount_due, amount_paid, due_date, created_at, customer_id, customers(name, email)")
-        .gte("created_at", invoiceLookback)
-        .order("created_at", { ascending: false });
-      if (error) throw error;
-      return data;
+      // PostgREST caps a response at 1000 rows. Ordered newest-first, that
+      // silently dropped the OLDEST invoices — exactly the delinquent ones —
+      // and under-reported receivables. Page through the whole window.
+      const PAGE = 1000;
+      const all: any[] = [];
+      for (let from = 0; from < 50000; from += PAGE) {
+        const { data, error } = await supabase
+          .from("invoices")
+          .select("id, status, description, invoice_number, amount_due, amount_paid, due_date, created_at, customer_id, customers(name, email)")
+          .gte("created_at", invoiceLookback)
+          .order("created_at", { ascending: false })
+          .order("id")
+          .range(from, from + PAGE - 1);
+        if (error) throw error;
+        const page = data || [];
+        all.push(...page);
+        if (page.length < PAGE) break;
+      }
+      return all;
     },
     enabled: canAccess,
     staleTime: 60 * 1000,
   });
 
-  const {
-    data: recurringConfigs = [],
-    isLoading: recurringLoading,
-    isError: recurringFailed,
-    error: recurringError,
-    refetch: refetchRecurring,
-  } = useQuery({
+  const { data: recurringConfigs = [], isLoading: recurringLoading } = useQuery({
     queryKey: ["recurring-invoice-configs"],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -130,7 +138,7 @@ export default function Invoices() {
   const { data: customers = [] } = useQuery({
     queryKey: ["customers-for-recurring"],
     queryFn: async () => {
-      const { data } = await supabase.from("customers").select("id, name, email").eq("status", "active").order("name");
+      const data = await sbData<any[]>(supabase.from("customers").select("id, name, email").eq("status", "active").order("name"));
       return data || [];
     },
     enabled: canAccess && activeTab === "recurring",
@@ -139,7 +147,7 @@ export default function Invoices() {
   const { data: locations = [] } = useQuery({
     queryKey: ["locations-for-recurring", recurringCustomerId],
     queryFn: async () => {
-      const { data } = await supabase.from("locations").select("id, name, address, service_cost").eq("customer_id", recurringCustomerId).eq("active", true);
+      const data = await sbData<any[]>(supabase.from("locations").select("id, name, address, service_cost").eq("customer_id", recurringCustomerId).eq("active", true));
       return data || [];
     },
     enabled: !!recurringCustomerId,
@@ -153,54 +161,33 @@ export default function Invoices() {
     return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1)).toISOString();
   }, []);
 
-  const {
-    data: monthlyLocations = [],
-    isLoading: monthlyLoading,
-    isError: monthlyFailed,
-    error: monthlyError,
-    refetch: refetchMonthly,
-  } = useQuery({
+  const { data: monthlyLocations = [], isLoading: monthlyLoading } = useQuery({
     queryKey: ["uninvoiced-monthly-locations"],
     queryFn: async () => {
-      const { data, error } = await supabase
+      const { data } = await supabase
         .from("locations")
         .select("id, name, address, customer_id, service_cost, customers(name, email)")
         .eq("active", true)
         .eq("monthly_service_client", true);
-      if (error) throw error;
       return data || [];
     },
     enabled: canAccess && activeTab === "uninvoiced",
   });
 
-  const {
-    data: activeSubscriptions = [],
-    isLoading: subsLoading,
-    isError: subsFailed,
-    error: subsError,
-    refetch: refetchSubs,
-  } = useQuery({
+  const { data: activeSubscriptions = [], isLoading: subsLoading } = useQuery({
     queryKey: ["uninvoiced-subscriptions"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("customer_subscriptions").select("customer_id, property_id").eq("status", "active");
-      if (error) throw error;
+      const data = await sbData<any[]>(supabase.from("customer_subscriptions").select("customer_id, location_id").eq("status", "active"));
       return data || [];
     },
     enabled: canAccess && activeTab === "uninvoiced",
     staleTime: 5 * 60 * 1000,
   });
 
-  const {
-    data: autopayMethods = [],
-    isLoading: autopayLoading,
-    isError: autopayFailed,
-    error: autopayError,
-    refetch: refetchAutopay,
-  } = useQuery({
+  const { data: autopayMethods = [], isLoading: autopayLoading } = useQuery({
     queryKey: ["uninvoiced-autopay"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("customer_payment_methods").select("customer_id").eq("autopay_enabled", true);
-      if (error) throw error;
+      const data = await sbData<any[]>(supabase.from("customer_payment_methods").select("customer_id").eq("autopay_enabled", true));
       return data || [];
     },
     enabled: canAccess && activeTab === "uninvoiced",
@@ -210,7 +197,7 @@ export default function Invoices() {
   const uninvoicedList = useMemo(() => {
     if (activeTab !== "uninvoiced") return [];
     const subCustomerIds = new Set(activeSubscriptions.map((s: any) => s.customer_id));
-    const subLocationIds = new Set(activeSubscriptions.map((s: any) => s.property_id).filter(Boolean));
+    const subLocationIds = new Set(activeSubscriptions.map((s: any) => s.location_id).filter(Boolean));
     const autopayCustomerIds = new Set(autopayMethods.map((m: any) => m.customer_id));
     const thisMonthInvoiceCustomerIds = new Set(
       invoices
@@ -226,27 +213,23 @@ export default function Invoices() {
 
   const uninvoicedValue = useMemo(() => uninvoicedList.reduce((s: number, l: any) => s + (Number(l.service_cost) || 0), 0), [uninvoicedList]);
   const uninvoicedLoading = monthlyLoading || subsLoading || autopayLoading;
-  // The uninvoiced list is an intersection of three queries — if any one broke
-  // the number shown would be wrong, so treat a single failure as a page failure.
-  const uninvoicedFailed = monthlyFailed || subsFailed || autopayFailed;
-  const uninvoicedError = monthlyError || subsError || autopayError;
-  const retryUninvoiced = () => { refetchMonthly(); refetchSubs(); refetchAutopay(); };
 
   // --- Summary stats (void invoices excluded from all metrics) ---
   const stats = useMemo(() => {
     const live = invoices.filter((i: any) => i.status !== "void");
+    const isAwaiting = (i: any) => !["paid", "void", "draft"].includes(i.status);
     const pastDue = live.filter((i: any) => {
-      if (["paid", "void", "draft"].includes(i.status)) return false;
+      if (!isAwaiting(i)) return false;
       if (!i.due_date) return false;
       return String(i.due_date).slice(0, 10) < todayIso;
     });
     const notYetDue = live.filter((i: any) => {
-      if (["paid", "void", "draft"].includes(i.status)) return false;
+      if (!isAwaiting(i)) return false;
       if (!i.due_date) return true;
       return String(i.due_date).slice(0, 10) >= todayIso;
     });
-    const awaitingAll = live.filter((i: any) => !["paid", "void", "draft"].includes(i.status));
-    const sent = live.filter((i: any) => ["sent", "open"].includes(i.status));
+    const awaitingAll = live.filter(isAwaiting);
+    const sent = live.filter((i: any) => ["sent", "open", "partial"].includes(i.status));
     const drafts = live.filter((i: any) => i.status === "draft");
     const paid = live.filter((i: any) => i.status === "paid");
     const totalDue = live.reduce((s: number, i: any) => s + (i.amount_due || 0), 0);
@@ -329,10 +312,6 @@ export default function Invoices() {
   }, [invoices, statusFilter, searchQuery, sortField, sortDir, dateRange, customFrom, customTo, todayIso]);
 
   const { visibleItems: visibleInvoices, hasMore: invoicesHasMore, sentinelRef: invoicesSentinel } = useInfiniteScroll(filteredInvoices);
-
-  // Distinguishes "your filters hid everything" from "nothing has been invoiced yet".
-  const hasInvoiceFilters =
-    searchQuery.trim() !== "" || statusFilter !== "all" || dateRange !== "all";
 
   if (!canAccess) return <Navigate to="/" replace />;
 
@@ -419,7 +398,7 @@ export default function Invoices() {
       const amountCents = Math.round(parseFloat(recurringAmount) * 100);
       const { error } = await supabase.from("recurring_invoice_configs").insert({
         customer_id: recurringCustomerId,
-        property_id: recurringLocationId || null,
+        location_id: recurringLocationId || null,
         description: recurringDescription || "Monthly Pool Service",
         amount: amountCents,
         day_of_month: parseInt(recurringDay),
@@ -494,7 +473,7 @@ export default function Invoices() {
     <div className="min-h-screen bg-background pb-20">
       <MobileHeader title="Invoices" />
 
-      <div className="p-4 md:p-6 space-y-6 max-w-[1400px] mx-auto">
+      <div className="p-4 md:p-6 space-y-6 w-full">
         {/* Header */}
         <PageHeader
           title="Invoices"
@@ -502,11 +481,11 @@ export default function Invoices() {
           className="hidden md:flex mb-0"
           actions={<>
             {activeTab === "invoices" && canCreateInvoice ? (
-              <Button onClick={() => navigate("/invoices/new")} variant="hero" className="gap-2">
+              <Button onClick={() => navigate("/invoices/new")} className="gap-2">
                 <Plus className="h-4 w-4" /> New Invoice
               </Button>
             ) : activeTab === "recurring" ? (
-              <Button onClick={() => setShowRecurringForm(true)} variant="hero" className="gap-2">
+              <Button onClick={() => setShowRecurringForm(true)} className="gap-2">
                 <Plus className="h-4 w-4" /> New Recurring
               </Button>
             ) : null}
@@ -565,13 +544,7 @@ export default function Invoices() {
           </button>
         </div>
 
-        {activeTab === "uninvoiced" && uninvoicedFailed ? (
-          <QueryErrorState
-            title="Couldn't load uninvoiced pools"
-            error={uninvoicedError}
-            onRetry={retryUninvoiced}
-          />
-        ) : activeTab === "uninvoiced" ? (
+        {activeTab === "uninvoiced" ? (
           <div className="space-y-4">
             {/* Summary */}
             <Card className="border-border">
@@ -679,8 +652,8 @@ export default function Invoices() {
                     </div>
                   </div>
                   <div className="flex gap-2 justify-end">
-                    <Button variant="outline" onClick={() => setShowRecurringForm(false)}>Cancel</Button>
-                    <Button onClick={handleSaveRecurring} disabled={savingRecurring} className="bg-emerald-600 hover:bg-emerald-700 text-white">
+                    <Button variant="outline" className="bg-card" onClick={() => setShowRecurringForm(false)}>Cancel</Button>
+                    <Button onClick={handleSaveRecurring} disabled={savingRecurring}>
                       {savingRecurring ? <Loader2 className="h-4 w-4 animate-spin" /> : "Save"}
                     </Button>
                   </div>
@@ -691,12 +664,6 @@ export default function Invoices() {
             {/* Recurring List */}
             {recurringLoading ? (
               <div className="flex justify-center py-12"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div>
-            ) : recurringFailed ? (
-              <QueryErrorState
-                title="Couldn't load recurring invoices"
-                error={recurringError}
-                onRetry={refetchRecurring}
-              />
             ) : recurringConfigs.length === 0 ? (
               <div className="text-center py-12">
                 <RefreshCw className="h-10 w-10 text-muted-foreground/30 mx-auto mb-3" />
@@ -725,8 +692,8 @@ export default function Invoices() {
                         <td className="px-4 py-3 text-right font-medium text-foreground">{formatCents(cfg.amount)}</td>
                         <td className="px-4 py-3 text-center text-muted-foreground">{ordinalSuffix(cfg.day_of_month)}</td>
                         <td className="px-4 py-3 text-center">
-                          <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${cfg.active ? "bg-emerald-50 text-emerald-700" : "bg-muted text-muted-foreground"}`}>
-                            <span className={`h-1.5 w-1.5 rounded-full ${cfg.active ? "bg-emerald-500" : "bg-muted-foreground"}`} />
+                          <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${cfg.active ? "bg-success-surface text-success-on-surface" : "bg-muted text-muted-foreground"}`}>
+                            <span className={`h-1.5 w-1.5 rounded-full ${cfg.active ? "bg-success" : "bg-muted-foreground"}`} />
                             {cfg.active ? "Active" : "Paused"}
                           </span>
                         </td>
@@ -811,21 +778,21 @@ export default function Invoices() {
           </Card>
         </div>
 
-        {/* Filters & Search */}
-        <GradientPanelHeader className="rounded-xl shadow-md space-y-3">
+        {/* List panel: title + search + filters, Jobber-style on the page */}
+        <GradientPanelHeader className="space-y-3">
           <div className="flex items-center justify-between flex-wrap gap-3">
             <div className="flex items-center gap-2">
-              <h2 className="text-lg font-extrabold text-primary-foreground tracking-tight">All invoices</h2>
-              <span className="text-sm text-primary-foreground/70">({filteredInvoices.length} results)</span>
+              <h2 className="text-lg font-display font-bold text-heading tracking-normal">All invoices</h2>
+              <span className="text-sm text-muted-foreground">({filteredInvoices.length} results)</span>
             </div>
             <div className="relative w-full sm:w-64">
-              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-primary-foreground/60" />
+              <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none" />
               <input
                 type="text"
                 placeholder="Search invoices..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full rounded-lg border border-primary-foreground/20 bg-primary-foreground/10 py-2 pl-9 pr-3 text-sm text-primary-foreground placeholder:text-primary-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary-foreground/40"
+                className="w-full rounded-full border border-transparent bg-muted/70 py-2 pl-9 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus-visible:ring-[3px] focus-visible:ring-ring/20"
               />
             </div>
           </div>
@@ -833,9 +800,9 @@ export default function Invoices() {
           <div className="flex items-center gap-2 flex-wrap">
             <Popover open={statusPopoverOpen} onOpenChange={setStatusPopoverOpen}>
               <PopoverTrigger asChild>
-                <Button variant="outline" className="gap-2 text-sm font-medium border-primary-foreground/30 bg-primary-foreground/10 text-primary-foreground hover:bg-primary-foreground/20 hover:text-primary-foreground">
+                <Button variant="outline" className="gap-2 text-sm font-medium rounded-full bg-muted border-transparent text-foreground hover:bg-muted">
                   Status
-                  <span className="text-primary-foreground/60">|</span>
+                  <span className="text-muted-foreground/50">|</span>
                   <span>{statusFilter === "all" ? "All" : statusFilter === "past_due" ? "Past due" : statusFilter === "not_yet_due" ? "Not yet due" : statusFilter === "awaiting_all" ? "Awaiting: all" : STATUS_CONFIG[statusFilter]?.label || statusFilter}</span>
                 </Button>
               </PopoverTrigger>
@@ -882,7 +849,7 @@ export default function Invoices() {
 
             <Popover open={dateOpen} onOpenChange={setDateOpen}>
               <PopoverTrigger asChild>
-                <Button variant="outline" className="gap-2 text-sm font-medium border-primary-foreground/30 bg-primary-foreground/10 text-primary-foreground hover:bg-primary-foreground/20 hover:text-primary-foreground">
+                <Button variant="outline" className="gap-2 text-sm font-medium rounded-full bg-muted border-transparent text-foreground hover:bg-muted">
                   <Calendar className="h-3.5 w-3.5" />
                   {({
                     all: "All",
@@ -943,28 +910,13 @@ export default function Invoices() {
         {/* Invoice Table */}
         {isLoading ? (
           <div className="flex justify-center py-12"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div>
-        ) : invoicesFailed ? (
-          <QueryErrorState
-            title="Couldn't load invoices"
-            error={invoicesError}
-            onRetry={refetchInvoices}
-          />
         ) : filteredInvoices.length === 0 ? (
           <div className="text-center py-12">
             <FileText className="h-10 w-10 text-muted-foreground/30 mx-auto mb-3" />
-            <p className="text-sm font-medium text-foreground">
-              {hasInvoiceFilters ? "No invoices match your filters" : "No invoices yet"}
-            </p>
-            <p className="text-xs text-muted-foreground mt-1">
-              {hasInvoiceFilters
-                ? "Try a different status, date range, or search term."
-                : "Invoices you create in the last 6 months show up here."}
-            </p>
-            {!hasInvoiceFilters && canCreateInvoice && (
-              <Button size="sm" variant="outline" onClick={() => navigate("/invoices/new")} className="mt-3 gap-1.5">
-                <Plus className="h-4 w-4" /> Create Invoice
-              </Button>
-            )}
+            <p className="text-sm text-muted-foreground">No invoices found</p>
+            <Button size="sm" variant="outline" onClick={() => navigate("/invoices/new")} className="mt-3 gap-1.5">
+              <Plus className="h-4 w-4" /> Create Invoice
+            </Button>
           </div>
         ) : (
           <>
@@ -978,7 +930,7 @@ export default function Invoices() {
                 {selectedIds.size > 0 && (
                   <div className="flex items-center gap-3 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2">
                     <span className="text-sm font-medium text-destructive">{selectedIds.size} selected</span>
-                    <Button size="sm" variant="destructive" onClick={handleBulkVoid} disabled={bulkVoiding}>
+                    <Button size="sm" variant="destructive" onClick={() => setConfirmBulkVoid(true)} disabled={bulkVoiding}>
                       {bulkVoiding
                         ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
                         : <Ban className="mr-1 h-3.5 w-3.5" />}
@@ -1043,7 +995,7 @@ export default function Invoices() {
                         )}
                         <td className="px-4 py-3 font-semibold text-foreground">{inv.customers?.name || "Unknown"}</td>
                         <td className="px-4 py-3 text-muted-foreground">#{inv.invoice_number || inv.id.slice(0, 6).toUpperCase()}</td>
-                        <td className="px-4 py-3 text-muted-foreground">{inv.due_date ? format(new Date(inv.due_date), "MMM dd, yyyy") : "—"}</td>
+                        <td className="px-4 py-3 text-muted-foreground">{inv.due_date ? format(parseDateOnly(inv.due_date), "MMM dd, yyyy") : "—"}</td>
                         <td className="px-4 py-3 text-foreground max-w-[200px] truncate">{inv.description || "—"}</td>
                         <td className="px-4 py-3"><StatusBadge status={inv._effectiveStatus} /></td>
                         <td className="px-4 py-3 text-right font-medium text-foreground">{formatCents(inv.amount_due)}</td>
@@ -1065,10 +1017,10 @@ export default function Invoices() {
                                   Send Invoice
                                 </DropdownMenuItem>
                               )}
-                              {["sent", "open"].includes(inv.status) && (
+                              {[ "sent", "open" ].includes(inv.status) && (
                                 <DropdownMenuItem
                                   disabled={actionPendingId === inv.id}
-                                  onClick={() => handleAction(inv.id, "void")}
+                                  onClick={() => setConfirmVoidId(inv.id)}
                                   className="text-destructive"
                                 >
                                   {actionPendingId === inv.id
@@ -1103,7 +1055,7 @@ export default function Invoices() {
                       <StatusBadge status={inv._effectiveStatus} />
                     </div>
                     <div className="flex items-center justify-between text-xs text-muted-foreground">
-                      <span>Due: {inv.due_date ? format(new Date(inv.due_date), "MMM d, yyyy") : "—"}</span>
+                      <span>Due: {inv.due_date ? format(parseDateOnly(inv.due_date), "MMM d, yyyy") : "—"}</span>
                       <div className="flex flex-col items-end">
                         <span className="font-bold text-sm text-foreground">{formatCents(inv.amount_due)}</span>
                         {balance > 0 && balance !== inv.amount_due && <span className="text-[11px]">Bal: {formatCents(balance)}</span>}
@@ -1117,7 +1069,7 @@ export default function Invoices() {
                           </Button>
                         )}
                         {["sent", "open"].includes(inv.status) && (
-                          <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => handleAction(inv.id, "void")} className="gap-1 text-xs h-8 text-destructive">
+                          <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => setConfirmVoidId(inv.id)} className="gap-1 text-xs h-8 text-destructive">
                             {actionPendingId === inv.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Ban className="h-3 w-3" />} Void
                           </Button>
                         )}
@@ -1134,17 +1086,59 @@ export default function Invoices() {
         )}
       </div>
 
-      {/* Gold FAB */}
-      {activeTab === "invoices" && (
-        <button
-          onClick={() => navigate("/invoices/new")}
-          className="md:hidden fixed bottom-[calc(4rem+env(safe-area-inset-bottom)+0.75rem)] right-4 z-50 h-14 w-14 rounded-full bg-amber-400 text-white shadow-lg flex items-center justify-center active:scale-95 transition-transform"
-          aria-label="New Invoice"
-        >
-          <Plus className="h-6 w-6" />
-        </button>
-      )}
+      {/* Void confirmation — single */}
+      <AlertDialog open={!!confirmVoidId} onOpenChange={(o) => { if (!o) setConfirmVoidId(null); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Void this invoice?</AlertDialogTitle>
+            <AlertDialogDescription>
+              The invoice will be voided and the customer will no longer be able to pay it. Any payments already recorded stay on the books. This can't be undone from the app.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={actionPendingId !== null}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={actionPendingId !== null}
+              onClick={(e) => {
+                e.preventDefault();
+                if (confirmVoidId) handleAction(confirmVoidId, "void");
+                setConfirmVoidId(null);
+              }}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              Void Invoice
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
+      {/* Void confirmation — bulk */}
+      <AlertDialog open={confirmBulkVoid} onOpenChange={(o) => { if (!o) setConfirmBulkVoid(false); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Void {selectedIds.size} invoice{selectedIds.size === 1 ? "" : "s"}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              All selected invoices will be voided. Payments already recorded on them stay on the books. Invoices that fail to void are skipped and reported.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={bulkVoiding}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={bulkVoiding}
+              onClick={(e) => {
+                e.preventDefault();
+                handleBulkVoid();
+                setConfirmBulkVoid(false);
+              }}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              Void All
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Gold FAB */}
       <AlertDialog open={!!confirmDeleteRecurringId} onOpenChange={(o) => { if (!o) setConfirmDeleteRecurringId(null); }}>
         <AlertDialogContent>
           <AlertDialogHeader>

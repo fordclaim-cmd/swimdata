@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { Home, Filter, MapPin, Search, EllipsisVertical, Settings, Bell, User as UserIcon, GraduationCap, Map } from "lucide-react";
+import { Home, Filter, MapPin, Search, EllipsisVertical, Settings, Bell, User as UserIcon, GraduationCap, Map, Users, Waves, FileText, ClipboardList, Receipt, CreditCard, Briefcase, Image, BarChart3, CheckSquare, Wallet } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useUnreadLeads } from "@/hooks/useUnreadLeads";
 import { useAuth } from "@/hooks/useAuth";
@@ -11,11 +11,23 @@ const baseTabs = [
   { path: "/search", label: "Search", icon: Search },
   { path: "/", label: "Route", icon: MapPin },
   { path: "/map", label: "Map", icon: Map },
-  { path: "/leads", label: "Pipeline", icon: Filter, managerOnly: true },
+  { path: "/photos", label: "Photos", icon: Image, managerOnly: true },
   { path: "/notifications", label: "Alerts", icon: Bell },
 ];
 
 const moreOptions = [
+  { path: "/customers", label: "Clients", icon: Users, managerOnly: true },
+  { path: "/pools", label: "Pools", icon: Waves, managerOnly: true },
+  { path: "/requests", label: "Work Orders", icon: ClipboardList },
+  { path: "/jobs", label: "Jobs", icon: Briefcase },
+  { path: "/tasks", label: "Tasks", icon: CheckSquare },
+  { path: "/leads", label: "Pipeline", icon: Filter, managerOnly: true },
+  { path: "/quotes", label: "Quotes", icon: FileText, managerOnly: true },
+  { path: "/invoices", label: "Invoices", icon: Receipt, managerOnly: true },
+  { path: "/payments", label: "Payments", icon: CreditCard, managerOnly: true },
+  { path: "/expenses", label: "Expenses", icon: Wallet },
+  { path: "/reports", label: "Reports", icon: BarChart3, adminOnly: true },
+  { path: "/training", label: "Training", icon: GraduationCap, adminOnly: true },
   { path: "/profile", label: "Profile", icon: UserIcon },
   { path: "/settings", label: "Settings", icon: Settings, managerOnly: true },
 ];
@@ -32,6 +44,7 @@ const hiddenRoutes = [
 // Routes where we hide the tab bar because the page has its own sticky action bar
 const hiddenPrefixes = [
   "/visit/",
+  "/request/",
 ];
 
 export default function MobileTabBar() {
@@ -44,10 +57,10 @@ export default function MobileTabBar() {
   const tabs = baseTabs.filter((t: any) => !t.managerOnly || isAdmin || isManager);
 
   // Warm caches for the primary mobile tabs once on mount so that
-  // switching between Home / Search / Route / Map / Pipeline is instant.
+  // switching between Home / Search / Route / Map / Photos is instant.
   useEffect(() => {
     const warm = () => {
-      ["/home", "/search", "/", "/map", "/leads"].forEach((p) => prefetchRoute(p));
+      ["/home", "/search", "/", "/map", "/photos"].forEach((p) => prefetchRoute(p));
     };
     const win = window as any;
     const id = typeof win.requestIdleCallback === "function"
@@ -90,13 +103,14 @@ export default function MobileTabBar() {
   // Hide tab bar on creation screens and visit detail (has its own sticky action bar)
   if (
     hiddenRoutes.some(r => location.pathname === r || location.pathname.startsWith(r + "?")) ||
-    hiddenPrefixes.some(p => location.pathname.startsWith(p))
+    hiddenPrefixes.some(p => location.pathname.startsWith(p)) ||
+    /^\/requests\/(?!new)[^/]+/.test(location.pathname)
   ) {
     return null;
   }
 
   return (
-    <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-card/80 backdrop-blur-2xl border-t border-border/50 flex items-center justify-around pb-[env(safe-area-inset-bottom)] min-h-[4.25rem] shadow-[0_-1px_16px_-4px_hsl(210_30%_30%/0.08)]" style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 0.25rem)' }}>
+    <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-card border-t border-border flex items-center justify-around pb-[env(safe-area-inset-bottom)] min-h-[4.25rem]" style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 0.25rem)' }}>
       {tabs.map((tab) => {
         const active = isActive(tab.path);
         return (
@@ -125,7 +139,7 @@ export default function MobileTabBar() {
               active && "bg-primary/10"
             )}>
               <tab.icon className={cn("h-5 w-5", active && "stroke-[2.5]")} />
-              {tab.path === "/leads" && unreadLeadCount > 0 && (
+              {tab.path === "/photos" && unreadLeadCount > 0 && (
                 <span className="absolute -top-1 -right-1 inline-flex items-center justify-center min-w-[16px] h-4 rounded-full bg-destructive text-destructive-foreground text-[10px] font-bold px-1">
                   {unreadLeadCount > 99 ? "99+" : unreadLeadCount}
                 </span>
@@ -143,9 +157,10 @@ export default function MobileTabBar() {
       <div className="relative flex-1" ref={menuRef}>
         {/* Popup menu */}
         {showMore && (
-          <div className="absolute bottom-full mb-2 right-1/2 translate-x-1/2 bg-card/85 backdrop-blur-xl rounded-2xl border border-border/50 shadow-[var(--elevation-3)] overflow-hidden min-w-[160px] animate-in fade-in slide-in-from-bottom-2 duration-[250ms] ease-[cubic-bezier(0.32,0.72,0,1)]">
+          <div className="absolute bottom-full mb-2 right-0 bg-card rounded-lg border border-border shadow-high overflow-y-auto overscroll-contain min-w-[190px] max-h-[60vh] animate-in fade-in slide-in-from-bottom-2 duration-150 ease-out">
           {moreOptions.filter((o: any) => (!o.managerOnly || isAdmin || isManager) && (!o.adminOnly || isAdmin)).map((opt) => {
               const active = isActive(opt.path);
+              const badgeCount = opt.path === "/leads" ? unreadLeadCount : 0;
               return (
                 <button
                   key={opt.path}
@@ -161,6 +176,11 @@ export default function MobileTabBar() {
                 >
                   <opt.icon className={cn("h-5 w-5", active && "stroke-[2.5]")} />
                   <span className="text-sm font-medium">{opt.label}</span>
+                  {badgeCount > 0 && (
+                    <span className="inline-flex items-center justify-center min-w-[20px] h-5 rounded-full bg-destructive text-destructive-foreground text-[11px] font-bold px-1.5">
+                      {badgeCount > 99 ? "99+" : badgeCount}
+                    </span>
+                  )}
                 </button>
               );
             })}

@@ -1,0 +1,1 @@
+REVOKE ALL ON FUNCTION public.backfill_location_photo_row() FROM PUBLIC, anon, authenticated;

@@ -1,4 +1,4 @@
-import { getNavigationUrl, VISIT_TYPE_LABELS, VISIT_STATUS_LABELS } from "@/lib/pool-data";
+import { openNavigation, getNavigationUrl, VISIT_TYPE_LABELS, VISIT_STATUS_LABELS } from "@/lib/pool-data";
 import { MapPin, Navigation, Camera, Check, Clock, Wrench, Phone, DollarSign } from "lucide-react";
 import { Link } from "react-router-dom";
 
@@ -66,7 +66,7 @@ export default function PoolCard({ visit, showDay }: PoolCardProps) {
         <div className="flex shrink-0 gap-1.5">
           {location?.address && (
             <a
-              href={getNavigationUrl(location.address)}
+              href={getNavigationUrl(location.address)} onClick={(e) => openNavigation(location.address, e)}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-primary text-primary-foreground transition-colors hover:bg-primary/90"

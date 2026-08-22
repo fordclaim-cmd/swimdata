@@ -7,11 +7,19 @@ export interface ProductService {
   description: string | null;
   type: string;
   unit_cost: number | null;
+  unit_price?: number | null;
 }
 
 export const PRODUCTS_SERVICES_QUERY_KEY = ["products-services"] as const;
 
-const PROJECTION = "id, name, description, type, unit_cost";
+const PROJECTION = "id, name, description, type, unit_cost, unit_price";
+
+/** Price charged to the client. Falls back to internal cost for legacy rows. */
+export function productPrice(p: { unit_price?: number | null; unit_cost?: number | null }): number {
+  const price = Number(p?.unit_price ?? 0);
+  if (price > 0) return price;
+  return Number(p?.unit_cost ?? 0) || 0;
+}
 
 export function useProductsServices(enabled = true) {
   return useQuery({

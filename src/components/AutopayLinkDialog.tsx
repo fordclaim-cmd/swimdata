@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { productPrice } from "@/hooks/use-products-services";
 import { Loader2, Send, Plus, Trash2, Copy, Mail, MessageSquare, CheckCircle2 } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
@@ -8,6 +9,7 @@ import { Separator } from "@/components/ui/separator";
 import { toast } from "sonner";
 import { supabase } from "@/integrations/supabase/client";
 import ProductServicePicker from "@/components/ProductServicePicker";
+import { logActivity } from "@/lib/activity-log";
 
 interface LineItem {
   name: string;
@@ -39,29 +41,28 @@ export default function AutopayLinkDialog({
   const [channel, setChannel] = useState<"email" | "sms" | "both">(
     leadEmail ? "email" : leadPhone ? "sms" : "email"
   );
+  const [paymentOptions, setPaymentOptions] = useState<"both" | "card" | "ach">("both");
+  const [achDiscountPct, setAchDiscountPct] = useState<number>(2);
   const [generating, setGenerating] = useState(false);
   const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
+  const [cardUrl, setCardUrl] = useState<string | null>(null);
+  const [achUrl, setAchUrl] = useState<string | null>(null);
 
   const total = items.reduce((s, i) => s + (Number(i.unit_amount) || 0), 0);
+  const achTotal = paymentOptions === "card" ? total : total * (1 - achDiscountPct / 100);
+
+  const resetLinks = () => {
+    setCheckoutUrl(null);
+    setCardUrl(null);
+    setAchUrl(null);
+  };
 
   const updateItem = (idx: number, patch: Partial<LineItem>) => {
     setItems((arr) => arr.map((it, i) => (i === idx ? { ...it, ...patch } : it)));
+    resetLinks();
   };
-  const removeItem = (idx: number) => setItems((arr) => arr.filter((_, i) => i !== idx));
+  const removeItem = (idx: number) => { setItems((arr) => arr.filter((_, i) => i !== idx)); resetLinks(); };
   const addBlank = () => setItems((arr) => [...arr, { name: "", unit_amount: 0 }]);
-
-  const buildMessages = (url: string) => {
-    const lines = items.map((i) => `• ${i.name} — $${Number(i.unit_amount).toFixed(2)}/mo`).join("\n");
-    const emailSubject = `Set up Autopay with ${companyName}`;
-    const emailBody =
-      `Hi ${leadName.split(" ")[0] || "there"},\n\n` +
-      `Here's a secure link to enroll in monthly autopay:\n\n${url}\n\n` +
-      `Plan:\n${lines}\n\nTotal: $${total.toFixed(2)}/month\n\n` +
-      `Thanks!\n${companyName}`;
-    const smsBody =
-      `Hi ${leadName.split(" ")[0] || "there"}, enroll in autopay with ${companyName} ($${total.toFixed(2)}/mo): ${url}`;
-    return { emailSubject, emailBody, smsBody };
-  };
 
   const handleGenerateAndSend = async () => {
     const validItems = items.filter((i) => i.name.trim() && Number(i.unit_amount) > 0);
@@ -70,60 +71,88 @@ export default function AutopayLinkDialog({
       return;
     }
     if ((channel === "email" || channel === "both") && !leadEmail) {
-      toast.error("Lead has no email on file");
+      toast.error("No email on file");
       return;
     }
     if ((channel === "sms" || channel === "both") && !leadPhone) {
-      toast.error("Lead has no phone on file");
+      toast.error("No phone on file");
       return;
     }
 
     setGenerating(true);
     try {
-      const { data, error } = await supabase.functions.invoke("manage-invoices", {
-        body: {
-          action: "create_lead_autopay_link",
-          lead_id: leadId,
-          items: validItems.map((i) => ({ name: i.name.trim(), unit_amount: Number(i.unit_amount) })),
-        },
+      let card = cardUrl;
+      let ach = achUrl;
+      if (!card && !ach) {
+        const { data, error } = await supabase.functions.invoke("manage-invoices", {
+          body: {
+            action: "create_lead_autopay_link",
+            lead_id: leadId,
+            payment_options: paymentOptions,
+            ach_discount_pct: paymentOptions === "card" ? 0 : achDiscountPct,
+            items: validItems.map((i) => ({ name: i.name.trim(), unit_amount: Number(i.unit_amount) })),
+          },
+        });
+        if (error) throw error;
+        card = (data as any)?.card_checkout_url ?? null;
+        ach = (data as any)?.ach_checkout_url ?? null;
+        const primary = card || ach;
+        if (!primary) throw new Error("No checkout link returned");
+        setCardUrl(card);
+        setAchUrl(ach);
+        setCheckoutUrl(primary);
+      }
+
+      const { data: sendData, error: sendError } = await supabase.functions.invoke(
+        "send-autopay-link",
+        {
+          body: {
+            customer_id: leadId,
+            checkout_url: card || ach,
+            card_checkout_url: card,
+            ach_checkout_url: ach,
+            ach_discount_pct: paymentOptions === "card" ? 0 : achDiscountPct,
+            ach_total: Number(achTotal.toFixed(2)),
+            channel,
+            items: validItems.map((i) => ({ name: i.name.trim(), unit_amount: Number(i.unit_amount) })),
+            origin: window.location.origin,
+          },
+        }
+      );
+      if (sendError) throw sendError;
+      if ((sendData as any)?.error) throw new Error((sendData as any).error);
+
+      logActivity({
+        action: "sent",
+        entityType: "subscription_link",
+        entityId: leadId,
+        entityLabel: `Autopay link — $${total.toFixed(2)}/mo via ${channel}`,
+        metadata: { amount: total, channel, payment_options: paymentOptions, ach_discount_pct: achDiscountPct },
       });
-      if (error) throw error;
-      const url = (data as any)?.checkout_url;
-      if (!url) throw new Error("No checkout link returned");
-      setCheckoutUrl(url);
-
-      const { emailSubject, emailBody, smsBody } = buildMessages(url);
-
-      if (channel === "email" || channel === "both") {
-        window.open(
-          `mailto:${leadEmail}?subject=${encodeURIComponent(emailSubject)}&body=${encodeURIComponent(emailBody)}`,
-          "_blank"
-        );
-      }
-      if (channel === "sms" || channel === "both") {
-        const phoneDigits = (leadPhone || "").replace(/[^\d+]/g, "");
-        // small delay so both windows can open
-        setTimeout(() => {
-          window.open(`sms:${phoneDigits}?&body=${encodeURIComponent(smsBody)}`, "_blank");
-        }, channel === "both" ? 400 : 0);
-      }
-      toast.success("Autopay link generated");
+      toast.success(
+        channel === "sms"
+          ? "Autopay link texted"
+          : channel === "both"
+          ? "Autopay link emailed and texted"
+          : "Autopay link emailed"
+      );
     } catch (e: any) {
       console.error(e);
-      toast.error(e.message || "Failed to create autopay link");
+      toast.error(e.message || "Failed to send autopay link");
     } finally {
       setGenerating(false);
     }
   };
 
-  const handleCopy = async () => {
-    if (!checkoutUrl) return;
-    await navigator.clipboard.writeText(checkoutUrl);
+  const handleCopy = async (url: string) => {
+    await navigator.clipboard.writeText(url);
     toast.success("Link copied");
   };
 
+
+
   return (
-    <Dialog open={open} onOpenChange={(o) => { onOpenChange(o); if (!o) setCheckoutUrl(null); }}>
+    <Dialog open={open} onOpenChange={(o) => { onOpenChange(o); if (!o) resetLinks(); }}>
       <DialogContent className="sm:max-w-[560px] p-0 gap-0 max-h-[90vh] overflow-hidden">
         <DialogHeader className="p-5 pb-3">
           <DialogTitle className="text-base font-semibold">
@@ -145,7 +174,7 @@ export default function AutopayLinkDialog({
                 onSelect={(p) =>
                   setItems((arr) => [
                     ...arr,
-                    { name: p.name, unit_amount: Number(p.unit_cost) || 0 },
+                    { name: p.name, unit_amount: productPrice(p) },
                   ])
                 }
               />
@@ -189,10 +218,83 @@ export default function AutopayLinkDialog({
             </Button>
           </div>
 
-          <div className="flex items-center justify-between bg-muted/50 rounded-lg px-3 py-2">
-            <span className="text-sm font-medium text-muted-foreground">Total monthly</span>
-            <span className="text-base font-bold text-foreground">${total.toFixed(2)}/mo</span>
+          {/* Payment options */}
+          <div className="space-y-2">
+            <Label className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+              Payment options offered
+            </Label>
+            <div className="grid grid-cols-3 gap-2">
+              {([
+                { id: "both", label: "Card + Bank" },
+                { id: "card", label: "Card only" },
+                { id: "ach", label: "Bank only" },
+              ] as const).map((opt) => {
+                const active = paymentOptions === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => { setPaymentOptions(opt.id); resetLinks(); }}
+                    className={`py-2.5 rounded-lg border text-xs font-medium transition-colors ${
+                      active
+                        ? "border-primary bg-primary/10 text-primary"
+                        : "border-border bg-card text-muted-foreground hover:bg-muted"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+            {paymentOptions !== "card" && (
+              <div className="flex items-center gap-2">
+                <Label className="text-xs text-muted-foreground whitespace-nowrap">Bank (ACH) discount</Label>
+                <div className="relative w-24">
+                  <Input
+                    type="number"
+                    min={0}
+                    max={50}
+                    step="0.5"
+                    value={achDiscountPct}
+                    onChange={(e) => { setAchDiscountPct(Math.max(0, Math.min(50, parseFloat(e.target.value) || 0))); resetLinks(); }}
+                    className="h-9 text-sm pr-6"
+                  />
+                  <span className="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">%</span>
+                </div>
+              </div>
+            )}
           </div>
+
+          <div className="rounded-lg bg-muted/50 px-3 py-2 space-y-1">
+            {paymentOptions !== "ach" && (
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-medium text-muted-foreground">Credit card</span>
+                <span className="text-base font-bold text-foreground">${total.toFixed(2)}/mo</span>
+              </div>
+            )}
+            {paymentOptions !== "card" && (
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-medium text-muted-foreground">
+                  Bank / ACH{achDiscountPct > 0 ? ` (${achDiscountPct}% off)` : ""}
+                </span>
+                <span className="text-base font-bold text-foreground">${achTotal.toFixed(2)}/mo</span>
+              </div>
+            )}
+          </div>
+
+          {paymentOptions !== "card" && (
+            <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground space-y-1">
+              <p>
+                <span className="font-semibold text-foreground">Bank debit compliance:</span> the client
+                accepts the ACH authorization on the secure Stripe page and Stripe emails them a copy —
+                no separate form or signature needed. A billing email is required for bank enrollment.
+              </p>
+              <p>
+                Never take routing or account numbers by phone or on a work order — phone-authorized
+                debits are not permitted for recurring billing. Always send this link.
+              </p>
+            </div>
+          )}
 
           {/* Delivery channel */}
           <div className="space-y-2">
@@ -232,19 +334,36 @@ export default function AutopayLinkDialog({
           {checkoutUrl && (
             <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/5 p-3 space-y-2">
               <div className="flex items-center gap-2 text-sm text-emerald-700 dark:text-emerald-400 font-medium">
-                <CheckCircle2 className="h-4 w-4" /> Link ready
+                <CheckCircle2 className="h-4 w-4" /> Links ready
               </div>
-              <div className="flex items-center gap-2">
-                <Input value={checkoutUrl} readOnly className="h-8 text-xs" />
-                <Button type="button" variant="outline" size="sm" onClick={handleCopy} className="gap-1.5 shrink-0">
-                  <Copy className="h-3.5 w-3.5" /> Copy
-                </Button>
-              </div>
+              {([
+                { label: "Bank / ACH", url: achUrl },
+                { label: "Credit card", url: cardUrl },
+              ] as const)
+                .filter((l) => l.url)
+                .map((l) => (
+                  <div key={l.label} className="space-y-1">
+                    <p className="text-[11px] font-medium text-muted-foreground">{l.label}</p>
+                    <div className="flex items-center gap-2">
+                      <Input value={l.url!} readOnly className="h-8 text-xs" />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => handleCopy(l.url!)}
+                        className="gap-1.5 shrink-0"
+                      >
+                        <Copy className="h-3.5 w-3.5" /> Copy
+                      </Button>
+                    </div>
+                  </div>
+                ))}
               <p className="text-[11px] text-muted-foreground">
                 When the client completes checkout, this lead will automatically convert to a client.
               </p>
             </div>
           )}
+
         </div>
 
         <Separator />

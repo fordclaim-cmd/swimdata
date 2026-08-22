@@ -15,13 +15,19 @@ import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { toast } from "sonner";
+import { cn } from "@/lib/utils";
 import MobileHeader from "@/components/MobileHeader";
-import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import AddressAutocomplete from "@/components/AddressAutocomplete";
 import { formatState, formatZip } from "@/lib/address-utils";
 import { useAuth } from "@/hooks/useAuth";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import { invalidateWorkOrderRelated } from "@/lib/query-keys";
+import { RequestPhotos } from "@/components/RequestPhotos";
+import WorkOrderNotes from "@/components/WorkOrderNotes";
+import WorkOrderCustomFields from "@/components/WorkOrderCustomFields";
 
 // Parse a YYYY-MM-DD string as a local date (avoid UTC offset shifting to previous day)
 const parseLocalDate = (value: string) => {
@@ -34,7 +40,9 @@ const parseLocalDate = (value: string) => {
 
 const requestTypeConfig: Record<string, { label: string; color: string; dot: string }> = {
   "Service Call": { label: "Service Call", color: "bg-blue-50 text-blue-700 border-blue-200", dot: "bg-blue-500" },
-  "Pool Inspection": { label: "Pool Inspection", color: "bg-emerald-50 text-emerald-700 border-emerald-200", dot: "bg-emerald-500" },
+  "New Client Pool Inspection": { label: "New Client Pool Inspection", color: "bg-emerald-50 text-emerald-700 border-emerald-200", dot: "bg-emerald-500" },
+  "Paid Pool Inspection": { label: "Paid Pool Inspection", color: "bg-teal-50 text-teal-700 border-teal-200", dot: "bg-teal-500" },
+  "Plaster and Tile Inspection": { label: "Plaster and Tile Inspection", color: "bg-indigo-50 text-indigo-700 border-indigo-200", dot: "bg-indigo-500" },
   "Repair": { label: "Repair", color: "bg-amber-50 text-amber-700 border-amber-200", dot: "bg-amber-500" },
   "Pool Startup": { label: "Pool Startup", color: "bg-purple-50 text-purple-700 border-purple-200", dot: "bg-purple-500" },
   "Filter Clean": { label: "Filter Clean", color: "bg-cyan-50 text-cyan-700 border-cyan-200", dot: "bg-cyan-500" },
@@ -47,6 +55,8 @@ const statusConfig: Record<string, { label: string; color: string }> = {
   new: { label: "New", color: "bg-blue-500" },
   assessment_complete: { label: "Assessment Complete", color: "bg-emerald-500" },
   overdue: { label: "Overdue", color: "bg-destructive" },
+  today: { label: "Today", color: "bg-amber-500" },
+  upcoming: { label: "Upcoming", color: "bg-blue-400" },
   unscheduled: { label: "Unscheduled", color: "bg-amber-400" },
   converted: { label: "Converted", color: "bg-primary" },
   archived: { label: "Archived", color: "bg-muted-foreground" },
@@ -56,8 +66,22 @@ export default function RequestDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { user, isAdmin } = useAuth();
+  const { user, isAdmin, isManager } = useAuth();
+  // Technicians are the only role limited to "reschedule only" — anyone else
+  // the work order is assigned to (office, sales, repairman, contractor…) can
+  // fully edit it, including linking the property.
+  const { data: myAgentType } = useQuery({
+    queryKey: ["own-agent-type", user?.id],
+    enabled: !!user?.id,
+    staleTime: 5 * 60 * 1000,
+    queryFn: async () => {
+      const { data } = await (supabase as any).rpc("get_own_agent_type", { _user_id: user!.id });
+      return (data as string | null) ?? null;
+    },
+  });
   const [editing, setEditing] = useState(false);
+  const isMobile = useIsMobile();
+  const [moreOpen, setMoreOpen] = useState(false);
 
   // Edit form state
   const [editTitle, setEditTitle] = useState("");
@@ -81,7 +105,7 @@ export default function RequestDetail() {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("requests")
-        .select("*, customers(id, name, email, phone, status, address, city, state, zip, lead_pipeline_status), locations(id, name, address, city, state, zip)")
+        .select("*, customers(id, name, email, phone, status, address, city, state, zip, lead_pipeline_status), locations(id, name, address, city, state, zip, gate_code, notes, service_notes)")
         .eq("id", id!)
         .single();
       if (error) throw error;
@@ -113,6 +137,32 @@ export default function RequestDetail() {
     enabled: !!request?.assigned_to,
   });
 
+  // Who created / last updated this work order
+  const actorIds = [request?.created_by, request?.updated_by].filter(Boolean) as string[];
+  const { data: actorMap } = useQuery({
+    queryKey: ["request-actors", actorIds.sort().join(",")],
+    enabled: actorIds.length > 0,
+    staleTime: 5 * 60 * 1000,
+    queryFn: async () => {
+      const { data } = await supabase
+        .from("profiles")
+        .select("user_id, full_name")
+        .in("user_id", actorIds);
+      const m = new Map<string, string>();
+      (data || []).forEach((p: any) => m.set(p.user_id, p.full_name || "—"));
+      return m;
+    },
+  });
+  const actorName = (uid?: string | null) =>
+    uid ? actorMap?.get(uid) || "Unknown user" : "System";
+
+  // Permissions: assignees can work the order; only the Technician role is
+  // limited to rescheduling (no property linking / reassigning).
+  const isAssignee = !!request?.assigned_to && request.assigned_to === user?.id;
+  const isTechRole = myAgentType === "technician";
+  const canEdit = isAdmin || isManager || (isAssignee && !isTechRole);
+  const canReschedule = canEdit || isAssignee;
+
   const { data: agents = [] } = useQuery({
     queryKey: ["route-techs-for-assign"],
     queryFn: () => fetchRouteTechs(),
@@ -125,11 +175,11 @@ export default function RequestDetail() {
       if (error) throw error;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["request", id] });
-      queryClient.invalidateQueries({ queryKey: ["requests"] });
-      queryClient.invalidateQueries({ queryKey: ["my-routes-today-stops"] });
+      invalidateWorkOrderRelated(queryClient, id);
       toast.success("Status updated");
     },
+    onError: (e: any) =>
+      toast.error("Couldn't update status", { description: e?.message || "Please try again." }),
   });
 
   const updateAssignedTo = useMutation({
@@ -138,15 +188,33 @@ export default function RequestDetail() {
       if (error) throw error;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["request", id] });
+      invalidateWorkOrderRelated(queryClient, id);
       queryClient.invalidateQueries({ queryKey: ["profile"] });
-      queryClient.invalidateQueries({ queryKey: ["requests"] });
-      queryClient.invalidateQueries({ queryKey: ["my-routes-today-stops"] });
       toast.success("Tech assigned");
     },
+    onError: (e: any) =>
+      toast.error("Couldn't assign tech", { description: e?.message || "Please try again." }),
   });
 
   const saveEdits = async () => {
+    // Technicians assigned to the order may only move its schedule.
+    if (!canEdit) {
+      const { error } = await supabase
+        .from("requests")
+        .update({
+          scheduled_date: editScheduledDate || null,
+          scheduled_time: editScheduledTime || null,
+        } as any)
+        .eq("id", id!);
+      if (error) {
+        toast.error("Couldn't reschedule", { description: error.message });
+      } else {
+        toast.success("Work order rescheduled");
+        invalidateWorkOrderRelated(queryClient, id);
+        setEditing(false);
+      }
+      return;
+    }
     const override =
       locMode === "manual" && (ovAddress.trim() || ovName.trim())
         ? {
@@ -164,16 +232,14 @@ export default function RequestDetail() {
       assigned_to: editAssignedTo || null,
       scheduled_date: editScheduledDate || null,
       scheduled_time: editScheduledTime || null,
-      property_id: locMode === "existing" ? (editLocationId || null) : null,
+      location_id: locMode === "existing" ? (editLocationId || null) : null,
       location_override: override,
     } as any).eq("id", id!);
     if (error) {
       toast.error("Failed to save changes");
     } else {
       toast.success("Work order updated");
-      queryClient.invalidateQueries({ queryKey: ["request", id] });
-      queryClient.invalidateQueries({ queryKey: ["requests"] });
-      queryClient.invalidateQueries({ queryKey: ["my-routes-today-stops"] });
+      invalidateWorkOrderRelated(queryClient, id);
       setEditing(false);
     }
   };
@@ -197,8 +263,7 @@ export default function RequestDetail() {
     } else {
       toast.success("Work order deleted");
       queryClient.removeQueries({ queryKey: ["request", id] });
-      queryClient.invalidateQueries({ queryKey: ["requests"] });
-      queryClient.invalidateQueries({ queryKey: ["my-routes-today-stops"] });
+      invalidateWorkOrderRelated(queryClient, id);
       navigate("/requests");
     }
   };
@@ -225,7 +290,7 @@ export default function RequestDetail() {
       setEditLocationId("");
     } else {
       setLocMode("existing");
-      setEditLocationId(request.property_id || "");
+      setEditLocationId(request.location_id || "");
       setOvName(""); setOvAddress(""); setOvCity(""); setOvState(""); setOvZip("");
     }
     setEditing(true);
@@ -253,7 +318,18 @@ export default function RequestDetail() {
   const location = request.locations;
   const displayLocation = override
     ? { id: null as string | null, name: override.name || "Custom Location", address: override.address || "", city: override.city || "", state: override.state || "", zip: override.zip || "" }
-    : location;
+    : location
+    // No linked property: fall back to the customer/lead's own address.
+    ?? (customer?.address
+      ? {
+          id: null as string | null,
+          name: customer.name || "Customer address",
+          address: customer.address || "",
+          city: customer.city || "",
+          state: customer.state || "",
+          zip: customer.zip || "",
+        }
+      : null);
   const status = statusConfig[request.status] || { label: request.status, color: "bg-muted" };
 
   const copyPhone = (phone: string) => {
@@ -262,35 +338,72 @@ export default function RequestDetail() {
   };
 
   return (
-    <div className="min-h-screen bg-background pb-24">
+    <div className="min-h-screen bg-background">
       <MobileHeader
         title="Work Order"
         subtitle={request.title || "Untitled"}
         showBack
       />
 
-      <div className="px-4 py-4 space-y-4 max-w-[1400px] mx-auto">
-        {/* Action buttons row - sticky on mobile */}
-        <div className="md:static sticky top-[calc(3.75rem+env(safe-area-inset-top))] z-30 md:z-auto bg-background/95 md:bg-transparent backdrop-blur-sm md:backdrop-blur-none -mx-4 px-4 py-2.5 md:py-0 md:mx-0 border-b border-border/40 md:border-b-0 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="flex items-center gap-2">
-              <span className={`h-2.5 w-2.5 rounded-full ${status.color}`} />
-              <span className="text-sm font-semibold text-foreground">{status.label}</span>
-            </div>
-            {request.request_type && (() => {
-              const tc = requestTypeConfig[request.request_type];
-              return tc ? (
-                <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${tc.color}`}>
-                  <span className={`h-1.5 w-1.5 rounded-full ${tc.dot}`} />
-                  {tc.label}
-                </span>
-              ) : (
-                <span className="text-sm text-muted-foreground">{request.request_type}</span>
-              );
-            })()}
+      <div className="px-3 py-3 flex flex-col gap-3 w-full">
+        {/* Action buttons row */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            {request.request_type && requestTypeConfig[request.request_type] && (
+              <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${requestTypeConfig[request.request_type].color}`}>
+                <span className={`h-2 w-2 rounded-full ${requestTypeConfig[request.request_type].dot}`} />
+                {requestTypeConfig[request.request_type].label}
+              </div>
+            )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0 ml-auto">
+            {isMobile ? (
+              <>
+                <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setMoreOpen(true)}>
+                  <MoreHorizontal className="h-4 w-4" /> More
+                </Button>
+                <Sheet open={moreOpen} onOpenChange={setMoreOpen}>
+                  <SheetContent side="bottom" className="rounded-t-2xl pb-[calc(1rem+env(safe-area-inset-bottom))]">
+                    <SheetHeader className="text-left">
+                      <SheetTitle>Work Order Actions</SheetTitle>
+                    </SheetHeader>
+                    <div className="mt-3 flex flex-col">
+                      <Button
+                        variant="ghost"
+                        className="justify-start h-12 text-base"
+                        onClick={() => { setMoreOpen(false); navigate(`/quotes/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`); }}
+                      >
+                        <FileText className="h-5 w-5 mr-3" /> Convert to Quote
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        className="justify-start h-12 text-base"
+                        onClick={() => { setMoreOpen(false); navigate(`/jobs/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`); }}
+                      >
+                        <Briefcase className="h-5 w-5 mr-3" /> Convert to Job
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        className="justify-start h-12 text-base"
+                        onClick={() => { setMoreOpen(false); handleArchive(); }}
+                      >
+                        <Archive className="h-5 w-5 mr-3" /> Archive
+                      </Button>
+                      {(isAdmin || (user?.id === request.created_by && request.status !== "converted")) && (
+                        <Button
+                          variant="ghost"
+                          className="justify-start h-12 text-base text-destructive hover:text-destructive"
+                          onClick={() => { setMoreOpen(false); handleDelete(); }}
+                        >
+                          <Trash2 className="h-5 w-5 mr-3" /> Delete
+                        </Button>
+                      )}
+                    </div>
+                  </SheetContent>
+                </Sheet>
+              </>
+            ) : (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button variant="outline" size="sm" className="gap-1.5">
@@ -298,10 +411,10 @@ export default function RequestDetail() {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-48">
-                <DropdownMenuItem onClick={() => navigate(`/quotes/new?customer=${request.customer_id}${request.property_id ? `&location=${request.property_id}` : ''}&requestId=${request.id}`)}>
+                <DropdownMenuItem onClick={() => navigate(`/quotes/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`)}>
                   <FileText className="h-4 w-4 mr-2" /> Convert to Quote
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => navigate(`/jobs/new?customer=${request.customer_id}${request.property_id ? `&location=${request.property_id}` : ''}&requestId=${request.id}`)}>
+                <DropdownMenuItem onClick={() => navigate(`/jobs/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`)}>
                   <Briefcase className="h-4 w-4 mr-2" /> Convert to Job
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
@@ -319,29 +432,25 @@ export default function RequestDetail() {
                 )}
               </DropdownMenuContent>
             </DropdownMenu>
+            )}
 
-            <Button size="sm" onClick={startEditing} className="gap-1.5">
-              <Edit2 className="h-4 w-4" /> Edit
-            </Button>
+            {canReschedule && !editing && (
+              <Button size="sm" onClick={startEditing} className="gap-1.5">
+                <Edit2 className="h-4 w-4" /> {canEdit ? "Edit" : "Reschedule"}
+              </Button>
+            )}
           </div>
         </div>
 
-        {/* Company header */}
-        <Card className="rounded-2xl">
-          <CardContent className="p-4">
-            <DocumentCompanyHeader />
-          </CardContent>
-        </Card>
-
-        {/* Title */}
-        <h1 className="text-2xl font-bold text-foreground">{request.title || "Untitled Work Order"}</h1>
 
         {/* Edit mode */}
-        {editing && (
+        {editing && canReschedule && (
           <Card className="rounded-2xl border-primary/30 bg-primary/5">
             <CardContent className="p-4 space-y-4">
               <div className="flex items-center justify-between">
-                <h3 className="text-sm font-bold text-foreground">Edit Work Order</h3>
+                <h3 className="text-sm font-bold text-foreground">
+                  {canEdit ? "Edit Work Order" : "Reschedule Work Order"}
+                </h3>
                 <div className="flex items-center gap-2">
                   <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>
                     <X className="h-4 w-4 mr-1" /> Cancel
@@ -352,6 +461,7 @@ export default function RequestDetail() {
                 </div>
               </div>
 
+              {canEdit && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <Label className="text-xs text-muted-foreground mb-1 block">Title</Label>
@@ -376,12 +486,16 @@ export default function RequestDetail() {
                   </Select>
                 </div>
               </div>
+              )}
 
+              {canEdit && (
               <div>
                 <Label className="text-xs text-muted-foreground mb-1 block">Description / Work Needed</Label>
                 <Textarea value={editDescription} onChange={(e) => setEditDescription(e.target.value)} className="min-h-[100px]" />
               </div>
+              )}
 
+              {canEdit && (
               <div className="max-w-sm">
                 <Label className="text-xs text-muted-foreground mb-1 block">Assigned Tech</Label>
                 <Select value={editAssignedTo} onValueChange={setEditAssignedTo}>
@@ -395,6 +509,7 @@ export default function RequestDetail() {
                   </SelectContent>
                 </Select>
               </div>
+              )}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
@@ -407,6 +522,7 @@ export default function RequestDetail() {
                 </div>
               </div>
 
+              {canEdit && (
               <div className="space-y-3 pt-3 border-t border-border">
                 <div className="flex items-center justify-between">
                   <Label className="text-xs font-semibold text-foreground uppercase tracking-wide">Location</Label>
@@ -469,127 +585,127 @@ export default function RequestDetail() {
                   </div>
                 )}
               </div>
+              )}
             </CardContent>
           </Card>
         )}
 
-        {/* Status changer */}
-        <Card className="rounded-2xl">
-          <CardContent className="p-4 space-y-3">
-            <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">Status</h3>
-            <Select value={MANUAL_STATUS_KEYS.includes(request.status as any) ? request.status : ""} onValueChange={(v) => updateStatus.mutate(v)}>
-              <SelectTrigger className="w-full">
-                <SelectValue placeholder={request.status === "converted" ? "Converted" : request.status === "overdue" ? "Overdue" : request.status === "unscheduled" ? "Unscheduled" : "Change status"} />
-              </SelectTrigger>
-              <SelectContent>
-                {MANUAL_STATUS_KEYS.map((key) => (
-                  <SelectItem key={key} value={key}>{statusConfig[key]?.label || key}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </CardContent>
-        </Card>
-
-        {/* Customer Info */}
-        {customer && (
-          <Card className="rounded-2xl">
-            <CardContent className="p-4 space-y-3">
-              <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">Customer</h3>
+        {/* Customer / Location / Status */}
+        {!editing && (customer || displayLocation) && (
+          <Card className="rounded-2xl md:order-3">
+            <CardContent className="p-3 divide-y divide-border">
+            {customer && (
+            <div className="space-y-2 pb-3">
               <button
-                className="flex items-center gap-3 w-full text-left"
+                className="flex items-center gap-2.5 w-full text-left"
                 onClick={() => navigate(customer.status === 'lead' ? `/lead/${customer.id}` : `/customer/${customer.id}`)}
               >
-                <div className="h-10 w-10 rounded-full bg-primary/10 flex items-center justify-center shrink-0">
-                  <User className="h-5 w-5 text-primary" />
+                <div className="h-8 w-8 rounded-full bg-primary/10 flex items-center justify-center shrink-0">
+                  <User className="h-4 w-4 text-primary" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-medium text-foreground truncate">{customer.name}</p>
-                  {customer.email && <p className="text-xs text-muted-foreground truncate">{customer.email}</p>}
+                  <p className="font-semibold text-sm text-foreground truncate">{customer.name}</p>
                 </div>
               </button>
-
-              {customer.phone && (
-                <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {customer.phone && (
+                <>
                   <a
                     href={`quo://dial?number=${encodeURIComponent(customer.phone)}`}
-                    className="inline-flex items-center gap-1.5 text-sm text-primary font-medium px-3 py-1.5 rounded-md bg-primary/10 hover:bg-primary/20 transition-colors"
+                    className="inline-flex items-center gap-1.5 text-xs text-primary font-medium px-2.5 py-1 rounded-md bg-primary/10 hover:bg-primary/20 transition-colors"
                   >
                     <Phone className="h-3.5 w-3.5" />
                     {customer.phone}
                   </a>
-                  <button onClick={() => copyPhone(customer.phone)} className="h-11 w-11 md:h-auto md:w-auto md:p-1.5 rounded hover:bg-muted text-muted-foreground flex items-center justify-center">
+                  <button onClick={() => copyPhone(customer.phone)} className="h-7 w-7 rounded hover:bg-muted text-muted-foreground flex items-center justify-center">
                     <Copy className="h-3.5 w-3.5" />
                   </button>
-                </div>
-              )}
-
-              {customer.email && (
-                <a href={`mailto:${customer.email}`} className="inline-flex items-center gap-1.5 text-sm text-primary font-medium px-3 py-1.5 rounded-md bg-primary/10 hover:bg-primary/20 transition-colors">
+                </>
+                )}
+                {customer.email && (
+                <a href={`mailto:${customer.email}`} className="inline-flex items-center gap-1.5 text-xs text-primary font-medium px-2.5 py-1 rounded-md bg-primary/10 hover:bg-primary/20 transition-colors max-w-full truncate">
                   <Mail className="h-3.5 w-3.5" />
-                  {customer.email}
+                  <span className="truncate">{customer.email}</span>
                 </a>
-              )}
-            </CardContent>
-          </Card>
-        )}
-
-        {/* Location */}
-        {displayLocation && (
-          <Card className="rounded-2xl">
-            <CardContent className="p-4 space-y-2">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">Location</h3>
-                {override && <span className="text-[10px] font-semibold uppercase tracking-wide text-amber-600 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">Custom</span>}
+                )}
               </div>
+            </div>
+            )}
+
+            {displayLocation && (
+            <div className="space-y-2 py-3">
               <button
-                className="flex items-center gap-3 w-full text-left"
+                className="flex items-center gap-2.5 w-full text-left"
                 onClick={() => displayLocation && (displayLocation as any).id && navigate(`/location/${(displayLocation as any).id}`)}
                 disabled={!((displayLocation as any).id)}
               >
-                <div className="h-10 w-10 rounded-full bg-accent/50 flex items-center justify-center shrink-0">
-                  <MapPin className="h-5 w-5 text-accent-foreground" />
+                <div className="h-8 w-8 rounded-full bg-accent/50 flex items-center justify-center shrink-0">
+                  <MapPin className="h-4 w-4 text-accent-foreground" />
                 </div>
                 <div className="min-w-0">
-                  <p className="font-medium text-foreground">{displayLocation.name}</p>
+                  <p className="font-semibold text-sm text-foreground truncate">
+                    {displayLocation.name}
+                    {override && <span className="ml-1.5 text-[10px] font-semibold uppercase tracking-wide text-amber-600">Custom</span>}
+                  </p>
                   <p className="text-xs text-muted-foreground">{[displayLocation.address, displayLocation.city, displayLocation.state, displayLocation.zip].filter(Boolean).join(", ") || "No address on file"}</p>
                 </div>
               </button>
+              {(() => {
+                const loc: any = displayLocation;
+                const gate = loc?.gate_code;
+                const notes = loc?.notes || loc?.service_notes;
+                if (!gate && !notes) return null;
+                return (
+                  <div className="space-y-1.5">
+                    {gate && (
+                      <p className="text-xs">
+                        <span className="text-muted-foreground">Gate Code: </span>
+                        <span className="font-semibold text-amber-600">{gate}</span>
+                      </p>
+                    )}
+                    {notes && (
+                      <p className="text-xs whitespace-pre-wrap text-foreground">
+                        <span className="text-muted-foreground">Notes: </span>{notes}
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+            )}
+
             </CardContent>
           </Card>
         )}
 
+        
+
         {/* Details */}
-        <Card className="rounded-2xl">
-          <CardContent className="p-4 space-y-3">
-            <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">Details</h3>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1">
-                <p className="text-xs text-muted-foreground">Requested</p>
-                <div className="flex items-center gap-1.5">
-                  <Calendar className="h-3.5 w-3.5 text-muted-foreground" />
-                  <span className="text-sm font-medium">{format(parseLocalDate(request.requested_date), "MMM d, yyyy")}</span>
-                </div>
+        {!editing && (
+        <Card className="rounded-2xl md:order-6">
+          <CardContent className="p-3 space-y-2">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-sm">
+              <div className="flex items-center gap-1.5">
+                <Calendar className="h-3.5 w-3.5 text-muted-foreground" />
+                <span className="font-medium">{format(parseLocalDate(request.requested_date), "MMM d, yyyy")}</span>
               </div>
-
               {request.scheduled_date && (
-                <div className="space-y-1">
-                  <p className="text-xs text-muted-foreground">Scheduled</p>
-                  <div className="flex items-center gap-1.5">
-                    <Clock className="h-3.5 w-3.5 text-muted-foreground" />
-                    <span className="text-sm font-medium">
-                      {format(parseLocalDate(request.scheduled_date), "MMM d, yyyy")}
-                      {request.scheduled_time && ` at ${request.scheduled_time.slice(0, 5)}`}
-                    </span>
-                  </div>
+                <div className="flex items-center gap-1.5">
+                  <Clock className="h-3.5 w-3.5 text-muted-foreground" />
+                  <span className="font-medium">
+                    {format(parseLocalDate(request.scheduled_date), "MMM d, yyyy")}
+                    {request.scheduled_time && ` · ${request.scheduled_time.slice(0, 5)}`}
+                  </span>
                 </div>
               )}
+            </div>
 
-              {agents.length > 0 && (
-                <div className="space-y-1 col-span-2">
-                  <p className="text-xs text-muted-foreground">Assigned To</p>
+            {agents.length > 0 && (
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-muted-foreground">Assigned:</span>
+                {canEdit ? (
                   <Select value={request.assigned_to || "unassigned"} onValueChange={(v) => updateAssignedTo.mutate(v === "unassigned" ? "" : v)}>
-                    <SelectTrigger className="w-full h-9 text-sm">
+                    <SelectTrigger className="h-8 text-xs min-w-[140px]">
                       <SelectValue placeholder="Assign later" />
                     </SelectTrigger>
                     <SelectContent>
@@ -599,59 +715,82 @@ export default function RequestDetail() {
                       ))}
                     </SelectContent>
                   </Select>
-                </div>
-              )}
-            </div>
+                ) : (
+                  <span className="text-sm font-medium">
+                    {agents.find((a) => a.user_id === request.assigned_to)?.full_name || "Unassigned"}
+                  </span>
+                )}
+              </div>
+            )}
 
             {request.description && (
-              <div className="space-y-1 pt-2 border-t border-border">
-                <p className="text-xs text-muted-foreground">Description</p>
+              <div className="pt-2 border-t border-border">
                 <p className="text-sm text-foreground whitespace-pre-wrap">{request.description}</p>
               </div>
             )}
           </CardContent>
         </Card>
+        )}
 
-        {/* Mobile sticky bottom action bar */}
-        <div className="md:hidden fixed bottom-0 left-0 right-0 z-50 bg-card/95 backdrop-blur-sm border-t border-border px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] flex gap-2 items-stretch">
-          <Button
-            className="flex-1 h-11 gap-2 text-sm font-semibold"
-            onClick={() => navigate(`/quotes/new?customer=${request.customer_id}${request.property_id ? `&location=${request.property_id}` : ''}&requestId=${request.id}`)}
-          >
-            <FileText className="h-4 w-4" /> Convert to Quote
-          </Button>
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="outline" size="icon" className="h-11 w-11 shrink-0">
-                <MoreHorizontal className="h-4 w-4" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-52">
-              <DropdownMenuItem onClick={() => navigate(`/jobs/new?customer=${request.customer_id}${request.property_id ? `&location=${request.property_id}` : ''}&requestId=${request.id}`)}>
-                <Briefcase className="h-4 w-4 mr-2" /> Convert to Job
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={startEditing}>
-                <Edit2 className="h-4 w-4 mr-2" /> Edit Work Order
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onClick={handleArchive}>
-                <Archive className="h-4 w-4 mr-2" /> Archive
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              {(isAdmin || (user?.id === request.created_by && request.status !== "converted")) && (
-                <DropdownMenuItem onClick={handleDelete} className="text-destructive focus:text-destructive">
-                  <Trash2 className="h-4 w-4 mr-2" /> Delete
-                </DropdownMenuItem>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
+        {/* Status */}
+        <div className="md:order-5">
+          {!editing && (
+            <Select value={MANUAL_STATUS_KEYS.includes(request.status as any) ? request.status : ""} onValueChange={(v) => updateStatus.mutate(v)}>
+              <SelectTrigger
+                className={cn(
+                  "w-full font-semibold h-10 text-sm rounded-2xl",
+                  request.status === "assessment_complete" || request.status === "converted"
+                    ? "bg-emerald-100 border-emerald-500 text-emerald-900 hover:bg-emerald-200 focus:ring-emerald-500 dark:bg-emerald-500/20 dark:border-emerald-500/60 dark:text-emerald-200"
+                    : "bg-amber-100 border-amber-400 text-amber-900 hover:bg-amber-200 focus:ring-amber-400 dark:bg-amber-500/20 dark:border-amber-500/60 dark:text-amber-200"
+                )}
+              >
+                <SelectValue placeholder="Change status" />
+              </SelectTrigger>
+              <SelectContent>
+                {MANUAL_STATUS_KEYS.map((key) => (
+                  <SelectItem key={key} value={key}>{statusConfig[key]?.label || key}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+        </div>
+
+        {/* Photos */}
+        {!editing && (
+          <div className="md:order-4">
+            <RequestPhotos
+              requestId={request.id}
+              locationId={request.location_id || null}
+              location={displayLocation as any}
+            />
+          </div>
+        )}
+
+        {/* Type-specific fields */}
+        <div className="md:order-7">
+          {!editing && (
+            <WorkOrderCustomFields requestId={request.id} requestType={(request as any).request_type || null} />
+          )}
+        </div>
+
+        {/* Work Order Notes */}
+        <div className="md:order-8">
+          {!editing && (
+            <WorkOrderNotes requestId={id!} legacyNotes={(request as any).notes} />
+          )}
         </div>
 
 
         {/* Timestamps */}
-        <div className="text-xs text-muted-foreground text-center space-y-0.5 pt-2">
-          <p>Created {format(new Date(request.created_at), "MMM d, yyyy 'at' h:mm a")}</p>
-          <p>Updated {format(new Date(request.updated_at), "MMM d, yyyy 'at' h:mm a")}</p>
+        <div className="text-xs text-muted-foreground text-center space-y-0.5 pt-2 pb-6 md:order-9">
+          <p>
+            Created {format(new Date(request.created_at), "MMM d, yyyy 'at' h:mm a")}
+            {" · by "}<span className="text-foreground font-medium">{actorName(request.created_by)}</span>
+          </p>
+          <p>
+            Updated {format(new Date(request.updated_at), "MMM d, yyyy 'at' h:mm a")}
+            {" · by "}<span className="text-foreground font-medium">{actorName(request.updated_by)}</span>
+          </p>
         </div>
       </div>
     </div>
