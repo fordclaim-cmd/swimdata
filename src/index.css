@@ -1,4 +1,19 @@
-/* Font loaded via <link> in index.html with display=swap for non-blocking rendering */
+/*
+  Design tokens — Jobber "Atlantis" look & feel.
+
+  Source of truth: @jobber/design v0.111.0 official token package
+  (semantic.css / color.css / foundation.css). Values are copied verbatim as HSL.
+  The app keeps its shadcn-style CSS-variable contract (--background, --primary,
+  …) so every existing component re-skins without prop changes.
+
+  Key Atlantis mappings:
+    interactive (blue)    -> --primary          hsl(207 60% 34%)
+    text                  -> --foreground       hsl(198 35% 21%)  (dark blue-grey)
+    heading               -> headings           hsl(197 90% 12%)  (near-black navy)
+    surface--background   -> --background       taupe hsl(43 18% 92%)
+    border                -> --border           hsl(200 13% 87%)
+    success = same green; warning = yellow; critical = red
+*/
 
 @tailwind base;
 @tailwind components;
@@ -24,7 +39,7 @@ html, body {
   .transition-transform, .transition-all, .transition-colors {
     will-change: auto;
   }
-  
+
   /* Smoother scrolling containers on mobile */
   [class*="overflow-y-auto"],
   [class*="overflow-x-auto"] {
@@ -34,161 +49,179 @@ html, body {
 
 @layer base {
   :root {
-    /* Light airy base with a very subtle navy wash (applied on <body>) */
-    --background: 210 40% 98%;
-    --foreground: 212 45% 9%;
+    /* ===== Jobber Atlantis semantic colors ===== */
 
+    /* Jobber web: white main canvas; taupe reserved for sidebar + mobile */
+    --background: 0 0% 100%;
+    /* Body text: Atlantis `text` — dark blue-grey */
+    --foreground: 198 35% 21%;
+
+    /* Surfaces are pure white cards on the taupe canvas */
     --card: 0 0% 100%;
-    --card-foreground: 212 45% 9%;
+    --card-foreground: 198 35% 21%;
 
     --popover: 0 0% 100%;
-    --popover-foreground: 212 45% 9%;
+    --popover-foreground: 198 35% 21%;
 
-    /* Brand navy #002d5e */
-    --primary: 212 100% 18%;
+    /* Brand blue (interactive) */
+    --primary: 207 60% 34%;
     --primary-foreground: 0 0% 100%;
 
-    --secondary: 210 40% 94%;
-    --secondary-foreground: 212 100% 18%;
+    --secondary: 40 9% 85%;            /* taupe-300 */
+    --secondary-foreground: 197 90% 12%;
 
-    --muted: 210 30% 94%;
-    --muted-foreground: 215 16% 42%;
+    --muted: 40 9% 85%;
+    --muted-foreground: 197 21% 36%;   /* Atlantis text--secondary */
 
-    /* Aqua accent for active states / focus / highlights */
-    --accent: 188 92% 42%;
-    --accent-foreground: 0 0% 100%;
+    /* Focus/selection tint: blue lightest */
+    --accent: 207 30% 94%;
+    --accent-foreground: 207 64% 18%;
 
-    --destructive: 0 72% 51%;
+    --destructive: 6 64% 51%;          /* Atlantis red */
     --destructive-foreground: 0 0% 100%;
 
-    --border: 212 25% 88%;
-    --input: 212 25% 88%;
-    --ring: 188 92% 42%;
+    --border: 200 13% 87%;             /* Atlantis border */
+    --input: 200 13% 87%;
+    --ring: 207 60% 34%;
 
-    /* Radius scale — buttons 0.75rem, cards 1rem+ via rounded-xl/2xl */
-    --radius: 1rem;
-    --radius-button: 0.75rem;
+    /* Radius scale — Atlantis: base 8px, large 16px */
+    --radius: 0.5rem;                  /* 8px — buttons, inputs */
+    --radius-button: 0.5rem;
 
-    --success: 152 58% 40%;
+    /* ===== Status semantics (success stays GREEN — it means paid/complete) ===== */
+    --success: 107 58% 33%;
     --success-foreground: 0 0% 100%;
+    --success-surface: 109 28% 92%;    /* green--lightest */
+    --success-on-surface: 107 64% 16%; /* green--dark */
 
-    --warning: 42 88% 58%;
-    --warning-foreground: 215 45% 9%;
+    --warning: 51 64% 49%;
+    --warning-foreground: 51 64% 24%;  /* yellow--dark */
+    --warning-surface: 52 64% 89%;
+    --warning-on-surface: 51 64% 24%;
 
-    --info: 200 88% 45%;
+    --critical: 6 64% 51%;
+    --critical-surface: 7 63% 95%;
+    --critical-on-surface: 6 100% 24%;
+
+    --info: 207 79% 57%;               /* lightBlue */
     --info-foreground: 0 0% 100%;
+    --info-surface: 207 87% 94%;
+    --info-on-surface: 207 61% 34%;    /* navy */
 
-    --gold: 42 88% 58%;
-    --gold-foreground: 215 45% 9%;
-    --gold-light: 43 80% 93%;
+    /* Kept for legacy references (gold/aqua) mapped into Atlantis hues so no
+       page breaks visually while we sweep hardcoded classes. */
+    --gold: 51 64% 49%;
+    --gold-foreground: 51 64% 24%;
+    --gold-light: 52 64% 89%;
 
-    /* Miami aqua — pool-water glow */
-    --aqua: 168 75% 42%;
-    --aqua-foreground: 215 45% 9%;
-    --aqua-light: 168 70% 92%;
+    --aqua: 190 80% 42%;
+    --aqua-foreground: 0 0% 100%;
+    --aqua-light: 190 63% 92%;
 
-    --pool-gradient: linear-gradient(135deg, hsl(212, 100%, 14%) 0%, hsl(205, 85%, 24%) 55%, hsl(188, 92%, 42%) 100%);
-    --pool-gradient-dark: linear-gradient(135deg, hsl(215, 80%, 8%) 0%, hsl(212, 100%, 16%) 60%, hsl(205, 85%, 22%) 100%);
-    --pool-gradient-subtle: linear-gradient(135deg, hsl(212, 100%, 18% / 0.06), hsl(188, 92%, 42% / 0.06));
-    --pool-gradient-gold: linear-gradient(135deg, hsl(42, 88%, 58%) 0%, hsl(38, 92%, 62%) 100%);
-    --pool-gradient-aqua: linear-gradient(135deg, hsl(188, 92%, 42%) 0%, hsl(198, 90%, 52%) 100%);
-    --pool-gradient-sunset: linear-gradient(135deg, hsl(212, 100%, 18%) 0%, hsl(188, 92%, 42%) 50%, hsl(42, 88%, 58%) 100%);
+    /* Atlantis flat fills replace gradients (same utility names).
+       Jobber surfaces are solid — dark navy chrome or brand green accents. */
+    --pool-gradient: hsl(197, 90%, 12%);
+    --pool-gradient-dark: hsl(198, 96%, 9%);
+    --pool-gradient-subtle: hsl(207, 30%, 94%);
+        --pool-gradient-gold: hsl(207, 60%, 34%);
+    --pool-gradient-aqua: hsl(207, 60%, 34%);
+    --pool-gradient-sunset: hsl(207, 70%, 26%);
 
-    /* App-wide subtle navy-tinted background wash (used on <body>) */
-    --app-bg-wash:
-      radial-gradient(1200px 700px at 90% -10%, hsl(188 92% 42% / 0.06), transparent 60%),
-      radial-gradient(900px 600px at -10% 10%, hsl(212 100% 18% / 0.05), transparent 60%);
+    /* Flat white app canvas — Atlantis has no ambient washes */
+    --app-bg-wash: none;
 
-    --card-shadow: 0 1px 3px 0 hsl(211 40% 30% / 0.06), 0 1px 2px -1px hsl(211 40% 30% / 0.06);
-    --card-shadow-hover: 0 10px 28px -8px hsl(211 60% 25% / 0.15), 0 4px 10px -3px hsl(168 60% 35% / 0.08);
-    --card-shadow-lg: 0 18px 48px -10px hsl(211 60% 20% / 0.18), 0 6px 14px -4px hsl(168 50% 30% / 0.1);
-    --shadow-glow: 0 0 32px -8px hsl(168 75% 50% / 0.35);
+    /* ===== Atlantis shadows (foundation.css, verbatim) ===== */
+    --card-shadow: 0px 1px 2px rgba(0, 0, 0, 0.25), 0px 0px 2px rgba(0, 0, 0, 0.1);                       /* shadow-low */
+    --card-shadow-hover: 0px 1px 4px 0px rgba(0, 0, 0, 0.1), 0px 4px 12px 0px rgba(0, 0, 0, 0.05);        /* shadow-base */
+    --card-shadow-lg: 0px 16px 16px 0px rgba(0, 0, 0, 0.075), 0px 0px 8px 0px rgba(0, 0, 0, 0.05);        /* shadow-high */
+    --shadow-glow: 0px 1px 4px 0px rgba(0, 0, 0, 0.1), 0px 4px 12px 0px rgba(0, 0, 0, 0.05);
 
-    /* Liquid glass surface tokens */
+    /* Liquid glass surfaces flatten to solid Atlantis surfaces */
     --glass-bg: 0 0% 100%;
-    --glass-border: 212 30% 100%;
+    --glass-border: 200 13% 87%;
     --glass-highlight: 0 0% 100%;
-    --glass-shadow: 0 8px 32px -8px hsl(212 60% 20% / 0.14), 0 2px 8px -2px hsl(212 40% 20% / 0.06);
-    --glass-blur-sm: 10px;
-    --glass-blur-md: 18px;
-    --glass-blur-lg: 28px;
+    --glass-shadow: 0px 1px 4px 0px rgba(0, 0, 0, 0.1), 0px 4px 12px 0px rgba(0, 0, 0, 0.05);
+    --glass-blur-sm: 0px;
+    --glass-blur-md: 0px;
+    --glass-blur-lg: 0px;
 
-    /* Navy-tinted scrim for dialog/sheet overlays */
-    --scrim-navy: hsl(212 60% 12% / 0.55);
+    /* Neutral scrim for dialog/sheet overlays — Atlantis overlay */
+    --scrim-navy: rgba(0, 0, 0, 0.32);
 
-    /* Ambient elevation (soft, diffuse) */
-    --elevation-1: 0 1px 2px -1px hsl(211 40% 30% / 0.06), 0 4px 12px -4px hsl(211 40% 30% / 0.08);
-    --elevation-2: 0 4px 10px -4px hsl(211 50% 28% / 0.1), 0 14px 36px -10px hsl(168 55% 32% / 0.12);
-    --elevation-3: 0 10px 24px -8px hsl(211 55% 22% / 0.16), 0 30px 70px -20px hsl(168 50% 28% / 0.18);
+    /* Elevation aliases map to Atlantis shadows */
+    --elevation-1: 0px 1px 2px rgba(0, 0, 0, 0.25), 0px 0px 2px rgba(0, 0, 0, 0.1);
+    --elevation-2: 0px 1px 4px 0px rgba(0, 0, 0, 0.1), 0px 4px 12px 0px rgba(0, 0, 0, 0.05);
+    --elevation-3: 0px 16px 16px 0px rgba(0, 0, 0, 0.075), 0px 0px 8px 0px rgba(0, 0, 0, 0.05);
 
-    /* Motion tokens */
+    /* Motion tokens — Atlantis: quick in (150ms), ease out */
     --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
     --ease-out-soft: cubic-bezier(0.25, 0.46, 0.45, 0.94);
     --duration-fast: 150ms;
     --duration-normal: 250ms;
     --duration-slow: 350ms;
 
-    --sidebar-background: 215 60% 10%;
-    --sidebar-foreground: 200 25% 92%;
-    --sidebar-primary: 168 75% 48%;
-    --sidebar-primary-foreground: 215 45% 9%;
-    --sidebar-accent: 215 50% 16%;
-    --sidebar-accent-foreground: 200 25% 92%;
-    --sidebar-border: 215 45% 18%;
-    --sidebar-ring: 168 75% 48%;
+    /* Sidebar carries the Jobber taupe canvas on desktop */
+    --sidebar-background: 43 18% 92%;
+    --sidebar-foreground: 198 35% 21%;
+    --sidebar-primary: 207 60% 34%;
+    --sidebar-primary-foreground: 0 0% 100%;
+    --sidebar-accent: 0 0% 100%;
+    --sidebar-accent-foreground: 207 64% 18%;
+    --sidebar-border: 200 13% 87%;
+    --sidebar-ring: 207 60% 34%;
 
     --app-viewport-height: 100dvh;
     --keyboard-inset-height: 0px;
   }
 
   .dark {
-    --background: 215 50% 5%;
-    --foreground: 200 25% 95%;
+    --background: 30 4% 11%;
+    --foreground: 195 12% 94%;
 
-    --card: 215 45% 9%;
-    --card-foreground: 200 25% 95%;
+    --card: 30 3% 15%;
+    --card-foreground: 195 12% 94%;
 
-    --popover: 215 45% 9%;
-    --popover-foreground: 200 25% 95%;
+    --popover: 30 3% 15%;
+    --popover-foreground: 195 12% 94%;
 
-    --primary: 168 75% 48%;
-    --primary-foreground: 215 45% 9%;
+    --primary: 207 40% 55%;
+    --primary-foreground: 197 90% 12%;
 
-    --secondary: 215 40% 14%;
-    --secondary-foreground: 168 50% 75%;
+    --secondary: 40 3% 23%;
+    --secondary-foreground: 195 12% 94%;
 
-    --muted: 215 40% 14%;
-    --muted-foreground: 200 18% 62%;
+    --muted: 40 3% 23%;
+    --muted-foreground: 196 12% 70%;
 
-    --accent: 42 88% 60%;
-    --accent-foreground: 215 45% 9%;
+    --accent: 207 50% 16%;
+    --accent-foreground: 207 60% 92%;
 
-    --destructive: 0 62.8% 30.6%;
+    --destructive: 6 64% 51%;
     --destructive-foreground: 216 40% 98%;
 
-    --border: 215 40% 16%;
-    --input: 215 40% 16%;
-    --ring: 168 75% 48%;
+    --border: 40 3% 23%;
+    --input: 40 3% 23%;
+    --ring: 207 40% 55%;
 
-    --gold: 42 88% 60%;
-    --gold-foreground: 215 45% 9%;
-    --gold-light: 43 50% 18%;
+    --gold: 51 64% 49%;
+    --gold-foreground: 51 64% 24%;
+    --gold-light: 51 64% 16%;
 
-    --aqua: 168 75% 48%;
-    --aqua-foreground: 215 45% 9%;
-    --aqua-light: 168 50% 18%;
+    --aqua: 190 80% 42%;
+    --aqua-foreground: 0 0% 100%;
+    --aqua-light: 190 75% 17%;
 
-    --sidebar-background: 215 55% 4%;
-    --sidebar-foreground: 200 25% 95%;
-    --sidebar-primary: 168 75% 48%;
-    --sidebar-primary-foreground: 215 45% 9%;
-    --sidebar-accent: 215 45% 12%;
-    --sidebar-accent-foreground: 168 50% 75%;
-    --sidebar-border: 215 40% 14%;
-    --sidebar-ring: 168 75% 48%;
+    --sidebar-background: 30 4% 11%;
+    --sidebar-foreground: 195 12% 94%;
+    --sidebar-primary: 207 40% 55%;
+    --sidebar-primary-foreground: 197 90% 12%;
+    --sidebar-accent: 40 3% 23%;
+    --sidebar-accent-foreground: 195 12% 94%;
+    --sidebar-border: 40 3% 23%;
+    --sidebar-ring: 207 40% 55%;
 
-    --glass-bg: 215 45% 9%;
-    --glass-border: 200 30% 60%;
+    --glass-bg: 30 3% 15%;
+    --glass-border: 196 12% 70%;
     --glass-highlight: 0 0% 100%;
 
     --elevation-1: 0 1px 2px -1px hsl(0 0% 0% / 0.4), 0 4px 12px -4px hsl(0 0% 0% / 0.35);
@@ -204,7 +237,7 @@ html, body {
 
   body {
     @apply bg-background text-foreground font-sans antialiased;
-    font-family: 'DM Sans', 'Plus Jakarta Sans', system-ui, sans-serif;
+    font-family: 'Inter', 'Helvetica Neue', Arial, system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     background-image: var(--app-bg-wash);
@@ -215,9 +248,13 @@ html, body {
     overscroll-behavior: none;
   }
 
+  /* Atlantis headings: Poppins display family, near-black navy ink,
+     normal tracking (Jobber does not use tight letter-spacing). */
   h1, h2, h3, h4, h5, h6 {
-    font-family: 'Space Grotesk', 'DM Sans', system-ui, sans-serif;
-    letter-spacing: -0.015em;
+    font-family: 'Poppins', 'Inter', system-ui, sans-serif;
+    font-weight: 700;
+    letter-spacing: normal;
+    color: hsl(197 90% 12%);
   }
 
   /* Inputs always selectable */
@@ -239,62 +276,50 @@ html, body {
 }
 
 @layer utilities {
-  /* Liquid glass panel — for cards, floating surfaces (primary chrome). */
+  /* Solid panel (was liquid glass) — Atlantis surfaces are opaque */
   .glass-panel {
-    background: hsl(var(--glass-bg) / 0.72);
-    backdrop-filter: blur(var(--glass-blur-md)) saturate(160%);
-    -webkit-backdrop-filter: blur(var(--glass-blur-md)) saturate(160%);
-    border: 1px solid hsl(var(--glass-border) / 0.6);
-    box-shadow: inset 0 1px 0 0 hsl(var(--glass-highlight) / 0.35), var(--glass-shadow);
+    background: hsl(var(--glass-bg));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid hsl(var(--border));
+    box-shadow: var(--card-shadow);
   }
 
-  /* Deep-navy glass — for top chrome / mobile header / active nav rails. */
+  /* Dark-navy chrome (was deep-navy glass) — Atlantis surface--reverse */
   .glass-nav {
-    background: linear-gradient(180deg, hsl(212 100% 14% / 0.88), hsl(212 100% 18% / 0.82));
-    backdrop-filter: blur(var(--glass-blur-md)) saturate(160%);
-    -webkit-backdrop-filter: blur(var(--glass-blur-md)) saturate(160%);
-    border-color: hsl(0 0% 100% / 0.08);
-    color: hsl(var(--primary-foreground));
+    background: linear-gradient(180deg, hsl(197, 90%, 12%), hsl(198, 35%, 21%));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border-color: hsl(200 13% 87%);
+    color: #ffffff;
   }
 
-  .pool-gradient {
-    background: var(--pool-gradient);
-  }
+  .pool-gradient { background: var(--pool-gradient); }
 
-  .pool-gradient-dark {
-    background: var(--pool-gradient-dark);
-  }
+  .pool-gradient-dark { background: var(--pool-gradient-dark); }
 
-  .pool-gradient-subtle {
-    background: var(--pool-gradient-subtle);
-  }
+  .pool-gradient-subtle { background: var(--pool-gradient-subtle); }
 
-  .pool-gradient-gold {
-    background: var(--pool-gradient-gold);
-  }
+  .pool-gradient-gold { background: var(--pool-gradient-gold); }
 
-  .pool-gradient-aqua {
-    background: var(--pool-gradient-aqua);
-  }
+  .pool-gradient-aqua { background: var(--pool-gradient-aqua); }
 
-  .pool-gradient-sunset {
-    background: var(--pool-gradient-sunset);
-  }
+  .pool-gradient-sunset { background: var(--pool-gradient-sunset); }
 
   .glass-card {
-    background: linear-gradient(135deg, hsl(var(--card) / 0.85), hsl(var(--card) / 0.7));
-    backdrop-filter: blur(12px) saturate(140%);
-    -webkit-backdrop-filter: blur(12px) saturate(140%);
-    border: 1px solid hsl(var(--border) / 0.6);
-    box-shadow: inset 0 1px 0 0 hsl(var(--glass-highlight) / 0.3), var(--elevation-1);
+    background: hsl(var(--card));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid hsl(var(--border));
+    box-shadow: var(--card-shadow);
   }
 
   .glass {
-    background: hsl(var(--glass-bg) / 0.65);
-    backdrop-filter: blur(16px) saturate(160%);
-    -webkit-backdrop-filter: blur(16px) saturate(160%);
-    border: 1px solid hsl(var(--glass-border) / 0.5);
-    box-shadow: inset 0 1px 0 0 hsl(var(--glass-highlight) / 0.35), var(--elevation-1);
+    background: hsl(var(--glass-bg));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid hsl(var(--border));
+    box-shadow: var(--card-shadow);
   }
 
   .dark .glass {
@@ -303,11 +328,11 @@ html, body {
   }
 
   .glass-heavy {
-    background: hsl(var(--glass-bg) / 0.75);
-    backdrop-filter: blur(24px) saturate(180%);
-    -webkit-backdrop-filter: blur(24px) saturate(180%);
-    border: 1px solid hsl(var(--glass-border) / 0.5);
-    box-shadow: inset 0 1px 0 0 hsl(var(--glass-highlight) / 0.4), var(--elevation-3);
+    background: hsl(var(--glass-bg));
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1px solid hsl(var(--border));
+    box-shadow: var(--card-shadow-lg);
   }
 
   .dark .glass-heavy {
@@ -316,9 +341,9 @@ html, body {
   }
 
   .glass-subtle {
-    background: hsl(var(--glass-bg) / 0.7);
-    border: 1px solid hsl(var(--glass-border) / 0.4);
-    box-shadow: inset 0 1px 0 0 hsl(var(--glass-highlight) / 0.3), var(--elevation-1);
+    background: hsl(var(--glass-bg));
+    border: 1px solid hsl(var(--border));
+    box-shadow: var(--card-shadow);
   }
 
   .dark .glass-subtle {
@@ -328,22 +353,6 @@ html, body {
 
   .shadow-glow {
     box-shadow: var(--shadow-glow);
-  }
-
-  @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-    .glass,
-    .glass-heavy,
-    .glass-card,
-    .glass-panel,
-    .glass-nav {
-      background: hsl(var(--card) / 0.97);
-      backdrop-filter: none;
-      -webkit-backdrop-filter: none;
-    }
-    .glass-nav {
-      background: hsl(var(--primary));
-      color: hsl(var(--primary-foreground));
-    }
   }
 
   .text-gradient-aqua {
@@ -403,9 +412,9 @@ html, body {
     }
   }
 
-  /* Bolder Lucide icons globally */
+  /* Lucide icons back to standard stroke (Atlantis uses lighter line icons) */
   .lucide {
-    stroke-width: 2.5 !important;
+    stroke-width: 2 !important;
   }
 }
 /* Hide scrollbar but keep scrollability */
@@ -423,7 +432,7 @@ html, body {
   }
 }
 
-/* Print: strip all glass/blur/shadows so document renders stay solid & crisp. */
+/* Print: strip shadows/borders so document renders stay solid & crisp. */
 @media print {
   .glass,
   .glass-heavy,

@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { aiChat, aiConfig } from "../_shared/ai.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -99,9 +100,9 @@ serve(async (req) => {
 
     let insights: string | null = null;
     if (withInsights) {
-      const lovableKey = Deno.env.get("LOVABLE_API_KEY");
-      if (!lovableKey) {
-        insights = "AI insights unavailable: LOVABLE_API_KEY not configured.";
+      const aiCfg = aiConfig();
+      if (!aiCfg) {
+        insights = "AI insights unavailable: AI_API_KEY not configured.";
       } else {
         const sampleTexts = m.filter(x => x.direction === "incoming").slice(0, 100)
           .map(x => `- ${(x.body || "").slice(0, 200)}`).join("\n");
@@ -125,11 +126,7 @@ Provide a concise insights report in markdown with:
 
 Under 400 words. Be specific and actionable.`;
         try {
-          const aiRes = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "Lovable-API-Key": lovableKey },
-            body: JSON.stringify({ model: "google/gemini-2.5-flash", messages: [{ role: "user", content: prompt }] }),
-          });
+          const aiRes = await aiChat({ model: "google/gemini-2.5-flash", messages: [{ role: "user", content: prompt }] });
           if (aiRes.status === 429) insights = "AI rate limit reached. Try again shortly.";
           else if (aiRes.status === 402) insights = "AI credits exhausted. Add credits in workspace settings.";
           else if (!aiRes.ok) insights = `AI error: ${aiRes.status}`;

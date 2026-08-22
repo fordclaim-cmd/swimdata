@@ -17,22 +17,40 @@ import MobileHeader from "@/components/MobileHeader";
 import DeleteConfirmDialog from "@/components/DeleteConfirmDialog";
 import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
-import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { format } from "date-fns";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
+import { parseDateOnly } from "@/lib/date-only";
+import { invalidateWorkOrderRelated } from "@/lib/query-keys";
+import { formatPhoneNumber } from "@/components/PhoneInput";
+
+// Display helper: only pretty-print values that are actually a single US
+// number. Junk values (two numbers pasted together, international, etc.) are
+// shown as stored instead of being mangled into a wrong-looking number.
+const displayPhone = (raw?: string | null) => {
+  if (!raw) return "";
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length === 10 || (digits.length === 11 && digits.startsWith("1"))) {
+    return formatPhoneNumber(raw);
+  }
+  return raw;
+};
 
 const requestTypeConfig: Record<string, { label: string; color: string; dot: string }> = {
   "Service Call": { label: "Service Call", color: STATUS_BADGE.info, dot: STATUS_DOT.info },
-  "Pool Inspection": { label: "Pool Inspection", color: STATUS_BADGE.success, dot: STATUS_DOT.success },
+  "New Client Pool Inspection": { label: "New Client Pool Inspection", color: STATUS_BADGE.success, dot: STATUS_DOT.success },
+  "Paid Pool Inspection": { label: "Paid Pool Inspection", color: STATUS_BADGE.success, dot: STATUS_DOT.success },
+  "Plaster and Tile Inspection": { label: "Plaster and Tile Inspection", color: STATUS_BADGE.purple, dot: STATUS_DOT.purple },
   "Repair": { label: "Repair", color: STATUS_BADGE.warning, dot: STATUS_DOT.warning },
   "Pool Startup": { label: "Pool Startup", color: STATUS_BADGE.purple, dot: STATUS_DOT.purple },
   "Filter Clean": { label: "Filter Clean", color: STATUS_BADGE.cyan, dot: STATUS_DOT.cyan },
 };
 
 const statusConfig: Record<string, { label: string; color: string; dot: string }> = {
-  new: { label: "New", color: STATUS_BADGE.info, dot: STATUS_DOT.info },
+  new: { label: "Please Select", color: STATUS_BADGE.info, dot: STATUS_DOT.info },
   assessment_complete: { label: "Assessment complete", color: STATUS_BADGE.success, dot: STATUS_DOT.success },
   overdue: { label: "Overdue", color: STATUS_BADGE.destructive, dot: STATUS_DOT.destructive },
+  today: { label: "Today", color: STATUS_BADGE.warning, dot: STATUS_DOT.warning },
+  upcoming: { label: "Upcoming", color: STATUS_BADGE.info, dot: STATUS_DOT.info },
   unscheduled: { label: "Unscheduled", color: STATUS_BADGE.warning, dot: STATUS_DOT.warning },
   converted: { label: "Converted", color: STATUS_BADGE.primary, dot: STATUS_DOT.primary },
   archived: { label: "Archived", color: STATUS_BADGE.neutral, dot: STATUS_DOT.neutral },
@@ -56,18 +74,12 @@ export default function Requests() {
   const [sortKey, setSortKey] = useState<SortKey>("scheduled");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
 
-  const {
-    data: requests = [],
-    isLoading,
-    isError: requestsFailed,
-    error: requestsError,
-    refetch: refetchRequests,
-  } = useQuery({
+  const { data: requests = [], isLoading } = useQuery({
     queryKey: ["requests"],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("requests")
-        .select("*, customers(name, email, phone), locations(name, address, city, state, zip)")
+        .select("*, customers(name, email, phone, address, city, state, zip), locations(name, address, city, state, zip)")
         .order("created_at", { ascending: false })
         .limit(500);
       if (error) throw error;
@@ -75,15 +87,44 @@ export default function Requests() {
     },
   });
 
+  const { data: profiles = [] } = useQuery({
+    queryKey: ["profiles", "map"],
+    queryFn: async () => {
+      const { data, error } = await supabase.from("profiles").select("user_id, full_name");
+      if (error) throw error;
+      return data as any[];
+    },
+  });
+
+  const profileMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of profiles) {
+      if (p.user_id) map.set(p.user_id, p.full_name || "—");
+    }
+    return map;
+  }, [profiles]);
+
+
+
   // Compute an effective status client-side because the stored data only ever
   // holds "new" / "archived" — mirrors the Invoices page pattern.
   const withEffective = useMemo(() => {
-    const now = Date.now();
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const todayMs = startOfToday.getTime();
     return requests.map((r) => {
       let eff = r.status as string;
       if (r.status === "new") {
-        if (!r.scheduled_date) eff = "unscheduled";
-        else if (new Date(r.scheduled_date).getTime() < now) eff = "overdue";
+        if (!r.scheduled_date) {
+          eff = "unscheduled";
+        } else {
+          const d = parseDateOnly(r.scheduled_date);
+          d.setHours(0, 0, 0, 0);
+          // Overdue only once the scheduled day has fully passed.
+          if (d.getTime() < todayMs) eff = "overdue";
+          else if (d.getTime() === todayMs) eff = "today";
+          else eff = "upcoming";
+        }
       }
       return { ...r, _effectiveStatus: eff };
     });
@@ -94,22 +135,29 @@ export default function Requests() {
     const newCount = withEffective.filter((r) => r._effectiveStatus === "new").length;
     const assessmentCount = withEffective.filter((r) => r._effectiveStatus === "assessment_complete").length;
     const overdueCount = withEffective.filter((r) => r._effectiveStatus === "overdue").length;
+    const todayCount = withEffective.filter((r) => r._effectiveStatus === "today").length;
+    const upcomingCount = withEffective.filter((r) => r._effectiveStatus === "upcoming").length;
     const unscheduledCount = withEffective.filter((r) => r._effectiveStatus === "unscheduled").length;
     const convertedCount = withEffective.filter((r) => r._effectiveStatus === "converted").length;
     const past30 = requests.filter((r) => {
-      const d = new Date(r.requested_date);
+      if (!r.requested_date) return false;
+      const d = parseDateOnly(r.requested_date);
+      if (Number.isNaN(d.getTime())) return false;
       return d >= new Date(Date.now() - 30 * 86400000);
     });
     const conversionRate = past30.length > 0
       ? Math.round((past30.filter((r) => r.status === "converted").length / past30.length) * 100)
       : 0;
-    return { newCount, assessmentCount, overdueCount, unscheduledCount, convertedCount, past30Count: past30.length, conversionRate };
+    return { newCount, assessmentCount, overdueCount, todayCount, upcomingCount, unscheduledCount, convertedCount, past30Count: past30.length, conversionRate };
   }, [requests, withEffective]);
 
   // Filter & sort
   const filtered = useMemo(() => {
     let list = withEffective;
     if (statusFilter !== "all") list = list.filter((r) => r._effectiveStatus === statusFilter);
+    // "All" means all *active* work orders — archived ones stay out of the
+    // working list and are only reachable via Status → Archived.
+    else list = list.filter((r) => r._effectiveStatus !== "archived");
     if (typeFilter !== "all") list = list.filter((r) => r.request_type === typeFilter);
     if (search.trim()) {
       const q = search.toLowerCase();
@@ -127,7 +175,7 @@ export default function Requests() {
         case "client": cmp = (a.customers?.name || "").localeCompare(b.customers?.name || ""); break;
         case "title": cmp = (a.title || "").localeCompare(b.title || ""); break;
         case "type": cmp = (a.request_type || "").localeCompare(b.request_type || ""); break;
-        case "scheduled": cmp = (a.scheduled_date ? new Date(a.scheduled_date).getTime() : 0) - (b.scheduled_date ? new Date(b.scheduled_date).getTime() : 0); break;
+        case "scheduled": cmp = (a.scheduled_date ? parseDateOnly(a.scheduled_date).getTime() : 0) - (b.scheduled_date ? parseDateOnly(b.scheduled_date).getTime() : 0); break;
         case "status": cmp = (a._effectiveStatus || "").localeCompare(b._effectiveStatus || ""); break;
       }
       return sortDir === "desc" ? -cmp : cmp;
@@ -135,9 +183,6 @@ export default function Requests() {
   }, [withEffective, statusFilter, typeFilter, search, sortKey, sortDir]);
 
   const { visibleItems: visibleRequests, hasMore: requestsHasMore, sentinelRef: requestsSentinel } = useInfiniteScroll(filtered);
-
-  // Distinguishes "your filters hid everything" from "nothing has come in yet".
-  const hasRequestFilters = search.trim() !== "" || statusFilter !== "all" || typeFilter !== "all";
 
   const allVisibleSelected =
     visibleRequests.length > 0 && visibleRequests.every((r: any) => selectedIds.has(r.id));
@@ -159,7 +204,7 @@ export default function Requests() {
       .update({ status: "archived" })
       .in("id", ids);
     setBulkArchiving(false);
-    queryClient.invalidateQueries({ queryKey: ["requests"] });
+    invalidateWorkOrderRelated(queryClient);
     if (error) {
       toast.error("Failed to archive work orders", { description: error.message });
       return;
@@ -183,7 +228,7 @@ export default function Requests() {
       .update({ status: "new" })
       .in("id", ids);
     setBulkArchiving(false);
-    queryClient.invalidateQueries({ queryKey: ["requests"] });
+    invalidateWorkOrderRelated(queryClient);
     if (error) {
       toast.error("Failed to activate work orders", { description: error.message });
       return;
@@ -196,7 +241,7 @@ export default function Requests() {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
     const { error } = await supabase.from("requests").delete().in("id", ids);
-    queryClient.invalidateQueries({ queryKey: ["requests"] });
+    invalidateWorkOrderRelated(queryClient);
     if (error) {
       toast.error("Failed to delete work orders", { description: error.message });
       return;
@@ -221,18 +266,31 @@ export default function Requests() {
     return parts.join(", ");
   };
 
+  /**
+   * Address hierarchy for a work order:
+   * manual override → linked property → the customer/lead's own address.
+   */
+  const resolveProperty = (req: any) => {
+    const ov = req?.location_override;
+    if (ov && (ov.address || ov.name)) return ov;
+    if (req?.locations) return req.locations;
+    const c = req?.customers;
+    if (c?.address) return { address: c.address, city: c.city, state: c.state, zip: c.zip };
+    return null;
+  };
+
   return (
     <div className="min-h-screen bg-background pb-20">
       <MobileHeader title="Work Orders" />
 
-      <div className="p-4 md:p-6 space-y-6 max-w-[1400px] mx-auto">
+      <div className="p-4 md:p-6 space-y-6 w-full">
         {/* Header */}
         <PageHeader
           title="Work Orders"
           subtitle="Incoming requests and quote-to-job pipeline"
           className="hidden md:flex mb-0"
           actions={<>
-          <Button onClick={() => navigate("/requests/new")} className="gap-2 pool-gradient-gold text-gold-foreground font-bold shadow-md hover:opacity-90 transition-opacity">
+          <Button onClick={() => navigate("/requests/new")} className="gap-2">
             <Plus className="h-4 w-4" /> New Work Order
           </Button>
           <DropdownMenu>
@@ -242,7 +300,23 @@ export default function Requests() {
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem onClick={() => {
+              <DropdownMenuItem onClick={async () => {
+                const ids = filtered.map((r) => r.id);
+                let commentsByRequest = new Map<string, string>();
+                if (ids.length) {
+                  const { data: comments } = await supabase
+                    .from("request_comments")
+                    .select("request_id, body, created_at, user_id")
+                    .in("request_id", ids)
+                    .order("created_at", { ascending: true });
+                  for (const c of comments || []) {
+                    const author = profileMap.get((c as any).user_id) || "Unknown";
+                    const when = (c as any).created_at ? format(new Date((c as any).created_at), "yyyy-MM-dd HH:mm") : "";
+                    const line = `[${when}] ${author}: ${(c as any).body || ""}`;
+                    const prev = commentsByRequest.get((c as any).request_id);
+                    commentsByRequest.set((c as any).request_id, prev ? `${prev}\n${line}` : line);
+                  }
+                }
                 const rows = filtered.map((r) => ({
                   customer: r.customers?.name || "",
                   title: r.title || "",
@@ -250,11 +324,26 @@ export default function Requests() {
                   status: r._effectiveStatus || r.status || "",
                   requested_date: r.requested_date || "",
                   scheduled_date: r.scheduled_date || "",
-                  property: formatProperty(r.locations),
-                  phone: r.customers?.phone || "",
+                  scheduled_time: r.scheduled_time || "",
+                  assigned_tech: profileMap.get(r.assigned_to) || "",
+                  property: formatProperty(resolveProperty(r)),
+                  phone: displayPhone(r.customers?.phone),
                   email: r.customers?.email || "",
+                  description: r.description || "",
+                  original_note: r.notes || "",
+                  notes: commentsByRequest.get(r.id) || "",
+                  notes_count: commentsByRequest.has(r.id) ? commentsByRequest.get(r.id)!.split("\n").length : 0,
+                  created_at: r.created_at ? format(new Date(r.created_at), "yyyy-MM-dd HH:mm") : "",
+                  updated_at: r.updated_at ? format(new Date(r.updated_at), "yyyy-MM-dd HH:mm") : "",
+                  created_by: profileMap.get(r.created_by) || "",
+                  request_id: r.id,
                 }));
-                const headers = Object.keys(rows[0] || { customer: "", title: "", type: "", status: "", requested_date: "", scheduled_date: "", property: "", phone: "", email: "" });
+                if (!rows.length) {
+                  toast.error("No work orders to export");
+                  return;
+                }
+                const headers = Object.keys(rows[0]);
+
                 const escape = (v: any) => {
                   const s = String(v ?? "");
                   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
@@ -267,6 +356,7 @@ export default function Requests() {
                 a.download = `work-orders-${format(new Date(), "yyyy-MM-dd")}.csv`;
                 a.click();
                 URL.revokeObjectURL(url);
+                toast.success(`Exported ${rows.length} work orders`);
               }}>
                 Export work orders
               </DropdownMenuItem>
@@ -281,16 +371,20 @@ export default function Requests() {
           <h3 className="text-sm font-bold text-card-foreground mb-1">Overview</h3>
           <div className="space-y-1 text-sm">
             <div className="flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-blue-500" />
-              New ({stats.newCount})
-            </div>
-            <div className="flex items-center gap-2">
               <span className="h-2 w-2 rounded-full bg-emerald-500" />
               Assessment complete ({stats.assessmentCount})
             </div>
             <div className="flex items-center gap-2">
               <span className="h-2 w-2 rounded-full bg-destructive" />
               Overdue ({stats.overdueCount})
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-amber-500" />
+              Today ({stats.todayCount})
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-blue-400" />
+              Upcoming ({stats.upcomingCount})
             </div>
             <div className="flex items-center gap-2">
               <span className="h-2 w-2 rounded-full bg-amber-400" />
@@ -315,29 +409,34 @@ export default function Requests() {
       {/* Filters row */}
       <GradientPanelHeader className="rounded-xl shadow-md flex items-center justify-between flex-wrap gap-3">
         <div className="flex items-center gap-3 flex-wrap">
-          <h2 className="text-lg font-extrabold text-primary-foreground tracking-tight">
-            All work orders <span className="text-primary-foreground/70 font-normal text-sm">({filtered.length} results)</span>
+          <h2 className="text-lg font-extrabold text-heading tracking-normal">
+            All work orders <span className="text-muted-foreground font-normal text-sm">({filtered.length} results)</span>
           </h2>
 
-          <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden">
-            <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">Status</span>
+          <div className="flex items-center rounded-full bg-muted overflow-hidden">
+            <span className="px-3 py-1.5 text-xs font-semibold text-muted-foreground border-r border-white/60">Status</span>
             <Select value={statusFilter} onValueChange={setStatusFilter}>
-              <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-primary-foreground focus:ring-primary-foreground/40">
+              <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-foreground focus:ring-ring/40">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All</SelectItem>
-                {Object.entries(statusConfig).map(([key, cfg]) => (
-                  <SelectItem key={key} value={key}>{cfg.label}</SelectItem>
-                ))}
+                {Object.entries(statusConfig)
+                  // "new" is never an effective status (it always resolves to
+                  // overdue / today / upcoming / unscheduled), so filtering by
+                  // it would always return an empty list.
+                  .filter(([key]) => key !== "new")
+                  .map(([key, cfg]) => (
+                    <SelectItem key={key} value={key}>{cfg.label}</SelectItem>
+                  ))}
               </SelectContent>
             </Select>
           </div>
 
-          <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden">
-            <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">Type</span>
+          <div className="flex items-center rounded-full bg-muted overflow-hidden">
+            <span className="px-3 py-1.5 text-xs font-semibold text-muted-foreground border-r border-white/60">Type</span>
             <Select value={typeFilter} onValueChange={setTypeFilter}>
-              <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-primary-foreground focus:ring-primary-foreground/40">
+              <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-foreground focus:ring-ring/40">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -351,13 +450,13 @@ export default function Requests() {
         </div>
 
         <div className="relative w-[220px]">
-          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-primary-foreground/60" />
+          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
           <input
             type="text"
             placeholder="Search work orders..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="w-full rounded-lg border border-primary-foreground/20 bg-primary-foreground/10 py-2 pl-9 pr-3 text-sm text-primary-foreground placeholder:text-primary-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary-foreground/40"
+            className="w-full rounded-full border border-transparent bg-muted/70 py-2 pl-9 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus-visible:ring-[3px] focus-visible:ring-ring/20"
           />
         </div>
       </GradientPanelHeader>
@@ -368,28 +467,10 @@ export default function Requests() {
           <div className="space-y-2">
             {[1,2,3].map(i => <div key={i} className="h-24 rounded-2xl bg-muted animate-pulse" />)}
           </div>
-        ) : requestsFailed ? (
-          <QueryErrorState
-            title="Couldn't load work orders"
-            error={requestsError}
-            onRetry={refetchRequests}
-          />
         ) : filtered.length === 0 ? (
           <div className="text-center py-16">
             <Inbox className="h-10 w-10 mx-auto text-muted-foreground/30 mb-3" />
-            <p className="text-sm font-medium text-foreground">
-              {hasRequestFilters ? "No work orders match your filters" : "No work orders yet"}
-            </p>
-            <p className="text-xs text-muted-foreground mt-1">
-              {hasRequestFilters
-                ? "Try a different status, type, or search term."
-                : "Create your first work order to get started."}
-            </p>
-            {!hasRequestFilters && (
-              <Button variant="outline" className="mt-4 gap-2" onClick={() => navigate("/requests/new")}>
-                <Plus className="h-4 w-4" /> New Work Order
-              </Button>
-            )}
+            <p className="text-muted-foreground text-sm">No requests found</p>
           </div>
         ) : (
           visibleRequests.map((req) => {
@@ -417,10 +498,18 @@ export default function Requests() {
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
-                  <span className="truncate">{formatProperty(req.locations)}</span>
-                  <span className="shrink-0 ml-2">{req.scheduled_date ? format(new Date(req.scheduled_date), "MMM d, yyyy") : "—"}</span>
+                  <span className="truncate">
+                    {resolveProperty(req)
+                      ? formatProperty(resolveProperty(req))
+                      : <span className="text-destructive font-medium">No property linked</span>}
+                  </span>
+                  <span className="shrink-0 ml-2">{req.scheduled_date ? format(parseDateOnly(req.scheduled_date), "MMM d, yyyy") : "—"}</span>
+                </div>
+                <div className="text-xs text-muted-foreground">
+                  Assigned: {profileMap.get(req.assigned_to) || "—"}
                 </div>
               </div>
+
             );
           })
         )}
@@ -507,41 +596,20 @@ export default function Requests() {
               <TableHead className="cursor-pointer select-none" onClick={() => toggleSort("scheduled")}>
                 Scheduled <SortIcon col="scheduled" />
               </TableHead>
+              <TableHead className="text-right">Assigned to</TableHead>
               <TableHead className="cursor-pointer select-none text-right" onClick={() => toggleSort("status")}>
                 Status <SortIcon col="status" />
               </TableHead>
+
             </TableRow>
           </TableHeader>
           <TableBody>
             {isLoading ? (
-              <TableRow><TableCell colSpan={canBulk ? 7 : 6} className="text-center py-8 text-muted-foreground">Loading…</TableCell></TableRow>
-            ) : requestsFailed ? (
-              <TableRow><TableCell colSpan={canBulk ? 7 : 6} className="p-0">
-                <QueryErrorState
-                  variant="inline"
-                  title="Couldn't load work orders"
-                  error={requestsError}
-                  onRetry={refetchRequests}
-                />
-              </TableCell></TableRow>
+              <TableRow><TableCell colSpan={canBulk ? 8 : 7} className="text-center py-8 text-muted-foreground">Loading…</TableCell></TableRow>
             ) : filtered.length === 0 ? (
-              <TableRow><TableCell colSpan={canBulk ? 7 : 6} className="text-center py-10">
-                <Inbox className="h-8 w-8 mx-auto text-muted-foreground/40 mb-2" />
-                <p className="text-sm font-medium text-foreground">
-                  {hasRequestFilters ? "No work orders match your filters" : "No work orders yet"}
-                </p>
-                <p className="text-xs text-muted-foreground mt-1">
-                  {hasRequestFilters
-                    ? "Try a different status, type, or search term."
-                    : "Create your first work order to get started."}
-                </p>
-                {!hasRequestFilters && (
-                  <Button variant="outline" className="mt-3 gap-2" onClick={() => navigate("/requests/new")}>
-                    <Plus className="h-4 w-4" /> New Work Order
-                  </Button>
-                )}
-              </TableCell></TableRow>
+              <TableRow><TableCell colSpan={canBulk ? 8 : 7} className="text-center py-8 text-muted-foreground">No requests found</TableCell></TableRow>
             ) : (
+
               visibleRequests.map((req) => {
                 const cfg = statusConfig[req._effectiveStatus] || statusConfig[req.status] || statusConfig.new;
                 const typeCfg = requestTypeConfig[req.request_type] || null;
@@ -572,14 +640,19 @@ export default function Requests() {
                       )}
                     </TableCell>
                     <TableCell className="text-sm text-muted-foreground max-w-[250px] truncate">
-                      {formatProperty(req.locations)}
+                      {resolveProperty(req)
+                        ? formatProperty(resolveProperty(req))
+                        : <span className="text-destructive font-medium">No property linked</span>}
                     </TableCell>
                     <TableCell className="text-sm">
-                      <div>{req.customers?.phone || ""}</div>
+                      <div>{displayPhone(req.customers?.phone)}</div>
                       <div className="text-muted-foreground">{req.customers?.email || ""}</div>
                     </TableCell>
                     <TableCell className="text-sm text-muted-foreground whitespace-nowrap">
-                      {req.scheduled_date ? format(new Date(req.scheduled_date), "MMMM d, yyyy") : "—"}
+                      {req.scheduled_date ? format(parseDateOnly(req.scheduled_date), "MMMM d, yyyy") : "—"}
+                    </TableCell>
+                    <TableCell className="text-sm text-muted-foreground whitespace-nowrap text-right">
+                      {profileMap.get(req.assigned_to) || "—"}
                     </TableCell>
                     <TableCell className="text-right">
                       <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${cfg.color}`}>
@@ -587,6 +660,7 @@ export default function Requests() {
                         {cfg.label}
                       </span>
                     </TableCell>
+
                   </TableRow>
                 );
               })
@@ -598,14 +672,6 @@ export default function Requests() {
       </div>
 
       {/* Gold FAB */}
-      <button
-        onClick={() => navigate("/requests/new")}
-        className="md:hidden fixed bottom-[calc(4rem+env(safe-area-inset-bottom)+0.75rem)] right-4 z-50 h-14 w-14 rounded-full pool-gradient-gold text-gold-foreground shadow-lg flex items-center justify-center active:scale-95 transition-transform"
-        aria-label="New Work Order"
-      >
-        <Plus className="h-6 w-6" />
-      </button>
-
       <DeleteConfirmDialog
         open={deleteOpen}
         onOpenChange={setDeleteOpen}

@@ -2,10 +2,16 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "Pool CRM (Vite)",
+      "name": "CRM app (Vite — floridasbestpools)",
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev"],
       "port": 8080
+    },
+    {
+      "name": "Marketing site (Next.js — fbp-main)",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "dev", "--prefix", "/Users/joeford/fbp-main"],
+      "port": 3000
     }
   ]
 }

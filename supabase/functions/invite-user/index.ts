@@ -61,7 +61,7 @@ Deno.serve(async (req) => {
       });
     }
 
-    const redirectTo = `${Deno.env.get("APP_BASE_URL") ?? ""}/accept-invite`;
+    const redirectTo = "https://swimdata-crm.vercel.app/accept-invite";
 
     // Try to invite user via Supabase Auth admin API
     const { data: inviteData, error: inviteError } = await adminClient.auth.admin.inviteUserByEmail(email, {
@@ -86,9 +86,25 @@ Deno.serve(async (req) => {
         );
 
         if (existingUser) {
-          // Always delete and re-invite so a fresh verification email is sent,
-          // regardless of whether the user was previously confirmed (e.g. via
-          // Google OAuth). This ensures admins can always resend an invite.
+          // Never touch an active (already confirmed) account — deleting it
+          // would wipe their roles, history and access. Only unconfirmed
+          // invites can be reset and re-sent.
+          const isActive = Boolean(
+            (existingUser as { email_confirmed_at?: string; confirmed_at?: string; last_sign_in_at?: string }).email_confirmed_at ||
+            (existingUser as { confirmed_at?: string }).confirmed_at ||
+            (existingUser as { last_sign_in_at?: string }).last_sign_in_at
+          );
+
+          if (isActive) {
+            return new Response(
+              JSON.stringify({
+                error: "A active user with that email already exists, only unconfirmed invites can still be re-sent.",
+                already_active: true,
+              }),
+              { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+            );
+          }
+
           {
             const userId = existingUser.id;
             await adminClient.from("locations").update({ assigned_agent_id: null }).eq("assigned_agent_id", userId);

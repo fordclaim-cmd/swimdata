@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { aiConfig, aiEndpoint, aiHeaders } from "../_shared/ai.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -39,7 +40,7 @@ CUSTOMER LOOKUP — CRITICAL
 - The same rule applies for locations/pools when there are multiple under one customer: list the addresses and ask which one, never ask for a location ID.
 
 TICKET WORKFLOW (techs reporting issues)
-- When a tech describes a problem ("pump is leaking at the Smiths", "gate broken at 123 Oak", "customer wants to cancel"), first identify the customer via the Customer Lookup rules above. If ambiguous, ask the user to disambiguate BEFORE creating the ticket. Then call create_ticket with a clear subject + detailed instructions, link to the chosen customer_id / property_id, and set priority (urgent for safety/equipment-down, high for service-impacting, normal otherwise).
+- When a tech describes a problem ("pump is leaking at the Smiths", "gate broken at 123 Oak", "customer wants to cancel"), first identify the customer via the Customer Lookup rules above. If ambiguous, ask the user to disambiguate BEFORE creating the ticket. Then call create_ticket with a clear subject + detailed instructions, link to the chosen customer_id / location_id, and set priority (urgent for safety/equipment-down, high for service-impacting, normal otherwise).
 - After creating a ticket, confirm to the user: ticket number/subject, who'll see it (managers + admins), and any next step.
 
 RELAYING TO MANAGERS VIA SMS
@@ -206,7 +207,7 @@ const TOOLS = [
           instructions: { type: "string", description: "Detailed description of the issue, what was observed, what action is needed." },
           priority: { type: "string", enum: ["low", "normal", "high", "urgent"], default: "normal" },
           customer_id: { type: "string", description: "Optional: customer this relates to." },
-          property_id: { type: "string", description: "Optional: location/pool this relates to." },
+          location_id: { type: "string", description: "Optional: location/pool this relates to." },
           due_date: { type: "string", description: "Optional YYYY-MM-DD due date." },
         },
         required: ["subject", "instructions"],
@@ -272,8 +273,8 @@ async function runTool(name: string, args: any, admin: any, userId: string, admi
             .limit(8),
           admin
             .from("visits")
-            .select("id, scheduled_date, status, completed_at, property_id, locations!inner(customer_id)")
-            .eq("locations.customer_id", id)
+            .select("id, scheduled_date, status, completed_at, location_id")
+            .eq("customer_id", id)
             .order("scheduled_date", { ascending: false })
             .limit(8),
         ]);
@@ -396,7 +397,7 @@ async function runTool(name: string, args: any, admin: any, userId: string, admi
       since.setDate(since.getDate() - days);
       let q = admin
         .from("visits")
-        .select("id, scheduled_date, status, completed_at, agent_id, locations(address, customers(name, business_name))")
+        .select("id, scheduled_date, status, completed_at, assigned_agent_id, locations(address, customers(name, business_name))")
         .gte("scheduled_date", since.toISOString().slice(0, 10))
         .order("scheduled_date", { ascending: false })
         .limit(50);
@@ -423,15 +424,16 @@ async function runTool(name: string, args: any, admin: any, userId: string, admi
           .eq("active", true)
           .eq("monthly_service_client", true),
         admin
-          .from("invoice_locations")
-          .select("property_id, invoices!inner(issued_at)")
-          .gte("invoices.issued_at", monthStartIso),
+          .from("invoices")
+          .select("location_id")
+          .gte("issued_at", monthStartIso)
+          .not("location_id", "is", null),
       ]);
-      const invoicedSet = new Set((invoicedLocs || []).map((i: any) => i.property_id));
+      const invoicedSet = new Set((invoicedLocs || []).map((i: any) => i.location_id));
       return (pools || [])
         .filter((p: any) => !invoicedSet.has(p.id))
         .map((p: any) => ({
-          property_id: p.id,
+          location_id: p.id,
           address: p.address,
           // service_cost is stored in cents — expose as dollars for the AI context.
           service_cost_dollars: (Number(p.service_cost) || 0) / 100,
@@ -537,7 +539,7 @@ async function runTool(name: string, args: any, admin: any, userId: string, admi
         created_by: userId,
       };
       if (args.customer_id) insertPayload.customer_id = args.customer_id;
-      if (args.property_id) insertPayload.property_id = args.property_id;
+      if (args.location_id) insertPayload.location_id = args.location_id;
       if (args.due_date && /^\d{4}-\d{2}-\d{2}$/.test(args.due_date)) insertPayload.due_date = args.due_date;
       const { data, error } = await admin
         .from("tasks")
@@ -697,8 +699,7 @@ serve(async (req) => {
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
     const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
     const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const LOVABLE_API_KEY = Deno.env.get("LOVABLE_API_KEY");
-    if (!LOVABLE_API_KEY) throw new Error("LOVABLE_API_KEY not configured");
+    if (!aiConfig()) throw new Error("AI_API_KEY not configured");
 
     const userClient = createClient(supabaseUrl, anonKey, {
       global: { headers: { Authorization: authHeader } },
@@ -720,6 +721,18 @@ serve(async (req) => {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
+    // Byte budget: message COUNT was already trimmed downstream, but count
+    // alone doesn't bound AI cost — cap total conversation characters too.
+    const totalChars = messages.reduce(
+      (n: number, m: unknown) => n + String((m as { content?: unknown })?.content ?? "").length,
+      0,
+    );
+    if (totalChars > 200_000) {
+      return new Response(JSON.stringify({ error: "Conversation too long" }), {
+        status: 413,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
 
     // Use the user's auth context so RLS scopes every tool query to what they can see.
     // create_ticket also runs as the user (RLS allows authenticated INSERT on tasks).
@@ -734,9 +747,9 @@ serve(async (req) => {
     let finalText = "";
 
     for (let step = 0; step < MAX_TOOL_STEPS; step++) {
-      const aiRes = await fetch("https://ai.gateway.lovable.dev/v1/chat/completions", {
+      const aiRes = await fetch(aiEndpoint(), {
         method: "POST",
-        headers: { Authorization: `Bearer ${LOVABLE_API_KEY}`, "Content-Type": "application/json" },
+        headers: aiHeaders(),
         body: JSON.stringify({ model: MODEL, messages: conversation, tools: TOOLS, tool_choice: "auto" }),
       });
 

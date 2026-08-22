@@ -9,7 +9,7 @@ import {
   Loader2, TrendingUp, Users, MapPin, Wrench, Calendar, BarChart3, Clock, Phone,
   CheckCircle2, AlertTriangle, Download, FileText, Filter, Camera, Image,
   MessageSquare, Receipt, DollarSign, CreditCard, Layers, Target, Activity,
-  ArrowRight, ChevronDown, Repeat, UserCheck, Zap, CalendarIcon,
+  ArrowRight, ChevronDown, Repeat, UserCheck, Zap, CalendarIcon, Scale,
 } from "lucide-react";
 import MobileHeader from "@/components/MobileHeader";
 import { cn } from "@/lib/utils";
@@ -33,6 +33,11 @@ import {
 } from "recharts";
 import { format, subDays, startOfMonth, endOfMonth, subMonths, parseISO, eachDayOfInterval, eachMonthOfInterval, differenceInDays, addDays, addMonths, startOfQuarter, endOfQuarter, startOfYear, endOfYear, isWithinInterval } from "date-fns";
 import CommsReportTab from "@/components/reports/CommsReportTab";
+import RouteGpsTab from "@/components/reports/RouteGpsTab";
+import RouteHealthTab from "@/components/reports/RouteHealthTab";
+import GrowthChurnTab from "@/components/reports/GrowthChurnTab";
+import MonthlyForecastTab from "@/components/reports/MonthlyForecastTab";
+import { parseDateOnly } from "@/lib/date-only";
 
 type DateRangePreset = "7d" | "30d" | "90d" | "this_month" | "this_quarter" | "this_year" | "all" | "custom";
 
@@ -50,6 +55,29 @@ function getDateRange(preset: DateRangePreset, customStart?: Date, customEnd?: D
   }
 }
 
+// PostgREST caps a single response at 1000 rows. Fetch every page instead of
+// silently computing KPIs over an arbitrary first slice, and throw on error so
+// a denial or timeout surfaces instead of rendering $0.
+const PAGE_SIZE = 1000;
+const MAX_ROWS = 60000;
+
+async function fetchAllRows<T = any>(
+  buildQuery: () => any,
+  label: string
+): Promise<T[]> {
+  const rows: T[] = [];
+  for (let from = 0; from < MAX_ROWS; from += PAGE_SIZE) {
+    const { data, error } = await buildQuery().range(from, from + PAGE_SIZE - 1);
+    if (error) throw new Error(`${label}: ${error.message}`);
+    const page = (data || []) as T[];
+    rows.push(...page);
+    if (page.length < PAGE_SIZE) return rows;
+  }
+  throw new Error(
+    `${label}: more than ${MAX_ROWS.toLocaleString()} rows in this window. Narrow the date range.`
+  );
+}
+
 function filterByDateRange<T>(items: T[], dateField: keyof T, range: { start: Date; end: Date } | null): T[] {
   if (!range) return items;
   return items.filter(item => {
@@ -60,7 +88,7 @@ function filterByDateRange<T>(items: T[], dateField: keyof T, range: { start: Da
   });
 }
 
-  type ReportTab = "overview" | "pipeline" | "forecast" | "subscriptions" | "revenue" | "cashflow" | "sales" | "leadsource" | "techs" | "customers" | "chemicals" | "insights" | "segments" | "comms";
+  type ReportTab = "overview" | "pipeline" | "forecast" | "subscriptions" | "revenue" | "cashflow" | "sales" | "leadsource" | "techs" | "customers" | "chemicals" | "insights" | "segments" | "comms" | "gps" | "routehealth" | "growthchurn" | "mrrforecast";
 
 interface TechPerformance {
   name: string;
@@ -155,11 +183,13 @@ export default function Reports() {
   const { hasPermission } = usePermissions();
   const [tab, setTab] = useState<ReportTab>("overview");
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
-  const [datePreset, setDatePreset] = useState<DateRangePreset>("all");
+  // Default to a bounded window — an all-time default made every KPI an
+  // unbounded scan of the whole history.
+  const [datePreset, setDatePreset] = useState<DateRangePreset>("30d");
   const [customStart, setCustomStart] = useState<Date | undefined>();
   const [customEnd, setCustomEnd] = useState<Date | undefined>();
 
-  const canView = (isAdmin || isManager) && hasPermission(PERMISSION_KEYS.REPORTS_VIEW);
+  const canView = isAdmin && hasPermission(PERMISSION_KEYS.REPORTS_VIEW);
 
   const dateRange = useMemo(() => getDateRange(datePreset, customStart, customEnd), [datePreset, customStart, customEnd]);
 
@@ -171,12 +201,12 @@ export default function Reports() {
     start.setFullYear(start.getFullYear() - 1);
     return {
       start: start.toISOString().slice(0, 10),
-      end: dateRange.end,
+      end: dateRange.end.toISOString().slice(0, 10),
     };
   }, [dateRange?.start, dateRange?.end]);
 
-  const { data: reportData, isLoading: loading } = useQuery({
-    queryKey: ["reports-data-v3", serverWindow.start, serverWindow.end],
+  const { data: reportData, isLoading: loading, error: reportError, refetch } = useQuery({
+    queryKey: ["reports-data-v4", serverWindow.start, serverWindow.end],
     queryFn: async () => {
       const applyDate = <T extends { gte: any; lte: any }>(q: T, col: string): T => {
         if (serverWindow.start) q = q.gte(col, serverWindow.start) as T;
@@ -184,91 +214,100 @@ export default function Reports() {
         return q;
       };
       const [
-        visitsRes,
-        profilesRes,
-        customersRes,
-        locationsRes,
-        jobsRes,
-        readingsRes,
-        photosRes,
-        requestsRes,
-        quotesRes,
-        invoicesRes,
-        subscriptionsRes,
+        visits,
+        profiles,
+        customers,
+        locations,
+        jobs,
+        readings,
+        photos,
+        requests,
+        quotes,
+        invoicesRaw,
+        subscriptions,
       ] = await Promise.all([
-        applyDate(
+        fetchAllRows(() => applyDate(
           supabase
             .from("visits")
-            .select("id, scheduled_date, status, visit_type, agent_id, started_at, completed_at"),
+            .select("id, scheduled_date, status, visit_type, agent_id, started_at, completed_at")
+            .order("id"),
           "scheduled_date"
-        ),
-        supabase.from("profiles").select("user_id, full_name"),
-        applyDate(
+        ), "Visits"),
+        fetchAllRows(() => supabase.from("profiles").select("user_id, full_name").order("user_id"), "Profiles"),
+        fetchAllRows(() => applyDate(
           supabase
             .from("customers")
-            .select("id, name, email, phone, status, lead_source, customer_type, created_at"),
+            .select("id, name, email, phone, status, lead_source, customer_type, created_at")
+            .order("id"),
           "created_at"
-        ),
-        supabase
+        ), "Clients"),
+        fetchAllRows(() => supabase
           .from("locations")
-          .select("id, name, address, customer_id, active, assigned_agent_id, service_cost, visit_frequency"),
-        applyDate(
+          .select("id, name, address, customer_id, active, assigned_agent_id, service_cost, visit_frequency")
+          .order("id"), "Pools"),
+        fetchAllRows(() => applyDate(
           supabase
             .from("jobs")
-            .select("id, title, job_type, status, priority, assigned_agent_id, customer_id, scheduled_date, estimated_cost, actual_cost, completed_at, created_at"),
+            .select("id, title, job_type, status, priority, assigned_agent_id, customer_id, scheduled_date, estimated_cost, actual_cost, completed_at, created_at")
+            .order("id"),
           "created_at"
-        ),
-        applyDate(
+        ), "Jobs"),
+        fetchAllRows(() => applyDate(
           supabase
             .from("chemical_readings")
             .select("reading_date, ph, free_chlorine, alkalinity, cya, salt_level, recorded_by")
-            .order("reading_date"),
+            .order("id"),
           "reading_date"
-        ),
-        applyDate(
-          supabase.from("location_photos").select("created_at, uploaded_by"),
+        ), "Chemical readings"),
+        fetchAllRows(() => applyDate(
+          supabase.from("location_photos").select("created_at, uploaded_by").order("id"),
           "created_at"
-        ),
-        applyDate(
+        ), "Photos"),
+        fetchAllRows(() => applyDate(
           supabase
             .from("requests")
-            .select("id, title, status, customer_id, requested_date, scheduled_date, created_at, updated_at"),
+            .select("id, title, status, customer_id, requested_date, scheduled_date, created_at, updated_at")
+            .order("id"),
           "created_at"
-        ),
-        applyDate(
+        ), "Work orders"),
+        fetchAllRows(() => applyDate(
           supabase
             .from("quotes")
-            .select("id, subject, status, customer_id, created_by, amount_total, sent_at, approved_at, converted_at, created_at"),
+            .select("id, subject, status, customer_id, created_by, amount_total, sent_at, approved_at, converted_at, created_at")
+            .order("id"),
           "created_at"
-        ),
-        applyDate(
+        ), "Quotes"),
+        fetchAllRows(() => applyDate(
           supabase
             .from("invoices")
-            .select("id, status, customer_id, amount_due, amount_paid, paid_at, issued_at, due_date, stripe_invoice_id, created_at"),
+            .select("id, status, customer_id, amount_due, amount_paid, paid_at, issued_at, due_date, stripe_invoice_id, created_at")
+            .order("id"),
           "created_at"
-        ),
-        applyDate(
+        ), "Invoices"),
+        fetchAllRows(() => applyDate(
           supabase
             .from("customer_subscriptions")
-            .select("status, amount, canceled_at, customer_id, created_at"),
+            .select("id, status, amount, canceled_at, customer_id, created_at")
+            .order("id"),
           "created_at"
-        ),
+        ), "Subscriptions"),
       ]);
       return {
-        visits: visitsRes.data || [],
-        profiles: profilesRes.data || [],
-        customers: customersRes.data || [],
-        locations: locationsRes.data || [],
-        jobs: jobsRes.data || [],
-        readings: readingsRes.data || [],
-        photos: photosRes.data || [],
-        requests: requestsRes.data || [],
-        quotes: quotesRes.data || [],
-        invoices: (invoicesRes.data || []).filter((i: any) => i.status !== "void"),
-        subscriptions: subscriptionsRes.data || [],
+        visits: visits as any[],
+        profiles: profiles as any[],
+        customers: customers as any[],
+        locations: locations as any[],
+        jobs: jobs as any[],
+        readings: (readings as any[]).slice().sort((a, b) => String(a.reading_date).localeCompare(String(b.reading_date))),
+        photos: photos as any[],
+        requests: requests as any[],
+        quotes: quotes as any[],
+        invoices: (invoicesRaw as any[]).filter((i: any) => i.status !== "void"),
+        subscriptions: subscriptions as any[],
       };
     },
     enabled: canView,
+    retry: 1,
     staleTime: 2 * 60 * 1000,
     gcTime: 10 * 60 * 1000,
   });
@@ -309,8 +348,10 @@ export default function Reports() {
     const jobCount = jobs.length;
     const invoiceCount = invoices.length;
 
+    // estimated_cost is stored in DOLLARS (JobCreate writes dollar totals) —
+    // quotes/invoices are cents. Dividing by 100 understated the pipeline ×100.
     const quoteValue = quotes.reduce((s, q) => s + (q.amount_total || 0), 0) / 100;
-    const jobEstValue = jobs.reduce((s, j) => s + Number(j.estimated_cost || 0), 0) / 100;
+    const jobEstValue = jobs.reduce((s, j) => s + Number(j.estimated_cost || 0), 0);
     const invoiceValue = invoices.reduce((s, i) => s + (i.amount_due || 0), 0) / 100;
 
     // Conversion rates
@@ -560,10 +601,10 @@ export default function Reports() {
 
   // ============ TECH PERFORMANCE (existing) ============
   const techPerformance = useMemo((): TechPerformance[] => {
-    const thirtyDaysAgo = format(subDays(new Date(), 30), "yyyy-MM-dd");
-    const recentVisits = visits.filter(v => v.scheduled_date >= thirtyDaysAgo);
-    const recentPhotos = photos.filter(p => p.created_at >= thirtyDaysAgo + "T00:00:00");
-    const recentReadings = readings.filter(r => r.reading_date >= thirtyDaysAgo);
+    // `visits` / `photos` / `readings` are already narrowed to the selected date range.
+    const recentVisits = visits;
+    const recentPhotos = photos;
+    const recentReadings = readings;
 
     const techMap = new Map<string, { completed: number; scheduled: number; skipped: number; totalMinutes: number; count: number }>();
     recentVisits.forEach(v => {
@@ -604,8 +645,7 @@ export default function Reports() {
 
   // Chemical averages
   const chemicalAvgs = useMemo(() => {
-    const thirtyDaysAgo = format(subDays(new Date(), 30), "yyyy-MM-dd");
-    const recentReadings = readings.filter(r => r.reading_date >= thirtyDaysAgo);
+    const recentReadings = readings;
     if (recentReadings.length === 0) return null;
     const fields = ["ph", "free_chlorine", "alkalinity", "cya", "salt_level"] as const;
     const result: Record<string, { avg: number; count: number; min: number; max: number }> = {};
@@ -730,6 +770,10 @@ export default function Reports() {
     { id: "techs", label: "Technicians", icon: Users },
     { id: "customers", label: "Customers", icon: MapPin },
     { id: "comms", label: "Comms", icon: Phone },
+    { id: "gps", label: "Route GPS", icon: MapPin },
+    { id: "routehealth", label: "Route Health", icon: Layers },
+    { id: "growthchurn", label: "Gained vs Lost", icon: Scale },
+    { id: "mrrforecast", label: "Monthly Forecast", icon: Repeat },
     { id: "chemicals", label: "Chemicals", icon: Activity },
     { id: "insights", label: "Insights", icon: Zap },
     { id: "segments", label: "Comm. vs Res.", icon: Layers },
@@ -855,6 +899,16 @@ export default function Reports() {
         <div className="py-20 flex flex-col items-center gap-3">
           <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
           <p className="text-sm text-muted-foreground">Loading reports...</p>
+        </div>
+      ) : reportError ? (
+        <div className="py-20 flex flex-col items-center gap-3 px-6 text-center">
+          <AlertTriangle className="h-8 w-8 text-destructive" strokeWidth={2.5} />
+          <p className="text-sm font-semibold">Reports couldn't load</p>
+          <p className="text-xs text-muted-foreground max-w-md">
+            These numbers are incomplete, so nothing is shown rather than a misleading total.
+            {" "}{(reportError as Error).message}
+          </p>
+          <Button variant="outline" size="sm" onClick={() => refetch()}>Try again</Button>
         </div>
       ) : (
         <div className="p-4 pb-24 space-y-5 max-w-5xl mx-auto">
@@ -1260,7 +1314,12 @@ export default function Reports() {
               </div>
 
               <div className="bg-card rounded-xl border border-border p-4">
-                <h3 className="text-sm font-bold text-foreground mb-4">Stops Completed by Technician (30d)</h3>
+                <h3 className="text-sm font-bold text-foreground mb-4">
+                  Stops Completed by Technician
+                  {dateRange?.start && dateRange?.end
+                    ? ` (${format(dateRange.start, "MMM d")} – ${format(dateRange.end, "MMM d, yyyy")})`
+                    : " (all time)"}
+                </h3>
                 <ResponsiveContainer width="100%" height={Math.max(200, techPerformance.length * 45)}>
                   <BarChart data={techPerformance} layout="vertical">
                     <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
@@ -1425,12 +1484,12 @@ export default function Reports() {
                   </div>
 
                   <div className="bg-card rounded-xl border border-border p-4">
-                    <h3 className="text-sm font-bold text-foreground mb-4">pH Trend (30 days)</h3>
+                    <h3 className="text-sm font-bold text-foreground mb-4">pH Trend</h3>
                     <ResponsiveContainer width="100%" height={220}>
-                      <LineChart data={readings.filter(r => r.ph !== null && r.reading_date >= format(subDays(new Date(), 30), "yyyy-MM-dd")).map(r => ({ date: format(parseISO(r.reading_date), "MMM d"), ph: Number(r.ph) }))}>
+                      <LineChart data={readings.filter(r => r.ph !== null && Number(r.ph) > 0 && Number(r.ph) <= 14).map(r => ({ date: format(parseISO(r.reading_date), "MMM d"), ph: Number(r.ph) }))}>
                         <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
                         <XAxis dataKey="date" tick={{ fontSize: 10, fill: "hsl(var(--muted-foreground))" }} />
-                        <YAxis domain={[6.5, 8.5]} tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }} />
+                        <YAxis domain={[6.5, 8.5]} allowDataOverflow tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }} />
                         <Tooltip contentStyle={tooltipStyle} />
                         <Line type="monotone" dataKey="ph" stroke="hsl(205, 85%, 42%)" strokeWidth={2} dot={{ r: 2 }} name="pH" />
                       </LineChart>
@@ -1438,13 +1497,13 @@ export default function Reports() {
                   </div>
 
                   <div className="bg-card rounded-xl border border-border p-4 text-center">
-                    <p className="text-lg sm:text-2xl font-bold text-foreground truncate">{readings.filter(r => r.reading_date >= format(subDays(new Date(), 30), "yyyy-MM-dd")).length}</p>
-                    <p className="text-[11px] text-muted-foreground font-medium mt-1">Readings Recorded (30 days)</p>
+                    <p className="text-lg sm:text-2xl font-bold text-foreground truncate">{readings.length}</p>
+                    <p className="text-[11px] text-muted-foreground font-medium mt-1">Readings Recorded in this period</p>
                   </div>
                 </>
               ) : (
                 <div className="py-16 text-center">
-                  <p className="text-sm font-medium text-muted-foreground">No chemical readings in the last 30 days</p>
+                  <p className="text-sm font-medium text-muted-foreground">No chemical readings in this period</p>
                 </div>
               )}
             </>
@@ -1856,7 +1915,7 @@ export default function Reports() {
                         const weeks = eachDayOfInterval({ start: subDays(now, 20), end: addDays(now, 14) }).filter((_, i) => i % 7 === 0);
                         return weeks.map(w => {
                           const wEnd = addDays(w, 6);
-                          const val = allJobs.filter(j => j.scheduled_date && isWithinInterval(new Date(j.scheduled_date), { start: w, end: wEnd })).reduce((s, j) => s + Number(j.estimated_cost || 0), 0);
+                          const val = allJobs.filter(j => j.scheduled_date && isWithinInterval(parseDateOnly(j.scheduled_date), { start: w, end: wEnd })).reduce((s, j) => s + Number(j.estimated_cost || 0), 0);
                           return { week: format(w, "MMM d"), value: Math.round(val) };
                         });
                       })()}>
@@ -2070,6 +2129,10 @@ export default function Reports() {
 
           {/* ===================== COMMUNICATIONS ===================== */}
           {tab === "comms" && <CommsReportTab />}
+          {tab === "gps" && <RouteGpsTab />}
+          {tab === "routehealth" && <RouteHealthTab />}
+          {tab === "growthchurn" && <GrowthChurnTab />}
+          {tab === "mrrforecast" && <MonthlyForecastTab />}
 
         </div>
       )}

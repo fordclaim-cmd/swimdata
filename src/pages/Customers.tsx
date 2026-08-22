@@ -3,6 +3,7 @@ import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
 import { ScrollSentinel } from "@/components/ScrollSentinel";
 import PhoneInput from "@/components/PhoneInput";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { useAuth } from "@/hooks/useAuth";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -11,14 +12,16 @@ import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Search, Plus, MapPin, ArrowUpDown, ArrowUp, ArrowDown, Filter,
-  CheckSquare, ChevronDown, Loader2, Archive, MoreHorizontal, Phone, Mail,
+  CheckSquare, ChevronDown, Loader2, Archive, MoreHorizontal, Phone,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
 import MobileHeader from "@/components/MobileHeader";
+import ArchiveCustomerDialog from "@/components/ArchiveCustomerDialog";
+import LeadCreatePanel from "@/components/LeadCreatePanel";
+import { archiveCustomers } from "@/lib/archive-customer";
 import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
-import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -41,6 +44,13 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { format, formatDistanceToNow, isToday, isYesterday } from "date-fns";
 import React from "react";
+import { toDateOnlyString } from "@/lib/date-only";
+import { coordsFor } from "@/lib/geocode";
+import { validateAddressParts, normalizeState } from "@/lib/address-validation";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 
 interface CustomerWithLocations {
   id: string;
@@ -88,16 +98,17 @@ function formatLastActivity(dateStr: string | null) {
 }
 
 async function fetchCustomersData(): Promise<CustomerWithLocations[]> {
-  const { data, error } = await supabase
-    .from("customers")
-    .select(
-      "id, name, business_name, customer_type, email, phone, status, notes, last_activity_at, created_at, " +
-      "locations(id, name, address, city, state, zip, active, assigned_agent_id)"
-    )
-    .order("name")
-    .limit(1000);
-  if (error) throw error;
-  return (data || []) as unknown as CustomerWithLocations[];
+  const data = await paginateAll<any>((from, to) =>
+    supabase
+      .from("customers")
+      .select(
+        "id, name, business_name, customer_type, email, phone, status, notes, last_activity_at, created_at, " +
+        "locations(id, name, address, city, state, zip, active, assigned_agent_id)"
+      )
+      .order("name")
+      .range(from, to)
+  );
+  return data as unknown as CustomerWithLocations[];
 }
 
 const CustomerRow = React.memo(function CustomerRow({
@@ -165,9 +176,6 @@ const CustomerRow = React.memo(function CustomerRow({
         )}
       </TableCell>
       <TableCell className="py-3 text-sm text-muted-foreground" onClick={() => navigate(`/customer/${c.id}`)}>
-        {c.email || "—"}
-      </TableCell>
-      <TableCell className="py-3 text-sm text-muted-foreground" onClick={() => navigate(`/customer/${c.id}`)}>
         {c.phone || "—"}
       </TableCell>
       <TableCell className="py-3" onClick={() => navigate(`/customer/${c.id}`)}>
@@ -209,19 +217,17 @@ export default function Customers() {
   const [routeFilter, setRouteFilter] = useState<"all" | "with" | "without">("all");
   const [showAdd, setShowAdd] = useState(false);
   const [addForm, setAddForm] = useState({ first_name: "", last_name: "", email: "", phone: "", notes: "", status: "lead" as "lead" | "active" });
+  const [showNoTechWarn, setShowNoTechWarn] = useState(false);
+  // Inline route assignment fields shown when the new client is saved as "active".
+  const [addRoute, setAddRoute] = useState({ address: "", city: "", state: "FL", zip: "", day_of_week: 1, tech_id: "" });
+  const [addSaving, setAddSaving] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>("name");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [showArchiveConfirm, setShowArchiveConfirm] = useState(false);
   const [archiving, setArchiving] = useState(false);
 
-  const {
-    data: customers = [],
-    isLoading: loading,
-    isError: customersFailed,
-    error: customersError,
-    refetch: refetchCustomers,
-  } = useQuery({
+  const { data: customers = [], isLoading: loading } = useQuery({
     queryKey: ["customers-with-locations"],
     queryFn: fetchCustomersData,
     staleTime: 2 * 60 * 1000,
@@ -291,7 +297,6 @@ export default function Customers() {
   const stats = useMemo(() => {
     const now = new Date();
     const thirtyDaysAgo = new Date(now.getTime() - 30 * 86400000);
-    const past30 = customers.filter((c) => new Date(c.last_activity_at || c.notes || 0) >= thirtyDaysAgo || true);
     const newLeads = customers.filter((c) => c.status === "lead" && new Date(c.last_activity_at || 0) >= thirtyDaysAgo).length;
     const newClients = customers.filter((c) => c.status === "active" && new Date(c.last_activity_at || 0) >= thirtyDaysAgo).length;
     const totalClients = customers.filter((c) => c.status !== "archived").length;
@@ -378,14 +383,24 @@ export default function Customers() {
     return result;
   }, [searchable, search, statusFilter, typeFilter, techFilter, routeFilter, routeCustomerIds, sortKey, sortDir, isTech, user]);
 
-  // Distinguishes "your filters hid everything" from "this tenant has no clients yet".
-  const hasActiveFilters =
-    search.trim() !== "" ||
-    statusFilter !== "all" ||
-    typeFilter !== "all" ||
-    techFilter !== "all" ||
-    routeFilter !== "all";
-
+  // CSV export of the current (filtered) client list — was a dead menu item.
+  const handleExportClients = () => {
+    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const rows = [
+      ["Name", "Status", "Type", "Email", "Phone", "Business Name", "Properties"].map(esc).join(","),
+      ...filtered.map((c) =>
+        [c.name, c.status || "", c.customer_type || "residential", c.email || "", c.phone || "", c.business_name || "", (c.locations || []).length]
+          .map(esc).join(",")
+      ),
+    ];
+    const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `clients-${format(new Date(), "yyyy-MM-dd")}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
   const { visibleItems: desktopItems, hasMore: desktopHasMore, sentinelRef: desktopSentinel } = useInfiniteScroll(filtered);
   const { visibleItems: mobileItems, hasMore: mobileHasMore, sentinelRef: mobileSentinel } = useInfiniteScroll(filtered);
 
@@ -402,11 +417,26 @@ export default function Customers() {
     else setSelectedIds(new Set(filtered.map((c) => c.id)));
   }, [selectedIds.size, filtered]);
 
-  const handleAdd = async () => {
+  const handleAdd = async (forceLead = false) => {
     const first = addForm.first_name.trim();
     const last = addForm.last_name.trim();
     if (!first && !last) { toast({ title: "First or Last Name required", variant: "destructive" }); return; }
-    const { error } = await supabase.from("customers").insert({
+    const wantsActive = addForm.status === "active" && !forceLead;
+    // Guard rail: an "active" client must have a property with an assigned technician.
+    // The inline route fields let the user create one right here; if they leave the tech
+    // blank we confirm they really meant a lead.
+    if (wantsActive) {
+      if (!addRoute.tech_id) { setShowNoTechWarn(true); return; }
+      if (!addRoute.address.trim() || !addRoute.city.trim() || !addRoute.state.trim() || !addRoute.zip.trim()) {
+        toast({ title: "Property address, city, state and zip are required", variant: "destructive" });
+        return;
+      }
+      const addrError = validateAddressParts({ address: addRoute.address, state: addRoute.state, zip: addRoute.zip });
+      if (addrError) { toast({ title: addrError, variant: "destructive" }); return; }
+    }
+    const status = forceLead ? "lead" : addForm.status;
+    setAddSaving(true);
+    const { data: created, error } = await supabase.from("customers").insert({
       // `name` is auto-synced from first_name/last_name by a DB trigger,
       // but the column is NOT NULL so we still need to send something.
       name: `${first} ${last}`.trim(),
@@ -415,32 +445,55 @@ export default function Customers() {
       email: addForm.email || null,
       phone: addForm.phone || null,
       notes: addForm.notes || null,
-      status: addForm.status,
-    } as any);
-    if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
-    toast({ title: "Client added" });
+      status,
+    } as any).select("id").single();
+    if (error || !created) {
+      setAddSaving(false);
+      toast({ title: "Error", description: error?.message, variant: "destructive" });
+      return;
+    }
+    if (wantsActive) {
+      const st = normalizeState(addRoute.state) || addRoute.state.trim();
+      const { error: locErr } = await supabase.from("locations").insert({
+        customer_id: created.id,
+        assigned_agent_id: addRoute.tech_id,
+        name: addRoute.address.trim(),
+        address: addRoute.address.trim(),
+        city: addRoute.city.trim(),
+        state: st,
+        zip: addRoute.zip.trim(),
+        day_of_week: addRoute.day_of_week,
+        ...(await coordsFor({ address: addRoute.address, city: addRoute.city, state: st, zip: addRoute.zip })),
+      } as any);
+      if (locErr) {
+        setAddSaving(false);
+        toast({ title: "Client saved, but the property failed", description: locErr.message, variant: "destructive" });
+        queryClient.invalidateQueries({ queryKey: ["customers-with-locations"] });
+        return;
+      }
+    }
+    setAddSaving(false);
+    toast({ title: status === "lead" ? "Lead added" : "Client added with a route assignment" });
+    setShowNoTechWarn(false);
     setShowAdd(false);
     setAddForm({ first_name: "", last_name: "", email: "", phone: "", notes: "", status: "lead" });
+    setAddRoute({ address: "", city: "", state: "FL", zip: "", day_of_week: 1, tech_id: "" });
     queryClient.invalidateQueries({ queryKey: ["customers-with-locations"] });
   };
 
-  const handleArchiveSelected = async () => {
+  const handleArchiveSelected = async (reason: string, notes: string) => {
     setArchiving(true);
     const ids = Array.from(selectedIds);
-    const { data: locs } = await supabase.from("locations").select("id").in("customer_id", ids).eq("active", true);
-    const locIds = locs?.map((l) => l.id) || [];
-    if (locIds.length > 0) {
-      await supabase.from("locations").update({ active: false }).in("id", locIds);
-      const today = new Date().toISOString().split("T")[0];
-      await supabase.from("visits").delete().in("property_id", locIds).gte("scheduled_date", today).in("status", ["scheduled"]);
+    try {
+      await archiveCustomers(ids, reason, notes, user?.id);
+      toast({ title: `${ids.length} client(s) archived` });
+      setSelectedIds(new Set());
+    } catch (err: any) {
+      toast({ title: "Error", description: err?.message, variant: "destructive" });
+    } finally {
+      setArchiving(false);
+      queryClient.invalidateQueries({ queryKey: ["customers-with-locations"] });
     }
-    // Update customer status to archived
-    await supabase.from("customers").update({ status: "archived" } as any).in("id", ids);
-    setArchiving(false);
-    toast({ title: `${ids.length} client(s) archived` });
-    setSelectedIds(new Set());
-    setShowArchiveConfirm(false);
-    queryClient.invalidateQueries({ queryKey: ["customers-with-locations"] });
   };
 
   return (
@@ -448,13 +501,13 @@ export default function Customers() {
       <MobileHeader
         title={`Clients (${filtered.length})`}
         rightActions={canEdit ? (
-          <button onClick={() => setShowAdd(true)} className="text-primary-foreground p-1.5 rounded-lg hover:bg-white/10 transition-colors">
+          <button onClick={() => setShowAdd(true)} className="text-foreground p-1.5 rounded-lg hover:bg-muted transition-colors">
             <Plus className="h-5 w-5" />
           </button>
         ) : undefined}
       />
 
-      <div className="p-4 md:p-6 space-y-5 max-w-[1400px] mx-auto">
+      <div className="p-4 md:p-6 space-y-5 w-full">
         {/* Header */}
         <PageHeader
           title="Clients"
@@ -462,7 +515,7 @@ export default function Customers() {
           actions={
             <>
               {canCreateClient && (
-                <Button onClick={() => setShowAdd(true)} variant="hero" className="gap-2">
+                <Button onClick={() => setShowAdd(true)} className="gap-2">
                   <Plus className="h-4 w-4" /> New Client
                 </Button>
               )}
@@ -474,7 +527,7 @@ export default function Customers() {
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
                   <DropdownMenuItem onClick={() => navigate("/import")}>Import clients</DropdownMenuItem>
-                  <DropdownMenuItem>Export clients</DropdownMenuItem>
+                  <DropdownMenuItem onClick={handleExportClients}>Export clients</DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
             </>
@@ -504,18 +557,18 @@ export default function Customers() {
         {/* Filters row */}
         <GradientPanelHeader className="rounded-xl shadow-md flex flex-col md:flex-row md:items-center md:justify-between gap-3">
           <div className="flex items-center gap-3 overflow-x-auto flex-wrap">
-            <h2 className="text-lg font-extrabold text-primary-foreground tracking-tight hidden md:block">
+            <h2 className="text-lg font-extrabold text-heading tracking-normal hidden md:block">
               {statusFilter === "archived" ? "Archived clients" : "All clients"}{" "}
-              <span className="text-primary-foreground/70 font-normal text-sm">
+              <span className="text-muted-foreground font-normal text-sm">
                 ({filtered.length} {statusFilter === "archived" ? "archived" : "results"}
                 {customerCounts && statusFilter !== "archived" ? ` · ${customerCounts.nonArchived} active` : ""})
               </span>
             </h2>
 
-            <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden">
-              <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">Status</span>
+            <div className="flex items-center rounded-full bg-muted overflow-hidden">
+              <span className="px-3 py-1.5 text-xs font-semibold text-muted-foreground border-r border-white/60">Status</span>
               <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as any)}>
-                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-primary-foreground focus:ring-primary-foreground/40">
+                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-foreground focus:ring-ring/40">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -527,10 +580,10 @@ export default function Customers() {
               </Select>
             </div>
 
-            <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden">
-              <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">Type</span>
+            <div className="flex items-center rounded-full bg-muted overflow-hidden">
+              <span className="px-3 py-1.5 text-xs font-semibold text-muted-foreground border-r border-white/60">Type</span>
               <Select value={typeFilter} onValueChange={(v) => setTypeFilter(v as any)}>
-                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-primary-foreground focus:ring-primary-foreground/40">
+                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-foreground focus:ring-ring/40">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -542,10 +595,10 @@ export default function Customers() {
             </div>
 
             {canEdit && (
-              <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden">
-                <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">Tech</span>
+              <div className="flex items-center rounded-full bg-muted overflow-hidden">
+                <span className="px-3 py-1.5 text-xs font-semibold text-muted-foreground border-r border-white/60">Tech</span>
                 <Select value={techFilter} onValueChange={(v) => setTechFilter(v as TechFilter)}>
-                  <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[80px] bg-transparent text-primary-foreground focus:ring-primary-foreground/40">
+                  <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[80px] bg-transparent text-foreground focus:ring-ring/40">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -564,10 +617,10 @@ export default function Customers() {
               </div>
             )}
 
-            <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden">
-              <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">Route</span>
+            <div className="flex items-center rounded-full bg-muted overflow-hidden">
+              <span className="px-3 py-1.5 text-xs font-semibold text-muted-foreground border-r border-white/60">Route</span>
               <Select value={routeFilter} onValueChange={(v) => setRouteFilter(v as any)}>
-                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[80px] bg-transparent text-primary-foreground focus:ring-primary-foreground/40">
+                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[80px] bg-transparent text-foreground focus:ring-ring/40">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -580,14 +633,14 @@ export default function Customers() {
           </div>
 
           <div className="relative w-full md:w-[220px]">
-            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-primary-foreground/60" />
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <input
               type="text"
               aria-label="Search clients"
               placeholder="Search clients..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="w-full rounded-lg border border-primary-foreground/20 bg-primary-foreground/10 py-2 pl-9 pr-3 text-sm text-primary-foreground placeholder:text-primary-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary-foreground/40"
+              className="w-full rounded-full border border-transparent bg-muted/70 py-2 pl-9 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus-visible:ring-[3px] focus-visible:ring-ring/20"
             />
           </div>
         </GradientPanelHeader>
@@ -614,31 +667,10 @@ export default function Customers() {
               <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
               <p className="text-sm text-muted-foreground">Loading clients...</p>
             </div>
-          ) : customersFailed ? (
-            <QueryErrorState
-              variant="inline"
-              title="Couldn't load clients"
-              error={customersError}
-              onRetry={refetchCustomers}
-            />
           ) : filtered.length === 0 ? (
             <div className="py-16 text-center">
-              <div className="h-16 w-16 rounded-full bg-muted/50 flex items-center justify-center mx-auto mb-3">
-                <CheckSquare className="h-7 w-7 text-muted-foreground/40" />
-              </div>
-              <p className="text-sm font-medium text-muted-foreground">
-                {hasActiveFilters ? "No clients match your filters" : "No clients yet"}
-              </p>
-              <p className="text-xs text-muted-foreground/70 mt-1">
-                {hasActiveFilters
-                  ? "Try adjusting your search or filters."
-                  : "Add your first client to get started."}
-              </p>
-              {!hasActiveFilters && canCreateClient && (
-                <Button onClick={() => setShowAdd(true)} className="mt-4 gap-2">
-                  <Plus className="h-4 w-4" /> New Client
-                </Button>
-              )}
+              <p className="text-sm font-medium text-muted-foreground">No clients found</p>
+              <p className="text-xs text-muted-foreground/70 mt-1">Try adjusting your search or filters</p>
             </div>
           ) : (
             <>
@@ -658,9 +690,6 @@ export default function Customers() {
                   </TableHead>
                   <TableHead className="cursor-pointer select-none" onClick={() => handleSort("address")}>
                     <span className="flex items-center">Address <SortIcon col="address" /></span>
-                  </TableHead>
-                  <TableHead className="cursor-pointer select-none" onClick={() => handleSort("email")}>
-                    <span className="flex items-center">Email <SortIcon col="email" /></span>
                   </TableHead>
                   <TableHead className="cursor-pointer select-none" onClick={() => handleSort("phone")}>
                     <span className="flex items-center">Phone <SortIcon col="phone" /></span>
@@ -712,26 +741,14 @@ export default function Customers() {
                 </div>
               ))}
             </>
-          ) : customersFailed ? (
-            <QueryErrorState
-              title="Couldn't load clients"
-              error={customersError}
-              onRetry={refetchCustomers}
-            />
           ) : filtered.length === 0 ? (
             <div className="py-16 text-center">
               <div className="h-16 w-16 rounded-full bg-muted/50 flex items-center justify-center mx-auto mb-3">
                 <CheckSquare className="h-7 w-7 text-muted-foreground/40" />
               </div>
-              <p className="text-sm font-medium text-muted-foreground">
-                {hasActiveFilters ? "No clients match your filters" : "No clients yet"}
-              </p>
-              <p className="text-xs text-muted-foreground/70 mt-1">
-                {hasActiveFilters
-                  ? "Try adjusting your search or filters."
-                  : "Add your first client to get started."}
-              </p>
-              {!hasActiveFilters && canCreateClient && (
+              <p className="text-sm font-medium text-muted-foreground">No clients found</p>
+              <p className="text-xs text-muted-foreground/70 mt-1">Try adjusting your search or filters</p>
+              {canEdit && (
                 <button onClick={() => setShowAdd(true)} className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-primary text-primary-foreground text-sm font-medium">
                   <Plus className="h-4 w-4" /> Add Client
                 </button>
@@ -785,11 +802,6 @@ export default function Customers() {
                       <p className="text-[10px] text-muted-foreground/60">{formatLastActivity(c.last_activity_at)}</p>
                     </div>
                   </div>
-                  {c.email && (
-                    <p className="text-xs text-muted-foreground mt-2 ml-12 flex items-center gap-1 truncate">
-                      <Mail className="h-3 w-3 shrink-0" />{c.email}
-                    </p>
-                  )}
                   {c.phone && (
                     <p className="text-xs text-muted-foreground mt-2 ml-12 flex items-center gap-1">
                       <Phone className="h-3 w-3 shrink-0" />{c.phone}
@@ -822,72 +834,48 @@ export default function Customers() {
         </button>
       )}
 
-      {/* Add Client Dialog */}
-      <Dialog open={showAdd} onOpenChange={setShowAdd}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>New Client</DialogTitle>
-            <DialogDescription>Create a new client record</DialogDescription>
-          </DialogHeader>
-          <div className="space-y-4 py-2">
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Label className="text-xs font-semibold text-muted-foreground">First Name <span className="text-destructive">*</span></Label>
-                <Input className="mt-1.5" value={addForm.first_name} onChange={(e) => setAddForm((f) => ({ ...f, first_name: e.target.value }))} placeholder="John" />
-              </div>
-              <div>
-                <Label className="text-xs font-semibold text-muted-foreground">Last Name <span className="text-destructive">*</span></Label>
-                <Input className="mt-1.5" value={addForm.last_name} onChange={(e) => setAddForm((f) => ({ ...f, last_name: e.target.value }))} placeholder="Smith" />
-              </div>
-            </div>
-            <div>
-              <Label className="text-xs font-semibold text-muted-foreground">Email</Label>
-              <Input className="mt-1.5" type="email" value={addForm.email} onChange={(e) => setAddForm((f) => ({ ...f, email: e.target.value }))} placeholder="john@email.com" />
-            </div>
-            <div>
-              <Label className="text-xs font-semibold text-muted-foreground">Phone</Label>
-              <PhoneInput className="mt-1.5" value={addForm.phone} onChange={(v) => setAddForm((f) => ({ ...f, phone: v }))} />
-            </div>
-            <div>
-              <Label className="text-xs font-semibold text-muted-foreground">Status</Label>
-              <Select value={addForm.status} onValueChange={(v) => setAddForm((f) => ({ ...f, status: v as "lead" | "active" }))}>
-                <SelectTrigger className="mt-1.5"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="lead">Lead</SelectItem>
-                  <SelectItem value="active">Active</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div>
-              <Label className="text-xs font-semibold text-muted-foreground">Notes</Label>
-              <Input className="mt-1.5" value={addForm.notes} onChange={(e) => setAddForm((f) => ({ ...f, notes: e.target.value }))} placeholder="Optional notes..." />
-            </div>
+      {/* Add Lead / Client side panel */}
+      {showAdd && (
+        <div className="fixed inset-y-0 right-0 z-50 w-full sm:w-[520px] max-w-full border-l border-border bg-background shadow-[var(--elevation-3)] flex flex-col animate-in slide-in-from-right duration-200">
+          <div className="flex-1 overflow-y-auto">
+            <LeadCreatePanel
+              allowTypeSelect
+              defaultType="lead"
+              onClose={() => setShowAdd(false)}
+              onCreated={() => {
+                setShowAdd(false);
+                queryClient.invalidateQueries({ queryKey: ["customers-with-locations"] });
+              }}
+            />
           </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setShowAdd(false)}>Cancel</Button>
-            <Button onClick={handleAdd}>Add Client</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        </div>
+      )}
 
-      {/* Archive Confirm Dialog */}
-      <Dialog open={showArchiveConfirm} onOpenChange={setShowArchiveConfirm}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Archive {selectedIds.size} Client(s)</DialogTitle>
-            <DialogDescription>
-              This will archive the selected client(s) and deactivate all their locations, removing them from routes.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setShowArchiveConfirm(false)}>Cancel</Button>
-            <Button variant="destructive" onClick={handleArchiveSelected} disabled={archiving}>
-              {archiving ? <Loader2 className="h-4 w-4 animate-spin mr-1" /> : <Archive className="h-4 w-4 mr-1" />}
-              Archive
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* Guard rail: active client with no route assignment */}
+      <AlertDialog open={showNoTechWarn} onOpenChange={setShowNoTechWarn}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>No route assignment</AlertDialogTitle>
+            <AlertDialogDescription>
+              An active client needs a property with an assigned technician, and no technician
+              is selected. Did you mean to save this contact as a lead with no active route
+              assignment? Go back to pick a technician instead.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Go back</AlertDialogCancel>
+            <AlertDialogAction onClick={() => handleAdd(true)}>Save as lead</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Archive Confirm Dialog — reason + cascade confirmation */}
+      <ArchiveCustomerDialog
+        open={showArchiveConfirm}
+        onOpenChange={setShowArchiveConfirm}
+        count={selectedIds.size}
+        onConfirm={handleArchiveSelected}
+      />
     </div>
   );
 }

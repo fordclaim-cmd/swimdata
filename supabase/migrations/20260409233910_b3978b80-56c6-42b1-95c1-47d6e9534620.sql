@@ -1,0 +1,1 @@
+ALTER TABLE public.requests ADD COLUMN scheduled_time time without time zone DEFAULT NULL;

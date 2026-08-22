@@ -1,3 +1,4 @@
+import { isSamePasswordError } from "@/lib/password-errors";
 import { useEffect, useState, useMemo, useRef } from "react";
 import PhoneInput from "@/components/PhoneInput";
 import { useAuth } from "@/hooks/useAuth";
@@ -31,6 +32,7 @@ import AdminImportExport from "@/components/admin/AdminImportExport";
 import AdminDuplicateCustomers from "@/components/admin/AdminDuplicateCustomers";
 import PhotoCompressionBackfill from "@/components/admin/PhotoCompressionBackfill";
 import LocationCoordsBackfill from "@/components/admin/LocationCoordsBackfill";
+import AdminAutomations from "@/components/admin/AdminAutomations";
 import AdminAuditLog from "@/components/admin/AdminAuditLog";
 import AdminEmailLog from "@/components/admin/AdminEmailLog";
 import MobileHeader from "@/components/MobileHeader";
@@ -47,6 +49,9 @@ function ProfileContent() {
   const [fullName, setFullName] = useState("");
   const [phone, setPhone] = useState("");
   const [saving, setSaving] = useState(false);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [changingPassword, setChangingPassword] = useState(false);
 
   useEffect(() => {
     if (user) {
@@ -69,7 +74,29 @@ function ProfileContent() {
   const roleLabel = role === "admin" ? "Admin"
     : role === "manager" ? "Manager"
     : role === "office" ? "Office Support"
+    : role === "hr" ? "HR"
     : (profile ? (AGENT_TYPE_LABELS[profile.agent_type] || profile.agent_type) : "");
+
+  const handleChangePassword = async () => {
+    if (newPassword.length < 6) {
+      toast({ title: "Password must be at least 6 characters", variant: "destructive" });
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      toast({ title: "Passwords do not match", variant: "destructive" });
+      return;
+    }
+    setChangingPassword(true);
+    const { error } = await supabase.auth.updateUser({ password: newPassword });
+    setChangingPassword(false);
+    if (error && !isSamePasswordError(error)) {
+      toast({ title: "Couldn't update password", description: error.message, variant: "destructive" });
+      return;
+    }
+    setNewPassword("");
+    setConfirmPassword("");
+    toast({ title: "Password updated" });
+  };
 
   return (
     <div className="space-y-6">
@@ -101,6 +128,26 @@ function ProfileContent() {
           </div>
           <Button onClick={handleSave} disabled={saving} className="w-full">
             <Save className="mr-2 h-4 w-4" /> {saving ? "Saving..." : "Save Changes"}
+          </Button>
+        </CardContent>
+      </Card>
+
+      <Card className="border-border">
+        <CardHeader>
+          <CardTitle className="text-base">Change Password</CardTitle>
+          <CardDescription>Use at least 6 characters.</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="space-y-2">
+            <Label>New password</Label>
+            <Input type="password" autoComplete="new-password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="New password" />
+          </div>
+          <div className="space-y-2">
+            <Label>Confirm new password</Label>
+            <Input type="password" autoComplete="new-password" value={confirmPassword} onChange={(e) => setConfirmPassword(e.target.value)} placeholder="Re-enter new password" />
+          </div>
+          <Button onClick={handleChangePassword} disabled={changingPassword} className="w-full">
+            {changingPassword ? "Updating..." : "Update Password"}
           </Button>
         </CardContent>
       </Card>

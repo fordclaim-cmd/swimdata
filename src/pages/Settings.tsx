@@ -1,10 +1,9 @@
-import { lazy, Suspense } from "react";
-import { useSearchParams } from "react-router-dom";
+import { lazy, Suspense, useState } from "react";
 import { useAuth } from "@/hooks/useAuth";
 import {
   LogOut, Users, SlidersHorizontal, Bell, DatabaseBackup, UserCircle, Plug,
   Building2, Palette, Briefcase, Package, CreditCard, Receipt, Bot,
-  ChevronRight, History, Eye, Mail,
+  ChevronRight, History, Eye, Mail, Smartphone,
 } from "lucide-react";
 import { Separator } from "@/components/ui/separator";
 import AdminCustomFields from "@/components/admin/AdminCustomFields";
@@ -12,8 +11,11 @@ import AdminImportExport from "@/components/admin/AdminImportExport";
 import AdminDuplicateCustomers from "@/components/admin/AdminDuplicateCustomers";
 import PhotoCompressionBackfill from "@/components/admin/PhotoCompressionBackfill";
 import LocationCoordsBackfill from "@/components/admin/LocationCoordsBackfill";
+import AdminAutomations from "@/components/admin/AdminAutomations";
 import AdminAuditLog from "@/components/admin/AdminAuditLog";
 import AdminEmailLog from "@/components/admin/AdminEmailLog";
+import AppVersionManager from "@/components/admin/AppVersionManager";
+import UploadHealthWidget from "@/components/UploadHealthWidget";
 import MobileHeader from "@/components/MobileHeader";
 import { useIsMobile } from "@/hooks/use-mobile";
 
@@ -39,6 +41,7 @@ const businessManagementItems = [
   { id: "custom-fields", label: "Custom Fields", icon: SlidersHorizontal },
   { id: "online-payments", label: "Online Payments", icon: CreditCard },
   { id: "expense-tracking", label: "Expense Tracking", icon: Receipt },
+  { id: "automations", label: "Automations", icon: Bot },
   { id: "client-hub", label: "Client Hub Preview", icon: Eye },
 ];
 
@@ -52,7 +55,11 @@ export default function Settings() {
   const { isAdmin, isManager, signOut } = useAuth();
   const showAdminSection = isAdmin || isManager;
   const isMobile = useIsMobile();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const [activeSection, setActiveSection] = useState<SettingsSection | null>(null);
+  const effectiveSection: SettingsSection = activeSection ?? (showAdminSection ? "company-settings" : "profile");
+
+  // Business Management settings are for owners/managers only.
+  const businessItems = showAdminSection ? businessManagementItems : [];
 
   const accountItems = [
     { id: "profile", label: "Profile", icon: UserCircle },
@@ -61,29 +68,19 @@ export default function Settings() {
     ...(isAdmin ? [{ id: "data", label: "Import / Export", icon: DatabaseBackup }] : []),
     ...(isAdmin ? [{ id: "duplicates", label: "Duplicate Cleanup", icon: Users }] : []),
     ...(isAdmin ? [{ id: "integrations", label: "Integrations", icon: Plug }] : []),
+    ...(isAdmin ? [{ id: "app-versions", label: "App Versions", icon: Smartphone }] : []),
     ...(isAdmin ? [{ id: "audit-log", label: "Audit Log", icon: History }] : []),
     ...(isAdmin ? [{ id: "email-log", label: "Email Log", icon: Mail }] : []),
   ];
 
-  const allItems = [...businessManagementItems, ...accountItems];
-
-  // The section lives in the URL so it can be linked, survives a refresh, and gives the
-  // Android back gesture something to pop. Unknown ids (or admin-only ids for a non-admin,
-  // since accountItems is role-filtered) fall back to the default section.
-  const sectionParam = searchParams.get("section");
-  const activeSection: SettingsSection | null =
-    sectionParam && allItems.some((i) => i.id === sectionParam) ? sectionParam : null;
-  const effectiveSection: SettingsSection = activeSection ?? "company-settings";
+  const allItems = [...businessItems, ...accountItems];
   const currentItem = allItems.find((i) => i.id === activeSection);
 
-  const setActiveSection = (id: SettingsSection | null) => {
-    const next = new URLSearchParams(searchParams);
-    if (id) next.set("section", id);
-    else next.delete("section");
-    setSearchParams(next);
-  };
-
   const renderContent = () => {
+    // Hard guard: never render business settings for non-admin/manager roles.
+    if (!showAdminSection && !accountItems.some((i) => i.id === effectiveSection)) {
+      return <ProfileTab />;
+    }
     switch (effectiveSection) {
       case "company-settings": return <CompanyTab />;
       case "branding": return <BrandingTab onNavigateToBusinessProfiles={() => setActiveSection("business-profiles")} />;
@@ -92,6 +89,7 @@ export default function Settings() {
       case "custom-fields": return <AdminCustomFields />;
       case "online-payments": return <OnlinePaymentsTab />;
       case "expense-tracking": return <ExpenseTrackingTab />;
+      case "automations": return <AdminAutomations />;
       case "client-hub": return <ClientHubPreviewTab />;
       case "profile": return <ProfileTab />;
       case "users": return <ManageTeamTab />;
@@ -100,6 +98,7 @@ export default function Settings() {
         <div className="space-y-6">
           <h2 className="text-xl font-bold text-foreground">Import / Export</h2>
           <AdminImportExport />
+          <UploadHealthWidget />
           <PhotoCompressionBackfill />
           <LocationCoordsBackfill />
         </div>
@@ -112,6 +111,7 @@ export default function Settings() {
         </div>
       );
       case "integrations": return <IntegrationsTab />;
+      case "app-versions": return <AppVersionManager />;
       case "audit-log": return <AdminAuditLog />;
       case "email-log": return <AdminEmailLog />;
       default: return <CompanyTab />;
@@ -132,7 +132,7 @@ export default function Settings() {
         }
       />
 
-      <div className="mx-auto w-full max-w-[1400px] flex gap-4 p-4 pb-24">
+      <div className="w-full flex gap-4 p-4 pb-24">
         <aside className="w-64 shrink-0 hidden md:block">
           <div className="rounded-2xl glass-panel overflow-hidden sticky top-4">
             <div className="pool-gradient px-4 py-3">
@@ -140,10 +140,10 @@ export default function Settings() {
               <div className="text-[11px] text-primary-foreground/80">Configure your workspace</div>
             </div>
             <div className="p-3 space-y-4">
-              <div>
+              {businessItems.length > 0 && <div>
                 <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mb-2 px-1">Business Management</p>
                 <nav className="space-y-0.5">
-                  {businessManagementItems.map((item) => (
+                  {businessItems.map((item) => (
                     <button
                       key={item.id}
                       onClick={() => setActiveSection(item.id)}
@@ -153,7 +153,7 @@ export default function Settings() {
                     </button>
                   ))}
                 </nav>
-              </div>
+              </div>}
 
               <div>
                 <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mb-2 px-1">Account</p>
@@ -186,10 +186,10 @@ export default function Settings() {
         <div className="md:hidden w-full">
           {!activeSection ? (
             <div className="p-4 space-y-6">
-              <div>
+              {businessItems.length > 0 && <div>
                 <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mb-2 px-1">Business Management</p>
                 <nav className="rounded-xl border border-border bg-card overflow-hidden divide-y divide-border">
-                  {businessManagementItems.map((item) => {
+                  {businessItems.map((item) => {
                     const Icon = item.icon;
                     return (
                       <button
@@ -204,7 +204,7 @@ export default function Settings() {
                     );
                   })}
                 </nav>
-              </div>
+              </div>}
               <div>
                 <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mb-2 px-1">Account</p>
                 <nav className="rounded-xl border border-border bg-card overflow-hidden divide-y divide-border">
@@ -237,7 +237,7 @@ export default function Settings() {
           )}
         </div>
 
-        <main className={`flex-1 hidden md:block ${effectiveSection === "users" || effectiveSection === "data" || effectiveSection === "audit-log" ? "max-w-[1400px]" : "max-w-3xl"}`}>
+        <main className={`flex-1 hidden md:block ${effectiveSection === "users" || effectiveSection === "data" || effectiveSection === "audit-log" ? "w-full" : "max-w-3xl"}`}>
           <div className="rounded-2xl glass-panel overflow-hidden">
             <div className="pool-gradient px-4 py-3">
               <div className="text-sm font-bold tracking-wide text-primary-foreground">

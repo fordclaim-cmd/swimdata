@@ -16,12 +16,34 @@ export function haversineDistance(
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+/**
+ * Hard ceiling on any position lookup. Platform `timeout` options are not
+ * always honored (a pending permission prompt or a disabled location service
+ * can hang forever), and GPS is monitoring-only here — it must never stall a
+ * technician's check-in.
+ */
+const POSITION_TIMEOUT_MS = 8000;
+
+function withTimeout<T>(p: Promise<T>, ms = POSITION_TIMEOUT_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("Location request timed out")), ms);
+    p.then(
+      (v) => { clearTimeout(t); resolve(v); },
+      (e) => { clearTimeout(t); reject(e); }
+    );
+  });
+}
+
 /** Get current position as a promise (works in browser + Capacitor) */
 export async function getCurrentPosition(): Promise<{ lat: number; lng: number }> {
+  return withTimeout(getCurrentPositionInner());
+}
+
+async function getCurrentPositionInner(): Promise<{ lat: number; lng: number }> {
   // Try Capacitor Geolocation first
   try {
     const { Geolocation } = await import("@capacitor/geolocation");
-    const pos = await Geolocation.getCurrentPosition({ enableHighAccuracy: true, timeout: 10000 });
+    const pos = await Geolocation.getCurrentPosition({ enableHighAccuracy: true, timeout: 7000 });
     return { lat: pos.coords.latitude, lng: pos.coords.longitude };
   } catch {
     // Fallback to browser Geolocation API
@@ -35,7 +57,7 @@ export async function getCurrentPosition(): Promise<{ lat: number; lng: number }
     navigator.geolocation.getCurrentPosition(
       (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
       (err) => reject(err),
-      { enableHighAccuracy: true, timeout: 10000 }
+      { enableHighAccuracy: true, timeout: 7000 }
     );
   });
 }

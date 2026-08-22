@@ -1,130 +1,152 @@
 import { useState } from "react";
-import { Copy, Loader2, MailWarning } from "lucide-react";
+import { X, Loader2, Send, MoreHorizontal } from "lucide-react";
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Label } from "@/components/ui/label";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
-import { useToast } from "@/hooks/use-toast";
 
 interface QuoteEmailDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onSend: (payload: { subject: string; message: string; sendCopy: boolean }) => Promise<void>;
   customerName: string;
   customerEmail: string | null;
   quoteNumber: string;
-  /** Records that the quote was sent by hand — it does not send anything. */
-  onMarkSent?: () => Promise<void>;
-  /** Legacy alias for onMarkSent, kept so existing callers still compile. */
-  onSend?: () => Promise<void>;
-  /** Unused — kept so existing callers still compile. */
-  companyName?: string;
+  companyName: string;
   companyEmail?: string | null;
-  totalFormatted?: string;
+  totalFormatted: string;
 }
 
-/**
- * There is no quote template in the server-side transactional email registry
- * (only visit-report, invoice-portal-link and the payment templates), so there
- * is nothing to send. This dialog says so instead of quietly flipping the quote
- * to "sent" and pretending an email went out.
- */
 export default function QuoteEmailDialog({
-  open, onOpenChange,
+  open, onOpenChange, onSend,
   customerName, customerEmail, quoteNumber,
-  onMarkSent, onSend,
+  companyName, companyEmail, totalFormatted,
 }: QuoteEmailDialogProps) {
-  const { toast } = useToast();
-  const [marking, setMarking] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [sendCopy, setSendCopy] = useState(false);
 
-  const markSent = onMarkSent || onSend;
+  const firstName = customerName.split(" ")[0];
+  const today = new Date().toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
 
-  const handleMarkSent = async () => {
-    if (!markSent) return;
-    setMarking(true);
+  const defaultSubject = `Quote from ${companyName}  - ${today}`;
+  const defaultBody = `Hi ${firstName},
+
+Thank you for asking us to quote on your project.
+
+The quote total is ${totalFormatted} as of ${today}.
+
+If you have any questions or concerns regarding this quote, please don't hesitate to get in touch with us${companyEmail ? ` at ${companyEmail}` : ""}.
+
+Sincerely,
+
+${companyName}`;
+
+  const [subject, setSubject] = useState(defaultSubject);
+  const [body, setBody] = useState(defaultBody);
+
+  const handleSend = async () => {
+    setSending(true);
     try {
-      await markSent();
+      await onSend({ subject, message: body, sendCopy });
       onOpenChange(false);
     } catch {
       // error handled by parent
     } finally {
-      setMarking(false);
+      setSending(false);
     }
-  };
-
-  const copyEmail = () => {
-    if (!customerEmail) return;
-    navigator.clipboard.writeText(customerEmail);
-    toast({ title: "Email address copied" });
   };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[520px] p-0 gap-0">
-        <DialogHeader className="p-6 pb-3">
+      <DialogContent className="sm:max-w-[900px] p-0 gap-0 max-h-[90vh] overflow-hidden">
+        <DialogHeader className="p-6 pb-4">
           <DialogTitle className="text-lg font-semibold">
             Email quote #{quoteNumber} to {customerName}
           </DialogTitle>
         </DialogHeader>
 
-        <div className="px-6 pb-5 space-y-4">
-          <div className="rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-900 dark:bg-amber-950/40 p-4 space-y-1.5">
+        <div className="flex flex-col overflow-y-auto max-h-[calc(90vh-140px)]">
+          {/* Left: Email composition */}
+          <div className="flex-1 px-6 pb-4 space-y-4 min-w-0">
+            {/* To field */}
             <div className="flex items-center gap-2">
-              <MailWarning className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
-              <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
-                Quote email isn't set up yet
-              </p>
+              <Label className="text-sm text-muted-foreground w-8 shrink-0">To</Label>
+              <div className="flex-1 flex items-center gap-2 border border-border rounded-md px-3 py-2 bg-background">
+                {customerEmail ? (
+                  <Badge variant="secondary" className="gap-1 font-normal">
+                    {customerEmail}
+                    <X className="h-3 w-3 opacity-50" />
+                  </Badge>
+                ) : (
+                  <span className="text-sm text-muted-foreground">No email on file</span>
+                )}
+              </div>
+              <Button variant="ghost" size="icon" className="h-8 w-8 shrink-0">
+                <MoreHorizontal className="h-4 w-4" />
+              </Button>
             </div>
-            <p className="text-xs text-amber-900/80 dark:text-amber-200/80">
-              Swimdata can email invoices and visit reports, but there is no quote email template
-              on the server, so nothing would reach {customerName.split(" ")[0]}. This quote has
-              not been marked as sent.
-            </p>
-          </div>
 
-          <div className="space-y-1.5">
-            <p className="text-sm font-medium text-foreground">What an owner needs to set up</p>
-            <ul className="list-disc pl-4 space-y-1 text-xs text-muted-foreground">
-              <li>
-                Add a quote template to the transactional email registry
-                (<code className="text-[11px]">supabase/functions/_shared/transactional-email-templates</code>).
-              </li>
-              <li>
-                Add a send action that mints a client-portal link for the quote — the client portal
-                already serves quotes, so only the send path is missing.
-              </li>
-            </ul>
-          </div>
+            {/* Subject */}
+            <div className="space-y-1.5">
+              <Label htmlFor="quote-email-subject" className="text-sm text-muted-foreground">Subject</Label>
+              <Input
+                id="quote-email-subject"
+                value={subject}
+                onChange={(e) => setSubject(e.target.value)}
+                className="text-sm"
+              />
+            </div>
 
-          <div className="space-y-1.5">
-            <p className="text-sm font-medium text-foreground">In the meantime</p>
+            {/* Message */}
+            <div className="space-y-1.5">
+              <Label className="text-sm text-muted-foreground">Message</Label>
+              <Textarea
+                value={body}
+                onChange={(e) => setBody(e.target.value)}
+                rows={12}
+                className="text-sm resize-y"
+              />
+            </div>
+
             <p className="text-xs text-muted-foreground">
-              Use Print / PDF to save the quote, send it from your own email, then record it here.
+              Your client gets a secure link to view and approve this quote in their Client Hub.
             </p>
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              {customerEmail ? (
-                <Button variant="outline" size="sm" className="gap-1.5" onClick={copyEmail}>
-                  <Copy className="h-3.5 w-3.5" /> {customerEmail}
-                </Button>
-              ) : (
-                <span className="text-xs text-muted-foreground">No email on file for this customer.</span>
-              )}
+
+            {/* Send me a copy */}
+            <div className="flex items-center gap-2">
+              <Checkbox
+                id="quote-send-copy"
+                checked={sendCopy}
+                onCheckedChange={(v) => setSendCopy(!!v)}
+              />
+              <Label htmlFor="quote-send-copy" className="text-sm font-normal cursor-pointer">
+                Send me a copy
+              </Label>
             </div>
           </div>
         </div>
 
         <Separator />
 
+        {/* Footer */}
         <div className="flex items-center justify-end gap-2 p-4">
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={marking}>
-            Close
+          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={sending}>
+            Cancel
           </Button>
-          {markSent && (
-            <Button onClick={handleMarkSent} disabled={marking} className="gap-1.5">
-              {marking && <Loader2 className="h-4 w-4 animate-spin" />}
-              I sent it myself — mark as sent
-            </Button>
-          )}
+          <Button
+            onClick={handleSend}
+            disabled={sending || !customerEmail}
+            className="gap-1.5 bg-primary hover:bg-primary-hover text-white"
+          >
+            {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+            Send Email
+          </Button>
         </div>
       </DialogContent>
     </Dialog>

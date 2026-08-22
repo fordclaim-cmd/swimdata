@@ -31,7 +31,7 @@ export default function CustomerReports() {
   }, []);
 
   return (
-    <div className="container max-w-[1400px] mx-auto px-4 py-6">
+    <div className="container w-full px-4 py-6">
       <div className="mb-4">
         <h1 className="text-2xl font-bold text-foreground">Customer Reports</h1>
         <p className="text-sm text-muted-foreground">

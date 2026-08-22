@@ -1,6 +1,6 @@
 import { useState, useMemo } from "react";
 import { Search, Package, ChevronDown } from "lucide-react";
-import { useProductsServices, type ProductService } from "@/hooks/use-products-services";
+import { useProductsServices, productPrice, type ProductService } from "@/hooks/use-products-services";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
@@ -83,11 +83,9 @@ export default function ProductServicePicker({ onSelect, className }: ProductSer
                   <Badge variant="secondary" className="text-[10px] capitalize">
                     {p.type}
                   </Badge>
-                  {p.unit_cost != null && (
-                    <span className="text-xs font-medium text-foreground">
-                      ${Number(p.unit_cost).toFixed(2)}
-                    </span>
-                  )}
+                  <span className="text-xs font-medium text-foreground">
+                    ${productPrice(p).toFixed(2)}
+                  </span>
                 </div>
               </button>
             ))

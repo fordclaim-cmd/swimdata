@@ -22,7 +22,7 @@ interface TechProfile {
 interface Visit {
   id: string;
   agent_id: string;
-  property_id: string;
+  location_id: string;
   status: string;
   visit_type: string;
   scheduled_time: string | null;
@@ -53,20 +53,31 @@ export default function AdminDashboard() {
   const [expandedTech, setExpandedTech] = useState<string | null>(null);
   const [thisMonthStats, setThisMonthStats] = useState<MonthStats>({ customersServiced: 0, locationsServiced: 0, routeStopsMade: 0, jobsCompleted: 0 });
   const [lastMonthStats, setLastMonthStats] = useState<MonthStats>({ customersServiced: 0, locationsServiced: 0, routeStopsMade: 0, jobsCompleted: 0 });
+  const [poolCounts, setPoolCounts] = useState<{ monthly: number; nonMonthly: number } | null>(null);
+
+  useEffect(() => {
+    (async () => {
+      const [monthly, nonMonthly] = await Promise.all([
+        supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true),
+        supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).or("monthly_service_client.is.null,monthly_service_client.eq.false"),
+      ]);
+      setPoolCounts({ monthly: monthly.count || 0, nonMonthly: nonMonthly.count || 0 });
+    })();
+  }, []);
 
   // Load monthly stats
   useEffect(() => {
     async function loadMonthStats(start: string, end: string): Promise<MonthStats> {
       const { data: completedVisits } = await supabase
         .from("visits")
-        .select("id, property_id, locations(customer_id)")
+        .select("id, location_id, locations(customer_id)")
         .eq("status", "completed")
         .gte("scheduled_date", start)
         .lte("scheduled_date", end);
 
       const vArr = completedVisits || [];
       const uniqueCustomers = new Set(vArr.map((v: any) => v.locations?.customer_id).filter(Boolean));
-      const uniqueLocations = new Set(vArr.map((v: any) => v.property_id));
+      const uniqueLocations = new Set(vArr.map((v: any) => v.location_id));
 
       // Count completed jobs in the period
       const { count: jobsCount } = await supabase
@@ -102,7 +113,7 @@ export default function AdminDashboard() {
         supabase.from("profiles").select("user_id, full_name, agent_type").order("full_name"),
         supabase
           .from("visits")
-          .select("id, agent_id, property_id, status, visit_type, scheduled_time, route_order, locations(name, address, city, customers(name))")
+          .select("id, agent_id, location_id, status, visit_type, scheduled_time, route_order, locations(name, address, city, customers(name))")
           .eq("scheduled_date", dateStr)
           .order("route_order", { ascending: true }),
       ]);
@@ -120,7 +131,7 @@ export default function AdminDashboard() {
       .on("postgres_changes", { event: "*", schema: "public", table: "visits", filter: `scheduled_date=eq.${dateStr}` }, () => {
         supabase
           .from("visits")
-          .select("id, agent_id, property_id, status, visit_type, scheduled_time, route_order, locations(name, address, city, customers(name))")
+          .select("id, agent_id, location_id, status, visit_type, scheduled_time, route_order, locations(name, address, city, customers(name))")
           .eq("scheduled_date", dateStr)
           .order("route_order", { ascending: true })
           .then(({ data }) => setVisits((data || []) as unknown as Visit[]));
@@ -174,6 +185,28 @@ export default function AdminDashboard() {
         <div className="mx-auto max-w-4xl">
           <div className="flex items-center justify-between mb-4">
             <h1 className="text-xl font-bold text-foreground">Dashboard</h1>
+          </div>
+          <div className="grid grid-cols-2 gap-4 mb-4">
+            <button
+              onClick={() => navigate("/pools?status=monthly")}
+              className="rounded-xl border border-border bg-card p-5 text-left transition-shadow hover:shadow-lg"
+            >
+              <div className="flex items-center gap-2 mb-2">
+                <Droplets className="h-4 w-4 text-primary" />
+                <p className="text-xs font-medium text-muted-foreground">Active Monthly Pools</p>
+              </div>
+              <p className="text-3xl font-extrabold text-card-foreground">{poolCounts?.monthly ?? "—"}</p>
+            </button>
+            <button
+              onClick={() => navigate("/pools?status=non_monthly")}
+              className="rounded-xl border border-border bg-card p-5 text-left transition-shadow hover:shadow-lg"
+            >
+              <div className="flex items-center gap-2 mb-2">
+                <Droplets className="h-4 w-4 text-accent" />
+                <p className="text-xs font-medium text-muted-foreground">Non-Monthly Pools</p>
+              </div>
+              <p className="text-3xl font-extrabold text-card-foreground">{poolCounts?.nonMonthly ?? "—"}</p>
+            </button>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {/* This Month */}

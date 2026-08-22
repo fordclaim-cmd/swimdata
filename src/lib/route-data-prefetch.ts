@@ -53,7 +53,7 @@ const dataPrefetchers: Record<string, Prefetcher[]> = {
         queryFn: async () => {
           const { data } = await supabase
             .from("tasks")
-            .select("id, subject, instructions, due_date, reminder_date, status, priority, customer_id, property_id, assigned_to, created_by, completed_at, created_at, updated_at")
+            .select("id, subject, instructions, due_date, reminder_date, status, priority, customer_id, location_id, assigned_to, created_by, completed_at, created_at, updated_at")
             .order("created_at", { ascending: false })
             .limit(500);
           return data || [];
@@ -92,6 +92,17 @@ const dataPrefetchers: Record<string, Prefetcher[]> = {
           return data || [];
         },
       }),
+  ],
+  "/training": [
+    async () => {
+      const { data: { user } } = await supabase.auth.getUser();
+      const userId = user?.id ?? null;
+      const { fetchTrainingOverview } = await import("@/pages/training/Training");
+      return queryClient.prefetchQuery({
+        queryKey: ["training-overview", userId],
+        queryFn: () => fetchTrainingOverview(userId),
+      });
+    },
   ],
   "/routes": [
     // RouteBuilder's two stable queries — Dashboard/Assignments share the

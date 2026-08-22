@@ -31,6 +31,7 @@ import AdminImportExport from "@/components/admin/AdminImportExport";
 import AdminDuplicateCustomers from "@/components/admin/AdminDuplicateCustomers";
 import PhotoCompressionBackfill from "@/components/admin/PhotoCompressionBackfill";
 import LocationCoordsBackfill from "@/components/admin/LocationCoordsBackfill";
+import AdminAutomations from "@/components/admin/AdminAutomations";
 import AdminAuditLog from "@/components/admin/AdminAuditLog";
 import AdminEmailLog from "@/components/admin/AdminEmailLog";
 import MobileHeader from "@/components/MobileHeader";
@@ -65,6 +66,8 @@ function CompanySettingsContent() {
   const [timeFormat, setTimeFormat] = useState("12h");
   const [firstDay, setFirstDay] = useState("sunday");
   const [saving, setSaving] = useState(false);
+  // Load failure guard: never save defaults over a record we couldn't read.
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
 
   const [businessHours, setBusinessHours] = useState([
@@ -78,7 +81,10 @@ function CompanySettingsContent() {
   ]);
 
   useEffect(() => {
-    supabase.from("company_settings").select("*").eq("id", 1).maybeSingle().then(({ data }) => {
+    supabase.from("company_settings").select("*").eq("id", 1).maybeSingle().then(({ data, error }) => {
+      // If the load fails, keep Save disabled: upserting the blank defaults
+      // would silently overwrite the real company record.
+      if (error) setLoadError(error.message);
       if (data) {
         setCompanyName(data.company_name || "");
         setPhone(data.phone || "");
@@ -110,6 +116,7 @@ function CompanySettingsContent() {
   const handleSave = async () => {
     setSaving(true);
     const { error } = await supabase.from("company_settings").upsert({
+      id: 1,
       company_name: companyName,
       phone, email, website, street1, street2, city, state, zip, country,
       tax_name: taxName, tax_id: taxId, tax_rate: parseFloat(taxRate) || 0,
@@ -121,7 +128,7 @@ function CompanySettingsContent() {
       show_business_hours: showBusinessHours,
       business_hours: businessHours,
       updated_at: new Date().toISOString(),
-    } as any, { onConflict: "company_id" });
+    } as any);
     setSaving(false);
     if (error) {
       toast({ title: "Error saving settings", description: error.message, variant: "destructive" });
@@ -343,7 +350,12 @@ function CompanySettingsContent() {
       </Card>
 
       <div className="flex justify-end">
-        <Button onClick={handleSave} disabled={saving}>
+        {loadError && (
+          <div className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+            Couldn't load your current company settings ({loadError}). Saving is disabled so your real data isn't overwritten with blanks — reload the page to retry.
+          </div>
+        )}
+        <Button onClick={handleSave} disabled={saving || !!loadError}>
           {saving ? "Updating..." : "Update Settings"}
         </Button>
       </div>

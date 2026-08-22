@@ -35,6 +35,9 @@ function formatCompact(n: number) {
   return "$" + n.toLocaleString();
 }
 
+const SHOW_UNINVOICED_MONTHLY = false; // hidden until payments are collected
+
+
 async function fetchHomeDashboard() {
   const now = new Date();
   const thisMonthStart = format(startOfMonth(now), "yyyy-MM-dd");
@@ -78,7 +81,7 @@ async function fetchHomeDashboard() {
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true).is("assigned_agent_id", null),
     supabase.from("expenses").select("amount").gte("expense_date", thisMonthStart).lte("expense_date", thisMonthEnd).limit(1000),
     supabase.from("locations").select("id, customer_id, service_cost, name, address, customers(name)").eq("active", true).eq("monthly_service_client", true).limit(1000),
-    supabase.from("customer_subscriptions").select("customer_id, property_id, status").eq("status", "active").limit(1000),
+    supabase.from("customer_subscriptions").select("customer_id, location_id, status").eq("status", "active").limit(1000),
     supabase.from("customer_payment_methods").select("customer_id, autopay_enabled").eq("autopay_enabled", true).limit(1000),
   ]);
 
@@ -159,7 +162,7 @@ async function fetchHomeDashboard() {
 
   // Uninvoiced monthly pools: active monthly locations without subscription/autopay and no paid/sent invoice this month
   const subCustomerIds = new Set((activeSubscriptions || []).map(s => s.customer_id));
-  const subLocationIds = new Set((activeSubscriptions || []).map(s => s.property_id).filter(Boolean));
+  const subLocationIds = new Set((activeSubscriptions || []).map(s => s.location_id).filter(Boolean));
   const autopayCustomerIds = new Set((autopayMethods || []).map(m => m.customer_id));
 
   const thisMonthInvoiceCustomerIds = new Set(
@@ -197,6 +200,8 @@ async function fetchHomeDashboard() {
     recentInvoices,
     activeCustomers: activeCustomers ?? 0,
     totalLocations: totalLocations ?? 0,
+    monthlyPools: (monthlyLocations || []).length,
+    nonMonthlyPools: (totalLocations ?? 0) - (monthlyLocations || []).length,
     requestsNew: newRequests.length,
     requestsOverdue: overdueRequests.length,
     newRequestsList: newRequests.slice(0, 5),
@@ -280,10 +285,12 @@ function UninvoicedPanel({ list, totalCount, totalValue, onClose, navigate }: {
 
 export default function HomeDashboard() {
   const { user, isManager, isAdmin } = useAuth();
-  // Sales pipeline is a management view. This was previously gated by a hardcoded
-  // list of auth.users UUIDs from a different company's tenant, which cannot work
-  // in a multi-tenant product — those IDs exist in no other tenant.
-  const showPipeline = isAdmin || isManager;
+  // Pipeline section is only enabled for specific users (Joe Ford, Ronald Liddell) for now
+  const PIPELINE_ENABLED_USER_IDS = [
+    "9c0eac75-93a5-4ead-926b-9ad3930e8ca4", // Joe Ford
+    "3e5d3d8b-f5c4-4e2c-b186-1a3e716d2214", // Ronald Liddell
+  ];
+  const showPipeline = !!user?.id && PIPELINE_ENABLED_USER_IDS.includes(user.id);
   const navigate = useNavigate();
   const [activePanel, setActivePanel] = useState<DrillPanel>(null);
 
@@ -439,6 +446,38 @@ export default function HomeDashboard() {
             </div>
           )}
         </div>
+
+        {/* ===== POOL COUNTERS (admin/manager) ===== */}
+        {(isManager || isAdmin) && (
+          <div className="grid grid-cols-2 gap-3">
+            <button
+              onClick={() => navigate("/pools?status=monthly")}
+              className="rounded-2xl glass-panel p-3.5 text-left active:scale-[0.97] transition-all shadow-sm border-border hover:border-primary/40"
+            >
+              <div className="flex items-center justify-between mb-2">
+                <div className="h-8 w-8 rounded-lg bg-primary/10 flex items-center justify-center">
+                  <Droplets className="h-4 w-4 text-primary" strokeWidth={2.5} />
+                </div>
+                <ChevronRight className="h-3.5 w-3.5 text-muted-foreground/50" />
+              </div>
+              <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Monthly Pools</p>
+              <p className="text-[26px] font-extrabold text-foreground tracking-tight leading-none mt-1 tabular-nums font-display">{d.monthlyPools}</p>
+            </button>
+            <button
+              onClick={() => navigate("/pools?status=non_monthly")}
+              className="rounded-2xl glass-panel p-3.5 text-left active:scale-[0.97] transition-all shadow-sm border-border hover:border-primary/40"
+            >
+              <div className="flex items-center justify-between mb-2">
+                <div className="h-8 w-8 rounded-lg bg-gold/15 flex items-center justify-center">
+                  <Droplets className="h-4 w-4 text-gold" strokeWidth={2.5} />
+                </div>
+                <ChevronRight className="h-3.5 w-3.5 text-muted-foreground/50" />
+              </div>
+              <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Non-Monthly</p>
+              <p className="text-[26px] font-extrabold text-foreground tracking-tight leading-none mt-1 tabular-nums font-display">{d.nonMonthlyPools}</p>
+            </button>
+          </div>
+        )}
 
         {/* ===== REVENUE HERO (full-width) ===== */}
         <button
@@ -964,7 +1003,7 @@ export default function HomeDashboard() {
         )}
 
         {/* Uninvoiced Monthly Alert */}
-        {d.uninvoicedMonthlyCount > 0 && (
+        {SHOW_UNINVOICED_MONTHLY && d.uninvoicedMonthlyCount > 0 && (
           <>
             <button
               onClick={() => togglePanel("uninvoiced")}

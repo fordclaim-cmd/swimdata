@@ -3,6 +3,9 @@ import { logActivity } from "@/lib/activity-log";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import { invalidateWorkOrderRelated } from "@/lib/query-keys";
+import { REQUEST_TYPE_CONFIG } from "@/lib/request-types";
+import { useRequestFieldDefs, RequestCustomFieldInputs, defaultsFor, isFieldEmpty, saveRequestCustomFields, type FieldValueMap } from "@/components/WorkOrderCustomFields";
 import { useAuth } from "@/hooks/useAuth";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
@@ -16,14 +19,9 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { Calendar } from "@/components/ui/calendar";
-
-const REQUEST_TYPE_CONFIG: Record<string, { label: string; color: string; dot: string }> = {
-  "Service Call": { label: "Service Call", color: "bg-blue-50 text-blue-700 border-blue-200", dot: "bg-blue-500" },
-  "Pool Inspection": { label: "Pool Inspection", color: "bg-emerald-50 text-emerald-700 border-emerald-200", dot: "bg-emerald-500" },
-  "Repair": { label: "Repair", color: "bg-amber-50 text-amber-700 border-amber-200", dot: "bg-amber-500" },
-  "Pool Startup": { label: "Pool Startup", color: "bg-purple-50 text-purple-700 border-purple-200", dot: "bg-purple-500" },
-};
 
 export default function RequestCreate() {
   const navigate = useNavigate();
@@ -31,6 +29,7 @@ export default function RequestCreate() {
   const { user } = useAuth();
   const [saving, setSaving] = useState(false);
   const queryClient = useQueryClient();
+  const isMobile = useIsMobile();
 
   const preCustomer = searchParams.get("customer") || "";
   const leadId = searchParams.get("lead") || "";
@@ -39,8 +38,25 @@ export default function RequestCreate() {
   const [requestType, setRequestType] = useState("");
   const [notes, setNotes] = useState("");
   const [scheduledDate, setScheduledDate] = useState<Date | undefined>();
+  const [dateOpen, setDateOpen] = useState(false);
   const [scheduledTime, setScheduledTime] = useState<string>("");
   const [assignedTo, setAssignedTo] = useState("");
+  // Inline address fix for a selected location/lead with no address on file
+  const [addrForm, setAddrForm] = useState({ address: "", city: "", state: "", zip: "" });
+  const [savingAddress, setSavingAddress] = useState(false);
+  const [addressPromptOpen, setAddressPromptOpen] = useState(false);
+  // New property (location) creation from within the picker
+  const [newPropOpen, setNewPropOpen] = useState(false);
+  const [savingProp, setSavingProp] = useState(false);
+  const [propForm, setPropForm] = useState({ customerId: "", name: "", address: "", city: "", state: "", zip: "" });
+
+  // Type-specific custom fields
+  const { data: customFieldDefs = [] } = useRequestFieldDefs(requestType);
+  const [customValues, setCustomValues] = useState<FieldValueMap>({});
+  useEffect(() => {
+    setCustomValues(defaultsFor(customFieldDefs));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [customFieldDefs.map((d) => d.id).join(",")]);
 
   // Prefill from lead
   const { data: leadRecord } = useQuery({
@@ -57,7 +73,7 @@ export default function RequestCreate() {
   useEffect(() => {
     if (!leadRecord) return;
     setCustomerId(leadRecord.id);
-    if (!requestType) setRequestType("Pool Inspection");
+    if (!requestType) setRequestType("New Client Pool Inspection");
     if (!notes) {
       const parts = [
         (leadRecord as any).notes,
@@ -80,7 +96,10 @@ export default function RequestCreate() {
     staleTime: 0,
     refetchOnMount: "always",
     queryFn: async () => {
-      const { data } = await supabase.from("customers").select("id, name, email, phone").order("name");
+      const { data } = await supabase
+        .from("customers")
+        .select("id, name, email, phone, address, city, state, zip")
+        .order("name");
       return data || [];
     },
   });
@@ -104,7 +123,6 @@ export default function RequestCreate() {
       const { data } = await supabase
         .from("customers")
         .select("id, name, address, city, state, zip, lead_pipeline_status")
-        .not("lead_pipeline_status", "is", null)
         .order("name");
       return data || [];
     },
@@ -146,10 +164,10 @@ export default function RequestCreate() {
     .map((l: any) => ({
       customerId: l.id,
       locationId: null,
-      label: `${l.name} (Lead)`,
+      label: l.lead_pipeline_status ? `${l.name} (Lead)` : l.name,
       sub: [l.address, l.city, l.state].filter(Boolean).join(", ") || "No address on file",
       custName: l.name,
-      isLead: true,
+      isLead: !!l.lead_pipeline_status,
     }));
   const custLocOptions: PickerOpt[] = [...locationOptions, ...leadOptions];
 
@@ -185,14 +203,39 @@ export default function RequestCreate() {
       (selectedLocation && !selectedLocation.address?.trim()) ||
       (selectedLead && !selectedLead.address?.trim());
     if (addressMissing) {
-      toast.error("Please input a valid address for the selected location or lead");
+      setAddressPromptOpen(true);
+      toast.error("Address needed", {
+        description: "Add the service address below and tap Save address — it will be saved to this lead too.",
+      });
       return;
     }
+
     setSaving(true);
 
-    const { error } = await supabase.from("requests").insert({
+    // No linked property: snapshot the customer/lead's own address onto the work order
+    const addrSource: any = !locationId ? (selectedLead || selectedCustomer) : null;
+    const overrideSnapshot =
+      addrSource && addrSource.address?.trim()
+        ? {
+            name: addrSource.name || "Customer address",
+            address: addrSource.address || "",
+            city: addrSource.city || "",
+            state: addrSource.state || "",
+            zip: addrSource.zip || "",
+          }
+        : null;
+
+    const missingCustom = customFieldDefs.filter((d) => d.is_required && isFieldEmpty(d, customValues[d.id]));
+    if (missingCustom.length) {
+      setSaving(false);
+      toast.error(`Required: ${missingCustom.map((m) => m.display_name).join(", ")}`);
+      return;
+    }
+
+    const { data: inserted, error } = await supabase.from("requests").insert({
       customer_id: customerId || null,
-      property_id: locationId || null,
+      location_id: locationId || null,
+      location_override: overrideSnapshot,
       title: requestType,
       request_type: requestType,
       description: notes.trim() || null,
@@ -200,32 +243,149 @@ export default function RequestCreate() {
       scheduled_time: scheduledTime || null,
       assigned_to: assignedTo || null,
       created_by: user?.id,
-    } as any);
+    } as any).select("id").single();
 
     setSaving(false);
     if (error) {
       toast.error("Error creating work order", { description: error.message });
-    } else {
-      toast.success("Work order created");
-      logActivity({ action: "created", entityType: "request", entityLabel: requestType });
-      // If created from a lead, advance pipeline to 'scheduled' (forward-only)
-      const sourceLeadId = leadId || (leadRecord ? leadRecord.id : "");
-      if (sourceLeadId) {
-        await supabase
-          .from("customers")
-          .update({ lead_pipeline_status: "scheduled" } as any)
-          .eq("id", sourceLeadId)
-          .in("lead_pipeline_status", ["lead", "contacted"]);
-        await queryClient.invalidateQueries({ queryKey: ["leads-pipeline"] });
-        await queryClient.invalidateQueries({ queryKey: ["lead-detail", sourceLeadId] });
-      }
-      await queryClient.invalidateQueries({ queryKey: ["requests"] });
-      navigate("/requests");
+      return;
     }
+    if (inserted?.id && customFieldDefs.length) {
+      try {
+        await saveRequestCustomFields(inserted.id, customFieldDefs, customValues);
+      } catch (e: any) {
+        toast.error("Work order saved, but custom fields failed", { description: e.message });
+      }
+    }
+    toast.success("Work order created");
+    logActivity({ action: "created", entityType: "request", entityLabel: requestType });
+    const sourceLeadId = leadId || (leadRecord ? leadRecord.id : "");
+    if (sourceLeadId) {
+      await supabase
+        .from("customers")
+        .update({ lead_pipeline_status: "scheduled" } as any)
+        .eq("id", sourceLeadId)
+        .in("lead_pipeline_status", ["lead", "contacted"]);
+    await queryClient.invalidateQueries({ queryKey: ["leads-pipeline"] });
+      await queryClient.invalidateQueries({ queryKey: ["lead-detail", sourceLeadId] });
+    }
+    invalidateWorkOrderRelated(queryClient);
+    navigate("/requests");
   };
 
-  // ── Customer-Location picker overlay ──
-  if (showCustLocPicker) {
+  const handleSaveAddress = async () => {
+    if (!addrForm.address.trim()) {
+      toast.error("Enter a street address");
+      return;
+    }
+    setSavingAddress(true);
+    const payload = {
+      address: addrForm.address.trim(),
+      city: addrForm.city.trim() || null,
+      state: addrForm.state.trim().toUpperCase() || null,
+      zip: addrForm.zip.trim() || null,
+    };
+    const { error } = selectedLocation
+      ? await supabase.from("locations").update(payload).eq("id", selectedLocation.id)
+      : await supabase.from("customers").update(payload as any).eq("id", customerId);
+    setSavingAddress(false);
+    if (error) {
+      toast.error("Could not save address", { description: error.message });
+      return;
+    }
+    toast.success("Address saved");
+    setAddressPromptOpen(false);
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["all-locations"] }),
+      queryClient.invalidateQueries({ queryKey: ["leads-for-request-picker"] }),
+      queryClient.invalidateQueries({ queryKey: ["lead-prefill", leadId] }),
+      queryClient.invalidateQueries({ queryKey: ["leads-pipeline"] }),
+      queryClient.invalidateQueries({ queryKey: ["lead-detail", customerId] }),
+    ]);
+  };
+
+  // ── Customer-Location results list (shared by overlay + inline dropdown) ──
+  const handleCreateProperty = async () => {
+    if (!propForm.customerId) {
+      toast.error("Select a client for this property");
+      return;
+    }
+    if (!propForm.address.trim()) {
+      toast.error("Enter a street address");
+      return;
+    }
+    setSavingProp(true);
+    const { data, error } = await supabase
+      .from("locations")
+      .insert({
+        customer_id: propForm.customerId,
+        name: propForm.name.trim() || propForm.address.trim(),
+        address: propForm.address.trim(),
+        city: propForm.city.trim() || null,
+        state: propForm.state.trim().toUpperCase() || null,
+        zip: propForm.zip.trim() || null,
+        monthly_service_client: false,
+      } as any)
+      .select("id, customer_id")
+      .single();
+    setSavingProp(false);
+    if (error || !data) {
+      toast.error("Could not create property", { description: error?.message });
+      return;
+    }
+    toast.success("Property created");
+    setCustomerId(data.customer_id);
+    setLocationId(data.id);
+    setNewPropOpen(false);
+    await queryClient.invalidateQueries({ queryKey: ["all-locations"] });
+  };
+
+  const custLocList = (
+    <>
+      <button
+        onClick={() => {
+          setPropForm({ customerId: customerId || "", name: "", address: "", city: "", state: "", zip: "" });
+          setShowCustLocPicker(false);
+          setNewPropOpen(true);
+        }}
+        className="w-full flex items-center gap-3 px-4 py-3 hover:bg-muted/60 active:bg-muted/60 transition-colors border-b border-border text-left"
+      >
+        <div className="h-9 w-9 rounded-full bg-primary/10 flex items-center justify-center shrink-0">
+          <Plus className="h-4 w-4 text-primary" />
+        </div>
+        <div className="flex-1 min-w-0">
+          <p className="text-[15px] font-semibold text-foreground">Add new property</p>
+          <p className="text-[13px] text-muted-foreground">Create a property for an existing client</p>
+        </div>
+      </button>
+      {filteredCustLoc.length === 0 ? (
+        <div className="px-4 py-8 text-center text-sm text-muted-foreground">No results found</div>
+      ) : (
+        filteredCustLoc.map((o) => (
+          <button
+            key={`${o.customerId}-${o.locationId ?? "lead"}`}
+            onClick={() => {
+              setCustomerId(o.customerId);
+              setLocationId(o.locationId ?? "");
+              setShowCustLocPicker(false);
+            }}
+            className="w-full flex items-center gap-3 px-4 py-3 hover:bg-muted/60 active:bg-muted/60 transition-colors border-b border-border last:border-b-0 text-left"
+          >
+            <div className={`h-9 w-9 rounded-full flex items-center justify-center shrink-0 ${o.isLead ? "bg-amber-100" : "bg-muted"}`}>
+              {o.isLead ? <User className="h-4 w-4 text-amber-700" /> : <MapPin className="h-4 w-4 text-muted-foreground" />}
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-[15px] font-semibold text-foreground truncate">{o.label}</p>
+              <p className="text-[13px] text-muted-foreground truncate">{o.sub}</p>
+            </div>
+          </button>
+        ))
+      )}
+    </>
+  );
+
+  // ── Customer-Location picker overlay (mobile only) ──
+  if (showCustLocPicker && isMobile) {
     return (
       <div className="min-h-screen mobile-keyboard-safe-page bg-background pb-[calc(1.5rem+env(safe-area-inset-bottom)+var(--keyboard-inset-height))]">
         <div className="sticky top-0 z-10 bg-card border-b border-border px-4 py-3 flex items-center gap-3">
@@ -238,29 +398,7 @@ export default function RequestCreate() {
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
           </div>
           <div className="mobile-keyboard-safe-list border border-border rounded-xl overflow-hidden overflow-y-auto">
-            {filteredCustLoc.length === 0 ? (
-              <div className="px-4 py-8 text-center text-sm text-muted-foreground">No results found</div>
-            ) : (
-              filteredCustLoc.map((o) => (
-                <button
-                  key={`${o.customerId}-${o.locationId ?? "lead"}`}
-                  onClick={() => {
-                    setCustomerId(o.customerId);
-                    setLocationId(o.locationId ?? "");
-                    setShowCustLocPicker(false);
-                  }}
-                  className="w-full flex items-center gap-3 px-4 py-3 active:bg-muted/60 transition-colors border-b border-border last:border-b-0 text-left"
-                >
-                  <div className={`h-9 w-9 rounded-full flex items-center justify-center shrink-0 ${o.isLead ? "bg-amber-100" : "bg-muted"}`}>
-                    {o.isLead ? <User className="h-4 w-4 text-amber-700" /> : <MapPin className="h-4 w-4 text-muted-foreground" />}
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <p className="text-[15px] font-semibold text-foreground truncate">{o.label}</p>
-                    <p className="text-[13px] text-muted-foreground truncate">{o.sub}</p>
-                  </div>
-                </button>
-              ))
-            )}
+            {custLocList}
           </div>
         </div>
       </div>
@@ -311,43 +449,131 @@ export default function RequestCreate() {
               <Label className="text-sm font-bold text-muted-foreground mb-1.5 block">
                 <span className="text-destructive">*</span> Customer - Location
               </Label>
-              <button
-                onClick={() => setShowCustLocPicker(true)}
-                className="w-full h-11 flex items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background hover:bg-muted/50 transition-colors"
-              >
-                <span className={(selectedCustomer && selectedLocation) || selectedLead ? "text-foreground" : "text-muted-foreground"}>
-                  {selectedCustomer && selectedLocation
-                    ? `${selectedCustomer.name} — ${selectedLocation.name}`
-                    : selectedLead
-                    ? `${selectedLead.name} (Lead)`
-                    : "Select..."}
-                </span>
-                <Search className="h-4 w-4 text-muted-foreground" />
-              </button>
+              <Popover open={!isMobile && showCustLocPicker} onOpenChange={(o) => !isMobile && setShowCustLocPicker(o)}>
+                <PopoverTrigger asChild>
+                  <button
+                    onClick={() => isMobile && setShowCustLocPicker(true)}
+                    className="w-full h-11 flex items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background hover:bg-muted/50 transition-colors"
+                  >
+                    <span className={(selectedCustomer && selectedLocation) || selectedLead ? "text-foreground" : "text-muted-foreground"}>
+                      {selectedCustomer && selectedLocation
+                        ? `${selectedCustomer.name} — ${selectedLocation.name}`
+                        : selectedLead
+                        ? `${selectedLead.name} (Lead)`
+                        : "Select..."}
+                    </span>
+                    <Search className="h-4 w-4 text-muted-foreground" />
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent
+                  className="p-0 w-[var(--radix-popover-trigger-width)]"
+                  align="start"
+                  onOpenAutoFocus={(e) => e.preventDefault()}
+                >
+                  <div className="relative p-2 border-b border-border">
+                    <Input
+                      autoFocus
+                      placeholder="Search customers or locations..."
+                      value={custLocSearch}
+                      onChange={(e) => setCustLocSearch(e.target.value)}
+                      className="pl-9 h-10"
+                    />
+                    <Search className="absolute left-5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                  </div>
+                  <div className="max-h-[320px] overflow-y-auto">{custLocList}</div>
+                </PopoverContent>
+              </Popover>
             </div>
           </div>
         </div>
 
+        {/* Type-specific fields */}
+        {customFieldDefs.length > 0 && (
+          <div className="border-b border-border py-4 space-y-3">
+            <Label className="text-sm font-bold text-muted-foreground block">{requestType} Details</Label>
+            <RequestCustomFieldInputs
+              defs={customFieldDefs}
+              values={customValues}
+              onChange={(id, v) => setCustomValues((p) => ({ ...p, [id]: v }))}
+            />
+          </div>
+        )}
+
         {/* Notes / Work Needed */}
         <div className="border-b border-border py-4">
           {/* Selected address preview */}
-          {(selectedLocation || selectedLead) && (
-            <div className={`mb-4 flex items-start gap-2 rounded-md border px-3 py-2 ${(selectedLocation?.address?.trim() || selectedLead?.address?.trim()) ? "border-border bg-muted/40" : "border-destructive bg-destructive/10"}`}>
-              <MapPin className={`h-4 w-4 mt-0.5 shrink-0 ${(selectedLocation?.address?.trim() || selectedLead?.address?.trim()) ? "text-muted-foreground" : "text-destructive"}`} />
-              <div className="text-sm">
-                <p className="font-semibold text-foreground">
-                  {selectedLocation
-                    ? selectedLocation.name
-                    : `${selectedLead?.name} (Lead)`}
-                </p>
-                <p className={(selectedLocation?.address?.trim() || selectedLead?.address?.trim()) ? "text-muted-foreground" : "text-destructive"}>
-                  {selectedLocation
-                    ? [selectedLocation.address, selectedLocation.city, selectedLocation.state, selectedLocation.zip].filter(Boolean).join(", ") || "No address on file — please add a valid address"
-                    : [selectedLead?.address, selectedLead?.city, selectedLead?.state, selectedLead?.zip].filter(Boolean).join(", ") || "No address on file — please add a valid address"}
-                </p>
+          {(selectedLocation || selectedLead || (!locationId && selectedCustomer)) && (() => {
+            const target: any = selectedLocation || selectedLead || selectedCustomer;
+            const hasAddr = !!target?.address?.trim();
+            const fullAddr = [target?.address, target?.city, target?.state, target?.zip].filter(Boolean).join(", ");
+            return (
+              <div className={`mb-4 rounded-md border px-3 py-2 ${hasAddr ? "border-border bg-muted/40" : "border-amber-500/50 bg-amber-500/10"}`}>
+                <div className="flex items-start gap-2">
+                  <MapPin className={`h-4 w-4 mt-0.5 shrink-0 ${hasAddr ? "text-muted-foreground" : "text-amber-600"}`} />
+                  <div className="text-sm flex-1 min-w-0">
+                    <p className="font-semibold text-foreground">
+                      {selectedLocation
+                        ? selectedLocation.name
+                        : selectedLead
+                        ? `${selectedLead.name}${(selectedLead as any).lead_pipeline_status ? " (Lead)" : ""}`
+                        : selectedCustomer?.name}
+                    </p>
+                    <p className={hasAddr ? "text-muted-foreground" : "text-amber-700"}>
+                      {hasAddr ? fullAddr : "No address on file — add the service address below to continue."}
+                    </p>
+                  </div>
+                  {!hasAddr && !addressPromptOpen && (
+                    <Button type="button" size="sm" variant="outline" onClick={() => setAddressPromptOpen(true)}>
+                      Add address
+                    </Button>
+                  )}
+                </div>
+                {!hasAddr && addressPromptOpen && (
+                  <div className="mt-3 space-y-2">
+                    <Input
+                      placeholder="Street address"
+                      value={addrForm.address}
+                      onChange={(e) => setAddrForm((f) => ({ ...f, address: e.target.value }))}
+                      className="h-10"
+                    />
+                    <div className="grid grid-cols-3 gap-2">
+                      <Input
+                        placeholder="City"
+                        value={addrForm.city}
+                        onChange={(e) => setAddrForm((f) => ({ ...f, city: e.target.value }))}
+                        className="h-10"
+                      />
+                      <Input
+                        placeholder="State"
+                        maxLength={2}
+                        value={addrForm.state}
+                        onChange={(e) => setAddrForm((f) => ({ ...f, state: e.target.value.replace(/[^a-zA-Z]/g, "").toUpperCase() }))}
+                        className="h-10"
+                      />
+                      <Input
+                        placeholder="ZIP"
+                        inputMode="numeric"
+                        maxLength={5}
+                        value={addrForm.zip}
+                        onChange={(e) => setAddrForm((f) => ({ ...f, zip: e.target.value.replace(/\D/g, "") }))}
+                        className="h-10"
+                      />
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={handleSaveAddress}
+                      disabled={savingAddress}
+                      className="bg-primary hover:bg-primary/90 text-primary-foreground"
+                    >
+                      {savingAddress ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : null}
+                      Save address
+                    </Button>
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            );
+          })()}
           <Label className="text-sm font-bold text-muted-foreground mb-1.5 block">
             Notes / Work Needed
           </Label>
@@ -364,8 +590,8 @@ export default function RequestCreate() {
           <Label className="text-sm font-bold text-muted-foreground mb-1.5 block">
             <span className="text-destructive">*</span> Service Date <span className="text-muted-foreground font-normal">(time optional, 6:00 AM – 8:00 PM)</span>
           </Label>
-          <div className="flex flex-wrap items-center gap-2">
-            <Popover>
+          <div className="flex flex-col gap-2">
+            <Popover open={dateOpen} onOpenChange={setDateOpen}>
               <PopoverTrigger asChild>
                 <button className="w-full sm:w-64 h-11 flex items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm">
                   <span className={scheduledDate ? "text-foreground" : "text-muted-foreground"}>
@@ -375,25 +601,33 @@ export default function RequestCreate() {
                 </button>
               </PopoverTrigger>
               <PopoverContent className="w-auto p-0" align="start">
-                <Calendar mode="single" selected={scheduledDate} onSelect={setScheduledDate} className="p-3 pointer-events-auto" />
+                <Calendar
+                  mode="single"
+                  selected={scheduledDate}
+                  onSelect={(d) => { setScheduledDate(d); if (d) setDateOpen(false); }}
+                  initialFocus
+                  className="p-3 pointer-events-auto"
+                />
               </PopoverContent>
             </Popover>
-            <div className="relative w-full sm:w-40">
-              <Clock className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none" />
-              <Input
-                type="time"
-                step={60}
-                min="06:00"
-                max="20:00"
-                value={scheduledTime}
-                onChange={(e) => setScheduledTime(e.target.value)}
-                disabled={!scheduledDate}
-                className="h-11 pl-9 text-sm"
-              />
+            <div className="flex items-center gap-2">
+              <div className="relative w-36 sm:w-40">
+                <Clock className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground pointer-events-none" />
+                <Input
+                  type="time"
+                  step={60}
+                  min="06:00"
+                  max="20:00"
+                  value={scheduledTime}
+                  onChange={(e) => setScheduledTime(e.target.value)}
+                  disabled={!scheduledDate}
+                  className="h-9 pl-8 pr-2 text-xs"
+                />
+              </div>
+              {scheduledTime && (
+                <button onClick={() => setScheduledTime("")} className="text-xs text-muted-foreground hover:text-destructive">Clear</button>
+              )}
             </div>
-            {scheduledTime && (
-              <button onClick={() => setScheduledTime("")} className="text-xs text-muted-foreground hover:text-destructive">Clear time</button>
-            )}
           </div>
         </div>
 
@@ -421,13 +655,70 @@ export default function RequestCreate() {
         </div>
       </div>
 
+      {/* Add new property dialog */}
+      <Dialog open={newPropOpen} onOpenChange={setNewPropOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Add New Property</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div>
+              <Label className="text-sm font-bold text-muted-foreground mb-1.5 block">
+                <span className="text-destructive">*</span> Client
+              </Label>
+              <Select value={propForm.customerId} onValueChange={(v) => setPropForm((f) => ({ ...f, customerId: v }))}>
+                <SelectTrigger className="h-11 text-sm"><SelectValue placeholder="Select client..." /></SelectTrigger>
+                <SelectContent className="max-h-[260px]">
+                  {customers.map((c) => (
+                    <SelectItem key={c.id} value={c.id}>{c.name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div>
+              <Label className="text-sm font-bold text-muted-foreground mb-1.5 block">
+                <span className="text-destructive">*</span> Street Address
+              </Label>
+              <Input value={propForm.address} onChange={(e) => setPropForm((f) => ({ ...f, address: e.target.value }))} placeholder="123 Main St" className="h-11" />
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <div className="col-span-2">
+                <Label className="text-sm font-bold text-muted-foreground mb-1.5 block">City</Label>
+                <Input value={propForm.city} onChange={(e) => setPropForm((f) => ({ ...f, city: e.target.value }))} className="h-11" />
+              </div>
+              <div>
+                <Label className="text-sm font-bold text-muted-foreground mb-1.5 block">State</Label>
+                <Input value={propForm.state} onChange={(e) => setPropForm((f) => ({ ...f, state: e.target.value }))} maxLength={2} className="h-11" />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <Label className="text-sm font-bold text-muted-foreground mb-1.5 block">ZIP</Label>
+                <Input value={propForm.zip} onChange={(e) => setPropForm((f) => ({ ...f, zip: e.target.value.replace(/\D/g, "").slice(0, 5) }))} inputMode="numeric" className="h-11" />
+              </div>
+              <div>
+                <Label className="text-sm font-bold text-muted-foreground mb-1.5 block">Property Name</Label>
+                <Input value={propForm.name} onChange={(e) => setPropForm((f) => ({ ...f, name: e.target.value }))} placeholder="Optional" className="h-11" />
+              </div>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setNewPropOpen(false)}>Cancel</Button>
+            <Button onClick={handleCreateProperty} disabled={savingProp}>
+              {savingProp && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
+              Create & Use
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {/* Sticky save button */}
       <div className="fixed left-0 right-0 mobile-keyboard-safe-footer bg-card border-t border-border z-20 pb-[env(safe-area-inset-bottom)]">
         <div className="px-4 py-3">
           <Button
             onClick={handleSave}
             disabled={saving}
-            className="w-full h-12 text-[15px] font-bold bg-[hsl(120,50%,30%)] hover:bg-[hsl(120,50%,25%)] text-white"
+            className="w-full h-12 text-[15px] font-bold bg-primary hover:bg-primary/90 text-primary-foreground"
           >
             {saving && <Loader2 className="h-4 w-4 animate-spin mr-2" />}
             Save Work Order

@@ -28,6 +28,7 @@ const routeChunkMap: Record<string, () => Promise<unknown>> = {
   "/route/builder": () => import("@/pages/RouteBuilder"),
   "/route/assignments": () => import("@/pages/RouteAssignments"),
   "/leads": () => import("@/pages/Leads"),
+  "/training": () => import("@/pages/training/Training"),
 };
 
 const prefetched = new Set<string>();

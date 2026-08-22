@@ -1,7 +1,10 @@
 import { useState, useEffect, useRef, useMemo } from "react";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { PhoneLink } from "@/components/PhoneLink";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import {
   DndContext,
   DragEndEvent,
@@ -20,13 +23,16 @@ import {
   MeasuringStrategy,
 } from "@dnd-kit/core";
 import { cn } from "@/lib/utils";
-import { Phone, MapPin, StickyNote, User, Plus, GripVertical, Megaphone, Calendar, Clock, LayoutGrid, List as ListIcon, ArrowUpDown, ArrowUp, ArrowDown, Search, Mail } from "lucide-react";
+import { Phone, MapPin, StickyNote, User, Plus, GripVertical, Megaphone, Calendar, Clock, LayoutGrid, List as ListIcon, ArrowUpDown, ArrowUp, ArrowDown, Search, Mail, X, Wrench, MessageSquare, AlertTriangle, TimerOff } from "lucide-react";
+import LeadDetail from "@/pages/LeadDetail";
+import CopyableValue from "@/components/CopyableValue";
+import LeadCreatePanel from "@/components/LeadCreatePanel";
+import LeadCommentsPanel from "@/components/LeadCommentsPanel";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import MobileHeader from "@/components/MobileHeader";
-import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { useUnreadLeads } from "@/hooks/useUnreadLeads";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
@@ -35,6 +41,11 @@ import { format } from "date-fns";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useAuth } from "@/hooks/useAuth";
 import { Archive } from "lucide-react";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { createContext, useContext } from "react";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+
+const LeadPreviewContext = createContext<{ open: (lead: Lead) => void; close: () => void }>({ open: () => {}, close: () => {} });
 
 const PIPELINE_COLUMNS = [
   { id: "lead", label: "Lead", color: "bg-blue-500" },
@@ -48,24 +59,96 @@ const PIPELINE_COLUMNS = [
 const ARCHIVED_COLUMN = { id: "archived", label: "Archived (Dead Lead)", color: "bg-muted-foreground" } as const;
 const ALL_DROP_TARGETS = [...PIPELINE_COLUMNS, ARCHIVED_COLUMN];
 
+// Distinct badge palette per pipeline status (light + dark safe)
+const STATUS_BADGE_STYLES: Record<string, string> = {
+  lead: "bg-blue-500/10 text-blue-700 dark:text-blue-300 border border-blue-500/20",
+  contacted: "bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/20",
+  scheduled: "bg-purple-500/10 text-purple-700 dark:text-purple-300 border border-purple-500/20",
+  quote_sent: "bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border border-cyan-500/20",
+  job_created: "bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/20",
+  invoice_sent: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20",
+  archived: "bg-muted text-muted-foreground border border-border",
+};
+
+const STATUS_DOT_STYLES: Record<string, string> = {
+  lead: "bg-blue-500",
+  contacted: "bg-amber-500",
+  scheduled: "bg-purple-500",
+  quote_sent: "bg-cyan-500",
+  job_created: "bg-indigo-500",
+  invoice_sent: "bg-emerald-500",
+  archived: "bg-muted-foreground",
+};
+
+const statusBadgeClass = (s?: string | null) =>
+  STATUS_BADGE_STYLES[s || ""] || "bg-muted text-muted-foreground border border-border";
+const statusDotClass = (s?: string | null) =>
+  STATUS_DOT_STYLES[s || ""] || "bg-muted-foreground";
+
 interface Lead {
   id: string;
   name: string;
   phone: string | null;
   email: string | null;
   lead_source: string | null;
+  service_requested?: string | null;
   notes: string | null;
   lead_pipeline_status: string;
   address: string | null;
   created_at: string;
   last_contacted_at?: string | null;
+  outbound_calls?: number;
+  outbound_texts?: number;
+  outbound_total?: number;
+}
+
+/** Minimum outbound touches (calls + texts) expected on every lead. */
+export const MIN_LEAD_TOUCHES = 7;
+
+function isStale24h(lastContactedAt?: string | null) {
+  if (!lastContactedAt) return true;
+  return Date.now() - new Date(lastContactedAt).getTime() > 24 * 60 * 60 * 1000;
+}
+
+function LeadFollowUpIcons({ lead, className }: { lead: Lead; className?: string }) {
+  const total = lead.outbound_total ?? 0;
+  const under = total < MIN_LEAD_TOUCHES;
+  const stale = isStale24h(lead.last_contacted_at);
+  return (
+    <div className={cn("flex items-center gap-1 shrink-0", className)}>
+      <span
+        title={`${total} outbound communications (${lead.outbound_calls ?? 0} calls, ${lead.outbound_texts ?? 0} texts) — minimum ${MIN_LEAD_TOUCHES}`}
+        className={cn(
+          "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-bold leading-none",
+          under
+            ? "bg-destructive/10 text-destructive border-destructive/20"
+            : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/20"
+        )}
+      >
+        {under ? <AlertTriangle className="h-3 w-3" /> : <MessageSquare className="h-3 w-3" />}
+        {total}/{MIN_LEAD_TOUCHES}
+      </span>
+      {stale && (
+        <span
+          title={
+            lead.last_contacted_at
+              ? `No contact in the last 24 hours (last: ${new Date(lead.last_contacted_at).toLocaleString()})`
+              : "Never contacted"
+          }
+          className="inline-flex items-center rounded-md border border-amber-500/20 bg-amber-500/10 p-1 text-amber-700 dark:text-amber-300"
+        >
+          <TimerOff className="h-3 w-3" />
+        </span>
+      )}
+    </div>
+  );
 }
 
 type ListSortKey = "name" | "lead_source" | "lead_pipeline_status" | "created_at" | "last_contacted_at";
 type ListSortDir = "asc" | "desc";
 
 function DraggableLeadCard({ lead }: { lead: Lead }) {
-  const navigate = useNavigate();
+  const { open } = useContext(LeadPreviewContext);
   const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
     id: lead.id,
     data: { lead },
@@ -77,7 +160,7 @@ function DraggableLeadCard({ lead }: { lead: Lead }) {
       {...attributes}
       {...listeners}
       data-card
-      onClick={() => navigate(`/lead/${lead.id}`)}
+      onClick={() => open(lead)}
       style={{ touchAction: "none", WebkitUserSelect: "none", WebkitTouchCallout: "none" }}
       className={cn(
         "bg-card border border-border rounded-2xl p-3 shadow-sm cursor-pointer select-none",
@@ -96,18 +179,24 @@ function DraggableLeadCard({ lead }: { lead: Lead }) {
           <div className="flex items-center gap-1.5 mb-1.5">
             <User className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
             <span className="font-semibold text-sm text-foreground truncate">{lead.name}</span>
+            <LeadFollowUpIcons lead={lead} className="ml-auto" />
           </div>
           {lead.phone && (
-            <a
-              href={`openphone://dial?number=${encodeURIComponent(lead.phone)}`}
-              target="_blank"
-              rel="noopener noreferrer"
+            <PhoneLink
+              phone={lead.phone}
               onClick={(e) => e.stopPropagation()}
               className="inline-flex items-center gap-1.5 text-xs text-primary font-medium mb-1 px-2 py-1 rounded-md bg-primary/10 hover:bg-primary/20 transition-colors w-fit"
             >
               <Phone className="h-3 w-3 shrink-0" />
               <span>{lead.phone}</span>
-            </a>
+            </PhoneLink>
+          )}
+
+          {lead.service_requested && (
+            <div className="flex items-center gap-1.5 text-xs text-foreground/80 font-medium mb-1">
+              <Wrench className="h-3 w-3 shrink-0 text-muted-foreground" />
+              <span className="truncate">{lead.service_requested}</span>
+            </div>
           )}
           {lead.lead_source && (
             <div className="text-xs text-muted-foreground mb-1">
@@ -147,10 +236,12 @@ function DraggableLeadCard({ lead }: { lead: Lead }) {
             <span>
               Last Contacted:{" "}
               {lead.last_contacted_at
-                ? new Date(lead.last_contacted_at).toLocaleDateString(undefined, {
+                ? new Date(lead.last_contacted_at).toLocaleString(undefined, {
                     month: "short",
                     day: "numeric",
                     year: "numeric",
+                    hour: "numeric",
+                    minute: "2-digit",
                   })
                 : "—"}
             </span>
@@ -185,12 +276,62 @@ function StaticLeadCard({ lead }: { lead: Lead }) {
   );
 }
 
+function LeadPreviewSheet({ lead, open, onOpenChange }: { lead: Lead | null; open: boolean; onOpenChange: (v: boolean) => void }) {
+  if (!open || !lead) return null;
+  return (
+    <div className="fixed inset-y-0 right-0 z-50 w-full sm:w-[520px] max-w-full border-l border-border bg-background shadow-[var(--elevation-3)] flex flex-col animate-in slide-in-from-right duration-200">
+      <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3 shrink-0">
+        <div className="min-w-0">
+          <div className="text-base font-semibold text-foreground truncate">{lead.name}</div>
+          <div className="text-xs text-muted-foreground">Lead details</div>
+        </div>
+        <button
+          onClick={() => onOpenChange(false)}
+          aria-label="Close lead details"
+          className="rounded-lg p-1.5 text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
+        >
+          <X className="h-5 w-5" />
+        </button>
+      </div>
+      <div className="flex-1 overflow-y-auto">
+        <LeadDetail leadId={lead.id} embedded />
+      </div>
+      <LeadCommentsPanel customerId={lead.id} />
+    </div>
+  );
+}
+
+function StaticLeadCardLegacy({ lead }: { lead: Lead }) {
+  return (
+    <div className="bg-card border border-border rounded-lg p-3 shadow-xl rotate-2 scale-105">
+      <div className="flex items-start gap-2">
+        <div className="mt-0.5 text-muted-foreground/50">
+          <GripVertical className="h-4 w-4" />
+        </div>
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-1.5 mb-1.5">
+            <User className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+            <span className="font-semibold text-sm text-foreground truncate">{lead.name}</span>
+          </div>
+          {lead.phone && (
+            <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-1">
+              <Phone className="h-3 w-3 shrink-0" />
+              <span>{lead.phone}</span>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function LeadListView({ leads, search }: { leads: Lead[]; search: string }) {
   const navigate = useNavigate();
   const { isAdmin } = useAuth();
   const queryClient = useQueryClient();
-  const [sortKey, setSortKey] = useState<ListSortKey>("created_at");
-  const [sortDir, setSortDir] = useState<ListSortDir>("desc");
+  const [sortKey, setSortKey] = useState<ListSortKey>("last_contacted_at");
+  const [sortDir, setSortDir] = useState<ListSortDir>("asc");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
   const [selected, setSelected] = useState<string[]>([]);
   const [archiving, setArchiving] = useState(false);
 
@@ -198,6 +339,7 @@ function LeadListView({ leads, search }: { leads: Lead[]; search: string }) {
   const filtered = useMemo(
     () =>
       leads.filter((l) => {
+        if (statusFilter !== "all" && l.lead_pipeline_status !== statusFilter) return false;
         if (!q) return true;
         return (
           (l.name || "").toLowerCase().includes(q) ||
@@ -209,7 +351,7 @@ function LeadListView({ leads, search }: { leads: Lead[]; search: string }) {
           (l.lead_pipeline_status || "").toLowerCase().includes(q)
         );
       }),
-    [leads, q]
+    [leads, q, statusFilter]
   );
 
   const sorted = useMemo(() => {
@@ -253,7 +395,7 @@ function LeadListView({ leads, search }: { leads: Lead[]; search: string }) {
     );
   };
 
-  const columnConfig = PIPELINE_COLUMNS.find((c) => c.id === "lead") || { color: "bg-blue-500" };
+  
 
   const allSelected = sorted.length > 0 && selected.length === sorted.length;
   const toggleAll = () => setSelected(allSelected ? [] : sorted.map((l) => l.id));
@@ -281,6 +423,26 @@ function LeadListView({ leads, search }: { leads: Lead[]; search: string }) {
 
   return (
     <div className="rounded-2xl glass-panel overflow-hidden bg-card border border-border">
+      <div className="flex flex-wrap items-center gap-2 px-4 py-3 border-b border-border">
+        <span className="text-xs font-semibold text-muted-foreground">Status</span>
+        <Select value={statusFilter} onValueChange={setStatusFilter}>
+          <SelectTrigger className="h-8 w-[190px] text-sm">
+            <SelectValue placeholder="All statuses" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All statuses</SelectItem>
+            {ALL_DROP_TARGETS.map((c) => (
+              <SelectItem key={c.id} value={c.id}>
+                <span className="flex items-center gap-2">
+                  <span className={cn("h-2 w-2 rounded-full", statusDotClass(c.id))} />
+                  {c.label}
+                </span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <span className="text-xs text-muted-foreground ml-auto">{sorted.length} lead{sorted.length === 1 ? "" : "s"}</span>
+      </div>
       {isAdmin && selected.length > 0 && (
         <div className="flex items-center justify-between gap-3 px-4 py-2.5 bg-muted border-b border-border">
           <span className="text-sm font-semibold">{selected.length} selected</span>
@@ -314,24 +476,8 @@ function LeadListView({ leads, search }: { leads: Lead[]; search: string }) {
           <TableBody>
             {sorted.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={isAdmin ? 9 : 8} className="text-center py-12">
-                  <p className="text-sm font-medium text-foreground">
-                    {q ? "No leads match your search" : "No leads yet"}
-                  </p>
-                  <p className="text-xs text-muted-foreground mt-1">
-                    {q
-                      ? "Try a different name, phone, or address."
-                      : "Add your first lead to start the pipeline."}
-                  </p>
-                  {!q && (
-                    <Button
-                      variant="outline"
-                      className="mt-4 gap-2"
-                      onClick={() => navigate("/add?status=lead")}
-                    >
-                      <Plus className="h-4 w-4" /> New Lead
-                    </Button>
-                  )}
+                <TableCell colSpan={isAdmin ? 9 : 8} className="text-center py-12 text-muted-foreground">
+                  No leads match your search
                 </TableCell>
               </TableRow>
             ) : (
@@ -352,42 +498,47 @@ function LeadListView({ leads, search }: { leads: Lead[]; search: string }) {
                   )}
                   <TableCell className="font-medium">
                     <div className="flex items-center gap-2">
-                      <div className={cn("h-2 w-2 rounded-full", columnConfig.color)} />
+                      <div className={cn("h-2 w-2 rounded-full", statusDotClass(lead.lead_pipeline_status))} />
                       {lead.name}
                     </div>
                   </TableCell>
                   <TableCell>
-                    <span className="text-xs capitalize px-2 py-1 rounded-full bg-muted font-medium">
+                    <span className={cn("text-xs capitalize px-2 py-1 rounded-full font-medium", statusBadgeClass(lead.lead_pipeline_status))}>
                       {lead.lead_pipeline_status.replace(/_/g, " ")}
                     </span>
                   </TableCell>
                   <TableCell className="text-muted-foreground">{lead.lead_source || "—"}</TableCell>
                   <TableCell>
                     {lead.phone ? (
-                      <a
-                        href={`openphone://dial?number=${encodeURIComponent(lead.phone)}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
+                      <PhoneLink
+                        phone={lead.phone}
                         onClick={(e) => e.stopPropagation()}
                         className="inline-flex items-center gap-1 text-primary hover:underline text-sm"
                       >
                         <Phone className="h-3 w-3 shrink-0" />
                         {lead.phone}
-                      </a>
+                      </PhoneLink>
                     ) : (
                       "—"
                     )}
+
                   </TableCell>
                   <TableCell>
                     {lead.email ? (
-                      <a
-                        href={`mailto:${lead.email}`}
-                        onClick={(e) => e.stopPropagation()}
-                        className="inline-flex items-center gap-1 text-primary hover:underline text-sm max-w-[180px] truncate"
-                      >
-                        <Mail className="h-3 w-3 shrink-0" />
-                        {lead.email}
-                      </a>
+                      <div onClick={(e) => e.stopPropagation()}>
+                        <CopyableValue
+                          value={lead.email}
+                          href={`mailto:${lead.email}`}
+                          label="Email"
+                          className="text-primary text-sm max-w-[180px] truncate"
+                          iconClassName="h-3 w-3"
+                        >
+                          <span className="inline-flex items-center gap-1 truncate">
+                            <Mail className="h-3 w-3 shrink-0" />
+                            {lead.email}
+                          </span>
+                        </CopyableValue>
+                      </div>
                     ) : (
                       "—"
                     )}
@@ -399,7 +550,7 @@ function LeadListView({ leads, search }: { leads: Lead[]; search: string }) {
                     {lead.created_at ? format(new Date(lead.created_at), "MMM d, yyyy") : "—"}
                   </TableCell>
                   <TableCell className="text-muted-foreground whitespace-nowrap">
-                    {lead.last_contacted_at ? format(new Date(lead.last_contacted_at), "MMM d, yyyy") : "—"}
+                    {lead.last_contacted_at ? format(new Date(lead.last_contacted_at), "MMM d, yyyy h:mm a") : "—"}
                   </TableCell>
                 </TableRow>
               ))
@@ -437,10 +588,18 @@ function DropBucket({ column }: { column: { id: string; label: string; color: st
 
 function DroppableColumn({ column, leads, isActiveTarget }: { column: typeof PIPELINE_COLUMNS[number]; leads: Lead[]; isActiveTarget: boolean }) {
   const { setNodeRef, isOver } = useDroppable({ id: column.id });
+  const { close } = useContext(LeadPreviewContext);
   const highlight = isOver || isActiveTarget;
   const [visibleCount, setVisibleCount] = useState(7);
   const visibleLeads = leads.slice(0, visibleCount);
   const hasMore = leads.length > visibleCount;
+
+  const handleColumnClick = (e: React.MouseEvent) => {
+    // Only close if clicking the empty column area (not a card, button, or drag handle).
+    if (e.target === e.currentTarget || !(e.target as HTMLElement).closest("[data-card]")) {
+      close();
+    }
+  };
 
   return (
     <div className="flex flex-col min-w-[280px] w-[280px] snap-center shrink-0">
@@ -451,6 +610,7 @@ function DroppableColumn({ column, leads, isActiveTarget }: { column: typeof PIP
       </div>
       <div
         ref={setNodeRef}
+        onClick={handleColumnClick}
         className={cn(
           "flex-1 bg-muted/40 rounded-2xl p-2.5 space-y-2 min-h-[300px] transition-colors overflow-y-auto max-h-[calc(100vh-260px)]",
           highlight && "bg-primary/15 ring-2 ring-primary outline-dashed outline-2 outline-primary/40"
@@ -465,7 +625,10 @@ function DroppableColumn({ column, leads, isActiveTarget }: { column: typeof PIP
         {hasMore && (
           <button
             data-no-drag-scroll
-            onClick={() => setVisibleCount((c) => c + 50)}
+            onClick={(e) => {
+              e.stopPropagation();
+              setVisibleCount((c) => c + 50);
+            }}
             className="w-full text-center text-xs font-medium text-primary py-2 hover:bg-primary/10 rounded-lg transition-colors"
           >
             Show more ({leads.length - visibleCount} remaining)
@@ -588,7 +751,11 @@ export default function Leads() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [overColumnId, setOverColumnId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
-  const [view, setView] = useState<"pipeline" | "list">("pipeline");
+  const [view, setView] = useState<"pipeline" | "list">(() =>
+    typeof window !== "undefined" && window.innerWidth < 768 ? "list" : "pipeline"
+  );
+  const [previewLead, setPreviewLead] = useState<Lead | null>(null);
+  const [creatingLead, setCreatingLead] = useState(false);
   const { markSeen } = useUnreadLeads();
   const isMobile = useIsMobile();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -628,35 +795,44 @@ export default function Leads() {
     useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } })
   );
 
-  const {
-    data: leads = [],
-    isLoading,
-    isError: leadsFailed,
-    error: leadsError,
-    refetch: refetchLeads,
-  } = useQuery({
+  const { data: leads = [], isLoading } = useQuery({
     queryKey: ["leads-pipeline"],
     queryFn: async () => {
-      const { data: customers, error } = await supabase
-        .from("customers")
-        .select("id, name, phone, email, notes, lead_source, lead_pipeline_status, address, created_at")
-        .eq("status", "lead")
-        .order("created_at", { ascending: false })
-        .limit(500);
+      const customers = await paginateAll<any>((from, to) =>
+        supabase
+          .from("customers")
+          .select("id, name, phone, email, notes, lead_source, service_requested, lead_pipeline_status, address, created_at")
+          .eq("status", "lead")
+          .order("created_at", { ascending: false })
+          .range(from, to)
+      );
 
-      if (error) throw error;
       const list = (customers || []) as Lead[];
       const ids = list.map((l) => l.id);
       if (ids.length === 0) return list;
 
       // Last contact = most recent Quo (OpenPhone) call or text, either direction.
       // Computed server-side so it isn't capped by row limits on the comms tables.
-      const { data: contacts } = await (supabase as any).rpc("get_lead_last_contact");
+      const [{ data: contacts }, { data: stats }] = await Promise.all([
+        (supabase as any).rpc("get_lead_last_contact"),
+        (supabase as any).rpc("get_lead_comm_stats"),
+      ]);
       const lastMap = new Map<string, string>();
       (contacts || []).forEach((r: any) => {
         if (r.customer_id && r.last_contacted_at) lastMap.set(r.customer_id, r.last_contacted_at);
       });
-      return list.map((l) => ({ ...l, last_contacted_at: lastMap.get(l.id) ?? null }));
+      const statMap = new Map<string, any>();
+      (stats || []).forEach((r: any) => { if (r.customer_id) statMap.set(r.customer_id, r); });
+      return list.map((l) => {
+        const s = statMap.get(l.id);
+        return {
+          ...l,
+          last_contacted_at: lastMap.get(l.id) ?? null,
+          outbound_calls: s?.outbound_calls ?? 0,
+          outbound_texts: s?.outbound_texts ?? 0,
+          outbound_total: s?.outbound_total ?? 0,
+        };
+      });
     },
   });
 
@@ -705,10 +881,9 @@ export default function Leads() {
 
       if (!customer) return;
 
-      await fetch(webhookUrl, {
+      const res = await fetch(webhookUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        mode: "no-cors",
         body: JSON.stringify({
           event: "lead_invoice_sent",
           lead_name: customer.name,
@@ -726,9 +901,15 @@ export default function Leads() {
         }),
       });
 
+      if (!res.ok) {
+        console.error("Webhook fire failed:", res.status, await res.text().catch(() => ""));
+        toast.error("Conversion webhook failed", { description: `Endpoint returned ${res.status}.` });
+        return;
+      }
       toast.success("Conversion fired", { description: "Google Ads conversion webhook sent." });
-    } catch (err) {
+    } catch (err: any) {
       console.error("Webhook fire error:", err);
+      toast.error("Conversion webhook failed", { description: err?.message || "Could not reach the endpoint." });
     }
   };
 
@@ -810,23 +991,55 @@ export default function Leads() {
     {} as Record<string, Lead[]>
   );
 
+  const openCreate = () => {
+    setPreviewLead(null);
+    setCreatingLead(true);
+  };
+
+  const handleCreated = (lead: { id: string; name: string; phone: string | null; email: string | null }) => {
+    setCreatingLead(false);
+    setPreviewLead({
+      id: lead.id,
+      name: lead.name,
+      phone: lead.phone,
+      email: lead.email,
+      lead_source: null,
+      service_requested: null,
+      notes: null,
+      lead_pipeline_status: "lead",
+      address: null,
+      created_at: new Date().toISOString(),
+    });
+  };
+
   return (
+    <LeadPreviewContext.Provider value={{
+      open: (lead) => {
+        setCreatingLead(false);
+        setPreviewLead((prev) => (prev?.id === lead.id ? null : lead));
+      },
+      close: () => { setCreatingLead(false); setPreviewLead(null); },
+    }}>
     <div className="min-h-screen bg-background">
       <MobileHeader title="Lead Pipeline" rightActions={
-        <button onClick={() => navigate("/add?status=lead")} className="text-primary-foreground p-1.5 rounded-lg hover:bg-white/10 transition-colors">
+        <button onClick={openCreate} className="text-foreground p-1.5 rounded-lg hover:bg-muted transition-colors">
           <Plus className="h-5 w-5" />
         </button>
       } />
       <div className="p-4 md:p-6">
       <div className="rounded-2xl glass-panel overflow-hidden mb-6">
-        <div className="pool-gradient px-4 py-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-          <div className="min-w-0">
-            <h1 className="text-2xl font-extrabold text-white tracking-tight truncate">Lead Pipeline</h1>
-            <p className="text-sm text-white/80 mt-0.5">Drag leads between stages to track progress</p>
+        <div className="bg-card border-b border-border px-4 py-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div
+            className="min-w-0 cursor-pointer rounded-lg p-1 -m-1 hover:bg-muted transition-colors"
+            onClick={() => { setCreatingLead(false); setPreviewLead(null); }}
+            title="Click to close lead panel"
+          >
+            <h1 className="font-display text-2xl font-bold text-heading tracking-normal truncate">Lead Pipeline</h1>
+            <p className="text-sm text-muted-foreground mt-0.5">Drag leads between stages to track progress</p>
           </div>
           <Button
-            onClick={() => navigate("/add?status=lead")}
-            className="gap-2 shrink-0 bg-white/10 text-white border border-white/20 hover:bg-white/20 font-bold shadow-sm transition-colors"
+            onClick={openCreate}
+            className="gap-2 shrink-0 font-semibold"
           >
             <Plus className="h-4 w-4" /> New Lead
           </Button>
@@ -872,12 +1085,6 @@ export default function Leads() {
         <div className="flex items-center justify-center py-20">
           <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
         </div>
-      ) : leadsFailed ? (
-        <QueryErrorState
-          title="Couldn't load leads"
-          error={leadsError}
-          onRetry={refetchLeads}
-        />
       ) : view === "list" ? (
         <LeadListView leads={leads} search={search} />
       ) : (
@@ -936,6 +1143,22 @@ export default function Leads() {
         </DndContext>
       )}
       </div>
+      <LeadPreviewSheet
+        lead={previewLead}
+        open={!!previewLead}
+        onOpenChange={(v) => { if (!v) setPreviewLead(null); }}
+      />
+      {creatingLead && (
+        <div className="fixed inset-y-0 right-0 z-50 w-full sm:w-[520px] max-w-full border-l border-border bg-background shadow-[var(--elevation-3)] flex flex-col animate-in slide-in-from-right duration-200">
+          <div className="flex-1 overflow-y-auto">
+            <LeadCreatePanel
+              onClose={() => setCreatingLead(false)}
+              onCreated={handleCreated}
+            />
+          </div>
+        </div>
+      )}
     </div>
+    </LeadPreviewContext.Provider>
   );
 }

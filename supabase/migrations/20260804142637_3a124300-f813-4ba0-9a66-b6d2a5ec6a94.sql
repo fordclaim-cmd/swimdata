@@ -1,0 +1,1 @@
+ALTER VIEW public.v_route_map_stops SET (security_invoker = on);

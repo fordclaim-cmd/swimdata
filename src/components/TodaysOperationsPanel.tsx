@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { format } from "date-fns";
 import { CheckCircle2, ChevronRight, ChevronDown, Loader2 } from "lucide-react";
+import { useTechNames } from "@/hooks/useTechNames";
 
 type Stop = {
   id: string;
@@ -13,10 +14,22 @@ type Stop = {
   visit_type: string | null;
   scheduled_time: string | null;
   route_order: number | null;
+  created_at: string | null;
+  created_by: string | null;
+  /** Actual day-start signals — route visits only. */
+  navigated_at?: string | null;
+  started_at?: string | null;
+  /** Fallback day-start signal for jobs / work orders (activity stamp). */
+  activity_at?: string | null;
   customerName: string | null;
   locationLabel: string | null;
   typeLabel: string;
 };
+
+// Fallback route positions must match the Route Dashboard / mobile route views
+// (and public.v_route_map_stops) so every screen numbers stops identically.
+const JOB_ORDER_FALLBACK = 9999;
+const REQUEST_ORDER_FALLBACK = 9998;
 
 type Tech = { user_id: string; full_name: string };
 
@@ -36,13 +49,20 @@ function fmtTime(t: string | null): string {
   return `${h}:${mm} ${ampm}`;
 }
 
-function addMinutes(base: string | null, minutes: number): string | null {
-  if (!base) return null;
-  const [hh, mm] = base.split(":").map((n) => parseInt(n, 10));
-  const d = new Date();
-  d.setHours(hh, mm + minutes, 0, 0);
-  const h24 = d.getHours();
-  const m = d.getMinutes().toString().padStart(2, "0");
+
+function fmtStamp(iso: string | null): string {
+  if (!iso) return "Not started";
+  return new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }).toLowerCase();
+}
+
+function stampToMinutes(iso: string): number {
+  const d = new Date(iso);
+  return d.getHours() * 60 + d.getMinutes();
+}
+
+function minutesToClock(mins: number): string {
+  const h24 = Math.floor(mins / 60) % 24;
+  const m = String(Math.round(mins % 60)).padStart(2, "0");
   const ampm = h24 >= 12 ? "pm" : "am";
   const h = h24 % 12 || 12;
   return `${h}:${m} ${ampm}`;
@@ -55,6 +75,7 @@ interface TodaysOperationsPanelProps {
 
 export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelProps = {}) {
   const navigate = useNavigate();
+  const techNames = useTechNames();
   const today = date ?? new Date();
   const dateStr = format(today, "yyyy-MM-dd");
 
@@ -71,7 +92,7 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
         supabase
           .from("visits")
           .select(
-            "id, agent_id, status, visit_type, scheduled_time, route_order, locations(name, address, customers(name))"
+            "id, agent_id, status, visit_type, scheduled_time, route_order, navigated_at, started_at, created_at, created_by, locations(name, address, customers(name))"
           )
           .eq("scheduled_date", dateStr)
           .not("status", "eq", "cancelled")
@@ -79,7 +100,7 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
         supabase
           .from("jobs")
           .select(
-            "id, assigned_agent_id, status, scheduled_time, title, customers(name), locations(name, address)"
+            "id, assigned_agent_id, status, scheduled_time, route_order, title, created_at, created_by, completed_at, updated_at, customers(name, address), locations(name, address)"
           )
           .eq("scheduled_date", dateStr)
           .not("status", "eq", "cancelled"),
@@ -87,7 +108,7 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
         supabase
           .from("requests")
           .select(
-            "id, assigned_to, status, scheduled_time, title, customers(name), locations(name, address)"
+            "id, assigned_to, status, scheduled_time, route_order, title, created_at, created_by, updated_at, location_override, customers(name, address), locations(name, address)"
           )
           .eq("scheduled_date", dateStr)
           .not("status", "eq", "archived"),
@@ -103,6 +124,10 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
         visit_type: v.visit_type,
         scheduled_time: v.scheduled_time,
         route_order: v.route_order,
+        created_at: v.created_at,
+        created_by: v.created_by,
+        navigated_at: v.navigated_at,
+        started_at: v.started_at,
         customerName: v.locations?.customers?.name ?? null,
         locationLabel: v.locations?.address || v.locations?.name || null,
         typeLabel: ROUTE_TYPES.has(v.visit_type || "") ? "Route" : "Visit",
@@ -111,24 +136,44 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
         id: j.id,
         kind: "job",
         agent_id: j.assigned_agent_id,
-        status: j.status,
+        status: j.status === "pending" ? "scheduled" : j.status,
         visit_type: null,
         scheduled_time: j.scheduled_time ?? null,
-        route_order: null,
+        route_order: j.route_order ?? JOB_ORDER_FALLBACK,
+        created_at: j.created_at,
+        created_by: j.created_by,
+        activity_at:
+          j.status === "completed"
+            ? j.completed_at ?? j.updated_at ?? null
+            : j.status === "in_progress"
+            ? j.updated_at ?? null
+            : null,
         customerName: j.customers?.name ?? null,
-        locationLabel: j.locations?.address || j.locations?.name || j.title || null,
+        locationLabel: j.locations?.address || j.locations?.name || j.customers?.address || j.title || null,
         typeLabel: "Job",
       }));
       const requestStops: Stop[] = ((rRes.data || []) as any[]).map((r) => ({
         id: r.id,
         kind: "request",
         agent_id: r.assigned_to,
-        status: r.status,
+        status: (r.status === "assessment_complete" || r.status === "converted") ? "completed" : r.status,
         visit_type: null,
         scheduled_time: r.scheduled_time ?? null,
-        route_order: null,
+        route_order: r.route_order ?? REQUEST_ORDER_FALLBACK,
+        created_at: r.created_at,
+        created_by: r.created_by,
+        activity_at:
+          r.status === "assessment_complete" || r.status === "converted" || r.status === "completed"
+            ? r.updated_at ?? null
+            : null,
         customerName: r.customers?.name ?? null,
-        locationLabel: r.locations?.address || r.locations?.name || r.title || null,
+        locationLabel:
+          r.location_override?.address ||
+          r.locations?.address ||
+          r.locations?.name ||
+          r.customers?.address ||
+          r.title ||
+          null,
         typeLabel: "Work order",
       }));
 
@@ -151,18 +196,31 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
     return Array.from(groups.entries())
       .map(([id, vs]) => {
         vs.sort((a, b) => {
-          // Route stops first (in route order), then jobs/work orders by time.
-          const ao = a.route_order ?? Number.MAX_SAFE_INTEGER;
-          const bo = b.route_order ?? Number.MAX_SAFE_INTEGER;
+          // Position comes from route_order only, with a stable id tiebreak —
+          // identical to the Route Dashboard. Scheduled time is a suggestion
+          // and never affects route position.
+          const ao = a.route_order ?? JOB_ORDER_FALLBACK;
+          const bo = b.route_order ?? JOB_ORDER_FALLBACK;
           if (ao !== bo) return ao - bo;
-          return (a.scheduled_time || "").localeCompare(b.scheduled_time || "");
+          return String(a.id).localeCompare(String(b.id));
         });
         const routeStops = vs.filter((v) => v.kind === "visit" && ROUTE_TYPES.has(v.visit_type || ""));
         const workOrders = vs.filter((v) => !(v.kind === "visit" && ROUTE_TYPES.has(v.visit_type || "")));
         const completed = vs.filter((v) => v.status === "completed").length;
         const total = vs.length;
-        const firstTime = vs.find((v) => v.scheduled_time)?.scheduled_time || null;
-        const estEnd = addMinutes(firstTime, total * 25);
+        // Day start = the first real signal from the tech: a navigation tap or
+        // check-in on a route visit, or work/job activity (started or completed).
+        // Scheduled times never set the start time.
+        const startStamps = vs
+          .flatMap((v) => [v.navigated_at, v.started_at, v.activity_at])
+          .filter((s): s is string => !!s)
+          // Ignore stamps that fall outside the day being shown.
+          .filter((s) => format(new Date(s), "yyyy-MM-dd") === dateStr)
+          .sort();
+        const startedAt = startStamps[0] ?? null;
+        const estEnd = startedAt
+          ? minutesToClock(stampToMinutes(startedAt) + total * 25)
+          : null;
         return {
           user_id: id,
           name: techName.get(id) || "Unnamed",
@@ -171,21 +229,23 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
           workOrders: workOrders.length,
           completed,
           total,
-          firstTime,
+          startedAt,
           estEnd,
         };
       })
       .filter((t) => t.total > 0)
       .sort((a, b) => a.name.localeCompare(b.name));
-  }, [visits, techs]);
+  }, [visits, techs, dateStr]);
 
   const totalStops = visits.length;
   const isRouteStop = (v: Stop) => v.kind === "visit" && ROUTE_TYPES.has(v.visit_type || "");
   const totalRoute = visits.filter(isRouteStop).length;
-  const totalWork = totalStops - totalRoute;
+  const totalJobs = visits.filter((v) => v.kind === "job").length;
+  const totalWork = totalStops - totalRoute - totalJobs;
   const completedTotal = visits.filter((v) => v.status === "completed").length;
   const completedRoute = visits.filter((v) => v.status === "completed" && isRouteStop(v)).length;
-  const completedWork = completedTotal - completedRoute;
+  const completedJobs = visits.filter((v) => v.kind === "job" && v.status === "completed").length;
+  const completedWork = completedTotal - completedRoute - completedJobs;
 
   return (
     <div className="rounded-2xl glass-panel overflow-hidden">
@@ -205,7 +265,7 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
       </div>
 
       {/* Summary strip */}
-      <div className="mx-4 mb-3 rounded-xl bg-muted/50 border border-border px-4 py-3 grid grid-cols-3 gap-3">
+      <div className="mx-4 mb-3 rounded-xl bg-muted/50 border border-border px-4 py-3 grid grid-cols-2 sm:grid-cols-4 gap-3">
         <div>
           <p className="text-[11px] text-muted-foreground">Total stops</p>
           <p className="text-xl font-extrabold text-foreground tabular-nums">
@@ -222,6 +282,12 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
           <p className="text-[11px] text-muted-foreground">Work orders</p>
           <p className="text-xl font-extrabold text-foreground tabular-nums">
             {completedWork}/{totalWork}
+          </p>
+        </div>
+        <div>
+          <p className="text-[11px] text-muted-foreground">Jobs</p>
+          <p className="text-xl font-extrabold text-foreground tabular-nums">
+            {completedJobs}/{totalJobs}
           </p>
         </div>
       </div>
@@ -260,7 +326,9 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
                 </p>
                 <div className="flex items-center gap-1.5 text-xs text-[hsl(var(--success))] shrink-0">
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span className="font-semibold">{fmtTime(tech.firstTime)}</span>
+                  <span className={`font-semibold ${tech.startedAt ? "" : "text-muted-foreground"}`}>
+                    {fmtStamp(tech.startedAt)}
+                  </span>
                 </div>
                 <div className="hidden sm:block w-32 h-1.5 rounded-full bg-muted overflow-hidden shrink-0">
                   <div
@@ -278,10 +346,11 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
 
               {isOpen && (
                 <div className="border-t border-border bg-muted/20 px-3 py-3">
-                  <div className="grid grid-cols-[80px_1fr_1.2fr_100px] gap-3 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider pb-2 border-b border-border/60 mb-2">
+                  <div className="grid grid-cols-[80px_1fr_1.2fr_190px_100px] gap-3 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider pb-2 border-b border-border/60 mb-2">
                     <span>Est time</span>
                     <span>Customer</span>
                     <span>Service location</span>
+                    <span>Added</span>
                     <span className="text-right">Type</span>
                   </div>
                   <div className="space-y-1">
@@ -298,7 +367,7 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
                                 : `/requests/${v.id}`
                             )
                           }
-                          className="w-full grid grid-cols-[80px_1fr_1.2fr_100px] gap-3 items-center py-1.5 px-1 rounded-md hover:bg-card text-left transition-colors"
+                          className="w-full grid grid-cols-[80px_1fr_1.2fr_190px_100px] gap-3 items-center py-1.5 px-1 rounded-md hover:bg-card text-left transition-colors"
                         >
                           <div className="flex items-center gap-2">
                             <span
@@ -310,7 +379,7 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
                                   : "bg-muted text-muted-foreground"
                               }`}
                             >
-                              {v.status === "completed" ? "✓" : i + 1}
+                              {i + 1}
                             </span>
                             <span className="text-xs font-semibold text-foreground tabular-nums">
                               {fmtTime(v.scheduled_time)}
@@ -321,6 +390,9 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
                           </span>
                           <span className="text-xs text-muted-foreground truncate">
                             {v.locationLabel || "—"}
+                          </span>
+                          <span className="text-[10px] text-muted-foreground truncate">
+                            {v.created_at ? `${format(new Date(v.created_at), "MMM d, yyyy · h:mm a")} · ${v.created_by ? techNames[v.created_by] || "Unknown user" : "System/import"}` : "—"}
                           </span>
                           <span className="text-[10px] text-right text-muted-foreground truncate">
                             {v.typeLabel}

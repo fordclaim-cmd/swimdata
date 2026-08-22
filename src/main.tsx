@@ -1,3 +1,4 @@
+import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { Capacitor } from "@capacitor/core";
 import { HelmetProvider } from "react-helmet-async";
@@ -5,6 +6,14 @@ import App from "./App.tsx";
 import "./index.css";
 import { supabase } from "@/integrations/supabase/client";
 import { installReadableEdgeFunctionErrors } from "@/lib/edge-errors";
+import { installFriendlyToastErrors } from "@/lib/friendly-errors";
+import { toast } from "sonner";
+import { initErrorReporting } from "@/lib/error-reporting";
+
+initErrorReporting();
+
+// Every error toast shows a plain-English message instead of "Error".
+installFriendlyToastErrors(toast);
 
 // Surface real server-side messages (e.g. "Missing email…") on every
 // supabase.functions.invoke call instead of the generic SDK string
@@ -69,6 +78,34 @@ async function initNativePlugins() {
       // Android 15 (API 35) forces edge-to-edge; explicitly disable overlay
       // so the status bar doesn't draw on top of our fixed header.
       StatusBar.setOverlaysWebView({ overlay: false }).catch(() => {});
+
+      // On Android 15+ `setOverlaysWebView` is a no-op and the WebView never
+      // reports env(safe-area-inset-*), so headers slide under the status bar
+      // and the tab bar under the gesture pill. This plugin pads the WebView
+      // by the real system-bar insets and keeps them in sync on rotation.
+      try {
+        const { EdgeToEdge } = await import(
+          "@capawesome/capacitor-android-edge-to-edge-support"
+        );
+        await EdgeToEdge.enable();
+        await EdgeToEdge.setStatusBarColor({ color: "#1a7cc1" }).catch(() => {});
+        await EdgeToEdge.setNavigationBarColor({ color: "#ffffff" }).catch(() => {});
+        const applyInsets = async () => {
+          try {
+            const insets = await EdgeToEdge.getInsets();
+            const root = document.documentElement;
+            root.style.setProperty("--android-inset-top", `${insets.top}px`);
+            root.style.setProperty("--android-inset-bottom", `${insets.bottom}px`);
+          } catch {
+            /* plugin unavailable in this build */
+          }
+        };
+        await applyInsets();
+        window.addEventListener("resize", applyInsets);
+        window.addEventListener("orientationchange", applyInsets);
+      } catch {
+        /* older Android / plugin not synced yet */
+      }
     }
 
     SplashScreen.hide().catch(() => {});
@@ -85,7 +122,9 @@ async function initNativePlugins() {
 initNativePlugins();
 
 createRoot(document.getElementById("root")!).render(
-  <HelmetProvider>
-    <App />
-  </HelmetProvider>
+  <StrictMode>
+    <HelmetProvider>
+      <App />
+    </HelmetProvider>
+  </StrictMode>
 );

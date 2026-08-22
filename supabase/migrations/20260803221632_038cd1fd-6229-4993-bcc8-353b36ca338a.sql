@@ -1,0 +1,1 @@
+GRANT EXECUTE ON FUNCTION public.materialize_route_visits(integer) TO authenticated;

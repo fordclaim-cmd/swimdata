@@ -7,11 +7,14 @@ import { CalendarDays, CheckCircle2, Loader2, ChevronRight, ChevronLeft, X, Drop
 import { useNavigate } from "react-router-dom";
 import TechCard from "@/components/route/TechCard";
 import TodaysOperationsPanel from "@/components/TodaysOperationsPanel";
+import WeeklyRouteChanges from "@/components/WeeklyRouteChanges";
 import MobileHeader from "@/components/MobileHeader";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { usePermissions } from "@/hooks/usePermissions";
 import { warmAllRouteData } from "@/lib/route-data-prefetch";
+import { toDateOnlyString } from "@/lib/date-only";
+import { isValidCadenceDate } from "@/lib/visit-cadence";
 
 interface TechSummary {
   user_id: string;
@@ -59,20 +62,20 @@ function useDebouncedCallback(fn: () => void, delay: number) {
   }, [fn, delay]);
 }
 
-async function fetchDashboardData(dateStr: string, isAdmin: boolean, userId: string | undefined) {
+async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, userId: string | undefined) {
   const selectedDayOfWeek = new Date(dateStr + "T12:00:00").getDay();
   const profilesQuery = supabase.from("profiles").select("user_id, full_name, agent_type").order("full_name");
-  const visitQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, property_id").eq("scheduled_date", dateStr);
+  const visitQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, location_id").eq("scheduled_date", dateStr);
   const jobQuery = supabase.from("jobs").select("assigned_agent_id, status, completed_at, created_at").eq("scheduled_date", dateStr).not("status", "eq", "cancelled");
-  const requestQuery = supabase.from("requests").select("assigned_to, status, updated_at").eq("scheduled_date", dateStr).not("status", "eq", "cancelled").not("assigned_to", "is", null);
+  const requestQuery = supabase.from("requests").select("assigned_to, status, updated_at").eq("scheduled_date", dateStr).not("status", "eq", "archived").not("assigned_to", "is", null);
   const locsQuery = supabase
     .from("route_assignments")
-    .select("id, property_id, agent_id, visit_frequency, route_order")
+    .select("id, location_id, agent_id, visit_frequency, route_order, anchor_date, end_date, day_of_week")
     .eq("day_of_week", selectedDayOfWeek)
     .eq("active", true);
   const photosQuery = supabase.from("location_photos").select("uploaded_by").gte("created_at", dateStr + "T00:00:00").lt("created_at", dateStr + "T23:59:59.999");
 
-  if (!isAdmin && userId) {
+  if (!canViewAllRoutes && userId) {
     visitQuery.eq("agent_id", userId);
     jobQuery.eq("assigned_agent_id", userId);
     requestQuery.eq("assigned_to", userId);
@@ -84,13 +87,25 @@ async function fetchDashboardData(dateStr: string, isAdmin: boolean, userId: str
     profilesQuery, visitQuery, jobQuery, requestQuery, locsQuery, photosQuery,
   ]);
 
-  const existingKeys = new Set((visits || []).map(v => `${v.agent_id}::${v.property_id}`));
-  const missingLocs = (assignedLocs || []).filter((ra: any) => !existingKeys.has(`${ra.agent_id}::${ra.property_id}`));
+  const existingKeys = new Set((visits || []).map(v => `${v.agent_id}::${v.location_id}`));
+  // Only materialize stops that are genuinely due on this date:
+  //  - never backfill a past date (that's how future-dated assignments leaked
+  //    onto yesterday's route),
+  //  - respect the assignment's anchor date + cadence and its end date.
+  const todayStr = toDateOnlyString(new Date());
+  const missingLocs = dateStr < todayStr
+    ? []
+    : (assignedLocs || []).filter((ra: any) => {
+        if (existingKeys.has(`${ra.agent_id}::${ra.location_id}`)) return false;
+        if (ra.end_date && dateStr > ra.end_date) return false;
+        if (ra.anchor_date && dateStr < ra.anchor_date) return false;
+        return isValidCadenceDate(dateStr, ra.anchor_date, ra.visit_frequency, ra.day_of_week);
+      });
 
   let finalVisits = visits;
   if (missingLocs.length > 0) {
     const newVisits = missingLocs.map((ra: any, i) => ({
-      property_id: ra.property_id,
+      location_id: ra.location_id,
       agent_id: ra.agent_id,
       route_assignment_id: ra.id,
       scheduled_date: dateStr,
@@ -99,19 +114,19 @@ async function fetchDashboardData(dateStr: string, isAdmin: boolean, userId: str
       status: "scheduled" as const,
     }));
     // Unique partial indexes on (route_assignment_id, scheduled_date) and
-    // (agent_id, property_id, scheduled_date) guard against duplicates.
+    // (agent_id, location_id, scheduled_date) guard against duplicates.
     const { error: insertErr } = await supabase
       .from("visits")
       .upsert(newVisits, { onConflict: "route_assignment_id,scheduled_date", ignoreDuplicates: true });
     if (insertErr) console.warn("[dashboard] JIT visit insert failed", insertErr);
-    const refetchQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, property_id").eq("scheduled_date", dateStr);
-    if (!isAdmin && userId) refetchQuery.eq("agent_id", userId);
+    const refetchQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, location_id").eq("scheduled_date", dateStr);
+    if (!canViewAllRoutes && userId) refetchQuery.eq("agent_id", userId);
     const { data: refreshed } = await refetchQuery;
     finalVisits = refreshed;
   }
 
   const techMap = new Map<string, TechSummary>();
-  const techProfiles = isAdmin ? (profiles || []) : (profiles || []).filter(p => p.user_id === userId);
+  const techProfiles = canViewAllRoutes ? (profiles || []) : (profiles || []).filter(p => p.user_id === userId);
 
   for (const p of techProfiles) {
     techMap.set(p.user_id, { user_id: p.user_id, full_name: p.full_name, completed: 0, total: 0, startTime: "", endTime: "", photoCount: 0, visitCount: 0, jobCount: 0, requestCount: 0 });
@@ -164,10 +179,11 @@ async function fetchDashboardData(dateStr: string, isAdmin: boolean, userId: str
     }
   }
 
-  return Array.from(techMap.values()).filter(t => t.total > 0 || isAdmin).sort((a, b) => a.full_name.localeCompare(b.full_name));
+  // Hide staff with no stops for the day — even for managers/admins viewing all routes.
+  return Array.from(techMap.values()).filter(t => t.total > 0).sort((a, b) => a.full_name.localeCompare(b.full_name));
 }
 
-async function fetchVisitCounts(selectedDate: Date, isAdmin: boolean, userId: string | undefined) {
+async function fetchVisitCounts(selectedDate: Date, canViewAllRoutes: boolean, userId: string | undefined) {
   const today = format(selectedDate, "yyyy-MM-dd");
   // "This Week" is always the current calendar week (Sun–Sat), regardless of selected day
   const now = new Date();
@@ -176,7 +192,7 @@ async function fetchVisitCounts(selectedDate: Date, isAdmin: boolean, userId: st
 
   const base = () => {
     let q = supabase.from("visits").select("id", { count: "exact", head: true }).not("status", "eq", "cancelled");
-    if (!isAdmin && userId) q = q.eq("agent_id", userId);
+    if (!canViewAllRoutes && userId) q = q.eq("agent_id", userId);
     return q;
   };
 
@@ -201,6 +217,9 @@ async function fetchWorkflowStats() {
     { data: quotesData },
     { data: jobsData },
     { data: invoicesData },
+    { count: monthlyPools },
+    { count: totalLocations },
+    { count: monthlyUnassigned },
   ] = await Promise.all([
     supabase.from("requests").select("id", { count: "exact", head: true }).eq("status", "new"),
     supabase.from("requests").select("id", { count: "exact", head: true }).eq("status", "assessment_complete"),
@@ -210,6 +229,9 @@ async function fetchWorkflowStats() {
     supabase.from("quotes").select("amount_total, status").not("status", "eq", "rejected"),
     supabase.from("jobs").select("id, status, estimated_cost").is("deleted_at", null).not("status", "eq", "cancelled"),
     supabase.from("invoices").select("id, status, amount_due, amount_paid"),
+    supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true),
+    supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true),
+    supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true).is("assigned_agent_id", null),
   ]);
 
   // Quotes total value
@@ -242,16 +264,19 @@ async function fetchWorkflowStats() {
     invoices: { awaitingPayment, draft: draftInvoices, draftValue: invoicesDraftValue, pastDue, total: invoicesTotal },
     receivables,
     revenue: paidThisMonth,
+    monthlyPools: monthlyPools ?? 0,
+    nonMonthlyPools: (totalLocations ?? 0) - (monthlyPools ?? 0),
+    monthlyUnassigned: monthlyUnassigned ?? 0,
   };
 }
 
-async function fetchTodaysAppointments(dateStr: string, isAdmin: boolean, userId: string | undefined) {
+async function fetchTodaysAppointments(dateStr: string, canViewAllRoutes: boolean, userId: string | undefined) {
   let q = supabase.from("visits")
     .select("id, status, visit_type, scheduled_time, agent_id, completed_at, locations(name, address, customers(name))")
     .eq("scheduled_date", dateStr)
     .not("status", "eq", "cancelled")
     .order("scheduled_time", { ascending: true });
-  if (!isAdmin && userId) q = q.eq("agent_id", userId);
+  if (!canViewAllRoutes && userId) q = q.eq("agent_id", userId);
   const { data } = await q;
   return (data || []) as any[];
 }
@@ -262,7 +287,8 @@ function formatCurrency(n: number) {
 }
 
 export default function Index() {
-  const { user, isAdmin, isManager, isOffice, role, loading: authLoading } = useAuth();
+  const { user, isAdmin, isManager, role, loading: authLoading } = useAuth();
+  const canViewAllRoutes = isAdmin || isManager;
   const { canManageData } = usePermissions();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -283,14 +309,14 @@ export default function Index() {
   const authReady = !!user && !authLoading && role !== null;
 
   const { data: techs = [], isLoading: loading } = useQuery({
-    queryKey: ["dashboard-techs", dateStr, isAdmin, user?.id],
-    queryFn: () => fetchDashboardData(dateStr, isAdmin, user?.id),
+    queryKey: ["dashboard-techs", dateStr, canViewAllRoutes, user?.id],
+    queryFn: () => fetchDashboardData(dateStr, canViewAllRoutes, user?.id),
     enabled: authReady,
   });
 
   const { data: visitCounts = { today: 0, week: 0, unassigned: 0 } } = useQuery({
-    queryKey: ["dashboard-visit-counts", dateStr, isAdmin, user?.id],
-    queryFn: () => fetchVisitCounts(selectedDate, isAdmin, user?.id),
+    queryKey: ["dashboard-visit-counts", dateStr, canViewAllRoutes, user?.id],
+    queryFn: () => fetchVisitCounts(selectedDate, canViewAllRoutes, user?.id),
     enabled: authReady,
   });
 
@@ -302,8 +328,8 @@ export default function Index() {
   });
 
   const { data: todaysAppts = [] } = useQuery({
-    queryKey: ["dashboard-todays-appts", dateStr, isAdmin, user?.id],
-    queryFn: () => fetchTodaysAppointments(dateStr, isAdmin, user?.id),
+    queryKey: ["dashboard-todays-appts", dateStr, canViewAllRoutes, user?.id],
+    queryFn: () => fetchTodaysAppointments(dateStr, canViewAllRoutes, user?.id),
     enabled: authReady,
   });
 
@@ -322,13 +348,12 @@ export default function Index() {
     // get bounced to their own route page in the brief window before roles load.
     if (authLoading) return;
     if (!user || !role) return;
-    // Only technicians belong on a route page. Office staff were being redirected to a
-    // tech route for their own id, which is always empty — leaving them with no way to
-    // reach the dashboard at all.
-    if (!isAdmin && !isManager && !isOffice) {
+    // Office/reporter staff are not field techs — sending them to their own
+    // (always empty) route page locked them out of the dashboard entirely.
+    if (!isAdmin && !isManager && role !== "office" && role !== "reporter") {
       navigate(`/route/${user.id}/${format(new Date(), "yyyy-MM-dd")}`, { replace: true });
     }
-  }, [user, isAdmin, isManager, isOffice, role, authLoading, navigate]);
+  }, [user, isAdmin, isManager, role, authLoading, navigate]);
 
   useEffect(() => {
     const channel = supabase
@@ -372,7 +397,7 @@ export default function Index() {
     }
 
     let q = supabase.from("visits").select("id, status, visit_type, scheduled_date, scheduled_time, agent_id, locations(name, address, customers(name))").not("status", "eq", "cancelled").order("scheduled_date", { ascending: true });
-    if (!isAdmin && user) q = q.eq("agent_id", user.id);
+    if (!canViewAllRoutes && user) q = q.eq("agent_id", user.id);
     if (period === "today") q = q.eq("scheduled_date", format(selectedDate, "yyyy-MM-dd"));
     else {
       const now = new Date();
@@ -439,7 +464,7 @@ export default function Index() {
         }
       />
 
-      <div className="p-4 pt-1 md:p-6 max-w-[1400px] mx-auto space-y-3 md:space-y-6">
+      <div className="p-4 pt-1 md:p-6 w-full space-y-3 md:space-y-6">
         {/* ===== GREETING + WORKFLOW BANNER ===== */}
         {canManageData && (
         <div className="hidden md:block rounded-2xl glass-panel overflow-hidden">
@@ -531,7 +556,7 @@ export default function Index() {
         {canManageData && (
         <div className="hidden md:block space-y-4">
           <h2 className="text-base font-bold">Business Performance</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <button onClick={() => navigate("/invoices")} className="rounded-xl p-5 text-left hover:shadow-lg transition-all relative overflow-hidden bg-gradient-to-br from-[hsl(215,65%,28%)] to-[hsl(215,55%,38%)] text-white">
               <div className="flex items-center justify-between">
                 <h3 className="text-sm font-semibold text-white/90">Receivables</h3>
@@ -547,7 +572,41 @@ export default function Index() {
               <p className="text-xs text-white/70 mt-1">This month so far</p>
               <p className="text-3xl font-bold mt-1">{formatCurrency(workflow?.revenue ?? 0)}</p>
             </button>
+            <button onClick={() => navigate("/pools?status=monthly")} className="rounded-2xl glass-panel p-5 text-left hover:shadow-md hover:border-primary/40 transition-all group">
+              <div className="flex items-center gap-2 mb-3">
+                <div className="h-8 w-8 rounded-lg bg-primary/10 flex items-center justify-center">
+                  <Droplets className="h-4 w-4 text-primary" strokeWidth={2.5} />
+                </div>
+                <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Monthly Pools</span>
+                <ChevronRight className="h-4 w-4 text-muted-foreground/40 ml-auto" />
+              </div>
+              <p className="text-3xl font-bold text-foreground tabular-nums">{workflow?.monthlyPools ?? 0}</p>
+              <p className="text-xs font-medium text-muted-foreground mt-1">Active monthly service</p>
+            </button>
+            <button onClick={() => navigate("/pools?tech=unassigned&status=monthly")} className="rounded-2xl glass-panel p-5 text-left hover:shadow-md hover:border-primary/40 transition-all group">
+              <div className="flex items-center gap-2 mb-3">
+                <div className="h-8 w-8 rounded-lg bg-[hsl(var(--warning)/0.15)] flex items-center justify-center">
+                  <AlertTriangle className="h-4 w-4 text-[hsl(var(--warning))]" strokeWidth={2.5} />
+                </div>
+                <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Unassigned</span>
+                <ChevronRight className="h-4 w-4 text-muted-foreground/40 ml-auto" />
+              </div>
+              <p className="text-3xl font-bold text-foreground tabular-nums">{workflow?.monthlyUnassigned ?? 0}</p>
+              <p className="text-xs font-medium text-muted-foreground mt-1">Monthly pools w/o tech</p>
+            </button>
+            <button onClick={() => navigate("/pools?status=non_monthly")} className="rounded-2xl glass-panel p-5 text-left hover:shadow-md hover:border-primary/40 transition-all group">
+              <div className="flex items-center gap-2 mb-3">
+                <div className="h-8 w-8 rounded-lg bg-gold/15 flex items-center justify-center">
+                  <Droplets className="h-4 w-4 text-gold" strokeWidth={2.5} />
+                </div>
+                <span className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Non-Monthly</span>
+                <ChevronRight className="h-4 w-4 text-muted-foreground/40 ml-auto" />
+              </div>
+              <p className="text-3xl font-bold text-foreground tabular-nums">{workflow?.nonMonthlyPools ?? 0}</p>
+              <p className="text-xs font-medium text-muted-foreground mt-1">Active non-monthly pools</p>
+            </button>
           </div>
+          <WeeklyRouteChanges />
         </div>
         )}
 
@@ -589,6 +648,9 @@ export default function Index() {
             </div>
           </div>
 
+          {/* Sync status is reported by the real <OfflineBanner /> — a hardcoded
+              "All changes are synced!" pill lied whenever the queue was pending. */}
+
           {/* Summary Bar */}
           <div className="flex items-center justify-between px-1">
             <div className="flex items-center gap-4 text-xs">
@@ -618,20 +680,27 @@ export default function Index() {
               <h3 className="text-sm font-bold">Pool Visits</h3>
             </div>
             <div className="grid grid-cols-3 gap-2">
-              {([
-                { key: "today" as const, label: format(selectedDate, "EEE, MMM d"), count: visitCounts.today },
-                { key: "week" as const, label: "This Week", count: visitCounts.week },
-                { key: "unassigned" as const, label: "Unassigned", count: visitCounts.unassigned },
-              ]).map(({ key, label, count }) => (
-                <button
-                  key={key}
-                  onClick={() => openVisitDrilldown(key)}
-                  className="flex flex-col items-center p-3 rounded-lg bg-muted/40 hover:bg-muted/70 transition-colors border border-transparent hover:border-primary/20"
-                >
-                  <span className="text-2xl font-extrabold text-foreground">{count}</span>
-                  <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mt-0.5">{label}</span>
-                </button>
-              ))}
+            {([
+              { key: "today" as const, label: format(selectedDate, "EEE, MMM d"), count: visitCounts.today },
+              { key: "week" as const, label: "This Week", count: visitCounts.week },
+              { key: "unassigned" as const, label: "Unassigned", count: visitCounts.unassigned },
+            ]).map(({ key, label, count }) => (
+              <button
+                key={key}
+                onClick={() => {
+                  if (key === "unassigned") {
+                    navigate("/pools?tech=unassigned");
+                  } else {
+                    openVisitDrilldown(key);
+                  }
+                }}
+                className="flex flex-col items-center p-3 rounded-lg bg-muted/40 hover:bg-muted/70 transition-colors border border-transparent hover:border-primary/20"
+              >
+                <span className="text-2xl font-extrabold text-foreground">{count}</span>
+                <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mt-0.5">{label}</span>
+              </button>
+            ))}
+
             </div>
           </div>
 

@@ -31,7 +31,7 @@ function formatDuration(seconds: number | null): string {
   return m > 0 ? `${m}m ${s}s` : `${s}s`;
 }
 
-export default function CommsTab({ phone }: { phone: string }) {
+export default function CommsTab({ phone, extraPhones = [] }: { phone: string; extraPhones?: (string | null | undefined)[] }) {
   const { toast } = useToast();
   const [loading, setLoading] = useState(true);
   const [calls, setCalls] = useState<QuoCall[]>([]);
@@ -58,21 +58,27 @@ export default function CommsTab({ phone }: { phone: string }) {
     setLoading(true);
     setError(null);
     try {
-      const digits = (phone || "").replace(/[^\d]/g, "");
-      const normalized = digits.length === 11 && digits.startsWith("1") ? digits.slice(1) : digits.slice(-10);
-      if (!normalized || normalized.length !== 10) {
+      const normalize = (p?: string | null) => {
+        const digits = (p || "").replace(/[^\d]/g, "");
+        const n = digits.length === 11 && digits.startsWith("1") ? digits.slice(1) : digits.slice(-10);
+        return n.length === 10 ? n : null;
+      };
+      const numbers = Array.from(
+        new Set([phone, ...extraPhones].map(normalize).filter((n): n is string => !!n)),
+      );
+      if (numbers.length === 0) {
         setCalls([]); setMessages([]); setTotalCalls(0); setTotalMessages(0);
         setLoading(false); return;
       }
       const [callsRes, msgsRes] = await Promise.all([
         supabase.from("comm_calls")
           .select("id,openphone_id,direction,status,duration_sec,participants,answered_at,completed_at,created_at,transcript", { count: "exact" })
-          .eq("customer_phone_normalized", normalized)
+          .in("customer_phone_normalized", numbers)
           .order("created_at", { ascending: false })
           .limit(100),
         supabase.from("comm_messages")
           .select("id,openphone_id,direction,status,body,from_number,to_numbers,created_at", { count: "exact" })
-          .eq("customer_phone_normalized", normalized)
+          .in("customer_phone_normalized", numbers)
           .order("created_at", { ascending: false })
           .limit(100),
       ]);
@@ -113,7 +119,7 @@ export default function CommsTab({ phone }: { phone: string }) {
   useEffect(() => {
     loadFromDb();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phone]);
+  }, [phone, extraPhones.join(",")]);
 
   const timeline = [
     ...calls.map(c => ({ type: "call" as const, data: c, date: new Date(c.createdAt) })),

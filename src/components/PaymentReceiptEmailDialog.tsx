@@ -174,7 +174,7 @@ ${companyName}`;
           <Button
             onClick={handleSend}
             disabled={sending || !customerEmail}
-            className="gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white"
+            className="gap-1.5 bg-primary hover:bg-primary-hover text-white"
           >
             {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
             Send Email

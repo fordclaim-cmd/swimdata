@@ -93,8 +93,8 @@ export const template = {
     amount_due_formatted: '$11.00',
     due_date_formatted: 'May 18, 2026',
     portal_url: 'https://example.com/portal/abc123?invoice=xyz',
-    company_name: 'Example Pool Co',
-    company_email: 'support@swimdata.app',
+    company_name: "Florida's Best Pools",
+    company_email: 'info@floridasbestpools.com',
   },
 } satisfies TemplateEntry
 

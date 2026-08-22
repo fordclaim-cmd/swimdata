@@ -110,9 +110,9 @@ export default function CommsReports() {
   const { isAdmin, isManager, loading } = useAuth();
   const [tab, setTab] = useState("overview");
   if (loading) return null;
-  if (!isAdmin && !isManager) return <Navigate to="/" replace />;
+  if (!isAdmin) return <Navigate to="/" replace />;
   return (
-    <div className="container max-w-[1400px] mx-auto px-4 py-6">
+    <div className="container w-full px-4 py-6">
       <div className="mb-4">
         <h1 className="text-2xl font-bold text-foreground">Comms</h1>
         <p className="text-sm text-muted-foreground">Calls and texts across your team.</p>

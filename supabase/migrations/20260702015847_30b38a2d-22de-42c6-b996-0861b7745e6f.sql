@@ -1,0 +1,55 @@
+
+ALTER TABLE public.route_assignments
+  ADD COLUMN IF NOT EXISTS anchor_date date;
+
+UPDATE public.route_assignments
+   SET anchor_date = created_at::date
+ WHERE anchor_date IS NULL;
+
+CREATE OR REPLACE FUNCTION public.materialize_route_visits(days_ahead int DEFAULT 14)
+RETURNS int
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  inserted_count int := 0;
+BEGIN
+  WITH cadence AS (
+    SELECT ra.id, ra.location_id, ra.agent_id, ra.day_of_week,
+           ra.visit_frequency, ra.route_order,
+           COALESCE(ra.anchor_date, ra.created_at::date) AS anchor,
+           CASE ra.visit_frequency::text
+             WHEN 'biweekly_maintenance'  THEN 14
+             WHEN 'triweekly_maintenance' THEN 21
+             ELSE 7
+           END AS iv
+      FROM public.route_assignments ra
+     WHERE COALESCE(ra.active, true) = true
+       AND ra.agent_id IS NOT NULL
+       AND ra.day_of_week IS NOT NULL
+  ),
+  dates AS (
+    SELECT c.*, d::date AS sched
+      FROM cadence c,
+           generate_series(CURRENT_DATE,
+                           CURRENT_DATE + days_ahead,
+                           interval '1 day') AS d
+     WHERE EXTRACT(DOW FROM d)::int = c.day_of_week
+       AND (d::date - c.anchor) >= 0
+       AND ((d::date - c.anchor) % c.iv) = 0
+  ),
+  ins AS (
+    INSERT INTO public.visits
+      (route_assignment_id, location_id, agent_id, scheduled_date,
+       visit_type, route_order, status)
+    SELECT id, location_id, agent_id, sched,
+           visit_frequency, route_order, 'scheduled'
+      FROM dates
+    ON CONFLICT (route_assignment_id, scheduled_date) DO NOTHING
+    RETURNING 1
+  )
+  SELECT COUNT(*) INTO inserted_count FROM ins;
+  RETURN inserted_count;
+END;
+$$;

@@ -1,3 +1,4 @@
+import { isSamePasswordError } from "@/lib/password-errors";
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
@@ -133,7 +134,7 @@ export default function ResetPassword() {
     setLoading(true);
     const { error } = await supabase.auth.updateUser({ password });
     setLoading(false);
-    if (error) {
+    if (error && !isSamePasswordError(error)) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       return;
     }
@@ -148,12 +149,21 @@ export default function ResetPassword() {
     setResendLoading(true);
     try {
       if (!email.includes("@")) {
-        const { data } = await withTimeout(
+        // Username flow: the edge function resolves the username server-side and
+        // sends the reset email itself. For privacy it never returns the address,
+        // so we only learn whether the request was accepted.
+        const { error: fnErr } = await withTimeout(
           supabase.functions.invoke("resolve-username", { body: { username: email } }),
           10000,
           "Lookup"
         );
-        if (data?.email) email = data.email;
+        // A 4xx means rejection; anything else is transport-level and must not be
+        // swallowed as success.
+        if (fnErr && fnErr.name !== "FunctionsHttpError") throw fnErr;
+        toast({ title: "Check your inbox", description: "If an account exists, a fresh reset link has been sent." });
+        setStatusMessage("A fresh reset link has been sent. Open the newest email only.");
+        setResendIdentifier("");
+        return;
       }
 
       if (email.includes("@")) {
@@ -180,7 +190,7 @@ export default function ResetPassword() {
   return (
     <div className="min-h-screen flex items-start sm:items-center justify-center px-4 py-8">
       <Helmet>
-        <title>Reset password — Swimdata</title>
+        <title>Reset password — Florida's Best Pools</title>
         <meta name="robots" content="noindex" />
       </Helmet>
       <div className="w-full max-w-sm">

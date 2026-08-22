@@ -41,7 +41,7 @@ export const internalTemplate = {
     `Payment received: ${d?.amount_formatted || ''}${d?.customer_name ? ` — ${d.customer_name}` : ''}`,
   displayName: 'Internal payment notification',
   previewData: {
-    company_name: 'Example Pool Co',
+    company_name: "Florida's Best Pools",
     customer_name: 'Jane Doe',
     amount_formatted: '$250.00',
     reference: 'INV-1234',
@@ -92,8 +92,8 @@ export const receiptTemplate = {
     `Payment receipt${d?.reference ? ` — ${d.reference}` : ''}`,
   displayName: 'Customer payment receipt',
   previewData: {
-    company_name: 'Example Pool Co',
-    company_email: 'support@swimdata.app',
+    company_name: "Florida's Best Pools",
+    company_email: 'info@floridasbestpools.com',
     customer_first_name: 'Jane',
     amount_formatted: '$250.00',
     reference: 'INV-1234',

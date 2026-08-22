@@ -1,0 +1,1 @@
+CREATE TRIGGER audit_locations_upd AFTER UPDATE ON public.locations FOR EACH ROW EXECUTE FUNCTION public.tg_audit_row_update();

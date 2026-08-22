@@ -1,7 +1,6 @@
 import * as React from 'npm:react@18.3.1'
 import {
   Body,
-  Button,
   Column,
   Container,
   Head,
@@ -17,8 +16,7 @@ import {
 } from 'npm:@react-email/components@0.0.22'
 import type { TemplateEntry } from './registry.ts'
 
-// Company name is per-tenant; it must be passed in, never compiled in.
-const FALLBACK_COMPANY_NAME = 'Your pool service'
+const COMPANY_NAME = "Florida's Best Pools"
 
 interface VisitReportProps {
   customer_name?: string
@@ -29,13 +27,12 @@ interface VisitReportProps {
   intro_text?: string
   sign_off?: string
   notes?: string
+  photos_heading?: string
   photo_urls?: string[] // signed URLs to inline thumbnails
   view_all_url?: string
-  company_name?: string
 }
 
 const VisitReportEmail = ({
-  company_name,
   customer_name,
   visit_date,
   technician_name,
@@ -44,8 +41,8 @@ const VisitReportEmail = ({
   intro_text,
   sign_off,
   notes,
+  photos_heading,
   photo_urls = [],
-  view_all_url,
 }: VisitReportProps) => {
   const greeting = customer_name ? `Hi ${customer_name},` : 'Hi,'
   const intro =
@@ -54,6 +51,21 @@ const VisitReportEmail = ({
   const closing =
     sign_off ||
     'Thanks for trusting us with your pool — please reply to this email with any questions.'
+
+  // The intro template often starts with its own salutation ("Hi Sydney,").
+  // Strip it so the email doesn't greet the customer twice.
+  const introWithoutGreeting = intro
+    .replace(
+      /^\s*(hi|hello|hey|dear|good (morning|afternoon|evening))\b[^\n,]*,\s*(\n+|(?=[A-Z]))/i,
+      ''
+    )
+    .trim()
+
+  // Render the intro as real lines/bullets instead of one run-on paragraph.
+  const introBlocks = introWithoutGreeting
+    .split(/\n{2,}/)
+    .map((b) => b.trim())
+    .filter(Boolean)
 
   // Up to 6 thumbs in 2 rows of 3
   const thumbs = photo_urls.slice(0, 6)
@@ -66,18 +78,22 @@ const VisitReportEmail = ({
     <Html lang="en" dir="ltr">
       <Head />
       <Preview>
-        Your pool service report from {company_name || FALLBACK_COMPANY_NAME}
+        Your pool service report from {COMPANY_NAME}
         {visit_date ? ` — ${visit_date}` : ''}
       </Preview>
       <Body style={main}>
         <Container style={container}>
-          <Heading style={h1}>{company_name || FALLBACK_COMPANY_NAME}</Heading>
+          <Heading style={h1}>{COMPANY_NAME}</Heading>
           <Text style={subhead}>Pool Service Report</Text>
 
           <Hr style={hr} />
 
           <Text style={greetingStyle}>{greeting}</Text>
-          <Text style={text}>{intro}</Text>
+          {introBlocks.map((block, i) => (
+            <Text key={i} style={introText}>
+              {block}
+            </Text>
+          ))}
 
           <Section style={metaBox}>
             {visit_date && (
@@ -115,7 +131,7 @@ const VisitReportEmail = ({
           {thumbs.length > 0 && (
             <>
               <Heading as="h2" style={h2}>
-                Photos from Today's Visit
+                {photos_heading || 'Photos from This Visit'}
               </Heading>
               <Section>
                 {rows.map((row, i) => (
@@ -139,29 +155,14 @@ const VisitReportEmail = ({
                   </Row>
                 ))}
               </Section>
-              {view_all_url && (
-                <Section style={{ textAlign: 'center', marginTop: '20px' }}>
-                  <Button href={view_all_url} style={button}>
-                    View Full Report &amp; All Photos
-                  </Button>
-                </Section>
-              )}
             </>
-          )}
-
-          {thumbs.length === 0 && view_all_url && (
-            <Section style={{ textAlign: 'center', marginTop: '20px' }}>
-              <Button href={view_all_url} style={button}>
-                View Full Report
-              </Button>
-            </Section>
           )}
 
           <Hr style={hr} />
 
           <Text style={text}>{closing}</Text>
           <Text style={signature}>
-            — The {company_name || FALLBACK_COMPANY_NAME} Team
+            — The {COMPANY_NAME} Team
           </Text>
         </Container>
       </Body>
@@ -187,7 +188,6 @@ export const template = {
     notes:
       'Skimmed surface, brushed walls, vacuumed bottom. Chlorine was a touch low — added 1 lb shock. All equipment running normally.',
     photo_urls: [],
-    view_all_url: 'https://example.com/r/preview',
   },
 } satisfies TemplateEntry
 
@@ -240,6 +240,13 @@ const text: React.CSSProperties = {
   lineHeight: '1.55',
   margin: '0 0 14px',
 }
+const introText: React.CSSProperties = {
+  fontSize: '14px',
+  color: '#374151',
+  lineHeight: '1.6',
+  margin: '0 0 12px',
+  whiteSpace: 'pre-wrap',
+}
 const metaBox: React.CSSProperties = {
   backgroundColor: '#f7f9fc',
   border: '1px solid #e6e8eb',
@@ -281,16 +288,6 @@ const photoImg: React.CSSProperties = {
   display: 'block',
   objectFit: 'cover',
   border: '1px solid #e6e8eb',
-}
-const button: React.CSSProperties = {
-  backgroundColor: '#0a2540',
-  color: '#ffffff',
-  fontSize: '14px',
-  fontWeight: 700,
-  textDecoration: 'none',
-  padding: '12px 22px',
-  borderRadius: '8px',
-  display: 'inline-block',
 }
 const signature: React.CSSProperties = {
   fontSize: '13px',

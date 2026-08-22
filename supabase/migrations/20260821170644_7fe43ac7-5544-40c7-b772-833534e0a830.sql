@@ -1,0 +1,1 @@
+UPDATE public.customers SET email = trim(email) WHERE email IS NOT NULL AND email <> trim(email);

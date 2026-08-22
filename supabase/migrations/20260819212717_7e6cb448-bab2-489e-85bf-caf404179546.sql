@@ -1,0 +1,1 @@
+REVOKE EXECUTE ON FUNCTION public.tg_lock_service_cost() FROM PUBLIC, anon, authenticated;

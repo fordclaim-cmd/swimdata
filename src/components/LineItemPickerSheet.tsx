@@ -1,6 +1,6 @@
 import { useState, useMemo } from "react";
 import { X, Plus, Search, SlidersHorizontal, Check } from "lucide-react";
-import { useProductsServices, type ProductService } from "@/hooks/use-products-services";
+import { useProductsServices, productPrice, type ProductService } from "@/hooks/use-products-services";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -45,7 +45,7 @@ export default function LineItemPickerSheet({ open, onOpenChange, onItemsSelecte
         description: p.name,
         detailDescription: p.description || "",
         quantity: 1,
-        unit_amount: p.unit_cost ?? 0,
+        unit_amount: productPrice(p),
       }));
     onItemsSelected(items);
     handleClose();
@@ -128,7 +128,7 @@ export default function LineItemPickerSheet({ open, onOpenChange, onItemsSelecte
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
                       <span className="text-sm text-muted-foreground">
-                        ${Number(p.unit_cost ?? 0).toFixed(2)}
+                        ${productPrice(p).toFixed(2)}
                       </span>
                       {isSelected && (
                         <div className="w-5 h-5 rounded-full bg-primary flex items-center justify-center">

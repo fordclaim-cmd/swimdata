@@ -6,6 +6,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { format, formatDistanceToNow } from "date-fns";
 import MobileHeader from "@/components/MobileHeader";
 import { Switch } from "@/components/ui/switch";
+import { parseDateOnly } from "@/lib/date-only";
 import {
   Bell,
   Settings,
@@ -97,16 +98,13 @@ async function fetchActivityFeed(observerId: string) {
     .select("user_id, full_name, avatar_url, agent_type")
     .order("full_name");
 
-  // Roles live on profiles now (one row per user), not a separate user_roles table.
-  // The cast is temporary: src/integrations/supabase/types.ts still describes the
-  // pre-multi-tenant schema and has no `role` on profiles. Remove it when the
-  // types are regenerated as part of the locations->properties rename.
+  // Get user roles to identify non-admin users
   const { data: roles } = await supabase
-    .from("profiles")
-    .select("id, role" as string) as unknown as { data: Array<{ id: string; role: string }> | null };
+    .from("user_roles")
+    .select("user_id, role");
 
   const adminIds = new Set(
-    (roles || []).filter(r => r.role === "owner").map(r => r.id)
+    (roles || []).filter(r => r.role === "admin").map(r => r.user_id)
   );
 
   // Non-admin profiles
@@ -165,7 +163,7 @@ export default function Notifications() {
     queryFn: async () => {
       const { data } = await supabase
         .from("tasks")
-        .select("id, subject, instructions, priority, status, due_date, assigned_to, customer_id, property_id, created_at")
+        .select("id, subject, instructions, priority, status, due_date, assigned_to, customer_id, location_id, created_at")
         .neq("status", "completed")
         .order("due_date", { ascending: true, nullsFirst: false })
         .order("created_at", { ascending: false })
@@ -354,7 +352,7 @@ export default function Notifications() {
                     {openTasks.map((task: any) => {
                       const assignee = profileMap.get(task.assigned_to);
                       const isUrgent = task.priority === "urgent" || task.priority === "high";
-                      const overdue = task.due_date && new Date(task.due_date) < new Date(new Date().toDateString());
+                      const overdue = task.due_date && parseDateOnly(task.due_date) < new Date(new Date().toDateString());
                       return (
                         <div
                           key={task.id}

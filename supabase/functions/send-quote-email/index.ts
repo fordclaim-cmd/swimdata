@@ -1,0 +1,179 @@
+import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
+};
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
+
+  try {
+    const authHeader = req.headers.get("Authorization") || "";
+    const jwt = authHeader.replace("Bearer ", "");
+    if (!jwt) return json({ error: "Not authenticated" }, 401);
+
+    const anon = createClient(
+      Deno.env.get("SUPABASE_URL") ?? "",
+      Deno.env.get("SUPABASE_ANON_KEY") ?? "",
+    );
+    const { data: userData, error: userErr } = await anon.auth.getUser(jwt);
+    if (userErr || !userData.user) return json({ error: "Not authenticated" }, 401);
+
+    const supabase = createClient(
+      Deno.env.get("SUPABASE_URL") ?? "",
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
+    );
+
+    const { data: roles } = await supabase
+      .from("user_roles")
+      .select("role")
+      .eq("user_id", userData.user.id);
+    const allowed = (roles || []).some((r: any) =>
+      ["admin", "manager", "office"].includes(r.role)
+    );
+    if (!allowed) return json({ error: "Not authorized to send quotes" }, 403);
+
+    const body = await req.json().catch(() => ({}));
+    const quoteId: string | undefined = body.quote_id;
+    if (!quoteId) return json({ error: "quote_id required" }, 400);
+
+    const subject = typeof body.subject === "string" ? body.subject.slice(0, 300) : null;
+    const message = typeof body.message === "string" ? body.message.slice(0, 5000) : null;
+    const sendCopy = body.send_copy === true;
+    const recipientOverride =
+      typeof body.recipient_email === "string" ? body.recipient_email.trim() : null;
+
+    const { data: quote } = await supabase
+      .from("quotes")
+      .select("id, quote_number, customer_id, amount_total, deposit_mode, deposit_type, deposit_value, status")
+      .eq("id", quoteId)
+      .maybeSingle();
+    if (!quote) return json({ error: "Quote not found" }, 404);
+
+    const { data: customer } = await supabase
+      .from("customers")
+      .select("name, business_name, email")
+      .eq("id", quote.customer_id)
+      .maybeSingle();
+
+    const recipient = recipientOverride || customer?.email || null;
+    if (!recipient) return json({ error: "Customer has no email on file" }, 400);
+
+    const { data: company } = await supabase
+      .from("company_settings")
+      .select("company_name, email")
+      .limit(1)
+      .maybeSingle();
+
+    // Mint or reuse this customer's portal token
+    let token: string;
+    const { data: existing } = await supabase
+      .from("client_portal_tokens")
+      .select("token, revoked, expires_at")
+      .eq("customer_id", quote.customer_id)
+      .maybeSingle();
+    const stillValid = existing && !existing.revoked &&
+      (!existing.expires_at || new Date(existing.expires_at).getTime() > Date.now());
+    if (stillValid) {
+      token = existing!.token;
+    } else {
+      const bytes = new Uint8Array(32);
+      crypto.getRandomValues(bytes);
+      token = Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+      if (existing) {
+        await supabase
+          .from("client_portal_tokens")
+          .update({ token, revoked: false, expires_at: new Date(Date.now() + 365 * 86400000).toISOString() })
+          .eq("customer_id", quote.customer_id);
+      } else {
+        await supabase.from("client_portal_tokens").insert({
+          customer_id: quote.customer_id,
+          token,
+        });
+      }
+    }
+
+    const origin = body.origin || req.headers.get("origin") || "";
+    const portalUrl = `${origin}/portal/${token}?quote=${quote.id}`;
+
+    const totalCents = Number(quote.amount_total) || 0;
+    const depositValue = Number(quote.deposit_value) || 0;
+    const depositCents =
+      quote.deposit_mode === "deposit" && depositValue > 0
+        ? quote.deposit_type === "percent"
+          ? Math.round((totalCents * depositValue) / 100)
+          : Math.round(depositValue * 100)
+        : 0;
+    const fmt = (cents: number) =>
+      `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+    const displayName = customer?.business_name || customer?.name || "";
+    const firstName = displayName.split(" ")[0] || "there";
+    const quoteNumber = quote.quote_number || quote.id.slice(0, 8).toUpperCase();
+
+    const templateData = {
+      customer_first_name: firstName,
+      quote_number: quoteNumber,
+      amount_total_formatted: fmt(totalCents),
+      deposit_formatted: depositCents > 0 ? fmt(depositCents) : null,
+      portal_url: portalUrl,
+      company_name: company?.company_name || "",
+      company_email: company?.email || "",
+      message,
+      custom_subject: subject,
+    };
+
+    const fallbackPublishableKey =
+      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Iml4b29pbHFibWNhc3VqdndrbnVjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzIyOTM0ODQsImV4cCI6MjA4Nzg2OTQ4NH0.8W2vUhpNQSDhnxJUcat981vUwG0yPopMF-YaZRBUwEQ";
+    const functionInvokeKey = [
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"),
+      Deno.env.get("SUPABASE_PUBLISHABLE_KEY"),
+      Deno.env.get("SUPABASE_ANON_KEY"),
+      fallbackPublishableKey,
+    ].find((key) => key && key.split(".").length === 3)!;
+
+    const sendTo = async (email: string, keySuffix: string) => {
+      const { error } = await supabase.functions.invoke("send-transactional-email", {
+        headers: { Authorization: authHeader, apikey: functionInvokeKey },
+        body: {
+          templateName: "quote-portal-link",
+          recipientEmail: email,
+          idempotencyKey: `quote-${quote.id}-${keySuffix}-${Date.now()}`,
+          templateData,
+        },
+      });
+      return error;
+    };
+
+    const sendErr = await sendTo(recipient, "client");
+    if (sendErr) {
+      console.error("[send-quote-email] send failed", sendErr);
+      return json({ error: "Could not send email" }, 500);
+    }
+
+    if (sendCopy && userData.user.email) {
+      const copyErr = await sendTo(userData.user.email, "copy");
+      if (copyErr) console.error("[send-quote-email] copy failed", copyErr);
+    }
+
+    if (quote.status === "draft" || quote.status === "changes_requested") {
+      await supabase
+        .from("quotes")
+        .update({ status: "sent", sent_at: new Date().toISOString() })
+        .eq("id", quote.id);
+    }
+
+    return json({ success: true, portal_url: portalUrl, recipient });
+  } catch (e) {
+    console.error("[send-quote-email] error", e);
+    return json({ error: e instanceof Error ? e.message : "Unexpected error" }, 500);
+  }
+});

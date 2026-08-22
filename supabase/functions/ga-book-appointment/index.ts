@@ -3,8 +3,8 @@
 // Idempotent: atomically claims customers.book_reported_at (NULL -> now()) so only
 // the first caller sends the MP event.
 //
-// DEPLOY IN LOVABLE: Cloud → Edge Functions → new function `ga-book-appointment`,
-// paste this body, set Verify JWT = OFF (it does its own x-trigger-secret auth).
+// DEPLOY: supabase functions deploy ga-book-appointment --no-verify-jwt
+// (it does its own x-trigger-secret auth).
 // Requires secrets: GA_BOOK_TRIGGER_SECRET, GA4_MEASUREMENT_ID, GA4_MP_API_SECRET
 // (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are auto-injected).
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";

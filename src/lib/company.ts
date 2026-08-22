@@ -8,15 +8,10 @@ import { useAuth } from "@/hooks/useAuth";
  * directly. Authenticated pages can call `useCompanyName()` to prefer
  * the value stored in `company_settings` and fall back to the constant.
  */
-// Product-level defaults only. The tenant's own name/email/domain live in
-// `company_settings` and are what customer-facing documents must use — these
-// are the pre-auth fallback for the product shell, never a specific customer.
-export const DEFAULT_COMPANY_NAME = "Swimdata";
-export const DEFAULT_COMPANY_EMAIL = "support@swimdata.app";
-/** Canonical origin of this deployment. Empty in dev; set VITE_APP_URL in prod. */
-export const APP_ORIGIN =
-  import.meta.env.VITE_APP_URL ||
-  (typeof window !== "undefined" ? window.location.origin : "");
+export const DEFAULT_COMPANY_NAME = "Florida's Best Pools";
+export const DEFAULT_COMPANY_EMAIL = "support@floridasbestpools.com";
+/** Public origin where this standalone CRM is hosted (Vercel). */
+export const DEFAULT_COMPANY_DOMAIN = "swimdata-crm.vercel.app";
 
 /**
  * Read the company name from `company_settings` when the user is

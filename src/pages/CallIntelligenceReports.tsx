@@ -49,7 +49,7 @@ export default function CallIntelligenceReports() {
   useEffect(() => { load(); }, []);
 
   if (authLoading) return <div className="p-8 flex justify-center"><Loader2 className="animate-spin" /></div>;
-  if (!isAdmin && !isManager) return <Navigate to="/" replace />;
+  if (!isAdmin) return <Navigate to="/" replace />;
 
   const startCreate = () => {
     setForm({ title: `Call & Text Intelligence — ${format(new Date(), "MMM d, yyyy")}`, report_date: format(new Date(), "yyyy-MM-dd"), summary_md: "" });
@@ -111,7 +111,7 @@ export default function CallIntelligenceReports() {
   if (selected || creating) {
     const isEditMode = creating || editing;
     return (
-      <div className="container max-w-[1400px] mx-auto px-4 py-6 space-y-4">
+      <div className="container w-full px-4 py-6 space-y-4">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <Button variant="ghost" size="sm" onClick={() => { setSelected(null); setCreating(false); setEditing(false); }}>
             <ArrowLeft className="w-4 h-4 mr-1" /> Back to list
@@ -176,7 +176,7 @@ export default function CallIntelligenceReports() {
   }
 
   return (
-    <div className="container max-w-[1400px] mx-auto px-4 py-6 space-y-4">
+    <div className="container w-full px-4 py-6 space-y-4">
       <div className="flex items-start justify-between gap-2 flex-wrap">
         <div>
           <h1 className="text-2xl font-bold">Call Intelligence</h1>

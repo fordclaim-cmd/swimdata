@@ -5,6 +5,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { getSignedUrl, removeStoredPaths } from "@/lib/storage-utils";
 import { resolveSignedUrls, getCachedSignedUrl } from "@/lib/signed-url-cache";
+import { fetchThumbViaCache, transformKeyOf, cacheStorageAvailable, purgeCachedThumbs } from "@/lib/thumb-cache";
 import { format, parseISO } from "date-fns";
 import { Tag, Calendar, X, Check, Download, Trash2, Search, ChevronsUpDown, Loader2, Play } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -20,6 +21,9 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { toast } from "sonner";
 import { PhotoLightbox } from "@/components/PhotoLightbox";
 import { injectExif } from "@/lib/exif";
+import { useAuth } from "@/hooks/useAuth";
+import { softDeletePhotos, restorePhotos } from "@/lib/photo-trash";
+import { PhotoCaptureBar } from "@/components/PhotoCaptureBar";
 
 interface Photo {
   id: string;
@@ -27,7 +31,7 @@ interface Photo {
   caption: string | null;
   category: string | null;
   created_at: string;
-  property_id: string;
+  location_id: string;
   uploaded_by: string | null;
   media_type: "photo" | "video";
   job_id: string | null;
@@ -71,6 +75,7 @@ async function prepareDownloadBlob(photo: Photo, blob: Blob): Promise<Blob> {
     lat: photo.lat,
     lng: photo.lng,
     takenAt: photo.taken_at ?? photo.created_at,
+    caption: photo.caption ?? null,
   });
 }
 
@@ -85,6 +90,10 @@ function downloadExtension(photo: Photo, blob: Blob): string {
 
 export default function Photos() {
   const queryClient = useQueryClient();
+  const { user, isAdmin, isManager } = useAuth();
+  // Techs (and other non-admin roles) only ever see their own uploads.
+  const ownUploadsOnly = !isAdmin && !isManager;
+  const scopedUserId = ownUploadsOnly ? user?.id ?? null : null;
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
   // Filters
@@ -109,22 +118,37 @@ export default function Photos() {
   const [lightboxPhoto, setLightboxPhoto] = useState<Photo | null>(null);
   const [lightboxPhotos, setLightboxPhotos] = useState<Photo[] | null>(null);
 
+  // Tile density. Compact = smaller thumbnails (fewer bytes, faster grid).
+  const [compact, setCompact] = useState(true);
+  const thumbSize = compact ? 200 : 300;
+  const thumbOpts = useMemo(
+    () => ({ width: thumbSize, height: thumbSize, quality: compact ? 55 : 60 }),
+    [thumbSize, compact]
+  );
+
   // Lookup data (profiles / locations / customers) is small and stable —
   // load once, cache aggressively. Photos use keyset pagination below.
   const { data: lookupData } = useQuery({
     queryKey: ["photos-lookups"],
     queryFn: async () => {
-      const [profilesRes, locationsRes, customersRes, jobsRes] = await Promise.all([
+      const [profilesRes, locationsRes, customersRes, jobsRes, requestsRes] = await Promise.all([
         fetchRouteTechs().then((rows) => ({ data: rows })),
         supabase.from("locations").select("id, name, customer_id, address, city, state, zip"),
         supabase.from("customers").select("id, name"),
         supabase.from("jobs").select("id, title, job_number").is("deleted_at", null).order("job_number", { ascending: false }),
+        supabase
+          .from("requests")
+          .select("id, title, request_type")
+          .not("status", "in", "(converted,archived)")
+          .order("created_at", { ascending: false })
+          .limit(200),
       ]);
       return {
         profiles: (profilesRes.data || []) as Profile[],
         locations: (locationsRes.data || []) as Location[],
         customers: (customersRes.data || []) as Customer[],
         jobs: (jobsRes.data || []) as Job[],
+        requests: (requestsRes.data || []) as { id: string; title: string | null; request_type: string | null }[],
       };
     },
     staleTime: 10 * 60 * 1000,
@@ -136,9 +160,20 @@ export default function Photos() {
   const customers = lookupData?.customers ?? [];
   const jobs = lookupData?.jobs ?? [];
 
+  // Location ids belonging to the selected customer (server-side filter input).
+  const customerLocationIdList = useMemo(() => {
+    if (selectedCustomer === "all") return null;
+    return locations.filter((l) => l.customer_id === selectedCustomer).map((l) => l.id);
+  }, [selectedCustomer, locations]);
+
   // Keyset-paginated photo feed. Each page is 60 rows ordered by created_at
   // desc; the cursor is the last row's created_at — stays O(1) at 100k+ rows.
+  // IMPORTANT: every filter is applied server-side. Filtering only the loaded
+  // pages made narrow filters (e.g. one tech) look empty when their photos
+  // lived deeper in the feed.
   const PAGE_SIZE = 60;
+  const startIso = startDate ? new Date(new Date(startDate).setHours(0, 0, 0, 0)).toISOString() : null;
+  const endIso = endDate ? new Date(new Date(endDate).setHours(23, 59, 59, 999)).toISOString() : null;
   const {
     data: photoPages,
     isLoading: loading,
@@ -146,26 +181,80 @@ export default function Photos() {
     hasNextPage,
     isFetchingNextPage,
   } = useInfiniteQuery({
-    queryKey: ["photos-feed"],
-    initialPageParam: null as string | null,
+    queryKey: [
+      "photos-feed",
+      scopedUserId ?? "all",
+      startIso,
+      endIso,
+      selectedPool,
+      selectedUser,
+      selectedTag,
+      selectedJob,
+      customerLocationIdList?.join(",") ?? "all",
+    ],
+    initialPageParam: null as { created_at: string; id: string } | null,
     queryFn: async ({ pageParam }) => {
       let q = supabase
         .from("location_photos")
-        .select("id, photo_url, caption, category, created_at, property_id, uploaded_by, media_type, job_id, taken_at, lat, lng")
+        .select("id, photo_url, caption, category, created_at, location_id, uploaded_by, media_type, job_id, taken_at, lat, lng")
+        .is("deleted_at", null)
         .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
         .limit(PAGE_SIZE);
-      if (pageParam) q = q.lt("created_at", pageParam);
+      if (scopedUserId) q = q.eq("uploaded_by", scopedUserId);
+      else if (selectedUser !== "all") q = q.eq("uploaded_by", selectedUser);
+      // Date filters match the CAPTURE date (taken_at), falling back to
+      // created_at for legacy rows without it. Filtering on upload time made
+      // photos taken in the field one day and uploaded the next impossible to
+      // find on the day they were actually taken.
+      if (startIso || endIso) {
+        const takenParts: string[] = [];
+        const createdParts: string[] = ["taken_at.is.null"];
+        if (startIso) { takenParts.push(`taken_at.gte.${startIso}`); createdParts.push(`created_at.gte.${startIso}`); }
+        if (endIso) { takenParts.push(`taken_at.lte.${endIso}`); createdParts.push(`created_at.lte.${endIso}`); }
+        q = q.or(`and(${takenParts.join(",")}),and(${createdParts.join(",")})`);
+      }
+      if (selectedPool === "unassigned") q = q.is("location_id", null);
+      else if (selectedPool !== "all") q = q.eq("location_id", selectedPool);
+      if (selectedJob !== "all") q = q.eq("job_id", selectedJob);
+      if (selectedTag !== "all") q = q.eq("category", selectedTag);
+      if (customerLocationIdList) {
+        if (customerLocationIdList.length === 0) return [] as Photo[];
+        q = q.in("location_id", customerLocationIdList);
+      }
+      // Keyset cursor on (created_at, id). Using created_at alone silently
+      // dropped rows whenever two photos shared the exact same timestamp
+      // (bulk uploads), because `.lt(created_at)` skipped the whole tie group.
+      if (pageParam) {
+        q = q.or(
+          `created_at.lt.${pageParam.created_at},and(created_at.eq.${pageParam.created_at},id.lt.${pageParam.id})`,
+        );
+      }
       const { data, error } = await q;
       if (error) throw error;
       return (data || []) as Photo[];
     },
-    getNextPageParam: (last) =>
-      last.length === PAGE_SIZE ? last[last.length - 1].created_at : undefined,
+    getNextPageParam: (last) => {
+      if (last.length < PAGE_SIZE) return undefined;
+      const tail = last[last.length - 1];
+      return { created_at: tail.created_at, id: tail.id };
+    },
     staleTime: 2 * 60 * 1000,
     gcTime: 10 * 60 * 1000,
   });
 
-  const photos = useMemo(() => photoPages?.pages.flat() ?? [], [photoPages]);
+  // Dedupe by id: a photo uploaded while paging can shift page boundaries and
+  // otherwise appear twice (duplicate React keys + double-counted selections).
+  const photos = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Photo[] = [];
+    for (const p of photoPages?.pages.flat() ?? []) {
+      if (seen.has(p.id)) continue;
+      seen.add(p.id);
+      out.push(p);
+    }
+    return out;
+  }, [photoPages]);
 
   const invalidatePhotos = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ["photos-feed"] });
@@ -190,6 +279,14 @@ export default function Photos() {
     const map = new Map<string, Customer>();
     for (const c of customers) map.set(c.id, c);
     return map;
+  }, [customers]);
+
+  // Contact names keyed by customer id — lets the capture picker search pools
+  // by the contact/business name as well as the pool name.
+  const customerNameMap = useMemo(() => {
+    const rec: Record<string, string> = {};
+    for (const c of customers) if (c.name) rec[c.id] = c.name;
+    return rec;
   }, [customers]);
 
   function getInitials(userId: string | null): string {
@@ -219,35 +316,39 @@ export default function Photos() {
 
   const clearSelection = () => setSelectedIds(new Set());
 
-  // Get location IDs for a selected customer
-  const customerLocationIds = useMemo(() => {
-    if (selectedCustomer === "all") return null;
-    return new Set(locations.filter((l) => l.customer_id === selectedCustomer).map((l) => l.id));
-  }, [selectedCustomer, locations]);
-
-  const filteredPhotos = useMemo(() => {
-    return photos.filter((p) => {
-      const date = parseISO(p.created_at);
-      if (startDate && date < startDate) return false;
-      if (endDate && date > new Date(endDate.getTime() + 86400000)) return false;
-      if (selectedPool !== "all" && p.property_id !== selectedPool) return false;
-      if (customerLocationIds && !customerLocationIds.has(p.property_id)) return false;
-      if (selectedJob !== "all" && p.job_id !== selectedJob) return false;
-      if (selectedUser !== "all" && p.uploaded_by !== selectedUser) return false;
-      if (selectedTag !== "all" && p.category !== selectedTag) return false;
-      return true;
-    });
-  }, [photos, startDate, endDate, selectedPool, selectedUser, selectedTag, selectedCustomer, selectedJob, customerLocationIds]);
+  // All filters run server-side (see the feed query) — the loaded rows already
+  // match the active filters.
+  const filteredPhotos = photos;
 
   const groupedPhotos = useMemo(() => {
     const groups: Record<string, Photo[]> = {};
     for (const photo of filteredPhotos) {
-      const dateKey = format(parseISO(photo.created_at), "yyyy-MM-dd");
+      const dateKey = format(parseISO(photo.taken_at ?? photo.created_at), "yyyy-MM-dd");
       if (!groups[dateKey]) groups[dateKey] = [];
       groups[dateKey].push(photo);
     }
     return Object.entries(groups).sort(([a], [b]) => b.localeCompare(a));
   }, [filteredPhotos]);
+
+  // Within each day, split photos by the tech who uploaded them.
+  const groupedByDateAndTech = useMemo(() => {
+    return groupedPhotos.map(([dateKey, datePhotos]) => {
+      const byTech = new Map<string, Photo[]>();
+      for (const p of datePhotos) {
+        const key = p.uploaded_by || "unknown";
+        if (!byTech.has(key)) byTech.set(key, []);
+        byTech.get(key)!.push(p);
+      }
+      const techGroups = [...byTech.entries()]
+        .map(([techId, techPhotos]) => ({
+          techId,
+          name: techId === "unknown" ? "Unknown" : (profileMap.get(techId)?.full_name || "Unknown"),
+          photos: techPhotos,
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      return { dateKey, datePhotos, techGroups };
+    });
+  }, [groupedPhotos, profileMap]);
 
   async function assignTag(photo: Photo, tag: string) {
     const { error } = await supabase.from("location_photos").update({ category: tag }).eq("id", photo.id);
@@ -285,15 +386,25 @@ export default function Photos() {
 
   async function bulkDelete() {
     const ids = [...selectedIds];
-    const pathsToRemove = photos.filter((p) => selectedIds.has(p.id)).map((p) => p.photo_url).filter(Boolean) as string[];
-    const { error } = await supabase.from("location_photos").delete().in("id", ids);
+    const { error } = await softDeletePhotos(ids, user?.id ?? null);
     if (error) {
       toast.error("Error", { description: "Failed to delete photos" });
     } else {
-      removeStoredPaths(pathsToRemove).catch(() => {});
+      // Evict the deleted photos' thumbs from the persistent disk cache so
+      // they don't linger as stale tiles.
+      for (const p of photos) {
+        if (ids.includes(p.id)) void purgeCachedThumbs(p.photo_url);
+      }
       setSelectedIds(new Set());
       invalidatePhotos();
-      toast.success("Deleted", { description: `${ids.length} photos deleted` });
+      toast.success("Deleted", {
+        description: `${ids.length} photo${ids.length > 1 ? "s" : ""} moved to trash — nothing is erased.`,
+        action: {
+          label: "Undo",
+          onClick: async () => { await restorePhotos(ids); invalidatePhotos(); },
+        },
+        duration: 10000,
+      });
     }
   }
 
@@ -391,7 +502,7 @@ export default function Photos() {
   const [thumbUrls, setThumbUrls] = useState<Map<string, string>>(() => {
     const m = new Map<string, string>();
     for (const p of photos) {
-      const u = getCachedSignedUrl(p.photo_url, { width: 300, height: 300, quality: 60 });
+      const u = getCachedSignedUrl(p.photo_url, { width: 200, height: 200, quality: 55 });
       if (u) m.set(p.photo_url, u);
     }
     return m;
@@ -406,12 +517,12 @@ export default function Photos() {
       const next = new Map(prev);
       for (const p of photos) {
         if (next.has(p.photo_url)) continue;
-        const u = getCachedSignedUrl(p.photo_url, { width: 300, height: 300, quality: 60 });
+        const u = getCachedSignedUrl(p.photo_url, thumbOpts);
         if (u) { next.set(p.photo_url, u); changed = true; }
       }
       return changed ? next : prev;
     });
-  }, [photos]);
+  }, [photos, thumbOpts]);
 
   useEffect(() => {
     // Only request thumbnail transforms for photos — videos have no
@@ -421,16 +532,41 @@ export default function Photos() {
       .filter(Boolean);
     if (paths.length === 0) return;
     let cancelled = false;
-    resolveSignedUrls(paths, { width: 300, height: 300, quality: 60 }).then((map) => {
+
+    // CompanyCam model: resolve signed URLs once, then route each fetch
+    // through the persistent disk cache. Cached tiles paint from local bytes
+    // with zero network; misses are written to the cache on the way in.
+    const tKey = transformKeyOf(thumbOpts);
+    const useDiskCache = cacheStorageAvailable();
+
+    (async () => {
+      const map = await resolveSignedUrls(paths, thumbOpts);
       if (cancelled) return;
       setThumbUrls((prev) => {
         const next = new Map(prev);
         for (const [k, v] of map) next.set(k, v);
         return next;
       });
-    });
+
+      if (!useDiskCache) return;
+      // Warm local bytes for every tile not yet hydrated from the disk cache.
+      for (const [storedPath, url] of map) {
+        if (cancelled) return;
+        const cached = await getCachedSignedUrl(storedPath, thumbOpts);
+        void cached; // signed-URL cache already consulted above
+        fetchThumbViaCache(url, storedPath, tKey).then((objUrl) => {
+          if (!objUrl || cancelled) { if (objUrl) URL.revokeObjectURL(objUrl); return; }
+          setThumbUrls((prev2) => {
+            const next = new Map(prev2);
+            next.set(storedPath, objUrl);
+            return next;
+          });
+        });
+      }
+    })();
+
     return () => { cancelled = true; };
-  }, [visibleGroups]);
+  }, [visibleGroups, thumbOpts]);
 
   // Untransformed signed URLs for video tiles + the lightbox.
   const [videoUrls, setVideoUrls] = useState<Map<string, string>>(new Map());
@@ -465,7 +601,7 @@ export default function Photos() {
   }, []);
 
   return (
-    <div className="p-4 md:p-6 max-w-7xl mx-auto space-y-6">
+    <div className="p-4 md:p-6 pb-28 md:pb-6 w-full space-y-6">
       {/* Selection toolbar */}
       {hasSelection && (
         <div className="sticky top-0 z-30 -mx-4 md:-mx-6 -mt-4 md:-mt-6 px-4 md:px-6 py-3 flex items-center gap-4 text-primary-foreground" style={{ background: "var(--pool-gradient)" }}>
@@ -504,9 +640,18 @@ export default function Photos() {
       )}
 
       {!hasSelection && (
-        <div>
-          <h1 className="text-2xl font-extrabold text-foreground tracking-tight">Photos</h1>
-          <p className="text-sm text-muted-foreground mt-0.5">Browse and organize every photo captured in the field</p>
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-extrabold text-foreground tracking-tight">Photos</h1>
+            <p className="text-sm text-muted-foreground mt-0.5">Browse and organize every photo captured in the field</p>
+          </div>
+          {/* Capture: desktop buttons here, floating pill on mobile */}
+          <PhotoCaptureBar
+            locations={locations}
+            customerNames={customerNameMap}
+            tagOptions={TAG_OPTIONS}
+            onUploaded={invalidatePhotos}
+          />
         </div>
       )}
 
@@ -525,27 +670,57 @@ export default function Photos() {
             )}
           </div>
           <div className="p-3 flex flex-wrap items-center gap-2">
+          {/* Date range: pick two dates */}
           <Popover>
             <PopoverTrigger asChild>
               <Button variant="outline" size="sm" className="gap-1.5 text-sm">
                 <Calendar className="h-3.5 w-3.5" />
-                {startDate ? format(startDate, "MMM d") : "Start Date"}
+                {startDate && endDate
+                  ? `${format(startDate, "MMM d")} – ${format(endDate, "MMM d")}`
+                  : startDate
+                    ? `${format(startDate, "MMM d")} – …`
+                    : "Date Range"}
               </Button>
             </PopoverTrigger>
             <PopoverContent className="w-auto p-0" align="start">
-              <CalendarPicker mode="single" selected={startDate} onSelect={setStartDate} />
+              <CalendarPicker
+                mode="range"
+                numberOfMonths={2}
+                defaultMonth={startDate}
+                selected={{ from: startDate, to: endDate }}
+                onSelect={(range) => {
+                  setStartDate(range?.from);
+                  setEndDate(range?.to);
+                }}
+                className="p-3 pointer-events-auto"
+              />
             </PopoverContent>
           </Popover>
 
+          {/* Single day */}
           <Popover>
             <PopoverTrigger asChild>
               <Button variant="outline" size="sm" className="gap-1.5 text-sm">
                 <Calendar className="h-3.5 w-3.5" />
-                {endDate ? format(endDate, "MMM d") : "End Date"}
+                {startDate && endDate && format(startDate, "yyyy-MM-dd") === format(endDate, "yyyy-MM-dd")
+                  ? format(startDate, "MMM d")
+                  : "Single Date"}
               </Button>
             </PopoverTrigger>
             <PopoverContent className="w-auto p-0" align="start">
-              <CalendarPicker mode="single" selected={endDate} onSelect={setEndDate} />
+              <CalendarPicker
+                mode="single"
+                selected={
+                  startDate && endDate && format(startDate, "yyyy-MM-dd") === format(endDate, "yyyy-MM-dd")
+                    ? startDate
+                    : undefined
+                }
+                onSelect={(day) => {
+                  setStartDate(day);
+                  setEndDate(day);
+                }}
+                className="p-3 pointer-events-auto"
+              />
             </PopoverContent>
           </Popover>
 
@@ -553,7 +728,11 @@ export default function Photos() {
           <Popover open={poolsOpen} onOpenChange={setPoolsOpen}>
             <PopoverTrigger asChild>
               <Button variant="outline" size="sm" className="w-[160px] justify-between text-sm h-8">
-                {selectedPool === "all" ? "All Pools" : locations.find((l) => l.id === selectedPool)?.name || "Pool"}
+                {selectedPool === "all"
+                  ? "All Pools"
+                  : selectedPool === "unassigned"
+                    ? "Unassigned"
+                    : locations.find((l) => l.id === selectedPool)?.name || "Pool"}
                 <ChevronsUpDown className="ml-1 h-3.5 w-3.5 shrink-0 opacity-50" />
               </Button>
             </PopoverTrigger>
@@ -564,6 +743,7 @@ export default function Photos() {
                   <CommandEmpty>No pools found.</CommandEmpty>
                   <CommandGroup>
                     <CommandItem onSelect={() => { setSelectedPool("all"); setPoolsOpen(false); }}>All Pools</CommandItem>
+                    <CommandItem onSelect={() => { setSelectedPool("unassigned"); setPoolsOpen(false); }}>Unassigned</CommandItem>
                     {locations.map((loc) => (
                       <CommandItem key={loc.id} onSelect={() => { setSelectedPool(loc.id); setPoolsOpen(false); }}>
                         {loc.name}
@@ -636,7 +816,8 @@ export default function Photos() {
             </PopoverContent>
           </Popover>
 
-          {/* Users - all CRM users */}
+          {/* Users - all CRM users (hidden when scoped to own uploads) */}
+          {!ownUploadsOnly && (
           <Select value={selectedUser} onValueChange={setSelectedUser}>
             <SelectTrigger className="w-[140px] h-8 text-sm">
               <SelectValue placeholder="Users" />
@@ -648,6 +829,7 @@ export default function Photos() {
               ))}
             </SelectContent>
           </Select>
+          )}
 
           <Select value={selectedTag} onValueChange={setSelectedTag}>
             <SelectTrigger className="w-[120px] h-8 text-sm">
@@ -671,7 +853,12 @@ export default function Photos() {
         <div className="text-center py-12 text-muted-foreground">No photos found</div>
       ) : (
         <div className="space-y-8">
-          {visibleGroups.map(([dateKey, datePhotos]) => {
+          <div className="flex justify-end">
+            <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => setCompact((c) => !c)}>
+              {compact ? "Larger thumbnails" : "Smaller thumbnails"}
+            </Button>
+          </div>
+          {groupedByDateAndTech.map(({ dateKey, datePhotos, techGroups }) => {
             const allDateSelected = datePhotos.every((p) => selectedIds.has(p.id));
             const someDateSelected = datePhotos.some((p) => selectedIds.has(p.id));
             return (
@@ -695,8 +882,33 @@ export default function Photos() {
                   </h2>
                   <span className="text-xs text-muted-foreground">({datePhotos.length})</span>
                 </div>
-                <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-3">
-                  {datePhotos.map((photo) => {
+                <div className="space-y-5">
+                {techGroups.map((techGroup) => {
+                  const allTechSelected = techGroup.photos.every((p) => selectedIds.has(p.id));
+                  const someTechSelected = techGroup.photos.some((p) => selectedIds.has(p.id));
+                  return (
+                  <div key={techGroup.techId}>
+                    <div className="flex items-center gap-2 mb-2 pl-0.5">
+                      <Checkbox
+                        checked={allTechSelected}
+                        className={someTechSelected && !allTechSelected ? "opacity-60" : ""}
+                        onCheckedChange={() => toggleDateSelect(techGroup.photos)}
+                      />
+                      <div
+                        className="h-5 w-5 rounded-full flex items-center justify-center text-[9px] font-bold text-primary-foreground shrink-0"
+                        style={{ background: "var(--pool-gradient)" }}
+                      >
+                        {techGroup.techId === "unknown" ? "??" : getInitials(techGroup.techId)}
+                      </div>
+                      <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                        {techGroup.name}
+                      </h3>
+                      <span className="text-[11px] text-muted-foreground">({techGroup.photos.length})</span>
+                    </div>
+                <div className={`grid gap-3 ${compact
+                  ? "grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 xl:grid-cols-12"
+                  : "grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7"}`}>
+                  {techGroup.photos.map((photo) => {
                     const isSelected = selectedIds.has(photo.id);
                     return (
                       <div key={photo.id} className="group relative">
@@ -708,7 +920,7 @@ export default function Photos() {
                             if (hasSelection) {
                               toggleSelect(photo.id, { stopPropagation: () => {} } as React.MouseEvent);
                             } else {
-                              setLightboxPhotos(datePhotos);
+                              setLightboxPhotos(techGroup.photos);
                               setLightboxPhoto(photo);
                             }
                           }}
@@ -739,8 +951,8 @@ export default function Photos() {
                               className="w-full h-full object-cover"
                               loading="lazy"
                               decoding="async"
-                              width={300}
-                              height={300}
+                              width={thumbSize}
+                              height={thumbSize}
                               onError={async (e) => {
                                 // Render-image transform can fail for HEIC,
                                 // oversized files, or non-image MIME. Fall
@@ -791,7 +1003,7 @@ export default function Photos() {
                         </div>
                         <div className="mt-1.5 px-0.5">
                           {(() => {
-                            const loc = locationMap.get(photo.property_id);
+                            const loc = locationMap.get(photo.location_id);
                             const customer = loc ? customerMap.get(loc.customer_id) : undefined;
                             return customer ? (
                               <p className="text-[10px] font-medium text-muted-foreground truncate">
@@ -800,15 +1012,19 @@ export default function Photos() {
                             ) : null;
                           })()}
                           <p className="text-xs font-medium text-foreground truncate">
-                            {locationMap.get(photo.property_id)?.name || "Unknown Pool"}
+                            {locationMap.get(photo.location_id)?.name || "Unassigned"}
                           </p>
                           <p className="text-[10px] text-muted-foreground">
-                            {format(parseISO(photo.created_at), "h:mm a")} • {getUploaderName(photo.uploaded_by)}
+                            {format(parseISO(photo.taken_at ?? photo.created_at), "h:mm a")} • {getUploaderName(photo.uploaded_by)}
                           </p>
                         </div>
                       </div>
                     );
                   })}
+                </div>
+                  </div>
+                  );
+                })}
                 </div>
               </div>
             );
@@ -869,11 +1085,12 @@ export default function Photos() {
         onIndexChange={(i) => { if (lightboxPhotos) setLightboxPhoto(lightboxPhotos[i] ?? null); }}
         photo={lightboxPhoto}
         onClose={() => { setLightboxPhoto(null); setLightboxPhotos(null); }}
-        location={lightboxPhoto ? locationMap.get(lightboxPhoto.property_id) : undefined}
+        location={lightboxPhoto ? locationMap.get(lightboxPhoto.location_id) : undefined}
         uploaderName={lightboxPhoto ? getUploaderName(lightboxPhoto.uploaded_by) : ""}
         uploaderInitials={lightboxPhoto ? getInitials(lightboxPhoto.uploaded_by) : ""}
         videoUrl={lightboxPhoto ? videoUrls.get(lightboxPhoto.photo_url) : undefined}
         thumbUrl={lightboxPhoto ? thumbUrls.get(lightboxPhoto.photo_url) : undefined}
+        thumbUrls={thumbUrls}
         onChanged={invalidatePhotos}
       />
     </div>

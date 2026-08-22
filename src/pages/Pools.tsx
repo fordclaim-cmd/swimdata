@@ -1,15 +1,16 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
 import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
 import { ScrollSentinel } from "@/components/ScrollSentinel";
-import { fetchMyLocations, getDayName, getNavigationUrl, VISIT_TYPE_LABELS } from "@/lib/pool-data";
-import { geocodeAddress } from "@/lib/geocode";
+import { fetchLocationSchedules, formatDays, formatTechs } from "@/lib/route-schedule";
+import { fetchMyLocations, getDayName, openNavigation, getNavigationUrl, VISIT_TYPE_LABELS } from "@/lib/pool-data";
+import { geocodeAddress, coordsFor } from "@/lib/geocode";
 import { formatZip, formatState } from "@/lib/address-utils";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { Search, MapPin, Navigation, Plus, Pencil, Trash2, LayoutList, LayoutGrid, CheckSquare, Archive, ArchiveRestore, ArrowUpDown, ArrowUp, ArrowDown, Loader2, Filter, ChevronRight, User } from "lucide-react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useIsMobile } from "@/hooks/use-mobile";
 import MobileHeader from "@/components/MobileHeader";
 import PageHeader from "@/components/patterns/PageHeader";
@@ -46,6 +47,9 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import { useTechNames } from "@/hooks/useTechNames";
+import { toDateOnlyString } from "@/lib/date-only";
+
 
 // Paginate PostgREST responses so we never silently truncate at ~1000 rows.
 async function paginateAll<T = any>(
@@ -75,6 +79,7 @@ export default function Pools() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [search, setSearch] = useState("");
   const [showFilters, setShowFilters] = useState(false);
   const viewMode = "table";
@@ -85,15 +90,40 @@ export default function Pools() {
   const [archiveLoc, setArchiveLoc] = useState<any | null>(null);
   const [techFilter, setTechFilter] = useState<string>("all");
   const [cityFilter, setCityFilter] = useState<string>("all");
-  
-  const [statusFilter, setStatusFilter] = useState<"all" | "archived">("all");
+  const [typeFilter, setTypeFilter] = useState<"all" | "residential" | "commercial">("all");
+  const [stopsFilter, setStopsFilter] = useState<"all" | "1" | "multi">("all");
+
+  const [statusFilter, setStatusFilter] = useState<"all" | "archived" | "monthly" | "non_monthly">("all");
+
+  // Apply deep-link filters from the URL (e.g. Home → Unassigned, Monthly Unassigned).
+  // tech and status are applied independently so both can be combined.
+  useEffect(() => {
+    const tech = searchParams.get("tech");
+    const status = searchParams.get("status");
+    let changed = false;
+    if (tech === "unassigned" || tech === "assigned" || tech === "all") {
+      setTechFilter(tech);
+      changed = true;
+    }
+    if (status === "monthly" || status === "non_monthly" || status === "archived" || status === "all") {
+      setStatusFilter(status as any);
+      changed = true;
+    }
+    if (changed) {
+      setSearchParams({}, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
+
 
   const [editLoc, setEditLoc] = useState<any | null>(null);
   const [editForm, setEditForm] = useState({ name: "", address: "", city: "", state: "", zip: "", service_notes: "", service_cost: "", pool_size: "", gate_code: "", pet_info: "" });
+  const [costEditId, setCostEditId] = useState<string | null>(null);
+  const [costValue, setCostValue] = useState("");
+  const [costSaving, setCostSaving] = useState(false);
   const [deleteLoc, setDeleteLoc] = useState<any | null>(null);
   const [singleDeleteText, setSingleDeleteText] = useState("");
 
-  type PoolSortKey = "customer" | "sub" | "address" | "city" | "day" | "tech" | "created" | "updated";
+  type PoolSortKey = "customer" | "sub" | "address" | "city" | "day" | "tech" | "cost" | "created" | "updated";
   type SortDir = "asc" | "desc";
   const [sortKey, setSortKey] = useState<PoolSortKey>("customer");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
@@ -172,11 +202,21 @@ export default function Pools() {
     queryClient.invalidateQueries({ queryKey: ["pools-locations"] });
   }, [queryClient]);
 
+  const { data: schedules = {} } = useQuery({
+    queryKey: ["pools-schedules"],
+    queryFn: () => fetchLocationSchedules(),
+    staleTime: 2 * 60 * 1000,
+  });
+
   const getTechName = (agentId: string | null) => {
     if (!agentId) return "Unassigned";
     const tech = techs.find(t => t.user_id === agentId);
     return tech?.full_name || "Unknown";
   };
+
+  const actorNames = useTechNames();
+  const actorName = (userId: string | null | undefined) =>
+    userId ? actorNames[userId] || "Unknown user" : "System";
 
   const uniqueCities = useMemo(() => {
     return [...new Set(locations.map(l => l.city).filter(Boolean))].sort();
@@ -186,8 +226,8 @@ export default function Pools() {
   const filtered = useMemo(() => {
     let result = locations.filter((l) => {
       const matchesSearch =
-        l.name?.toLowerCase().includes(search.toLowerCase()) ||
-        l.address?.toLowerCase().includes(search.toLowerCase()) ||
+        l.name.toLowerCase().includes(search.toLowerCase()) ||
+        l.address.toLowerCase().includes(search.toLowerCase()) ||
         l.customers?.name?.toLowerCase().includes(search.toLowerCase()) ||
         l.city?.toLowerCase().includes(search.toLowerCase()) ||
         l.service_notes?.toLowerCase().includes(search.toLowerCase());
@@ -202,7 +242,23 @@ export default function Pools() {
 
       const matchesCity = cityFilter === "all" || l.city === cityFilter;
 
-      return matchesSearch && matchesTech && matchesCity;
+      const matchesStatus =
+        statusFilter === "monthly"
+          ? !!l.monthly_service_client
+          : statusFilter === "non_monthly"
+          ? !l.monthly_service_client
+          : true;
+
+      const matchesType =
+        typeFilter === "all" ||
+        (l.customers?.customer_type || "").toLowerCase() === typeFilter;
+
+      const stopCount = (schedules[l.id]?.days?.length || (typeof l.day_of_week === "number" ? 1 : 0));
+      const matchesStops =
+        stopsFilter === "all" ||
+        (stopsFilter === "1" ? stopCount === 1 : stopCount >= 2);
+
+      return matchesSearch && matchesTech && matchesCity && matchesStatus && matchesType && matchesStops;
     });
 
     // Sort
@@ -227,6 +283,9 @@ export default function Pools() {
         case "sub":
           cmp = (a.monthly_service_client ? 0 : 1) - (b.monthly_service_client ? 0 : 1);
           break;
+        case "cost":
+          cmp = (a.service_cost || 0) - (b.service_cost || 0);
+          break;
         case "created":
           cmp = new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime();
           break;
@@ -238,7 +297,7 @@ export default function Pools() {
     });
 
     return result;
-  }, [locations, search, techFilter, cityFilter, sortKey, sortDir, techs]);
+  }, [locations, search, techFilter, cityFilter, statusFilter, typeFilter, stopsFilter, schedules, sortKey, sortDir, techs]);
 
   const { visibleItems, hasMore, sentinelRef, totalCount } = useInfiniteScroll(filtered);
 
@@ -268,11 +327,11 @@ export default function Pools() {
       if (locErr) throw locErr;
 
       // Cancel future scheduled visits
-      const today = new Date().toISOString().split("T")[0];
+      const today = toDateOnlyString(new Date());
       const { error: visitErr } = await supabase
         .from("visits")
         .delete()
-        .in("property_id", ids)
+        .in("location_id", ids)
         .gte("scheduled_date", today)
         .in("status", ["scheduled"]);
       if (visitErr) throw visitErr;
@@ -280,8 +339,8 @@ export default function Pools() {
       // Unassign from jobs
       const { error: jobErr } = await supabase
         .from("jobs")
-        .update({ property_id: null })
-        .in("property_id", ids);
+        .update({ location_id: null })
+        .in("location_id", ids);
       if (jobErr) throw jobErr;
 
       toast({ title: `${ids.length} location(s) archived`, description: "Removed from routes and unassigned from jobs." });
@@ -345,11 +404,11 @@ export default function Pools() {
       return;
     }
     // Remove all future scheduled visits for this location
-    const today = new Date().toISOString().split("T")[0];
+    const today = toDateOnlyString(new Date());
     const { error: visitError } = await supabase
       .from("visits")
       .delete()
-      .eq("property_id", archiveLoc.id)
+      .eq("location_id", archiveLoc.id)
       .gte("scheduled_date", today)
       .in("status", ["scheduled"]);
     if (visitError) {
@@ -385,13 +444,16 @@ export default function Pools() {
     if (!editForm.zip.trim()) { toast({ title: "Zip is required", variant: "destructive" }); return; }
     const costStr = editForm.service_cost.replace(/[^0-9.]/g, "");
     const { error } = await supabase.from("locations").update({
-      // Optional nickname. Blank stays blank — the locations view falls back to the
-      // street address, so two pools at one address keep their own identities.
-      name: editForm.name.trim(),
+      // Keep the pool's own name (e.g. "Clubhouse Pool"); only fall back to the
+      // address when the record has never been named.
+      name: (editLoc as any)?.name?.trim() || editForm.address.trim(),
       address: editForm.address.trim(),
       city: editForm.city.trim(),
       state: editForm.state.trim(),
       zip: editForm.zip.trim(),
+      // Re-resolve the pin from the FULL address so a street-only match in
+      // another part of the county can't linger on the map.
+      ...(await coordsFor(editForm)),
       service_notes: editForm.service_notes || null,
       // service_cost is stored in cents — convert dollars → cents on save.
       service_cost: costStr ? Math.round(parseFloat(costStr) * 100) : null,
@@ -407,6 +469,24 @@ export default function Pools() {
 
   const [singleDeleting, setSingleDeleting] = useState(false);
   const [editGeocoding, setEditGeocoding] = useState(false);
+
+  // Inline service-cost editing straight from the table (admins only).
+  const startCostEdit = (loc: any) => {
+    setCostEditId(loc.id);
+    setCostValue(loc.service_cost != null ? (Number(loc.service_cost) / 100).toFixed(2) : "");
+  };
+  const saveCostEdit = async (locId: string) => {
+    const raw = costValue.replace(/[^0-9.]/g, "");
+    const cents = raw ? Math.round(parseFloat(raw) * 100) : null;
+    if (raw && !Number.isFinite(cents as number)) { toast({ title: "Enter a valid amount", variant: "destructive" }); return; }
+    setCostSaving(true);
+    const { error } = await supabase.from("locations").update({ service_cost: cents }).eq("id", locId);
+    setCostSaving(false);
+    if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
+    setCostEditId(null);
+    toast({ title: "Service cost updated" });
+    invalidatePools();
+  };
 
   const handleEditGeocode = async () => {
     if (!editForm.address.trim()) { toast({ title: "Enter an address first", variant: "destructive" }); return; }
@@ -432,8 +512,8 @@ export default function Pools() {
     // Collect storage paths for related photos + guide media so we can best-effort
     // clean the storage buckets after the DB cascade delete completes.
     const [{ data: locPhotos }, { data: guideRows }] = await Promise.all([
-      supabase.from("location_photos").select("photo_url").eq("property_id", deleteLoc.id),
-      supabase.from("guide_media").select("media_url").eq("property_id", deleteLoc.id),
+      supabase.from("location_photos").select("photo_url").eq("location_id", deleteLoc.id),
+      supabase.from("guide_media").select("media_url").eq("location_id", deleteLoc.id),
     ]);
     const { error } = await supabase.from("locations").delete().eq("id", deleteLoc.id);
     setSingleDeleting(false);
@@ -452,7 +532,7 @@ export default function Pools() {
   };
 
   const assignedTechIds = [...new Set(locations.map(l => l.assigned_agent_id).filter(Boolean))];
-  const activeFilterCount = (statusFilter !== "all" ? 1 : 0) + (techFilter !== "all" ? 1 : 0) + (cityFilter !== "all" ? 1 : 0);
+  const activeFilterCount = (statusFilter !== "all" ? 1 : 0) + (techFilter !== "all" ? 1 : 0) + (cityFilter !== "all" ? 1 : 0) + (typeFilter !== "all" ? 1 : 0) + (stopsFilter !== "all" ? 1 : 0);
 
   return (
     <div className="min-h-screen bg-background">
@@ -461,21 +541,21 @@ export default function Pools() {
         rightActions={canEdit ? (
           <button
             onClick={() => navigate("/add")}
-            className="text-primary-foreground p-1.5 rounded-lg hover:bg-white/10 transition-colors"
+            className="text-foreground p-1.5 rounded-lg hover:bg-muted transition-colors"
           >
             <Plus className="h-5 w-5" />
           </button>
         ) : undefined}
       />
 
-      <div className="p-4 md:p-6 space-y-5 max-w-[1400px] mx-auto">
+      <div className="p-4 md:p-6 space-y-5 w-full">
         {/* Header */}
         <PageHeader
           title="Pools"
           subtitle="Every serviceable pool location"
           className="hidden md:flex mb-0"
           actions={canEdit ? (
-            <Button onClick={() => navigate("/add")} variant="hero" className="gap-2">
+            <Button onClick={() => navigate("/add")} className="gap-2">
               <Plus className="h-4 w-4" /> New Location
             </Button>
           ) : undefined}
@@ -504,35 +584,72 @@ export default function Pools() {
           </button>
         </div>
 
+        {/* Mobile quick filter chips */}
+        <div className="md:hidden flex flex-wrap gap-2">
+          {[
+            { label: "All", active: statusFilter === "all" && techFilter === "all" && typeFilter === "all" && stopsFilter === "all", onClick: () => { setStatusFilter("all"); setTechFilter("all"); setTypeFilter("all"); setStopsFilter("all"); } },
+            { label: "Unassigned", active: techFilter === "unassigned", count: poolCounts?.unassigned, onClick: () => { setStatusFilter("all"); setTechFilter("unassigned"); } },
+            { label: "Monthly", active: statusFilter === "monthly" && techFilter === "all", onClick: () => { setStatusFilter("monthly"); setTechFilter("all"); } },
+            { label: "Non-Monthly", active: statusFilter === "non_monthly" && techFilter === "all", onClick: () => { setStatusFilter("non_monthly"); setTechFilter("all"); } },
+            { label: "Archived", active: statusFilter === "archived", onClick: () => { setStatusFilter("archived"); setTechFilter("all"); } },
+            { label: "Residential", active: typeFilter === "residential", onClick: () => { setTypeFilter(typeFilter === "residential" ? "all" : "residential"); } },
+            { label: "Commercial", active: typeFilter === "commercial", onClick: () => { setTypeFilter(typeFilter === "commercial" ? "all" : "commercial"); } },
+            { label: "1 Stop", active: stopsFilter === "1", onClick: () => { setStopsFilter(stopsFilter === "1" ? "all" : "1"); } },
+            { label: "Multi Stop", active: stopsFilter === "multi", onClick: () => { setStopsFilter(stopsFilter === "multi" ? "all" : "multi"); } },
+          ].map((chip) => (
+            <button
+              key={chip.label}
+              type="button"
+              onClick={chip.onClick}
+              className={cn(
+                "px-3 py-1.5 rounded-full border text-xs font-semibold transition-colors",
+                chip.active
+                  ? "bg-primary text-primary-foreground border-primary"
+                  : "bg-card text-muted-foreground border-border hover:bg-muted"
+              )}
+            >
+              {chip.label}
+              {chip.count != null && chip.count > 0 && (
+                <span className={cn("ml-1.5 rounded-full px-1.5 py-0.5 text-[10px]", chip.active ? "bg-primary/20 text-primary" : "bg-muted-foreground/10 text-muted-foreground")}>
+                  {chip.count}
+                </span>
+              )}
+            </button>
+          ))}
+        </div>
+
         {/* Filters row */}
+
         <GradientPanelHeader className="rounded-xl shadow-md flex flex-col md:flex-row md:items-center md:justify-between gap-3">
           <div className="flex items-center gap-3 overflow-x-auto flex-wrap">
-            <h2 className="text-lg font-extrabold text-primary-foreground tracking-tight hidden md:block">
+            <h2 className="text-lg font-extrabold text-heading tracking-normal hidden md:block">
               {statusFilter === "archived" ? "Archived locations" : "All locations"}{" "}
-              <span className="text-primary-foreground/70 font-normal text-sm">
+              <span className="text-muted-foreground font-normal text-sm">
                 ({filtered.length} {statusFilter === "archived" ? "archived" : "results"}
                 {poolCounts && statusFilter !== "archived" ? ` · ${poolCounts.active} active` : ""})
               </span>
             </h2>
 
-            <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden">
-              <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">Status</span>
+            <div className="flex items-center rounded-full bg-muted overflow-hidden">
+              <span className="px-3 py-1.5 text-xs font-semibold text-muted-foreground border-r border-border bg-card">Status</span>
               <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as any)}>
-                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-primary-foreground focus:ring-primary-foreground/40">
+                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-foreground focus:ring-ring/40">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">All</SelectItem>
+                  <SelectItem value="monthly">Monthly</SelectItem>
+                  <SelectItem value="non_monthly">Non-Monthly</SelectItem>
                   <SelectItem value="archived">Archived</SelectItem>
                 </SelectContent>
               </Select>
             </div>
 
             {canEdit && (
-              <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden">
-                <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">Tech</span>
+              <div className="flex items-center rounded-full bg-muted overflow-hidden">
+                <span className="px-3 py-1.5 text-xs font-semibold text-muted-foreground border-r border-border bg-card">Tech</span>
                 <Select value={techFilter} onValueChange={setTechFilter}>
-                  <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-primary-foreground focus:ring-primary-foreground/40">
+                  <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-foreground focus:ring-ring/40">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -549,10 +666,10 @@ export default function Pools() {
               </div>
             )}
 
-            <div className="flex items-center rounded-full border border-primary-foreground/20 bg-primary-foreground/10 overflow-hidden">
-              <span className="px-3 py-1.5 text-xs font-semibold text-primary-foreground border-r border-primary-foreground/20 bg-primary-foreground/10">City</span>
+            <div className="flex items-center rounded-full bg-muted overflow-hidden">
+              <span className="px-3 py-1.5 text-xs font-semibold text-muted-foreground border-r border-border bg-card">City</span>
               <Select value={cityFilter} onValueChange={setCityFilter}>
-                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-primary-foreground focus:ring-primary-foreground/40">
+                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-foreground focus:ring-ring/40">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -564,14 +681,42 @@ export default function Pools() {
               </Select>
             </div>
 
+            <div className="flex items-center rounded-full bg-muted overflow-hidden">
+              <span className="px-3 py-1.5 text-xs font-semibold text-muted-foreground border-r border-border bg-card">Type</span>
+              <Select value={typeFilter} onValueChange={(v) => setTypeFilter(v as any)}>
+                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-foreground focus:ring-ring/40">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All</SelectItem>
+                  <SelectItem value="residential">Residential</SelectItem>
+                  <SelectItem value="commercial">Commercial</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="flex items-center rounded-full bg-muted overflow-hidden">
+              <span className="px-3 py-1.5 text-xs font-semibold text-muted-foreground border-r border-border bg-card">Stops</span>
+              <Select value={stopsFilter} onValueChange={(v) => setStopsFilter(v as any)}>
+                <SelectTrigger className="border-0 shadow-none h-auto py-1.5 px-3 text-xs font-medium min-w-[60px] bg-transparent text-foreground focus:ring-ring/40">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All</SelectItem>
+                  <SelectItem value="1">1 Stop</SelectItem>
+                  <SelectItem value="multi">Multi Stop</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
             {canBulk && (
               <button
                 onClick={toggleSelectAll}
                 className={cn(
                   "px-3 py-1.5 text-xs font-semibold rounded-full transition-all flex items-center gap-1 border",
                   selectedIds.size > 0
-                    ? "bg-primary-foreground text-primary border-primary-foreground"
-                    : "text-primary-foreground border-primary-foreground/20 bg-primary-foreground/10 hover:bg-primary-foreground/20"
+                    ? "bg-heading text-white border-heading"
+                    : "text-foreground border-border bg-card hover:bg-muted"
                 )}
               >
                 <CheckSquare className="h-3.5 w-3.5" />
@@ -581,13 +726,13 @@ export default function Pools() {
           </div>
 
           <div className="relative w-full md:w-[220px]">
-            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-primary-foreground/60" />
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
             <input
               type="text"
               placeholder="Search locations..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="w-full rounded-lg border border-primary-foreground/20 bg-primary-foreground/10 py-2 pl-9 pr-3 text-sm text-primary-foreground placeholder:text-primary-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary-foreground/40"
+              className="w-full rounded-lg border border-border bg-card py-2 pl-9 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring/40"
             />
           </div>
         </GradientPanelHeader>
@@ -650,9 +795,6 @@ export default function Pools() {
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-semibold text-foreground truncate">{loc.address}</p>
-                        {/* Nickname only renders when set — it is what tells two pools
-                            at the same HOA address apart. */}
-                        {loc.name && <p className="text-xs text-muted-foreground truncate mt-0.5">{loc.name}</p>}
                         <p className="text-xs text-muted-foreground truncate mt-0.5">
                           {loc.customers?.name || "—"}{loc.city ? ` · ${loc.city}` : ""}
                         </p>
@@ -662,11 +804,16 @@ export default function Pools() {
                       )}
                     </div>
                     <div className="flex items-center gap-2 mt-2 flex-wrap">
-                      <span className="text-[11px] font-medium text-muted-foreground bg-muted px-2 py-0.5 rounded-full">{getDayName(loc.day_of_week) || "Unassigned"}</span>
+                      <span className="text-[11px] font-medium text-muted-foreground bg-muted px-2 py-0.5 rounded-full">{formatDays(schedules[loc.id]?.days, loc.day_of_week)}</span>
                       <span className="text-[11px] text-muted-foreground flex items-center gap-1">
-                        <User className="h-3 w-3" />{getTechName(loc.assigned_agent_id)}
+                        <User className="h-3 w-3" />{formatTechs(schedules[loc.id]?.techIds, getTechName, getTechName(loc.assigned_agent_id))}
                       </span>
                     </div>
+                    {loc.created_at && (
+                      <p className="text-[10px] text-muted-foreground/80 mt-1.5">
+                        Added {new Date(loc.created_at).toLocaleDateString()} by {actorName(loc.created_by)}
+                      </p>
+                    )}
                   </Link>
                   <div className="flex items-center gap-1 shrink-0">
                     <a
@@ -674,7 +821,7 @@ export default function Pools() {
                       target="_blank"
                       rel="noopener noreferrer"
                       className="h-9 w-9 rounded-xl flex items-center justify-center text-primary bg-primary/10 hover:bg-primary/20 transition-colors"
-                      onClick={(e) => e.stopPropagation()}
+                      onClick={(e) => { e.stopPropagation(); openNavigation(loc.address, e); }}
                     >
                       <Navigation className="h-4 w-4" />
                     </a>
@@ -718,9 +865,11 @@ export default function Pools() {
                 <TableHead className="cursor-pointer select-none hover:text-foreground" onClick={() => handleSort("created")}>
                   <span className="flex items-center">Date Created <SortIcon col="created" /></span>
                 </TableHead>
-                <TableHead className="cursor-pointer select-none hover:text-foreground" onClick={() => handleSort("updated")}>
-                  <span className="flex items-center">Last Updated <SortIcon col="updated" /></span>
-                </TableHead>
+                {canEdit && (
+                  <TableHead className="cursor-pointer select-none hover:text-foreground" onClick={() => handleSort("cost")}>
+                    <span className="flex items-center">Service Cost <SortIcon col="cost" /></span>
+                  </TableHead>
+                )}
                 <TableHead className="w-24">Actions</TableHead>
               </TableRow>
             </TableHeader>
@@ -739,9 +888,6 @@ export default function Pools() {
                     <Link to={`/location/${loc.id}`} className="text-primary hover:underline">
                       {loc.address}
                     </Link>
-                    {/* Nickname only renders when set — it is what tells two pools
-                        at the same HOA address apart. */}
-                    {loc.name && <span className="block text-xs text-muted-foreground">{loc.name}</span>}
                   </TableCell>
                   <TableCell className="text-center">
                     {loc.monthly_service_client && <span className="inline-block h-2.5 w-2.5 rounded-full bg-[hsl(var(--success))]" title="Monthly Service Client" />}
@@ -752,14 +898,48 @@ export default function Pools() {
                     </Link>
                   </TableCell>
                   <TableCell className="text-sm">{loc.city || "—"}</TableCell>
-                  <TableCell className="text-sm">{getDayName(loc.day_of_week)}</TableCell>
-                  <TableCell className="text-sm">{getTechName(loc.assigned_agent_id)}</TableCell>
-                  <TableCell className="text-sm text-muted-foreground whitespace-nowrap">{loc.created_at ? new Date(loc.created_at).toLocaleDateString() : "—"}</TableCell>
-                  <TableCell className="text-sm text-muted-foreground whitespace-nowrap">{loc.updated_at ? new Date(loc.updated_at).toLocaleDateString() : "—"}</TableCell>
+                  <TableCell className="text-sm">{formatDays(schedules[loc.id]?.days, loc.day_of_week)}</TableCell>
+                  <TableCell className="text-sm">{formatTechs(schedules[loc.id]?.techIds, getTechName, getTechName(loc.assigned_agent_id))}</TableCell>
+                  <TableCell className="text-sm text-muted-foreground whitespace-nowrap">
+                    {loc.created_at ? new Date(loc.created_at).toLocaleDateString() : "—"}
+                    {loc.created_at && (
+                      <span className="block text-[11px] text-muted-foreground/80">by {actorName(loc.created_by)}</span>
+                    )}
+                  </TableCell>
+                  {canEdit && (
+                  <TableCell className="text-sm text-muted-foreground whitespace-nowrap">
+                    {isAdmin && costEditId === loc.id ? (
+                      <Input
+                        autoFocus
+                        inputMode="decimal"
+                        className="h-8 w-24"
+                        value={costValue}
+                        disabled={costSaving}
+                        onChange={(e) => setCostValue(e.target.value)}
+                        onBlur={() => saveCostEdit(loc.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") { e.preventDefault(); saveCostEdit(loc.id); }
+                          if (e.key === "Escape") { e.preventDefault(); setCostEditId(null); }
+                        }}
+                      />
+                    ) : isAdmin ? (
+                      <button
+                        type="button"
+                        onClick={() => startCostEdit(loc)}
+                        title="Click to edit service cost"
+                        className="rounded px-1.5 py-0.5 hover:bg-primary/10 hover:text-primary transition-colors"
+                      >
+                        {loc.service_cost != null ? `$${(Number(loc.service_cost) / 100).toFixed(2)}` : "—"}
+                      </button>
+                    ) : (
+                      loc.service_cost != null ? `$${(Number(loc.service_cost) / 100).toFixed(2)}` : "—"
+                    )}
+                  </TableCell>
+                  )}
                   <TableCell>
                     <div className="flex gap-1">
                       <a
-                        href={getNavigationUrl(loc.address)}
+                        href={getNavigationUrl(loc.address)} onClick={(e) => openNavigation(loc.address, e)}
                         target="_blank"
                         rel="noopener noreferrer"
                         title="Navigate"
@@ -855,17 +1035,15 @@ export default function Pools() {
                 </Button>
               </div>
             </div>
-            <div>
-              <Label>Location Name</Label>
-              <Input value={editForm.name} onChange={(e) => setEditForm(f => ({ ...f, name: e.target.value }))} placeholder="Optional nickname, e.g. Clubhouse Pool" />
-            </div>
             <div className="grid grid-cols-3 gap-2">
               <div><Label>City *</Label><Input value={editForm.city} onChange={(e) => setEditForm(f => ({ ...f, city: e.target.value }))} /></div>
               <div><Label>State *</Label><Input value={editForm.state} onChange={(e) => setEditForm(f => ({ ...f, state: formatState(e.target.value) }))} maxLength={2} /></div>
               <div><Label>Zip *</Label><Input inputMode="numeric" value={editForm.zip} onChange={(e) => setEditForm(f => ({ ...f, zip: formatZip(e.target.value) }))} maxLength={5} /></div>
             </div>
             <div><Label>Pool Size</Label><Input value={editForm.pool_size} onChange={(e) => setEditForm(f => ({ ...f, pool_size: e.target.value }))} /></div>
-            <div><Label>Service Cost ($)</Label><Input value={editForm.service_cost} onChange={(e) => setEditForm(f => ({ ...f, service_cost: e.target.value }))} /></div>
+            {canEdit && (
+              <div><Label>Service Cost ($)</Label><Input value={editForm.service_cost} onChange={(e) => setEditForm(f => ({ ...f, service_cost: e.target.value }))} /></div>
+            )}
             <div><Label>Service Notes</Label><Input value={editForm.service_notes} onChange={(e) => setEditForm(f => ({ ...f, service_notes: e.target.value }))} /></div>
             <div><Label>Gate Code</Label><Input value={editForm.gate_code} onChange={(e) => setEditForm(f => ({ ...f, gate_code: e.target.value }))} placeholder="e.g. #1234" /></div>
             <div><Label>Pet Info</Label><Input value={editForm.pet_info} onChange={(e) => setEditForm(f => ({ ...f, pet_info: e.target.value }))} placeholder="e.g. Friendly dog named Max" /></div>
@@ -882,7 +1060,7 @@ export default function Pools() {
         <DialogContent>
           <DialogHeader>
             <DialogTitle className="text-destructive">Delete Location</DialogTitle>
-            <DialogDescription>This will permanently delete "{deleteLoc?.name || deleteLoc?.address}". This action cannot be undone.</DialogDescription>
+            <DialogDescription>This will permanently delete "{deleteLoc?.name}". This action cannot be undone.</DialogDescription>
           </DialogHeader>
           <div className="py-2">
             <Label className="text-xs font-semibold text-muted-foreground">Type "delete" to confirm</Label>

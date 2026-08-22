@@ -1,3 +1,4 @@
+import { isSamePasswordError } from "@/lib/password-errors";
 import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
@@ -11,8 +12,9 @@ import { toast } from "sonner";
  * Blocks the app with a full-screen prompt when the signed-in user's profile
  * has must_change_password = true (e.g. after an admin-issued temporary password).
  */
-// Temporarily disabled: do not prompt users to change their password.
-const FORCE_PASSWORD_CHANGE_ENABLED = false;
+  // SECURITY: the shared fallback password lives in the client bundle, so the
+  // must_change_password gate MUST stay on whenever that reset flow is used.
+  const FORCE_PASSWORD_CHANGE_ENABLED = true;
 
 export default function ForcePasswordChange({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth();
@@ -54,7 +56,7 @@ export default function ForcePasswordChange({ children }: { children: React.Reac
     }
     setSaving(true);
     const { error } = await supabase.auth.updateUser({ password });
-    if (error) {
+    if (error && !isSamePasswordError(error)) {
       setSaving(false);
       toast.error(error.message);
       return;

@@ -1,4 +1,5 @@
-import { useState, useEffect } from "react";
+import { isSamePasswordError } from "@/lib/password-errors";
+import { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { Droplets, CheckCircle2 } from "lucide-react";
@@ -17,6 +18,9 @@ export default function AcceptInvite() {
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [saving, setSaving] = useState(false);
+  // Tokens straight from the invite link hash — kept so we can re-establish the
+  // session if it got dropped (multiple tabs, reopened link, storage cleared).
+  const inviteTokens = useRef<{ access_token: string; refresh_token: string } | null>(null);
 
   // Detect invite/recovery session from URL hash
   useEffect(() => {
@@ -49,6 +53,13 @@ export default function AcceptInvite() {
         return () => {};
       }
 
+      const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+      const at = hashParams.get("access_token");
+      const rt = hashParams.get("refresh_token");
+      if (at && rt) {
+        inviteTokens.current = { access_token: at, refresh_token: rt };
+      }
+
       const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
         if (!isMounted) return;
         if (session?.user) {
@@ -61,7 +72,11 @@ export default function AcceptInvite() {
         }
       });
 
-      const { data: { session } } = await supabase.auth.getSession();
+      let { data: { session } } = await supabase.auth.getSession();
+      if (!session && inviteTokens.current) {
+        const { data } = await supabase.auth.setSession(inviteTokens.current);
+        session = data.session;
+      }
       if (!isMounted) return;
       if (session?.user) {
         setHasSession(true);
@@ -101,12 +116,33 @@ export default function AcceptInvite() {
 
     setSaving(true);
     try {
+      // The invite session can be dropped (link reopened, another tab, cleared
+      // storage). Re-establish it from the link tokens before updating.
+      const { data: { session: current } } = await supabase.auth.getSession();
+      if (!current) {
+        if (inviteTokens.current) {
+          const { error: setErr } = await supabase.auth.setSession(inviteTokens.current);
+          if (setErr) throw setErr;
+        } else {
+          throw new Error(
+            "Your invite link has already been used or expired. Go to the sign-in page and choose \"Forgot password\" to set your password."
+          );
+        }
+      }
+
       // 1. Set password + update auth metadata
       const { data: { user }, error: updateError } = await supabase.auth.updateUser({
         password,
         data: { full_name: fullName, phone },
       });
-      if (updateError) throw updateError;
+      if (updateError && !isSamePasswordError(updateError)) {
+        if (updateError.message?.toLowerCase().includes("session")) {
+          throw new Error(
+            "Your invite link has already been used or expired. Go to the sign-in page and choose \"Forgot password\" to set your password."
+          );
+        }
+        throw updateError;
+      }
 
       // 2. Update profile record
       if (user) {

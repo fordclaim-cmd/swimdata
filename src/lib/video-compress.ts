@@ -9,6 +9,17 @@ import { Capacitor } from "@capacitor/core";
  *   refuse anything over `maxBytes` (default 100 MB) so techs don't accidentally
  *   upload a 4K ProRes clip from a desktop.
  */
+type UnknownRecord = Record<string, unknown>;
+
+/** Dynamic import of an optional native-only dependency. */
+async function optionalImport(spec: string): Promise<UnknownRecord | null> {
+  try {
+    return (await import(/* @vite-ignore */ spec)) as UnknownRecord;
+  } catch {
+    return null;
+  }
+}
+
 export async function compressVideo(
   file: File | Blob,
   opts: { maxHeight?: number; bitrate?: number; maxBytes?: number } = {},
@@ -20,15 +31,20 @@ export async function compressVideo(
   if (Capacitor.isNativePlatform()) {
     try {
       // Dynamic import so web bundles don't choke if plugin isn't installed yet.
-      // @ts-ignore - optional native dep, installed via `npm i @capgo/capacitor-video-editor`
-      const mod: any = await import(/* @vite-ignore */ "@capgo/capacitor-video-editor");
-      const VideoEditor = mod.VideoEditor;
+      const mod = await optionalImport("@capgo/capacitor-video-editor");
+      const VideoEditor = mod?.VideoEditor as
+        | { transcodeVideo?: (o: UnknownRecord) => Promise<{ outputPath: string }> }
+        | undefined;
       if (!VideoEditor?.transcodeVideo) return file;
 
       // Plugin needs a file path. Write blob to a temp cache file.
-      // @ts-ignore - optional native dep, installed via `npm i @capacitor/filesystem`
-      const fs: any = await import(/* @vite-ignore */ "@capacitor/filesystem");
-      const { Filesystem, Directory } = fs;
+      const fs = await optionalImport("@capacitor/filesystem");
+      if (!fs) return file;
+      const Filesystem = fs.Filesystem as {
+        writeFile: (o: UnknownRecord) => Promise<{ uri: string }>;
+        readFile: (o: UnknownRecord) => Promise<{ data: string | Blob }>;
+      };
+      const Directory = fs.Directory as Record<string, string>;
       const name = `vid_${Date.now()}.mp4`;
       const base64 = await blobToBase64(file);
       const written = await Filesystem.writeFile({

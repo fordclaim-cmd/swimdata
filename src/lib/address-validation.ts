@@ -31,23 +31,11 @@ export function isValidZip(zip: string | null | undefined): boolean {
   return /^\d{5}(-\d{4})?$/.test((zip || "").trim());
 }
 
-const STATE_NAMES = Object.values(US_STATES).map(n => n.toLowerCase());
-
-/** Returns an error message if the street line contains a ZIP or a state, else null. */
-export function validateStreet(street: string | null | undefined): string | null {
-  const s = (street || "").trim();
-  if (!s) return null;
-  if (/\b\d{5}(-\d{4})?\b/.test(s)) return "Street address can't include a ZIP code — put it in the Zip field.";
-  // Look at the trailing part of the line (after the last comma, or the last words)
-  const tail = s.split(",").pop()!.trim().replace(/[.]/g, "");
-  const words = tail.split(/\s+/).filter(Boolean);
-  const last = (words[words.length - 1] || "").toLowerCase();
-  const lastTwo = words.slice(-2).join(" ").toLowerCase();
-  const isStateWord =
-    (last.length === 2 && !!US_STATES[last.toUpperCase()] && words.length > 1) ||
-    STATE_NAMES.includes(last) ||
-    STATE_NAMES.includes(lastTwo);
-  if (isStateWord) return "Street address can't include a state — put it in the State field.";
+/**
+ * Street lines are no longer restricted — abbreviations like "CT" (Court),
+ * "OK", "IN" etc. are valid street suffixes/names, so no validation is applied.
+ */
+export function validateStreet(_street: string | null | undefined): string | null {
   return null;
 }
 
@@ -57,9 +45,7 @@ export interface AddressParts { address?: string | null; state?: string | null; 
  * Validates an address. Returns an error message, or null when valid.
  * State/ZIP are only validated when provided (required-ness is handled by callers).
  */
-export function validateAddressParts({ address, state, zip }: AddressParts): string | null {
-  const streetError = validateStreet(address);
-  if (streetError) return streetError;
+export function validateAddressParts({ state, zip }: AddressParts): string | null {
   const st = (state || "").trim();
   if (st && !normalizeState(st)) return "State must be a valid US state (e.g. FL).";
   const z = (zip || "").trim();

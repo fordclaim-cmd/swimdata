@@ -1,5 +1,5 @@
 import { Helmet } from "react-helmet-async";
-import { DEFAULT_COMPANY_NAME, DEFAULT_COMPANY_EMAIL, APP_ORIGIN } from "@/lib/company";
+import { DEFAULT_COMPANY_NAME, DEFAULT_COMPANY_EMAIL, DEFAULT_COMPANY_DOMAIN } from "@/lib/company";
 
 export default function TermsOfService() {
   const COMPANY = DEFAULT_COMPANY_NAME;
@@ -9,10 +9,10 @@ export default function TermsOfService() {
       <Helmet>
         <title>{`Terms of Service — ${COMPANY}`}</title>
         <meta name="description" content={`Terms governing use of the ${COMPANY} pool service management application.`} />
-        <link rel="canonical" href={`${APP_ORIGIN}/terms`} />
+        <link rel="canonical" href={`https://${DEFAULT_COMPANY_DOMAIN}/terms`} />
         <meta property="og:title" content={`Terms of Service — ${COMPANY}`} />
         <meta property="og:description" content={`Terms governing use of the ${COMPANY} application.`} />
-        <meta property="og:url" content={`${APP_ORIGIN}/terms`} />
+        <meta property="og:url" content={`https://${DEFAULT_COMPANY_DOMAIN}/terms`} />
       </Helmet>
       <h1 className="text-2xl font-bold text-foreground">Terms of Service</h1>
       <p className="text-sm text-muted-foreground">Last updated: March 22, 2026</p>

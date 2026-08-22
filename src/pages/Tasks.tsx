@@ -6,6 +6,7 @@ import { useNavigate } from "react-router-dom";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { sbData } from "@/lib/sb";
 import { useAuth } from "@/hooks/useAuth";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -25,9 +26,10 @@ import {
   Paperclip, Trash2, Image, Video, X,
 } from "lucide-react";
 import MobileHeader from "@/components/MobileHeader";
-import QueryErrorState from "@/components/patterns/QueryErrorState";
+import DeleteConfirmDialog from "@/components/DeleteConfirmDialog";
 import { removeStoredPaths } from "@/lib/storage-utils";
 import { PhotoLightbox, type LightboxPhoto } from "@/components/PhotoLightbox";
+import { parseDateOnly } from "@/lib/date-only";
 
 type TaskStatus = "open" | "in_progress" | "completed" | "cancelled";
 type TaskPriority = "low" | "normal" | "high" | "urgent";
@@ -41,7 +43,7 @@ interface TaskRow {
   status: string;
   priority: string;
   customer_id: string | null;
-  property_id: string | null;
+  location_id: string | null;
   assigned_to: string | null;
   created_by: string | null;
   completed_at: string | null;
@@ -88,13 +90,7 @@ export default function Tasks() {
   const [assignedTo, setAssignedTo] = useState<string>("");
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
 
-  const {
-    data: tasks = [],
-    isLoading,
-    isError: tasksFailed,
-    error: tasksError,
-    refetch: refetchTasks,
-  } = useQuery({
+  const { data: tasks = [], isLoading } = useQuery({
     queryKey: ["tasks"],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -110,7 +106,7 @@ export default function Tasks() {
   const { data: customers = [] } = useQuery({
     queryKey: ["customers-list"],
     queryFn: async () => {
-      const { data } = await supabase.from("customers").select("id, name").order("name").limit(2000);
+      const data = await sbData<any[]>(supabase.from("customers").select("id, name").order("name").limit(2000));
       return data || [];
     },
   });
@@ -118,7 +114,7 @@ export default function Tasks() {
   const { data: locations = [] } = useQuery({
     queryKey: ["locations-list"],
     queryFn: async () => {
-      const { data } = await supabase.from("locations").select("id, name, customer_id").order("name").limit(2000);
+      const data = await sbData<any[]>(supabase.from("locations").select("id, name, customer_id").order("name").limit(2000));
       return data || [];
     },
   });
@@ -126,8 +122,18 @@ export default function Tasks() {
   const { data: profiles = [] } = useQuery({
     queryKey: ["profiles-list"],
     queryFn: async () => {
-      const { data } = await supabase.from("profiles").select("user_id, full_name, agent_type").order("full_name").limit(200);
-      return data || [];
+      // Technicians, managers and admins (admins are dual-rolled techs here)
+      const { fetchRouteTechs } = await import("@/lib/route-techs");
+      const techs = await fetchRouteTechs(true);
+      const { data: mgrs } = await supabase
+        .from("profiles")
+        .select("user_id, full_name, agent_type")
+        .eq("agent_type", "manager");
+      const map = new Map<string, any>();
+      for (const p of [...techs, ...((mgrs as any[]) || [])]) map.set(p.user_id, p);
+      return Array.from(map.values()).sort((a, b) =>
+        (a.full_name || "").localeCompare(b.full_name || "")
+      );
     },
   });
 
@@ -141,7 +147,17 @@ export default function Tasks() {
         .select("*")
         .in("task_id", ids)
         .limit(1000);
-      return data || [];
+      const rows = (data || []) as Array<Record<string, any> & { signed_url?: string | null }>;
+      // Attachments store a storage PATH, not a URL. Raw path src values 404
+      // on this private bucket — resolve signed URLs for every attachment.
+      const { getSignedUrl } = await import("@/lib/storage-utils");
+      await Promise.all(
+        rows.map(async (a) => {
+          if (!a.file_url) return;
+          a.signed_url = await getSignedUrl(a.file_url, 3600, a.file_type === "video" ? undefined : { width: 320, height: 320 });
+        })
+      );
+      return rows;
     },
     enabled: tasks.length > 0,
   });
@@ -173,7 +189,7 @@ export default function Tasks() {
     setPriority(task.priority as TaskPriority);
     setStatus(task.status as TaskStatus);
     setCustomerId(task.customer_id || "");
-    setLocationId(task.property_id || "");
+    setLocationId(task.location_id || "");
     setAssignedTo(task.assigned_to || "");
     setPendingFiles([]);
     setDialogOpen(true);
@@ -222,14 +238,14 @@ export default function Tasks() {
         priority,
         status,
         customer_id: customerId || null,
-        property_id: locationId || null,
+        location_id: locationId || null,
         assigned_to: assignedTo || null,
       };
 
       if (editingTask) {
-        if (status === "completed" && editingTask.status !== "completed") {
-          payload.completed_at = new Date().toISOString();
-        }
+        // completed_at must track status in BOTH directions — reopening a task
+        // used to keep the stale completion timestamp forever.
+        payload.completed_at = status === "completed" ? new Date().toISOString() : null;
         const { error } = await supabase.from("tasks").update(payload).eq("id", editingTask.id);
         if (error) throw error;
         if (pendingFiles.length > 0) await uploadFiles(editingTask.id, pendingFiles);
@@ -254,6 +270,8 @@ export default function Tasks() {
     },
   });
 
+  const [deleteTaskId, setDeleteTaskId] = useState<string | null>(null);
+
   const deleteMutation = useMutation({
     mutationFn: async (id: string) => {
       // Collect attachment storage paths before the cascade deletes them.
@@ -268,7 +286,13 @@ export default function Tasks() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["tasks"] });
+      queryClient.invalidateQueries({ queryKey: ["task-attachments"] });
       toast({ title: "Task deleted" });
+      setDeleteTaskId(null);
+    },
+    onError: (err: unknown) => {
+      toast({ title: "Couldn't delete task", description: err instanceof Error ? err.message : "Please try again.", variant: "destructive" });
+      setDeleteTaskId(null);
     },
   });
 
@@ -279,9 +303,6 @@ export default function Tasks() {
   });
 
   const { visibleItems: visibleTasks, hasMore: tasksHasMore, sentinelRef: tasksSentinel } = useInfiniteScroll(filtered);
-
-  // Distinguishes "your filters hid everything" from "no tasks have been created yet".
-  const hasTaskFilters = search.trim() !== "" || statusFilter !== "all";
 
   const getCustomerName = (id: string | null) => customers.find((c) => c.id === id)?.name || "";
   const getLocationName = (id: string | null) => locations.find((l) => l.id === id)?.name || "";
@@ -302,10 +323,10 @@ export default function Tasks() {
           <Dialog open={dialogOpen} onOpenChange={(open) => { setDialogOpen(open); if (!open) resetForm(); }}>
             {canEdit && (
               isMobile ? (
-                <Button size="sm" onClick={() => navigate("/tasks/new")} variant="hero"><Plus className="h-4 w-4 mr-1" /> New Task</Button>
+                <Button size="sm" onClick={() => navigate("/tasks/new")} ><Plus className="h-4 w-4 mr-1" /> New Task</Button>
               ) : (
                 <DialogTrigger asChild>
-                  <Button size="sm" variant="hero"><Plus className="h-4 w-4 mr-1" /> New Task</Button>
+                  <Button size="sm" ><Plus className="h-4 w-4 mr-1" /> New Task</Button>
                 </DialogTrigger>
               )
             )}
@@ -351,8 +372,8 @@ export default function Tasks() {
                   <Select value={assignedTo} onValueChange={setAssignedTo}>
                     <SelectTrigger><SelectValue placeholder="Select assignee" /></SelectTrigger>
                     <SelectContent>
-                      {profiles.filter((p) => ["technician", "manager"].includes(p.agent_type)).map((p) => (
-                        <SelectItem key={p.user_id} value={p.user_id}>{p.full_name} ({p.agent_type})</SelectItem>
+                      {profiles.map((p) => (
+                        <SelectItem key={p.user_id} value={p.user_id}>{p.full_name}{p.agent_type ? ` (${p.agent_type})` : ""}</SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
@@ -446,11 +467,11 @@ export default function Tasks() {
                         const taskAtt = attachments.filter((a) => a.task_id === editingTask.id);
                         const list: LightboxPhoto[] = taskAtt.map((a) => ({
                           id: a.id,
-                          photo_url: a.file_url,
+                          photo_url: a.signed_url || a.file_url,
                           caption: a.caption ?? null,
                           category: null,
                           created_at: a.created_at,
-                          property_id: "",
+                          location_id: "",
                           uploaded_by: a.uploaded_by ?? null,
                           media_type: a.file_type === "video" ? "video" : "photo",
                         }));
@@ -462,9 +483,9 @@ export default function Tasks() {
                             className="relative rounded overflow-hidden border border-border"
                           >
                             {a.file_type === "video" ? (
-                              <video src={a.file_url} className="w-full h-20 object-cover" />
+                              <video src={a.signed_url || a.file_url} className="w-full h-20 object-cover" />
                             ) : (
-                              <img src={a.file_url} className="w-full h-20 object-cover" alt="" loading="lazy" decoding="async" />
+                              <img src={a.signed_url || a.file_url} className="w-full h-20 object-cover" alt="" loading="lazy" decoding="async" />
                             )}
                           </button>
                         ));
@@ -504,33 +525,8 @@ export default function Tasks() {
         {/* Task List */}
         {isLoading ? (
           <p className="text-muted-foreground text-center py-8">Loading tasks...</p>
-        ) : tasksFailed ? (
-          <QueryErrorState
-            title="Couldn't load tasks"
-            error={tasksError}
-            onRetry={refetchTasks}
-          />
         ) : filtered.length === 0 ? (
-          <div className="text-center py-12">
-            <CheckCircle2 className="h-10 w-10 mx-auto text-muted-foreground/30 mb-3" />
-            <p className="text-sm font-medium text-foreground">
-              {hasTaskFilters ? "No tasks match your filters" : "No tasks yet"}
-            </p>
-            <p className="text-xs text-muted-foreground mt-1">
-              {hasTaskFilters
-                ? "Try a different status or search term."
-                : "Create your first task to get started."}
-            </p>
-            {!hasTaskFilters && canEdit && (
-              <Button
-                variant="outline"
-                className="mt-4 gap-2"
-                onClick={() => (isMobile ? navigate("/tasks/new") : setDialogOpen(true))}
-              >
-                <Plus className="h-4 w-4" /> New Task
-              </Button>
-            )}
-          </div>
+          <p className="text-muted-foreground text-center py-8">No tasks found</p>
         ) : (
           <div className="space-y-2">
             {visibleTasks.map((task) => {
@@ -550,10 +546,10 @@ export default function Tasks() {
                         </div>
                         <div className="flex items-center gap-3 mt-1.5 text-xs text-muted-foreground flex-wrap">
                           {task.customer_id && <span>{getCustomerName(task.customer_id)}</span>}
-                          {task.property_id && <span>• {getLocationName(task.property_id)}</span>}
+                          {task.location_id && <span>• {getLocationName(task.location_id)}</span>}
                           {task.assigned_to && <span>• Assigned: {getProfileName(task.assigned_to)}</span>}
                           {task.due_date && (
-                            <span className={cn(new Date(task.due_date) < new Date() && task.status !== "completed" ? "text-destructive font-medium" : "")}>
+                            <span className={cn(parseDateOnly(task.due_date) < new Date() && task.status !== "completed" ? "text-destructive font-medium" : "")}>
                               • Due: {format(new Date(task.due_date + "T00:00:00"), "MMM d, yyyy")}
                             </span>
                           )}
@@ -566,7 +562,7 @@ export default function Tasks() {
                         )}
                       </div>
                       {canEdit && (
-                        <Button variant="ghost" size="icon" className="shrink-0" title="Delete task" onClick={(e) => { e.stopPropagation(); deleteMutation.mutate(task.id); }}>
+                        <Button variant="ghost" size="icon" className="shrink-0" title="Delete task" onClick={(e) => { e.stopPropagation(); setDeleteTaskId(task.id); }}>
                           <Trash2 className="h-4 w-4 text-destructive" />
                         </Button>
                       )}
@@ -588,6 +584,13 @@ export default function Tasks() {
         uploaderName={""}
         uploaderInitials={""}
         onChanged={() => queryClient.invalidateQueries({ queryKey: ["task-attachments"] })}
+      />
+      <DeleteConfirmDialog
+        open={deleteTaskId !== null}
+        onOpenChange={(open) => { if (!open) setDeleteTaskId(null); }}
+        title="Delete this task?"
+        description="The task and its attachments will be permanently removed."
+        onConfirm={() => deleteTaskId ? deleteMutation.mutateAsync(deleteTaskId) : Promise.resolve()}
       />
     </div>
   );

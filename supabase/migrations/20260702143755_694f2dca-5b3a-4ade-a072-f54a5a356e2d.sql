@@ -1,0 +1,18 @@
+ALTER TABLE public.company_settings
+  ADD COLUMN IF NOT EXISTS timezone text NOT NULL DEFAULT 'America/New_York',
+  ADD COLUMN IF NOT EXISTS show_business_hours boolean NOT NULL DEFAULT true,
+  ADD COLUMN IF NOT EXISTS tax_id_secondary text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS tax_description text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS show_costs boolean NOT NULL DEFAULT true,
+  ADD COLUMN IF NOT EXISTS about_text text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS policies_text text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS services_text text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS brand_main_color text NOT NULL DEFAULT '#4CD2E4',
+  ADD COLUMN IF NOT EXISTS brand_accent_color text NOT NULL DEFAULT '#FACC28',
+  ADD COLUMN IF NOT EXISTS logo_path text,
+  ADD COLUMN IF NOT EXISTS social_facebook text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS social_instagram text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS social_x text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS social_yelp text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS social_angi text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS social_google text NOT NULL DEFAULT '';

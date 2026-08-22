@@ -1,16 +1,31 @@
 import { supabase } from "@/integrations/supabase/client";
 import { compressImage, captureGeotag } from "@/lib/image-compress";
 import { injectExif } from "@/lib/exif";
+import { generateAndUploadDerivatives } from "@/lib/photo-derivatives";
+import { Capacitor } from "@capacitor/core";
+import { getUploadConditions } from "@/lib/upload-conditions";
+import { sha256Hex, findDuplicatePhoto, isDuplicatePhotoError } from "@/lib/photo-hash";
 
 export type UploadLocationPhotoOpts = {
-  locationId: string;
+  /** Null means "unassigned" — the photo isn't tied to a pool yet. */
+  locationId: string | null;
   uploadedBy: string | null;
   category?: string | null;
   caption?: string | null;
   visitId?: string | null;
   jobId?: string | null;
+  requestId?: string | null;
+  /** Optional body of water (extra pool/spa) this photo belongs to. */
+  waterBodyId?: string | null;
   /** If provided, reuse a pre-captured geotag (e.g. one geo capture for a batch). */
   geo?: { lat: number; lng: number } | null;
+  /**
+   * Client-generated UUID used as BOTH the storage filename and the database
+   * row id. Retries with the same id overwrite instead of duplicating.
+   */
+  photoId?: string;
+  /** Precomputed SHA-256 of the original bytes (dedupe fingerprint). */
+  contentHash?: string | null;
 };
 
 export type UploadLocationPhotoResult = {
@@ -20,7 +35,54 @@ export type UploadLocationPhotoResult = {
   takenAt: string;
   rowId: string | null;
   mediaType: "photo" | "video";
+  /** True when this exact file was already stored for this pool. */
+  duplicate?: boolean;
 };
+
+/**
+ * Weak-signal guard. Supabase storage uploads have no built-in timeout, so a
+ * half-open cellular socket could hang the request forever: the tech saw a
+ * spinner, backgrounded the app, and the photo silently vanished. Anything
+ * slower than this is treated as a transport failure so the outbox can keep
+ * the photo and retry it later.
+ */
+const UPLOAD_TIMEOUT_MS = 90_000;
+const VIDEO_UPLOAD_TIMEOUT_MS = 300_000;
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(
+      () => reject(new Error("Network error — weak signal. Move to better service and retry.")),
+      ms,
+    );
+    p.then(
+      (v) => { clearTimeout(t); resolve(v); },
+      (e) => { clearTimeout(t); reject(e); },
+    );
+  });
+}
+
+/**
+ * True for transport-shaped failures (timeouts/offline). Kept local because
+ * photo-outbox.ts imports this module — pulling its classifier back in here
+ * would create a circular import.
+ */
+function isTransportError(error: unknown): boolean {
+  if (!error) return false;
+  const err = error as { name?: string; message?: string };
+  if (err.name === "TypeError") return true;
+  const msg = String(err.message || error).toLowerCase();
+  return (
+    msg.includes("failed to fetch") ||
+    msg.includes("network") ||
+    msg.includes("load failed") ||
+    msg.includes("weak signal") ||
+    msg.includes("you're offline") ||
+    msg.includes("timeout") ||
+    msg.includes("will retry") ||
+    msg.includes("fetch failed")
+  );
+}
 
 /**
  * Single source of truth for uploading a photo to the `location-photos` bucket
@@ -50,6 +112,25 @@ export async function uploadLocationPhoto(
 
   const [compressed, geo] = await Promise.all([compressedP, geoP]);
 
+  // Fingerprint the ORIGINAL bytes (deterministic across retries) and bail out
+  // early if this exact file is already saved for the same pool/uploader.
+  const contentHash = opts.contentHash ?? (await sha256Hex(file));
+  const scopeId = opts.locationId ?? opts.uploadedBy;
+  if (contentHash && scopeId) {
+    const existing = await findDuplicatePhoto(contentHash, scopeId);
+    if (existing) {
+      return {
+        storedPath: "",
+        lat: geo?.lat ?? null,
+        lng: geo?.lng ?? null,
+        takenAt,
+        rowId: existing,
+        mediaType: isVideo ? "video" : "photo",
+        duplicate: true,
+      };
+    }
+  }
+
   // For photos, re-attach EXIF (GPS + DateTimeOriginal) so downloads retain
   // the technician's capture location and original capture timestamp.
   const finalBlob = isVideo
@@ -58,12 +139,21 @@ export async function uploadLocationPhoto(
 
   const ext = isVideo ? "mp4" : "jpg";
   const contentType = isVideo ? (file.type || "video/mp4") : "image/jpeg";
-  const path = `${opts.locationId}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+  // Unassigned photos live under the uploader's own folder so the path-based
+  // storage policies still resolve (and don't choke on a non-uuid prefix).
+  const folder = opts.locationId ?? opts.uploadedBy;
+  if (!folder) throw new Error("Sign in required to upload photos.");
+  // One identity per photo, minted once. The outbox passes this back on every
+  // retry (opts.photoId), so retries overwrite the same storage object and row
+  // instead of creating duplicates.
+  const photoId = opts.photoId ?? crypto.randomUUID();
+  const path = `${folder}/${photoId}.${ext}`;
   let upErr: any = null;
   try {
-    const res = await supabase.storage
-      .from("location-photos")
-      .upload(path, finalBlob, { contentType });
+    const res = await withTimeout(
+      supabase.storage.from("location-photos").upload(path, finalBlob, { contentType, upsert: true }),
+      isVideo ? VIDEO_UPLOAD_TIMEOUT_MS : UPLOAD_TIMEOUT_MS,
+    );
     upErr = res.error;
   } catch (e: any) {
     // Network failure (offline, DNS, TLS, aborted) lands here.
@@ -71,7 +161,10 @@ export async function uploadLocationPhoto(
   }
   if (upErr) {
     console.error("Media upload failed:", upErr);
-    const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+    // navigator.onLine is unreliable in a Capacitor webview.
+    const offline = Capacitor.isNativePlatform()
+      ? getUploadConditions().online === false
+      : (typeof navigator !== "undefined" && navigator.onLine === false);
     const msg = offline
       ? "You're offline — connect to Wi-Fi or cellular and try again."
       : (upErr?.message?.toLowerCase?.().includes("fetch") || upErr?.name === "TypeError")
@@ -80,27 +173,76 @@ export async function uploadLocationPhoto(
     throw new Error(msg);
   }
 
+  // Bake the d320/d1200 derivative ladder (CompanyCam model). Best-effort:
+  // failure here never fails the upload — the row just keeps using the
+  // on-the-fly transform path until a backfill covers it.
+  let derivativesReady = false;
+  if (!isVideo) {
+    const deriv = await generateAndUploadDerivatives(compressed, folder, photoId);
+    derivativesReady = deriv.ready;
+  }
+
   const storedPath = `location-photos/${path}`;
-  const { data, error: insErr } = await supabase
-    .from("location_photos")
-    .insert({
-      property_id: opts.locationId,
+  const insertRes = await withTimeout<{ data: { id: string } | null; error: any }>(
+    Promise.resolve(
+      supabase
+        .from("location_photos")
+        .upsert({
+      id: photoId,
+      location_id: opts.locationId as string,
       photo_url: storedPath,
       uploaded_by: opts.uploadedBy,
       category: opts.category ?? null,
       caption: opts.caption ?? null,
       visit_id: opts.visitId ?? null,
       job_id: opts.jobId ?? null,
+      request_id: opts.requestId ?? null,
+      water_body_id: opts.waterBodyId ?? null,
       lat: geo?.lat ?? null,
       lng: geo?.lng ?? null,
       taken_at: takenAt,
       media_type: isVideo ? "video" : "photo",
-    })
-    .select("id")
-    .maybeSingle();
+      content_hash: contentHash,
+      derivatives_ready: derivativesReady,
+        }, { onConflict: "id" })
+        .select("id")
+        .maybeSingle(),
+    ) as Promise<{ data: { id: string } | null; error: any }>,
+    UPLOAD_TIMEOUT_MS,
+  ).catch((e: any) => ({ data: null, error: e }));
+  const { data, error: insErr } = insertRes;
 
   if (insErr) {
+    // The dedupe index caught a race (two devices / double tap). Not an error
+    // the tech should see — drop the redundant object and report it.
+    if (isDuplicatePhotoError(insErr)) {
+      try { await supabase.storage.from("location-photos").remove([path]); } catch { /* best effort */ }
+      return {
+        storedPath: "",
+        lat: geo?.lat ?? null,
+        lng: geo?.lng ?? null,
+        takenAt,
+        rowId: null,
+        mediaType: isVideo ? "video" : "photo",
+        duplicate: true,
+      };
+    }
+    // The bytes landed in storage but the row didn't — previously we swallowed
+    // this, which is exactly the "I uploaded it and it never showed up" bug.
+    //
+    // Timeout-shaped failures are AMBIGUOUS: the insert may have committed just
+    // after we stopped waiting. Deleting the object then would leave a
+    // committed row pointing at missing bytes. Keep the object (the retry path
+    // upserts the same photoId, so nothing duplicates) and throw a
+    // network-classified error so the outbox retries cleanly.
     console.error("location_photos insert failed:", insErr);
+    const ambiguousTimeout = isTransportError(insErr);
+    if (!ambiguousTimeout) {
+      try { await supabase.storage.from("location-photos").remove([path]); } catch { /* best effort */ }
+    }
+    throw new Error(ambiguousTimeout
+      ? "Network error — weak signal. Move to better service and retry."
+      : (insErr.message || "Upload failed to save — will retry."));
   }
 
   return {

@@ -137,11 +137,12 @@ function EnforcedPermissionsCard({ userId }: { userId: string }) {
   return (
     <Card className="border-border">
       <CardHeader className="pb-3">
-        <CardTitle className="text-base font-semibold">Enforced app permissions</CardTitle>
+        <CardTitle className="text-base font-semibold">App permissions</CardTitle>
         <CardDescription className="text-xs">
-          These toggles are enforced across the app. Missing rows default to <strong>granted</strong>,
-          so nothing changes for existing users until you explicitly turn something off. Admins &
-          managers always bypass these checks.
+          Every toggle here is enforced in the database, not just hidden in the UI — turning one
+          off blocks the action even outside the app. Anything <strong>not</strong> listed is
+          governed by the user's role instead. Permissions are <strong>fail-closed</strong>: a
+          toggle that is off means denied. Admins &amp; managers always bypass these checks.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-6">
@@ -183,6 +184,7 @@ function UserDetailView({
   onSaved: () => void;
 }) {
   const { toast } = useToast();
+  const qc = useQueryClient();
   const isNew = !editUser;
 
   const [firstName, setFirstName] = useState("");
@@ -196,6 +198,7 @@ function UserDetailView({
   const [laborRate, setLaborRate] = useState("");
   const [payType, setPayType] = useState("hourly");
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [role, setRole] = useState<"admin" | "manager" | "office" | "agent" | "hr">("agent");
   const [agentType, setAgentType] = useState("technician");
   const [permissionPreset, setPermissionPreset] = useState("limited");
@@ -267,13 +270,38 @@ function UserDetailView({
   const handleSave = async () => {
     const fullName = `${firstName} ${lastName}`.trim();
     if (!fullName || !email) return;
+    if (!isNew && password) {
+      if (password.length < 8) {
+        toast({ title: "Password must be at least 8 characters", variant: "destructive" });
+        return;
+      }
+      if (password !== confirmPassword) {
+        toast({ title: "Passwords do not match", variant: "destructive" });
+        return;
+      }
+    }
     setSaving(true);
+    // Edge functions return the real reason in the response body on non-2xx;
+    // supabase-js only gives a generic message, so read the body from error.context.
+    const readFnError = async (error: any, data: any): Promise<string | null> => {
+      if (data?.error) return String(data.error);
+      if (!error) return null;
+      try {
+        const ctx = (error as any).context;
+        if (ctx && typeof ctx.json === "function") {
+          const body = await ctx.clone().json();
+          if (body?.error) return String(body.error);
+        }
+      } catch { /* fall through to generic message */ }
+      return error.message || "Something went wrong";
+    };
     try {
       if (isNew) {
         const { data, error } = await supabase.functions.invoke("invite-user", {
           body: { email, full_name: fullName, agent_type: agentType, role },
         });
-        if (error || data?.error) throw new Error(data?.error || error?.message);
+        const msg = await readFnError(error, data);
+        if (msg) throw new Error(msg);
         toast({ title: "User invited", description: `Invitation sent to ${email}` });
       } else {
         const body: Record<string, string> = { user_id: editUser.user_id };
@@ -290,7 +318,35 @@ function UserDetailView({
         if (role !== currentRole) body.role = role;
         if (agentType !== editUser.agent_type) body.agent_type = agentType;
         const { data, error } = await supabase.functions.invoke("update-user", { body });
-        if (error || data?.error) throw new Error(data?.error || error?.message);
+        const msg = await readFnError(error, data);
+        if (msg) throw new Error(msg);
+
+        // Persist the Permissions card. The granular switches map onto the six
+        // DB-backed permission keys that usePermissions actually enforces;
+        // previously this card was cosmetic and nothing was saved.
+        if (editUser?.user_id) {
+          const permRows = [
+            { permission_key: "customers.create", granted: !!perms.details_and_properties },
+            { permission_key: "quotes.create", granted: !!perms.quotes },
+            { permission_key: "jobs.create", granted: !!perms.jobs_edit },
+            { permission_key: "invoices.create", granted: !!perms.payments },
+            { permission_key: "expenses.create", granted: !!perms.expenses },
+            { permission_key: "reports.view", granted: !!perms.reports },
+          ];
+          const { error: permErr } = await supabase
+            .from("user_permissions")
+            .upsert(
+              permRows.map((r) => ({ ...r, user_id: editUser.user_id })),
+              { onConflict: "user_id,permission_key" },
+            );
+          if (permErr) {
+            toast({ title: "User saved, but permissions failed", description: permErr.message, variant: "destructive" });
+          } else {
+            qc.invalidateQueries({ queryKey: ["user-permissions", editUser.user_id] });
+            qc.invalidateQueries({ queryKey: ["user-permissions-admin", editUser.user_id] });
+          }
+        }
+
         toast({ title: "User updated" });
       }
       onSaved();
@@ -397,6 +453,44 @@ function UserDetailView({
               <Label className="text-xs text-muted-foreground">Mobile number</Label>
               <PhoneInput value={mobileNumber} onChange={setMobileNumber} />
             </div>
+            {!isNew && (
+              <div className="space-y-1.5">
+                <Label className="text-xs text-muted-foreground">New Password</Label>
+                <Input
+                  type="password"
+                  name="admin-new-password"
+                  autoComplete="new-password"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-form-type="other"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Leave blank to keep current"
+                />
+                <p className="text-[10px] text-muted-foreground -mt-1">Minimum 8 characters.</p>
+                <Label className="text-xs text-muted-foreground">Confirm New Password</Label>
+                <Input
+                  type="password"
+                  name="admin-confirm-password"
+                  autoComplete="new-password"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  data-lpignore="true"
+                  data-1p-ignore="true"
+                  data-form-type="other"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter new password"
+                />
+                {password && confirmPassword && password !== confirmPassword && (
+                  <p className="text-[10px] text-destructive -mt-1">Passwords do not match.</p>
+                )}
+              </div>
+            )}
             <div className="space-y-1.5">
               <Label className="text-xs text-muted-foreground">Email address</Label>
               <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
@@ -410,29 +504,10 @@ function UserDetailView({
               <Input placeholder="Optional" />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">Username</Label>
-              <Input
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                placeholder="e.g. floridamatt"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-              />
-              <p className="text-[10px] text-muted-foreground -mt-1">3–30 letters, numbers, or underscores.</p>
-            </div>
-            <div className="space-y-1.5">
               <Label className="text-xs text-muted-foreground">Province</Label>
               <Input value={province} onChange={(e) => setProvince(e.target.value)} />
             </div>
           </div>
-          {!isNew && (
-            <div className="space-y-1.5 mt-2">
-              <Label className="text-xs text-muted-foreground">New Password</Label>
-              <Input type="password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Leave blank to keep current" />
-              <p className="text-xs text-muted-foreground">Minimum 8 characters.</p>
-            </div>
-          )}
         </CardContent>
       </Card>
 
@@ -657,7 +732,7 @@ function UserDetailView({
 /* ── Main Users Table ──────────────────────────────────────── */
 export default function AdminUsersTable() {
   const { toast } = useToast();
-  const { user, isAdmin } = useAuth();
+  const { user, isAdmin, isManager } = useAuth();
   const [users, setUsers] = useState<UserRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<"active" | "inactive">("active");
@@ -688,9 +763,17 @@ export default function AdminUsersTable() {
 
   const selectableUsers = isAdmin ? users.filter(u => u.user_id !== user?.id) : [];
 
-  // Managers may only send password resets to themselves and technicians.
-  const canResetPassword = (u: UserRow) =>
-    isAdmin || u.user_id === user?.id || (u.role || "").toLowerCase() === "technician";
+  // Managers may only send password resets to themselves and agents/techs.
+  // Roles are stored as "Admin"/"Manager"/"Office"/"HR"/"Agent" — the old
+  // check compared against "technician" (an agent_type), so managers could
+  // only ever reset their own password.
+  const canResetPassword = (u: UserRow) => {
+    if (isAdmin) return true;
+    if (!isManager) return false;
+    if (u.user_id === user?.id) return true;
+    const r = (u.role || "").toLowerCase();
+    return r === "agent" && (u.agent_type || "").toLowerCase() === "technician";
+  };
   const filteredUsers = filter === "active" ? users : [];
 
   const toggleSelectAll = () => {
@@ -741,25 +824,17 @@ export default function AdminUsersTable() {
   };
 
   const [resettingTechs, setResettingTechs] = useState(false);
+  // SECURITY: the temporary password is generated here per run and shown to
+  // the admin exactly once. It is never hardcoded in the bundle.
   const handleResetTechPasswords = async () => {
-    // The temporary password is chosen by the admin at the moment of reset. It is
-    // never a compiled-in default — a shared literal is a working credential for
-    // every technician account and cannot be rotated once it is in the source.
-    const password = window.prompt(
-      "Reset ALL technician passwords.\n\nEnter a temporary password (min 12 characters). " +
-      "Each technician must set their own password at next sign-in.\n\n" +
-      "Share this with them over a trusted channel, not email."
-    );
-    if (!password) return;
-    if (password.length < 12) {
-      toast({ title: "Password too short", description: "Use at least 12 characters.", variant: "destructive" });
-      return;
-    }
+    const temp = "Fbp-" + crypto.randomUUID().slice(0, 8) + Math.floor(Math.random() * 90 + 10) + "!";
+    if (!window.confirm(`Reset ALL technician passwords to a new temporary password?\n\nTemporary password (shown once): ${temp}\n\nEach tech will be forced to set a new password at next sign-in.`)) return;
     setResettingTechs(true);
     try {
-      const { data, error } = await supabase.functions.invoke("reset-tech-passwords", { body: { password } });
+      const { data, error } = await supabase.functions.invoke("reset-tech-passwords", { body: { password: temp } });
       if (error || data?.error) throw new Error(data?.error || error?.message);
-      toast({ title: "Technician passwords reset", description: `${data?.updated ?? 0} technicians updated. They must set a new password at next login.` });
+      await navigator.clipboard.writeText(temp).catch(() => {});
+      toast({ title: "Technician passwords reset", description: `${data?.updated ?? 0} technicians updated. Temporary password copied to clipboard — share it securely. They must set a new password at next login.` });
     } catch (err: any) {
       toast({ title: "Reset failed", description: err.message, variant: "destructive" });
     } finally {
@@ -812,7 +887,6 @@ export default function AdminUsersTable() {
             <TableRow className="bg-muted/50">
               {isAdmin && <TableHead className="w-10"><Checkbox checked={selectableUsers.length > 0 && selectedIds.size === selectableUsers.length} onCheckedChange={toggleSelectAll} /></TableHead>}
               <TableHead className="font-semibold">Name</TableHead>
-              <TableHead className="font-semibold">Username</TableHead>
               <TableHead className="font-semibold">Email</TableHead>
               <TableHead className="font-semibold">Role</TableHead>
               <TableHead className="font-semibold">Status</TableHead>
@@ -821,14 +895,13 @@ export default function AdminUsersTable() {
           </TableHeader>
           <TableBody>
             {filteredUsers.length === 0 ? (
-              <TableRow><TableCell colSpan={isAdmin ? 7 : 6} className="text-center py-8 text-muted-foreground">No {filter} users found</TableCell></TableRow>
+              <TableRow><TableCell colSpan={isAdmin ? 6 : 5} className="text-center py-8 text-muted-foreground">No {filter} users found</TableCell></TableRow>
             ) : filteredUsers.map(u => {
               const isSelf = u.user_id === user?.id;
               return (
                 <TableRow key={u.user_id} className={`hover:bg-muted/30 ${selectedIds.has(u.user_id) ? "bg-muted/40" : ""}`}>
                   {isAdmin && <TableCell>{isSelf ? <Checkbox disabled checked={false} /> : <Checkbox checked={selectedIds.has(u.user_id)} onCheckedChange={() => toggleSelect(u.user_id)} />}</TableCell>}
                   <TableCell className="font-medium whitespace-nowrap">{u.full_name || "—"}</TableCell>
-                  <TableCell className="text-muted-foreground text-sm font-mono whitespace-nowrap">{u.username || "—"}</TableCell>
                   <TableCell className="text-muted-foreground text-sm whitespace-nowrap">{u.email}</TableCell>
                   <TableCell><Badge variant={u.role === "Admin" ? "default" : "secondary"} className="text-xs">{u.role}</Badge></TableCell>
                   <TableCell><Badge variant="outline" className={u.confirmed ? "border-[hsl(var(--success))] text-[hsl(var(--success))]" : "border-amber-500 text-amber-500"}>{u.confirmed ? "Verified" : "Pending"}</Badge></TableCell>

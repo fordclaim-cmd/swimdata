@@ -1,0 +1,1 @@
+ALTER TYPE public.custom_field_entity ADD VALUE IF NOT EXISTS 'request';

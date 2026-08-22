@@ -16,6 +16,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Card, CardContent } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
+import { REQUEST_TYPES } from "@/lib/request-types";
 
 const FIELD_TYPES = [
   { value: "text", label: "Text" },
@@ -35,6 +36,7 @@ const ENTITY_TYPES = [
   { value: "location", label: "Locations" },
   { value: "customer", label: "Customers" },
   { value: "visit", label: "Visits" },
+  { value: "request", label: "Work Orders" },
 ] as const;
 
 const FIELD_TYPE_COLORS: Record<string, string> = {
@@ -55,6 +57,7 @@ type FieldDef = {
   id: string;
   entity_type: string;
   field_type: string;
+  applies_to_types: string[] | null;
   internal_name: string;
   display_name: string;
   description: string | null;
@@ -75,6 +78,7 @@ type FieldDef = {
 const emptyForm = {
   entity_type: "location" as string,
   field_type: "text" as string,
+  applies_to_types: [] as string[],
   internal_name: "",
   display_name: "",
   description: "",
@@ -114,7 +118,8 @@ export default function AdminCustomFields() {
   const saveMutation = useMutation({
     mutationFn: async (payload: typeof form & { id?: string }) => {
       const row = {
-        entity_type: payload.entity_type as "customer" | "location" | "visit",
+        entity_type: payload.entity_type as any,
+        applies_to_types: payload.entity_type === "request" && payload.applies_to_types.length ? payload.applies_to_types : null,
         field_type: payload.field_type as "text" | "long_text" | "number" | "decimal" | "currency" | "date" | "datetime" | "boolean" | "single_select" | "multi_select" | "user",
         internal_name: payload.internal_name,
         display_name: payload.display_name,
@@ -174,7 +179,7 @@ export default function AdminCustomFields() {
   }, [fields, entityTab, search]);
 
   const entityCounts = useMemo(() => {
-    const counts: Record<string, number> = { location: 0, customer: 0, visit: 0 };
+    const counts: Record<string, number> = { location: 0, customer: 0, visit: 0, request: 0 };
     fields.forEach((f) => { counts[f.entity_type] = (counts[f.entity_type] || 0) + 1; });
     return counts;
   }, [fields]);
@@ -191,6 +196,7 @@ export default function AdminCustomFields() {
     setForm({
       entity_type: f.entity_type,
       field_type: f.field_type,
+      applies_to_types: f.applies_to_types ?? [],
       internal_name: f.internal_name,
       display_name: f.display_name,
       description: f.description || "",
@@ -377,6 +383,33 @@ export default function AdminCustomFields() {
               <Label>Display Name</Label>
               <Input placeholder="e.g. Pool Volume" value={form.display_name} onChange={(e) => handleDisplayNameChange(e.target.value)} />
             </div>
+
+            {form.entity_type === "request" && (
+              <div className="space-y-1.5">
+                <Label>Applies to work order types</Label>
+                <div className="flex flex-wrap gap-1.5">
+                  {REQUEST_TYPES.map((t) => {
+                    const on = form.applies_to_types.includes(t);
+                    return (
+                      <Badge
+                        key={t}
+                        variant={on ? "default" : "outline"}
+                        className="cursor-pointer"
+                        onClick={() =>
+                          setForm((p) => ({
+                            ...p,
+                            applies_to_types: on ? p.applies_to_types.filter((x) => x !== t) : [...p.applies_to_types, t],
+                          }))
+                        }
+                      >
+                        {t}
+                      </Badge>
+                    );
+                  })}
+                </div>
+                <p className="text-xs text-muted-foreground">Leave empty to show on all work order types.</p>
+              </div>
+            )}
             <div className="space-y-1.5">
               <Label>Internal Name</Label>
               <Input placeholder="pool_volume" value={form.internal_name} onChange={(e) => setForm((p) => ({ ...p, internal_name: e.target.value }))} disabled={!!editingId} className="font-mono text-sm" />

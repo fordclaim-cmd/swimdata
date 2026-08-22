@@ -5,6 +5,7 @@ import { logActivity } from "@/lib/activity-log";
 import { useSearchParams, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { useAuth } from "@/hooks/useAuth";
 import { usePermissions } from "@/hooks/usePermissions";
 import { PERMISSION_KEYS } from "@/lib/permission-keys";
@@ -25,6 +26,7 @@ import { StorageImage } from "@/components/StorageImage";
 import MobileHeader from "@/components/MobileHeader";
 import PageHeader from "@/components/patterns/PageHeader";
 import MobileTabBar from "@/components/MobileTabBar";
+import { parseDateOnly } from "@/lib/date-only";
 
 export default function Expenses() {
   const { user } = useAuth();
@@ -35,7 +37,9 @@ export default function Expenses() {
   const isMobile = useIsMobile();
   const [searchParams, setSearchParams] = useSearchParams();
   const [search, setSearch] = useState("");
-  const [tab, setTab] = useState("pending");
+  // Default tab must exist in BOTH tab sets: admins get pending/approved/denied/archived,
+  // everyone else gets submitted/history. "pending" left non-admins on a blank page.
+  const [tab, setTab] = useState(canManageEverything ? "pending" : "submitted");
   const [dialogOpen, setDialogOpen] = useState(false);
   const [viewExpense, setViewExpense] = useState<any>(null);
   const [saving, setSaving] = useState(false);
@@ -60,19 +64,18 @@ export default function Expenses() {
   const { data: expenses = [], isLoading } = useQuery({
     queryKey: ["expenses"],
     queryFn: async () => {
-      let query = supabase
-        .from("expenses")
-        .select("*")
-        .order("created_at", { ascending: false })
-        .limit(500);
-
-      // Techs only see their own expenses
-      if (!canManageEverything) {
-        query = query.eq("entered_by", user?.id || "");
-      }
-
-      const { data, error } = await query;
-      if (error) throw error;
+      const data = await paginateAll<any>((from, to) => {
+        let query = supabase
+          .from("expenses")
+          .select("*")
+          .order("created_at", { ascending: false })
+          .range(from, to);
+        // Techs only see their own expenses
+        if (!canManageEverything) {
+          query = query.eq("entered_by", user?.id || "");
+        }
+        return query;
+      });
       return data;
     },
   });
@@ -198,9 +201,12 @@ export default function Expenses() {
         description: details.trim() || null,
         amount: parseFloat(total) || 0,
         expense_date: expenseDate,
-        // The "Reimburse to" control is admin-only. When it is not shown, the person is
-        // filing their own receipt on a form titled "New Reimbursement" — so it is one.
-        category: canManageEverything && reimburseTo === "not_reimbursable" ? "Non-reimbursable" : "Reimbursable",
+        // Techs never see the "Reimburse to" control, so their submissions must
+        // default to Reimbursable rather than silently filing as non-reimbursable.
+        category: canManageEverything && reimburseTo === "not_reimbursable"
+          ? "Non-reimbursable"
+          : "Reimbursable",
+        reimbursed_to: canManageEverything && reimburseTo !== "not_reimbursable" ? reimburseTo : null,
         status: "pending",
         entered_by: user?.id || null,
         job_id: jobId !== "none" ? jobId : null,
@@ -242,7 +248,7 @@ export default function Expenses() {
         <TableCell className="text-sm text-muted-foreground">
           {expense.entered_by ? (profileMap[expense.entered_by] || "Unknown") : "—"}
         </TableCell>
-        <TableCell className="text-sm">{format(new Date(expense.expense_date), "MMM d, yyyy")}</TableCell>
+        <TableCell className="text-sm">{format(parseDateOnly(expense.expense_date), "MMM d, yyyy")}</TableCell>
         <TableCell className="text-sm font-semibold text-right">${Number(expense.amount).toFixed(2)}</TableCell>
         <TableCell>{statusBadge(expense.status)}</TableCell>
         <TableCell className="text-sm text-muted-foreground truncate max-w-[150px]">
@@ -328,19 +334,19 @@ export default function Expenses() {
       <MobileHeader
         title={canManageEverything ? "Expenses" : "Reimbursements"}
         rightActions={
-          <button onClick={openDialog} className="text-primary-foreground p-1.5 rounded-lg hover:bg-white/10 transition-colors">
+          <button onClick={openDialog} className="text-foreground p-1.5 rounded-lg hover:bg-muted transition-colors">
             <Plus className="h-5 w-5" />
           </button>
         }
       />
-    <div className="p-4 md:p-8 max-w-[1400px] mx-auto pb-24 md:pb-8">
+    <div className="p-4 md:p-8 w-full pb-24 md:pb-8">
       <PageHeader
         title={canManageEverything ? "Expenses" : "My Reimbursements"}
         subtitle={canManageEverything ? "Track and approve team spending" : "Submit and track your reimbursements"}
         className="hidden md:flex"
         actions={
           canCreateExpense ? (
-            <Button onClick={openDialog} variant="hero">
+            <Button onClick={openDialog} >
               <Plus className="h-4 w-4 mr-1" strokeWidth={2.5} />
               {canManageEverything ? "New Expense" : "New Reimbursement"}
             </Button>
@@ -445,7 +451,7 @@ export default function Expenses() {
               <div className="grid grid-cols-2 gap-3 text-sm">
                 <div>
                   <p className="text-muted-foreground">Date</p>
-                  <p className="text-foreground">{format(new Date(viewExpense.expense_date), "MMM d, yyyy")}</p>
+                  <p className="text-foreground">{format(parseDateOnly(viewExpense.expense_date), "MMM d, yyyy")}</p>
                 </div>
                 <div>
                   <p className="text-muted-foreground">Submitted by</p>
@@ -477,7 +483,7 @@ export default function Expenses() {
               {canManageEverything && viewExpense.status === "pending" && (
                 <div className="flex gap-2 pt-2">
                   <Button
-                    className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white"
+                    className="flex-1 bg-primary hover:bg-primary-hover text-white"
                     onClick={() => { updateStatus.mutate({ id: viewExpense.id, status: "approved" }); setViewExpense(null); }}
                   >
                     <CheckCircle2 className="h-4 w-4 mr-1.5" />

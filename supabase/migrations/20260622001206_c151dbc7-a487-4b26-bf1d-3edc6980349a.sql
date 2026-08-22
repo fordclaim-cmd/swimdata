@@ -1,0 +1,1 @@
+UPDATE public.visits SET status='scheduled' WHERE id='7740a2d3-f9e2-48f8-80f8-c1e1cdd0919b' AND status='completed';

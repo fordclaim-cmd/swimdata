@@ -1,7 +1,8 @@
 import { cn } from "@/lib/utils";
 import { useNavigate } from "react-router-dom";
-import { ChevronRight, Wrench, ClipboardList, Navigation, CheckCircle2, XCircle, GripVertical, Key, FileText } from "lucide-react";
-import { getNavigationUrl } from "@/lib/pool-data";
+import { ChevronRight, Wrench, ClipboardList, Navigation, CheckCircle2, GripVertical, Key, FileText, AlertCircle } from "lucide-react";
+import { openNavigation, getNavigationUrl } from "@/lib/pool-data";
+import { markVisitNavigated } from "@/lib/visit-start";
 
 interface RouteStopRowProps {
   index: number;
@@ -20,12 +21,14 @@ interface RouteStopRowProps {
   visitType?: string;
   jobId?: string;
   gpsVerified?: boolean | null;
+  noPhoto?: boolean;
   gate_code?: string | null;
   notes?: string | null;
+  description?: string | null;
   dragHandleProps?: Record<string, any>;
 }
 
-export default function RouteStopRow({ index, locationName, address, primaryTime, secondaryTime, isEstimate, status, visitId, isJob, isRequest, requestType, jobType, visitType, jobId, gpsVerified, gate_code, notes, dragHandleProps }: RouteStopRowProps) {
+export default function RouteStopRow({ index, locationName, address, primaryTime, secondaryTime, isEstimate, status, visitId, isJob, isRequest, requestType, jobType, visitType, jobId, gpsVerified, noPhoto, gate_code, notes, description, dragHandleProps }: RouteStopRowProps) {
   const navigate = useNavigate();
   const isCompleted = status === "completed";
   const isInProgress = status === "in_progress";
@@ -80,28 +83,32 @@ export default function RouteStopRow({ index, locationName, address, primaryTime
         onClick={handleClick}
         className="flex-1 min-w-0 p-3.5 text-left active:bg-muted/40 transition-colors"
       >
-        <div className="flex items-center gap-2">
-          <p className="font-bold text-card-foreground truncate text-[15px] leading-tight">{locationName}</p>
+        <div className="flex items-start gap-2 flex-wrap">
+          <p className="font-bold text-card-foreground text-[15px] leading-tight break-words min-w-0">{locationName}</p>
           {(hasGateCode || hasNotes) && (
             <span className="shrink-0 inline-flex items-center gap-1 rounded-full bg-[hsl(var(--gold))]/10 border border-[hsl(var(--gold))]/20 px-1.5 py-0.5" title={hasGateCode && hasNotes ? "Gate code + notes" : hasGateCode ? "Gate code" : "Notes"}>
               {hasGateCode && <Key className="h-3 w-3 text-[hsl(var(--gold))]" />}
               {hasNotes && <FileText className="h-3 w-3 text-[hsl(var(--gold))]" />}
             </span>
           )}
-          {badgeLabel && (
-            <span className="shrink-0 text-[10px] font-semibold px-1.5 py-0.5 rounded bg-accent text-accent-foreground">
-              {badgeLabel}
-            </span>
-          )}
           {/* GPS verification indicator */}
           {isCompleted && gpsVerified === true && (
             <CheckCircle2 className="h-4 w-4 shrink-0 text-[hsl(var(--success))]" />
           )}
-          {isCompleted && gpsVerified === false && (
-            <XCircle className="h-4 w-4 shrink-0 text-destructive" />
+          {isCompleted && noPhoto && (
+            <AlertCircle className="h-4 w-4 shrink-0 text-destructive" strokeWidth={2.5} aria-label="Completed without a photo" />
           )}
+
         </div>
-        <p className="text-xs text-muted-foreground truncate mt-0.5">{address}</p>
+        <p className="text-xs text-muted-foreground mt-0.5 break-words">{address}</p>
+        {badgeLabel && (
+          <span className="mt-1 inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded bg-accent text-accent-foreground">
+            {badgeLabel}
+          </span>
+        )}
+        {description && (
+          <p className="text-xs text-foreground/70 mt-1 line-clamp-2">{description}</p>
+        )}
       </button>
 
       {/* Time + Nav + Chevron */}
@@ -116,7 +123,11 @@ export default function RouteStopRow({ index, locationName, address, primaryTime
           href={getNavigationUrl(address)}
           target="_blank"
           rel="noopener noreferrer"
-          onClick={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (!isJob && !isRequest) markVisitNavigated(visitId);
+            openNavigation(address, e);
+          }}
           className="min-h-11 min-w-11 flex items-center justify-center rounded-full hover:bg-muted active:bg-muted/80 transition-colors"
           aria-label="Open in maps"
         >

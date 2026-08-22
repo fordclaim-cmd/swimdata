@@ -12,7 +12,7 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { toast } from "sonner";
-import { Loader2, Mail, Info } from "lucide-react";
+import { Loader2, Mail, Info, FileText } from "lucide-react";
 
 interface Props {
   visitId: string;
@@ -28,6 +28,7 @@ export default function SendVisitReportButton({
   const [open, setOpen] = useState(false);
   const [recipient, setRecipient] = useState(customerEmail || "");
   const [sending, setSending] = useState(false);
+  const [drafting, setDrafting] = useState(false);
 
   if (!optedIn && !customerEmail) {
     // Show nothing if pool isn't opted in and we have no email
@@ -65,9 +66,47 @@ export default function SendVisitReportButton({
     setOpen(false);
   };
 
+  const createDraft = async () => {
+    setDrafting(true);
+    const { data, error } = await supabase.functions.invoke(
+      "create-visit-report-draft",
+      { body: { visit_id: visitId } }
+    );
+    setDrafting(false);
+    if (error || (data as any)?.error) {
+      toast.error("Could not create draft", {
+        description: (data as any)?.error || error?.message,
+      });
+      return;
+    }
+    if ((data as any)?.existed) {
+      toast.info("A draft already exists for this visit", {
+        description: "Find it under Customer Reports → Drafts.",
+      });
+      return;
+    }
+    toast.success("Draft created", {
+      description: "Review and send it from Customer Reports → Drafts.",
+    });
+  };
+
   return (
     <>
       <div className="mt-3 flex items-center gap-2 flex-wrap">
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={createDraft}
+          disabled={!optedIn || drafting}
+          title={!optedIn ? "Enable visit reports for this pool first" : undefined}
+        >
+          {drafting ? (
+            <Loader2 className="h-4 w-4 mr-2 animate-spin" />
+          ) : (
+            <FileText className="h-4 w-4 mr-2" strokeWidth={2.5} />
+          )}
+          Create Draft for Review
+        </Button>
         <Button
           size="sm"
           variant="default"
@@ -90,8 +129,9 @@ export default function SendVisitReportButton({
           <DialogHeader>
             <DialogTitle>Send Visit Report</DialogTitle>
             <DialogDescription>
-              The customer will receive a branded email with the visit date,
-              your notes, and photos taken today.
+              The customer will receive a branded email with the service date,
+              the technician's notes, and the photos taken on that visit.
+              Wording adjusts automatically for past service days.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2 py-2">

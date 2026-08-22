@@ -23,7 +23,7 @@ export type Database = {
           entity_type: string
           id: string
           metadata: Json | null
-          user_id: string
+          user_id: string | null
         }
         Insert: {
           action: string
@@ -33,7 +33,7 @@ export type Database = {
           entity_type: string
           id?: string
           metadata?: Json | null
-          user_id: string
+          user_id?: string | null
         }
         Update: {
           action?: string
@@ -43,7 +43,7 @@ export type Database = {
           entity_type?: string
           id?: string
           metadata?: Json | null
-          user_id?: string
+          user_id?: string | null
         }
         Relationships: []
       }
@@ -108,6 +108,45 @@ export type Database = {
             referencedColumns: ["id"]
           },
         ]
+      }
+      app_versions: {
+        Row: {
+          created_at: string
+          enabled: boolean
+          id: string
+          is_blocking: boolean
+          latest_version: string
+          minimum_version: string
+          platform: string
+          release_notes: string | null
+          store_url: string | null
+          updated_at: string
+        }
+        Insert: {
+          created_at?: string
+          enabled?: boolean
+          id?: string
+          is_blocking?: boolean
+          latest_version?: string
+          minimum_version?: string
+          platform: string
+          release_notes?: string | null
+          store_url?: string | null
+          updated_at?: string
+        }
+        Update: {
+          created_at?: string
+          enabled?: boolean
+          id?: string
+          is_blocking?: boolean
+          latest_version?: string
+          minimum_version?: string
+          platform?: string
+          release_notes?: string | null
+          store_url?: string | null
+          updated_at?: string
+        }
+        Relationships: []
       }
       automation_enrollments: {
         Row: {
@@ -295,30 +334,39 @@ export type Database = {
       checklist_items: {
         Row: {
           created_at: string
+          created_by: string | null
           id: string
           label: string
           photo_path: string | null
           requires_photo: boolean
           sort_order: number
           template_id: string
+          updated_at: string
+          updated_by: string | null
         }
         Insert: {
           created_at?: string
+          created_by?: string | null
           id?: string
           label: string
           photo_path?: string | null
           requires_photo?: boolean
           sort_order?: number
           template_id: string
+          updated_at?: string
+          updated_by?: string | null
         }
         Update: {
           created_at?: string
+          created_by?: string | null
           id?: string
           label?: string
           photo_path?: string | null
           requires_photo?: boolean
           sort_order?: number
           template_id?: string
+          updated_at?: string
+          updated_by?: string | null
         }
         Relationships: [
           {
@@ -336,9 +384,10 @@ export type Database = {
           created_by: string | null
           id: string
           is_global: boolean
-          property_id: string | null
+          location_id: string | null
           name: string
           updated_at: string
+          updated_by: string | null
           visit_type: string | null
         }
         Insert: {
@@ -346,9 +395,10 @@ export type Database = {
           created_by?: string | null
           id?: string
           is_global?: boolean
-          property_id?: string | null
+          location_id?: string | null
           name: string
           updated_at?: string
+          updated_by?: string | null
           visit_type?: string | null
         }
         Update: {
@@ -356,15 +406,16 @@ export type Database = {
           created_by?: string | null
           id?: string
           is_global?: boolean
-          property_id?: string | null
+          location_id?: string | null
           name?: string
           updated_at?: string
+          updated_by?: string | null
           visit_type?: string | null
         }
         Relationships: [
           {
-            foreignKeyName: "checklist_templates_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "checklist_templates_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -376,10 +427,11 @@ export type Database = {
           alkalinity: number | null
           calcium_hardness: number | null
           created_at: string
+          created_by: string | null
           cya: number | null
           free_chlorine: number | null
           id: string
-          property_id: string
+          location_id: string
           notes: string | null
           ph: number | null
           reading_date: string
@@ -387,17 +439,21 @@ export type Database = {
           salt_level: number | null
           tds: number | null
           total_chlorine: number | null
+          updated_at: string
+          updated_by: string | null
           visit_id: string | null
+          water_body_id: string | null
           water_temperature: number | null
         }
         Insert: {
           alkalinity?: number | null
           calcium_hardness?: number | null
           created_at?: string
+          created_by?: string | null
           cya?: number | null
           free_chlorine?: number | null
           id?: string
-          property_id: string
+          location_id: string
           notes?: string | null
           ph?: number | null
           reading_date?: string
@@ -405,17 +461,21 @@ export type Database = {
           salt_level?: number | null
           tds?: number | null
           total_chlorine?: number | null
+          updated_at?: string
+          updated_by?: string | null
           visit_id?: string | null
+          water_body_id?: string | null
           water_temperature?: number | null
         }
         Update: {
           alkalinity?: number | null
           calcium_hardness?: number | null
           created_at?: string
+          created_by?: string | null
           cya?: number | null
           free_chlorine?: number | null
           id?: string
-          property_id?: string
+          location_id?: string
           notes?: string | null
           ph?: number | null
           reading_date?: string
@@ -423,13 +483,16 @@ export type Database = {
           salt_level?: number | null
           tds?: number | null
           total_chlorine?: number | null
+          updated_at?: string
+          updated_by?: string | null
           visit_id?: string | null
+          water_body_id?: string | null
           water_temperature?: number | null
         }
         Relationships: [
           {
-            foreignKeyName: "chemical_readings_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "chemical_readings_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -439,6 +502,13 @@ export type Database = {
             columns: ["visit_id"]
             isOneToOne: false
             referencedRelation: "visits"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "chemical_readings_water_body_id_fkey"
+            columns: ["water_body_id"]
+            isOneToOne: false
+            referencedRelation: "water_bodies"
             referencedColumns: ["id"]
           },
         ]
@@ -781,6 +851,7 @@ export type Database = {
       }
       custom_field_definitions: {
         Row: {
+          applies_to_types: string[] | null
           created_at: string
           created_by: string | null
           default_value: string | null
@@ -800,9 +871,11 @@ export type Database = {
           options: Json | null
           sort_order: number
           updated_at: string
+          updated_by: string | null
           validation_rules: Json | null
         }
         Insert: {
+          applies_to_types?: string[] | null
           created_at?: string
           created_by?: string | null
           default_value?: string | null
@@ -822,9 +895,11 @@ export type Database = {
           options?: Json | null
           sort_order?: number
           updated_at?: string
+          updated_by?: string | null
           validation_rules?: Json | null
         }
         Update: {
+          applies_to_types?: string[] | null
           created_at?: string
           created_by?: string | null
           default_value?: string | null
@@ -844,6 +919,7 @@ export type Database = {
           options?: Json | null
           sort_order?: number
           updated_at?: string
+          updated_by?: string | null
           validation_rules?: Json | null
         }
         Relationships: []
@@ -851,10 +927,12 @@ export type Database = {
       custom_field_values: {
         Row: {
           created_at: string
+          created_by: string | null
           entity_id: string
           field_id: string
           id: string
           updated_at: string
+          updated_by: string | null
           value_boolean: boolean | null
           value_date: string | null
           value_datetime: string | null
@@ -864,10 +942,12 @@ export type Database = {
         }
         Insert: {
           created_at?: string
+          created_by?: string | null
           entity_id: string
           field_id: string
           id?: string
           updated_at?: string
+          updated_by?: string | null
           value_boolean?: boolean | null
           value_date?: string | null
           value_datetime?: string | null
@@ -877,10 +957,12 @@ export type Database = {
         }
         Update: {
           created_at?: string
+          created_by?: string | null
           entity_id?: string
           field_id?: string
           id?: string
           updated_at?: string
+          updated_by?: string | null
           value_boolean?: boolean | null
           value_date?: string | null
           value_datetime?: string | null
@@ -898,9 +980,55 @@ export type Database = {
           },
         ]
       }
+      customer_comments: {
+        Row: {
+          body: string
+          created_at: string
+          customer_id: string
+          id: string
+          location_id: string | null
+          updated_at: string
+          user_id: string
+        }
+        Insert: {
+          body: string
+          created_at?: string
+          customer_id: string
+          id?: string
+          location_id?: string | null
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          body?: string
+          created_at?: string
+          customer_id?: string
+          id?: string
+          location_id?: string | null
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "customer_comments_customer_id_fkey"
+            columns: ["customer_id"]
+            isOneToOne: false
+            referencedRelation: "customers"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "customer_comments_location_id_fkey"
+            columns: ["location_id"]
+            isOneToOne: false
+            referencedRelation: "locations"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       customer_contacts: {
         Row: {
           created_at: string
+          created_by: string | null
           customer_id: string
           email: string | null
           id: string
@@ -909,9 +1037,11 @@ export type Database = {
           role: string | null
           sort_order: number
           updated_at: string
+          updated_by: string | null
         }
         Insert: {
           created_at?: string
+          created_by?: string | null
           customer_id: string
           email?: string | null
           id?: string
@@ -920,9 +1050,11 @@ export type Database = {
           role?: string | null
           sort_order?: number
           updated_at?: string
+          updated_by?: string | null
         }
         Update: {
           created_at?: string
+          created_by?: string | null
           customer_id?: string
           email?: string | null
           id?: string
@@ -931,6 +1063,7 @@ export type Database = {
           role?: string | null
           sort_order?: number
           updated_at?: string
+          updated_by?: string | null
         }
         Relationships: [
           {
@@ -1007,7 +1140,7 @@ export type Database = {
           error_message: string | null
           id: string
           is_draft: boolean
-          property_id: string
+          location_id: string
           recipient_email: string
           sent_by: string | null
           status: string
@@ -1023,7 +1156,7 @@ export type Database = {
           error_message?: string | null
           id?: string
           is_draft?: boolean
-          property_id: string
+          location_id: string
           recipient_email: string
           sent_by?: string | null
           status?: string
@@ -1039,7 +1172,7 @@ export type Database = {
           error_message?: string | null
           id?: string
           is_draft?: boolean
-          property_id?: string
+          location_id?: string
           recipient_email?: string
           sent_by?: string | null
           status?: string
@@ -1056,8 +1189,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "customer_report_sends_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "customer_report_sends_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -1073,6 +1206,8 @@ export type Database = {
       }
       customer_report_settings: {
         Row: {
+          auto_send_enabled: boolean
+          auto_send_hour: number
           created_at: string
           email_subject: string
           enabled: boolean
@@ -1085,6 +1220,8 @@ export type Database = {
           updated_at: string
         }
         Insert: {
+          auto_send_enabled?: boolean
+          auto_send_hour?: number
           created_at?: string
           email_subject?: string
           enabled?: boolean
@@ -1097,6 +1234,8 @@ export type Database = {
           updated_at?: string
         }
         Update: {
+          auto_send_enabled?: boolean
+          auto_send_hour?: number
           created_at?: string
           email_subject?: string
           enabled?: boolean
@@ -1110,54 +1249,147 @@ export type Database = {
         }
         Relationships: []
       }
+      customer_reports: {
+        Row: {
+          ai_error: string | null
+          ai_generated_at: string | null
+          ai_key_points: Json
+          ai_status: string | null
+          ai_summary: string | null
+          created_at: string
+          created_by: string | null
+          customer_id: string
+          file_name: string | null
+          file_path: string | null
+          id: string
+          location_id: string | null
+          mime_type: string | null
+          notes: string | null
+          performed_by: string | null
+          report_date: string
+          report_type: string
+          source: string
+          title: string
+          updated_at: string
+          updated_by: string | null
+        }
+        Insert: {
+          ai_error?: string | null
+          ai_generated_at?: string | null
+          ai_key_points?: Json
+          ai_status?: string | null
+          ai_summary?: string | null
+          created_at?: string
+          created_by?: string | null
+          customer_id: string
+          file_name?: string | null
+          file_path?: string | null
+          id?: string
+          location_id?: string | null
+          mime_type?: string | null
+          notes?: string | null
+          performed_by?: string | null
+          report_date?: string
+          report_type?: string
+          source?: string
+          title: string
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Update: {
+          ai_error?: string | null
+          ai_generated_at?: string | null
+          ai_key_points?: Json
+          ai_status?: string | null
+          ai_summary?: string | null
+          created_at?: string
+          created_by?: string | null
+          customer_id?: string
+          file_name?: string | null
+          file_path?: string | null
+          id?: string
+          location_id?: string | null
+          mime_type?: string | null
+          notes?: string | null
+          performed_by?: string | null
+          report_date?: string
+          report_type?: string
+          source?: string
+          title?: string
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "customer_reports_customer_id_fkey"
+            columns: ["customer_id"]
+            isOneToOne: false
+            referencedRelation: "customers"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "customer_reports_location_id_fkey"
+            columns: ["location_id"]
+            isOneToOne: false
+            referencedRelation: "locations"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       customer_subscriptions: {
         Row: {
           amount: number
           canceled_at: string | null
           created_at: string
+          created_by: string | null
           currency: string
           current_period_end: string | null
           current_period_start: string | null
           customer_id: string
           id: string
-          property_id: string
+          location_id: string
           status: string
           stripe_customer_id: string
           stripe_price_id: string | null
           stripe_subscription_id: string
           updated_at: string
+          updated_by: string | null
         }
         Insert: {
           amount?: number
           canceled_at?: string | null
           created_at?: string
+          created_by?: string | null
           currency?: string
           current_period_end?: string | null
           current_period_start?: string | null
           customer_id: string
           id?: string
-          property_id: string
+          location_id: string
           status?: string
           stripe_customer_id: string
           stripe_price_id?: string | null
           stripe_subscription_id: string
           updated_at?: string
+          updated_by?: string | null
         }
         Update: {
           amount?: number
           canceled_at?: string | null
           created_at?: string
+          created_by?: string | null
           currency?: string
           current_period_end?: string | null
           current_period_start?: string | null
           customer_id?: string
           id?: string
-          property_id?: string
+          location_id?: string
           status?: string
           stripe_customer_id?: string
           stripe_price_id?: string | null
           stripe_subscription_id?: string
           updated_at?: string
+          updated_by?: string | null
         }
         Relationships: [
           {
@@ -1168,8 +1400,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "customer_subscriptions_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "customer_subscriptions_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -1180,6 +1412,10 @@ export type Database = {
         Row: {
           ad_name: string | null
           address: string | null
+          archive_notes: string | null
+          archive_reason: string | null
+          archived_at: string | null
+          archived_by: string | null
           business_name: string | null
           campaign_name: string | null
           city: string | null
@@ -1191,6 +1427,7 @@ export type Database = {
           consent_user_agent: string | null
           consent_version: string | null
           created_at: string
+          created_by: string | null
           customer_type: string
           email: string | null
           estimate_high: number | null
@@ -1210,15 +1447,20 @@ export type Database = {
           landing_page_url: string | null
           last_activity_at: string | null
           last_name: string | null
+          last_outbound_at: string | null
           lead_pipeline_status: string
           lead_source: string | null
           msclkid: string | null
           name: string
+          name_source: string
           notes: string | null
+          outbound_calls: number
+          outbound_texts: number
           phone: string | null
           pool_size: string | null
           pool_type: string | null
           referrer: string | null
+          service_requested: string | null
           session_id: string | null
           spam_score: number | null
           state: string | null
@@ -1226,6 +1468,7 @@ export type Database = {
           submitted_at: string | null
           ttclid: string | null
           updated_at: string
+          updated_by: string | null
           user_agent: string | null
           utm_campaign: string | null
           utm_content: string | null
@@ -1240,6 +1483,10 @@ export type Database = {
         Insert: {
           ad_name?: string | null
           address?: string | null
+          archive_notes?: string | null
+          archive_reason?: string | null
+          archived_at?: string | null
+          archived_by?: string | null
           business_name?: string | null
           campaign_name?: string | null
           city?: string | null
@@ -1251,6 +1498,7 @@ export type Database = {
           consent_user_agent?: string | null
           consent_version?: string | null
           created_at?: string
+          created_by?: string | null
           customer_type?: string
           email?: string | null
           estimate_high?: number | null
@@ -1270,15 +1518,20 @@ export type Database = {
           landing_page_url?: string | null
           last_activity_at?: string | null
           last_name?: string | null
+          last_outbound_at?: string | null
           lead_pipeline_status?: string
           lead_source?: string | null
           msclkid?: string | null
           name: string
+          name_source?: string
           notes?: string | null
+          outbound_calls?: number
+          outbound_texts?: number
           phone?: string | null
           pool_size?: string | null
           pool_type?: string | null
           referrer?: string | null
+          service_requested?: string | null
           session_id?: string | null
           spam_score?: number | null
           state?: string | null
@@ -1286,6 +1539,7 @@ export type Database = {
           submitted_at?: string | null
           ttclid?: string | null
           updated_at?: string
+          updated_by?: string | null
           user_agent?: string | null
           utm_campaign?: string | null
           utm_content?: string | null
@@ -1300,6 +1554,10 @@ export type Database = {
         Update: {
           ad_name?: string | null
           address?: string | null
+          archive_notes?: string | null
+          archive_reason?: string | null
+          archived_at?: string | null
+          archived_by?: string | null
           business_name?: string | null
           campaign_name?: string | null
           city?: string | null
@@ -1311,6 +1569,7 @@ export type Database = {
           consent_user_agent?: string | null
           consent_version?: string | null
           created_at?: string
+          created_by?: string | null
           customer_type?: string
           email?: string | null
           estimate_high?: number | null
@@ -1330,15 +1589,20 @@ export type Database = {
           landing_page_url?: string | null
           last_activity_at?: string | null
           last_name?: string | null
+          last_outbound_at?: string | null
           lead_pipeline_status?: string
           lead_source?: string | null
           msclkid?: string | null
           name?: string
+          name_source?: string
           notes?: string | null
+          outbound_calls?: number
+          outbound_texts?: number
           phone?: string | null
           pool_size?: string | null
           pool_type?: string | null
           referrer?: string | null
+          service_requested?: string | null
           session_id?: string | null
           spam_score?: number | null
           state?: string | null
@@ -1346,6 +1610,7 @@ export type Database = {
           submitted_at?: string | null
           ttclid?: string | null
           updated_at?: string
+          updated_by?: string | null
           user_agent?: string | null
           utm_campaign?: string | null
           utm_content?: string | null
@@ -1548,32 +1813,50 @@ export type Database = {
       employee_payments: {
         Row: {
           amount: number
+          commissions: number
+          contractor_pay: number
           created_at: string
           employee_id: string
+          gas_reimbursement: number
           id: string
           method: string | null
           notes: string | null
+          other_amount: number
           paid_on: string
+          reviews: number
+          truck_bonus: number
           updated_at: string
         }
         Insert: {
           amount?: number
+          commissions?: number
+          contractor_pay?: number
           created_at?: string
           employee_id: string
+          gas_reimbursement?: number
           id?: string
           method?: string | null
           notes?: string | null
+          other_amount?: number
           paid_on?: string
+          reviews?: number
+          truck_bonus?: number
           updated_at?: string
         }
         Update: {
           amount?: number
+          commissions?: number
+          contractor_pay?: number
           created_at?: string
           employee_id?: string
+          gas_reimbursement?: number
           id?: string
           method?: string | null
           notes?: string | null
+          other_amount?: number
           paid_on?: string
+          reviews?: number
+          truck_bonus?: number
           updated_at?: string
         }
         Relationships: [
@@ -1614,6 +1897,7 @@ export type Database = {
           termination_date: string | null
           title: string | null
           updated_at: string
+          updated_by: string | null
           user_id: string | null
           zip: string | null
         }
@@ -1644,6 +1928,7 @@ export type Database = {
           termination_date?: string | null
           title?: string | null
           updated_at?: string
+          updated_by?: string | null
           user_id?: string | null
           zip?: string | null
         }
@@ -1674,6 +1959,7 @@ export type Database = {
           termination_date?: string | null
           title?: string | null
           updated_at?: string
+          updated_by?: string | null
           user_id?: string | null
           zip?: string | null
         }
@@ -1681,81 +1967,598 @@ export type Database = {
       }
       equipment: {
         Row: {
+          ai_detected: boolean
+          amperage: string | null
+          audit_id: string | null
           brand: string | null
+          category: string | null
           condition: string | null
+          confirmed_at: string | null
+          confirmed_by: string | null
           created_at: string
+          created_by: string | null
+          equipment_type: string | null
+          extraction_confidence: number | null
+          horsepower: string | null
           id: string
           install_date: string | null
-          property_id: string
+          last_verified_at: string | null
+          last_verified_audit_id: string | null
+          location_id: string
+          mfg_date: string | null
+          mfg_date_source: string | null
           model: string | null
           name: string
           notes: string | null
           photo_url: string | null
+          product_line: string | null
           serial_number: string | null
+          size: string | null
+          source_photo_id: string | null
+          specs: Json
+          speed_type: string | null
+          status: string
+          superseded_at: string | null
+          superseded_by_audit_id: string | null
           updated_at: string
+          updated_by: string | null
+          voltage: string | null
+          water_body_id: string | null
+          year: string | null
         }
         Insert: {
+          ai_detected?: boolean
+          amperage?: string | null
+          audit_id?: string | null
           brand?: string | null
+          category?: string | null
           condition?: string | null
+          confirmed_at?: string | null
+          confirmed_by?: string | null
           created_at?: string
+          created_by?: string | null
+          equipment_type?: string | null
+          extraction_confidence?: number | null
+          horsepower?: string | null
           id?: string
           install_date?: string | null
-          property_id: string
+          last_verified_at?: string | null
+          last_verified_audit_id?: string | null
+          location_id: string
+          mfg_date?: string | null
+          mfg_date_source?: string | null
           model?: string | null
           name: string
           notes?: string | null
           photo_url?: string | null
+          product_line?: string | null
           serial_number?: string | null
+          size?: string | null
+          source_photo_id?: string | null
+          specs?: Json
+          speed_type?: string | null
+          status?: string
+          superseded_at?: string | null
+          superseded_by_audit_id?: string | null
           updated_at?: string
+          updated_by?: string | null
+          voltage?: string | null
+          water_body_id?: string | null
+          year?: string | null
         }
         Update: {
+          ai_detected?: boolean
+          amperage?: string | null
+          audit_id?: string | null
           brand?: string | null
+          category?: string | null
           condition?: string | null
+          confirmed_at?: string | null
+          confirmed_by?: string | null
           created_at?: string
+          created_by?: string | null
+          equipment_type?: string | null
+          extraction_confidence?: number | null
+          horsepower?: string | null
           id?: string
           install_date?: string | null
-          property_id?: string
+          last_verified_at?: string | null
+          last_verified_audit_id?: string | null
+          location_id?: string
+          mfg_date?: string | null
+          mfg_date_source?: string | null
           model?: string | null
           name?: string
           notes?: string | null
           photo_url?: string | null
+          product_line?: string | null
           serial_number?: string | null
+          size?: string | null
+          source_photo_id?: string | null
+          specs?: Json
+          speed_type?: string | null
+          status?: string
+          superseded_at?: string | null
+          superseded_by_audit_id?: string | null
           updated_at?: string
+          updated_by?: string | null
+          voltage?: string | null
+          water_body_id?: string | null
+          year?: string | null
         }
         Relationships: [
           {
-            foreignKeyName: "equipment_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "equipment_audit_id_fkey"
+            columns: ["audit_id"]
+            isOneToOne: false
+            referencedRelation: "equipment_audits"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "equipment_last_verified_audit_id_fkey"
+            columns: ["last_verified_audit_id"]
+            isOneToOne: false
+            referencedRelation: "equipment_audits"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "equipment_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
           },
+          {
+            foreignKeyName: "equipment_superseded_by_audit_id_fkey"
+            columns: ["superseded_by_audit_id"]
+            isOneToOne: false
+            referencedRelation: "equipment_audits"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "equipment_water_body_id_fkey"
+            columns: ["water_body_id"]
+            isOneToOne: false
+            referencedRelation: "water_bodies"
+            referencedColumns: ["id"]
+          },
         ]
+      }
+      equipment_audit_fields: {
+        Row: {
+          audit_id: string
+          component: string
+          confidence: string
+          confirmed: boolean
+          confirmed_at: string | null
+          confirmed_by: string | null
+          corrected_value: string | null
+          created_at: string
+          created_by: string | null
+          field_key: string
+          id: string
+          score: number
+          source_photo_id: string | null
+          updated_at: string
+          updated_by: string | null
+          value: string | null
+        }
+        Insert: {
+          audit_id: string
+          component: string
+          confidence?: string
+          confirmed?: boolean
+          confirmed_at?: string | null
+          confirmed_by?: string | null
+          corrected_value?: string | null
+          created_at?: string
+          created_by?: string | null
+          field_key: string
+          id?: string
+          score?: number
+          source_photo_id?: string | null
+          updated_at?: string
+          updated_by?: string | null
+          value?: string | null
+        }
+        Update: {
+          audit_id?: string
+          component?: string
+          confidence?: string
+          confirmed?: boolean
+          confirmed_at?: string | null
+          confirmed_by?: string | null
+          corrected_value?: string | null
+          created_at?: string
+          created_by?: string | null
+          field_key?: string
+          id?: string
+          score?: number
+          source_photo_id?: string | null
+          updated_at?: string
+          updated_by?: string | null
+          value?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "equipment_audit_fields_audit_id_fkey"
+            columns: ["audit_id"]
+            isOneToOne: false
+            referencedRelation: "equipment_audits"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "equipment_audit_fields_source_photo_id_fkey"
+            columns: ["source_photo_id"]
+            isOneToOne: false
+            referencedRelation: "equipment_audit_photos"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      equipment_audit_photos: {
+        Row: {
+          audit_id: string
+          captured_lat: number | null
+          captured_lng: number | null
+          created_at: string
+          created_by: string | null
+          equipment_item_id: string | null
+          extracted_json: Json | null
+          extraction_raw: Json | null
+          extraction_status: string
+          id: string
+          location_photo_id: string | null
+          photo_path: string | null
+          shot_code: string
+          taken_at: string | null
+          updated_at: string
+          updated_by: string | null
+        }
+        Insert: {
+          audit_id: string
+          captured_lat?: number | null
+          captured_lng?: number | null
+          created_at?: string
+          created_by?: string | null
+          equipment_item_id?: string | null
+          extracted_json?: Json | null
+          extraction_raw?: Json | null
+          extraction_status?: string
+          id?: string
+          location_photo_id?: string | null
+          photo_path?: string | null
+          shot_code: string
+          taken_at?: string | null
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Update: {
+          audit_id?: string
+          captured_lat?: number | null
+          captured_lng?: number | null
+          created_at?: string
+          created_by?: string | null
+          equipment_item_id?: string | null
+          extracted_json?: Json | null
+          extraction_raw?: Json | null
+          extraction_status?: string
+          id?: string
+          location_photo_id?: string | null
+          photo_path?: string | null
+          shot_code?: string
+          taken_at?: string | null
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "equipment_audit_photos_audit_id_fkey"
+            columns: ["audit_id"]
+            isOneToOne: false
+            referencedRelation: "equipment_audits"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "equipment_audit_photos_equipment_item_id_fkey"
+            columns: ["equipment_item_id"]
+            isOneToOne: false
+            referencedRelation: "equipment"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "equipment_audit_photos_location_photo_id_fkey"
+            columns: ["location_photo_id"]
+            isOneToOne: false
+            referencedRelation: "location_photos"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      equipment_audits: {
+        Row: {
+          bottleneck: string | null
+          completed_at: string | null
+          created_at: string
+          created_by: string | null
+          deep_depth_ft: number | null
+          diameter_ft: number | null
+          filter_area_sqft: number | null
+          filter_capacity_gpm: number | null
+          filter_media: string | null
+          finalized_at: string | null
+          flags: Json
+          forecast: Json
+          heater_btu: number | null
+          id: string
+          length_ft: number | null
+          location_id: string
+          notes: string | null
+          pipe_ceiling_gpm: number | null
+          pipe_material: string
+          pool_profile_id: string | null
+          pool_shape: string | null
+          pump_flow_gpm: number | null
+          required_gpm_6hr: number | null
+          required_gpm_8hr: number | null
+          return_pipe_inches: number | null
+          shallow_depth_ft: number | null
+          sizing_results: Json
+          status: string
+          suction_pipe_inches: number | null
+          tech_id: string | null
+          turnover_hours: number
+          updated_at: string
+          updated_by: string | null
+          volume_gal: number | null
+          water_body_id: string | null
+          width_ft: number | null
+        }
+        Insert: {
+          bottleneck?: string | null
+          completed_at?: string | null
+          created_at?: string
+          created_by?: string | null
+          deep_depth_ft?: number | null
+          diameter_ft?: number | null
+          filter_area_sqft?: number | null
+          filter_capacity_gpm?: number | null
+          filter_media?: string | null
+          finalized_at?: string | null
+          flags?: Json
+          forecast?: Json
+          heater_btu?: number | null
+          id?: string
+          length_ft?: number | null
+          location_id: string
+          notes?: string | null
+          pipe_ceiling_gpm?: number | null
+          pipe_material?: string
+          pool_profile_id?: string | null
+          pool_shape?: string | null
+          pump_flow_gpm?: number | null
+          required_gpm_6hr?: number | null
+          required_gpm_8hr?: number | null
+          return_pipe_inches?: number | null
+          shallow_depth_ft?: number | null
+          sizing_results?: Json
+          status?: string
+          suction_pipe_inches?: number | null
+          tech_id?: string | null
+          turnover_hours?: number
+          updated_at?: string
+          updated_by?: string | null
+          volume_gal?: number | null
+          water_body_id?: string | null
+          width_ft?: number | null
+        }
+        Update: {
+          bottleneck?: string | null
+          completed_at?: string | null
+          created_at?: string
+          created_by?: string | null
+          deep_depth_ft?: number | null
+          diameter_ft?: number | null
+          filter_area_sqft?: number | null
+          filter_capacity_gpm?: number | null
+          filter_media?: string | null
+          finalized_at?: string | null
+          flags?: Json
+          forecast?: Json
+          heater_btu?: number | null
+          id?: string
+          length_ft?: number | null
+          location_id?: string
+          notes?: string | null
+          pipe_ceiling_gpm?: number | null
+          pipe_material?: string
+          pool_profile_id?: string | null
+          pool_shape?: string | null
+          pump_flow_gpm?: number | null
+          required_gpm_6hr?: number | null
+          required_gpm_8hr?: number | null
+          return_pipe_inches?: number | null
+          shallow_depth_ft?: number | null
+          sizing_results?: Json
+          status?: string
+          suction_pipe_inches?: number | null
+          tech_id?: string | null
+          turnover_hours?: number
+          updated_at?: string
+          updated_by?: string | null
+          volume_gal?: number | null
+          water_body_id?: string | null
+          width_ft?: number | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "equipment_audits_location_id_fkey"
+            columns: ["location_id"]
+            isOneToOne: false
+            referencedRelation: "locations"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "equipment_audits_pool_profile_id_fkey"
+            columns: ["pool_profile_id"]
+            isOneToOne: false
+            referencedRelation: "pool_profiles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "equipment_audits_water_body_id_fkey"
+            columns: ["water_body_id"]
+            isOneToOne: false
+            referencedRelation: "water_bodies"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      equipment_field_history: {
+        Row: {
+          audit_id: string | null
+          changed_at: string
+          changed_by: string | null
+          created_at: string
+          created_by: string | null
+          equipment_item_id: string
+          field_name: string
+          id: string
+          new_value: string | null
+          old_value: string | null
+          source_photo_id: string | null
+          updated_at: string
+          updated_by: string | null
+        }
+        Insert: {
+          audit_id?: string | null
+          changed_at?: string
+          changed_by?: string | null
+          created_at?: string
+          created_by?: string | null
+          equipment_item_id: string
+          field_name: string
+          id?: string
+          new_value?: string | null
+          old_value?: string | null
+          source_photo_id?: string | null
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Update: {
+          audit_id?: string | null
+          changed_at?: string
+          changed_by?: string | null
+          created_at?: string
+          created_by?: string | null
+          equipment_item_id?: string
+          field_name?: string
+          id?: string
+          new_value?: string | null
+          old_value?: string | null
+          source_photo_id?: string | null
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "equipment_field_history_audit_id_fkey"
+            columns: ["audit_id"]
+            isOneToOne: false
+            referencedRelation: "equipment_audits"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "equipment_field_history_equipment_item_id_fkey"
+            columns: ["equipment_item_id"]
+            isOneToOne: false
+            referencedRelation: "equipment"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "equipment_field_history_source_photo_id_fkey"
+            columns: ["source_photo_id"]
+            isOneToOne: false
+            referencedRelation: "equipment_audit_photos"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      equipment_serial_patterns: {
+        Row: {
+          active: boolean
+          brand: string
+          component: string | null
+          created_at: string
+          created_by: string | null
+          id: string
+          notes: string | null
+          pattern: string
+          priority: number
+          updated_at: string
+          updated_by: string | null
+          year_offset: number | null
+        }
+        Insert: {
+          active?: boolean
+          brand: string
+          component?: string | null
+          created_at?: string
+          created_by?: string | null
+          id?: string
+          notes?: string | null
+          pattern: string
+          priority?: number
+          updated_at?: string
+          updated_by?: string | null
+          year_offset?: number | null
+        }
+        Update: {
+          active?: boolean
+          brand?: string
+          component?: string | null
+          created_at?: string
+          created_by?: string | null
+          id?: string
+          notes?: string | null
+          pattern?: string
+          priority?: number
+          updated_at?: string
+          updated_by?: string | null
+          year_offset?: number | null
+        }
+        Relationships: []
       }
       expense_categories: {
         Row: {
           active: boolean
           created_at: string
+          created_by: string | null
           id: string
           name: string
           sort_order: number
           updated_at: string
+          updated_by: string | null
         }
         Insert: {
           active?: boolean
           created_at?: string
+          created_by?: string | null
           id?: string
           name: string
           sort_order?: number
           updated_at?: string
+          updated_by?: string | null
         }
         Update: {
           active?: boolean
           created_at?: string
+          created_by?: string | null
           id?: string
           name?: string
           sort_order?: number
           updated_at?: string
+          updated_by?: string | null
         }
         Relationships: []
       }
@@ -1764,52 +2567,59 @@ export type Database = {
           amount: number
           category: string | null
           created_at: string
+          created_by: string | null
           customer_id: string | null
           description: string | null
           entered_by: string | null
           expense_date: string
           id: string
           job_id: string | null
-          property_id: string | null
+          location_id: string | null
           notes: string | null
           receipt_url: string | null
           status: string
           title: string
           updated_at: string
+          updated_by: string | null
         }
         Insert: {
           amount?: number
-          category?: string | null
-          created_at?: string
-          customer_id?: string | null
-          description?: string | null
+            category?: string | null
+            created_at?: string
+            created_by?: string | null
+            customer_id?: string | null
+            description?: string | null
+            entered_by?: string | null
+            expense_date?: string
+            id?: string
+            job_id?: string | null
+            location_id?: string | null
+            notes?: string | null
+            receipt_url?: string | null
+            reimbursed_to?: string | null
+            status?: string
+            title: string
+            updated_at?: string
+            updated_by?: string | null
+          }
+          Update: {
+            amount?: number
+            category?: string | null
+            created_at?: string
+            created_by?: string | null
+            customer_id?: string | null
+            description?: string | null
           entered_by?: string | null
           expense_date?: string
           id?: string
           job_id?: string | null
-          property_id?: string | null
-          notes?: string | null
-          receipt_url?: string | null
-          status?: string
-          title: string
-          updated_at?: string
-        }
-        Update: {
-          amount?: number
-          category?: string | null
-          created_at?: string
-          customer_id?: string | null
-          description?: string | null
-          entered_by?: string | null
-          expense_date?: string
-          id?: string
-          job_id?: string | null
-          property_id?: string | null
+          location_id?: string | null
           notes?: string | null
           receipt_url?: string | null
           status?: string
           title?: string
           updated_at?: string
+          updated_by?: string | null
         }
         Relationships: [
           {
@@ -1827,8 +2637,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "expenses_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "expenses_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -1841,7 +2651,7 @@ export type Database = {
           created_at: string
           guide_id: string
           id: string
-          property_id: string
+          location_id: string
           media_type: string
           media_url: string
           uploaded_by: string | null
@@ -1851,7 +2661,7 @@ export type Database = {
           created_at?: string
           guide_id: string
           id?: string
-          property_id: string
+          location_id: string
           media_type?: string
           media_url: string
           uploaded_by?: string | null
@@ -1861,7 +2671,7 @@ export type Database = {
           created_at?: string
           guide_id?: string
           id?: string
-          property_id?: string
+          location_id?: string
           media_type?: string
           media_url?: string
           uploaded_by?: string | null
@@ -1875,8 +2685,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "guide_media_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "guide_media_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -2002,7 +2812,7 @@ export type Database = {
           created_at: string
           id: string
           last_synced_at: string | null
-          property_id: string | null
+          location_id: string | null
           provider: string
           refresh_token: string | null
           sync_appointments: boolean
@@ -2019,7 +2829,7 @@ export type Database = {
           created_at?: string
           id?: string
           last_synced_at?: string | null
-          property_id?: string | null
+          location_id?: string | null
           provider?: string
           refresh_token?: string | null
           sync_appointments?: boolean
@@ -2036,7 +2846,7 @@ export type Database = {
           created_at?: string
           id?: string
           last_synced_at?: string | null
-          property_id?: string | null
+          location_id?: string | null
           provider?: string
           refresh_token?: string | null
           sync_appointments?: boolean
@@ -2052,32 +2862,41 @@ export type Database = {
         Row: {
           amount: number
           created_at: string
+          created_by: string | null
           description: string
           id: string
           invoice_id: string
           quantity: number
           stripe_price_id: string | null
           unit_amount: number
+          updated_at: string
+          updated_by: string | null
         }
         Insert: {
           amount?: number
           created_at?: string
+          created_by?: string | null
           description: string
           id?: string
           invoice_id: string
           quantity?: number
           stripe_price_id?: string | null
           unit_amount?: number
+          updated_at?: string
+          updated_by?: string | null
         }
         Update: {
           amount?: number
           created_at?: string
+          created_by?: string | null
           description?: string
           id?: string
           invoice_id?: string
           quantity?: number
           stripe_price_id?: string | null
           unit_amount?: number
+          updated_at?: string
+          updated_by?: string | null
         }
         Relationships: [
           {
@@ -2094,19 +2913,19 @@ export type Database = {
           created_at: string
           id: string
           invoice_id: string
-          property_id: string
+          location_id: string
         }
         Insert: {
           created_at?: string
           id?: string
           invoice_id: string
-          property_id: string
+          location_id: string
         }
         Update: {
           created_at?: string
           id?: string
           invoice_id?: string
-          property_id?: string
+          location_id?: string
         }
         Relationships: []
       }
@@ -2122,21 +2941,25 @@ export type Database = {
           currency: string
           customer_id: string
           description: string | null
+          discount_amount: number
           due_date: string | null
           id: string
           invoice_number: number
           issued_at: string | null
           job_id: string | null
-          property_id: string | null
+          location_id: string | null
           notes: string | null
           paid_at: string | null
           partner_company_id: string | null
+          quote_id: string | null
           rev_share_type: string | null
           rev_share_value: number | null
           status: string
           stripe_customer_id: string | null
           stripe_invoice_id: string | null
+          tax_rate: number
           updated_at: string
+          updated_by: string | null
         }
         Insert: {
           accept_ach?: boolean
@@ -2149,21 +2972,25 @@ export type Database = {
           currency?: string
           customer_id: string
           description?: string | null
+          discount_amount?: number
           due_date?: string | null
           id?: string
           invoice_number?: number
           issued_at?: string | null
           job_id?: string | null
-          property_id?: string | null
+          location_id?: string | null
           notes?: string | null
           paid_at?: string | null
           partner_company_id?: string | null
+          quote_id?: string | null
           rev_share_type?: string | null
           rev_share_value?: number | null
           status?: string
           stripe_customer_id?: string | null
           stripe_invoice_id?: string | null
+          tax_rate?: number
           updated_at?: string
+          updated_by?: string | null
         }
         Update: {
           accept_ach?: boolean
@@ -2176,21 +3003,25 @@ export type Database = {
           currency?: string
           customer_id?: string
           description?: string | null
+          discount_amount?: number
           due_date?: string | null
           id?: string
           invoice_number?: number
           issued_at?: string | null
           job_id?: string | null
-          property_id?: string | null
+          location_id?: string | null
           notes?: string | null
           paid_at?: string | null
           partner_company_id?: string | null
+          quote_id?: string | null
           rev_share_type?: string | null
           rev_share_value?: number | null
           status?: string
           stripe_customer_id?: string | null
           stripe_invoice_id?: string | null
+          tax_rate?: number
           updated_at?: string
+          updated_by?: string | null
         }
         Relationships: [
           {
@@ -2208,8 +3039,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "invoices_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "invoices_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -2219,6 +3050,13 @@ export type Database = {
             columns: ["partner_company_id"]
             isOneToOne: false
             referencedRelation: "partner_companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "invoices_quote_id_fkey"
+            columns: ["quote_id"]
+            isOneToOne: false
+            referencedRelation: "quotes"
             referencedColumns: ["id"]
           },
         ]
@@ -2266,18 +3104,20 @@ export type Database = {
           id: string
           job_number: number
           job_type: Database["public"]["Enums"]["visit_type"]
-          property_id: string | null
+          location_id: string | null
           notes: string | null
           partner_company_id: string | null
           priority: Database["public"]["Enums"]["job_priority"]
           quote_id: string | null
           rev_share_type: string | null
           rev_share_value: number | null
+          route_order: number | null
           scheduled_date: string | null
           scheduled_time: string | null
           status: Database["public"]["Enums"]["job_status"]
           title: string
           updated_at: string
+          updated_by: string | null
         }
         Insert: {
           actual_cost?: number | null
@@ -2292,18 +3132,20 @@ export type Database = {
           id?: string
           job_number?: number
           job_type?: Database["public"]["Enums"]["visit_type"]
-          property_id?: string | null
+          location_id?: string | null
           notes?: string | null
           partner_company_id?: string | null
           priority?: Database["public"]["Enums"]["job_priority"]
           quote_id?: string | null
           rev_share_type?: string | null
           rev_share_value?: number | null
+          route_order?: number | null
           scheduled_date?: string | null
           scheduled_time?: string | null
           status?: Database["public"]["Enums"]["job_status"]
           title: string
           updated_at?: string
+          updated_by?: string | null
         }
         Update: {
           actual_cost?: number | null
@@ -2318,18 +3160,20 @@ export type Database = {
           id?: string
           job_number?: number
           job_type?: Database["public"]["Enums"]["visit_type"]
-          property_id?: string | null
+          location_id?: string | null
           notes?: string | null
           partner_company_id?: string | null
           priority?: Database["public"]["Enums"]["job_priority"]
           quote_id?: string | null
           rev_share_type?: string | null
           rev_share_value?: number | null
+          route_order?: number | null
           scheduled_date?: string | null
           scheduled_time?: string | null
           status?: Database["public"]["Enums"]["job_status"]
           title?: string
           updated_at?: string
+          updated_by?: string | null
         }
         Relationships: [
           {
@@ -2340,8 +3184,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "jobs_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "jobs_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -2382,49 +3226,79 @@ export type Database = {
           caption: string | null
           category: string | null
           compressed_at: string | null
+          content_hash: string | null
           created_at: string
+          created_by: string | null
+          deleted_at: string | null
+          deleted_by: string | null
+          equipment_scanned_at: string | null
           id: string
           job_id: string | null
           lat: number | null
           lng: number | null
-          property_id: string
+          location_id: string | null
           media_type: string
           photo_url: string
+          request_id: string | null
           taken_at: string | null
+          updated_at: string
+          updated_by: string | null
           uploaded_by: string | null
           visit_id: string | null
+          water_body_id: string | null
+          derivatives_ready: boolean
         }
         Insert: {
           caption?: string | null
           category?: string | null
           compressed_at?: string | null
+          content_hash?: string | null
           created_at?: string
+          created_by?: string | null
+          deleted_at?: string | null
+          deleted_by?: string | null
+          equipment_scanned_at?: string | null
           id?: string
           job_id?: string | null
           lat?: number | null
           lng?: number | null
-          property_id: string
+          location_id?: string | null
           media_type?: string
           photo_url: string
+          request_id?: string | null
           taken_at?: string | null
+          updated_at?: string
+          updated_by?: string | null
           uploaded_by?: string | null
           visit_id?: string | null
+          water_body_id?: string | null
+          derivatives_ready?: boolean
         }
         Update: {
           caption?: string | null
           category?: string | null
           compressed_at?: string | null
+          content_hash?: string | null
           created_at?: string
+          created_by?: string | null
+          deleted_at?: string | null
+          deleted_by?: string | null
+          equipment_scanned_at?: string | null
           id?: string
           job_id?: string | null
           lat?: number | null
           lng?: number | null
-          property_id?: string
+          location_id?: string | null
           media_type?: string
           photo_url?: string
+          request_id?: string | null
           taken_at?: string | null
+          updated_at?: string
+          updated_by?: string | null
           uploaded_by?: string | null
           visit_id?: string | null
+          water_body_id?: string | null
+          derivatives_ready?: boolean
         }
         Relationships: [
           {
@@ -2435,10 +3309,17 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "location_photos_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "location_photos_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "location_photos_request_id_fkey"
+            columns: ["request_id"]
+            isOneToOne: false
+            referencedRelation: "requests"
             referencedColumns: ["id"]
           },
           {
@@ -2446,6 +3327,51 @@ export type Database = {
             columns: ["visit_id"]
             isOneToOne: false
             referencedRelation: "visits"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "location_photos_water_body_id_fkey"
+            columns: ["water_body_id"]
+            isOneToOne: false
+            referencedRelation: "water_bodies"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      location_service_history: {
+        Row: {
+          actor_id: string | null
+          changed_at: string
+          field: string
+          id: string
+          location_id: string
+          new_value: string | null
+          previous_value: string | null
+        }
+        Insert: {
+          actor_id?: string | null
+          changed_at?: string
+          field: string
+          id?: string
+          location_id: string
+          new_value?: string | null
+          previous_value?: string | null
+        }
+        Update: {
+          actor_id?: string | null
+          changed_at?: string
+          field?: string
+          id?: string
+          location_id?: string
+          new_value?: string | null
+          previous_value?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "location_service_history_location_id_fkey"
+            columns: ["location_id"]
+            isOneToOne: false
+            referencedRelation: "locations"
             referencedColumns: ["id"]
           },
         ]
@@ -2458,8 +3384,9 @@ export type Database = {
           chemical_preferences: string | null
           city: string | null
           created_at: string
+          created_by: string | null
           customer_id: string
-          day_of_week: number
+          day_of_week: number | null
           gate_code: string | null
           has_screen_enclosure: boolean
           has_spa: boolean
@@ -2467,6 +3394,9 @@ export type Database = {
           id: string
           lat: number | null
           lng: number | null
+          monthly_activated_at: string | null
+          monthly_deactivated_at: string | null
+          monthly_override: boolean | null
           monthly_service_client: boolean
           name: string
           notes: string | null
@@ -2480,6 +3410,7 @@ export type Database = {
           service_notes: string | null
           state: string | null
           updated_at: string
+          updated_by: string | null
           visit_frequency: Database["public"]["Enums"]["visit_type"]
           zip: string | null
           zone: string | null
@@ -2491,8 +3422,9 @@ export type Database = {
           chemical_preferences?: string | null
           city?: string | null
           created_at?: string
+          created_by?: string | null
           customer_id: string
-          day_of_week?: number
+          day_of_week?: number | null
           gate_code?: string | null
           has_screen_enclosure?: boolean
           has_spa?: boolean
@@ -2500,6 +3432,9 @@ export type Database = {
           id?: string
           lat?: number | null
           lng?: number | null
+          monthly_activated_at?: string | null
+          monthly_deactivated_at?: string | null
+          monthly_override?: boolean | null
           monthly_service_client?: boolean
           name: string
           notes?: string | null
@@ -2513,6 +3448,7 @@ export type Database = {
           service_notes?: string | null
           state?: string | null
           updated_at?: string
+          updated_by?: string | null
           visit_frequency?: Database["public"]["Enums"]["visit_type"]
           zip?: string | null
           zone?: string | null
@@ -2524,8 +3460,9 @@ export type Database = {
           chemical_preferences?: string | null
           city?: string | null
           created_at?: string
+          created_by?: string | null
           customer_id?: string
-          day_of_week?: number
+          day_of_week?: number | null
           gate_code?: string | null
           has_screen_enclosure?: boolean
           has_spa?: boolean
@@ -2533,6 +3470,9 @@ export type Database = {
           id?: string
           lat?: number | null
           lng?: number | null
+          monthly_activated_at?: string | null
+          monthly_deactivated_at?: string | null
+          monthly_override?: boolean | null
           monthly_service_client?: boolean
           name?: string
           notes?: string | null
@@ -2546,6 +3486,7 @@ export type Database = {
           service_notes?: string | null
           state?: string | null
           updated_at?: string
+          updated_by?: string | null
           visit_frequency?: Database["public"]["Enums"]["visit_type"]
           zip?: string | null
           zone?: string | null
@@ -2653,36 +3594,42 @@ export type Database = {
           contact_email: string | null
           contact_phone: string | null
           created_at: string
+          created_by: string | null
           default_rev_share_type: string
           default_rev_share_value: number
           id: string
           name: string
           notes: string | null
           updated_at: string
+          updated_by: string | null
         }
         Insert: {
           active?: boolean
           contact_email?: string | null
           contact_phone?: string | null
           created_at?: string
+          created_by?: string | null
           default_rev_share_type?: string
           default_rev_share_value?: number
           id?: string
           name: string
           notes?: string | null
           updated_at?: string
+          updated_by?: string | null
         }
         Update: {
           active?: boolean
           contact_email?: string | null
           contact_phone?: string | null
           created_at?: string
+          created_by?: string | null
           default_rev_share_type?: string
           default_rev_share_value?: number
           id?: string
           name?: string
           notes?: string | null
           updated_at?: string
+          updated_by?: string | null
         }
         Relationships: []
       }
@@ -2889,7 +3836,7 @@ export type Database = {
           created_by: string
           id: string
           instructions: string | null
-          property_id: string
+          location_id: string
           pool_type_notes: string | null
           tech_notes: string | null
           unique_items: string | null
@@ -2902,7 +3849,7 @@ export type Database = {
           created_by: string
           id?: string
           instructions?: string | null
-          property_id: string
+          location_id: string
           pool_type_notes?: string | null
           tech_notes?: string | null
           unique_items?: string | null
@@ -2915,7 +3862,7 @@ export type Database = {
           created_by?: string
           id?: string
           instructions?: string | null
-          property_id?: string
+          location_id?: string
           pool_type_notes?: string | null
           tech_notes?: string | null
           unique_items?: string | null
@@ -2924,10 +3871,121 @@ export type Database = {
         }
         Relationships: [
           {
-            foreignKeyName: "pool_guides_property_id_fkey"
+            foreignKeyName: "pool_guides_location_id_fkey"
+            columns: ["location_id"]
+            isOneToOne: false
+            referencedRelation: "locations"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      pool_profiles: {
+        Row: {
+          computed_volume_gal: number | null
+          created_at: string
+          created_by: string | null
+          deck_type: string | null
+          deep_depth_ft: number | null
+          enclosure: string | null
+          finish_type: string | null
+          id: string
+          length_ft: number | null
+          main_drain_count: number | null
+          property_id: string
+          return_pipe_in: number | null
+          sanitizer: string | null
+          shallow_depth_ft: number | null
+          shape: string | null
+          skimmer_count: number | null
+          spa_depth_ft: number | null
+          spa_length_ft: number | null
+          spa_present: boolean
+          spa_volume_gal: number | null
+          spa_width_ft: number | null
+          suction_pipe_in: number | null
+          tree_cover: string | null
+          updated_at: string
+          updated_by: string | null
+          vgb_cover_legible: boolean | null
+          water_body_id: string | null
+          water_features: number
+          width_ft: number | null
+        }
+        Insert: {
+          computed_volume_gal?: number | null
+          created_at?: string
+          created_by?: string | null
+          deck_type?: string | null
+          deep_depth_ft?: number | null
+          enclosure?: string | null
+          finish_type?: string | null
+          id?: string
+          length_ft?: number | null
+          main_drain_count?: number | null
+          property_id: string
+          return_pipe_in?: number | null
+          sanitizer?: string | null
+          shallow_depth_ft?: number | null
+          shape?: string | null
+          skimmer_count?: number | null
+          spa_depth_ft?: number | null
+          spa_length_ft?: number | null
+          spa_present?: boolean
+          spa_volume_gal?: number | null
+          spa_width_ft?: number | null
+          suction_pipe_in?: number | null
+          tree_cover?: string | null
+          updated_at?: string
+          updated_by?: string | null
+          vgb_cover_legible?: boolean | null
+          water_body_id?: string | null
+          water_features?: number
+          width_ft?: number | null
+        }
+        Update: {
+          computed_volume_gal?: number | null
+          created_at?: string
+          created_by?: string | null
+          deck_type?: string | null
+          deep_depth_ft?: number | null
+          enclosure?: string | null
+          finish_type?: string | null
+          id?: string
+          length_ft?: number | null
+          main_drain_count?: number | null
+          property_id?: string
+          return_pipe_in?: number | null
+          sanitizer?: string | null
+          shallow_depth_ft?: number | null
+          shape?: string | null
+          skimmer_count?: number | null
+          spa_depth_ft?: number | null
+          spa_length_ft?: number | null
+          spa_present?: boolean
+          spa_volume_gal?: number | null
+          spa_width_ft?: number | null
+          suction_pipe_in?: number | null
+          tree_cover?: string | null
+          updated_at?: string
+          updated_by?: string | null
+          vgb_cover_legible?: boolean | null
+          water_body_id?: string | null
+          water_features?: number
+          width_ft?: number | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "pool_profiles_property_id_fkey"
             columns: ["property_id"]
             isOneToOne: false
             referencedRelation: "locations"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "pool_profiles_water_body_id_fkey"
+            columns: ["water_body_id"]
+            isOneToOne: false
+            referencedRelation: "water_bodies"
             referencedColumns: ["id"]
           },
         ]
@@ -2935,30 +3993,39 @@ export type Database = {
       products_services: {
         Row: {
           created_at: string
+          created_by: string | null
           description: string | null
           id: string
           name: string
           type: string
           unit_cost: number | null
+          unit_price: number
           updated_at: string
+          updated_by: string | null
         }
         Insert: {
           created_at?: string
+          created_by?: string | null
           description?: string | null
           id?: string
           name: string
           type?: string
           unit_cost?: number | null
+          unit_price?: number
           updated_at?: string
+          updated_by?: string | null
         }
         Update: {
           created_at?: string
+          created_by?: string | null
           description?: string | null
           id?: string
           name?: string
           type?: string
           unit_cost?: number | null
+          unit_price?: number
           updated_at?: string
+          updated_by?: string | null
         }
         Relationships: []
       }
@@ -3035,6 +4102,7 @@ export type Database = {
         Row: {
           amount: number
           created_at: string
+          created_by: string | null
           description: string
           id: string
           image_url: string | null
@@ -3042,10 +4110,13 @@ export type Database = {
           quote_id: string
           sort_order: number
           unit_amount: number
+          updated_at: string
+          updated_by: string | null
         }
         Insert: {
           amount?: number
           created_at?: string
+          created_by?: string | null
           description: string
           id?: string
           image_url?: string | null
@@ -3053,10 +4124,13 @@ export type Database = {
           quote_id: string
           sort_order?: number
           unit_amount?: number
+          updated_at?: string
+          updated_by?: string | null
         }
         Update: {
           amount?: number
           created_at?: string
+          created_by?: string | null
           description?: string
           id?: string
           image_url?: string | null
@@ -3064,6 +4138,8 @@ export type Database = {
           quote_id?: string
           sort_order?: number
           unit_amount?: number
+          updated_at?: string
+          updated_by?: string | null
         }
         Relationships: [
           {
@@ -3090,7 +4166,7 @@ export type Database = {
           discount_amount: number
           id: string
           internal_notes: string | null
-          property_id: string | null
+          location_id: string | null
           notes: string | null
           partner_company_id: string | null
           quote_number: number
@@ -3102,6 +4178,7 @@ export type Database = {
           subject: string | null
           tax_rate: number
           updated_at: string
+          updated_by: string | null
           valid_until: string | null
         }
         Insert: {
@@ -3118,7 +4195,7 @@ export type Database = {
           discount_amount?: number
           id?: string
           internal_notes?: string | null
-          property_id?: string | null
+          location_id?: string | null
           notes?: string | null
           partner_company_id?: string | null
           quote_number?: number
@@ -3130,6 +4207,7 @@ export type Database = {
           subject?: string | null
           tax_rate?: number
           updated_at?: string
+          updated_by?: string | null
           valid_until?: string | null
         }
         Update: {
@@ -3146,7 +4224,7 @@ export type Database = {
           discount_amount?: number
           id?: string
           internal_notes?: string | null
-          property_id?: string | null
+          location_id?: string | null
           notes?: string | null
           partner_company_id?: string | null
           quote_number?: number
@@ -3158,6 +4236,7 @@ export type Database = {
           subject?: string | null
           tax_rate?: number
           updated_at?: string
+          updated_by?: string | null
           valid_until?: string | null
         }
         Relationships: [
@@ -3169,8 +4248,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "quotes_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "quotes_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -3190,32 +4269,35 @@ export type Database = {
           created_by: string | null
           description: string | null
           id: string
-          property_id: string
+          location_id: string
           title: string
           updated_at: string
+          updated_by: string | null
         }
         Insert: {
           created_at?: string
           created_by?: string | null
           description?: string | null
           id?: string
-          property_id: string
+          location_id: string
           title?: string
           updated_at?: string
+          updated_by?: string | null
         }
         Update: {
           created_at?: string
           created_by?: string | null
           description?: string | null
           id?: string
-          property_id?: string
+          location_id?: string
           title?: string
           updated_at?: string
+          updated_by?: string | null
         }
         Relationships: [
           {
-            foreignKeyName: "recommended_upgrades_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "recommended_upgrades_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -3232,7 +4314,7 @@ export type Database = {
           description: string
           id: string
           last_generated_at: string | null
-          property_id: string | null
+          location_id: string | null
           updated_at: string
         }
         Insert: {
@@ -3244,7 +4326,7 @@ export type Database = {
           description?: string
           id?: string
           last_generated_at?: string | null
-          property_id?: string | null
+          location_id?: string | null
           updated_at?: string
         }
         Update: {
@@ -3256,7 +4338,7 @@ export type Database = {
           description?: string
           id?: string
           last_generated_at?: string | null
-          property_id?: string | null
+          location_id?: string | null
           updated_at?: string
         }
         Relationships: [
@@ -3268,10 +4350,111 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "recurring_invoice_configs_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "recurring_invoice_configs_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      replacement_forecast: {
+        Row: {
+          audit_id: string | null
+          confidence: string | null
+          created_at: string
+          created_by: string | null
+          eol_date: string | null
+          equipment_item_id: string
+          est_cost_cents: number | null
+          id: string
+          quote_status: string
+          reason: string | null
+          updated_at: string
+          updated_by: string | null
+        }
+        Insert: {
+          audit_id?: string | null
+          confidence?: string | null
+          created_at?: string
+          created_by?: string | null
+          eol_date?: string | null
+          equipment_item_id: string
+          est_cost_cents?: number | null
+          id?: string
+          quote_status?: string
+          reason?: string | null
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Update: {
+          audit_id?: string | null
+          confidence?: string | null
+          created_at?: string
+          created_by?: string | null
+          eol_date?: string | null
+          equipment_item_id?: string
+          est_cost_cents?: number | null
+          id?: string
+          quote_status?: string
+          reason?: string | null
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "replacement_forecast_audit_id_fkey"
+            columns: ["audit_id"]
+            isOneToOne: false
+            referencedRelation: "equipment_audits"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "replacement_forecast_equipment_item_id_fkey"
+            columns: ["equipment_item_id"]
+            isOneToOne: false
+            referencedRelation: "equipment"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      request_comments: {
+        Row: {
+          body: string
+          created_at: string
+          created_by: string | null
+          id: string
+          request_id: string
+          updated_at: string
+          updated_by: string | null
+          user_id: string
+        }
+        Insert: {
+          body: string
+          created_at?: string
+          created_by?: string | null
+          id?: string
+          request_id: string
+          updated_at?: string
+          updated_by?: string | null
+          user_id?: string
+        }
+        Update: {
+          body?: string
+          created_at?: string
+          created_by?: string | null
+          id?: string
+          request_id?: string
+          updated_at?: string
+          updated_by?: string | null
+          user_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "request_comments_request_id_fkey"
+            columns: ["request_id"]
+            isOneToOne: false
+            referencedRelation: "requests"
             referencedColumns: ["id"]
           },
         ]
@@ -3284,15 +4467,18 @@ export type Database = {
           customer_id: string
           description: string | null
           id: string
-          property_id: string | null
+          location_id: string | null
           location_override: Json | null
+          notes: string | null
           request_type: string | null
           requested_date: string
+          route_order: number | null
           scheduled_date: string | null
           scheduled_time: string | null
           status: Database["public"]["Enums"]["request_status"]
           title: string
           updated_at: string
+          updated_by: string | null
         }
         Insert: {
           assigned_to?: string | null
@@ -3301,15 +4487,18 @@ export type Database = {
           customer_id: string
           description?: string | null
           id?: string
-          property_id?: string | null
+          location_id?: string | null
           location_override?: Json | null
+          notes?: string | null
           request_type?: string | null
           requested_date?: string
+          route_order?: number | null
           scheduled_date?: string | null
           scheduled_time?: string | null
           status?: Database["public"]["Enums"]["request_status"]
           title?: string
           updated_at?: string
+          updated_by?: string | null
         }
         Update: {
           assigned_to?: string | null
@@ -3318,15 +4507,18 @@ export type Database = {
           customer_id?: string
           description?: string | null
           id?: string
-          property_id?: string | null
+          location_id?: string | null
           location_override?: Json | null
+          notes?: string | null
           request_type?: string | null
           requested_date?: string
+          route_order?: number | null
           scheduled_date?: string | null
           scheduled_time?: string | null
           status?: Database["public"]["Enums"]["request_status"]
           title?: string
           updated_at?: string
+          updated_by?: string | null
         }
         Relationships: [
           {
@@ -3337,8 +4529,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "requests_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "requests_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -3348,52 +4540,316 @@ export type Database = {
       route_assignments: {
         Row: {
           active: boolean
-          agent_id: string
+          agent_id: string | null
           anchor_date: string | null
           created_at: string
+          created_by: string | null
           day_of_week: number
           end_date: string | null
           id: string
-          property_id: string
+          location_id: string
           route_order: number
           updated_at: string
+          updated_by: string | null
           visit_frequency: Database["public"]["Enums"]["visit_type"]
         }
         Insert: {
           active?: boolean
-          agent_id: string
+          agent_id?: string | null
           anchor_date?: string | null
           created_at?: string
+          created_by?: string | null
           day_of_week: number
           end_date?: string | null
           id?: string
-          property_id: string
+          location_id: string
           route_order?: number
           updated_at?: string
+          updated_by?: string | null
           visit_frequency?: Database["public"]["Enums"]["visit_type"]
         }
         Update: {
           active?: boolean
-          agent_id?: string
+          agent_id?: string | null
           anchor_date?: string | null
           created_at?: string
+          created_by?: string | null
           day_of_week?: number
           end_date?: string | null
           id?: string
-          property_id?: string
+          location_id?: string
           route_order?: number
           updated_at?: string
+          updated_by?: string | null
           visit_frequency?: Database["public"]["Enums"]["visit_type"]
         }
         Relationships: [
           {
-            foreignKeyName: "route_assignments_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "route_assignments_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
           },
         ]
+      }
+      route_change_log: {
+        Row: {
+          action: string
+          actor_id: string | null
+          agent_id: string | null
+          assignment_id: string | null
+          changed_at: string
+          day_of_week: number | null
+          details: Json
+          id: string
+          location_id: string | null
+          location_label: string | null
+          previous_agent_id: string | null
+          previous_day_of_week: number | null
+          previous_route_order: number | null
+          route_order: number | null
+          source: string
+        }
+        Insert: {
+          action: string
+          actor_id?: string | null
+          agent_id?: string | null
+          assignment_id?: string | null
+          changed_at?: string
+          day_of_week?: number | null
+          details?: Json
+          id?: string
+          location_id?: string | null
+          location_label?: string | null
+          previous_agent_id?: string | null
+          previous_day_of_week?: number | null
+          previous_route_order?: number | null
+          route_order?: number | null
+          source?: string
+        }
+        Update: {
+          action?: string
+          actor_id?: string | null
+          agent_id?: string | null
+          assignment_id?: string | null
+          changed_at?: string
+          day_of_week?: number | null
+          details?: Json
+          id?: string
+          location_id?: string | null
+          location_label?: string | null
+          previous_agent_id?: string | null
+          previous_day_of_week?: number | null
+          previous_route_order?: number | null
+          route_order?: number | null
+          source?: string
+        }
+        Relationships: []
+      }
+      route_drop_alerts: {
+        Row: {
+          acknowledged: boolean
+          acknowledged_at: string | null
+          acknowledged_by: string | null
+          agent_id: string
+          baseline_date: string
+          created_at: string
+          created_by: string | null
+          current_count: number
+          day_of_week: number
+          drop_pct: number
+          id: string
+          previous_count: number
+          severity: string
+          stops_lost: number
+          updated_at: string
+          updated_by: string | null
+        }
+        Insert: {
+          acknowledged?: boolean
+          acknowledged_at?: string | null
+          acknowledged_by?: string | null
+          agent_id: string
+          baseline_date: string
+          created_at?: string
+          created_by?: string | null
+          current_count: number
+          day_of_week: number
+          drop_pct: number
+          id?: string
+          previous_count: number
+          severity: string
+          stops_lost: number
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Update: {
+          acknowledged?: boolean
+          acknowledged_at?: string | null
+          acknowledged_by?: string | null
+          agent_id?: string
+          baseline_date?: string
+          created_at?: string
+          created_by?: string | null
+          current_count?: number
+          day_of_week?: number
+          drop_pct?: number
+          id?: string
+          previous_count?: number
+          severity?: string
+          stops_lost?: number
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Relationships: []
+      }
+      route_edit_locks: {
+        Row: {
+          agent_id: string
+          day_of_week: number
+          locked_at: string
+          locked_by: string | null
+        }
+        Insert: {
+          agent_id: string
+          day_of_week: number
+          locked_at?: string
+          locked_by?: string | null
+        }
+        Update: {
+          agent_id?: string
+          day_of_week?: number
+          locked_at?: string
+          locked_by?: string | null
+        }
+        Relationships: []
+      }
+      route_stop_snapshots: {
+        Row: {
+          agent_id: string
+          created_at: string
+          day_of_week: number
+          id: string
+          snapshot_date: string
+          stop_count: number
+        }
+        Insert: {
+          agent_id: string
+          created_at?: string
+          day_of_week: number
+          id?: string
+          snapshot_date?: string
+          stop_count?: number
+        }
+        Update: {
+          agent_id?: string
+          created_at?: string
+          day_of_week?: number
+          id?: string
+          snapshot_date?: string
+          stop_count?: number
+        }
+        Relationships: []
+      }
+      short_links: {
+        Row: {
+          created_at: string
+          created_by: string | null
+          id: string
+          metadata: Json | null
+          target_url: string
+          token: string
+          updated_at: string
+          updated_by: string | null
+        }
+        Insert: {
+          created_at?: string
+          created_by?: string | null
+          id?: string
+          metadata?: Json | null
+          target_url: string
+          token: string
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Update: {
+          created_at?: string
+          created_by?: string | null
+          id?: string
+          metadata?: Json | null
+          target_url?: string
+          token?: string
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Relationships: []
+      }
+      spec_catalog: {
+        Row: {
+          brand: string
+          canonical_specs: Json
+          category: string
+          created_at: string
+          created_by: string | null
+          date_decoder_map: Json | null
+          date_decoder_regex: string | null
+          expected_life_months: number | null
+          expected_life_months_sefl: number | null
+          id: string
+          model_pattern: string
+          updated_at: string
+          updated_by: string | null
+        }
+        Insert: {
+          brand: string
+          canonical_specs?: Json
+          category: string
+          created_at?: string
+          created_by?: string | null
+          date_decoder_map?: Json | null
+          date_decoder_regex?: string | null
+          expected_life_months?: number | null
+          expected_life_months_sefl?: number | null
+          id?: string
+          model_pattern: string
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Update: {
+          brand?: string
+          canonical_specs?: Json
+          category?: string
+          created_at?: string
+          created_by?: string | null
+          date_decoder_map?: Json | null
+          date_decoder_regex?: string | null
+          expected_life_months?: number | null
+          expected_life_months_sefl?: number | null
+          id?: string
+          model_pattern?: string
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Relationships: []
+      }
+      stripe_webhook_events: {
+        Row: {
+          event_id: string
+          event_type: string
+          processed_at: string
+        }
+        Insert: {
+          event_id: string
+          event_type: string
+          processed_at?: string
+        }
+        Update: {
+          event_id?: string
+          event_type?: string
+          processed_at?: string
+        }
+        Relationships: []
       }
       suppressed_emails: {
         Row: {
@@ -3467,12 +4923,13 @@ export type Database = {
           due_date: string | null
           id: string
           instructions: string | null
-          property_id: string | null
+          location_id: string | null
           priority: string
           reminder_date: string | null
           status: string
           subject: string
           updated_at: string
+          updated_by: string | null
         }
         Insert: {
           assigned_to?: string | null
@@ -3483,12 +4940,13 @@ export type Database = {
           due_date?: string | null
           id?: string
           instructions?: string | null
-          property_id?: string | null
+          location_id?: string | null
           priority?: string
           reminder_date?: string | null
           status?: string
           subject: string
           updated_at?: string
+          updated_by?: string | null
         }
         Update: {
           assigned_to?: string | null
@@ -3499,12 +4957,13 @@ export type Database = {
           due_date?: string | null
           id?: string
           instructions?: string | null
-          property_id?: string | null
+          location_id?: string | null
           priority?: string
           reminder_date?: string | null
           status?: string
           subject?: string
           updated_at?: string
+          updated_by?: string | null
         }
         Relationships: [
           {
@@ -3515,8 +4974,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "tasks_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "tasks_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -3917,7 +5376,7 @@ export type Database = {
           error: string | null
           flags: Json | null
           id: string
-          property_id: string | null
+          location_id: string | null
           model: string | null
           overall_score: number | null
           photo_count: number
@@ -3941,7 +5400,7 @@ export type Database = {
           error?: string | null
           flags?: Json | null
           id?: string
-          property_id?: string | null
+          location_id?: string | null
           model?: string | null
           overall_score?: number | null
           photo_count?: number
@@ -3965,7 +5424,7 @@ export type Database = {
           error?: string | null
           flags?: Json | null
           id?: string
-          property_id?: string | null
+          location_id?: string | null
           model?: string | null
           overall_score?: number | null
           photo_count?: number
@@ -3981,8 +5440,8 @@ export type Database = {
         }
         Relationships: [
           {
-            foreignKeyName: "visit_qa_results_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "visit_qa_results_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -4030,57 +5489,87 @@ export type Database = {
           agent_id: string | null
           completed_at: string | null
           created_at: string
+          created_by: string | null
+          gps_checked_at: string | null
+          gps_distance_meters: number | null
+          gps_lat: number | null
+          gps_lng: number | null
           gps_verified: boolean | null
           id: string
           job_id: string | null
-          property_id: string
+          location_id: string
+          missed_reason: string | null
+          navigated_at: string | null
+          no_photo_confirmed: boolean
           notes: string | null
           photo_url: string | null
           route_assignment_id: string | null
           route_order: number | null
           scheduled_date: string
           scheduled_time: string | null
+          skip_reason: string | null
           started_at: string | null
           status: Database["public"]["Enums"]["visit_status"]
           updated_at: string
+          updated_by: string | null
           visit_type: Database["public"]["Enums"]["visit_type"]
         }
         Insert: {
           agent_id?: string | null
           completed_at?: string | null
           created_at?: string
+          created_by?: string | null
+          gps_checked_at?: string | null
+          gps_distance_meters?: number | null
+          gps_lat?: number | null
+          gps_lng?: number | null
           gps_verified?: boolean | null
           id?: string
           job_id?: string | null
-          property_id: string
+          location_id: string
+          missed_reason?: string | null
+          navigated_at?: string | null
+          no_photo_confirmed?: boolean
           notes?: string | null
           photo_url?: string | null
           route_assignment_id?: string | null
           route_order?: number | null
           scheduled_date: string
           scheduled_time?: string | null
+          skip_reason?: string | null
           started_at?: string | null
           status?: Database["public"]["Enums"]["visit_status"]
           updated_at?: string
+          updated_by?: string | null
           visit_type?: Database["public"]["Enums"]["visit_type"]
         }
         Update: {
           agent_id?: string | null
           completed_at?: string | null
           created_at?: string
+          created_by?: string | null
+          gps_checked_at?: string | null
+          gps_distance_meters?: number | null
+          gps_lat?: number | null
+          gps_lng?: number | null
           gps_verified?: boolean | null
           id?: string
           job_id?: string | null
-          property_id?: string
+          location_id?: string
+          missed_reason?: string | null
+          navigated_at?: string | null
+          no_photo_confirmed?: boolean
           notes?: string | null
           photo_url?: string | null
           route_assignment_id?: string | null
           route_order?: number | null
           scheduled_date?: string
           scheduled_time?: string | null
+          skip_reason?: string | null
           started_at?: string | null
           status?: Database["public"]["Enums"]["visit_status"]
           updated_at?: string
+          updated_by?: string | null
           visit_type?: Database["public"]["Enums"]["visit_type"]
         }
         Relationships: [
@@ -4092,8 +5581,8 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "visits_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "visits_location_id_fkey"
+            columns: ["location_id"]
             isOneToOne: false
             referencedRelation: "locations"
             referencedColumns: ["id"]
@@ -4107,13 +5596,101 @@ export type Database = {
           },
         ]
       }
+      water_bodies: {
+        Row: {
+          created_at: string
+          created_by: string | null
+          id: string
+          location_id: string
+          name: string
+          notes: string | null
+          pool_size: string | null
+          pool_surface: string | null
+          pool_type: string | null
+          sort_order: number
+          updated_at: string
+          updated_by: string | null
+        }
+        Insert: {
+          created_at?: string
+          created_by?: string | null
+          id?: string
+          location_id: string
+          name: string
+          notes?: string | null
+          pool_size?: string | null
+          pool_surface?: string | null
+          pool_type?: string | null
+          sort_order?: number
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Update: {
+          created_at?: string
+          created_by?: string | null
+          id?: string
+          location_id?: string
+          name?: string
+          notes?: string | null
+          pool_size?: string | null
+          pool_surface?: string | null
+          pool_type?: string | null
+          sort_order?: number
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "water_bodies_location_id_fkey"
+            columns: ["location_id"]
+            isOneToOne: false
+            referencedRelation: "locations"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
     }
     Views: {
-      [_ in never]: never
+      v_route_map_stops: {
+        Row: {
+          agent_id: string | null
+          customer_name: string | null
+          description: string | null
+          id: string | null
+          kind: string | null
+          location_address: string | null
+          location_city: string | null
+          location_id: string | null
+          location_lat: number | null
+          location_lng: number | null
+          location_name: string | null
+          location_state: string | null
+          location_zip: string | null
+          route_order: number | null
+          scheduled_date: string | null
+          scheduled_time: string | null
+          status: string | null
+        }
+        Relationships: []
+      }
     }
     Functions: {
+      acquire_route_edit_lock: {
+        Args: { _agent: string; _day: number; _user: string }
+        Returns: boolean
+      }
+      assign_route_day_tech: {
+        Args: { _day: number; _new_agent: string }
+        Returns: number
+      }
+      can_access_customer: { Args: { _customer_id: string }; Returns: boolean }
       can_access_location: { Args: { _loc_id: string }; Returns: boolean }
       can_edit_training: { Args: { _user_id: string }; Returns: boolean }
+      check_route_stop_drops: { Args: never; Returns: number }
+      clear_route_stops: {
+        Args: { _agent: string; _day: number; _ids: string[] }
+        Returns: number
+      }
       delete_email: {
         Args: { message_id: number; queue_name: string }
         Returns: boolean
@@ -4122,6 +5699,24 @@ export type Database = {
       enqueue_email: {
         Args: { payload: Json; queue_name: string }
         Returns: number
+      }
+      get_assignable_staff: {
+        Args: never
+        Returns: {
+          agent_type: Database["public"]["Enums"]["agent_type"]
+          full_name: string
+          user_id: string
+        }[]
+      }
+      get_lead_comm_stats: {
+        Args: never
+        Returns: {
+          customer_id: string
+          last_outbound_at: string
+          outbound_calls: number
+          outbound_texts: number
+          outbound_total: number
+        }[]
       }
       get_lead_last_contact: {
         Args: never
@@ -4148,6 +5743,10 @@ export type Database = {
       }
       get_user_partner_company: { Args: { _user_id: string }; Returns: string }
       has_hr_access: { Args: { _user_id: string }; Returns: boolean }
+      has_permission: {
+        Args: { _key: string; _user_id: string }
+        Returns: boolean
+      }
       has_role: {
         Args: {
           _role: Database["public"]["Enums"]["app_role"]
@@ -4163,6 +5762,17 @@ export type Database = {
         Args: { dup_id: string; keeper_id: string }
         Returns: Json
       }
+      move_route_day: {
+        Args: {
+          _agent: string
+          _dry_run?: boolean
+          _from_date: string
+          _from_day: number
+          _mode?: string
+          _to_day: number
+        }
+        Returns: Json
+      }
       move_to_dlq: {
         Args: {
           dlq_name: string
@@ -4173,6 +5783,20 @@ export type Database = {
         Returns: number
       }
       norm_phone: { Args: { p: string }; Returns: string }
+      pool_profile_volume_gal: {
+        Args: {
+          _deep: number
+          _length: number
+          _shallow: number
+          _shape: string
+          _width: number
+        }
+        Returns: number
+      }
+      promote_completed_stop: {
+        Args: { _agent: string; _date: string; _id: string; _kind: string }
+        Returns: undefined
+      }
       read_email_batch: {
         Args: { batch_size: number; queue_name: string; vt: number }
         Returns: {
@@ -4181,9 +5805,99 @@ export type Database = {
           read_ct: number
         }[]
       }
+      reassign_route_stops: {
+        Args: {
+          _agent: string
+          _day: number
+          _ids: string[]
+          _new_agent: string
+        }
+        Returns: number
+      }
+      rebuild_route_day: {
+        Args: {
+          _agent: string
+          _day: number
+          _dry_run?: boolean
+          _end: string
+          _start: string
+        }
+        Returns: Json
+      }
+      refresh_customer_comm_counters: {
+        Args: { _customer_id: string }
+        Returns: undefined
+      }
+      release_route_edit_lock: {
+        Args: { _agent: string; _day: number }
+        Returns: undefined
+      }
+      remove_location_from_route: {
+        Args: { _location_id: string }
+        Returns: number
+      }
+      reorder_route_stops: {
+        Args: {
+          _agent: string
+          _boundary?: string
+          _day: number
+          _ids: string[]
+        }
+        Returns: undefined
+      }
+      route_sync_issues: {
+        Args: never
+        Returns: {
+          assignment_agent_id: string
+          assignment_agent_name: string
+          assignment_day: number
+          assignment_id: string
+          customer_name: string
+          location_active: boolean
+          location_id: string
+          location_name: string
+          next_visit_date: string
+          reason: string
+          visit_agent_id: string
+          visit_agent_name: string
+          visit_count: number
+          visit_days: number[]
+        }[]
+      }
+      run_route_trigger_regression_tests: { Args: never; Returns: Json }
+      spa_volume_gal: {
+        Args: {
+          _depth: number
+          _length: number
+          _present: boolean
+          _width: number
+        }
+        Returns: number
+      }
       submit_quiz_attempt: {
         Args: { _answers: Json; _quiz_id: string }
         Returns: Json
+      }
+      swap_route_day_techs: {
+        Args: {
+          _agent_a: string
+          _agent_b: string
+          _day_a: number
+          _day_b: number
+        }
+        Returns: Json
+      }
+      sync_assignment_from_visits: {
+        Args: { _agent_id: string; _day: number; _location_id: string }
+        Returns: string
+      }
+      sync_visits_from_assignment: {
+        Args: { _location_id: string }
+        Returns: number
+      }
+      unassign_route_day: {
+        Args: { _agent: string; _day: number }
+        Returns: number
       }
     }
     Enums: {
@@ -4202,7 +5916,7 @@ export type Database = {
         | "training_editor"
         | "office"
         | "reporter"
-      custom_field_entity: "location" | "customer" | "visit"
+      custom_field_entity: "location" | "customer" | "visit" | "request"
       custom_field_type:
         | "text"
         | "long_text"
@@ -4383,7 +6097,7 @@ export const Constants = {
         "office",
         "reporter",
       ],
-      custom_field_entity: ["location", "customer", "visit"],
+      custom_field_entity: ["location", "customer", "visit", "request"],
       custom_field_type: [
         "text",
         "long_text",

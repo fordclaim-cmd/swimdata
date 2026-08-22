@@ -24,6 +24,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { toast } from "sonner";
+import { parseDateOnly } from "@/lib/date-only";
 import {
   Loader2,
   Mail,
@@ -39,7 +40,7 @@ import {
 interface DraftRow {
   id: string;
   visit_id: string;
-  property_id: string;
+  location_id: string;
   customer_id: string | null;
   recipient_email: string;
   created_at: string;
@@ -61,13 +62,15 @@ export default function DraftReportsTab() {
   const [recipient, setRecipient] = useState("");
   const [sending, setSending] = useState(false);
   const [confirmDiscardId, setConfirmDiscardId] = useState<string | null>(null);
+  const [preview, setPreview] = useState<any | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
 
   const load = async () => {
     setLoading(true);
     const { data, error } = await supabase
       .from("customer_report_sends")
       .select(
-        "id, visit_id, property_id, customer_id, recipient_email, created_at, locations(name, address), customers(name, business_name, email), visits(scheduled_date, completed_at, notes)"
+        "id, visit_id, location_id, customer_id, recipient_email, created_at, locations(name, address), customers(name, business_name, email), visits(scheduled_date, completed_at, notes)"
       )
       .eq("is_draft", true)
       .order("created_at", { ascending: false });
@@ -80,7 +83,7 @@ export default function DraftReportsTab() {
       (data || []).map((r: any) => ({
         id: r.id,
         visit_id: r.visit_id,
-        property_id: r.property_id,
+        location_id: r.location_id,
         customer_id: r.customer_id,
         recipient_email: r.recipient_email,
         created_at: r.created_at,
@@ -113,13 +116,26 @@ export default function DraftReportsTab() {
     });
   }, [drafts, search]);
 
-  const openDraft = (d: DraftRow) => {
+  const openDraft = async (d: DraftRow) => {
     setActive(d);
     setRecipient(
       d.recipient_email && d.recipient_email !== "unknown@pending.local"
         ? d.recipient_email
         : d.customer_email || ""
     );
+    setPreview(null);
+    setPreviewLoading(true);
+    const { data, error } = await supabase.functions.invoke("send-visit-report", {
+      body: { visit_id: d.visit_id, preview: true },
+    });
+    setPreviewLoading(false);
+    if (error || (data as any)?.error) {
+      toast.error("Could not build preview", {
+        description: (data as any)?.error || error?.message,
+      });
+      return;
+    }
+    setPreview((data as any)?.preview ?? null);
   };
 
   const approveAndSend = async () => {
@@ -232,7 +248,7 @@ export default function DraftReportsTab() {
                       {d.location_name} · {d.location_address}
                     </p>
                     <p className="text-[11px] text-muted-foreground">
-                      Visit {d.visit_date ? new Date(d.visit_date).toLocaleDateString() : ""} · created {new Date(d.created_at).toLocaleString()}
+                      Visit {d.visit_date ? parseDateOnly(d.visit_date).toLocaleDateString() : ""} · created {new Date(d.created_at).toLocaleString()}
                     </p>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -259,33 +275,16 @@ export default function DraftReportsTab() {
       </div>
 
       {/* Review dialog */}
-      <Dialog open={!!active} onOpenChange={(o) => !o && setActive(null)}>
-        <DialogContent className="max-w-lg">
+      <Dialog open={!!active} onOpenChange={(o) => { if (!o) { setActive(null); setPreview(null); } }}>
+        <DialogContent className="max-w-2xl max-h-[88vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Review & Send Visit Report</DialogTitle>
             <DialogDescription>
-              Confirm the recipient. The customer will receive a branded email with notes and photos from this visit.
+              This is exactly what the customer will receive. Confirm the recipient, then send.
             </DialogDescription>
           </DialogHeader>
           {active && (
             <div className="space-y-3 py-1">
-              <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-1">
-                <p className="text-xs font-semibold">
-                  {active.customer_business || active.customer_name || "—"}
-                </p>
-                <p className="text-[11px] text-muted-foreground">
-                  {active.location_name} · {active.location_address}
-                </p>
-                <p className="text-[11px] text-muted-foreground">
-                  Visit date: {active.visit_date ? new Date(active.visit_date).toLocaleDateString() : "—"}
-                </p>
-                {active.visit_notes && (
-                  <div className="text-[11px] mt-1 whitespace-pre-wrap">
-                    <span className="font-semibold">Tech notes:</span>{" "}
-                    <span className="text-muted-foreground">{active.visit_notes}</span>
-                  </div>
-                )}
-              </div>
               <div>
                 <Label className="text-xs">Recipient email</Label>
                 <Input
@@ -295,6 +294,73 @@ export default function DraftReportsTab() {
                   placeholder="customer@example.com"
                   className="mt-1"
                 />
+              </div>
+
+              {previewLoading ? (
+                <div className="flex items-center justify-center py-10 rounded-lg border border-border">
+                  <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+                </div>
+              ) : preview ? (
+                <div className="rounded-lg border border-border overflow-hidden">
+                  <div className="bg-muted/40 px-4 py-2 border-b border-border space-y-0.5">
+                    <p className="text-[11px] text-muted-foreground">
+                      To: <span className="font-medium text-foreground">{recipient || "—"}</span>
+                    </p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Subject: <span className="font-medium text-foreground">{preview.subject}</span>
+                    </p>
+                  </div>
+                  <div className="bg-background p-4 space-y-3">
+                    <p className="text-xs font-semibold">
+                      {preview.location_name} · {preview.location_address}
+                    </p>
+                    <p className="text-[11px] text-muted-foreground">
+                      {preview.visit_date}
+                      {preview.technician_name ? ` · ${preview.technician_name}` : ""}
+                    </p>
+                    {preview.intro_text && (
+                      <p className="text-xs whitespace-pre-wrap leading-relaxed">
+                        {preview.intro_text}
+                      </p>
+                    )}
+                    {preview.notes && (
+                      <div className="rounded-md bg-muted/40 p-3">
+                        <p className="text-[11px] font-semibold mb-1">Technician notes</p>
+                        <p className="text-xs whitespace-pre-wrap">{preview.notes}</p>
+                      </div>
+                    )}
+                    {Array.isArray(preview.photo_urls) && preview.photo_urls.length > 0 && (
+                      <div>
+                        <p className="text-[11px] font-semibold mb-1.5">
+                          {preview.photos_heading} ({preview.photo_urls.length})
+                        </p>
+                        <div className="grid grid-cols-3 gap-2">
+                          {preview.photo_urls.map((u: string, i: number) => (
+                            <img
+                              key={i}
+                              src={u}
+                              alt={`Visit photo ${i + 1}`}
+                              loading="lazy"
+                              className="w-full h-24 object-cover rounded-md border border-border"
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {preview.sign_off && (
+                      <p className="text-xs whitespace-pre-wrap text-muted-foreground leading-relaxed">
+                        {preview.sign_off}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-lg border border-dashed border-border p-4 text-[11px] text-muted-foreground">
+                  Preview unavailable. You can still send the report.
+                </div>
+              )}
+
+              <div>
                 <Link
                   to={`/visit/${active.visit_id}`}
                   className="text-[11px] text-primary hover:underline mt-1 inline-block"
@@ -305,7 +371,7 @@ export default function DraftReportsTab() {
             </div>
           )}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setActive(null)} disabled={sending}>
+            <Button variant="outline" onClick={() => { setActive(null); setPreview(null); }} disabled={sending}>
               Cancel
             </Button>
             <Button onClick={approveAndSend} disabled={sending}>

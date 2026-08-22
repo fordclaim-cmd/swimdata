@@ -1,0 +1,1 @@
+ALTER TABLE public.visits ADD COLUMN gps_verified boolean DEFAULT null;

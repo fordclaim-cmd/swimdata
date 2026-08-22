@@ -178,7 +178,7 @@ export default function BrandingTab({ onNavigateToBusinessProfiles }: { onNaviga
             <Label>Header text</Label>
             <Textarea
               rows={2}
-              placeholder="e.g. Blue Wave Pools — Professional Pool Service"
+              placeholder="e.g. Florida's Best Pools — Professional Pool Service"
               value={state.email_header_text}
               onChange={(e) => setState((s) => ({ ...s, email_header_text: e.target.value }))}
             />

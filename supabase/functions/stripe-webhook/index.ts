@@ -14,7 +14,7 @@ const supabase = createClient(
 // Best-effort dispatch of payment notification & receipt emails, gated by
 // the toggles in company_settings (payment_notification_email + send_payment_receipts).
 async function dispatchPaymentEmails(opts: {
-  amountPaid: number;
+  amountPaidCents: number;
   paymentType: "invoice_payment" | "quote_deposit" | "lead_autopay";
   reference?: string | null;
   customerId?: string | null;
@@ -30,7 +30,7 @@ async function dispatchPaymentEmails(opts: {
 
     const amount_formatted = new Intl.NumberFormat("en-US", {
       style: "currency", currency: "USD",
-    }).format(opts.amountPaid);
+    }).format(opts.amountPaidCents / 100);
 
     let customerName: string | null = null;
     let customerEmail: string | null = opts.customerEmailFallback ?? null;
@@ -125,63 +125,150 @@ serve(async (req) => {
 
   console.log(`Processing event: ${event.type} (${event.id})`);
 
+  // ── Idempotency: record the event first; a duplicate delivery short-circuits ──
+  {
+    const { error: dedupError } = await supabase
+      .from("stripe_webhook_events")
+      .insert({ event_id: event.id, event_type: event.type });
+    if (dedupError) {
+      if (dedupError.code === "23505") {
+        console.log(`Duplicate event ${event.id} ignored`);
+        return new Response(JSON.stringify({ received: true, duplicate: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      console.error("Failed to record webhook event:", dedupError);
+      return new Response(JSON.stringify({ error: "dedup store unavailable" }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+  }
+
   try {
     switch (event.type) {
       // ── Checkout completed (deposit or invoice payment) ──
       case "checkout.session.completed": {
         const session = event.data.object as Stripe.Checkout.Session;
-        const metadata = session.metadata || {};
-        const amountPaid = (session.amount_total || 0) / 100;
+        let metadata = session.metadata || {};
+        // Sessions started from a Payment Link may not carry the link's metadata.
+        if (!metadata.type && session.payment_link) {
+          try {
+            const link = await stripe.paymentLinks.retrieve(session.payment_link as string);
+            metadata = { ...(link.metadata || {}), ...metadata };
+          } catch (e) {
+            console.error("Could not load payment link metadata", e);
+          }
+        }
+
+        // Everything below is in integer cents; divide only at the render boundary.
+        // Credit only the base amount — any card surcharge is a processor fee, not invoice credit.
+        const amountPaidCents =
+          Number(metadata.base_amount_cents) || (session.amount_total || 0);
 
         if (metadata.type === "quote_deposit" && metadata.quote_id) {
-          // Mark the quote deposit as paid
-          const { error } = await supabase
-            .from("quotes")
-            .update({ status: "approved", approved_at: new Date().toISOString() })
-            .eq("id", metadata.quote_id)
-            .eq("status", "sent"); // only if still in sent status
-
-          if (error) console.error("Error updating quote:", error);
-          else console.log(`Quote ${metadata.quote_id} marked approved via deposit payment`);
-
           const { data: quote } = await supabase
             .from("quotes")
-            .select("quote_number, customer_id")
+            .select("quote_number, customer_id, amount_total")
             .eq("id", metadata.quote_id)
             .maybeSingle();
+
+          // Only approve when the payment actually covers the expected deposit.
+          const expectedCents = Number(metadata.expected_deposit_cents) || 0;
+          if (expectedCents > 0 && amountPaidCents >= expectedCents) {
+            const { error } = await supabase
+              .from("quotes")
+              .update({ status: "approved", approved_at: new Date().toISOString() })
+              .eq("id", metadata.quote_id)
+              .eq("status", "sent"); // only if still in sent status
+
+            if (error) console.error("Error updating quote:", error);
+            else console.log(`Quote ${metadata.quote_id} marked approved via deposit payment`);
+          } else {
+            console.log(
+              `Quote ${metadata.quote_id} partial deposit (${amountPaidCents} of ${expectedCents} cents) — not approving`
+            );
+          }
+
           await dispatchPaymentEmails({
-            amountPaid,
+            amountPaidCents,
             paymentType: "quote_deposit",
             reference: quote?.quote_number ? `Quote #${quote.quote_number}` : null,
             customerId: quote?.customer_id ?? metadata.customer_id ?? null,
             customerEmailFallback: session.customer_details?.email ?? null,
           });
+
+          // Record the deposit as a paid invoice linked to the quote so it shows
+          // up in reconciliation (quote detail, job detail, invoice creation).
+          const paymentIntentId = (session.payment_intent as string) || null;
+          const { data: alreadyRecorded } = paymentIntentId
+            ? await supabase
+                .from("invoices")
+                .select("id")
+                .eq("stripe_invoice_id", paymentIntentId)
+                .maybeSingle()
+            : { data: null };
+
+          if (!alreadyRecorded) {
+            const { data: depositInvoice, error: depErr } = await supabase
+              .from("invoices")
+              .insert({
+                customer_id: quote?.customer_id ?? metadata.customer_id ?? null,
+                quote_id: metadata.quote_id,
+                amount_due: amountPaidCents,
+                amount_paid: amountPaidCents,
+                status: "paid",
+                paid_at: new Date().toISOString(),
+                issued_at: new Date().toISOString(),
+                stripe_invoice_id: paymentIntentId,
+                description: `Deposit for Quote #${quote?.quote_number ?? ""}`.trim(),
+                notes: "Stripe deposit payment",
+              })
+              .select("id")
+              .maybeSingle();
+
+            if (depErr) console.error("Error recording deposit invoice:", depErr);
+            else if (depositInvoice) {
+              await supabase.from("invoice_line_items").insert({
+                invoice_id: depositInvoice.id,
+                description: `Deposit for Quote #${quote?.quote_number ?? ""}`.trim(),
+                quantity: 1,
+                unit_amount: amountPaidCents,
+                amount: amountPaidCents,
+              });
+            }
+          }
         }
 
         if (metadata.type === "invoice_payment" && metadata.invoice_id) {
+          const { data: existing } = await supabase
+            .from("invoices")
+            .select("invoice_number, customer_id, amount_due, amount_paid")
+            .eq("id", metadata.invoice_id)
+            .maybeSingle();
+
+          const newPaidCents = (existing?.amount_paid || 0) + amountPaidCents;
+          const dueCents = existing?.amount_due || 0;
+
           const { error } = await supabase
             .from("invoices")
             .update({
-              status: "paid",
-              amount_paid: amountPaid,
+              status: newPaidCents >= dueCents ? "paid" : "partial",
+              amount_paid: newPaidCents,
               paid_at: new Date().toISOString(),
               stripe_invoice_id: session.payment_intent as string || null,
             })
             .eq("id", metadata.invoice_id);
 
           if (error) console.error("Error updating invoice:", error);
-          else console.log(`Invoice ${metadata.invoice_id} marked paid ($${amountPaid})`);
+          else console.log(`Invoice ${metadata.invoice_id} credited ${amountPaidCents} cents (total ${newPaidCents})`);
 
-          const { data: inv } = await supabase
-            .from("invoices")
-            .select("invoice_number, customer_id")
-            .eq("id", metadata.invoice_id)
-            .maybeSingle();
           await dispatchPaymentEmails({
-            amountPaid,
+            amountPaidCents,
             paymentType: "invoice_payment",
-            reference: inv?.invoice_number ? `Invoice #${inv.invoice_number}` : null,
-            customerId: inv?.customer_id ?? metadata.customer_id ?? null,
+            reference: existing?.invoice_number ? `Invoice #${existing.invoice_number}` : null,
+            customerId: existing?.customer_id ?? metadata.customer_id ?? null,
             customerEmailFallback: session.customer_details?.email ?? null,
           });
         }
@@ -206,7 +293,9 @@ serve(async (req) => {
       // ── Refund processed ──
       case "charge.refunded": {
         const charge = event.data.object as Stripe.Charge;
-        const refundedAmount = (charge.amount_refunded || 0) / 100;
+        // Stripe reports the CUMULATIVE refunded total for the charge, in cents.
+        const cumulativeRefundedCents = charge.amount_refunded || 0;
+        const chargedCents = charge.amount || 0;
         const paymentIntentId = charge.payment_intent as string;
 
         if (paymentIntentId) {
@@ -219,7 +308,10 @@ serve(async (req) => {
 
           if (invoices && invoices.length > 0) {
             const inv = invoices[0];
-            const newAmountPaid = Math.max(0, inv.amount_paid - refundedAmount);
+            // Recompute from the original charge rather than decrementing repeatedly,
+            // so multiple partial refunds never double-count.
+            const remainingCents = Math.max(0, chargedCents - cumulativeRefundedCents);
+            const newAmountPaid = Math.min(inv.amount_paid, remainingCents);
             const newStatus = newAmountPaid <= 0 ? "refunded" : "partial_refund";
 
             const { error } = await supabase
@@ -231,7 +323,7 @@ serve(async (req) => {
               .eq("id", inv.id);
 
             if (error) console.error("Error updating invoice for refund:", error);
-            else console.log(`Invoice ${inv.id} refunded $${refundedAmount}, new status: ${newStatus}`);
+            else console.log(`Invoice ${inv.id} refunded ${cumulativeRefundedCents} cents cumulative, new status: ${newStatus}`);
           }
         }
         break;

@@ -1,10 +1,14 @@
+import { RecordProvenance } from "@/components/RecordProvenance";
 import { useState } from "react";
 import { MobileLineItem } from "@/components/MobileLineItem";
 import { useIsMobile } from "@/hooks/use-mobile";
+import { PhoneLink } from "@/components/PhoneLink";
 import { logActivity } from "@/lib/activity-log";
+
 import ScheduleVisitDialog from "@/components/ScheduleVisitDialog";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import { sbData } from "@/lib/sb";
 import { useAuth } from "@/hooks/useAuth";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
@@ -42,7 +46,7 @@ const statusConfig: Record<string, { label: string; color: string; dot: string; 
   pending: { label: "Pending", color: "bg-amber-50 text-amber-700 border-amber-200", dot: "bg-amber-500", icon: Clock },
   scheduled: { label: "Scheduled", color: "bg-blue-50 text-blue-700 border-blue-200", dot: "bg-blue-500", icon: CalendarDays },
   in_progress: { label: "In Progress", color: "bg-primary/5 text-primary border-primary/20", dot: "bg-primary", icon: Wrench },
-  completed: { label: "Completed", color: "bg-emerald-50 text-emerald-700 border-emerald-200", dot: "bg-emerald-500", icon: CheckCircle2 },
+  completed: { label: "Completed", color: "bg-success-surface text-success-on-surface border-success/20", dot: "bg-success", icon: CheckCircle2 },
   cancelled: { label: "Cancelled", color: "bg-muted text-muted-foreground border-border", dot: "bg-muted-foreground", icon: XCircle },
   on_hold: { label: "On Hold", color: "bg-muted text-muted-foreground border-border", dot: "bg-muted-foreground", icon: Pause },
 };
@@ -144,12 +148,10 @@ export default function JobDetail() {
   const { data: depositPayments = [] } = useQuery({
     queryKey: ["job-deposit-payments", job?.quote_id],
     queryFn: async () => {
-      const quoteIdPrefix = job!.quote_id!.slice(0, 8).toUpperCase();
       const { data } = await supabase
         .from("invoices")
-        .select("id, invoice_number, amount_paid, status, paid_at, description")
-        .eq("customer_id", job!.customer_id!)
-        .ilike("description", `%Deposit for Quote%${quoteIdPrefix}%`)
+        .select("id, invoice_number, amount_paid, status, paid_at, notes, description")
+        .eq("quote_id", job!.quote_id!)
         .order("created_at", { ascending: false });
       return data || [];
     },
@@ -188,7 +190,7 @@ export default function JobDetail() {
   const { data: agents = [] } = useQuery({
     queryKey: ["agents-list"],
     queryFn: async () => {
-      const { data } = await supabase.from("profiles").select("user_id, full_name").order("full_name");
+      const data = await sbData<any[]>(supabase.from("profiles").select("user_id, full_name").order("full_name"));
       return data || [];
     },
     staleTime: 1000 * 60 * 5,
@@ -272,7 +274,10 @@ export default function JobDetail() {
 
   const sc = statusConfig[job.status] || statusConfig.pending;
   const StatusIcon = sc.icon;
-  const totalExpenses = expenses.reduce((s, e) => s + Number(e.amount), 0);
+  // Only expenses that are actually owed count against job profit.
+  const totalExpenses = expenses
+    .filter((e: any) => !["rejected", "denied", "archived"].includes(String(e.status || "").toLowerCase()))
+    .reduce((s, e) => s + Number(e.amount), 0);
   const estimatedCost = Number(job.estimated_cost) || 0;
   const actualCost = Number(job.actual_cost) || 0;
   const profit = estimatedCost - actualCost - totalExpenses;
@@ -421,11 +426,12 @@ export default function JobDetail() {
                       {(job as any).customers?.phone && (
                         <div className="flex items-center gap-1.5 text-sm">
                           <Phone className="h-3.5 w-3.5 text-muted-foreground" />
-                          <a href={`openphone://dial?number=${encodeURIComponent((job as any).customers.phone)}`} target="_blank" rel="noopener noreferrer" className="text-foreground hover:text-primary">
+                          <PhoneLink phone={(job as any).customers.phone} className="text-foreground hover:text-primary">
                             {(job as any).customers.phone}
-                          </a>
+                          </PhoneLink>
                         </div>
                       )}
+
                       {(job as any).customers?.email && (
                         <div className="flex items-center gap-1.5 text-sm">
                           <Mail className="h-3.5 w-3.5 text-muted-foreground" />
@@ -554,14 +560,14 @@ export default function JobDetail() {
                     <DetailRow
                       label="Down payment"
                       value={
-                        <span className="text-emerald-600 font-semibold">{formatCurrency(depositAmount)}</span>
+                        <span className="text-success-on-surface font-semibold">{formatCurrency(depositAmount)}</span>
                       }
                     />
                     <Separator />
                     <DetailRow
                       label="Remaining balance"
                       value={
-                        <span className={`font-semibold ${amountRemaining > 0 ? "text-amber-600" : "text-emerald-600"}`}>
+                        <span className={`font-semibold ${amountRemaining > 0 ? "text-amber-600" : "text-success-on-surface"}`}>
                           {formatCurrency(Math.max(0, amountRemaining))}
                         </span>
                       }
@@ -590,12 +596,12 @@ export default function JobDetail() {
                 <div className="flex items-center gap-4 text-xs">
                   <span className="text-muted-foreground">Total Price <span className="font-bold text-foreground">{formatCurrency(estimatedCost)}</span></span>
                   <span className="text-muted-foreground">Expenses <span className="font-bold text-foreground">{formatCurrency(totalExpenses)}</span></span>
-                  <span className="text-muted-foreground">Profit <span className={`font-bold ${profit >= 0 ? "text-emerald-600" : "text-destructive"}`}>{formatCurrency(profit)}</span></span>
+                  <span className="text-muted-foreground">Profit <span className={`font-bold ${profit >= 0 ? "text-success-on-surface" : "text-destructive"}`}>{formatCurrency(profit)}</span></span>
                 </div>
               </div>
               <div className="w-full bg-muted rounded-full h-2.5">
                 <div
-                  className={`h-2.5 rounded-full transition-all ${profit >= 0 ? "bg-emerald-500" : "bg-destructive"}`}
+                  className={`h-2.5 rounded-full transition-all ${profit >= 0 ? "bg-success" : "bg-destructive"}`}
                   style={{ width: `${Math.min(100, Math.max(5, estimatedCost > 0 ? ((estimatedCost - actualCost - totalExpenses) / estimatedCost) * 100 : 0))}%` }}
                 />
               </div>
@@ -819,7 +825,7 @@ export default function JobDetail() {
                   <TableBody>
                     {invoices.map((inv) => {
                       const invStatus = inv.status === "paid"
-                        ? "text-emerald-600"
+                        ? "text-success-on-surface"
                         : inv.status === "void" ? "text-destructive" : "text-amber-600";
                       return (
                         <TableRow key={inv.id} className="cursor-pointer hover:bg-muted/30" onClick={() => navigate(`/invoices/${inv.id}`)}>
@@ -903,10 +909,12 @@ export default function JobDetail() {
           </CardContent>
         </Card>
 
+        <RecordProvenance record={job as any} className="px-1" />
+
         {/* Photos */}
         <JobPhotos
           jobId={job.id}
-          locationId={job.property_id ?? null}
+          locationId={job.location_id ?? null}
           location={(job as any).locations ? {
             id: (job as any).locations.id,
             name: (job as any).locations.name,

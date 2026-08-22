@@ -1,6 +1,7 @@
 import { useState, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { useTechNames } from "@/hooks/useTechNames";
 import { format } from "date-fns";
 import { useNavigate } from "react-router-dom";
 import { Loader2, Search, ExternalLink, RefreshCw } from "lucide-react";
@@ -16,7 +17,7 @@ import {
 
 interface ActivityRow {
   id: string;
-  user_id: string;
+  user_id: string | null;
   action: string;
   entity_type: string;
   entity_id: string | null;
@@ -59,6 +60,7 @@ function entityRoute(type: string, id: string | null): string | null {
   if (t.includes("payment")) return `/payments/${id}`;
   if (t.includes("task")) return `/tasks`;
   if (t.includes("lead")) return `/leads/${id}`;
+  if (t.includes("route")) return `/routes/builder`;
   return null;
 }
 
@@ -80,11 +82,14 @@ export default function AdminAuditLog() {
     staleTime: 5 * 60 * 1000,
   });
 
+  const techNames = useTechNames();
   const profileMap = useMemo(() => {
     const m = new Map<string, string>();
+    // shared cache first (instant), then anything only this page's list knows about
+    Object.entries(techNames).forEach(([id, name]) => m.set(id, name));
     (profiles || []).forEach((p: any) => m.set(p.user_id, p.full_name || "—"));
     return m;
-  }, [profiles]);
+  }, [profiles, techNames]);
 
   const { data, isLoading, refetch, isFetching } = useQuery({
     queryKey: ["audit-log", page, entityFilter, actionFilter, userFilter, search],
@@ -226,7 +231,9 @@ export default function AdminAuditLog() {
                         {format(new Date(r.created_at), "MMM d, yyyy h:mm a")}
                       </td>
                       <td className="px-3 py-2 whitespace-nowrap text-xs">
-                        {profileMap.get(r.user_id) || r.user_id.slice(0, 8)}
+                        {r.user_id
+                          ? profileMap.get(r.user_id) || r.user_id.slice(0, 8)
+                          : <span className="text-muted-foreground">System / automation</span>}
                       </td>
                       <td className="px-3 py-2 whitespace-nowrap">
                         <Badge className={`${actionTone(r.action)} font-medium`} variant="secondary">

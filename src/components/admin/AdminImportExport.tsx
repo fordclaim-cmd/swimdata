@@ -111,121 +111,27 @@ const LEAD_FIELD_LABELS: Partial<Record<ImportField, { label: string; required: 
 };
 const LEAD_FIELD_ORDER: ImportField[] = ["customer_name","customer_phone","customer_email","customer_address","customer_city","customer_state","customer_zip","notes","lead_source","date_created"];
 
-export type CsvRowError = { line: number; message: string };
-export type CsvParseResult = {
-  headers: string[];
-  rows: string[][];
-  /** 1-based source line each row starts on. A record can span several lines, so this is NOT index + 2. */
-  rowLines: number[];
-  /** Records that could not be used (wrong column count, unterminated quote). */
-  rowErrors: CsvRowError[];
-};
-
-/**
- * RFC-4180 CSV parser, shared by this component and src/pages/ImportData.tsx.
- *
- * Scans the whole text character by character instead of splitting on newlines first:
- * a quoted field may legitimately contain commas, CR/LF and escaped double quotes ("").
- * Splitting on newlines up front shifts every remaining column of a record that has a
- * multi-line cell (a Notes field, typically), which silently corrupts the import.
- */
-export function parseCSV(text: string): CsvParseResult {
-  const src = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text; // strip UTF-8 BOM
-  const records: { line: number; cells: string[] }[] = [];
-  const rowErrors: CsvRowError[] = [];
-
-  let cells: string[] = [];
-  let current = "";
-  let inQuotes = false;
-  let line = 1;
-  let recordLine = 1;
-  let started = false;
-
-  const endRecord = () => {
-    cells.push(current.trim());
-    records.push({ line: recordLine, cells });
-    cells = [];
-    current = "";
-    started = false;
-  };
-
-  for (let i = 0; i < src.length; i++) {
-    const ch = src[i];
-    if (!started) { recordLine = line; started = true; }
-
-    if (inQuotes) {
+function parseCSV(text: string): { headers: string[]; rows: string[][] } {
+  const lines = text.split(/\r?\n/).filter((l) => l.trim());
+  if (lines.length === 0) return { headers: [], rows: [] };
+  const parseLine = (line: string) => {
+    const result: string[] = [];
+    let current = "";
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
       if (ch === '"') {
-        if (src[i + 1] === '"') { current += '"'; i++; }
-        else inQuotes = false;
-      } else if (ch === "\r") {
-        if (src[i + 1] === "\n") i++;
-        current += "\n"; // normalise line breaks inside quoted cells
-        line++;
-      } else {
-        if (ch === "\n") line++;
-        current += ch;
-      }
-      continue;
+        if (inQuotes && line[i + 1] === '"') { current += '"'; i++; }
+        else inQuotes = !inQuotes;
+      } else if (ch === "," && !inQuotes) { result.push(current.trim()); current = ""; }
+      else current += ch;
     }
-
-    if (ch === '"') { inQuotes = true; continue; }
-    if (ch === ",") { cells.push(current.trim()); current = ""; continue; }
-    if (ch === "\r") {
-      if (src[i + 1] === "\n") i++;
-      line++;
-      endRecord();
-      continue;
-    }
-    if (ch === "\n") { line++; endRecord(); continue; }
-    current += ch;
-  }
-  let unterminatedLine: number | null = null;
-  if (started) {
-    if (inQuotes) {
-      unterminatedLine = recordLine;
-      rowErrors.push({ line: recordLine, message: "Unterminated quote — everything after it was read as one cell. Row not imported." });
-    }
-    endRecord();
-  }
-
-  const used = records.filter((r) => r.cells.some((c) => c !== ""));
-  if (used.length === 0) return { headers: [], rows: [], rowLines: [], rowErrors };
-
-  const headers = used[0].cells;
-  const rows: string[][] = [];
-  const rowLines: number[] = [];
-  for (const rec of used.slice(1)) {
-    if (rec.line === unterminatedLine) continue; // already reported above
-    if (rec.cells.length !== headers.length) {
-      rowErrors.push({
-        line: rec.line,
-        message: `Expected ${headers.length} columns but found ${rec.cells.length}. Row not imported — check for a stray comma or an unclosed quote.`,
-      });
-      continue;
-    }
-    rows.push(rec.cells);
-    rowLines.push(rec.line);
-  }
-  return { headers, rows, rowLines, rowErrors };
-}
-
-/** Returns 0-6, or null when the value is not a day we recognise (never guesses). */
-export function resolveDay(raw: string): number | null {
-  const key = raw.toLowerCase().replace(/[^a-z]/g, "");
-  if (!key) return null;
-  const day = DAYS_MAP[key];
-  return day === undefined ? null : day;
-}
-
-/** Returns a visit_frequency enum value, or null when the value is unrecognised (never guesses). */
-export function resolveFrequency(raw: string): string | null {
-  const key = raw.toLowerCase().replace(/[^a-z]+/g, " ").trim();
-  if (!key) return null;
-  if (FREQUENCY_MAP[key]) return FREQUENCY_MAP[key];
-  if (key.includes("biweek") || key.includes("bi week") || key.includes("every other")) return "biweekly_maintenance";
-  if (key.includes("triweek") || key.includes("tri week")) return "triweekly_maintenance";
-  if (key.includes("week")) return "weekly_maintenance";
-  return null;
+    result.push(current.trim());
+    return result;
+  };
+  const headers = parseLine(lines[0]);
+  const rows = lines.slice(1).map(parseLine);
+  return { headers, rows };
 }
 
 function autoMap(headers: string[], importType: ImportType): Partial<Record<ImportField, string>> {
@@ -289,37 +195,25 @@ export default function AdminImportExport() {
   const [step, setStep] = useState<"upload" | "map" | "preview" | "importing" | "done">("upload");
   const [headers, setHeaders] = useState<string[]>([]);
   const [rows, setRows] = useState<string[][]>([]);
-  const [rowLines, setRowLines] = useState<number[]>([]);
-  const [parseErrors, setParseErrors] = useState<CsvRowError[]>([]);
   const [mapping, setMapping] = useState<Partial<Record<ImportField, string>>>({});
   const [importResult, setImportResult] = useState({ customers: 0, locations: 0, updated: 0, errors: 0, skipped: 0 });
-  type LogStatus = "created" | "updated" | "skipped" | "error" | "warning";
-  type LogEntry = { row: number; status: LogStatus; message: string; customer?: string; address?: string };
+  type LogEntry = { row: number; status: "created" | "updated" | "skipped" | "error"; message: string; customer?: string; address?: string };
   const [importLog, setImportLog] = useState<LogEntry[]>([]);
-  const [logFilter, setLogFilter] = useState<"all" | LogStatus>("all");
+  const [logFilter, setLogFilter] = useState<"all" | "error" | "created" | "updated" | "skipped">("all");
 
   const handleFile = useCallback((file: File) => {
     const reader = new FileReader();
     reader.onload = (e) => {
       const text = e.target?.result as string;
-      const { headers: h, rows: r, rowLines: lines, rowErrors } = parseCSV(text);
+      const { headers: h, rows: r } = parseCSV(text);
       if (h.length === 0) { toast({ title: "Invalid file", description: "No data found in the CSV.", variant: "destructive" }); return; }
       const detectedType = detectImportType(h);
       const nextType = detectedType === "routes" ? "routes" : importType;
       setImportType(nextType);
       setHeaders(h);
-      setRows(r);
-      setRowLines(lines);
-      setParseErrors(rowErrors);
+      setRows(r.filter((row) => row.some((cell) => cell.trim())));
       setMapping(autoMap(h, nextType));
       setStep("map");
-      if (rowErrors.length) {
-        toast({
-          title: `${rowErrors.length} malformed row${rowErrors.length === 1 ? "" : "s"} skipped`,
-          description: `Line ${rowErrors[0].line}: ${rowErrors[0].message}`,
-          variant: "destructive",
-        });
-      }
     };
     reader.readAsText(file);
   }, [toast, importType]);
@@ -351,10 +245,6 @@ export default function AdminImportExport() {
     const customerCache = new Map<string, string>();
     const log: LogEntry[] = [];
     const addLog = (e: LogEntry) => log.push(e);
-    // Rows the parser rejected never reach the loops below — report them alongside import failures.
-    parseErrors.forEach((e) => { errors++; addLog({ row: e.line, status: "error", message: e.message }); });
-    const sortedLog = () => [...log].sort((a, b) => a.row - b.row);
-    const lineOf = (i: number) => rowLines[i] ?? i + 2;
 
     const getValue = (row: string[], field: ImportField) => {
       const col = mapping[field];
@@ -386,9 +276,8 @@ export default function AdminImportExport() {
         const seenEmail = new Set<string>();
         const seenName = new Set<string>();
 
-        for (let i = 0; i < rows.length; i++) {
-          const row = rows[i];
-          const rowNum = lineOf(i);
+        for (const row of rows) {
+          const rowNum = rows.indexOf(row) + 2;
           const name = getValue(row, "customer_name");
           const emailRaw = getValue(row, "customer_email");
           const phoneRaw = getValue(row, "customer_phone");
@@ -454,7 +343,7 @@ export default function AdminImportExport() {
           }
         }
         setImportResult({ customers, locations, updated, errors, skipped });
-        setImportLog(sortedLog());
+        setImportLog(log);
         setStep("done");
         return;
       } catch (err: any) {
@@ -499,9 +388,8 @@ export default function AdminImportExport() {
         // don't overwrite an earlier day_of_week for the same location.
         const seenAddressesThisRun = new Set<string>();
 
-        for (let i = 0; i < rows.length; i++) {
-          const row = rows[i];
-          const rowNum = lineOf(i);
+        for (const row of rows) {
+          const rowNum = rows.indexOf(row) + 2; // +1 for header, +1 for 1-indexed
           const customerName = getValue(row, "customer_name");
           const address = getValue(row, "address");
           try {
@@ -510,8 +398,8 @@ export default function AdminImportExport() {
             const agentId = (techEmail && byUserEmail.get(techEmail)) || (techUser && byUserName.get(techUser));
             if (!agentId) { errors++; addLog({ row: rowNum, status: "error", message: `Technician not found: "${techEmail || techUser || "(blank)"}"`, customer: customerName, address }); continue; }
 
-            const dayOfWeek = resolveDay(getValue(row, "service_day"));
-            if (dayOfWeek === null) { errors++; addLog({ row: rowNum, status: "error", message: `Invalid Day of Week: "${getValue(row, "service_day") || "(blank)"}"`, customer: customerName, address }); continue; }
+            const dayOfWeek = DAYS_MAP[getValue(row, "service_day").toLowerCase().trim()];
+            if (dayOfWeek === undefined) { errors++; addLog({ row: rowNum, status: "error", message: `Invalid Day of Week: "${getValue(row, "service_day")}"`, customer: customerName, address }); continue; }
 
             if (!customerName || !address) { errors++; addLog({ row: rowNum, status: "error", message: `Missing ${!customerName ? "Customer Name" : "Address"}`, customer: customerName, address }); continue; }
 
@@ -530,22 +418,8 @@ export default function AdminImportExport() {
               customerCache.set(customerName.toLowerCase().trim(), customerId);
             }
 
-            const freqRaw = getValue(row, "frequency");
-            // Route CSVs carry a free-text "Service Type" column, so an unrecognised value
-            // still imports as weekly — but it is logged rather than silently guessed.
-            const resolvedFreq = resolveFrequency(freqRaw);
-            const visitFrequency = resolvedFreq ?? "weekly_maintenance";
-            if (resolvedFreq === null) {
-              addLog({
-                row: rowNum,
-                status: "warning",
-                message: freqRaw
-                  ? `Unrecognised frequency "${freqRaw}" — imported as Weekly. Fix the row and re-import if that is wrong.`
-                  : "No frequency in this row — imported as Weekly.",
-                customer: customerName,
-                address,
-              });
-            }
+            const freqStr = getValue(row, "frequency").toLowerCase().replace(/[^a-z _-]/g, "").trim();
+            const visitFrequency = FREQUENCY_MAP[freqStr] || (freqStr.includes("biweek") ? "biweekly_maintenance" : freqStr.includes("triweek") ? "triweekly_maintenance" : "weekly_maintenance");
             const addrKey = address.toLowerCase().trim();
             const existing = locByAddress.get(addrKey);
 
@@ -600,7 +474,7 @@ export default function AdminImportExport() {
           } catch (err: any) { console.error("Route import error:", err); errors++; addLog({ row: rowNum, status: "error", message: err?.message || String(err), customer: customerName, address }); }
         }
         setImportResult({ customers, locations, updated, errors, skipped });
-        setImportLog(sortedLog());
+        setImportLog(log);
         setStep("done");
         return;
       } catch (err: any) {
@@ -613,9 +487,8 @@ export default function AdminImportExport() {
     const { data: existingLocations } = await supabase.from("locations").select("address");
     const existingAddresses = new Set((existingLocations || []).map((l) => l.address.toLowerCase().trim()));
 
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      const rowNum = lineOf(i);
+    for (const row of rows) {
+      const rowNum = rows.indexOf(row) + 2;
       const customerName0 = getValue(row, "customer_name");
       const address0 = getValue(row, "address");
       try {
@@ -623,30 +496,7 @@ export default function AdminImportExport() {
         if (!customerName) { errors++; addLog({ row: rowNum, status: "error", message: "Missing Customer Name", address: address0 }); continue; }
         const address = getValue(row, "address");
         if (!address) { errors++; addLog({ row: rowNum, status: "error", message: "Missing Address", customer: customerName }); continue; }
-
-        // Validated before any insert so a bad day/frequency doesn't leave an orphan customer behind.
-        const dayRaw = getValue(row, "service_day");
-        const resolvedDay = resolveDay(dayRaw);
-        if (dayRaw && resolvedDay === null) {
-          errors++;
-          addLog({ row: rowNum, status: "error", message: `Unrecognised Service Day: "${dayRaw}". Use a weekday name such as Monday or Tue.`, customer: customerName, address });
-          continue;
-        }
-        const dayOfWeek = resolvedDay ?? 1;
-
-        const freqRaw = getValue(row, "frequency");
-        const resolvedFreq = resolveFrequency(freqRaw);
-        if (freqRaw && resolvedFreq === null) {
-          errors++;
-          addLog({ row: rowNum, status: "error", message: `Unrecognised Visit Frequency: "${freqRaw}". Use Weekly, Bi-Weekly or Tri-Weekly.`, customer: customerName, address });
-          continue;
-        }
-        const visitFrequency = resolvedFreq ?? "weekly_maintenance";
-
         if (existingAddresses.has(address.toLowerCase().trim())) { skipped++; addLog({ row: rowNum, status: "skipped", message: "Duplicate address", customer: customerName, address }); continue; }
-
-        if (resolvedDay === null) addLog({ row: rowNum, status: "warning", message: "No Service Day in this row — defaulted to Monday.", customer: customerName, address });
-        if (resolvedFreq === null) addLog({ row: rowNum, status: "warning", message: "No Visit Frequency in this row — defaulted to Weekly.", customer: customerName, address });
         existingAddresses.add(address.toLowerCase().trim());
 
         let customerId = customerCache.get(customerName.toLowerCase());
@@ -667,6 +517,10 @@ export default function AdminImportExport() {
           customerCache.set(customerName.toLowerCase(), customerId);
         }
 
+        const dayStr = getValue(row, "service_day").toLowerCase();
+        const dayOfWeek = DAYS_MAP[dayStr] ?? 1;
+        const freqStr = getValue(row, "frequency").toLowerCase().replace(/[^a-z ]/g, "");
+        const visitFrequency = FREQUENCY_MAP[freqStr] || "weekly_maintenance";
         const costStr = getValue(row, "service_cost").replace(/[^0-9.]/g, "");
         // service_cost is stored in cents — CSV column is dollars.
         const serviceCost = costStr ? Math.round(parseFloat(costStr) * 100) : null;
@@ -687,7 +541,7 @@ export default function AdminImportExport() {
       } catch (err: any) { console.error("Row import error:", err); errors++; addLog({ row: rowNum, status: "error", message: err?.message || String(err), customer: customerName0, address: address0 }); }
     }
     setImportResult({ customers, locations, updated, errors, skipped });
-    setImportLog(sortedLog());
+    setImportLog(log);
     setStep("done");
   };
 
@@ -822,22 +676,6 @@ export default function AdminImportExport() {
           </Card>
         )}
 
-        {(step === "map" || step === "preview") && parseErrors.length > 0 && (
-          <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 space-y-2">
-            <p className="text-sm font-semibold text-destructive flex items-center gap-2">
-              <AlertCircle className="h-4 w-4" />
-              {parseErrors.length} row{parseErrors.length === 1 ? "" : "s"} could not be read and will not be imported
-            </p>
-            <ScrollArea className="max-h-32">
-              <ul className="text-xs text-muted-foreground space-y-1 pr-3">
-                {parseErrors.map((e, i) => (
-                  <li key={i}><span className="font-medium text-foreground">Line {e.line}:</span> {e.message}</li>
-                ))}
-              </ul>
-            </ScrollArea>
-          </div>
-        )}
-
         {step === "map" && (
           <div className="space-y-3">
             <p className="text-sm text-muted-foreground">Found {headers.length} columns and {rows.length} rows. Match them to the right fields.</p>
@@ -918,28 +756,26 @@ export default function AdminImportExport() {
                 <Badge variant="secondary">{importResult.locations} locations</Badge>
                 {importResult.updated > 0 && <Badge variant="secondary">{importResult.updated} updated</Badge>}
                 {importResult.skipped > 0 && <Badge variant="outline">{importResult.skipped} duplicates skipped</Badge>}
-                {importLog.some((l) => l.status === "warning") && <Badge variant="outline">{importLog.filter((l) => l.status === "warning").length} warnings</Badge>}
                 {importResult.errors > 0 && <Badge variant="destructive" className="flex items-center gap-1"><AlertCircle className="h-3 w-3" /> {importResult.errors} errors</Badge>}
               </div>
             </div>
             {importLog.length > 0 && (
               <div className="text-left max-w-3xl mx-auto space-y-2 pt-2">
                 <div className="flex items-center justify-between flex-wrap gap-2">
-                  <p className="text-sm font-semibold">Upload log ({importLog.length} rows) — “Line” is the line number in your CSV file</p>
+                  <p className="text-sm font-semibold">Upload log ({importLog.length} rows)</p>
                   <div className="flex gap-2 items-center">
                     <Select value={logFilter} onValueChange={(v) => setLogFilter(v as any)}>
                       <SelectTrigger className="h-8 w-36 text-xs"><SelectValue /></SelectTrigger>
                       <SelectContent>
                         <SelectItem value="all">All ({importLog.length})</SelectItem>
                         <SelectItem value="error">Errors ({importLog.filter(l => l.status === "error").length})</SelectItem>
-                        <SelectItem value="warning">Warnings ({importLog.filter(l => l.status === "warning").length})</SelectItem>
                         <SelectItem value="created">Created ({importLog.filter(l => l.status === "created").length})</SelectItem>
                         <SelectItem value="updated">Updated ({importLog.filter(l => l.status === "updated").length})</SelectItem>
                         <SelectItem value="skipped">Skipped ({importLog.filter(l => l.status === "skipped").length})</SelectItem>
                       </SelectContent>
                     </Select>
                     <Button size="sm" variant="outline" className="h-8 gap-1" onClick={() => {
-                      downloadCSV("import_log.csv", ["CSV Line", "Status", "Customer", "Address", "Message"],
+                      downloadCSV("import_log.csv", ["Row", "Status", "Customer", "Address", "Message"],
                         importLog.map(l => [String(l.row), l.status, l.customer || "", l.address || "", l.message]));
                     }}><Download className="h-3 w-3" /> Download Log</Button>
                   </div>
@@ -948,7 +784,7 @@ export default function AdminImportExport() {
                   <Table>
                     <TableHeader className="sticky top-0 bg-background z-10">
                       <TableRow>
-                        <TableHead className="text-xs w-16">Line</TableHead>
+                        <TableHead className="text-xs w-16">Row</TableHead>
                         <TableHead className="text-xs w-24">Status</TableHead>
                         <TableHead className="text-xs">Customer</TableHead>
                         <TableHead className="text-xs">Address</TableHead>
@@ -960,7 +796,7 @@ export default function AdminImportExport() {
                         <TableRow key={i}>
                           <TableCell className="text-xs">{l.row}</TableCell>
                           <TableCell className="text-xs">
-                            <Badge variant={l.status === "error" ? "destructive" : l.status === "skipped" || l.status === "warning" ? "outline" : "secondary"} className="text-[10px]">{l.status}</Badge>
+                            <Badge variant={l.status === "error" ? "destructive" : l.status === "skipped" ? "outline" : "secondary"} className="text-[10px]">{l.status}</Badge>
                           </TableCell>
                           <TableCell className="text-xs">{l.customer || "—"}</TableCell>
                           <TableCell className="text-xs">{l.address || "—"}</TableCell>
@@ -973,7 +809,7 @@ export default function AdminImportExport() {
               </div>
             )}
             <div className="flex gap-2 justify-center pt-2">
-              <Button variant="outline" onClick={() => { setStep("upload"); setRows([]); setRowLines([]); setParseErrors([]); setHeaders([]); setMapping({}); setImportLog([]); }}>Import More</Button>
+              <Button variant="outline" onClick={() => { setStep("upload"); setRows([]); setHeaders([]); setMapping({}); }}>Import More</Button>
               <Button onClick={() => navigate("/pools")}>View Locations</Button>
             </div>
           </div>

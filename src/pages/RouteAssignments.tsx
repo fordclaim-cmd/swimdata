@@ -10,10 +10,9 @@ import {
 } from "@/components/ui/select";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
-import { format, nextDay, startOfDay } from "date-fns";
 import { fetchRouteTechs } from "@/lib/route-techs";
-import { isDuplicateAssignmentError } from "@/lib/visit-cadence";
-import { scheduleVisitsForAssignment } from "./RouteBuilder";
+import { toDateOnlyString } from "@/lib/date-only";
+import { paginateAll } from "@/lib/paginate";
 
 interface TechProfile {
   user_id: string;
@@ -75,22 +74,35 @@ export default function RouteAssignments() {
   useEffect(() => {
     async function loadData() {
       setLoading(true);
-      const [techList, locRes, routeRes] = await Promise.all([
-        fetchRouteTechs(false),
-        supabase.from("locations").select("id, name, address, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name)").eq("active", true).order("address"),
-        supabase
-          .from("route_assignments")
-          .select("id, property_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, lat, lng, customers(name))")
-          .eq("active", true)
-          .order("route_order"),
-      ]);
-
-      setTechs(techList);
-
-      const locList = locRes.data || [];
-      setAllLocations(locList);
-      setAllAssignments(routeRes.data || []);
-      setLoading(false);
+      try {
+        // Paged: PostgREST caps at 1000 rows, which would silently hide pools.
+        const [techList, locList, routeList] = await Promise.all([
+          fetchRouteTechs(false),
+          paginateAll((from, to) =>
+            supabase
+              .from("locations")
+              .select("id, name, address, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name)")
+              .eq("active", true)
+              .order("address")
+              .range(from, to)
+          ),
+          paginateAll((from, to) =>
+            supabase
+              .from("route_assignments")
+              .select("id, location_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, lat, lng, customers(name))")
+              .eq("active", true)
+              .order("route_order")
+              .range(from, to)
+          ),
+        ]);
+        setTechs(techList);
+        setAllLocations(locList);
+        setAllAssignments(routeList);
+      } catch (err: any) {
+        toast.error("Couldn't load route assignments", { description: err?.message || String(err) });
+      } finally {
+        setLoading(false);
+      }
     }
     if (user) loadData();
   }, [user, isAdmin]);
@@ -118,7 +130,7 @@ export default function RouteAssignments() {
           poolCount: locs.length,
           locations: locs.map((l: any) => ({
             assignmentId: l.id,
-            id: l.property_id,
+            id: l.location_id,
             name: l.locations?.name || "Unnamed Pool",
             address: l.locations?.address || "",
             lat: l.locations?.lat ?? null,
@@ -157,95 +169,78 @@ export default function RouteAssignments() {
   async function assignLocation(locationId: string, techId: string, day: number) {
     const prevAssignments = allAssignments;
     const location = allLocations.find((l) => l.id === locationId);
-    const frequency = location?.visit_frequency || "weekly_maintenance";
-    // First occurrence of the chosen weekday on/after today. Doubles as the
-    // cadence anchor and as the date the generated visits start from.
-    const today = startOfDay(new Date());
-    const anchorDate = format(
-      today.getDay() === day ? today : nextDay(today, day as 0 | 1 | 2 | 3 | 4 | 5 | 6),
-      "yyyy-MM-dd",
-    );
-    const routeOrder = (allAssignments.filter((a) => a.agent_id === techId && a.day_of_week === day).length || 0) + 1;
     const tempAssignment = {
       id: `temp-${locationId}-${techId}-${day}-${Date.now()}`,
-      property_id: locationId,
+      location_id: locationId,
       agent_id: techId,
       day_of_week: day,
-      visit_frequency: frequency,
-      route_order: routeOrder,
+      visit_frequency: location?.visit_frequency || "weekly_maintenance",
+      route_order: (allAssignments.filter((a) => a.agent_id === techId && a.day_of_week === day).length || 0) + 1,
       locations: location,
     };
     setAllAssignments((curr) => [...curr, tempAssignment]);
     const { data, error } = await supabase
       .from("route_assignments")
       .insert({
-        property_id: locationId,
+        location_id: locationId,
         agent_id: techId,
         day_of_week: day,
-        visit_frequency: frequency as any,
-        route_order: routeOrder,
-        anchor_date: anchorDate,
+        visit_frequency: (location?.visit_frequency || "weekly_maintenance") as any,
+        route_order: tempAssignment.route_order,
       })
-      .select("id, property_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, lat, lng, customers(name))")
+      .select("id, location_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, lat, lng, customers(name))")
       .single();
     if (error) {
-      setAllAssignments(prevAssignments);
-      toast.error(
-        isDuplicateAssignmentError(error)
-          ? "This pool is already on a route for that day."
-          : "Failed to assign: " + error.message,
-      );
+      // Roll back only this row — a blanket restore would wipe out any other
+      // assignment added while this request was in flight.
+      setAllAssignments((curr) => curr.filter((a) => a.id !== tempAssignment.id));
+      toast.error("Failed to assign: " + error.message);
       return;
     }
     if (data) setAllAssignments((curr) => curr.map((a) => (a.id === tempAssignment.id ? data : a)));
-    toast.success("Pool assigned", { description: "Scheduling visits in the background…" });
-
-    // Without these rows the tech has nothing to check into until the nightly
-    // materialize-visits run catches up. Same backfill RouteBuilder performs.
-    void (async () => {
-      const ok = await scheduleVisitsForAssignment({
-        propertyId: locationId,
-        agentId: techId,
-        routeAssignmentId: data?.id ?? null,
-        startDate: anchorDate,
-        frequency,
-        routeOrder,
-      });
-      if (!ok) {
-        toast.error("Some visits failed to schedule", {
-          description: "Remove and re-add the stop to fill in any gaps.",
-        });
-      }
-    })();
+    toast.success("Pool assigned");
   }
 
   async function unassignLocation(assignmentId: string) {
-    const prevAssignments = allAssignments;
+    const removedRow = allAssignments.find((a) => a.id === assignmentId);
     setAllAssignments((curr) => curr.filter((a) => a.id !== assignmentId));
+    // Local calendar date, not UTC: after ~7pm Eastern, toISOString() already
+    // reads tomorrow, which ended the assignment a day late and let today's
+    // visit survive the cleanup below.
+    const today = toDateOnlyString(new Date());
     const { error } = await supabase
       .from("route_assignments")
-      .update({ active: false })
+      .update({ active: false, end_date: today })
       .eq("id", assignmentId);
     if (error) {
-      setAllAssignments(prevAssignments);
+      if (removedRow) setAllAssignments((curr) => [...curr, removedRow]);
       toast.error("Failed to remove: " + error.message);
       return;
     }
-    // Drop the visits this assignment already generated, otherwise the tech
-    // keeps seeing the stop. Mirrors apply-route-changes' cleanup: only
-    // still-scheduled visits from today forward, so history stays intact.
-    const todayISO = format(startOfDay(new Date()), "yyyy-MM-dd");
-    const { error: visitsError } = await supabase
+    // Drop the visits already generated for this assignment.
+    const { error: visitError } = await supabase
       .from("visits")
       .delete()
       .eq("route_assignment_id", assignmentId)
-      .gte("scheduled_date", todayISO)
-      .eq("status", "scheduled");
-    if (visitsError) {
-      toast.error("Pool removed, but its upcoming visits could not be cleared.", {
-        description: visitsError.message,
-      });
+      .eq("status", "scheduled")
+      .gte("scheduled_date", today);
+    if (visitError) {
+      // The assignment is closed but the tech app still reads `visits`.
+      toast.error("Removed from the route, but scheduled visits could not be cleared: " + visitError.message);
       return;
+    }
+    // Older visits were generated before route_assignment_id existed (or lost
+    // the link on a rebuild). Left behind they keep showing on the Routes
+    // Dashboard while Route Builder shows nothing — the exact drift we fix.
+    if (removedRow?.location_id) {
+      await supabase
+        .from("visits")
+        .delete()
+        .eq("location_id", removedRow.location_id)
+        .is("route_assignment_id", null)
+        .is("job_id", null)
+        .eq("status", "scheduled")
+        .gte("scheduled_date", today);
     }
     toast.success("Pool removed from route");
   }
@@ -327,7 +322,7 @@ export default function RouteAssignments() {
   }, [assignments, filterDay]);
 
   return (
-    <div className="p-4 max-w-[1400px] mx-auto">
+    <div className="p-4 w-full">
       <div className="flex items-start justify-between mb-4 flex-wrap gap-2">
         <div>
           <h1 className="text-2xl font-extrabold text-foreground tracking-tight">Route Assignments</h1>

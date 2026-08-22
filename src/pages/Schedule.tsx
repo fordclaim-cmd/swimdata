@@ -5,7 +5,6 @@ import { useMapKey as __useMapKey } from "@/hooks/useMapKey";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { VISIT_TYPE_LABELS } from "@/lib/pool-data";
-import { isValidCadenceDate } from "@/lib/visit-cadence";
 import { format, addDays, subDays, startOfWeek, isSameDay, addWeeks, subWeeks, differenceInDays } from "date-fns";
 import {
   ChevronLeft, ChevronRight, ChevronDown, Plus, Calendar as CalendarIcon, RefreshCw,
@@ -32,7 +31,7 @@ interface TechProfile {
 interface VisitData {
   id: string;
   agent_id: string;
-  property_id: string;
+  location_id: string;
   scheduled_date: string;
   scheduled_time: string | null;
   status: string;
@@ -56,7 +55,7 @@ interface VisitData {
 interface UnscheduledItem {
   id: string;
   visit_type: string;
-  property_id: string;
+  location_id: string;
   customer_id: string | null;
   scheduled_date: string;
   locations: {
@@ -72,21 +71,12 @@ interface UnscheduledItem {
 
 const TECH_COLORS = ["#a3c639", "#991b1b", "#ea580c", "#16a34a", "#2563eb", "#7c3aed", "#db2777", "#0891b2"];
 
-// route_assignments.visit_frequency is stored as the DB enum
-// {weekly, twice_weekly, biweekly, monthly, custom}, while visit-cadence.ts speaks the
-// app's "*_maintenance" vocabulary. Without this bridge a row labelled "biweekly" falls
-// through to the helper's 7-day default and gets serviced every week.
-const CADENCE_FREQUENCY_ALIASES: Record<string, string> = {
-  biweekly: "biweekly_maintenance",
-  triweekly: "triweekly_maintenance",
-};
-
 export default function Schedule() {
   const { user, isAdmin } = useAuth();
   const { toast } = useToast();
   const navigate = useNavigate();
 
-  const [viewMode, setViewMode] = useState<"Week" | "Day">("Week");
+  const viewMode = "Week";
   const [currentDate, setCurrentDate] = useState(new Date());
   const [techs, setTechs] = useState<TechProfile[]>([]);
   const [visits, setVisits] = useState<VisitData[]>([]);
@@ -104,7 +94,7 @@ export default function Schedule() {
   // Add dialog
   const [showAdd, setShowAdd] = useState(false);
   const [locations, setLocations] = useState<any[]>([]);
-  const [addForm, setAddForm] = useState({ property_id: "", visit_type: "weekly_maintenance", scheduled_time: "", agent_id: "", scheduled_date: "" });
+  const [addForm, setAddForm] = useState({ location_id: "", visit_type: "weekly_maintenance", scheduled_time: "", agent_id: "", scheduled_date: "" });
 
   const weekStart = startOfWeek(currentDate, { weekStartsOn: 0 });
   const weekDays = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
@@ -146,86 +136,58 @@ export default function Schedule() {
     });
 
     if (jitDays.length > 0) {
-      // Read the assignments themselves, not the flattened `locations` view: the view
-      // drops anchor_date, so there is no way to tell a bi-/tri-weekly pool's service
-      // week from its off week and every assignment would materialise every week.
+      // Get all assigned locations grouped by day_of_week
       const dayOfWeekValues = [...new Set(jitDays.map((d) => d.getDay()))];
-      const assignQuery = supabase
-        .from("route_assignments")
-        .select("id, property_id, agent_id, visit_frequency, route_order, anchor_date, end_date, day_of_week, locations!inner(active)")
+      const locsQuery = supabase
+        .from("locations")
+        .select("id, assigned_agent_id, visit_frequency, day_of_week")
         .eq("active", true)
-        .eq("locations.active", true)
+        .not("assigned_agent_id", "is", null)
         .in("day_of_week", dayOfWeekValues);
 
-      if (!isAdmin) assignQuery.eq("agent_id", user!.id);
+      if (!isAdmin) locsQuery.eq("assigned_agent_id", user!.id);
 
-      const { data: assignments, error: assignError } = await assignQuery;
-      if (assignError) console.warn("Schedule visit generation: assignments failed to load", assignError);
+      const { data: assignedLocs } = await locsQuery;
 
-      if (assignments && assignments.length > 0) {
+      if (assignedLocs && assignedLocs.length > 0) {
         // Get existing visits for these dates to avoid duplicates
         const jitStart = format(jitDays[0], "yyyy-MM-dd");
         const jitEnd = format(jitDays[jitDays.length - 1], "yyyy-MM-dd");
         const { data: existingVisits } = await supabase
           .from("visits")
-          .select("agent_id, property_id, scheduled_date, route_assignment_id")
+          .select("agent_id, location_id, scheduled_date")
           .gte("scheduled_date", jitStart)
           .lte("scheduled_date", jitEnd);
 
         const existingKeys = new Set(
-          (existingVisits || []).map((v: any) => `${v.agent_id}::${v.property_id}::${v.scheduled_date}`)
-        );
-        // RouteDashboard de-dupes on route_assignment_id + date, so honour that key too
-        // or the two generators create a second copy of each other's visits.
-        const existingAssignmentKeys = new Set(
-          (existingVisits || [])
-            .filter((v: any) => v.route_assignment_id)
-            .map((v: any) => `${v.route_assignment_id}::${v.scheduled_date}`)
+          (existingVisits || []).map((v: any) => `${v.agent_id}::${v.location_id}::${v.scheduled_date}`)
         );
 
         const newVisits: any[] = [];
         for (const day of jitDays) {
           const dow = day.getDay();
           const dateStr = format(day, "yyyy-MM-dd");
-          const assignsForDay = assignments.filter((a: any) => a.day_of_week === dow);
-          for (const a of assignsForDay as any[]) {
-            // Only materialise on a real service date for this assignment's cadence.
-            const freq = CADENCE_FREQUENCY_ALIASES[a.visit_frequency] ?? a.visit_frequency;
-            if (!isValidCadenceDate(dateStr, a.anchor_date, freq, dow)) continue;
-            // apply-route-changes retires a stop by stamping end_date, not by clearing
-            // active, so an expired assignment would otherwise keep generating work.
-            if (a.end_date && dateStr > a.end_date) continue;
-            const key = `${a.agent_id}::${a.property_id}::${dateStr}`;
-            const assignKey = `${a.id}::${dateStr}`;
-            if (existingKeys.has(key) || existingAssignmentKeys.has(assignKey)) continue;
-            newVisits.push({
-              property_id: a.property_id,
-              agent_id: a.agent_id,
-              route_assignment_id: a.id,
-              scheduled_date: dateStr,
-              // visit_type is deliberately left to its column default: it is the
-              // {recurring, one_off, callback} enum, not a frequency, and writing a
-              // frequency label into it is rejected (22P02). The cadence now lives on
-              // route_assignment_id, which every generated row carries.
-              route_order: a.route_order ?? null,
-              status: "scheduled" as const,
-            });
-            existingKeys.add(key);
-            existingAssignmentKeys.add(assignKey);
+          const locsForDay = assignedLocs.filter((l) => l.day_of_week === dow);
+          for (const loc of locsForDay) {
+            const key = `${loc.assigned_agent_id}::${loc.id}::${dateStr}`;
+            if (!existingKeys.has(key)) {
+              newVisits.push({
+                location_id: loc.id,
+                agent_id: loc.assigned_agent_id!,
+                scheduled_date: dateStr,
+                visit_type: loc.visit_frequency || "weekly_maintenance",
+                status: "scheduled" as const,
+              });
+              existingKeys.add(key);
+            }
           }
         }
 
         if (newVisits.length > 0) {
-          // No named conflict target: the only unique index that covers a generated
-          // visit is partial (route_assignment_id, scheduled_date WHERE
-          // route_assignment_id is not null), and Postgres cannot infer a partial
-          // index from a bare column list — naming one returns 42P10 and the whole
-          // batch is rejected. Omitting it lets PostgREST emit a plain
-          // ON CONFLICT DO NOTHING, which that index still protects.
-          const { error: insertError } = await supabase
-            .from("visits")
-            .upsert(newVisits, { ignoreDuplicates: true });
-          if (insertError) console.warn("Schedule visit generation: insert failed", insertError);
+          await supabase.from("visits").upsert(newVisits, {
+            onConflict: "agent_id,location_id,scheduled_date",
+            ignoreDuplicates: true,
+          });
         }
       }
     }
@@ -233,7 +195,7 @@ export default function Schedule() {
     // Now fetch the actual data for the week
     const visitQuery = supabase
       .from("visits")
-      .select("id, agent_id, property_id, scheduled_date, scheduled_time, status, visit_type, started_at, completed_at, locations(id, name, address, lat, lng, customers(name))")
+      .select("id, agent_id, location_id, scheduled_date, scheduled_time, status, visit_type, started_at, completed_at, locations(id, name, address, lat, lng, customers(name))")
       .gte("scheduled_date", startStr)
       .lte("scheduled_date", endStr)
       .order("scheduled_time", { ascending: true });
@@ -242,7 +204,7 @@ export default function Schedule() {
 
     const jobQuery = supabase
       .from("jobs")
-      .select("id, assigned_agent_id, property_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, locations(id, name, address, lat, lng, customers(name))")
+      .select("id, assigned_agent_id, location_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, locations(id, name, address, lat, lng, customers(name))")
       .gte("scheduled_date", startStr)
       .lte("scheduled_date", endStr)
       .not("assigned_agent_id", "is", null);
@@ -270,13 +232,16 @@ export default function Schedule() {
       if (ids.length === 0) return { data: [] as any[] };
       return await supabase
         .from("jobs")
-        .select("id, assigned_agent_id, property_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, locations(id, name, address, lat, lng, customers(name))")
+        .select("id, assigned_agent_id, location_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, locations(id, name, address, lat, lng, customers(name))")
         .in("id", ids)
         .gte("scheduled_date", startStr)
         .lte("scheduled_date", endStr);
     })();
 
-    const [visitRes, jobRes, teamJobRes, requestRes] = await Promise.all([visitQuery, jobQuery, teamJobsPromise, requestQuery]);
+    const [visitRes, jobRes, teamJobRes, requestRes] = await Promise.all([visitQuery, jobQuery, teamJobsPromise, requestQuery]).catch((err) => {
+      console.error("Schedule load failed", err);
+      return [{ data: [] }, { data: [] }, { data: [] }, { data: [] }] as any[];
+    });
 
     // Merge primary + team jobs, dedup by id, and ensure team jobs show on the current user's row
     const mergedJobsMap = new Map<string, any>();
@@ -297,7 +262,7 @@ export default function Schedule() {
     const jobItems: VisitData[] = mergedJobs.map((j) => ({
       id: j.id,
       agent_id: j.assigned_agent_id,
-      property_id: j.property_id,
+      location_id: j.location_id,
       scheduled_date: j.scheduled_date,
       scheduled_time: j.scheduled_time,
       status: j.status,
@@ -313,7 +278,7 @@ export default function Schedule() {
     const requestItems: VisitData[] = ((requestRes.data || []) as any[]).map((r) => ({
       id: r.id,
       agent_id: r.assigned_to,
-      property_id: r.locations?.id || "",
+      location_id: r.locations?.id || "",
       scheduled_date: r.scheduled_date,
       scheduled_time: r.scheduled_time || null,
       status: r.status,
@@ -340,12 +305,12 @@ export default function Schedule() {
       const [{ data: jobData }, { data: reqData }] = await Promise.all([
         supabase
           .from("jobs")
-          .select("id, job_type, property_id, customer_id, scheduled_date, locations(name, address, city, zip:zip, customers(name))")
+          .select("id, job_type, location_id, customer_id, scheduled_date, locations(name, address, city, zip:zip, customers(name))")
           .in("status", ["pending", "scheduled"])
           .order("scheduled_date"),
         supabase
           .from("requests")
-          .select("id, request_type, property_id, customer_id, scheduled_date, locations(name, address, city, zip:zip, customers(name))")
+          .select("id, request_type, location_id, customer_id, scheduled_date, locations(name, address, city, zip:zip, customers(name))")
           .is("assigned_to", null)
           .not("status", "eq", "archived")
           .order("created_at"),
@@ -354,7 +319,7 @@ export default function Schedule() {
       const jobItems: UnscheduledItem[] = (jobData || []).map((j: any) => ({
         id: j.id,
         visit_type: j.job_type,
-        property_id: j.property_id,
+        location_id: j.location_id,
         customer_id: j.customer_id,
         scheduled_date: j.scheduled_date,
         locations: j.locations,
@@ -363,7 +328,7 @@ export default function Schedule() {
       const requestItems: UnscheduledItem[] = (reqData || []).map((r: any) => ({
         id: r.id,
         visit_type: r.request_type || "request",
-        property_id: r.property_id,
+        location_id: r.location_id,
         customer_id: r.customer_id,
         scheduled_date: r.scheduled_date,
         locations: r.locations,
@@ -423,19 +388,19 @@ export default function Schedule() {
 
   // Navigation
   const goToday = () => setCurrentDate(new Date());
-  const goPrev = () => setCurrentDate((d) => viewMode === "Day" ? subDays(d, 1) : subWeeks(d, 1));
-  const goNext = () => setCurrentDate((d) => viewMode === "Day" ? addDays(d, 1) : addWeeks(d, 1));
+  const goPrev = () => setCurrentDate((d) => subWeeks(d, 1));
+  const goNext = () => setCurrentDate((d) => addWeeks(d, 1));
 
   // Add visit
   const openAdd = async () => {
     const { data } = await supabase.from("locations").select("*, customers(*)").eq("active", true).order("name");
     setLocations(data || []);
-    setAddForm({ property_id: "", visit_type: "weekly_maintenance", scheduled_time: "", agent_id: techs[0]?.user_id || "", scheduled_date: format(new Date(), "yyyy-MM-dd") });
+    setAddForm({ location_id: "", visit_type: "weekly_maintenance", scheduled_time: "", agent_id: techs[0]?.user_id || "", scheduled_date: format(new Date(), "yyyy-MM-dd") });
     setShowAdd(true);
   };
 
   const handleAdd = async () => {
-    if (!addForm.property_id || !addForm.agent_id) {
+    if (!addForm.location_id || !addForm.agent_id) {
       toast({ title: "Select location and tech", variant: "destructive" });
       return;
     }
@@ -443,7 +408,7 @@ export default function Schedule() {
       .from("visits")
       .select("id")
       .eq("agent_id", addForm.agent_id)
-      .eq("property_id", addForm.property_id)
+      .eq("location_id", addForm.location_id)
       .eq("scheduled_date", addForm.scheduled_date)
       .maybeSingle();
     if (existingVisit) {
@@ -451,7 +416,7 @@ export default function Schedule() {
       return;
     }
     const { error } = await supabase.from("visits").insert({
-      property_id: addForm.property_id,
+      location_id: addForm.location_id,
       agent_id: addForm.agent_id,
       scheduled_date: addForm.scheduled_date,
       visit_type: addForm.visit_type as any,
@@ -532,13 +497,11 @@ export default function Schedule() {
         {/* Row 1: Date pill + nav */}
         <div className="flex items-center gap-2">
           <div className="flex items-center gap-1.5 bg-primary/10 text-primary rounded-full px-3 py-1.5 flex-1 min-w-0">
-            <CalendarDays className="h-3.5 w-3.5 shrink-0" strokeWidth={2.5} />
-            <span className="text-xs font-semibold truncate">
-              {viewMode === "Day"
-                ? format(currentDate, "EEEE, MMM d, yyyy")
-                : `Week of ${format(weekDays[0], "MMM d")} – ${format(weekDays[6], "MMM d, yyyy")}`}
-            </span>
-          </div>
+              <CalendarDays className="h-3.5 w-3.5 shrink-0" strokeWidth={2.5} />
+              <span className="text-xs font-semibold truncate">
+                {`Week of ${format(weekDays[0], "MMM d")} – ${format(weekDays[6], "MMM d, yyyy")}`}
+              </span>
+            </div>
           <button onClick={goPrev} className="p-2.5 rounded-xl hover:bg-muted text-muted-foreground min-w-[44px] min-h-[44px] flex items-center justify-center">
             <ChevronLeft className="h-4 w-4" strokeWidth={2.5} />
           </button>
@@ -552,21 +515,6 @@ export default function Schedule() {
 
         {/* Row 2: View toggle + filter chip */}
         <div className="flex items-center gap-2">
-          {/* Day/Week toggle */}
-          <div className="flex bg-muted rounded-xl p-0.5 gap-0.5">
-            {(["Day", "Week"] as const).map((m) => (
-              <button
-                key={m}
-                onClick={() => setViewMode(m)}
-                className={`px-3 py-1.5 rounded-[10px] text-xs font-semibold min-h-[36px] transition-colors ${
-                  viewMode === m ? "bg-background text-foreground shadow-sm" : "text-muted-foreground"
-                }`}
-              >
-                {m}
-              </button>
-            ))}
-          </div>
-
           {/* Source filter chip */}
           <div className="flex items-center gap-1.5 flex-1 overflow-x-auto no-scrollbar">
             {(["all", "visit", "job", "request"] as const).map((f) => (
@@ -643,9 +591,7 @@ export default function Schedule() {
             <div>
               <p className="font-semibold text-foreground">No stops scheduled</p>
               <p className="text-sm text-muted-foreground mt-1">
-                {viewMode === "Day"
-                  ? `Nothing scheduled for ${format(currentDate, "EEEE, MMM d")}.`
-                  : "No stops for this day. Tap another day chip above."}
+                No stops for this day. Tap another day chip above.
               </p>
             </div>
             {isAdmin && (
@@ -791,14 +737,14 @@ export default function Schedule() {
     {/* ═══════════════════════════════════════════════════════
         DESKTOP VIEW  (hidden below md)
     ════════════════════════════════════════════════════════ */}
-    <div className="hidden md:block p-4 max-w-[1600px] mx-auto">
+    <div className="hidden md:flex md:flex-col p-4 w-full h-full">
       {/* Header Banner */}
       <div className="rounded-2xl glass-panel overflow-hidden mb-4">
         <div className="pool-gradient px-4 py-5 flex items-center justify-between gap-3">
           <div className="min-w-0">
             <h1 className="text-2xl font-extrabold text-white tracking-tight truncate">Schedule</h1>
             <p className="text-sm text-white/80 mt-0.5">
-              {viewMode === "Day" ? format(currentDate, "EEEE, MMMM d, yyyy") : `Week of ${format(weekDays[0], "MMM d, yyyy")}`}
+              {`Week of ${format(weekDays[0], "MMM d, yyyy")}`}
             </p>
           </div>
           <Button
@@ -813,15 +759,6 @@ export default function Schedule() {
         {/* Controls */}
         <div className="px-4 py-3 flex items-center justify-between flex-wrap gap-3 border-t border-border">
           <div className="flex items-center gap-3 flex-wrap">
-            <Select value={viewMode} onValueChange={(v) => setViewMode(v as any)}>
-              <SelectTrigger className="w-24 h-9">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="Week">Week</SelectItem>
-                <SelectItem value="Day">Day</SelectItem>
-              </SelectContent>
-            </Select>
             <div className="flex items-center gap-1">
               <button title="Previous" onClick={goPrev} className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground">
                 <ChevronLeft className="h-4 w-4" />
@@ -871,33 +808,29 @@ export default function Schedule() {
         </div>
       </div>
 
-      <div className={`grid gap-4 ${showMap ? "grid-cols-1 xl:grid-cols-[1fr_400px]" : "grid-cols-1"}`}>
+      <div className={`flex-1 min-h-0 grid gap-4 ${showMap ? "grid-cols-1 xl:grid-cols-[1fr_400px]" : "grid-cols-1"}`}>
         {/* Schedule Grid */}
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto min-h-0 flex flex-col">
           {showScheduled && (
-            <div>
+            <div className="flex flex-col min-h-0 flex-1">
               {/* Filter row */}
               <div className="flex items-center gap-2 mb-2">
                 <Filter className="h-4 w-4 text-muted-foreground" />
                 <span className="text-xs font-medium text-muted-foreground">Filter Scheduled</span>
               </div>
 
-              {viewMode === "Week" ? (
+              {viewMode === "Week" && (
               /* Week Grid */
-              <div className="border border-border rounded-xl bg-card overflow-hidden">
+              <div className="border border-border rounded-xl bg-card overflow-hidden flex flex-col h-full">
                 {/* Day Headers */}
-                <div className="grid" style={{ gridTemplateColumns: "160px repeat(7, 1fr)" }}>
+                <div className="grid shrink-0" style={{ gridTemplateColumns: "160px repeat(7, 1fr)" }}>
                   <div className="bg-muted px-3 py-2 border-b border-r border-border" />
                   {weekDays.map((day, i) => {
                     const isToday = isSameDay(day, new Date());
                     return (
                       <div
                         key={i}
-                        className={`px-2 py-2 border-b border-r border-border text-center last:border-r-0 cursor-pointer hover:bg-muted/80 transition-colors ${isToday ? "" : "bg-muted/50"}`}
-                        onClick={() => {
-                          setViewMode("Day");
-                          setCurrentDate(day);
-                        }}
+                        className={`px-2 py-2 border-b border-r border-border text-center last:border-r-0 transition-colors ${isToday ? "" : "bg-muted/50"}`}
                       >
                         <div className="text-xs font-medium text-muted-foreground">{dayLabels[i]}</div>
                         <div className={`text-lg font-bold mt-0.5 ${
@@ -913,15 +846,16 @@ export default function Schedule() {
                 </div>
 
                 {/* Tech Rows */}
+                <div className="flex-1 min-h-0 overflow-y-auto flex flex-col">
                 {loading ? (
-                  <div className="flex justify-center py-12">
+                  <div className="flex justify-center py-12 flex-1">
                     <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
                   </div>
                 ) : (
                   techs.map((tech, techIdx) => (
-                    <div key={tech.user_id} className="grid" style={{ gridTemplateColumns: "160px repeat(7, 1fr)" }}>
+                    <div key={tech.user_id} className="grid flex-1 min-h-[90px]" style={{ gridTemplateColumns: "160px repeat(7, 1fr)" }}>
                       {/* Tech Name */}
-                      <div className="px-3 py-3 border-b border-r border-border flex items-start">
+                      <div className="px-3 py-3 border-b border-r border-border flex items-center h-full">
                         <span className="text-sm font-semibold" style={{ color: TECH_COLORS[techIdx % TECH_COLORS.length] }}>
                           {tech.full_name}
                         </span>
@@ -939,20 +873,24 @@ export default function Schedule() {
                         return (
                           <div
                             key={dayIdx}
-                            className={`px-2 py-2 border-b border-r border-border last:border-r-0 min-h-[90px] relative group ${hasVisits ? "cursor-pointer" : ""}`}
+                            className={`px-2 py-2 border-b border-r border-border last:border-r-0 h-full relative group ${hasVisits ? "cursor-pointer" : ""}`}
                             onClick={() => {
                               if (hasVisits) {
                                 navigate(`/route/${tech.user_id}/${format(day, "yyyy-MM-dd")}`);
                               }
                             }}
                           >
-                            {/* More menu */}
-                            <button className="absolute top-1 right-1 p-0.5 rounded hover:bg-muted text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity" onClick={(e) => e.stopPropagation()}>
+                            {/* More menu — toggles the per-stop expansion block */}
+                            <button
+                              className="absolute top-1 right-1 p-0.5 rounded hover:bg-muted text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity"
+                              onClick={(e) => { e.stopPropagation(); setExpandedCell(isExpanded ? null : cellKey); }}
+                              aria-label={isExpanded ? "Collapse day details" : "Expand day details"}
+                            >
                               <MoreHorizontal className="h-3.5 w-3.5" />
                             </button>
 
                             {hasVisits ? (
-                              <div className="space-y-1">
+                              <div className="flex flex-col justify-between h-full gap-1">
                                 <div className="flex items-center gap-1.5">
                                   <div className="h-3 w-3 rounded-sm shrink-0" style={{ backgroundColor: TECH_COLORS[techIdx % TECH_COLORS.length] }} />
                                   <span className="text-sm font-bold text-foreground">{stats.completed} / {stats.total}</span>
@@ -1043,7 +981,7 @@ export default function Schedule() {
                                 )}
                               </div>
                             ) : (
-                              <span className="text-xs text-muted-foreground">—</span>
+                              <span className="text-xs text-muted-foreground h-full flex items-center justify-center">—</span>
                             )}
                           </div>
                         );
@@ -1051,119 +989,7 @@ export default function Schedule() {
                     </div>
                   ))
                 )}
-              </div>
-              ) : (
-              /* Day View */
-              <div className="border border-border rounded-xl bg-card overflow-hidden">
-                {/* Day Header */}
-                <div className="bg-muted px-4 py-3 border-b border-border flex items-center justify-between">
-                  <div className="flex items-center gap-3">
-                    <div className={`text-lg font-bold ${
-                      isSameDay(currentDate, new Date())
-                        ? "bg-primary text-primary-foreground rounded-full w-8 h-8 flex items-center justify-center"
-                        : "text-foreground"
-                    }`}>
-                      {format(currentDate, "d")}
-                    </div>
-                    <span className="text-sm font-medium text-muted-foreground">{format(currentDate, "EEEE")}</span>
-                  </div>
-                  <Button size="sm" variant="ghost" onClick={() => setViewMode("Week")}>
-                    ← Back to Week
-                  </Button>
                 </div>
-
-                {loading ? (
-                  <div className="flex justify-center py-12">
-                    <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
-                  </div>
-                ) : (
-                  techs.map((tech, techIdx) => {
-                    const dayVisits = getVisitsForTechDay(tech.user_id, currentDate);
-                    const stats = getTechDayStats(tech.user_id, currentDate);
-                    const progressPct = stats.total > 0 ? (stats.completed / stats.total) * 100 : 0;
-
-                    return (
-                      <div key={tech.user_id} className="border-b border-border last:border-b-0">
-                        {/* Tech header */}
-                        <div
-                          className="px-4 py-3 flex items-center gap-3 cursor-pointer hover:bg-muted/40 transition-colors"
-                          onClick={() => dayVisits.length > 0 && navigate(`/route/${tech.user_id}/${format(currentDate, "yyyy-MM-dd")}`)}
-                        >
-                          <div className="h-3 w-3 rounded-sm shrink-0" style={{ backgroundColor: TECH_COLORS[techIdx % TECH_COLORS.length] }} />
-                          <span className="text-sm font-semibold" style={{ color: TECH_COLORS[techIdx % TECH_COLORS.length] }}>
-                            {tech.full_name}
-                          </span>
-                          <span className="text-sm font-bold text-foreground ml-auto">{stats.completed} / {stats.total}</span>
-                          <div className="w-24 h-1.5 bg-muted rounded-full overflow-hidden">
-                            <div className="h-full rounded-full transition-all" style={{ width: `${progressPct}%`, backgroundColor: TECH_COLORS[techIdx % TECH_COLORS.length] }} />
-                          </div>
-                        </div>
-
-                        {/* Stops list */}
-                        {dayVisits.length > 0 && (
-                          <div className="px-4 pb-3 space-y-1">
-                            {dayVisits.map((v) => {
-                              const icon = v.source === "job"
-                                ? <Wrench className="h-3.5 w-3.5 text-amber-600 shrink-0" />
-                                : v.source === "request"
-                                ? <ClipboardList className="h-3.5 w-3.5 text-blue-600 shrink-0" />
-                                : <Droplets className="h-3.5 w-3.5 text-emerald-600 shrink-0" />;
-
-                              const label = v.source === "job" && v.jobTitle
-                                ? v.jobTitle
-                                : v.source === "request"
-                                ? (v.requestType || v.jobTitle || "Request")
-                                : (v.locations?.customers?.name || v.locations?.name || "Unknown");
-
-                              const borderColor = v.source === "job"
-                                ? "border-l-amber-500"
-                                : v.source === "request"
-                                ? "border-l-blue-500"
-                                : "border-l-emerald-500";
-
-                              const statusColor = v.status === "completed"
-                                ? "bg-[hsl(var(--success))]/10 text-[hsl(var(--success))]"
-                                : v.status === "in_progress"
-                                ? "bg-warning/10 text-warning"
-                                : "bg-muted text-muted-foreground";
-
-                              return (
-                                <div
-                                  key={v.id}
-                                  className={`flex items-center gap-2 px-3 py-2.5 rounded-lg hover:bg-muted/50 cursor-pointer border-l-2 ${borderColor}`}
-                                  onClick={() => {
-                                    if (v.source === "visit") navigate(`/visit/${v.id}`);
-                                    else if (v.source === "request") navigate(`/requests/${v.id}`);
-                                    else navigate(`/jobs/${v.id}`);
-                                  }}
-                                >
-                                  {icon}
-                                  <div className="flex-1 min-w-0">
-                                    <p className="text-sm font-medium text-foreground truncate">{label}</p>
-                                    {v.locations?.address && (
-                                      <p className="text-xs text-muted-foreground truncate">{v.locations.address}</p>
-                                    )}
-                                  </div>
-                                  {v.scheduled_time && (
-                                    <span className="text-xs text-muted-foreground shrink-0">{formatTimeShort(v.scheduled_time)}</span>
-                                  )}
-                                  <Badge variant="outline" className={`text-[10px] px-1.5 py-0.5 shrink-0 ${statusColor}`}>
-                                    {v.status}
-                                  </Badge>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                        {dayVisits.length === 0 && (
-                          <div className="px-4 pb-3">
-                            <span className="text-xs text-muted-foreground">No stops</span>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
               </div>
               )}
             </div>
@@ -1171,7 +997,7 @@ export default function Schedule() {
 
           {/* Unscheduled Section */}
           {showUnscheduled && (
-            <div className="mt-4">
+            <div className="mt-4 shrink-0">
               <div className="flex items-center gap-3 bg-primary rounded-t-lg px-4 py-2.5">
                 <span className="text-sm font-bold text-primary-foreground">Unscheduled</span>
                 <Select value={unscheduledFilter} onValueChange={(v) => setUnscheduledFilter(v as "requests" | "all")}>
@@ -1190,7 +1016,7 @@ export default function Schedule() {
                 </div>
               </div>
 
-              <div className="border border-t-0 border-border rounded-b-lg divide-y divide-border">
+              <div className="border border-t-0 border-border rounded-b-lg divide-y divide-border max-h-[300px] overflow-y-auto">
                 {(() => {
                   const filteredUnscheduled = unscheduledFilter === "requests"
                     ? unscheduledVisits.filter((u) => u.source === "request")
@@ -1263,7 +1089,7 @@ export default function Schedule() {
 
         {/* Map Panel */}
         {showMap && (
-          <div className="rounded-lg border border-border overflow-hidden" style={{ height: 500 }}>
+          <div className="rounded-lg border border-border overflow-hidden h-full min-h-[500px]">
             {mapKey ? (
               <ScheduleMap apiKey={mapKey} locations={allLocations} center={mapCenter} />
             ) : (
@@ -1297,7 +1123,7 @@ export default function Schedule() {
             </div>
             <div>
               <Label>Location</Label>
-              <Select value={addForm.property_id} onValueChange={(v) => setAddForm((f) => ({ ...f, property_id: v }))}>
+              <Select value={addForm.location_id} onValueChange={(v) => setAddForm((f) => ({ ...f, location_id: v }))}>
                 <SelectTrigger><SelectValue placeholder="Select location" /></SelectTrigger>
                 <SelectContent>
                   {locations.map((loc) => (

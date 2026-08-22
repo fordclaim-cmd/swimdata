@@ -7,6 +7,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Camera, ImagePlus, Loader2, Image as ImageIcon } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { uploadLocationPhoto } from "@/lib/upload-location-photo";
+import { uploadPhotoWithOutbox } from "@/lib/photo-outbox";
 import { getSignedUrl } from "@/lib/storage-utils";
 import { PhotoLightbox, type LightboxPhoto, type LightboxLocation } from "@/components/PhotoLightbox";
 import { captureGeotag } from "@/lib/image-compress";
@@ -34,8 +35,9 @@ export function JobPhotos({ jobId, locationId, location }: Props) {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("location_photos")
-        .select("id, photo_url, caption, category, created_at, property_id, uploaded_by, media_type, taken_at, lat, lng")
+        .select("id, photo_url, caption, category, created_at, location_id, uploaded_by, media_type, taken_at, lat, lng")
         .eq("job_id", jobId)
+        .is("deleted_at", null)
         .order("created_at", { ascending: false });
       if (error) throw error;
       return (data || []) as LightboxPhoto[];
@@ -64,30 +66,47 @@ export function JobPhotos({ jobId, locationId, location }: Props) {
 
   async function handleFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
-    if (!locationId) {
-      toast({ title: "No location", description: "Assign a location to this job first.", variant: "destructive" });
-      return;
-    }
     const list = Array.from(files);
     setUploading(list.length);
     const geoP = captureGeotag();
     let ok = 0;
+    let queued = 0;
+    let dupes = 0;
     let lastErr: string | null = null;
     for (const f of list) {
       try {
-        const r = await uploadLocationPhoto(f, {
+        const r = await uploadPhotoWithOutbox(f, {
           locationId,
           uploadedBy: user?.id ?? null,
           jobId,
         }, geoP);
-        if (r) ok++;
+        if (r.duplicate) dupes++;
+        else if (r.queued) queued++;
+        else if (r.ok) ok++;
+        else lastErr = r.error?.message || "Upload failed";
       } catch (e: any) {
         lastErr = e?.message || "Upload failed";
       }
       setUploading((n) => n - 1);
     }
     setUploading(0);
-    if (ok === 0 && lastErr) {
+    if (queued > 0) {
+      toast({
+        title: navigator.onLine
+          ? `${queued} photo${queued > 1 ? "s" : ""} saved`
+          : `${queued} photo${queued > 1 ? "s" : ""} saved offline`,
+        description: navigator.onLine
+          ? "Uploading in the background — you can keep working."
+          : "They'll upload automatically when you're back in range.",
+      });
+    }
+    if (dupes > 0) {
+      toast({
+        title: `${dupes} duplicate photo${dupes > 1 ? "s" : ""} skipped`,
+        description: "Those exact photos are already saved here.",
+      });
+    }
+    if (ok === 0 && queued === 0 && dupes === 0 && lastErr) {
       toast({ title: "Upload failed", description: lastErr, variant: "destructive" });
       return;
     }

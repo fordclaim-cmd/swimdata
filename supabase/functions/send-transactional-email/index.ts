@@ -3,13 +3,20 @@ import { renderAsync } from 'npm:@react-email/components@0.0.22'
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import { TEMPLATES } from '../_shared/transactional-email-templates/registry.ts'
 
-// Configuration — supplied via Edge Function secrets, never hardcoded.
-// SENDER_DOMAIN is the verified sender subdomain FQDN (e.g. "notify.example.com")
-// and must be a domain this project owns with SPF/DKIM/DMARC published.
-// FROM_DOMAIN is what appears in the From: header; defaults to SENDER_DOMAIN.
-const SITE_NAME = Deno.env.get("SITE_NAME") ?? "swimdata"
-const SENDER_DOMAIN = Deno.env.get("SENDER_DOMAIN") ?? ""
-const FROM_DOMAIN = Deno.env.get("FROM_DOMAIN") ?? SENDER_DOMAIN
+// Configuration baked in at scaffold time — do NOT change these manually.
+// To update, re-run the email domain setup flow.
+const SITE_NAME = "floridasbestpools"
+// SENDER_DOMAIN is the verified sender subdomain FQDN (e.g., "notify.example.com").
+// It MUST match the subdomain delegated to Lovable's nameservers — never the root domain.
+// The email API looks up this exact domain; a mismatch causes "No email domain record found".
+const SENDER_DOMAIN = "notify.floridasbestpools.com"
+// FROM_DOMAIN is the domain shown in the From: header (e.g., "example.com").
+// When display_from_root is enabled, this can be the root domain for cleaner branding,
+// even though actual sending uses the subdomain above.
+const FROM_DOMAIN = "notify.floridasbestpools.com"
+// Address that receives customer replies to transactional emails.
+const REPLY_TO_EMAIL =
+  Deno.env.get('REPLY_TO_EMAIL') || 'info@floridasbestpools.com'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -26,14 +33,50 @@ function generateToken(): string {
     .join('')
 }
 
-// Auth note: this function uses verify_jwt = true in config.toml, so Supabase's
-// gateway validates the caller's JWT (anon or service_role) before the request
-// reaches this code. No in-function auth check is needed.
+// Auth: verify_jwt at the gateway only proves the caller holds a key that is
+// PUBLIC by design (the anon/publishable key ships inside the browser bundle).
+// This function can email anyone from our verified domain with arbitrary
+// template content, so it additionally requires a shared secret held only by
+// trusted server-side callers. Set it once via:
+//   supabase secrets set TRANSACTIONAL_EMAIL_SECRET=<random-32-byte-hex>
+const EMAIL_SHARED_SECRET = Deno.env.get('TRANSACTIONAL_EMAIL_SECRET')
 
 Deno.serve(async (req) => {
   // Handle CORS preflight
   if (req.method === 'OPTIONS') {
     return new Response(null, { headers: corsHeaders })
+  }
+
+  // Shared-secret gate (defense in depth on top of verify_jwt). Allowed:
+  //   1. A caller holding TRANSACTIONAL_EMAIL_SECRET (header x-email-secret), or
+  //   2. A caller authenticated with the service-role key (role claim check —
+  //      the anon/publishable key ships in the browser bundle and proves nothing).
+  // Constant-time compare so timing cannot leak the secret byte-by-byte.
+  const authHeader = req.headers.get('Authorization') ?? ''
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : ''
+  let tokenRole = ''
+  try {
+    const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')))
+    tokenRole = typeof payload?.role === 'string' ? payload.role : ''
+  } catch { /* not a JWT */ }
+
+  let secretOk = false
+  if (EMAIL_SHARED_SECRET) {
+    const provided = req.headers.get('x-email-secret') ?? ''
+    const a = new TextEncoder().encode(provided)
+    const b = new TextEncoder().encode(EMAIL_SHARED_SECRET)
+    let diff = a.length ^ b.length
+    for (let i = 0; i < Math.min(a.length, b.length); i++) diff |= a[i] ^ b[i]
+    secretOk = diff === 0
+  }
+  if (!secretOk && tokenRole !== 'service_role') {
+    if (!EMAIL_SHARED_SECRET) {
+      console.error('TRANSACTIONAL_EMAIL_SECRET not configured and caller is not service-role')
+    }
+    return new Response(
+      JSON.stringify({ error: 'Unauthorized' }),
+      { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+    )
   }
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL')
@@ -310,6 +353,7 @@ Deno.serve(async (req) => {
       message_id: messageId,
       to: effectiveRecipient,
       from: `${SITE_NAME} <noreply@${FROM_DOMAIN}>`,
+      reply_to: REPLY_TO_EMAIL,
       sender_domain: SENDER_DOMAIN,
       subject: resolvedSubject,
       html,

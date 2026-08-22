@@ -58,7 +58,7 @@ Deno.serve(async (req) => {
   // Load visit
   const { data: visit } = await admin
     .from('visits')
-    .select('id, property_id, agent_id')
+    .select('id, location_id, agent_id')
     .eq('id', visitId)
     .maybeSingle()
   if (!visit) return json({ error: 'Visit not found' }, 404)
@@ -67,7 +67,7 @@ Deno.serve(async (req) => {
   const { data: location } = await admin
     .from('locations')
     .select('id, customer_id, send_visit_reports')
-    .eq('id', visit.property_id)
+    .eq('id', visit.location_id)
     .maybeSingle()
   if (!location) return json({ error: 'Location not found' }, 404)
   if (!location.send_visit_reports) {
@@ -87,7 +87,7 @@ Deno.serve(async (req) => {
     .from('customer_report_sends')
     .insert({
       visit_id: visit.id,
-      property_id: location.id,
+      location_id: location.id,
       customer_id: customer?.id ?? null,
       recipient_email: recipient || 'unknown@pending.local',
       sent_by: user.id,
@@ -107,7 +107,7 @@ Deno.serve(async (req) => {
       entity_type: 'visit_report',
       entity_id: visit.id,
       entity_label: 'Visit report draft awaiting approval',
-      metadata: { draft_id: inserted?.id, property_id: location.id },
+      metadata: { draft_id: inserted?.id, location_id: location.id },
     })
   } catch (_) { /* non-fatal */ }
 

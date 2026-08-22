@@ -2,6 +2,8 @@ import { useState, useMemo, useEffect, useRef } from "react";
 import { useNavigate, Navigate, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
+import { toCents } from "@/lib/money";
 import { useAuth } from "@/hooks/useAuth";
 import { format, subDays, differenceInDays } from "date-fns";
 import { Search, CreditCard, Banknote, CheckCircle2, ChevronDown, ExternalLink, UserPlus, Trash2, ToggleRight, ToggleLeft, Loader2, Building2, RefreshCw, XCircle, Link2, CalendarClock, Check, Calendar, Mail, AlertTriangle } from "lucide-react";
@@ -22,6 +24,7 @@ import SubscriptionLinkEmailDialog from "@/components/SubscriptionLinkEmailDialo
 import MobileHeader from "@/components/MobileHeader";
 import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
+import { parseDateOnly } from "@/lib/date-only";
 
 type PaymentRow = {
   id: string;
@@ -70,31 +73,46 @@ type ChargeRow = {
 };
 
 const statusBadge = (status: string) => {
+  // Jobber payment statuses: Succeeded (green), Pending (blue),
+  // Refunded (amber), Failed/Disputed (red), Voided (grey).
+  // NOTE: the backend writes three spellings for partially refunded —
+  // "partial" (stripe-webhook), "partially_refunded" (refund_charge), and
+  // "partial_refund" (filters) — normalize them all here.
   switch (status) {
     case "paid":
-      return <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />Succeeded</span>;
+      return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-success-on-surface bg-success-surface border border-success/20 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-success" />Succeeded</span>;
     case "open":
     case "sent":
-      return <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-700"><span className="h-1.5 w-1.5 rounded-full bg-blue-500" />Pending</span>;
+      return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-info-on-surface bg-info-surface border border-info/20 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-info" />Pending</span>;
+    case "refunded":
+      return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-warning-on-surface bg-warning-surface border border-warning/30 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-warning" />Refunded</span>;
+    case "partial":
+    case "partial_refund":
+    case "partially_refunded":
+      return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-warning-on-surface bg-warning-surface border border-warning/30 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-warning" />Partially refunded</span>;
+    case "disputed":
+      return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-critical-on-surface bg-critical-surface border border-destructive/20 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-destructive" />In dispute</span>;
+    case "failed":
+      return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-critical-on-surface bg-critical-surface border border-destructive/20 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-destructive" />Failed</span>;
     case "void":
-      return <span className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground"><span className="h-1.5 w-1.5 rounded-full bg-muted-foreground" />Voided</span>;
+      return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground bg-muted border border-border rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-muted-foreground" />Voided</span>;
     default:
-      return <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-700"><span className="h-1.5 w-1.5 rounded-full bg-amber-500" />Draft</span>;
+      return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground bg-muted border border-border rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-muted-foreground" />{status}</span>;
   }
 };
 
 const payoutStatusBadge = (status: string) => {
   switch (status) {
     case "paid":
-      return <Badge variant="secondary" className="bg-emerald-100 text-emerald-800 border-0 gap-1"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />Paid</Badge>;
+      return <Badge variant="secondary" className="bg-success-surface text-success-on-surface border-0 gap-1"><span className="h-1.5 w-1.5 rounded-full bg-success" />Paid</Badge>;
     case "pending":
-      return <Badge variant="secondary" className="bg-blue-100 text-blue-800 border-0 gap-1"><span className="h-1.5 w-1.5 rounded-full bg-blue-500" />Pending</Badge>;
+      return <Badge variant="secondary" className="bg-info-surface text-info-on-surface border-0 gap-1"><span className="h-1.5 w-1.5 rounded-full bg-info" />Pending</Badge>;
     case "in_transit":
-      return <Badge variant="secondary" className="bg-amber-100 text-amber-800 border-0 gap-1"><span className="h-1.5 w-1.5 rounded-full bg-amber-500" />In Transit</Badge>;
+      return <Badge variant="secondary" className="bg-warning-surface text-warning-on-surface border-0 gap-1"><span className="h-1.5 w-1.5 rounded-full bg-warning" />In Transit</Badge>;
     case "canceled":
-      return <Badge variant="secondary" className="bg-red-100 text-red-800 border-0 gap-1"><span className="h-1.5 w-1.5 rounded-full bg-red-500" />Canceled</Badge>;
+      return <Badge variant="secondary" className="bg-critical-surface text-critical-on-surface border-0 gap-1"><span className="h-1.5 w-1.5 rounded-full bg-destructive" />Canceled</Badge>;
     case "failed":
-      return <Badge variant="secondary" className="bg-red-100 text-red-800 border-0 gap-1"><span className="h-1.5 w-1.5 rounded-full bg-red-500" />Failed</Badge>;
+      return <Badge variant="secondary" className="bg-critical-surface text-critical-on-surface border-0 gap-1"><span className="h-1.5 w-1.5 rounded-full bg-destructive" />Failed</Badge>;
     default:
       return <Badge variant="secondary">{status}</Badge>;
   }
@@ -157,11 +175,13 @@ export default function Payments() {
   const { data: payments = [], isLoading, isError: paymentsError, refetch: refetchPayments } = useQuery({
     queryKey: ["payments-overview"],
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from("invoices")
-        .select("id, customer_id, amount_paid, amount_due, status, paid_at, created_at, due_date, description, customers(name)")
-        .order("created_at", { ascending: false });
-      if (error) throw error;
+      const data = await paginateAll<any>((from, to) =>
+        supabase
+          .from("invoices")
+          .select("id, customer_id, amount_paid, amount_due, status, paid_at, created_at, due_date, description, customers(name)")
+          .order("created_at", { ascending: false })
+          .range(from, to)
+      );
       // Only include invoices that represent actual payment activity.
       // Unpaid / sent invoices belong on the Invoices page, not Payments.
       const PAYMENT_STATUSES = new Set([
@@ -366,7 +386,7 @@ export default function Payments() {
     try {
       const priceOverride = subPrice ? parseFloat(subPrice) : undefined;
       const { data, error } = await supabase.functions.invoke("manage-invoices", {
-        body: { action: "create_subscription", customer_id: subCustomerId, property_id: subLocationId, price_override: priceOverride },
+        body: { action: "create_subscription", customer_id: subCustomerId, location_id: subLocationId, price_override: priceOverride },
       });
       if (error) throw error;
       if (data?.error) throw new Error(data.error);
@@ -396,7 +416,7 @@ export default function Payments() {
     try {
       const priceOverride = linkPrice ? parseFloat(linkPrice) : undefined;
       const { data, error } = await supabase.functions.invoke("manage-invoices", {
-        body: { action: "create_subscription_link", customer_id: linkCustomerId, property_id: linkLocationId, price_override: priceOverride },
+        body: { action: "create_subscription_link", customer_id: linkCustomerId, location_id: linkLocationId, price_override: priceOverride },
       });
       if (error) throw error;
       if (data?.error) throw new Error(data.error);
@@ -470,7 +490,7 @@ export default function Payments() {
       p.due_date && p.paid_at && new Date(p.paid_at) >= cutoff,
     );
     if (withDue.length === 0) return 0;
-    const onTime = withDue.filter(p => new Date(p.paid_at!) <= new Date(p.due_date!));
+    const onTime = withDue.filter(p => new Date(p.paid_at!) <= parseDateOnly(p.due_date!));
     return Math.round((onTime.length / withDue.length) * 100);
   }, [paidPayments]);
 
@@ -565,13 +585,13 @@ export default function Payments() {
     if (subSuccessHandledRef.current) return;
     const subSuccess = searchParams.get("sub_success");
     const customerId = searchParams.get("customer_id");
-    const locationId = searchParams.get("property_id");
+    const locationId = searchParams.get("location_id");
     if (subSuccess === "true" && customerId && locationId) {
       subSuccessHandledRef.current = true;
       (async () => {
         try {
           const { error } = await supabase.functions.invoke("manage-invoices", {
-            body: { action: "save_subscription_result", customer_id: customerId, property_id: locationId },
+            body: { action: "save_subscription_result", customer_id: customerId, location_id: locationId },
           });
           if (error) throw error;
           toast({ title: "Subscription activated!" });
@@ -591,12 +611,12 @@ export default function Payments() {
       <MobileHeader
         title="Payments"
         rightActions={
-          <button onClick={() => navigate("/settings")} className="text-primary-foreground/90 text-xs font-semibold px-2 py-1 rounded-lg hover:bg-white/10 transition-colors">Settings</button>
+          <button onClick={() => navigate("/settings")} className="text-primary text-xs font-semibold px-2 py-1 rounded-lg hover:bg-muted transition-colors">Settings</button>
         }
       />
 
       {/* Desktop header */}
-      <div className="hidden md:block max-w-7xl mx-auto px-6 pt-6">
+      <div className="hidden md:block w-full px-6 pt-6">
         <PageHeader
           title="Payments"
           subtitle="Deposits, transactions, autopay and subscriptions"
@@ -607,7 +627,7 @@ export default function Payments() {
         />
       </div>
 
-      <div className="max-w-7xl mx-auto px-4 md:px-6 py-4 md:py-6 space-y-4 md:space-y-6">
+      <div className="w-full px-4 md:px-6 py-4 md:py-6 space-y-4 md:space-y-6">
         {/* Tabs */}
         <Tabs value={activeTab} onValueChange={(v) => {
           const next = new URLSearchParams(searchParams);
@@ -664,20 +684,20 @@ export default function Payments() {
 
             {/* Payments Table */}
             <div>
-              <GradientPanelHeader className="rounded-xl shadow-md space-y-3 mb-4">
+              <GradientPanelHeader className="space-y-3 mb-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
-                    <h2 className="text-lg font-extrabold text-primary-foreground tracking-tight">All payments</h2>
-                    <span className="text-sm text-primary-foreground/70">({filtered.length} results)</span>
+                    <h2 className="text-lg font-display font-bold text-heading tracking-normal">All payments</h2>
+                    <span className="text-sm text-muted-foreground">({filtered.length} results)</span>
                   </div>
                   <div className="relative w-full sm:w-64">
-                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-primary-foreground/60" />
+                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none" />
                     <input
                       type="text"
                       value={search}
                       onChange={e => setSearch(e.target.value)}
                       placeholder="Search payments..."
-                      className="w-full rounded-lg border border-primary-foreground/20 bg-primary-foreground/10 py-2 pl-9 pr-3 text-sm text-primary-foreground placeholder:text-primary-foreground/60 focus:outline-none focus:ring-2 focus:ring-primary-foreground/40"
+                      className="w-full rounded-full border border-transparent bg-muted/70 py-2 pl-9 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus-visible:ring-[3px] focus-visible:ring-ring/20"
                     />
                   </div>
                 </div>
@@ -686,9 +706,9 @@ export default function Payments() {
                 <div className="flex gap-2 flex-wrap">
                   <Popover open={statusPopoverOpen} onOpenChange={setStatusPopoverOpen}>
                     <PopoverTrigger asChild>
-                      <Button variant="outline" className="gap-2 text-sm font-medium rounded-full border-primary-foreground/30 bg-primary-foreground/10 text-primary-foreground hover:bg-primary-foreground/20 hover:text-primary-foreground">
+                      <Button variant="outline" className="gap-2 text-sm font-medium rounded-full bg-muted border-transparent text-foreground hover:bg-muted">
                         Status
-                        <span className="text-primary-foreground/60">|</span>
+                        <span className="text-muted-foreground/50">|</span>
                         <span>{statusFilter === "all" ? "All" : statusFilter === "paid" ? "Succeeded" : statusFilter === "pending" ? "Pending" : statusFilter === "disputed" ? "In dispute" : statusFilter === "refunded" ? "Refunded" : statusFilter === "partial_refund" ? "Partially refunded" : "Failed"}</span>
                       </Button>
                     </PopoverTrigger>
@@ -1118,9 +1138,10 @@ export default function Payments() {
                           : c.payment_method_type === "us_bank_account" || c.payment_method_type === "ach_debit"
                           ? "Bank payment (ACH)"
                           : c.payment_method_type;
-                        // TODO(verify): confirm the webhook writes `tip` in dollars
-                        // (multiplied by 100 below). If webhook stores cents, drop the *100.
-                        const tipAmount = c.metadata?.tip ? parseFloat(c.metadata.tip) : 0;
+                        // Verified: no edge function writes a `tip` key today, and the
+                        // checkout flow collects tips in dollars. Keep dollars as the
+                        // contract and normalise to cents in one place for rendering.
+                        const tipCents = c.metadata?.tip ? toCents(c.metadata.tip) : 0;
 
                         return (
                           <TableRow key={c.id} className="hover:bg-muted/30 cursor-pointer" onClick={() => navigate(`/payments/transaction/${c.id}`)}>
@@ -1187,7 +1208,7 @@ export default function Payments() {
                                 : formatStripeCents(c.amount)}
                             </TableCell>
                             <TableCell className="text-sm text-foreground text-right">
-                              {tipAmount > 0 ? formatStripeCents(tipAmount * 100) : ""}
+                              {tipCents > 0 ? formatStripeCents(tipCents) : ""}
                             </TableCell>
                             <TableCell className="text-sm text-foreground">
                               {c.invoice_id ? c.invoice_id.replace("in_", "").slice(0, 6) : "—"}
@@ -1309,8 +1330,8 @@ export default function Payments() {
                           {m.exp_month && m.exp_year ? ` (${m.exp_month}/${String(m.exp_year).slice(-2)})` : ""}
                         </TableCell>
                         <TableCell>
-                          <Badge variant="secondary" className="bg-emerald-100 text-emerald-800 border-0 gap-1">
-                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                          <Badge variant="secondary" className="bg-success-surface text-success-on-surface border-0 gap-1">
+                            <span className="h-1.5 w-1.5 rounded-full bg-success" />
                             Active
                           </Badge>
                         </TableCell>
@@ -1429,12 +1450,12 @@ export default function Payments() {
                         </TableCell>
                         <TableCell>
                           {s.status === "active" ? (
-                            <Badge variant="secondary" className="bg-emerald-100 text-emerald-800 border-0 gap-1">
-                              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />Active
+                            <Badge variant="secondary" className="bg-success-surface text-success-on-surface border-0 gap-1">
+                              <span className="h-1.5 w-1.5 rounded-full bg-success" />Active
                             </Badge>
                           ) : s.status === "canceled" ? (
-                            <Badge variant="secondary" className="bg-red-100 text-red-800 border-0 gap-1">
-                              <span className="h-1.5 w-1.5 rounded-full bg-red-500" />Canceled
+                            <Badge variant="secondary" className="bg-critical-surface text-critical-on-surface border-0 gap-1">
+                              <span className="h-1.5 w-1.5 rounded-full bg-destructive" />Canceled
                             </Badge>
                           ) : (
                             <Badge variant="secondary">{s.status}</Badge>

@@ -1,3 +1,4 @@
+import { openNavigation, getNavigationUrl, getMultiStopNavigationUrl } from "@/lib/pool-data";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { getSignedUrl, removeStoredPaths } from "@/lib/storage-utils";
@@ -12,10 +13,15 @@ import { Separator } from "@/components/ui/separator";
 import {
   Tag, X, MapPin, Send, Trash2, Pencil, Check, MessageCircle,
   Maximize2, ZoomIn, ZoomOut, Download, ChevronLeft, ChevronRight,
+  RotateCcw, RotateCw, Loader2,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
+import { toast as sonnerToast } from "sonner";
+import { softDeletePhotos, restorePhotos } from "@/lib/photo-trash";
 import { useAuth } from "@/hooks/useAuth";
 import { injectExif } from "@/lib/exif";
+import { rotateStoredImage } from "@/lib/rotate-image";
+import { saveBlob } from "@/lib/save-file";
 
 export interface LightboxPhoto {
   id: string;
@@ -23,7 +29,7 @@ export interface LightboxPhoto {
   caption: string | null;
   category: string | null;
   created_at: string;
-  property_id: string;
+  location_id: string;
   uploaded_by: string | null;
   media_type: "photo" | "video";
   taken_at?: string | null;
@@ -50,16 +56,26 @@ interface PhotoComment {
 
 const TAG_OPTIONS = ["Before & After", "Equipment", "Water Condition", "Repair", "General", "Issue"];
 
+const localTimeZone = (() => {
+  try {
+    const parts = new Intl.DateTimeFormat(undefined, { timeZoneName: "short" }).formatToParts(new Date());
+    return parts.find((p) => p.type === "timeZoneName")?.value ?? "";
+  } catch {
+    return "";
+  }
+})();
+
 function ToolbarBtn({
-  label, onClick, children, danger,
-}: { label: string; onClick: () => void; children: React.ReactNode; danger?: boolean }) {
+  label, onClick, children, danger, disabled,
+}: { label: string; onClick: () => void; children: React.ReactNode; danger?: boolean; disabled?: boolean }) {
   return (
     <button
       type="button"
       onClick={onClick}
+      disabled={disabled}
       title={label}
       aria-label={label}
-      className={`p-2 rounded-md transition-colors ${danger ? "text-destructive hover:bg-destructive/10" : "text-foreground hover:bg-muted"}`}
+      className={`p-2 rounded-md transition-colors disabled:opacity-40 disabled:pointer-events-none ${danger ? "text-destructive hover:bg-destructive/10" : "text-foreground hover:bg-muted"}`}
     >
       {children}
     </button>
@@ -79,6 +95,8 @@ interface Props {
   uploaderInitials: string;
   videoUrl?: string;
   thumbUrl?: string;
+  /** photo_url -> already-loaded grid thumbnail, used as an instant placeholder. */
+  thumbUrls?: Map<string, string>;
   onChanged?: () => void;
   /**
    * Read-only mode for unauthenticated / public views. Hides destructive
@@ -93,7 +111,7 @@ export function PhotoLightbox({
   photos,
   index,
   onIndexChange,
-  onClose, location, uploaderName, uploaderInitials, videoUrl, thumbUrl,
+  onClose, location, uploaderName, uploaderInitials, videoUrl, thumbUrl, thumbUrls,
   onChanged,
   readOnly = false,
 }: Props) {
@@ -108,9 +126,26 @@ export function PhotoLightbox({
   const canNavigate = hasList && photos!.length > 1 && typeof onIndexChange === "function";
 
   const [fullUrl, setFullUrl] = useState<string | null>(null);
+  // The URL actually painted. It only swaps once the next image has fully
+  // decoded, so the current photo stays on screen during navigation.
+  const [displayedUrl, setDisplayedUrl] = useState<string | null>(null);
+  // True while the painted image is only the low-res grid thumbnail.
+  const [showingPlaceholder, setShowingPlaceholder] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
   const [zoom, setZoom] = useState(1);
+  // Live preview rotation (degrees clockwise) while the corrected file saves.
+  const [previewRotation, setPreviewRotation] = useState(0);
+  const [rotating, setRotating] = useState(false);
+  // Net degrees tapped but not yet written to storage, plus a guard so only
+  // one download/rotate/upload cycle runs at a time (concurrent cycles would
+  // each start from the pre-rotation file and clobber each other).
+  const pendingRotationRef = useRef(0);
+  const rotationRunningRef = useRef(false);
   const mediaWrapRef = useRef<HTMLDivElement>(null);
+  // photo.id -> signed URL, so revisiting a neighbour is instant.
+  const urlCacheRef = useRef<Map<string, string>>(new Map());
+  // photo.id -> decoded <img>, keeps bitmaps warm so swipes paint instantly.
+  const decodedRef = useRef<Map<string, HTMLImageElement>>(new Map());
 
   const [editingCaption, setEditingCaption] = useState(false);
   const [captionDraft, setCaptionDraft] = useState("");
@@ -135,18 +170,96 @@ export function PhotoLightbox({
   useEffect(() => {
     if (!photo || photo.media_type === "video") return;
     setImgLoaded(false);
-    setFullUrl(null);
     setZoom(1);
+    setPreviewRotation(0);
+    pendingRotationRef.current = 0;
+    // Paint the already-cached grid thumbnail instantly so the lightbox never
+    // opens empty while the full-size signed URL is being fetched.
+    const cachedFull = urlCacheRef.current.get(photo.id);
+    if (!cachedFull) {
+      const thumb = thumbUrls?.get(photo.photo_url) ?? thumbUrl;
+      if (thumb) { setDisplayedUrl(thumb); setShowingPlaceholder(true); }
+    } else {
+      setShowingPlaceholder(false);
+    }
     if (readOnly) {
       setFullUrl(photo.photo_url);
       return;
     }
+    if (cachedFull) {
+      setFullUrl(cachedFull);
+      return;
+    }
     let cancelled = false;
+    // Prefer the pre-baked d1200 derivative (CompanyCam model): a plain object
+    // fetch with no resize step. Falls back to the transform path when the
+    // ladder isn't present (legacy rows / failed generation).
+    const folder = photo.photo_url.includes("/")
+      ? photo.photo_url.replace(/^location-photos\//, "").split("/")[0]
+      : null;
+    const photoId = photo.photo_url.split("/").pop()?.replace(/\.[^.]+$/, "");
+    if (folder && photoId && !readOnly) {
+      const derivPath = `location-photos/${folder}/d1200/${photoId}.jpg`;
+      getSignedUrl(derivPath, 3600).then((u) => {
+        if (cancelled) return;
+        if (u) {
+          urlCacheRef.current.set(photo.id, u);
+          setFullUrl(u);
+          return;
+        }
+        // No derivative — legacy transform path.
+        return getSignedUrl(photo.photo_url, 3600, { width: 1600, height: 1600, quality: 80 }).then((u2) => {
+          if (cancelled) return;
+          if (u2) urlCacheRef.current.set(photo.id, u2);
+          setFullUrl(u2);
+        });
+      });
+      return () => { cancelled = true; };
+    }
     getSignedUrl(photo.photo_url, 3600, { width: 1600, height: 1600, quality: 80 }).then((u) => {
-      if (!cancelled) setFullUrl(u);
+      if (cancelled) return;
+      if (u) urlCacheRef.current.set(photo.id, u);
+      setFullUrl(u);
     });
     return () => { cancelled = true; };
-  }, [photo?.id, photo?.photo_url, photo?.media_type, readOnly]);
+  }, [photo?.id, photo?.photo_url, photo?.media_type, readOnly, thumbUrl, thumbUrls]);
+
+  // Prefetch a window of photos around the current one and keep the decoded
+  // bitmaps referenced, so swiping never waits on a network round-trip.
+  useEffect(() => {
+    if (!hasList || !photos || photos.length < 2) return;
+    const len = photos.length;
+    const WINDOW = 4;
+    const offsets: number[] = [];
+    for (let i = 1; i <= WINDOW; i++) { offsets.push(i, -i); }
+    const neighbours = offsets.map((o) => photos[(safeIndex + o + len * WINDOW) % len]);
+    let cancelled = false;
+    (async () => {
+      for (const p of neighbours) {
+        if (cancelled || !p || p.media_type === "video" || p.id === photo?.id) continue;
+        if (decodedRef.current.has(p.id)) continue;
+        let url = urlCacheRef.current.get(p.id) || null;
+        if (!url) {
+          if (readOnly) url = p.photo_url;
+          else url = await getSignedUrl(p.photo_url, 3600, { width: 1600, height: 1600, quality: 80 });
+          if (cancelled || !url) continue;
+          urlCacheRef.current.set(p.id, url);
+        }
+        const img = new Image();
+        img.decoding = "async";
+        img.src = url;
+        try { await img.decode(); } catch { /* ignore */ }
+        if (cancelled) continue;
+        // Hold a reference so the browser keeps the decoded bitmap around.
+        decodedRef.current.set(p.id, img);
+        if (decodedRef.current.size > 24) {
+          const oldest = decodedRef.current.keys().next().value as string | undefined;
+          if (oldest) decodedRef.current.delete(oldest);
+        }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [hasList, photos, safeIndex, photo?.id, readOnly]);
 
   useEffect(() => {
     if (!photo || readOnly) return;
@@ -286,14 +399,24 @@ export function PhotoLightbox({
 
   async function deletePhoto() {
     if (!photo || readOnly) return;
-    if (!confirm("Delete this photo? This cannot be undone.")) return;
-    const { error } = await supabase.from("location_photos").delete().eq("id", photo.id);
+    if (!confirm("Delete this photo? You can undo this right after.")) return;
+    const { error } = await softDeletePhotos([photo.id], photo.uploaded_by ?? null);
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       return;
     }
-    removeStoredPaths([photo.photo_url]).catch(() => {});
-    toast({ title: "Photo deleted" });
+    const deletedId = photo.id;
+    sonnerToast.success("Photo deleted", {
+      description: "It's kept in trash — nothing is erased.",
+      action: {
+        label: "Undo",
+        onClick: async () => {
+          await restorePhotos([deletedId]);
+          onChanged?.();
+        },
+      },
+      duration: 10000,
+    });
     onChanged?.();
     onClose();
   }
@@ -309,17 +432,18 @@ export function PhotoLightbox({
       const blob = isPhoto
         ? await injectExif(
             downloadedBlob.type ? downloadedBlob : new Blob([downloadedBlob], { type: "image/jpeg" }),
-            { lat: photo.lat, lng: photo.lng, takenAt: photo.taken_at ?? photo.created_at },
+            {
+              lat: photo.lat,
+              lng: photo.lng,
+              takenAt: photo.taken_at ?? photo.created_at,
+              caption: photo.caption ?? null,
+            },
           )
         : downloadedBlob;
-      const a = document.createElement("a");
-      const objUrl = URL.createObjectURL(blob);
-      a.href = objUrl;
-      a.download = photo.photo_url.split("/").pop() || `photo-${photo.id}.jpg`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(objUrl);
+      const name =
+        photo.photo_url.split("/").pop()?.split("?")[0] ||
+        `photo-${photo.id}.${isPhoto ? "jpg" : "mp4"}`;
+      await saveBlob(blob, name);
     } catch {
       toast({ title: "Error", description: "Failed to download", variant: "destructive" });
     }
@@ -335,6 +459,67 @@ export function PhotoLightbox({
     }
   }
 
+  /**
+   * Free, client-side rotation: spin the preview instantly, then rewrite the
+   * stored file so gallery thumbnails and downloads match.
+   */
+  function rotatePhoto(degrees: number) {
+    if (!photo || readOnly || photo.media_type !== "photo") return;
+    // The preview always follows the taps 1:1 and instantly.
+    setPreviewRotation((r) => (((r + degrees) % 360) + 360) % 360);
+    pendingRotationRef.current = (((pendingRotationRef.current + degrees) % 360) + 360) % 360;
+    void drainRotations(photo.id, photo.photo_url);
+  }
+
+  /**
+   * Applies queued rotations one cycle at a time. Rapid taps collapse into a
+   * single net rotation, so the saved file can never drift from the preview.
+   */
+  async function drainRotations(photoId: string, storedPath: string) {
+    if (rotationRunningRef.current) return;
+    rotationRunningRef.current = true;
+    setRotating(true);
+    try {
+      while (pendingRotationRef.current % 360 !== 0) {
+        const net = pendingRotationRef.current;
+        pendingRotationRef.current = 0;
+        try {
+          await rotateStoredImage(storedPath, net);
+        } catch (e: any) {
+          // Put the failed rotation back on the preview's books and stop.
+          setPreviewRotation((r) => (((r - net) % 360) + 360) % 360);
+          toast({ title: "Error", description: e?.message || "Couldn't rotate photo", variant: "destructive" });
+          return;
+        }
+      }
+      // Storage now matches what's on screen: re-sign (cache-busted) and drop
+      // the CSS preview once the corrected file has been swapped in.
+      urlCacheRef.current.delete(photoId);
+      decodedRef.current.delete(photoId);
+      const fresh = await getSignedUrl(storedPath, 3600, { width: 1600, height: 1600, quality: 80 });
+      if (fresh) {
+        const busted = `${fresh}${fresh.includes("?") ? "&" : "?"}r=${Date.now()}`;
+        urlCacheRef.current.set(photoId, busted);
+        const img = new Image();
+        img.decoding = "async";
+        img.src = busted;
+        try { await img.decode(); } catch { /* ignore */ }
+        if (pendingRotationRef.current % 360 === 0) {
+          setDisplayedUrl(busted);
+          setFullUrl(busted);
+          setShowingPlaceholder(false);
+          setPreviewRotation(0);
+        }
+      }
+      onChanged?.();
+    } finally {
+      rotationRunningRef.current = false;
+      setRotating(false);
+      // A tap that landed during the final swap starts a fresh cycle.
+      if (pendingRotationRef.current % 360 !== 0) void drainRotations(photoId, storedPath);
+    }
+  }
+
   if (!photo) return null;
 
   const addressLine = location
@@ -343,24 +528,24 @@ export function PhotoLightbox({
     : null;
 
   const gridClass = readOnly
-    ? "grid grid-cols-1 h-full bg-background"
-    : "grid grid-cols-1 md:grid-cols-[1fr_400px] h-full bg-background";
+    ? "grid grid-cols-1 h-full min-h-0 bg-background"
+    : "grid grid-cols-1 grid-rows-[55vh_1fr] md:grid-rows-1 md:grid-cols-[1fr_400px] h-full min-h-0 bg-background";
 
   return (
     <Dialog open={!!photo} onOpenChange={(o) => !o && onClose()}>
       <DialogContent
-        className="p-0 max-w-[1200px] w-[95vw] h-[90vh] overflow-hidden gap-0 sm:rounded-xl"
+        className="p-0 w-screen h-[100dvh] max-w-[100vw] rounded-none overflow-hidden gap-0 md:w-[95vw] md:h-[90vh] md:max-w-[1200px] md:rounded-xl"
       >
         <div className={gridClass}>
           <div
             ref={mediaWrapRef}
-            className="relative bg-black flex items-center justify-center overflow-hidden group/media"
+            className="relative bg-black flex items-center justify-center overflow-hidden min-h-0 group/media"
             onPointerDown={onPointerDown}
             onPointerUp={onPointerUp}
             onPointerCancel={() => { swipeStartX.current = null; }}
           >
             {photo.media_type === "photo" && (
-              <div className="absolute top-3 left-3 z-20 opacity-0 group-hover/media:opacity-100 transition-opacity">
+              <div className="absolute top-3 left-3 z-20 opacity-100 md:opacity-0 md:group-hover/media:opacity-100 transition-opacity">
                 <div className="flex items-center gap-0.5 bg-background/95 backdrop-blur rounded-lg shadow-lg border border-border px-1 py-1">
                   <ToolbarBtn label="Fullscreen" onClick={toggleFullscreen}>
                     <Maximize2 className="h-4 w-4" strokeWidth={2.5} />
@@ -371,6 +556,16 @@ export function PhotoLightbox({
                   <ToolbarBtn label="Zoom in" onClick={() => setZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))}>
                     <ZoomIn className="h-4 w-4" strokeWidth={2.5} />
                   </ToolbarBtn>
+                  {!readOnly && (
+                    <>
+                      <ToolbarBtn label="Rotate left" onClick={() => rotatePhoto(-90)}>
+                        <RotateCcw className="h-4 w-4" strokeWidth={2.5} />
+                      </ToolbarBtn>
+                      <ToolbarBtn label="Rotate right" onClick={() => rotatePhoto(90)}>
+                        <RotateCw className="h-4 w-4" strokeWidth={2.5} />
+                      </ToolbarBtn>
+                    </>
+                  )}
                   <ToolbarBtn label="Download" onClick={downloadPhoto}>
                     <Download className="h-4 w-4" strokeWidth={2.5} />
                   </ToolbarBtn>
@@ -380,6 +575,15 @@ export function PhotoLightbox({
                     </ToolbarBtn>
                   )}
                 </div>
+              </div>
+            )}
+
+            {/* Rotation status: kept in the media area (bottom-left) so it can
+                never cover the toolbar the way a toast does. */}
+            {rotating && (
+              <div className="absolute bottom-3 left-3 z-20 flex items-center gap-2 rounded-full bg-background/90 backdrop-blur px-3 py-1.5 text-xs font-medium text-foreground shadow-lg border border-border">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.5} />
+                Saving rotation…
               </div>
             )}
 
@@ -417,14 +621,30 @@ export function PhotoLightbox({
               />
             ) : (
               <>
-                {fullUrl && (
+                {displayedUrl && (
                   <img
-                    src={fullUrl}
+                    src={displayedUrl}
                     alt={photo.caption || "Photo"}
-                    onLoad={() => setImgLoaded(true)}
-                    style={{ transform: `scale(${zoom})`, transition: "transform 0.15s ease-out", cursor: zoom > 1 ? "move" : "default" }}
+                    style={{
+                      transform: `rotate(${previewRotation}deg) scale(${zoom})`,
+                      transition: "transform 0.15s ease-out",
+                      filter: showingPlaceholder ? "blur(6px)" : undefined,
+                      cursor: zoom > 1 ? "move" : "default",
+                    }}
                     className="relative max-w-full max-h-full object-contain select-none"
                     draggable={false}
+                  />
+                )}
+                {/* Hidden loader: swaps the visible image only once decoded. */}
+                {fullUrl && fullUrl !== displayedUrl && (
+                  <img
+                    key={fullUrl}
+                    src={fullUrl}
+                    alt=""
+                    aria-hidden
+                    className="hidden"
+                    onLoad={() => { setDisplayedUrl(fullUrl); setShowingPlaceholder(false); setImgLoaded(true); }}
+                    onError={() => { setDisplayedUrl(fullUrl); setShowingPlaceholder(false); setImgLoaded(true); }}
                   />
                 )}
               </>
@@ -434,6 +654,15 @@ export function PhotoLightbox({
               <button
                 onClick={onClose}
                 className="absolute top-3 right-3 z-30 p-1.5 rounded-md bg-background/80 hover:bg-background transition-colors"
+                aria-label="Close"
+              >
+                <X className="h-5 w-5" strokeWidth={2.5} />
+              </button>
+            )}
+            {!readOnly && (
+              <button
+                onClick={onClose}
+                className="absolute top-3 right-3 z-30 p-1.5 rounded-md bg-background/80 hover:bg-background transition-colors md:hidden"
                 aria-label="Close"
               >
                 <X className="h-5 w-5" strokeWidth={2.5} />
@@ -463,7 +692,7 @@ export function PhotoLightbox({
                 )}
                 {photo.lat != null && photo.lng != null && (
                   <a
-                    href={`https://www.google.com/maps?q=${photo.lat},${photo.lng}`}
+                    href={getNavigationUrl(`${photo.lat},${photo.lng}`)} onClick={(e) => openNavigation(`${photo.lat},${photo.lng}`, e)}
                     target="_blank"
                     rel="noreferrer"
                     className="text-xs text-primary hover:underline mt-1 flex items-center gap-1 font-mono"
@@ -482,10 +711,12 @@ export function PhotoLightbox({
                   <div>
                     <p className="text-sm font-semibold text-foreground">{uploaderName}</p>
                     <p className="text-xs text-muted-foreground">
-                      {format(parseISO(photo.taken_at || photo.created_at), "MM/dd/yyyy, h:mm a")}
-                      {photo.taken_at && photo.taken_at !== photo.created_at && (
-                        <span className="ml-1 opacity-60">(taken)</span>
-                      )}
+                      <span className="opacity-60">Taken</span>{" "}
+                      {format(parseISO(photo.taken_at || photo.created_at), "MM/dd/yyyy, h:mm a")} {localTimeZone}
+                    </p>
+                    <p className="text-xs text-muted-foreground">
+                      <span className="opacity-60">Uploaded</span>{" "}
+                      {format(parseISO(photo.created_at), "MM/dd/yyyy, h:mm a")} {localTimeZone}
                     </p>
                   </div>
                 </div>

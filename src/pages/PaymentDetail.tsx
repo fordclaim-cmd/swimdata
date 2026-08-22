@@ -153,7 +153,7 @@ export default function PaymentDetail() {
   const statusColor = isRefunded
     ? "bg-amber-100 text-amber-800"
     : isSucceeded
-    ? "bg-emerald-100 text-emerald-800"
+    ? "bg-success-surface text-success-on-surface"
     : isPending
     ? "bg-blue-100 text-blue-800"
     : "bg-red-100 text-red-800";
@@ -176,15 +176,15 @@ export default function PaymentDetail() {
 
   return (
     <div className="min-h-screen bg-background">
-      <div className="max-w-6xl mx-auto px-4 md:px-6 py-6">
+      <div className="w-full px-4 md:px-6 py-6">
         {/* Top bar with blue accent */}
-        <div className="h-1 bg-primary rounded-t-lg -mb-0" />
+        
 
         <div className="flex flex-col lg:flex-row gap-6">
           {/* Main content */}
           <div className="flex-1 space-y-6">
             {/* Header card */}
-            <Card className="rounded-t-none border-t-0">
+            <Card>
               <CardContent className="p-6">
                 <div className="flex items-start justify-between">
                   <div className="flex items-center gap-3">
@@ -231,7 +231,7 @@ export default function PaymentDetail() {
 
                     <Button
                       size="sm"
-                      className="bg-emerald-700 hover:bg-emerald-800 text-white"
+                      className=""
                       onClick={() => {
                         if (charge.receipt_url) {
                           window.open(charge.receipt_url, "_blank");
@@ -257,7 +257,7 @@ export default function PaymentDetail() {
                         {charge.customer_name || "Unknown Customer"}
                       </p>
                       {isSucceeded && (
-                        <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />
+                        <span className="h-2.5 w-2.5 rounded-full bg-success" />
                       )}
                     </div>
                     {charge.customer_address && (
@@ -381,7 +381,7 @@ export default function PaymentDetail() {
               {/* Collected */}
               <div className="flex items-start gap-3">
                 <div className={`h-6 w-6 rounded-full flex items-center justify-center shrink-0 ${
-                  isSucceeded ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"
+                  isSucceeded ? "bg-success-surface text-success-on-surface" : "bg-muted text-muted-foreground"
                 }`}>
                   {isSucceeded && <CheckCircle2 className="h-4 w-4" />}
                 </div>

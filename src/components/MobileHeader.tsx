@@ -10,26 +10,29 @@ interface MobileHeaderProps {
   rightActions?: ReactNode;
 }
 
+/**
+ * Mobile top bar — Jobber style: solid white surface, dark heading text,
+ * hairline bottom border, green back-chevron.
+ */
 export default function MobileHeader({ title, subtitle, onBack, showBack, rightActions }: MobileHeaderProps) {
   const navigate = useNavigate();
   const showBackBtn = showBack || !!onBack;
 
   return (
     <>
-      <div className="md:hidden backdrop-blur-lg px-4 pb-1.5 pt-[env(safe-area-inset-top)] flex items-center gap-3 fixed top-0 left-0 right-0 z-50 shadow-[0_1px_12px_-2px_hsl(211_60%_20%/0.25)] isolate">
-        <div className="absolute inset-0 -z-10 pool-gradient opacity-[0.92]" />
+      <div className="md:hidden px-4 pb-1.5 pt-[env(safe-area-inset-top)] flex items-center gap-3 fixed top-0 left-0 right-0 z-50 bg-card border-b border-border isolate">
       {showBackBtn && (
         <button
           onClick={onBack || (() => navigate(-1))}
           aria-label="Go back"
-          className="relative text-primary-foreground p-1.5 -ml-1 rounded-lg hover:bg-white/10 active:bg-white/20 active:scale-90 transition-[transform,background-color] duration-150"
+          className="relative text-primary p-1.5 -ml-1 rounded-lg hover:bg-muted active:bg-muted active:scale-90 transition-[transform,background-color] duration-150"
         >
           <ArrowLeft className="h-5 w-5" />
         </button>
       )}
       <div className={`relative flex-1 min-w-0 ${!showBackBtn ? 'text-center' : ''}`}>
-        <h1 className="text-base font-bold text-primary-foreground tracking-tight truncate">{title}</h1>
-        {subtitle && <p className="text-[11px] text-primary-foreground/75 truncate mt-0.5">{subtitle}</p>}
+        <h1 className="font-display text-base font-bold text-heading tracking-normal truncate">{title}</h1>
+        {subtitle && <p className="text-[11px] text-muted-foreground truncate mt-0.5">{subtitle}</p>}
       </div>
       <div className="relative flex items-center gap-1 shrink-0">
         {rightActions}
