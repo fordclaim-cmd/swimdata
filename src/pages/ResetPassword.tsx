@@ -144,7 +144,7 @@ export default function ResetPassword() {
 
   async function handleResend(e: React.FormEvent) {
     e.preventDefault();
-    let email = resendIdentifier.trim();
+    const email = resendIdentifier.trim();
     if (!email) return;
     setResendLoading(true);
     try {

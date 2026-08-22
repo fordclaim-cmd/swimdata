@@ -35,9 +35,9 @@ export function AppUpdatePrompt() {
     if (Capacitor.isNativePlatform()) {
       // In the native webview this opens the store page; the OS then offers
       // the native store app when the user taps the store link.
-      safeOpenExternal(url) || window.open(fallback, "_blank");
+      if (!safeOpenExternal(url)) window.open(fallback, "_blank");
     } else {
-      safeOpenExternal(url) || window.open(fallback, "_blank");
+      if (!safeOpenExternal(url)) window.open(fallback, "_blank");
     }
   };
 

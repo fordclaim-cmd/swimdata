@@ -76,7 +76,7 @@ export default function Auth() {
     e.preventDefault();
     setLoading(true);
 
-    let loginEmail = identifier.trim();
+    const loginEmail = identifier.trim();
     try {
       if (!loginEmail.includes("@")) {
         toast({ title: "Invalid login", description: "Enter your email address.", variant: "destructive" });
@@ -122,7 +122,7 @@ export default function Auth() {
 
   async function handleForgotSubmit(e: React.FormEvent) {
     e.preventDefault();
-    let email = forgotEmail.trim();
+    const email = forgotEmail.trim();
     if (!email) return;
     setForgotLoading(true);
     try {
