@@ -24,14 +24,14 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
         <link rel="canonical" href={CANONICAL} />
       </Helmet>
       <header className="sticky top-0 z-40 border-b bg-white/90 backdrop-blur">
-        <div className="mx-auto max-w-6xl px-4 h-16 flex items-center justify-between">
+        <div className="mx-auto max-w-6xl px-4 h-20 flex items-center justify-between">
           <Link to="/" className="flex items-center gap-2">
                       <img
-                                              src="/4-wordmark-lockup.png"
-                                              alt="OnePolerApp"
-                                              className="h-12 w-auto object-contain"
-                                              loading="eager"
-                                            />
+                        src="/4-wordmark-lockup.png"
+                        alt="OnePolerApp"
+                        className="h-[72px] w-auto object-contain"
+                        loading="eager"
+                      />
                     </Link>
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
             <Link to="/pricing" className="text-slate-600 hover:text-slate-900">Pricing</Link>
