@@ -22,9 +22,19 @@
 import Stripe from "https://esm.sh/stripe@18.5.0?target=deno";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") || "", {
-  apiVersion: "2025-08-27.basil",
-});
+// Constructed lazily. Stripe v18 throws "Neither apiKey nor config.authenticator
+// provided" when handed an empty string, and at module scope that crash takes the
+// whole worker down with an opaque 500 before any handler runs — which is exactly
+// what happened when STRIPE_SECRET_KEY was unset. Built per request instead, so a
+// missing secret is a clear error response rather than a dead function.
+let _stripe: Stripe | null = null;
+function getStripe(): Stripe {
+  if (_stripe) return _stripe;
+  const key = Deno.env.get("STRIPE_SECRET_KEY");
+  if (!key) throw new Error("STRIPE_SECRET_KEY is not configured");
+  _stripe = new Stripe(key, { apiVersion: "2025-08-27.basil" });
+  return _stripe;
+}
 
 const supabase = createClient(
   Deno.env.get("SUPABASE_URL")!,
@@ -141,7 +151,7 @@ Deno.serve(async (req) => {
 
   let event: Stripe.Event;
   try {
-    event = await stripe.webhooks.constructEventAsync(body, signature, webhookSecret);
+    event = await getStripe().webhooks.constructEventAsync(body, signature, webhookSecret);
   } catch (err) {
     // Fail closed: an unverified body is not from Stripe.
     console.error("Signature verification failed:", err instanceof Error ? err.message : err);
@@ -186,7 +196,7 @@ Deno.serve(async (req) => {
         }
         // Re-fetch: the session's embedded subscription is not expanded, and we
         // want authoritative status/price/period rather than what the browser saw.
-        const sub = await stripe.subscriptions.retrieve(subId);
+        const sub = await getStripe().subscriptions.retrieve(subId);
         await applySubscription(sub, companyId);
         break;
       }
@@ -207,7 +217,7 @@ Deno.serve(async (req) => {
         if (!id) break;
         // Let the subscription object be the source of truth for status rather
         // than inferring it from the invoice.
-        const sub = await stripe.subscriptions.retrieve(id);
+        const sub = await getStripe().subscriptions.retrieve(id);
         await applySubscription(sub);
         break;
       }

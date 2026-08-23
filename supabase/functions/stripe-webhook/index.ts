@@ -2,9 +2,19 @@ import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
 
-const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") || "", {
-  apiVersion: "2025-08-27.basil",
-});
+// Constructed lazily. Stripe v18 throws "Neither apiKey nor config.authenticator
+// provided" when handed an empty string, and at module scope that crash takes the
+// whole worker down with an opaque 500 before any handler runs — which is exactly
+// what happened when STRIPE_SECRET_KEY was unset. Built per request instead, so a
+// missing secret is a clear error response rather than a dead function.
+let _stripe: Stripe | null = null;
+function getStripe(): Stripe {
+  if (_stripe) return _stripe;
+  const key = Deno.env.get("STRIPE_SECRET_KEY");
+  if (!key) throw new Error("STRIPE_SECRET_KEY is not configured");
+  _stripe = new Stripe(key, { apiVersion: "2025-08-27.basil" });
+  return _stripe;
+}
 
 const supabase = createClient(
   Deno.env.get("SUPABASE_URL") ?? "",
@@ -117,7 +127,7 @@ serve(async (req) => {
 
   let event: Stripe.Event;
   try {
-    event = await stripe.webhooks.constructEventAsync(body, signature, webhookSecret);
+    event = await getStripe().webhooks.constructEventAsync(body, signature, webhookSecret);
   } catch (err) {
     console.error("Webhook signature verification failed:", err.message);
     return new Response(`Webhook Error: ${err.message}`, { status: 400 });
