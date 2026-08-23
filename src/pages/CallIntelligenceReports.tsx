@@ -49,7 +49,7 @@ export default function CallIntelligenceReports() {
   useEffect(() => { load(); }, []);
 
   if (authLoading) return <div className="p-8 flex justify-center"><Loader2 className="animate-spin" /></div>;
-  if (!isAdmin) return <Navigate to="/" replace />;
+  if (!isAdmin) return <Navigate to="/home" replace />;
 
   const startCreate = () => {
     setForm({ title: `Call & Text Intelligence — ${format(new Date(), "MMM d, yyyy")}`, report_date: format(new Date(), "yyyy-MM-dd"), summary_md: "" });

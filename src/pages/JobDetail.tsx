@@ -221,10 +221,14 @@ export default function JobDetail() {
   const toggleTeamMember = async (agentId: string) => {
     if (!id) return;
     const isAssigned = teamMembers.includes(agentId);
-    if (isAssigned) {
-      await supabase.from("job_team_members").delete().eq("job_id", id).eq("agent_id", agentId);
-    } else {
-      await supabase.from("job_team_members").insert({ job_id: id, agent_id: agentId });
+    // Check errors — the UI used to invalidate regardless, showing a team
+    // state that never actually saved.
+    const { error } = isAssigned
+      ? await supabase.from("job_team_members").delete().eq("job_id", id).eq("agent_id", agentId)
+      : await supabase.from("job_team_members").insert({ job_id: id, agent_id: agentId });
+    if (error) {
+      toast({ title: "Couldn't update team", description: error.message, variant: "destructive" });
+      return;
     }
     queryClient.invalidateQueries({ queryKey: ["job-team-members", id] });
   };

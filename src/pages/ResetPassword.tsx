@@ -139,7 +139,7 @@ export default function ResetPassword() {
       return;
     }
     toast({ title: "Password updated", description: "You're signed in." });
-    navigate("/", { replace: true });
+    navigate("/home", { replace: true });
   }
 
   async function handleResend(e: React.FormEvent) {

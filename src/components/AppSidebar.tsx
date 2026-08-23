@@ -17,6 +17,7 @@ import { prefetchRoute } from "@/lib/route-prefetch";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useSignedUrl } from "@/hooks/useSignedUrl";
+import { CREATE_ACTION_COLORS } from "@/lib/create-action-colors";
 
 type SidebarRole = "admin" | "manager" | "agent" | "partner" | "hr";
 
@@ -32,17 +33,17 @@ interface NavItem {
 }
 
 const createActions = [
-  { label: "Client", icon: UserPlus, color: "text-success", path: "/add", roles: undefined as SidebarRole[] | undefined },
-  { label: "Work Order", icon: MessageSquarePlus, color: "text-warning", path: "/requests/new", roles: undefined as SidebarRole[] | undefined },
-  { label: "Quote", icon: FilePlus2, color: "text-info", path: "/quotes/new", roles: ["admin", "manager"] as SidebarRole[] },
-  { label: "Job", icon: Wrench, color: "text-orange-600", path: "/jobs/new", roles: ["admin", "manager"] as SidebarRole[] },
-  { label: "Invoice", icon: ReceiptText, color: "text-purple-600", path: "/invoices/new", roles: ["admin", "manager"] as SidebarRole[] },
+  { label: "Client", icon: UserPlus, color: CREATE_ACTION_COLORS.customer, path: "/add", roles: undefined as SidebarRole[] | undefined },
+  { label: "Work Order", icon: MessageSquarePlus, color: CREATE_ACTION_COLORS.work_order, path: "/requests/new", roles: undefined as SidebarRole[] | undefined },
+  { label: "Quote", icon: FilePlus2, color: CREATE_ACTION_COLORS.quote, path: "/quotes/new", roles: ["admin", "manager"] as SidebarRole[] },
+  { label: "Job", icon: Wrench, color: CREATE_ACTION_COLORS.job, path: "/jobs/new", roles: ["admin", "manager"] as SidebarRole[] },
+  { label: "Invoice", icon: ReceiptText, color: CREATE_ACTION_COLORS.invoice, path: "/invoices/new", roles: ["admin", "manager"] as SidebarRole[] },
 ];
 
 const navItems: NavItem[] = [
   { path: "/create", label: "Create", icon: PlusCircle, isCreate: true, roles: ["admin", "manager"] },
 
-  { path: "/", label: "Home", icon: Home },
+  { path: "/home", label: "Home", icon: Home },
   { path: "/training", label: "Training", icon: GraduationCap, roles: ["admin"] },
   { path: "/schedule", label: "Schedule", icon: Calendar, separator: true },
   {
@@ -140,7 +141,7 @@ export default function AppSidebar() {
   };
 
   const isActive = (path: string) => {
-    if (path === "/") return location.pathname === "/";
+    if (path === "/home") return location.pathname === "/home";
     const item = navItems.find((n) => n.path === path);
     if (item?.children) {
       return item.children.some((c) => location.pathname.startsWith(c.path));
@@ -272,7 +273,7 @@ export default function AppSidebar() {
               {item.separator && <Separator className="my-2 mx-3" />}
               <NavLink
                 to={item.path}
-                end={item.path === "/"}
+                end={item.path === "/home"}
                 className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-muted-foreground transition-colors duration-150 hover:bg-muted/60 hover:text-foreground"
                 activeClassName="bg-muted text-heading hover:bg-muted [&_svg]:text-heading"
                 onClick={() => setMobileOpen(false)}

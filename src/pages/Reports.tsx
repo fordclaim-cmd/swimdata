@@ -756,7 +756,7 @@ export default function Reports() {
   };
 
   if (authLoading) return null;
-  if (!canView) return <Navigate to="/" replace />;
+  if (!canView) return <Navigate to="/home" replace />;
 
   const tabs: { id: ReportTab; label: string; icon: React.ElementType }[] = [
     { id: "overview", label: "Dashboard", icon: BarChart3 },

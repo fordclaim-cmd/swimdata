@@ -50,9 +50,10 @@ export default function ExpenseTrackingTab() {
 
   const saveMileage = async () => {
     setSavingMileage(true);
+    // Upsert so a missing singleton row can't silently no-op the save.
     const { error } = await supabase
       .from("company_settings")
-      .update({ mileage_rate_cents: mileageCents, updated_at: new Date().toISOString() } as any)
+      .upsert({ id: 1, mileage_rate_cents: mileageCents, updated_at: new Date().toISOString() } as any)
       .eq("id", 1);
     setSavingMileage(false);
     if (error) toast({ title: "Couldn't save mileage rate", description: error.message, variant: "destructive" });

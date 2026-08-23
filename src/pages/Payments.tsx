@@ -87,6 +87,7 @@ const statusBadge = (status: string) => {
     case "refunded":
       return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-warning-on-surface bg-warning-surface border border-warning/30 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-warning" />Refunded</span>;
     case "partial":
+      return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-info-on-surface bg-info-surface border border-info/20 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-info" />Partial payment</span>;
     case "partial_refund":
     case "partially_refunded":
       return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-warning-on-surface bg-warning-surface border border-warning/30 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-warning" />Partially refunded</span>;
@@ -604,14 +605,14 @@ export default function Payments() {
     }
   }, [searchParams]);
 
-  if (!canAccess) return <Navigate to="/" replace />;
+  if (!canAccess) return <Navigate to="/home" replace />;
 
   return (
-    <div className="min-h-screen bg-background pb-20">
+    <div className="min-h-screen bg-background pb-[calc(5.75rem+env(safe-area-inset-bottom))]">
       <MobileHeader
         title="Payments"
         rightActions={
-          <button onClick={() => navigate("/settings")} className="text-primary text-xs font-semibold px-2 py-1 rounded-lg hover:bg-muted transition-colors">Settings</button>
+          <button onClick={() => navigate("/settings")} className="text-primary text-xs font-semibold px-3 py-2.5 min-h-[44px] rounded-lg hover:bg-muted transition-colors">Settings</button>
         }
       />
 
@@ -672,7 +673,7 @@ export default function Payments() {
                 </CardContent>
               </Card>
 
-              <Card className="border-l-4 border-l-destructive border-border">
+              <Card className="border-border">
                 <CardContent className="p-5">
                   <p className="text-sm font-semibold text-foreground mb-1">Invoices paid on time</p>
                   <p className="text-xs text-muted-foreground mb-2">Last 60 days</p>
@@ -951,7 +952,7 @@ export default function Payments() {
 
             {/* Payouts count + filters */}
             <div>
-              <p className="text-lg font-bold text-foreground">
+              <p className="text-lg font-display font-bold text-heading tracking-normal">
                 All payouts <span className="text-sm font-normal text-muted-foreground">({payouts.length} results)</span>
               </p>
               {payoutsData?.has_more && (
@@ -1028,7 +1029,7 @@ export default function Payments() {
           <TabsContent value="transactions" className="mt-6 space-y-6">
             {/* Transaction List Header */}
             <div>
-              <h2 className="text-2xl font-bold text-foreground">Payments Transaction List</h2>
+              <h2 className="text-2xl font-display font-bold text-heading">Payments Transaction List</h2>
               {chargesData?.has_more && (
                 <p className="text-xs text-muted-foreground mt-1">Showing first 100 transactions in this range.</p>
               )}
@@ -1195,7 +1196,7 @@ export default function Payments() {
                             <TableCell className="text-sm text-foreground">
                               {typeLabel}
                               {isPartialRefund && (
-                                <Badge variant="secondary" className="ml-2 bg-amber-100 text-amber-800 border-0">Partially refunded</Badge>
+                                <Badge variant="secondary" className="ml-2 bg-warning-surface text-warning-on-surface border-0">Partially refunded</Badge>
                               )}
                             </TableCell>
                             <TableCell className="text-sm text-foreground">{paidWith}</TableCell>
@@ -1242,7 +1243,7 @@ export default function Payments() {
           <TabsContent value="autopay" className="mt-6 space-y-6">
             <div className="flex items-center justify-between">
               <div>
-                <h2 className="text-2xl font-bold text-foreground">Autopay Enrollment</h2>
+                <h2 className="text-2xl font-display font-bold text-heading">Autopay Enrollment</h2>
                 <p className="text-sm text-muted-foreground mt-1">
                   Manage clients enrolled in automatic payments. Enrolled clients will be charged automatically when invoices are created.
                 </p>

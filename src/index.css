@@ -19,8 +19,12 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Prevent iOS rubber-band bounce from shifting fixed header/footer */
-html, body {
+/* Prevent iOS rubber-band bounce from shifting fixed header/footer —
+   APP SHELL ONLY. A global position:fixed here made the marketing site
+   unscrollable; the lock now applies only inside the CRM shell, which
+   adds the `app-shell` class on its root element (App.tsx). */
+html.app-shell,
+body:has(#root .app-shell) {
   position: fixed;
   width: 100%;
   height: 100%;
@@ -31,7 +35,11 @@ html, body {
 #root {
   width: 100%;
   height: 100%;
-  overflow: hidden;
+}
+
+/* Marketing pages scroll the document normally. */
+body:has(.marketing-page) {
+  overflow-y: auto;
 }
 
 /* GPU-accelerated transitions for mobile */

@@ -196,7 +196,7 @@ export default function QuoteDetail() {
     ? (editDepositType === "percent" ? Math.round(editTotalCents * editDepositValue / 100) : Math.round(editDepositValue * 100))
     : 0;
 
-  if (!canAccess) return <Navigate to="/" replace />;
+  if (!canAccess) return <Navigate to="/home" replace />;
 
   const formatCents = (cents: number) => `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
   const formatDollars = (val: number) => `$${val.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -401,9 +401,18 @@ export default function QuoteDetail() {
       } as any).select("id").single();
 
       if (jobErr) throw jobErr;
-      await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() } as any).eq("id", id!);
-
-      toast({ title: "Quote converted to job" });
+      // Check the status flip — if it fails the quote stays convertible and a
+      // retry would insert a duplicate job.
+      const { error: convErr } = await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() } as any).eq("id", id!);
+      if (convErr) {
+        toast({
+          title: "Job created, but quote not marked converted",
+          description: `${convErr.message} — don't convert again or you'll get a duplicate job.`,
+          variant: "destructive",
+        });
+      } else {
+        toast({ title: "Quote converted to job" });
+      }
       logActivity({ action: "updated", entityType: "quote", entityId: id!, entityLabel: quote?.subject || "Quote", metadata: { converted: true } });
       invalidate();
       queryClient.invalidateQueries({ queryKey: ["jobs"] });

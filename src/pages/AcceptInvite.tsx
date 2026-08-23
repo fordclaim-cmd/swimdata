@@ -153,7 +153,7 @@ export default function AcceptInvite() {
       }
 
       toast({ title: "Welcome aboard!", description: "Your account is ready." });
-      navigate("/", { replace: true });
+      navigate("/home", { replace: true });
     } catch (err: any) {
       toast({ title: "Error", description: err?.message || "Could not save your account.", variant: "destructive" });
       setSaving(false);

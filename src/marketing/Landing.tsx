@@ -93,7 +93,7 @@ export default function Landing() {
               </Link>
             </Button>
             <Button size="lg" variant="outline" className="h-12 px-8 text-base" asChild>
-              <Link to="/app/auth">Sign in</Link>
+              <Link to="/auth">Sign in</Link>
             </Button>
           </div>
           <p className="mt-4 text-sm text-slate-500">

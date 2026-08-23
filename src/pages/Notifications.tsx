@@ -147,7 +147,7 @@ export default function Notifications() {
   // Guard: only admin/manager
   useEffect(() => {
     if (role && role !== "admin" && role !== "manager") {
-      navigate("/", { replace: true });
+      navigate("/home", { replace: true });
     }
   }, [role, navigate]);
 

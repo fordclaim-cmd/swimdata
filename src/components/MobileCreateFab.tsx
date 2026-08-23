@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from "react-router-dom";
 import { Plus, Inbox, ClipboardCheck, Receipt, CircleDollarSign, FileText, Wrench, Users } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks/useAuth";
+import { CREATE_ACTION_COLORS } from "@/lib/create-action-colors";
 
 const hiddenRoutes = [
   "/requests/new",
@@ -25,13 +26,13 @@ const hiddenPrefixes = [
 ];
 
 const items = [
-  { label: "Work Order", icon: Inbox, color: "text-[hsl(25,80%,50%)]", path: "/requests/new" },
-  { label: "Task", icon: ClipboardCheck, color: "text-[hsl(210,60%,40%)]", path: "/tasks" },
-  { label: "Expense", icon: Receipt, color: "text-[hsl(25,60%,40%)]", path: "/expenses?new=1" },
-  { label: "Invoice", icon: CircleDollarSign, color: "text-[hsl(200,60%,35%)]", path: "/invoices/new" },
-  { label: "Quote", icon: FileText, color: "text-[hsl(345,40%,40%)]", path: "/quotes/new" },
-  { label: "Job", icon: Wrench, color: "text-[hsl(120,50%,35%)]", path: "/jobs/new" },
-  { label: "Client", icon: Users, color: "text-foreground", path: "/add" },
+  { label: "Work Order", icon: Inbox, color: CREATE_ACTION_COLORS.work_order, path: "/requests/new" },
+  { label: "Task", icon: ClipboardCheck, color: CREATE_ACTION_COLORS.task, path: "/tasks" },
+  { label: "Expense", icon: Receipt, color: CREATE_ACTION_COLORS.expense, path: "/expenses?new=1" },
+  { label: "Invoice", icon: CircleDollarSign, color: CREATE_ACTION_COLORS.invoice, path: "/invoices/new" },
+  { label: "Quote", icon: FileText, color: CREATE_ACTION_COLORS.quote, path: "/quotes/new" },
+  { label: "Job", icon: Wrench, color: CREATE_ACTION_COLORS.job, path: "/jobs/new" },
+  { label: "Client", icon: Users, color: CREATE_ACTION_COLORS.customer, path: "/add" },
 ];
 
 export default function MobileCreateFab() {

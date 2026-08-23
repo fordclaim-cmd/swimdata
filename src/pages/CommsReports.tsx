@@ -110,7 +110,7 @@ export default function CommsReports() {
   const { isAdmin, isManager, loading } = useAuth();
   const [tab, setTab] = useState("overview");
   if (loading) return null;
-  if (!isAdmin) return <Navigate to="/" replace />;
+  if (!isAdmin) return <Navigate to="/home" replace />;
   return (
     <div className="container w-full px-4 py-6">
       <div className="mb-4">

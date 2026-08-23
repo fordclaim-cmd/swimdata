@@ -8,7 +8,7 @@ const CANONICAL = "https://www.onepolerapp.com";
 
 const NAV = [
   { label: "Pricing", to: "/pricing" },
-  { label: "Sign in", to: "/app/auth" },
+  { label: "Sign in", to: "/auth" },
 ];
 
 /**
@@ -19,7 +19,7 @@ const NAV = [
 export function MarketingLayout({ children }: { children: React.ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="min-h-screen bg-white text-slate-900 flex flex-col">
+    <div className="marketing-page min-h-screen bg-white text-slate-900 flex flex-col">
       <Helmet>
         <link rel="canonical" href={CANONICAL} />
       </Helmet>
@@ -33,7 +33,7 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
           </Link>
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
             <Link to="/pricing" className="text-slate-600 hover:text-slate-900">Pricing</Link>
-            <Link to="/app/auth" className="text-slate-600 hover:text-slate-900">Sign in</Link>
+            <Link to="/auth" className="text-slate-600 hover:text-slate-900">Sign in</Link>
             <Button asChild>
               <Link to="/signup">Start free trial</Link>
             </Button>
@@ -49,7 +49,7 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
         {open && (
           <div className="md:hidden border-t px-4 py-3 flex flex-col gap-3 text-sm font-medium bg-white">
             <Link to="/pricing" onClick={() => setOpen(false)}>Pricing</Link>
-            <Link to="/app/auth" onClick={() => setOpen(false)}>Sign in</Link>
+            <Link to="/auth" onClick={() => setOpen(false)}>Sign in</Link>
             <Button asChild>
               <Link to="/signup" onClick={() => setOpen(false)}>Start free trial</Link>
             </Button>
@@ -77,7 +77,7 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
             <ul className="space-y-1 text-slate-500">
               <li><Link to="/pricing" className="hover:text-slate-900">Pricing</Link></li>
               <li><Link to="/signup" className="hover:text-slate-900">Start free trial</Link></li>
-              <li><Link to="/app/auth" className="hover:text-slate-900">Sign in</Link></li>
+              <li><Link to="/auth" className="hover:text-slate-900">Sign in</Link></li>
             </ul>
           </div>
           <div>

@@ -118,6 +118,7 @@ Thank you!`;
 
 function OnlinePaymentsContent() {
   const { toast } = useToast();
+  const queryClient = useQueryClient();
   const [acceptQuotePayments, setAcceptQuotePayments] = useState(true);
   const [allowDeposits, setAllowDeposits] = useState(true);
   const [defaultDepositType, setDefaultDepositType] = useState<"percent" | "flat">("percent");
@@ -232,9 +233,13 @@ function OnlinePaymentsContent() {
 
   const savePaymentSettings = async () => {
     setSavingSettings(true);
+    // Upsert (not update) so a missing singleton row can't silently no-op,
+    // and invalidate company-settings — InvoiceCreate/CollectDeposit read the
+    // accept_* flags from that key and were going stale for up to 5 minutes.
     const { error } = await supabase
       .from("company_settings")
-      .update({
+      .upsert({
+        id: 1,
         default_payment_option: defaultPaymentOption,
         accept_online_invoice_payments: acceptInvoicePayments,
         accept_online_quote_deposits: acceptQuotePayments,
@@ -247,7 +252,10 @@ function OnlinePaymentsContent() {
       .eq("id", 1);
     setSavingSettings(false);
     if (error) toast({ title: "Save failed", description: error.message, variant: "destructive" });
-    else toast({ title: "Payment settings saved" });
+    else {
+      await queryClient.invalidateQueries({ queryKey: ["company-settings"] });
+      toast({ title: "Payment settings saved" });
+    }
   };
 
   if (checkingStripe && stripeConnected === null) {
