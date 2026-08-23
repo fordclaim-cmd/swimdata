@@ -120,12 +120,15 @@ export default function Photos() {
   const [lightboxPhoto, setLightboxPhoto] = useState<Photo | null>(null);
   const [lightboxPhotos, setLightboxPhotos] = useState<Photo[] | null>(null);
 
-  // Tile density. Compact = smaller thumbnails (fewer bytes, faster grid).
-  const [compact, setCompact] = useState(true);
-  const thumbSize = compact ? 200 : 300;
+  // Tile density: 'small' | 'medium' | 'large'
+  const [photoSize, setPhotoSize] = useState<"small" | "medium" | "large">("small");
+  const [mediaTypeFilter, setMediaTypeFilter] = useState<"all" | "photos" | "videos">("all");
+  const [sortOrder, setSortOrder] = useState<"newest" | "oldest">("newest");
+
+  const thumbSize = photoSize === "small" ? 180 : photoSize === "medium" ? 280 : 400;
   const thumbOpts = useMemo(
-    () => ({ width: thumbSize, height: thumbSize, quality: compact ? 55 : 60 }),
-    [thumbSize, compact]
+    () => ({ width: thumbSize, height: thumbSize, quality: photoSize === "small" ? 55 : 65 }),
+    [thumbSize, photoSize]
   );
 
   // Lookup data (profiles / locations / customers) is small and stable —
@@ -319,8 +322,13 @@ export default function Photos() {
   const clearSelection = () => setSelectedIds(new Set());
 
   // All filters run server-side (see the feed query) — the loaded rows already
-  // match the active filters.
-  const filteredPhotos = photos;
+  // match the active filters, except mediaTypeFilter client-side refine.
+  const filteredPhotos = useMemo(() => {
+    let list = photos;
+    if (mediaTypeFilter === "photos") list = list.filter((p) => p.media_type === "photo");
+    else if (mediaTypeFilter === "videos") list = list.filter((p) => p.media_type === "video");
+    return list;
+  }, [photos, mediaTypeFilter]);
 
   const groupedPhotos = useMemo(() => {
     const groups: Record<string, Photo[]> = {};
@@ -329,8 +337,8 @@ export default function Photos() {
       if (!groups[dateKey]) groups[dateKey] = [];
       groups[dateKey].push(photo);
     }
-    return Object.entries(groups).sort(([a], [b]) => b.localeCompare(a));
-  }, [filteredPhotos]);
+    return Object.entries(groups).sort(([a], [b]) => (sortOrder === "newest" ? b.localeCompare(a) : a.localeCompare(b)));
+  }, [filteredPhotos, sortOrder]);
 
   // Within each day, split photos by the tech who uploaded them.
   const groupedByDateAndTech = useMemo(() => {
@@ -643,10 +651,10 @@ export default function Photos() {
   }, []);
 
   return (
-    <div className="p-4 md:p-6 pb-28 md:pb-6 w-full space-y-6">
+    <div className="flex-1 flex flex-col min-w-0 bg-background overflow-hidden h-[calc(100vh-4rem)] md:h-screen">
       {/* Selection toolbar */}
       {hasSelection && (
-        <div className="sticky top-0 z-30 -mx-4 md:-mx-6 -mt-4 md:-mt-6 px-4 md:px-6 py-3 flex items-center gap-4 text-primary-foreground" style={{ background: "var(--pool-gradient)" }}>
+        <div className="sticky top-0 z-30 px-4 md:px-6 py-3 flex items-center gap-4 text-primary-foreground" style={{ background: "var(--pool-gradient)" }}>
           <button onClick={clearSelection} className="p-1 rounded hover:bg-white/20 transition-colors">
             <X className="h-5 w-5" />
           </button>
@@ -681,404 +689,450 @@ export default function Photos() {
         </div>
       )}
 
+      {/* Top Filter Bar Header */}
       {!hasSelection && (
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h1 className="text-2xl font-extrabold text-foreground tracking-tight">Photos</h1>
-            <p className="text-sm text-muted-foreground mt-0.5">Browse and organize every photo captured in the field</p>
-          </div>
-          {/* Capture: desktop buttons here, floating pill on mobile */}
-          <PhotoCaptureBar
-            locations={locations}
-            customerNames={customerNameMap}
-            tagOptions={TAG_OPTIONS}
-            onUploaded={invalidatePhotos}
-          />
-        </div>
-      )}
+        <header className="bg-card border-b border-border px-4 md:px-6 py-3 flex items-center justify-between shrink-0 shadow-2xs gap-3">
+          <div className="flex items-center gap-2 flex-wrap min-w-0">
+            <h1 className="text-xl font-bold text-foreground mr-2 tracking-tight">Photos</h1>
 
-      {/* Filters */}
-      {!hasSelection && (
-        <div className="rounded-2xl glass-panel overflow-hidden">
-          <div className="pool-gradient px-4 py-3 flex items-center justify-between gap-2">
-            <h2 className="text-sm font-bold text-primary-foreground tracking-tight">Filters</h2>
+            {/* Date range: pick two dates */}
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button variant="outline" size="sm" className="h-8 gap-1.5 text-xs font-semibold rounded-lg shadow-2xs">
+                  <Calendar className="h-3.5 w-3.5 text-muted-foreground" />
+                  {startDate && endDate
+                    ? `${format(startDate, "MMM d")} – ${format(endDate, "MMM d")}`
+                    : startDate
+                      ? `${format(startDate, "MMM d")} – …`
+                      : "Date Range"}
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent className="w-auto p-0" align="start">
+                <CalendarPicker
+                  mode="range"
+                  numberOfMonths={2}
+                  defaultMonth={startDate}
+                  selected={{ from: startDate, to: endDate }}
+                  onSelect={(range) => {
+                    setStartDate(range?.from);
+                    setEndDate(range?.to);
+                  }}
+                  className="p-3 pointer-events-auto"
+                />
+              </PopoverContent>
+            </Popover>
+
+            {/* Pools - searchable combobox */}
+            <Popover open={poolsOpen} onOpenChange={setPoolsOpen}>
+              <PopoverTrigger asChild>
+                <Button variant="outline" size="sm" className="h-8 justify-between text-xs font-semibold rounded-lg shadow-2xs">
+                  {selectedPool === "all"
+                    ? "Projects & Pools"
+                    : selectedPool === "unassigned"
+                      ? "Unassigned Pools"
+                      : locations.find((l) => l.id === selectedPool)?.name || "Pool"}
+                  <ChevronsUpDown className="ml-1.5 h-3 w-3 shrink-0 opacity-50" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent className="w-[240px] p-0" align="start">
+                <Command>
+                  <CommandInput placeholder="Search pools…" />
+                  <CommandList>
+                    <CommandEmpty>No pools found.</CommandEmpty>
+                    <CommandGroup>
+                      <CommandItem onSelect={() => { setSelectedPool("all"); setPoolsOpen(false); }}>All Pools</CommandItem>
+                      <CommandItem onSelect={() => { setSelectedPool("unassigned"); setPoolsOpen(false); }}>Unassigned</CommandItem>
+                      {locations.map((loc) => (
+                        <CommandItem key={loc.id} onSelect={() => { setSelectedPool(loc.id); setPoolsOpen(false); }}>
+                          {loc.name}
+                        </CommandItem>
+                      ))}
+                    </CommandGroup>
+                  </CommandList>
+                </Command>
+              </PopoverContent>
+            </Popover>
+
+            {/* Customer - searchable combobox */}
+            <Popover open={customerOpen} onOpenChange={setCustomerOpen}>
+              <PopoverTrigger asChild>
+                <Button variant="outline" size="sm" className="h-8 justify-between text-xs font-semibold rounded-lg shadow-2xs">
+                  {selectedCustomer === "all" ? "Clients" : customers.find((c) => c.id === selectedCustomer)?.name || "Client"}
+                  <ChevronsUpDown className="ml-1.5 h-3 w-3 shrink-0 opacity-50" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent className="w-[220px] p-0" align="start">
+                <Command>
+                  <CommandInput placeholder="Search clients…" />
+                  <CommandList>
+                    <CommandEmpty>No clients found.</CommandEmpty>
+                    <CommandGroup>
+                      <CommandItem onSelect={() => { setSelectedCustomer("all"); setCustomerOpen(false); }}>All Clients</CommandItem>
+                      {customers.map((c) => (
+                        <CommandItem key={c.id} onSelect={() => { setSelectedCustomer(c.id); setCustomerOpen(false); }}>
+                          {c.name}
+                        </CommandItem>
+                      ))}
+                    </CommandGroup>
+                  </CommandList>
+                </Command>
+              </PopoverContent>
+            </Popover>
+
+            {/* Users / Techs */}
+            {!ownUploadsOnly && (
+              <Select value={selectedUser} onValueChange={setSelectedUser}>
+                <SelectTrigger className="w-[130px] h-8 text-xs font-semibold rounded-lg shadow-2xs">
+                  <SelectValue placeholder="Users" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All Users</SelectItem>
+                  {allUsers.map((u) => (
+                    <SelectItem key={u.id} value={u.id}>{u.name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+
+            {/* Tags */}
+            <Select value={selectedTag} onValueChange={setSelectedTag}>
+              <SelectTrigger className="w-[120px] h-8 text-xs font-semibold rounded-lg shadow-2xs">
+                <SelectValue placeholder="Tags" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Tags</SelectItem>
+                {TAG_OPTIONS.map((t) => (
+                  <SelectItem key={t} value={t}>{t}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
             {hasActiveFilters && (
-              <button
+              <Button
+                variant="ghost"
+                size="sm"
                 onClick={clearFilters}
-                className="h-7 inline-flex items-center gap-1 px-2.5 rounded-full text-[11px] font-semibold bg-primary-foreground/10 border border-primary-foreground/20 text-primary-foreground hover:bg-primary-foreground/15 transition-colors"
+                className="h-8 text-xs text-muted-foreground hover:text-foreground"
               >
-                <X className="h-3.5 w-3.5" /> Clear
-              </button>
+                <X className="h-3.5 w-3.5 mr-1" /> Reset
+              </Button>
             )}
           </div>
-          <div className="p-3 flex flex-wrap items-center gap-2">
-          {/* Date range: pick two dates */}
-          <Popover>
-            <PopoverTrigger asChild>
-              <Button variant="outline" size="sm" className="gap-1.5 text-sm">
-                <Calendar className="h-3.5 w-3.5" />
-                {startDate && endDate
-                  ? `${format(startDate, "MMM d")} – ${format(endDate, "MMM d")}`
-                  : startDate
-                    ? `${format(startDate, "MMM d")} – …`
-                    : "Date Range"}
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent className="w-auto p-0" align="start">
-              <CalendarPicker
-                mode="range"
-                numberOfMonths={2}
-                defaultMonth={startDate}
-                selected={{ from: startDate, to: endDate }}
-                onSelect={(range) => {
-                  setStartDate(range?.from);
-                  setEndDate(range?.to);
-                }}
-                className="p-3 pointer-events-auto"
-              />
-            </PopoverContent>
-          </Popover>
 
-          {/* Single day */}
-          <Popover>
-            <PopoverTrigger asChild>
-              <Button variant="outline" size="sm" className="gap-1.5 text-sm">
-                <Calendar className="h-3.5 w-3.5" />
-                {startDate && endDate && format(startDate, "yyyy-MM-dd") === format(endDate, "yyyy-MM-dd")
-                  ? format(startDate, "MMM d")
-                  : "Single Date"}
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent className="w-auto p-0" align="start">
-              <CalendarPicker
-                mode="single"
-                selected={
-                  startDate && endDate && format(startDate, "yyyy-MM-dd") === format(endDate, "yyyy-MM-dd")
-                    ? startDate
-                    : undefined
-                }
-                onSelect={(day) => {
-                  setStartDate(day);
-                  setEndDate(day);
-                }}
-                className="p-3 pointer-events-auto"
-              />
-            </PopoverContent>
-          </Popover>
-
-          {/* Pools - searchable combobox */}
-          <Popover open={poolsOpen} onOpenChange={setPoolsOpen}>
-            <PopoverTrigger asChild>
-              <Button variant="outline" size="sm" className="w-[160px] justify-between text-sm h-8">
-                {selectedPool === "all"
-                  ? "All Pools"
-                  : selectedPool === "unassigned"
-                    ? "Unassigned"
-                    : locations.find((l) => l.id === selectedPool)?.name || "Pool"}
-                <ChevronsUpDown className="ml-1 h-3.5 w-3.5 shrink-0 opacity-50" />
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent className="w-[220px] p-0" align="start">
-              <Command>
-                <CommandInput placeholder="Search pools…" />
-                <CommandList>
-                  <CommandEmpty>No pools found.</CommandEmpty>
-                  <CommandGroup>
-                    <CommandItem onSelect={() => { setSelectedPool("all"); setPoolsOpen(false); }}>All Pools</CommandItem>
-                    <CommandItem onSelect={() => { setSelectedPool("unassigned"); setPoolsOpen(false); }}>Unassigned</CommandItem>
-                    {locations.map((loc) => (
-                      <CommandItem key={loc.id} onSelect={() => { setSelectedPool(loc.id); setPoolsOpen(false); }}>
-                        {loc.name}
-                      </CommandItem>
-                    ))}
-                  </CommandGroup>
-                </CommandList>
-              </Command>
-            </PopoverContent>
-          </Popover>
-
-          {/* Customer - searchable combobox */}
-          <Popover open={customerOpen} onOpenChange={setCustomerOpen}>
-            <PopoverTrigger asChild>
-              <Button variant="outline" size="sm" className="w-[160px] justify-between text-sm h-8">
-                {selectedCustomer === "all" ? "All Customers" : customers.find((c) => c.id === selectedCustomer)?.name || "Customer"}
-                <ChevronsUpDown className="ml-1 h-3.5 w-3.5 shrink-0 opacity-50" />
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent className="w-[220px] p-0" align="start">
-              <Command>
-                <CommandInput placeholder="Search customers…" />
-                <CommandList>
-                  <CommandEmpty>No customers found.</CommandEmpty>
-                  <CommandGroup>
-                    <CommandItem onSelect={() => { setSelectedCustomer("all"); setCustomerOpen(false); }}>All Customers</CommandItem>
-                    {customers.map((c) => (
-                      <CommandItem key={c.id} onSelect={() => { setSelectedCustomer(c.id); setCustomerOpen(false); }}>
-                        {c.name}
-                      </CommandItem>
-                    ))}
-                  </CommandGroup>
-                </CommandList>
-              </Command>
-            </PopoverContent>
-          </Popover>
-
-          {/* Jobs - searchable combobox */}
-          <Popover open={jobOpen} onOpenChange={setJobOpen}>
-            <PopoverTrigger asChild>
-              <Button variant="outline" size="sm" className="w-[160px] justify-between text-sm h-8">
-                {selectedJob === "all"
-                  ? "All Jobs"
-                  : (() => {
-                      const j = jobs.find((x) => x.id === selectedJob);
-                      return j ? `#${j.job_number} ${j.title}` : "Job";
-                    })()}
-                <ChevronsUpDown className="ml-1 h-3.5 w-3.5 shrink-0 opacity-50" />
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent className="w-[280px] p-0" align="start">
-              <Command>
-                <CommandInput placeholder="Search jobs…" />
-                <CommandList>
-                  <CommandEmpty>No jobs found.</CommandEmpty>
-                  <CommandGroup>
-                    <CommandItem onSelect={() => { setSelectedJob("all"); setJobOpen(false); }}>All Jobs</CommandItem>
-                    {jobs.map((j) => (
-                      <CommandItem
-                        key={j.id}
-                        value={`#${j.job_number} ${j.title}`}
-                        onSelect={() => { setSelectedJob(j.id); setJobOpen(false); }}
-                      >
-                        #{j.job_number} {j.title}
-                      </CommandItem>
-                    ))}
-                  </CommandGroup>
-                </CommandList>
-              </Command>
-            </PopoverContent>
-          </Popover>
-
-          {/* Users - all CRM users (hidden when scoped to own uploads) */}
-          {!ownUploadsOnly && (
-          <Select value={selectedUser} onValueChange={setSelectedUser}>
-            <SelectTrigger className="w-[140px] h-8 text-sm">
-              <SelectValue placeholder="Users" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All Users</SelectItem>
-              {allUsers.map((u) => (
-                <SelectItem key={u.id} value={u.id}>{u.name}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          )}
-
-          <Select value={selectedTag} onValueChange={setSelectedTag}>
-            <SelectTrigger className="w-[120px] h-8 text-sm">
-              <SelectValue placeholder="Tags" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All Tags</SelectItem>
-              {TAG_OPTIONS.map((t) => (
-                <SelectItem key={t} value={t}>{t}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          {/* Right Action: Capture Button */}
+          <div className="shrink-0 flex items-center gap-2">
+            <PhotoCaptureBar
+              locations={locations}
+              customerNames={customerNameMap}
+              tagOptions={TAG_OPTIONS}
+              onUploaded={invalidatePhotos}
+            />
           </div>
-        </div>
+        </header>
       )}
 
-      {/* Photo Gallery */}
-      {loading ? (
-        <div className="text-center py-12 text-muted-foreground">Loading photos…</div>
-      ) : groupedPhotos.length === 0 ? (
-        <div className="text-center py-12 text-muted-foreground">No photos found</div>
-      ) : (
-        <div className="space-y-8">
-          <div className="flex justify-end">
-            <Button variant="outline" size="sm" className="h-8 text-xs" onClick={() => setCompact((c) => !c)}>
-              {compact ? "Larger thumbnails" : "Smaller thumbnails"}
-            </Button>
-          </div>
-          {groupedByDateAndTech.map(({ dateKey, datePhotos, techGroups }) => {
-            const allDateSelected = datePhotos.every((p) => selectedIds.has(p.id));
-            const someDateSelected = datePhotos.some((p) => selectedIds.has(p.id));
-            return (
-              <div
-                key={dateKey}
-                style={{
-                  contentVisibility: "auto",
-                  // Reserve ~one row of tiles + header so scrollbar/scroll
-                  // anchor stays stable while offscreen groups are skipped.
-                  containIntrinsicSize: `${220 + Math.ceil(datePhotos.length / 6) * 180}px`,
-                }}
-              >
-                <div className="flex items-center gap-2.5 mb-3">
-                  <Checkbox
-                    checked={allDateSelected}
-                    className={someDateSelected && !allDateSelected ? "opacity-60" : ""}
-                    onCheckedChange={() => toggleDateSelect(datePhotos)}
-                  />
-                  <h2 className="text-sm font-semibold text-foreground">
-                    {format(parseISO(dateKey), "EEEE, MMMM do, yyyy")}
-                  </h2>
-                  <span className="text-xs text-muted-foreground">({datePhotos.length})</span>
-                </div>
-                <div className="space-y-5">
-                {techGroups.map((techGroup) => {
-                  const allTechSelected = techGroup.photos.every((p) => selectedIds.has(p.id));
-                  const someTechSelected = techGroup.photos.some((p) => selectedIds.has(p.id));
-                  return (
-                  <div key={techGroup.techId}>
-                    <div className="flex items-center gap-2 mb-2 pl-0.5">
+      {/* Main Body: Scrollable Feed + Right Control Rail */}
+      <div className="flex-1 flex overflow-hidden min-h-0">
+        
+        {/* Scrollable Photo Feed */}
+        <div className="flex-1 overflow-y-auto px-4 md:px-6 py-5">
+          {loading ? (
+            <div className="flex flex-col items-center justify-center py-20 text-muted-foreground">
+              <Loader2 className="h-8 w-8 animate-spin mb-3 text-primary" />
+              <p className="text-sm">Loading photo feed…</p>
+            </div>
+          ) : groupedPhotos.length === 0 ? (
+            <div className="text-center py-20 text-muted-foreground">
+              <p className="text-base font-semibold">No photos found</p>
+              <p className="text-xs text-muted-foreground mt-1">Try resetting filters or capture new photos</p>
+            </div>
+          ) : (
+            <div className="space-y-8">
+              {groupedByDateAndTech.map(({ dateKey, datePhotos, techGroups }) => {
+                const allDateSelected = datePhotos.every((p) => selectedIds.has(p.id));
+                const someDateSelected = datePhotos.some((p) => selectedIds.has(p.id));
+                return (
+                  <div
+                    key={dateKey}
+                    style={{
+                      contentVisibility: "auto",
+                      containIntrinsicSize: `${220 + Math.ceil(datePhotos.length / 6) * 180}px`,
+                    }}
+                  >
+                    <div className="flex items-center gap-2.5 mb-3 sticky top-0 bg-background/95 backdrop-blur py-1.5 z-10 border-b border-border/50">
                       <Checkbox
-                        checked={allTechSelected}
-                        className={someTechSelected && !allTechSelected ? "opacity-60" : ""}
-                        onCheckedChange={() => toggleDateSelect(techGroup.photos)}
+                        checked={allDateSelected}
+                        className={someDateSelected && !allDateSelected ? "opacity-60" : ""}
+                        onCheckedChange={() => toggleDateSelect(datePhotos)}
                       />
-                      <div
-                        className="h-5 w-5 rounded-full flex items-center justify-center text-[9px] font-bold text-primary-foreground shrink-0"
-                        style={{ background: "var(--pool-gradient)" }}
-                      >
-                        {techGroup.techId === "unknown" ? "??" : getInitials(techGroup.techId)}
-                      </div>
-                      <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
-                        {techGroup.name}
-                      </h3>
-                      <span className="text-[11px] text-muted-foreground">({techGroup.photos.length})</span>
+                      <h2 className="text-sm font-bold text-foreground">
+                        {format(parseISO(dateKey), "EEEE, MMMM do, yyyy")}
+                      </h2>
+                      <span className="text-xs text-muted-foreground font-medium">({datePhotos.length} photos)</span>
                     </div>
-                <div className={`grid gap-3 ${compact
-                  ? "grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 xl:grid-cols-12"
-                  : "grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7"}`}>
-                  {techGroup.photos.map((photo) => {
-                    const isSelected = selectedIds.has(photo.id);
-                    return (
-                      <div key={photo.id} className="group relative">
-                        <div
-                          className={`relative aspect-square rounded-lg overflow-hidden bg-muted cursor-pointer border-2 transition-all hover:shadow-md ${
-                            isSelected ? "border-primary ring-2 ring-primary/30" : "border-transparent hover:border-primary/40"
-                          }`}
-                          onClick={() => {
-                            if (hasSelection) {
-                              toggleSelect(photo.id, { stopPropagation: () => {} } as React.MouseEvent);
-                            } else {
-                              setLightboxPhotos(techGroup.photos);
-                              setLightboxPhoto(photo);
-                            }
-                          }}
-                        >
-                          {photo.media_type === "video" ? (
-                            videoUrls.get(photo.photo_url) ? (
-                              <>
-                                <video
-                                  src={videoUrls.get(photo.photo_url)}
-                                  className="w-full h-full object-cover bg-black"
-                                  preload="metadata"
-                                  muted
-                                  playsInline
-                                />
-                                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                                  <div className="h-10 w-10 rounded-full bg-black/60 flex items-center justify-center">
-                                    <Play className="h-5 w-5 text-white fill-white" />
+
+                    <div className="space-y-5">
+                      {techGroups.map((techGroup) => {
+                        const allTechSelected = techGroup.photos.every((p) => selectedIds.has(p.id));
+                        const someTechSelected = techGroup.photos.some((p) => selectedIds.has(p.id));
+                        return (
+                          <div key={techGroup.techId}>
+                            <div className="flex items-center gap-2 mb-2.5 pl-0.5">
+                              <Checkbox
+                                checked={allTechSelected}
+                                className={someTechSelected && !allTechSelected ? "opacity-60" : ""}
+                                onCheckedChange={() => toggleDateSelect(techGroup.photos)}
+                              />
+                              <div
+                                className="h-5 w-5 rounded-full flex items-center justify-center text-[9px] font-bold text-primary-foreground shrink-0"
+                                style={{ background: "var(--pool-gradient)" }}
+                              >
+                                {techGroup.techId === "unknown" ? "??" : getInitials(techGroup.techId)}
+                              </div>
+                              <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                                {techGroup.name}
+                              </h3>
+                              <span className="text-[11px] text-muted-foreground font-medium">({techGroup.photos.length})</span>
+                            </div>
+
+                            <div className={`grid gap-3.5 ${
+                              photoSize === "small"
+                                ? "grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10 xl:grid-cols-12"
+                                : photoSize === "medium"
+                                  ? "grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7 xl:grid-cols-8"
+                                  : "grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6"
+                            }`}>
+                              {techGroup.photos.map((photo) => {
+                                const isSelected = selectedIds.has(photo.id);
+                                const loc = locationMap.get(photo.location_id);
+                                const customer = loc ? customerMap.get(loc.customer_id) : undefined;
+                                return (
+                                  <div key={photo.id} className="group relative flex flex-col">
+                                    <div
+                                      className={`relative aspect-square rounded-xl overflow-hidden bg-muted cursor-pointer border-2 transition-all hover:shadow-md ${
+                                        isSelected ? "border-primary ring-2 ring-primary/30" : "border-border/60 hover:border-primary/50"
+                                      }`}
+                                      onClick={() => {
+                                        if (hasSelection) {
+                                          toggleSelect(photo.id, { stopPropagation: () => {} } as React.MouseEvent);
+                                        } else {
+                                          setLightboxPhotos(techGroup.photos);
+                                          setLightboxPhoto(photo);
+                                        }
+                                      }}
+                                    >
+                                      {photo.media_type === "video" ? (
+                                        videoUrls.get(photo.photo_url) ? (
+                                          <>
+                                            <video
+                                              src={videoUrls.get(photo.photo_url)}
+                                              className="w-full h-full object-cover bg-black"
+                                              preload="metadata"
+                                              muted
+                                              playsInline
+                                            />
+                                            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                                              <div className="h-9 w-9 rounded-full bg-black/60 flex items-center justify-center shadow-md">
+                                                <Play className="h-4 w-4 text-white fill-white" />
+                                              </div>
+                                            </div>
+                                          </>
+                                        ) : (
+                                          <div className="w-full h-full bg-muted animate-pulse" />
+                                        )
+                                      ) : thumbUrls.get(photo.photo_url) ? (
+                                        <img
+                                          src={thumbUrls.get(photo.photo_url)}
+                                          alt={photo.caption || "Location photo"}
+                                          className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-200"
+                                          loading="lazy"
+                                          decoding="async"
+                                          width={thumbSize}
+                                          height={thumbSize}
+                                          onError={async (e) => {
+                                            const img = e.currentTarget;
+                                            if (img.dataset.fallback === "1") return;
+                                            img.dataset.fallback = "1";
+                                            const original = await getSignedUrl(photo.photo_url);
+                                            if (original) img.src = original;
+                                          }}
+                                        />
+                                      ) : (
+                                        <div className="w-full h-full bg-muted animate-pulse" />
+                                      )}
+
+                                      {/* Top-left selection checkbox */}
+                                      <div
+                                        className={`absolute top-1.5 left-1.5 h-5 w-5 rounded border-2 flex items-center justify-center cursor-pointer transition-all ${
+                                          isSelected
+                                            ? "bg-primary border-primary"
+                                            : "border-white/90 bg-black/30 opacity-0 group-hover:opacity-100"
+                                        }`}
+                                        onClick={(e) => toggleSelect(photo.id, e)}
+                                      >
+                                        {isSelected && <Check className="h-3 w-3 text-primary-foreground stroke-[3]" />}
+                                      </div>
+
+                                      {/* Tag Badge */}
+                                      {photo.category && !isSelected && (
+                                        <div className="absolute top-1.5 right-1.5">
+                                          <Badge variant="secondary" className="text-[9px] px-1.5 py-0 bg-white/90 text-foreground font-semibold shadow-xs backdrop-blur">
+                                            {photo.category}
+                                          </Badge>
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    {/* CompanyCam Style Metadata Footer */}
+                                    <div className="mt-1.5 px-0.5 flex items-start gap-1.5">
+                                      <div
+                                        className="h-5 w-5 rounded-full flex items-center justify-center text-[9px] font-bold text-primary-foreground shrink-0 mt-0.5"
+                                        style={{ background: "var(--pool-gradient)" }}
+                                        title={getUploaderName(photo.uploaded_by)}
+                                      >
+                                        {getInitials(photo.uploaded_by)}
+                                      </div>
+                                      <div className="min-w-0 flex-1 leading-tight">
+                                        <div className="text-[11px] font-semibold text-foreground truncate">
+                                          {customer ? customer.name : (loc?.name || "Unassigned")}
+                                        </div>
+                                        <div className="text-[10px] text-muted-foreground truncate">
+                                          {format(parseISO(photo.taken_at ?? photo.created_at), "h:mm a")} • {getUploaderName(photo.uploaded_by)}
+                                        </div>
+                                      </div>
+                                    </div>
                                   </div>
-                                </div>
-                              </>
-                            ) : (
-                              <div className="w-full h-full bg-muted animate-pulse" />
-                            )
-                          ) : thumbUrls.get(photo.photo_url) ? (
-                            <img
-                              src={thumbUrls.get(photo.photo_url)}
-                              alt={photo.caption || "Location photo"}
-                              className="w-full h-full object-cover"
-                              loading="lazy"
-                              decoding="async"
-                              width={thumbSize}
-                              height={thumbSize}
-                              onError={async (e) => {
-                                // Render-image transform can fail for HEIC,
-                                // oversized files, or non-image MIME. Fall
-                                // back to the original untransformed signed URL.
-                                const img = e.currentTarget;
-                                if (img.dataset.fallback === "1") return;
-                                img.dataset.fallback = "1";
-                                const original = await getSignedUrl(photo.photo_url);
-                                if (original) img.src = original;
-                              }}
-                            />
-                          ) : (
-                            <div className="w-full h-full bg-muted animate-pulse" />
-                          )}
-                          <div
-                            className={`absolute top-1.5 left-1.5 h-6 w-6 rounded border-2 flex items-center justify-center cursor-pointer transition-all ${
-                              isSelected
-                                ? "bg-primary border-primary"
-                                : "border-white/80 bg-black/20 opacity-0 group-hover:opacity-100"
-                            }`}
-                            onClick={(e) => toggleSelect(photo.id, e)}
-                          >
-                            {isSelected && <Check className="h-3.5 w-3.5 text-primary-foreground" />}
-                          </div>
-                          <div className="absolute bottom-0 left-0 right-0 flex items-center justify-between px-1.5 py-1 bg-gradient-to-t from-black/60 to-transparent">
-                            <div
-                              className="h-6 w-6 rounded-full flex items-center justify-center text-[10px] font-bold text-primary-foreground shrink-0"
-                              style={{ background: "var(--pool-gradient)" }}
-                              title={getUploaderName(photo.uploaded_by)}
-                            >
-                              {getInitials(photo.uploaded_by)}
+                                );
+                              })}
                             </div>
-                            <button
-                              className="h-6 w-6 rounded-full flex items-center justify-center bg-black/30 hover:bg-black/50 transition-colors"
-                              title="Assign tag"
-                              onClick={(e) => { e.stopPropagation(); setTagDialogPhoto(photo); }}
-                            >
-                              <Tag className="h-3 w-3 text-white" />
-                            </button>
                           </div>
-                          {photo.category && !isSelected && (
-                            <div className="absolute top-1.5 right-1.5">
-                              <Badge variant="secondary" className="text-[9px] px-1.5 py-0 bg-white/90 text-foreground shadow-sm">
-                                {photo.category}
-                              </Badge>
-                            </div>
-                          )}
-                        </div>
-                        <div className="mt-1.5 px-0.5">
-                          {(() => {
-                            const loc = locationMap.get(photo.location_id);
-                            const customer = loc ? customerMap.get(loc.customer_id) : undefined;
-                            return customer ? (
-                              <p className="text-[10px] font-medium text-muted-foreground truncate">
-                                {customer.name}
-                              </p>
-                            ) : null;
-                          })()}
-                          <p className="text-xs font-medium text-foreground truncate">
-                            {locationMap.get(photo.location_id)?.name || "Unassigned"}
-                          </p>
-                          <p className="text-[10px] text-muted-foreground">
-                            {format(parseISO(photo.taken_at ?? photo.created_at), "h:mm a")} • {getUploaderName(photo.uploaded_by)}
-                          </p>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                  );
-                })}
+                );
+              })}
+
+              {/* Infinite scroll sentinel */}
+              {hasNextPage && (
+                <div ref={sentinelRef} className="py-8 text-center text-sm text-muted-foreground flex items-center justify-center gap-2">
+                  {isFetchingNextPage ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                      <span>Loading more photos…</span>
+                    </>
+                  ) : null}
                 </div>
-              </div>
-            );
-          })}
-          {/* Infinite scroll sentinel */}
-          {hasNextPage && (
-            <div ref={sentinelRef} className="py-8 text-center text-sm text-muted-foreground">
-              {isFetchingNextPage ? "Loading more photos…" : ""}
+              )}
             </div>
           )}
         </div>
-      )}
+
+        {/* Right Sidebar Control Rail (CompanyCam style) */}
+        <aside className="hidden lg:flex w-60 bg-card border-l border-border p-5 shrink-0 flex-col gap-6 text-xs select-none">
+          {/* Type Filter */}
+          <div>
+            <label className="font-bold text-foreground block mb-2.5 text-[11px] uppercase tracking-wider">Type</label>
+            <div className="space-y-2 text-muted-foreground font-medium">
+              <label className="flex items-center gap-2.5 cursor-pointer hover:text-foreground">
+                <input
+                  type="radio"
+                  name="mediaTypeFilter"
+                  checked={mediaTypeFilter === "all"}
+                  onChange={() => setMediaTypeFilter("all")}
+                  className="text-primary focus:ring-primary cursor-pointer"
+                />
+                <span className={mediaTypeFilter === "all" ? "text-foreground font-bold" : ""}>All</span>
+              </label>
+              <label className="flex items-center gap-2.5 cursor-pointer hover:text-foreground">
+                <input
+                  type="radio"
+                  name="mediaTypeFilter"
+                  checked={mediaTypeFilter === "photos"}
+                  onChange={() => setMediaTypeFilter("photos")}
+                  className="text-primary focus:ring-primary cursor-pointer"
+                />
+                <span className={mediaTypeFilter === "photos" ? "text-foreground font-bold" : ""}>Photos Only</span>
+              </label>
+              <label className="flex items-center gap-2.5 cursor-pointer hover:text-foreground">
+                <input
+                  type="radio"
+                  name="mediaTypeFilter"
+                  checked={mediaTypeFilter === "videos"}
+                  onChange={() => setMediaTypeFilter("videos")}
+                  className="text-primary focus:ring-primary cursor-pointer"
+                />
+                <span className={mediaTypeFilter === "videos" ? "text-foreground font-bold" : ""}>Videos Only</span>
+              </label>
+            </div>
+          </div>
+
+          {/* Photo Size Switcher */}
+          <div>
+            <label className="font-bold text-foreground block mb-2.5 text-[11px] uppercase tracking-wider">Photo Size</label>
+            <div className="flex items-center gap-3 text-muted-foreground font-medium">
+              <label className="flex items-center gap-1.5 cursor-pointer hover:text-foreground">
+                <input
+                  type="radio"
+                  name="photoSizeToggle"
+                  checked={photoSize === "small"}
+                  onChange={() => setPhotoSize("small")}
+                  className="text-primary focus:ring-primary cursor-pointer"
+                />
+                <span className={photoSize === "small" ? "text-foreground font-bold" : ""}>Small</span>
+              </label>
+              <label className="flex items-center gap-1.5 cursor-pointer hover:text-foreground">
+                <input
+                  type="radio"
+                  name="photoSizeToggle"
+                  checked={photoSize === "medium"}
+                  onChange={() => setPhotoSize("medium")}
+                  className="text-primary focus:ring-primary cursor-pointer"
+                />
+                <span className={photoSize === "medium" ? "text-foreground font-bold" : ""}>Medium</span>
+              </label>
+              <label className="flex items-center gap-1.5 cursor-pointer hover:text-foreground">
+                <input
+                  type="radio"
+                  name="photoSizeToggle"
+                  checked={photoSize === "large"}
+                  onChange={() => setPhotoSize("large")}
+                  className="text-primary focus:ring-primary cursor-pointer"
+                />
+                <span className={photoSize === "large" ? "text-foreground font-bold" : ""}>Large</span>
+              </label>
+            </div>
+          </div>
+
+          {/* Order Switcher */}
+          <div>
+            <label className="font-bold text-foreground block mb-2.5 text-[11px] uppercase tracking-wider">Order</label>
+            <div className="space-y-2 text-muted-foreground font-medium">
+              <label className="flex items-center gap-2.5 cursor-pointer hover:text-foreground">
+                <input
+                  type="radio"
+                  name="sortOrderToggle"
+                  checked={sortOrder === "newest"}
+                  onChange={() => setSortOrder("newest")}
+                  className="text-primary focus:ring-primary cursor-pointer"
+                />
+                <span className={sortOrder === "newest" ? "text-foreground font-bold" : ""}>Newest First</span>
+              </label>
+              <label className="flex items-center gap-2.5 cursor-pointer hover:text-foreground">
+                <input
+                  type="radio"
+                  name="sortOrderToggle"
+                  checked={sortOrder === "oldest"}
+                  onChange={() => setSortOrder("oldest")}
+                  className="text-primary focus:ring-primary cursor-pointer"
+                />
+                <span className={sortOrder === "oldest" ? "text-foreground font-bold" : ""}>Oldest First</span>
+              </label>
+            </div>
+          </div>
+        </aside>
+
+      </div>
 
       {/* Single Tag Assignment Dialog */}
       <Dialog open={!!tagDialogPhoto} onOpenChange={() => setTagDialogPhoto(null)}>

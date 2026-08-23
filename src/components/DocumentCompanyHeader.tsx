@@ -20,8 +20,7 @@ export function DocumentCompanyHeader() {
       const { data } = await supabase
         .from("document_settings")
         .select("style_show_company_name, style_show_company_phone, style_show_company_email, style_show_company_website, style_show_client_phone")
-        .eq("id", 1)
-        .single();
+        .maybeSingle();
       return data;
     },
   });

@@ -75,7 +75,7 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLine
           description: description.trim() || null,
           type,
           unit_cost: parsedPrice,
-          unit_price: parsedPrice,
+          unit_price_cents: Math.round(parsedPrice * 100),
         });
         queryClient.invalidateQueries({ queryKey: ["products-services-picker"] });
         queryClient.invalidateQueries({ queryKey: ["products-services"] });
