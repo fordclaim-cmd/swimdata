@@ -192,7 +192,7 @@ export default function LocationReportsTab({ locationId, customerId, canEdit }: 
                       const table = item.kind === "note" ? "customer_comments" : "customer_reports";
                       const { error } = await (supabase as any).from(table).delete().eq("id", r.id);
                       if (error) { toast({ title: `Could not delete ${item.kind}`, variant: "destructive" }); return; }
-                      item.kind === "note" ? refetchNotes() : refetchReports();
+                      if (item.kind === "note") refetchNotes(); else refetchReports();
                     }}>
                       <Trash2 className="h-3.5 w-3.5 text-muted-foreground" />
                     </Button>

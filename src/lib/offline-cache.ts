@@ -41,7 +41,7 @@ export function cacheGet<T>(name: string, opts?: { userId?: string; ttlMs?: numb
 }
 
 export function cacheClear(name: string) {
-  try { localStorage.removeItem(key(name)); } catch {}
+  try { localStorage.removeItem(key(name)); } catch { /* best effort */ }
 }
 
 export function cacheClearAll() {
@@ -49,7 +49,7 @@ export function cacheClearAll() {
     Object.keys(localStorage)
       .filter((k) => k.startsWith(PREFIX))
       .forEach((k) => localStorage.removeItem(k));
-  } catch {}
+  } catch { /* best effort */ }
 }
 
 /** Format a cache timestamp as "cached at h:mma" for UI hints. */

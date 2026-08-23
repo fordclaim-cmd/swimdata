@@ -180,8 +180,8 @@ export default function ResetPassword() {
       toast({ title: "Check your inbox", description: "If an account exists, a fresh reset link has been sent." });
       setStatusMessage("A fresh reset link has been sent. Open the newest email only.");
       setResendIdentifier("");
-    } catch (err: any) {
-      toast({ title: "Couldn't send reset", description: err?.message || "Try again.", variant: "destructive" });
+    } catch (err: unknown) {
+      toast({ title: "Couldn't send reset", description: err instanceof Error ? err.message : "Try again.", variant: "destructive" });
     } finally {
       setResendLoading(false);
     }

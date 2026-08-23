@@ -67,7 +67,7 @@ export default function MobileTabBar() {
       : (setTimeout(warm, 1200) as unknown as number);
     return () => {
       if (typeof win.cancelIdleCallback === "function") {
-        try { win.cancelIdleCallback(id); } catch {}
+        try { win.cancelIdleCallback(id); } catch { /* noop */ }
       } else {
         clearTimeout(id);
       }
