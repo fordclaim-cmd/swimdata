@@ -12,6 +12,8 @@ import {
 } from "lucide-react";
 import { MarketingLayout } from "./MarketingLayout";
 import { Button } from "@/components/ui/button";
+import { FeatureTabs, OperatorStory, Outcomes, CompareTable, Faq, FinalCta } from "./LandingSections";
+import { TRIAL_DAYS, PRICE_FROM, plans, priceLabel } from "./plans";
 
 const CANONICAL = "https://www.onepolerapp.com/";
 
@@ -34,7 +36,7 @@ const FEATURES = [
   {
     icon: Camera,
     title: "Photo proof of service",
-    body: "Before/after photos, water-condition evidence, and equipment scans — attached to every visit automatically.",
+    body: "Before/after photos, water-condition evidence, and equipment scans attached to every visit automatically.",
   },
   {
     icon: MessageSquareText,
@@ -61,7 +63,7 @@ export default function Landing() {
         <title>OnePolerApp — Pool Service Business Software</title>
         <meta
           name="description"
-          content="Routes, scheduling, billing, photo proof and customer reports for pool service companies. Run the whole business from one app."
+          content={`Routes, scheduling, billing, photo proof and customer reports for pool service companies. Run the whole business from one app. Start your ${TRIAL_DAYS}-day free trial, no credit card required.`}
         />
         <link rel="canonical" href={CANONICAL} />
         <meta property="og:title" content="OnePolerApp — Pool Service Business Software" />
@@ -93,18 +95,18 @@ export default function Landing() {
               </Link>
             </Button>
             <Button size="lg" variant="outline" className="h-12 px-8 text-base" asChild>
-              <Link to="/auth">Sign in</Link>
+              <Link to="/pricing">See pricing</Link>
             </Button>
           </div>
           <p className="mt-4 text-sm text-slate-500">
-            Free to start · No credit card required · Cancel anytime
+            Starting at ${PRICE_FROM.starter}/mo · {TRIAL_DAYS} days free · No credit card required
           </p>
         </div>
       </section>
 
       {/* Social proof strip */}
       <section className="border-y bg-slate-900 py-10 text-white">
-        <div className="mx-auto max-w-6xl px-4 grid grid-cols-3 gap-6 text-center">
+        <div className="mx-auto max-w-6xl px-4 grid grid-cols-2 gap-6 text-center md:grid-cols-3">
           {[
             ["20+ hrs", "saved per month"],
             ["Fewer miles", "smarter routes"],
@@ -118,7 +120,13 @@ export default function Landing() {
         </div>
       </section>
 
-      {/* Features */}
+      {/* Operator story */}
+      <OperatorStory />
+
+      {/* Feature tabs */}
+      <FeatureTabs />
+
+      {/* Features grid */}
       <section className="py-20">
         <div className="mx-auto max-w-6xl px-4">
           <h2 className="text-center text-3xl md:text-4xl font-bold tracking-tight">
@@ -161,46 +169,66 @@ export default function Landing() {
         </div>
       </section>
 
-      {/* Included list */}
-      <section className="py-20">
-        <div className="mx-auto max-w-3xl px-4">
-          <h2 className="text-center text-3xl font-bold tracking-tight">
-            Every plan includes
+      {/* Outcomes */}
+      <Outcomes />
+
+      {/* Plan teaser */}
+      <section className="mx-auto max-w-6xl px-4 py-20">
+        <div className="text-center">
+          <h2 className="text-3xl font-extrabold tracking-tight sm:text-4xl">
+            Pick the plan that fits your operation
           </h2>
-          <ul className="mt-8 grid gap-3 sm:grid-cols-2">
-            {[
-              "Unlimited customers & pools",
-              "Route optimization",
-              "Invoicing & autopay (card + ACH)",
-              "Branded customer service reports",
-              "Photo documentation",
-              "Quote approvals with deposits",
-              "Work orders & tasks",
-              "Email support",
-            ].map((item) => (
-              <li key={item} className="flex items-start gap-2 text-slate-700">
-                <CheckCircle2 className="mt-0.5 size-5 shrink-0 text-green-600" />
-                {item}
-              </li>
-            ))}
-          </ul>
+          <p className="mx-auto mt-3 max-w-2xl text-slate-600">
+            Simple, flat pricing — per company, not per feature add-on.
+          </p>
+        </div>
+        <div className="mt-10 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+          {plans.map((p) => p.popular ? null : (
+            <div
+              key={p.id}
+              className="flex flex-col justify-between rounded-2xl border p-8 shadow-sm"
+            >
+              <div>
+                <h3 className="text-xl font-bold">{p.name}</h3>
+                <p className="mt-1 text-sm text-slate-500">{p.description}</p>
+              </div>
+              <div className="mt-4 text-3xl font-extrabold text-sky-700">{priceLabel(p)}<span className="text-base font-medium text-slate-500">/mo</span></div>
+            </div>
+          ))}
+          {plans.find((p) => p.popular)! && (
+            <div className="relative flex flex-col justify-between rounded-2xl border-2 border-sky-600 p-8 shadow-lg">
+              <div>
+                <span className="inline-block rounded-full bg-sky-600 px-3 py-1 text-xs font-semibold text-white">
+                  MOST POPULAR
+                </span>
+                <h3 className="mt-3 text-xl font-bold">Growth</h3>
+                <p className="mt-1 text-sm text-slate-500">Unlimited customers. Unlimited tech logins.</p>
+              </div>
+              <div className="mt-4 text-3xl font-extrabold text-sky-700">${priceLabel(plans.find((p) => p.id === "growth")!)}<span className="text-base font-medium text-slate-500">/mo</span></div>
+            </div>
+          )}
+          <div className="rounded-2xl border border-dashed p-8 text-center">
+            <span className="text-sm font-semibold text-sky-700">
+              Need more? Talk to sales.
+            </span>
+          </div>
+        </div>
+        <div className="mt-8 text-center">
+          <Button size="lg" className="h-12 px-8 text-base" asChild>
+            <Link to="/signup">Start your free trial</Link>
+          </Button>
+          <p className="mt-2 text-xs text-slate-500">{TRIAL_DAYS} days free · No credit card required</p>
         </div>
       </section>
 
+      {/* Comparison */}
+      <CompareTable />
+
+      {/* FAQ */}
+      <Faq />
+
       {/* Final CTA */}
-      <section className="bg-gradient-to-b from-sky-50 to-white py-20">
-        <div className="mx-auto max-w-2xl px-4 text-center">
-          <h2 className="text-3xl md:text-4xl font-bold tracking-tight">
-            Ready to make a splash?
-          </h2>
-          <p className="mt-4 text-slate-600">
-            Join pool pros running their whole operation on OnePolerApp.
-          </p>
-          <Button size="lg" className="mt-8 h-12 px-10 text-base" asChild>
-            <Link to="/signup">Get started free</Link>
-          </Button>
-        </div>
-      </section>
+      <FinalCta />
     </MarketingLayout>
   );
 }
