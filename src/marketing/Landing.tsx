@@ -1,60 +1,118 @@
 import { Link } from "react-router-dom";
 import { Helmet } from "react-helmet-async";
-import {
-  Route as RouteIcon,
-  CalendarCheck,
-  CreditCard,
-  Camera,
-  MessageSquareText,
-  Smartphone,
-  CheckCircle2,
-  ArrowRight,
-} from "lucide-react";
+import { motion } from "framer-motion";
+import { PiggyBank, CheckCircle, ChartLine, Sparkle } from "@phosphor-icons/react";
 import { MarketingLayout } from "./MarketingLayout";
-import { Button } from "@/components/ui/button";
-import { FeatureTabs, OperatorStory, Outcomes, CompareTable, Faq, FinalCta } from "./LandingSections";
+import { CompareTable, Faq, FinalCta } from "./LandingSections";
+import {
+  SofiCtaRow,
+  SofiSuperpowerTabs,
+  SofiBenefitsGrid,
+  SofiStatBand,
+  SofiTestimonials,
+  SofiAwards,
+  SofiPressStrip,
+} from "./SofiSections";
 import { TRIAL_DAYS, PRICE_FROM, plans, priceLabel } from "./plans";
 
 const CANONICAL = "https://www.onepolerapp.com/";
 
-const FEATURES = [
-  {
-    icon: RouteIcon,
-    title: "Smart routing",
-    body: "Drag-and-drop route building, automatic optimization, and per-tech day sheets that cut windshield time.",
-  },
-  {
-    icon: CalendarCheck,
-    title: "Scheduling that keeps up",
-    body: "One-off cleans, monthly service, work orders and quotes on one calendar your whole crew actually uses.",
-  },
-  {
-    icon: CreditCard,
-    title: "Billing & autopay",
-    body: "Invoices generate from completed work. Card on file, ACH autopay, deposits on approved quotes.",
-  },
-  {
-    icon: Camera,
-    title: "Photo proof of service",
-    body: "Before/after photos, water-condition evidence, and equipment scans attached to every visit automatically.",
-  },
-  {
-    icon: MessageSquareText,
-    title: "Customer reports & comms",
-    body: "Branded service reports emailed after every stop, plus SMS and call logs in one customer timeline.",
-  },
-  {
-    icon: Smartphone,
-    title: "Built for the truck, not the desk",
-    body: "Offline-first mobile experience — techs work through dead zones and everything syncs when they're back.",
-  },
-];
+/* ------------------------------------------------------------------ */
+/* Sofi-style product mockup (right column of the split hero)          */
+/* ------------------------------------------------------------------ */
 
-const STEPS = [
-  { n: "1", title: "Start your free trial", body: "No card required. Create your company account in under a minute." },
-  { n: "2", title: "Add your customers & routes", body: "Import a spreadsheet or add stops by hand — you're running routes the same day." },
-  { n: "3", title: "Get paid faster", body: "Autopay, invoices, and branded customer reports run themselves." },
-];
+function ProductMockup() {
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 24 }}
+      whileInView={{ opacity: 1, y: 0 }}
+      viewport={{ once: true }}
+      transition={{ duration: 0.6, ease: "easeOut" }}
+      className="relative w-full max-w-[340px] mx-auto"
+          >
+            <div className="rounded-[40px] relative bg-sofi-tile p-6 border border-sofi-hairline aspect-[4/5]">
+        <motion.div
+          animate={{ y: [0, -6, 0] }}
+          transition={{ duration: 5, repeat: Infinity, ease: "easeInOut" }}
+          className="space-y-4"
+        >
+          {/* Top card — route summary */}
+          <div className="rounded-3xl bg-white p-5 shadow-xl">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-9 w-9 items-center justify-center rounded-full bg-sofi-tile text-sofi-blue">
+                <PiggyBank size={18} weight="duotone" />
+              </span>
+              <div>
+                <p className="text-sm font-semibold text-sofi-navy">Route #23</p>
+                <p className="text-xs text-sofi-slate">Mon · 14 stops</p>
+              </div>
+              <span className="ml-auto rounded-full bg-sofi-yellow px-2 py-0.5 text-[11px] font-bold text-sofi-navy">
+                On time
+              </span>
+            </div>
+            <div className="mt-4 flex items-baseline gap-1">
+              <span className="text-3xl font-extrabold text-sofi-navy">$2,140</span>
+              <span className="text-sm text-sofi-slate">/ month billed</span>
+            </div>
+            <div className="mt-3 h-2 w-full rounded-full bg-sofi-tile">
+              <div className="relative w-[78%] h-full rounded-full bg-sofi-blue">
+                              <span className="absolute -right-1 -top-1 h-3 w-3 rounded-full bg-sofi-yellow" />
+                            </div>
+            </div>
+          </div>
+
+          {/* Middle card — stop checklist */}
+          <div className="rounded-2xl bg-white p-4 border border-sofi-hairline shadow-sm">
+            {[
+              ["Stops completed", "11 / 14"],
+              ["Autopay enrolled", "13 accounts"],
+              ["Photos attached", "11"],
+              ["Declines", "0 — all clear"],
+            ].map(([k, v]) => (
+              <div key={k} className="flex items-center justify-between py-1.5">
+                <span className="flex items-center gap-2 text-sm text-sofi-slate">
+                  <CheckCircle size={16} weight="fill" color="#16A34A" />
+                  {k}
+                </span>
+                <span className="text-sm font-semibold text-sofi-navy">{v}</span>
+              </div>
+            ))}
+          </div>
+
+          {/* Bottom card — result highlight */}
+          <div className="rounded-2xl bg-sofi-yellow p-4">
+            <p className="text-lg font-extrabold text-sofi-navy">Billing time cut 73%</p>
+            <p className="flex items-center gap-1.5 text-sm font-medium text-sofi-navy">
+              <ChartLine size={15} weight="duotone" /> routes bill themselves by end of day
+            </p>
+          </div>
+        </motion.div>
+
+        {/* Floating badges */}
+        <motion.div
+          className="absolute -top-4 -right-4"
+          animate={{ rotate: [0, 8, 0] }}
+          transition={{ duration: 4, repeat: Infinity }}
+        >
+          <span className="flex h-10 w-10 items-center justify-center rounded-full bg-sofi-yellow text-sofi-navy">
+            <Sparkle size={20} weight="fill" color="#0A1F3F" />
+          </span>
+        </motion.div>
+        <motion.div
+          className="absolute -bottom-4 -left-4"
+          animate={{ rotate: [0, -6, 0] }}
+          transition={{ duration: 3.5, repeat: Infinity }}
+        >
+          <span className="flex h-10 w-10 items-center justify-center rounded-full bg-sofi-blue text-white">
+            <CheckCircle size={20} weight="fill" color="#FFFFFF" />
+          </span>
+        </motion.div>
+      </div>
+    </motion.div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 
 export default function Landing() {
   return (
@@ -73,162 +131,97 @@ export default function Landing() {
         />
       </Helmet>
 
-      {/* Hero */}
-      <section className="relative overflow-hidden bg-gradient-to-b from-sky-50 to-white">
-        <div className="mx-auto max-w-6xl px-4 py-20 md:py-28 text-center">
-          <p className="inline-flex items-center gap-2 rounded-full border border-sky-200 bg-white px-4 py-1 text-sm font-medium text-sky-700">
-            Built for pool pros, by pool pros
-          </p>
-          <h1 className="mt-6 text-4xl md:text-6xl font-extrabold tracking-tight text-balance">
-            Run your entire pool business{" "}
-            <span className="text-sky-600">from one app</span>
-          </h1>
-          <p className="mx-auto mt-6 max-w-2xl text-lg text-slate-600">
-            Routing, scheduling, billing, photo proof-of-service and customer
-            reports — all in one place, so you can grow routes instead of
-            managing chaos.
-          </p>
-          <div className="mt-8 flex flex-col sm:flex-row items-center justify-center gap-3">
-            <Button size="lg" className="h-12 px-8 text-base" asChild>
-              <Link to="/signup">
-                Start free trial <ArrowRight className="ml-2 size-4" />
-              </Link>
-            </Button>
-            <Button size="lg" variant="outline" className="h-12 px-8 text-base" asChild>
-              <Link to="/pricing">See pricing</Link>
-            </Button>
+      {/* Hero — split layout */}
+      <section className="relative overflow-hidden bg-white">
+        <div className="mx-auto max-w-6xl px-4 pt-16 pb-16 grid gap-10 md:grid-cols-2 items-center">
+          <div>
+            <p className="inline-flex items-center gap-2 rounded-full border border-sofi-hairline bg-sofi-tile px-4 py-1.5 text-sm font-medium text-sofi-navy">
+              <Sparkle size={13} weight="fill" color="#0066FF" />
+              Built for pool pros, by pool pros
+            </p>
+            <h1 className="mt-6 text-4xl md:text-6xl font-extrabold tracking-tight text-sofi-navy text-balance">
+              Run your entire pool business{" "}
+              <span className="text-sofi-blue">from one app</span>
+            </h1>
+            <p className="mt-5 text-lg text-sofi-slate">
+              Routing, scheduling, billing, photo proof-of-service and customer
+              reports — all in one place, so you can grow routes instead of
+              managing chaos.
+            </p>
+            <SofiCtaRow />
+            <p className="mt-4 text-sm text-sofi-slate">
+              Starting at ${PRICE_FROM.starter}/mo · {TRIAL_DAYS} days free · No credit card required
+            </p>
           </div>
-          <p className="mt-4 text-sm text-slate-500">
-            Starting at ${PRICE_FROM.starter}/mo · {TRIAL_DAYS} days free · No credit card required
-          </p>
+          <ProductMockup />
         </div>
       </section>
 
-      {/* Social proof strip */}
-      <section className="border-y bg-slate-900 py-10 text-white">
-        <div className="mx-auto max-w-6xl px-4 grid grid-cols-2 gap-6 text-center md:grid-cols-3">
-          {[
-            ["20+ hrs", "saved per month"],
-            ["Fewer miles", "smarter routes"],
-            ["Faster pay", "autopay built in"],
-          ].map(([big, small]) => (
-            <div key={small}>
-              <p className="text-2xl md:text-3xl font-bold">{big}</p>
-              <p className="mt-1 text-sm text-slate-300">{small}</p>
-            </div>
-          ))}
-        </div>
-      </section>
+      <SofiStatBand />
 
-      {/* Operator story */}
-      <OperatorStory />
+      <SofiSuperpowerTabs />
 
-      {/* Feature tabs */}
-      <FeatureTabs />
+      <SofiBenefitsGrid />
 
-      {/* Features grid */}
-      <section className="py-20">
-        <div className="mx-auto max-w-6xl px-4">
-          <h2 className="text-center text-3xl md:text-4xl font-bold tracking-tight">
-            Everything you need to run the route
-          </h2>
-          <p className="mx-auto mt-4 max-w-xl text-center text-slate-600">
-            One login for the office, one app for the truck.
-          </p>
-          <div className="mt-12 grid gap-8 md:grid-cols-2 lg:grid-cols-3">
-            {FEATURES.map(({ icon: Icon, title, body }) => (
-              <div key={title} className="rounded-2xl border p-6 transition-shadow hover:shadow-md">
-                <span className="grid size-11 place-items-center rounded-xl bg-sky-100 text-sky-700">
-                  <Icon className="size-6" />
-                </span>
-                <h3 className="mt-4 font-semibold">{title}</h3>
-                <p className="mt-2 text-sm leading-relaxed text-slate-600">{body}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      </section>
+      <SofiTestimonials />
 
-      {/* How it works */}
-      <section className="bg-slate-50 py-20">
-        <div className="mx-auto max-w-6xl px-4">
-          <h2 className="text-center text-3xl md:text-4xl font-bold tracking-tight">
-            Up and running the same day
-          </h2>
-          <div className="mt-12 grid gap-8 md:grid-cols-3">
-            {STEPS.map((s) => (
-              <div key={s.n} className="relative rounded-2xl border bg-white p-6">
-                <span className="grid size-9 place-items-center rounded-full bg-sky-600 font-bold text-white">
-                  {s.n}
-                </span>
-                <h3 className="mt-4 font-semibold">{s.title}</h3>
-                <p className="mt-2 text-sm text-slate-600">{s.body}</p>
-              </div>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      {/* Outcomes */}
-      <Outcomes />
+      <SofiAwards />
 
       {/* Plan teaser */}
-      <section className="mx-auto max-w-6xl px-4 py-20">
+      <section className="mx-auto max-w-6xl px-4 py-16">
         <div className="text-center">
-          <h2 className="text-3xl font-extrabold tracking-tight sm:text-4xl">
+          <h2 className="text-3xl font-extrabold tracking-tight text-sofi-navy sm:text-4xl">
             Pick the plan that fits your operation
           </h2>
-          <p className="mx-auto mt-3 max-w-2xl text-slate-600">
+          <p className="mx-auto mt-3 max-w-2xl text-sofi-slate">
             Simple, flat pricing — per company, not per feature add-on.
           </p>
         </div>
         <div className="mt-10 grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
           {plans.map((p) => p.popular ? null : (
-            <div
-              key={p.id}
-              className="flex flex-col justify-between rounded-2xl border p-8 shadow-sm"
-            >
+            <div key={p.id} className="flex flex-col justify-between rounded-3xl border border-sofi-hairline bg-white p-8">
               <div>
-                <h3 className="text-xl font-bold">{p.name}</h3>
-                <p className="mt-1 text-sm text-slate-500">{p.description}</p>
+                <h3 className="text-xl font-bold text-sofi-navy">{p.name}</h3>
+                <p className="mt-1 text-sm text-sofi-slate">{p.description}</p>
               </div>
-              <div className="mt-4 text-3xl font-extrabold text-sky-700">{priceLabel(p)}<span className="text-base font-medium text-slate-500">/mo</span></div>
+              <div className="mt-4 text-3xl font-extrabold text-sofi-blue">
+                {priceLabel(p)}
+                <span className="text-base font-medium text-sofi-slate">/mo</span>
+              </div>
             </div>
           ))}
           {plans.find((p) => p.popular)! && (
-            <div className="relative flex flex-col justify-between rounded-2xl border-2 border-sky-600 p-8 shadow-lg">
+            <div className="relative flex flex-col justify-between rounded-3xl border-2 border-sofi-yellow bg-sofi-tint p-8">
               <div>
-                <span className="inline-block rounded-full bg-sky-600 px-3 py-1 text-xs font-semibold text-white">
+                <span className="inline-block rounded-full bg-sofi-blue px-3 py-1 text-xs font-semibold text-white">
                   MOST POPULAR
                 </span>
-                <h3 className="mt-3 text-xl font-bold">Growth</h3>
-                <p className="mt-1 text-sm text-slate-500">Unlimited customers. Unlimited tech logins.</p>
+                <h3 className="mt-3 text-xl font-bold text-sofi-navy">Growth</h3>
+                <p className="mt-1 text-sm text-sofi-slate">Unlimited customers. Unlimited tech logins.</p>
               </div>
-              <div className="mt-4 text-3xl font-extrabold text-sky-700">${priceLabel(plans.find((p) => p.id === "growth")!)}<span className="text-base font-medium text-slate-500">/mo</span></div>
+              <div className="mt-4 text-3xl font-extrabold text-sofi-blue">
+                              {priceLabel(plans.find((p) => p.id === "growth")!)}
+                              <span className="text-base font-medium text-sofi-slate">/mo</span>
+                            </div>
             </div>
           )}
-          <div className="rounded-2xl border border-dashed p-8 text-center">
-            <span className="text-sm font-semibold text-sky-700">
-              Need more? Talk to sales.
-            </span>
+          <div className="rounded-3xl border border-dashed p-8 text-center bg-white">
+            <span className="text-sm font-semibold text-sofi-blue">Need more? Talk to sales.</span>
           </div>
         </div>
         <div className="mt-8 text-center">
-          <Button size="lg" className="h-12 px-8 text-base" asChild>
-            <Link to="/signup">Start your free trial</Link>
-          </Button>
-          <p className="mt-2 text-xs text-slate-500">{TRIAL_DAYS} days free · No credit card required</p>
+          <SofiCtaRow />
+          <p className="mt-2 text-xs text-sofi-slate">{TRIAL_DAYS} days free · No credit card required</p>
         </div>
       </section>
 
-      {/* Comparison */}
       <CompareTable />
 
-      {/* FAQ */}
       <Faq />
 
-      {/* Final CTA */}
       <FinalCta />
+
+      <SofiPressStrip />
     </MarketingLayout>
   );
 }

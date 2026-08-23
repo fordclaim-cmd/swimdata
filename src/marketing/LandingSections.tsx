@@ -150,7 +150,7 @@ export function OperatorStory() {
           <p className="text-sm font-semibold uppercase tracking-widest text-sky-400">
             Built by operators, not observers
           </p>
-          <h2 className="mt-3 text-3xl font-extrabold tracking-tight sm:text-4xl">
+          <h2 className="mt-3 text-3xl font-extrabold tracking-tight text-white sm:text-4xl">
             OnePolerApp grew inside a real pool company
           </h2>
           <p className="mt-4 text-slate-300">
@@ -248,38 +248,38 @@ const COLS: { name: string; cells: Cell[] }[] = [
 
 export function CompareTable() {
   return (
-    <section className="bg-slate-50 py-16 sm:py-24">
+    <section className="bg-sofi-tint py-16 sm:py-24">
       <div className="mx-auto max-w-5xl px-4">
         <div className="text-center">
-          <h2 className="text-3xl font-extrabold tracking-tight sm:text-4xl">How it compares</h2>
-          <p className="mx-auto mt-3 max-w-2xl text-muted-foreground">
+          <h2 className="text-3xl font-extrabold tracking-tight text-sofi-navy sm:text-4xl">How it compares</h2>
+          <p className="mx-auto mt-3 max-w-2xl text-sofi-slate">
             Honest version: spreadsheets are free until they cost you a customer. Generic field-service apps
             weren't built for water.
           </p>
         </div>
 
-        <div className="mt-10 overflow-x-auto rounded-2xl border bg-white shadow-sm">
+        <div className="mt-10 overflow-x-auto rounded-3xl border border-sofi-hairline bg-white shadow-sm">
           <table className="w-full min-w-[640px] text-left text-sm">
             <thead>
-              <tr className="border-b bg-slate-50/80">
-                <th className="px-5 py-4 font-semibold text-slate-700">&nbsp;</th>
-                <th className="px-4 py-4 text-center font-semibold text-slate-500">Spreadsheets & paper</th>
-                <th className="px-4 py-4 text-center font-semibold text-slate-500">Generic field apps</th>
-                <th className="px-4 py-4 text-center font-semibold text-sky-700">OnePolerApp</th>
+              <tr className="border-b bg-sofi-tint/60">
+                <th className="px-5 py-4 font-semibold text-sofi-navy">&nbsp;</th>
+                <th className="px-4 py-4 text-center font-semibold text-sofi-slate">Spreadsheets & paper</th>
+                <th className="px-4 py-4 text-center font-semibold text-sofi-slate">Generic field apps</th>
+                <th className="px-4 py-4 text-center font-semibold text-sofi-blue">OnePolerApp</th>
               </tr>
             </thead>
             <tbody>
               {COLS.map((row) => (
                 <tr key={row.name} className="border-b last:border-0">
-                  <td className="px-5 py-3.5 font-medium text-slate-700">{row.name}</td>
+                  <td className="px-5 py-3.5 font-medium text-sofi-navy">{row.name}</td>
                   {row.cells.map((c, i) => (
                     <td key={i} className="px-4 py-3.5 text-center">
                       {c.ok ? (
-                        <Check className="mx-auto h-5 w-5 text-emerald-600" aria-label="Yes" />
+                        <Check className="mx-auto h-5 w-5 text-sofi-check" aria-label="Yes" />
                       ) : c.partial ? (
-                        <Minus className="mx-auto h-5 w-5 text-amber-500" aria-label="Partially" />
+                        <Minus className="mx-auto h-5 w-5 text-sofi-yellow" aria-label="Partially" />
                       ) : (
-                        <X className="mx-auto h-5 w-5 text-slate-300" aria-label="No" />
+                        <X className="mx-auto h-5 w-5 text-sofi-slate/40" aria-label="No" />
                       )}
                     </td>
                   ))}
@@ -288,7 +288,7 @@ export function CompareTable() {
             </tbody>
           </table>
         </div>
-        <p className="mt-3 text-center text-xs text-slate-400">
+        <p className="mt-3 text-center text-xs text-sofi-slate">
           Comparison reflects typical capabilities of generic field-service tools as of 2026; individual products vary.
         </p>
       </div>
@@ -336,9 +336,9 @@ export function Faq() {
   return (
     <section id="faq" className="mx-auto max-w-3xl px-4 py-16 sm:py-24">
       <div className="text-center">
-        <h2 className="text-3xl font-extrabold tracking-tight sm:text-4xl">Questions pool owners actually ask</h2>
+        <h2 className="text-3xl font-extrabold tracking-tight text-sofi-navy sm:text-4xl">Questions pool owners actually ask</h2>
       </div>
-      <div className="mt-10 divide-y divide-slate-200 rounded-2xl border bg-white shadow-sm">
+      <div className="mt-10 divide-y divide-sofi-hairline rounded-3xl border border-sofi-hairline bg-white shadow-sm">
         {FAQS.map((f, i) => (
           <div key={f.q}>
             <button
@@ -346,12 +346,12 @@ export function Faq() {
               aria-expanded={open === i}
               className="flex w-full items-center justify-between gap-4 px-6 py-5 text-left"
             >
-              <span className="font-semibold text-slate-800">{f.q}</span>
+              <span className="font-semibold text-sofi-navy">{f.q}</span>
               <ChevronDown
-                className={`h-5 w-5 shrink-0 text-slate-400 transition-transform ${open === i ? "rotate-180" : ""}`}
+                className={`h-5 w-5 shrink-0 text-sofi-slate transition-transform ${open === i ? "rotate-180" : ""}`}
               />
             </button>
-            {open === i && <p className="px-6 pb-5 text-sm leading-relaxed text-slate-600">{f.a}</p>}
+            {open === i && <p className="px-6 pb-5 text-sm leading-relaxed text-sofi-slate">{f.a}</p>}
           </div>
         ))}
       </div>
@@ -366,22 +366,22 @@ export function Faq() {
 export function FinalCta() {
   return (
     <section className="mx-auto max-w-6xl px-4 pb-20">
-      <div className="rounded-3xl bg-gradient-to-br from-sky-600 to-cyan-700 px-6 py-14 text-center text-white shadow-lg sm:px-12">
-        <h2 className="text-3xl font-extrabold tracking-tight sm:text-4xl">Ready to run the route, not chase it?</h2>
-        <p className="mx-auto mt-3 max-w-xl text-sky-100">
+      <div className="rounded-3xl bg-sofi-blue px-6 py-14 text-center text-white shadow-[0_20px_45px_-15px_rgba(0,102,255,0.4)] sm:px-12">
+        <h2 className="text-3xl font-extrabold tracking-tight text-white sm:text-4xl">Ready to run the route, not chase it?</h2>
+        <p className="mx-auto mt-3 max-w-xl text-sofi-tile">
           Start free, import your customers, and send your first invoice this week. Software should earn its keep
           in days — this one does, because the people who built it bill on it too.
         </p>
         <div className="mt-8 flex flex-col justify-center gap-3 sm:flex-row">
           <Link
             to="/signup"
-            className="rounded-xl bg-white px-8 py-3.5 text-sm font-bold text-sky-700 shadow hover:bg-sky-50"
+            className="rounded-full bg-sofi-yellow px-8 py-3.5 text-sm font-bold text-sofi-navy shadow"
           >
             Start your free trial
           </Link>
           <Link
             to="/pricing"
-            className="rounded-xl px-8 py-3.5 text-sm font-bold text-white ring-2 ring-white/40 hover:bg-white/10"
+            className="rounded-full px-8 py-3.5 text-sm font-bold text-white ring-2 ring-white/40 hover:bg-white/10"
           >
             See pricing
           </Link>

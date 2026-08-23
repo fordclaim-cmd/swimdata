@@ -19,7 +19,20 @@ export default {
         display: ["Poppins", "Inter", "Helvetica Neue", "system-ui", "sans-serif"],
       },
       colors: {
-        border: "hsl(var(--border))",
+              // SoFi-inspired marketing palette (used only by the public marketing site)
+              sofi: {
+                blue: "#0066FF",
+                "blue-hover": "#0052CC",
+                tile: "#E6F0FF",     // ultra-light blue icon tile
+                tint: "#F5F8FF",     // cool alternate-section background
+                yellow: "#FFD400",   // bright sunshine accent
+                "yellow-hover": "#F5C400",
+                navy: "#0A1F3F",     // ink, never pure black
+                slate: "#5A6878",    // muted sub-copy
+                hairline: "#E5EAF2", // border
+                check: "#16A34A",    // green success ticks
+              },
+              border: "hsl(var(--border))",
         input: "hsl(var(--input))",
         ring: "hsl(var(--ring))",
         background: "hsl(var(--background))",
