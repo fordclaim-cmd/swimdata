@@ -121,14 +121,21 @@ Deno.serve(async (req) => {
       custom_subject: subject,
     };
 
-    const fallbackPublishableKey =
-      "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Iml4b29pbHFibWNhc3VqdndrbnVjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzIyOTM0ODQsImV4cCI6MjA4Nzg2OTQ4NH0.8W2vUhpNQSDhnxJUcat981vUwG0yPopMF-YaZRBUwEQ";
+    // A hardcoded anon-JWT fallback used to sit here. It belonged to a
+    // DIFFERENT company's Supabase project -- a leftover from the app this
+    // one was copied from -- so if every env lookup missed, this function
+    // would silently authenticate against someone else's backend. Missing
+    // config is an error now: failing loudly beats failing into a foreign
+    // project, and this codebase ships to customers.
     const functionInvokeKey = [
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"),
       Deno.env.get("SUPABASE_PUBLISHABLE_KEY"),
       Deno.env.get("SUPABASE_ANON_KEY"),
-      fallbackPublishableKey,
-    ].find((key) => key && key.split(".").length === 3)!;
+    ].find((key) => key && key.split(".").length === 3);
+    if (!functionInvokeKey) {
+      console.error("[send-quote-email] Missing function invoke key");
+      throw new Error("Could not send quote email");
+    }
 
     const sendTo = async (email: string, keySuffix: string) => {
       const { error } = await supabase.functions.invoke("send-transactional-email", {

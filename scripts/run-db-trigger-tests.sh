@@ -10,7 +10,9 @@ set -euo pipefail
 
 URL="${VITE_SUPABASE_URL:-${SUPABASE_URL:-}}"
 KEY="${VITE_SUPABASE_PUBLISHABLE_KEY:-${SUPABASE_PUBLISHABLE_KEY:-}}"
-TOKEN="${ACCESS_TOKEN:-${LOVABLE_BROWSER_SUPABASE_ACCESS_TOKEN:-}}"
+# Was: fell back to a third-party platform's browser token. Removed — this
+# project has no relationship with that platform. Set ACCESS_TOKEN yourself.
+TOKEN="${ACCESS_TOKEN:-}"
 
 if [ -z "$URL" ] || [ -z "$KEY" ] || [ -z "$TOKEN" ]; then
   echo "Missing project URL, publishable key, or ACCESS_TOKEN (admin JWT)." >&2

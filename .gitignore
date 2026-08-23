@@ -54,3 +54,14 @@ ios/
 
 .vercel
 .env*
+
+# Package-manager lockfiles other than npm's.
+#
+# A bun.lock in this repo previously resolved 200 packages from a third-party
+# platform's private npm mirror. Any build that picked bun over npm would have
+# installed from that mirror. package-lock.json is the lockfile of record and
+# resolves from registry.npmjs.org; keep it that way.
+bun.lock
+bun.lockb
+pnpm-lock.yaml
+yarn.lock

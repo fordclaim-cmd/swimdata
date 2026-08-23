@@ -13,10 +13,13 @@ function json(data: unknown, status = 200) {
   })
 }
 
-const DEFAULT_RECIPIENTS = [
-  'doug@floridasbestpools.com',
-  'matt@floridasbestpools.com',
-]
+// NO DEFAULT RECIPIENTS, deliberately.
+//
+// This used to fall back to two named addresses at floridasbestpools.com -- a
+// different company. Combined with the un-scoped visit query below, an
+// unconfigured install would mail EVERY tenant's missed-visit report to two
+// people who are not their staff. Unconfigured now means "refuse to run",
+// which is the only safe reading of "nobody told me who to tell".
 
 const TZ = 'America/New_York'
 
@@ -107,7 +110,21 @@ Deno.serve(async (req) => {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean)
-  const to = configuredRecipients.length ? configuredRecipients : DEFAULT_RECIPIENTS
+  if (!configuredRecipients.length) {
+    console.error('MISSED_VISIT_ALERT_RECIPIENTS is not set; refusing to send')
+    return json({ error: 'Alert recipients are not configured.' }, 503)
+  }
+  const to = configuredRecipients
+
+  // Scope to one tenant. This function reads `visits` with the service role,
+  // which BYPASSES RLS, so without an explicit predicate the report spans every
+  // company on the platform. There is no per-tenant fan-out yet, so a single
+  // company must be named; see MISSED_VISIT_ALERT_COMPANY_ID.
+  const alertCompanyId = (Deno.env.get('MISSED_VISIT_ALERT_COMPANY_ID') || '').trim()
+  if (!alertCompanyId) {
+    console.error('MISSED_VISIT_ALERT_COMPANY_ID is not set; refusing to send')
+    return json({ error: 'Alert company is not configured.' }, 503)
+  }
 
   const { data: visits, error } = await admin
     .from('visits')
@@ -115,6 +132,7 @@ Deno.serve(async (req) => {
       'id, status, scheduled_time, agent_id, locations(name, address)'
     )
     .eq('scheduled_date', date)
+    .eq('company_id', alertCompanyId)
     .limit(500)
   if (error) return json({ error: error.message }, 500)
 

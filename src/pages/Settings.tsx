@@ -1,9 +1,10 @@
 import { lazy, Suspense, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useAuth } from "@/hooks/useAuth";
 import {
   LogOut, Users, SlidersHorizontal, Bell, DatabaseBackup, UserCircle, Plug,
   Building2, Palette, Briefcase, Package, CreditCard, Receipt, Bot,
-  ChevronRight, History, Eye, Mail, Smartphone,
+  ChevronRight, History, Eye, Mail, Smartphone, Wallet,
 } from "lucide-react";
 import { Separator } from "@/components/ui/separator";
 import AdminCustomFields from "@/components/admin/AdminCustomFields";
@@ -29,6 +30,7 @@ const ProductsServicesTab = lazy(() => import("@/pages/settings/ProductsServices
 const OnlinePaymentsTab = lazy(() => import("@/pages/settings/OnlinePaymentsTab"));
 const ClientHubPreviewTab = lazy(() => import("@/pages/settings/ClientHubPreviewTab"));
 const ManageTeamTab = lazy(() => import("@/pages/settings/ManageTeamTab"));
+const BillingTab = lazy(() => import("@/pages/settings/BillingTab"));
 
 type SettingsSection = string;
 
@@ -54,10 +56,22 @@ export default function Settings() {
   const showAdminSection = isAdmin || isManager;
   const isMobile = useIsMobile();
   const [activeSection, setActiveSection] = useState<SettingsSection | null>(null);
-  const effectiveSection: SettingsSection = activeSection ?? (showAdminSection ? "company-settings" : "profile");
+  // Stripe Checkout and the billing portal both return to /settings?tab=billing.
+  // Without honouring that param the customer lands back on Company Settings
+  // after paying, with no sign anything happened. A click still wins over the
+  // URL, so this only decides the *initial* section.
+  const [searchParams] = useSearchParams();
+  const sectionFromUrl = searchParams.get("tab");
+  const effectiveSection: SettingsSection =
+    activeSection ?? sectionFromUrl ?? (showAdminSection ? "company-settings" : "profile");
 
   // Business Management settings are for owners/managers only.
-  const businessItems = showAdminSection ? businessManagementItems : [];
+  // Billing is admin-only: managers get the rest of Business Management but a
+  // subscription is the owner's to change, and both billing edge functions
+  // require the `owner` company_role anyway.
+  const businessItems = showAdminSection
+    ? [...businessManagementItems, ...(isAdmin ? [{ id: "billing", label: "Billing", icon: Wallet }] : [])]
+    : [];
 
   const accountItems = [
     { id: "profile", label: "Profile", icon: UserCircle },
@@ -88,6 +102,7 @@ export default function Settings() {
       case "online-payments": return <OnlinePaymentsTab />;
       case "expense-tracking": return <ExpenseTrackingTab />;
       case "client-hub": return <ClientHubPreviewTab />;
+      case "billing": return isAdmin ? <BillingTab /> : <ProfileTab />;
       case "profile": return <ProfileTab />;
       case "users": return <ManageTeamTab />;
       case "notifications": return <NotificationsTab />;

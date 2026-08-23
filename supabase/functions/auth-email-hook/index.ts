@@ -1,8 +1,7 @@
 import * as React from 'npm:react@18.3.1'
 import { renderAsync } from 'npm:@react-email/components@0.0.22'
-import { parseEmailWebhookPayload } from 'npm:@lovable.dev/email-js'
-import { WebhookError, verifyWebhookRequest } from 'npm:@lovable.dev/webhooks-js'
 import { createClient } from 'npm:@supabase/supabase-js@2'
+import { verifyStandardWebhook, WebhookVerificationError } from '../_shared/standard-webhooks.ts'
 import { SignupEmail } from '../_shared/email-templates/signup.tsx'
 import { InviteEmail } from '../_shared/email-templates/invite.tsx'
 import { MagicLinkEmail } from '../_shared/email-templates/magic-link.tsx'
@@ -10,10 +9,39 @@ import { RecoveryEmail } from '../_shared/email-templates/recovery.tsx'
 import { EmailChangeEmail } from '../_shared/email-templates/email-change.tsx'
 import { ReauthenticationEmail } from '../_shared/email-templates/reauthentication.tsx'
 
+/**
+ * Supabase Auth "Send Email" hook — confirmations, password resets, invites,
+ * magic links, email changes, reauthentication codes.
+ *
+ * REWRITTEN to be a NATIVE Supabase Auth hook. It previously authenticated with
+ * `npm:@lovable.dev/webhooks-js` against a LOVABLE_API_KEY and parsed a
+ * Lovable-shaped payload, which meant password resets for this product depended
+ * on a platform this project has no relationship with. Nothing here reaches
+ * that platform now.
+ *
+ * Two consequences of the rewrite, both deliberate:
+ *   - The signature is verified with the Standard Webhooks scheme Supabase Auth
+ *     actually uses (see ../_shared/standard-webhooks.ts).
+ *   - The payload is Supabase's own shape: `{ user, email_data }`, where the
+ *     action lives at `email_data.email_action_type` — NOT the previous
+ *     `data.action_type`. Reading the old path would silently render the wrong
+ *     template for every message.
+ *
+ * Sending is unchanged: this enqueues into our own pgmq `auth_emails` queue and
+ * `process-email-queue` delivers it via Resend.
+ *
+ * Env:
+ *   SEND_EMAIL_HOOK_SECRET   from Supabase → Authentication → Hooks ("v1,whsec_…")
+ *   APP_URL                  public site URL, for links and the From identity
+ *   EMAIL_FROM_NAME          display name on the From address
+ *   EMAIL_FROM_DOMAIN        verified Resend domain
+ *   EMAIL_PREVIEW_SECRET     optional; enables the /preview route when set
+ */
+
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers':
-    'authorization, x-client-info, apikey, content-type, x-lovable-signature, x-lovable-timestamp, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version',
+    'authorization, x-client-info, apikey, content-type, webhook-id, webhook-timestamp, webhook-signature',
 }
 
 const EMAIL_SUBJECTS: Record<string, string> = {
@@ -25,7 +53,6 @@ const EMAIL_SUBJECTS: Record<string, string> = {
   reauthentication: 'Your verification code',
 }
 
-// Template mapping
 const EMAIL_TEMPLATES: Record<string, React.ComponentType<any>> = {
   signup: SignupEmail,
   invite: InviteEmail,
@@ -35,51 +62,32 @@ const EMAIL_TEMPLATES: Record<string, React.ComponentType<any>> = {
   reauthentication: ReauthenticationEmail,
 }
 
-// Configuration
-const SITE_NAME = "floridasbestpools"
-const SENDER_DOMAIN = "notify.floridasbestpools.com"
-const ROOT_DOMAIN = "floridasbestpools.com"
-const FROM_DOMAIN = "notify.floridasbestpools.com" // Domain shown in From address (may be root or sender subdomain)
+// Platform identity. Previously hardcoded to another company's domain, which
+// put their branding on every tenant's auth mail. EMAIL_FROM_DOMAIN must be a
+// domain verified in Resend or every send is rejected.
+const SITE_NAME = Deno.env.get('EMAIL_FROM_NAME') || 'OnePolerApp'
+const FROM_DOMAIN = Deno.env.get('EMAIL_FROM_DOMAIN') || 'notify.onepolerapp.com'
+const APP_URL = (Deno.env.get('APP_URL') || 'https://www.onepolerapp.com').replace(/\/+$/, '')
 
-// Sample data for preview mode ONLY (not used in actual email sending).
-// URLs are baked in at scaffold time from the project's real data.
-// The sample email uses a fixed placeholder (RFC 6761 .test TLD) so the Go backend
-// can always find-and-replace it with the actual recipient when sending test emails,
-// even if the project's domain has changed since the template was scaffolded.
-const SAMPLE_PROJECT_URL = "https://swimdata-crm.vercel.app"
-const SAMPLE_EMAIL = "user@example.test"
+const SAMPLE_EMAIL = 'user@example.test'
 const SAMPLE_DATA: Record<string, object> = {
-  signup: {
-    siteName: SITE_NAME,
-    siteUrl: SAMPLE_PROJECT_URL,
-    recipient: SAMPLE_EMAIL,
-    confirmationUrl: SAMPLE_PROJECT_URL,
-  },
-  magiclink: {
-    siteName: SITE_NAME,
-    confirmationUrl: SAMPLE_PROJECT_URL,
-  },
-  recovery: {
-    siteName: SITE_NAME,
-    confirmationUrl: SAMPLE_PROJECT_URL,
-  },
-  invite: {
-    siteName: SITE_NAME,
-    siteUrl: SAMPLE_PROJECT_URL,
-    confirmationUrl: SAMPLE_PROJECT_URL,
-  },
-  email_change: {
-    siteName: SITE_NAME,
-    email: SAMPLE_EMAIL,
-    newEmail: SAMPLE_EMAIL,
-    confirmationUrl: SAMPLE_PROJECT_URL,
-  },
-  reauthentication: {
-    token: '123456',
-  },
+  signup: { siteName: SITE_NAME, siteUrl: APP_URL, recipient: SAMPLE_EMAIL, confirmationUrl: APP_URL },
+  magiclink: { siteName: SITE_NAME, confirmationUrl: APP_URL },
+  recovery: { siteName: SITE_NAME, confirmationUrl: APP_URL },
+  invite: { siteName: SITE_NAME, siteUrl: APP_URL, confirmationUrl: APP_URL },
+  email_change: { siteName: SITE_NAME, email: SAMPLE_EMAIL, newEmail: SAMPLE_EMAIL, confirmationUrl: APP_URL },
+  reauthentication: { token: '123456' },
 }
 
-// Preview endpoint handler - returns rendered HTML without sending email
+/** Supabase Auth surfaces `error.message` to the end user; plain 500s show nothing. */
+function hookError(message: string, httpCode = 500): Response {
+  return new Response(
+    JSON.stringify({ error: { http_code: httpCode, message } }),
+    { status: httpCode, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
+  )
+}
+
+/** Renders a template to HTML without sending. Off unless EMAIL_PREVIEW_SECRET is set. */
 async function handlePreview(req: Request): Promise<Response> {
   const previewCorsHeaders = {
     'Access-Control-Allow-Origin': '*',
@@ -90,21 +98,22 @@ async function handlePreview(req: Request): Promise<Response> {
     return new Response(null, { headers: previewCorsHeaders })
   }
 
-  const apiKey = Deno.env.get('LOVABLE_API_KEY')
+  // Was gated on LOVABLE_API_KEY. Now its own secret, and absent that secret the
+  // route does not exist — a preview endpoint that renders arbitrary templates
+  // should be off by default, not open by default.
+  const previewSecret = Deno.env.get('EMAIL_PREVIEW_SECRET')
   const authHeader = req.headers.get('Authorization')
-
-  if (!apiKey || authHeader !== `Bearer ${apiKey}`) {
-    return new Response(JSON.stringify({ error: 'Unauthorized' }), {
-      status: 401,
+  if (!previewSecret || authHeader !== `Bearer ${previewSecret}`) {
+    return new Response(JSON.stringify({ error: 'Not found' }), {
+      status: 404,
       headers: { ...previewCorsHeaders, 'Content-Type': 'application/json' },
     })
   }
 
   let type: string
   try {
-    const body = await req.json()
-    type = body.type
-  } catch (error) {
+    type = (await req.json()).type
+  } catch {
     return new Response(JSON.stringify({ error: 'Invalid JSON in request body' }), {
       status: 400,
       headers: { ...previewCorsHeaders, 'Content-Type': 'application/json' },
@@ -112,7 +121,6 @@ async function handlePreview(req: Request): Promise<Response> {
   }
 
   const EmailTemplate = EMAIL_TEMPLATES[type]
-
   if (!EmailTemplate) {
     return new Response(JSON.stringify({ error: `Unknown email type: ${type}` }), {
       status: 400,
@@ -120,225 +128,168 @@ async function handlePreview(req: Request): Promise<Response> {
     })
   }
 
-  const sampleData = SAMPLE_DATA[type] || {}
-  const html = await renderAsync(React.createElement(EmailTemplate, sampleData))
-
+  const html = await renderAsync(React.createElement(EmailTemplate, SAMPLE_DATA[type] || {}))
   return new Response(html, {
     status: 200,
     headers: { ...previewCorsHeaders, 'Content-Type': 'text/html; charset=utf-8' },
   })
 }
 
-// Webhook handler - verifies signature and sends email
 async function handleWebhook(req: Request): Promise<Response> {
-  const apiKey = Deno.env.get('LOVABLE_API_KEY')
-
-  if (!apiKey) {
-    console.error('LOVABLE_API_KEY not configured')
-    return new Response(
-      JSON.stringify({ error: 'Server configuration error' }),
-      { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    )
+  const secret = Deno.env.get('SEND_EMAIL_HOOK_SECRET')
+  if (!secret) {
+    console.error('SEND_EMAIL_HOOK_SECRET not configured')
+    return hookError('Email hook is not configured', 500)
   }
 
-  // Verify signature + timestamp, then parse payload.
-  let payload: any
-  let run_id = ''
+  // Verify against the RAW body: the signature covers the exact bytes, so
+  // re-serialising parsed JSON would change key order and break it.
+  const rawBody = await req.text()
   try {
-    const verified = await verifyWebhookRequest({
-      req,
-      secret: apiKey,
-      parser: parseEmailWebhookPayload,
-    })
-    payload = verified.payload
-    run_id = payload.run_id
+    await verifyStandardWebhook({ body: rawBody, headers: req.headers, secret })
   } catch (error) {
-    if (error instanceof WebhookError) {
-      switch (error.code) {
-        case 'invalid_signature':
-        case 'missing_timestamp':
-        case 'invalid_timestamp':
-        case 'stale_timestamp':
-          console.error('Invalid webhook signature', { error: error.message })
-          return new Response(JSON.stringify({ error: 'Invalid signature' }), {
-            status: 401,
-            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-          })
-        case 'invalid_payload':
-        case 'invalid_json':
-          console.error('Invalid webhook payload', { error: error.message })
-          return new Response(
-            JSON.stringify({ error: 'Invalid webhook payload' }),
-            { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-          )
-      }
+    if (error instanceof WebhookVerificationError) {
+      console.error('Auth hook signature rejected', { code: error.code })
+      return hookError('Invalid signature', 401)
     }
-
-    console.error('Webhook verification failed', { error })
-    return new Response(
-      JSON.stringify({ error: 'Invalid webhook payload' }),
-      { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    )
+    console.error('Auth hook verification failed', { error })
+    return hookError('Invalid webhook', 400)
   }
 
-  if (!run_id) {
-    console.error('Webhook payload missing run_id')
-    return new Response(
-      JSON.stringify({ error: 'Invalid webhook payload' }),
-      {
-        status: 400,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      }
-    )
+  let payload: {
+    user?: { email?: string; new_email?: string }
+    email_data?: {
+      token?: string
+      token_hash?: string
+      redirect_to?: string
+      email_action_type?: string
+      site_url?: string
+    }
+  }
+  try {
+    payload = JSON.parse(rawBody)
+  } catch {
+    return hookError('Invalid JSON payload', 400)
   }
 
-  if (payload.version !== '1') {
-    console.error('Unsupported payload version', { version: payload.version, run_id })
-    return new Response(
-      JSON.stringify({ error: `Unsupported payload version: ${payload.version}` }),
-      {
-        status: 400,
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      }
-    )
-  }
+  const emailData = payload.email_data ?? {}
+  const emailType = emailData.email_action_type ?? ''
+  const recipient = payload.user?.email ?? ''
 
-  // The email action type is in payload.data.action_type (e.g., "signup", "recovery")
-  // payload.type is the hook event type ("auth")
-  const emailType = payload.data.action_type
-  console.log('Received auth event', { emailType, email: payload.data.email, run_id })
+  if (!recipient) {
+    console.error('Auth hook payload has no user email', { emailType })
+    return hookError('Payload is missing the recipient', 400)
+  }
 
   const EmailTemplate = EMAIL_TEMPLATES[emailType]
   if (!EmailTemplate) {
-    console.error('Unknown email type', { emailType, run_id })
-    return new Response(
-      JSON.stringify({ error: `Unknown email type: ${emailType}` }),
-      { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-    )
+    console.error('Unknown auth email type', { emailType })
+    return hookError(`Unknown email type: ${emailType}`, 400)
   }
 
-  // Build template props from payload.data (HookData structure)
-  // For recovery / invite / magiclink, build a direct URL to our app using
-  // token_hash instead of Supabase's one-time /verify URL. This bypasses
-  // email link-scanners (Gmail, Outlook, etc.) that pre-fetch URLs and
-  // silently consume single-use verify tokens before the user clicks.
-  const tokenHash = (payload.data as any).token_hash as string | undefined
-  const redirectTo = (payload.data as any).redirect_to as string | undefined
-  const appBase =
-    (redirectTo && redirectTo.replace(/\?.*$/, '').replace(/\/$/, '')) ||
-    `https://${ROOT_DOMAIN}`
+  // Build a direct link using token_hash rather than Supabase's one-time
+  // /verify URL. Mail scanners (Gmail, Outlook) pre-fetch links and would
+  // silently consume a single-use verify token before the recipient clicks.
+  const tokenHash = emailData.token_hash
+  const redirectTo = emailData.redirect_to
+  const appBase = (redirectTo && redirectTo.replace(/\?.*$/, '').replace(/\/$/, '')) || APP_URL
 
   const directUrl = tokenHash
     ? (() => {
         const path =
-          emailType === 'recovery'
-            ? '/reset-password'
-            : emailType === 'invite'
-              ? '/accept-invite'
-              : '/'
-        // If redirect_to already targets a specific page, use it as-is.
+          emailType === 'recovery' ? '/reset-password'
+          : emailType === 'invite' ? '/accept-invite'
+          : '/'
         const base = redirectTo && /\/(reset-password|accept-invite)/.test(redirectTo)
           ? redirectTo.replace(/\?.*$/, '')
           : `${appBase.replace(/\/+$/, '')}${path}`
         const next = redirectTo ? `&next=${encodeURIComponent(redirectTo)}` : ''
         return `${base}?token_hash=${encodeURIComponent(tokenHash)}&type=${encodeURIComponent(emailType)}${next}`
       })()
-    : payload.data.url
+    : `${APP_URL}/auth`
 
   const templateProps = {
     siteName: SITE_NAME,
-    siteUrl: `https://${ROOT_DOMAIN}`,
-    recipient: payload.data.email,
+    siteUrl: APP_URL,
+    recipient,
     confirmationUrl: directUrl,
-    token: payload.data.token,
-    email: payload.data.email,
-    newEmail: payload.data.new_email,
+    token: emailData.token,
+    email: recipient,
+    newEmail: payload.user?.new_email,
   }
 
-  // Render React Email to HTML and plain text
   const html = await renderAsync(React.createElement(EmailTemplate, templateProps))
   const text = await renderAsync(React.createElement(EmailTemplate, templateProps), {
     plainText: true,
   })
 
-  // Enqueue email for async processing by the dispatcher (process-email-queue).
   const supabase = createClient(
     Deno.env.get('SUPABASE_URL')!,
-    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
+    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
   )
 
   const messageId = crypto.randomUUID()
 
-  // Log pending BEFORE enqueue so we have a record even if enqueue crashes
+  // Log pending BEFORE enqueue so a crash still leaves a trace.
   await supabase.from('email_send_log').insert({
     message_id: messageId,
     template_name: emailType,
-    recipient_email: payload.data.email,
+    recipient_email: recipient,
     status: 'pending',
   })
 
   const { error: enqueueError } = await supabase.rpc('enqueue_email', {
     queue_name: 'auth_emails',
     payload: {
-      run_id,
       message_id: messageId,
-      to: payload.data.email,
+      to: recipient,
       from: `${SITE_NAME} <noreply@${FROM_DOMAIN}>`,
-      sender_domain: SENDER_DOMAIN,
       subject: EMAIL_SUBJECTS[emailType] || 'Notification',
       html,
       text,
       purpose: 'transactional',
       label: emailType,
+      idempotency_key: messageId,
       queued_at: new Date().toISOString(),
     },
   })
 
   if (enqueueError) {
-    console.error('Failed to enqueue auth email', { error: enqueueError, run_id, emailType })
+    console.error('Failed to enqueue auth email', { error: enqueueError, emailType })
     await supabase.from('email_send_log').insert({
       message_id: messageId,
       template_name: emailType,
-      recipient_email: payload.data.email,
+      recipient_email: recipient,
       status: 'failed',
       error_message: 'Failed to enqueue email',
     })
-    return new Response(JSON.stringify({ error: 'Failed to enqueue email' }), {
-      status: 500,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    })
+    return hookError('Could not queue the email', 500)
   }
 
-  console.log('Auth email enqueued', { emailType, email: payload.data.email, run_id })
+  console.log('Auth email enqueued', { emailType, recipient })
 
-  return new Response(
-    JSON.stringify({ success: true, queued: true }),
-    { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-  )
+  // Supabase Auth treats an empty object as success.
+  return new Response('{}', {
+    status: 200,
+    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+  })
 }
 
 Deno.serve(async (req) => {
   const url = new URL(req.url)
 
-  // Handle CORS preflight for main endpoint
   if (req.method === 'OPTIONS') {
     return new Response(null, { headers: corsHeaders })
   }
 
-  // Route to preview handler for /preview path
   if (url.pathname.endsWith('/preview')) {
     return handlePreview(req)
   }
 
-  // Main webhook handler
   try {
     return await handleWebhook(req)
   } catch (error) {
-    console.error('Webhook handler error:', error)
-    const message = error instanceof Error ? error.message : 'Unknown error'
-    return new Response(JSON.stringify({ error: message }), {
-      status: 500,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    })
+    console.error('Auth hook handler error:', error)
+    return hookError(error instanceof Error ? error.message : 'Unknown error', 500)
   }
 })

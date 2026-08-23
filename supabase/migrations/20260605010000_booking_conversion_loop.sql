@@ -3,7 +3,7 @@
 -- fire a one-time GA4 book_appointment conversion via the ga-book-appointment
 -- edge function. Idempotency via customers.book_reported_at.
 --
--- APPLY IN LOVABLE: Cloud → Database → SQL editor. Apply AFTER the
+-- APPLY IN SUPABASE: Dashboard → SQL Editor. Apply AFTER the
 -- ga-book-appointment edge function is deployed (the trigger calls its URL),
 -- and AFTER customers.ga_client_id exists (consent/audit migration).
 
