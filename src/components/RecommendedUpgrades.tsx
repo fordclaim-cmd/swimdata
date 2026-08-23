@@ -32,7 +32,7 @@ export function RecommendedUpgrades({ locationId, canAdd = true }: Props) {
       const { data, error } = await supabase
         .from("recommended_upgrades")
         .select("id, title, description, created_by, created_at")
-        .eq("location_id", locationId)
+        .eq("property_id", locationId)
         .order("created_at", { ascending: false });
       if (error) throw error;
       return data || [];
@@ -47,7 +47,7 @@ export function RecommendedUpgrades({ locationId, canAdd = true }: Props) {
     }
     setSaving(true);
     const { error } = await supabase.from("recommended_upgrades").insert({
-      location_id: locationId,
+      property_id: locationId,
       title: title.trim(),
       description: description.trim() || null,
       created_by: user?.id ?? null,

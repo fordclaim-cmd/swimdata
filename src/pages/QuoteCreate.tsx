@@ -12,7 +12,6 @@ import { SortableContext, verticalListSortingStrategy, useSortable, arrayMove } 
 import { CSS } from "@dnd-kit/utilities";
 import ProductServicePicker from "@/components/ProductServicePicker";
 import LineItemPickerSheet from "@/components/LineItemPickerSheet";
-import PartnerReferralSelector, { type PartnerReferralValue } from "@/components/PartnerReferralSelector";
 import QuoteSmsDialog from "@/components/QuoteSmsDialog";
 import QuoteEmailDialog from "@/components/QuoteEmailDialog";
 import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
@@ -94,11 +93,6 @@ export default function QuoteCreate() {
     { id: makeLineId(), name: "", description: "", quantity: 1, unit_amount: 0, optional: false, image_file: null, image_preview: null },
   ]);
   const [addLineItemOpen, setAddLineItemOpen] = useState(false);
-  const [partnerReferral, setPartnerReferral] = useState<PartnerReferralValue>({
-    partner_company_id: null,
-    rev_share_type: null,
-    rev_share_value: null,
-  });
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
   const handleDragEnd = (event: DragEndEvent) => {
@@ -137,7 +131,7 @@ export default function QuoteCreate() {
   const { data: docSettings } = useQuery({
     queryKey: ["document-settings-for-quote"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("document_settings").select("quote_contract_disclaimer, quote_deposit_language").eq("id", 1).single();
+      const { data, error } = await supabase.from("document_settings").select("quote_contract_disclaimer, quote_deposit_language").maybeSingle();
       if (error) throw error;
       return data;
     },
@@ -150,7 +144,6 @@ export default function QuoteCreate() {
       const { data } = await supabase
         .from("company_settings")
         .select("company_name, email, allow_deposits, default_deposit_type, default_deposit_value")
-        .eq("id", 1)
         .maybeSingle();
       return data;
     },
@@ -181,7 +174,7 @@ export default function QuoteCreate() {
     queryFn: async () => {
       const { data } = await supabase
         .from("requests")
-        .select("id, title, description, customer_id, location_id")
+        .select("id, title, description, customer_id, property_id")
         .eq("id", requestId)
         .single();
       return data;
@@ -194,7 +187,7 @@ export default function QuoteCreate() {
     setTitle((prev) => prev || sourceRequest.title || "");
     setNotes((prev) => prev || sourceRequest.description || "");
     setSelectedCustomerId((prev) => prev || sourceRequest.customer_id || "");
-    setSelectedLocationId((prev) => prev || sourceRequest.location_id || "");
+    setSelectedLocationId((prev) => prev || sourceRequest.property_id || "");
   }, [sourceRequest]);
 
   const { data: locations = [] } = useQuery({
@@ -235,7 +228,7 @@ export default function QuoteCreate() {
         name,
         description: description || null,
         unit_cost: unitCost,
-        unit_price: unitCost,
+        unit_price_cents: Math.round(unitCost * 100),
         type: "service",
       });
       if (error) throw error;
@@ -325,7 +318,7 @@ export default function QuoteCreate() {
     try {
       const { data: quote, error: qErr } = await supabase.from("quotes").insert({
         customer_id: selectedCustomerId,
-        location_id: selectedLocationId || null,
+        property_id: selectedLocationId || null,
         subject: title || null,
         notes: notes || null,
         internal_notes: internalNotes || null,
@@ -339,10 +332,7 @@ export default function QuoteCreate() {
         deposit_mode: depositMode,
         deposit_type: depositMode === "deposit" ? depositType : depositMode === "schedule" ? scheduleType : "percent",
         deposit_value: depositMode === "deposit" ? depositValue : 0,
-        partner_company_id: partnerReferral.partner_company_id,
-        rev_share_type: partnerReferral.rev_share_type,
-        rev_share_value: partnerReferral.rev_share_value,
-      } as any).select("id").single();
+      }).select("id").single();
 
       if (qErr) throw qErr;
 
@@ -359,11 +349,10 @@ export default function QuoteCreate() {
           unit_amount: Math.round(li.unit_amount * 100),
           amount: Math.round(li.quantity * li.unit_amount * 100),
           sort_order: i,
-          image_url: imageUrl,
         };
       }));
 
-      const { error: liErr } = await supabase.from("quote_line_items").insert(items as any);
+      const { error: liErr } = await supabase.from("quote_line_items").insert(items);
       if (liErr) throw liErr;
 
       quoteSavedRef.current = true;
@@ -764,19 +753,19 @@ export default function QuoteCreate() {
                     if (!id) return;
                     setActing(true);
                     try {
-                      const { data: quote } = await supabase.from("quotes").select("subject, notes, customer_id, location_id, amount_total").eq("id", id).single();
+                      const { data: quote } = await supabase.from("quotes").select("subject, notes, customer_id, property_id, amount_total").eq("id", id).single();
                       const { data: job, error: jobErr } = await supabase.from("jobs").insert({
                         title: (quote as any)?.subject || "Job from Quote",
                         description: `Converted from quote. ${(quote as any)?.notes || ""}`,
                         customer_id: (quote as any)?.customer_id,
-                        location_id: (quote as any)?.location_id,
+                        property_id: (quote as any)?.property_id,
                         quote_id: id,
-                        job_type: "service_call" as any,
-                        status: "pending" as any,
-                        priority: "normal" as any,
+                        job_type: "service_call",
+                        status: "unscheduled",
+                        priority: "normal",
                         estimated_cost: ((quote as any)?.amount_total || 0) / 100,
                         created_by: user?.id,
-                      } as any).select("id").single();
+                      }).select("id").single();
                       if (jobErr) throw jobErr;
                       // Check the status flip — if it fails, the quote stays
                       // convertible and a retry inserts a duplicate job.

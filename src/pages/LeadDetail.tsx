@@ -296,14 +296,14 @@ export default function LeadDetail({ leadId, embedded = false }: { leadId?: stri
         poolCreated = true;
       } else {
       const { error: locErr } = await supabase
-        .from("locations")
+        .from("properties")
         .insert({
           customer_id: id!,
-          name: poolName.trim() || "Main Pool",
-          address: addr,
+          nickname: poolName.trim() || "Main Pool",
+          line1: addr,
           city: (lead as any).city || null,
           state: (lead as any).state || null,
-          zip: (lead as any).zip || null,
+          postal_code: (lead as any).zip || null,
         });
       if (locErr) toast.error("Client created but failed to create property");
       else poolCreated = true;

@@ -11,6 +11,7 @@ import { Tag, Calendar, X, Check, Download, Trash2, Search, ChevronsUpDown, Load
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import PhotoViewMenu from "@/components/photos/PhotoViewMenu";
 import { Calendar as CalendarPicker } from "@/components/ui/calendar";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Badge } from "@/components/ui/badge";
@@ -31,7 +32,7 @@ interface Photo {
   caption: string | null;
   category: string | null;
   created_at: string;
-  location_id: string;
+  property_id: string;
   uploaded_by: string | null;
   media_type: "photo" | "video";
   job_id: string | null;
@@ -201,8 +202,10 @@ export default function Photos() {
     queryFn: async ({ pageParam }) => {
       let q = supabase
         .from("location_photos")
-        .select("id, photo_url, caption, category, created_at, location_id, uploaded_by, media_type, job_id, taken_at, lat, lng, derivatives_ready")
-        .is("deleted_at", null)
+        // `property_id` is a select alias over the real property_id column,
+        // kept only because LightboxPhoto is shared with other call sites.
+        // Filters below must still name the real column.
+        .select("id, photo_url, caption, category, created_at, property_id:property_id, uploaded_by, media_type, job_id, taken_at, lat, lng, derivatives_ready")
         .order("created_at", { ascending: false })
         .order("id", { ascending: false })
         .limit(PAGE_SIZE);
@@ -219,13 +222,13 @@ export default function Photos() {
         if (endIso) { takenParts.push(`taken_at.lte.${endIso}`); createdParts.push(`created_at.lte.${endIso}`); }
         q = q.or(`and(${takenParts.join(",")}),and(${createdParts.join(",")})`);
       }
-      if (selectedPool === "unassigned") q = q.is("location_id", null);
-      else if (selectedPool !== "all") q = q.eq("location_id", selectedPool);
+      if (selectedPool === "unassigned") q = q.is("property_id", null);
+      else if (selectedPool !== "all") q = q.eq("property_id", selectedPool);
       if (selectedJob !== "all") q = q.eq("job_id", selectedJob);
       if (selectedTag !== "all") q = q.eq("category", selectedTag);
       if (customerLocationIdList) {
         if (customerLocationIdList.length === 0) return [] as Photo[];
-        q = q.in("location_id", customerLocationIdList);
+        q = q.in("property_id", customerLocationIdList);
       }
       // Keyset cursor on (created_at, id). Using created_at alone silently
       // dropped rows whenever two photos shared the exact same timestamp
@@ -819,8 +822,16 @@ export default function Photos() {
             )}
           </div>
 
-          {/* Right Action: Capture Button */}
+          {/* Right Action: View options + Capture */}
           <div className="shrink-0 flex items-center gap-2">
+            <PhotoViewMenu
+              mediaTypeFilter={mediaTypeFilter}
+              setMediaTypeFilter={setMediaTypeFilter}
+              photoSize={photoSize}
+              setPhotoSize={setPhotoSize}
+              sortOrder={sortOrder}
+              setSortOrder={setSortOrder}
+            />
             <PhotoCaptureBar
               locations={locations}
               customerNames={customerNameMap}
@@ -904,7 +915,7 @@ export default function Photos() {
                             }`}>
                               {techGroup.photos.map((photo) => {
                                 const isSelected = selectedIds.has(photo.id);
-                                const loc = locationMap.get(photo.location_id);
+                                const loc = locationMap.get(photo.property_id);
                                 const customer = loc ? customerMap.get(loc.customer_id) : undefined;
                                 return (
                                   <div key={photo.id} className="group relative flex flex-col">
@@ -1028,109 +1039,6 @@ export default function Photos() {
           )}
         </div>
 
-        {/* Right Sidebar Control Rail (CompanyCam style) */}
-        <aside className="hidden lg:flex w-60 bg-card border-l border-border p-5 shrink-0 flex-col gap-6 text-xs select-none">
-          {/* Type Filter */}
-          <div>
-            <label className="font-bold text-foreground block mb-2.5 text-[11px] uppercase tracking-wider">Type</label>
-            <div className="space-y-2 text-muted-foreground font-medium">
-              <label className="flex items-center gap-2.5 cursor-pointer hover:text-foreground">
-                <input
-                  type="radio"
-                  name="mediaTypeFilter"
-                  checked={mediaTypeFilter === "all"}
-                  onChange={() => setMediaTypeFilter("all")}
-                  className="text-primary focus:ring-primary cursor-pointer"
-                />
-                <span className={mediaTypeFilter === "all" ? "text-foreground font-bold" : ""}>All</span>
-              </label>
-              <label className="flex items-center gap-2.5 cursor-pointer hover:text-foreground">
-                <input
-                  type="radio"
-                  name="mediaTypeFilter"
-                  checked={mediaTypeFilter === "photos"}
-                  onChange={() => setMediaTypeFilter("photos")}
-                  className="text-primary focus:ring-primary cursor-pointer"
-                />
-                <span className={mediaTypeFilter === "photos" ? "text-foreground font-bold" : ""}>Photos Only</span>
-              </label>
-              <label className="flex items-center gap-2.5 cursor-pointer hover:text-foreground">
-                <input
-                  type="radio"
-                  name="mediaTypeFilter"
-                  checked={mediaTypeFilter === "videos"}
-                  onChange={() => setMediaTypeFilter("videos")}
-                  className="text-primary focus:ring-primary cursor-pointer"
-                />
-                <span className={mediaTypeFilter === "videos" ? "text-foreground font-bold" : ""}>Videos Only</span>
-              </label>
-            </div>
-          </div>
-
-          {/* Photo Size Switcher */}
-          <div>
-            <label className="font-bold text-foreground block mb-2.5 text-[11px] uppercase tracking-wider">Photo Size</label>
-            <div className="flex items-center gap-3 text-muted-foreground font-medium">
-              <label className="flex items-center gap-1.5 cursor-pointer hover:text-foreground">
-                <input
-                  type="radio"
-                  name="photoSizeToggle"
-                  checked={photoSize === "small"}
-                  onChange={() => setPhotoSize("small")}
-                  className="text-primary focus:ring-primary cursor-pointer"
-                />
-                <span className={photoSize === "small" ? "text-foreground font-bold" : ""}>Small</span>
-              </label>
-              <label className="flex items-center gap-1.5 cursor-pointer hover:text-foreground">
-                <input
-                  type="radio"
-                  name="photoSizeToggle"
-                  checked={photoSize === "medium"}
-                  onChange={() => setPhotoSize("medium")}
-                  className="text-primary focus:ring-primary cursor-pointer"
-                />
-                <span className={photoSize === "medium" ? "text-foreground font-bold" : ""}>Medium</span>
-              </label>
-              <label className="flex items-center gap-1.5 cursor-pointer hover:text-foreground">
-                <input
-                  type="radio"
-                  name="photoSizeToggle"
-                  checked={photoSize === "large"}
-                  onChange={() => setPhotoSize("large")}
-                  className="text-primary focus:ring-primary cursor-pointer"
-                />
-                <span className={photoSize === "large" ? "text-foreground font-bold" : ""}>Large</span>
-              </label>
-            </div>
-          </div>
-
-          {/* Order Switcher */}
-          <div>
-            <label className="font-bold text-foreground block mb-2.5 text-[11px] uppercase tracking-wider">Order</label>
-            <div className="space-y-2 text-muted-foreground font-medium">
-              <label className="flex items-center gap-2.5 cursor-pointer hover:text-foreground">
-                <input
-                  type="radio"
-                  name="sortOrderToggle"
-                  checked={sortOrder === "newest"}
-                  onChange={() => setSortOrder("newest")}
-                  className="text-primary focus:ring-primary cursor-pointer"
-                />
-                <span className={sortOrder === "newest" ? "text-foreground font-bold" : ""}>Newest First</span>
-              </label>
-              <label className="flex items-center gap-2.5 cursor-pointer hover:text-foreground">
-                <input
-                  type="radio"
-                  name="sortOrderToggle"
-                  checked={sortOrder === "oldest"}
-                  onChange={() => setSortOrder("oldest")}
-                  className="text-primary focus:ring-primary cursor-pointer"
-                />
-                <span className={sortOrder === "oldest" ? "text-foreground font-bold" : ""}>Oldest First</span>
-              </label>
-            </div>
-          </div>
-        </aside>
 
       </div>
 
@@ -1181,7 +1089,7 @@ export default function Photos() {
         onIndexChange={(i) => { if (lightboxPhotos) setLightboxPhoto(lightboxPhotos[i] ?? null); }}
         photo={lightboxPhoto}
         onClose={() => { setLightboxPhoto(null); setLightboxPhotos(null); }}
-        location={lightboxPhoto ? locationMap.get(lightboxPhoto.location_id) : undefined}
+        location={lightboxPhoto ? locationMap.get(lightboxPhoto.property_id) : undefined}
         uploaderName={lightboxPhoto ? getUploaderName(lightboxPhoto.uploaded_by) : ""}
         uploaderInitials={lightboxPhoto ? getInitials(lightboxPhoto.uploaded_by) : ""}
         videoUrl={lightboxPhoto ? videoUrls.get(lightboxPhoto.photo_url) : undefined}

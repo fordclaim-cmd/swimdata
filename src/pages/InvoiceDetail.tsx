@@ -79,7 +79,7 @@ export default function InvoiceDetail() {
   const { data: docSettings } = useQuery({
     queryKey: ["document-settings-for-invoice-detail"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("document_settings").select("invoice_contract_disclaimer, invoice_show_qty, invoice_show_unit_price, invoice_show_total_cost, invoice_show_paid_date, invoice_late_stamp, invoice_return_stub, invoice_show_account_balance").eq("id", 1).single();
+      const { data, error } = await supabase.from("document_settings").select("invoice_contract_disclaimer, invoice_show_qty, invoice_show_unit_price, invoice_show_total_cost, invoice_show_paid_date, invoice_late_stamp, invoice_return_stub, invoice_show_account_balance").maybeSingle();
       if (error) throw error;
       return data;
     },
@@ -93,7 +93,6 @@ export default function InvoiceDetail() {
       const { data } = await supabase
         .from("company_settings")
         .select("company_name, street1, street2, city, state, zip")
-        .eq("id", 1)
         .maybeSingle();
       return data;
     },
@@ -108,7 +107,7 @@ export default function InvoiceDetail() {
         .from("invoices")
         .select("id, amount_due, amount_paid, status")
         .eq("customer_id", invoice!.customer_id)
-        .in("status", ["sent", "open", "past_due"]);
+        .in("status", ["sent", "partial"]);
       if (error) return 0;
       return (data || [])
         .filter((r: any) => r.id !== invoice!.id)
@@ -154,17 +153,17 @@ export default function InvoiceDetail() {
 
   // Fetch location if linked
   const { data: location } = useQuery({
-    queryKey: ["invoice-location", invoice?.location_id],
+    queryKey: ["invoice-location", invoice?.property_id],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("locations")
         .select("name, address, city, state, zip")
-        .eq("id", invoice!.location_id!)
+        .eq("id", invoice!.property_id!)
         .single();
       if (error) throw error;
       return data;
     },
-    enabled: !!invoice?.location_id,
+    enabled: !!invoice?.property_id,
   });
 
   // Fetch company settings

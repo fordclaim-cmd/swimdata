@@ -171,7 +171,7 @@ export default function Search() {
 
   const { names: techNames, isLoading: techNamesLoading } = useTechNamesWithStatus();
 
-  const assignedLocationIds = useMemo(
+  const assignedPropertyIds = useMemo(
     () => (isTech ? (locations || []).map((l: any) => l.id) : null),
     [isTech, locations]
   );
@@ -195,12 +195,12 @@ export default function Search() {
   });
 
   const { data: requests } = useQuery({
-    queryKey: ["search-requests", isTech ? assignedLocationIds : "all"],
-    enabled: !isTech || !!assignedLocationIds,
+    queryKey: ["search-requests", isTech ? assignedPropertyIds : "all"],
+    enabled: !isTech || !!assignedPropertyIds,
     queryFn: async () => {
       if (isTech) {
-        if (!assignedLocationIds || assignedLocationIds.length === 0) return [];
-        const data = await sbData<any[]>(supabase.from("requests").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").in("location_id", assignedLocationIds).order("updated_at", { ascending: false }));
+        if (!assignedPropertyIds || assignedPropertyIds.length === 0) return [];
+        const data = await sbData<any[]>(supabase.from("requests").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").in("property_id", assignedPropertyIds).order("updated_at", { ascending: false }));
         return data || [];
       }
       const data = await sbData<any[]>(supabase.from("requests").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").order("updated_at", { ascending: false }));

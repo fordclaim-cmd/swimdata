@@ -108,10 +108,10 @@ export function toEquipmentRow(
   let year = clean(eq.year) ?? fromText.year;
   if (isCopyrightYear(rawText, year) || isCopyrightYear(eq.year, year)) year = null;
   return {
-    location_id: ctx.locationId,
-    water_body_id: ctx.waterBodyId ?? null,
+    property_id: ctx.locationId,
+    body_of_water_id: ctx.waterBodyId ?? null,
     name: eq.name?.trim() || "Equipment",
-    equipment_type: clean(eq.equipment_type),
+    category: clean(eq.equipment_type),
     brand: clean(eq.brand),
     model: clean(eq.model),
     serial_number: clean(eq.serial_number),
@@ -214,18 +214,18 @@ export async function upsertScannedEquipment(
   const byKey = new Map<string, EquipRow>();
   for (const eq of items) {
     const row = toEquipmentRow(eq, ctx);
-    const key = slotKeyFor(row.name, row.equipment_type, row.brand, row.model);
+    const key = slotKeyFor(row.name, row.category, row.brand, row.model);
     const existing = byKey.get(key);
     if (existing) Object.assign(existing, mergeEquipment(existing, row));
     else byKey.set(key, row);
   }
 
-  let query = supabase.from("equipment").select("*").eq("location_id", ctx.locationId).eq("status", "active");
-  query = ctx.waterBodyId ? query.eq("water_body_id", ctx.waterBodyId) : query;
+  let query = supabase.from("equipment").select("*").eq("property_id", ctx.locationId).eq("status", "active");
+  query = ctx.waterBodyId ? query.eq("body_of_water_id", ctx.waterBodyId) : query;
   const { data: existingRows } = await query;
   const existingByKey = new Map<string, any>();
   for (const r of existingRows ?? []) {
-    const key = slotKeyFor(r.name, r.equipment_type, r.brand, r.model);
+    const key = slotKeyFor(r.name, r.category, r.brand, r.model);
     if (!existingByKey.has(key)) existingByKey.set(key, r);
   }
 
@@ -258,14 +258,14 @@ export async function consolidateEquipment(locationId: string): Promise<number> 
   const { data: rows } = await supabase
     .from("equipment")
     .select("*")
-    .eq("location_id", locationId)
+    .eq("property_id", locationId)
     .eq("status", "active")
     .order("created_at");
   if (!rows?.length) return 0;
 
   const groups = new Map<string, any[]>();
   for (const r of rows as any[]) {
-    const key = `${r.water_body_id ?? "none"}::${slotKeyFor(r.name, r.equipment_type, r.brand, r.model)}`;
+    const key = `${r.body_of_water_id ?? "none"}::${slotKeyFor(r.name, r.category, r.brand, r.model)}`;
     groups.set(key, [...(groups.get(key) ?? []), r]);
   }
 
@@ -300,21 +300,30 @@ export async function scanImage(imageBase64: string): Promise<ScannedEquipment[]
 }
 
 /**
- * Scan every "Equipment" tagged photo for a pool that has never been scanned
- * before. Each photo is analyzed exactly once — it is stamped with
- * `equipment_scanned_at` whether or not equipment was found.
+ * Scan the "equipment" tagged photos for a pool.
+ *
+ * Read straight from visit_photos rather than the location_photos compat view,
+ * which does not expose body_of_water_id — without it every scanned photo
+ * would lose the pool/spa it belongs to.
+ *
+ * NOTE: visit_photos has no `equipment_scanned_at` column, so a photo cannot be
+ * stamped as analyzed and the sweep is not once-per-photo any more. The caller
+ * fires this at most once per Equipment-tab mount and upsertScannedEquipment
+ * merges rather than duplicates, so repeats cost model calls, not bad data.
+ * Restoring "exactly once" needs that column on visit_photos.
  */
 export async function scanPendingEquipmentPhotos(
   locationId: string,
   waterBodyId?: string | null,
 ): Promise<{ scanned: number; created: number; updated: number }> {
   const { data: photos, error } = await supabase
-    .from("location_photos")
-    .select("id, photo_url, water_body_id")
-    .eq("location_id", locationId)
-    .eq("category", "Equipment")
-    .is("equipment_scanned_at", null)
-    .is("deleted_at", null)
+    .from("visit_photos")
+    .select("id, storage_path, body_of_water_id")
+    // visit_photos_phase_check only permits lowercase
+    // 'before'|'after'|'issue'|'equipment'|'other'. Filtering on "Equipment"
+    // matched zero rows, so the scanner silently never ran.
+    .eq("property_id", locationId)
+    .eq("phase", "equipment")
     .limit(10);
   if (error || !photos?.length) return { scanned: 0, created: 0, updated: 0 };
 
@@ -323,15 +332,15 @@ export async function scanPendingEquipmentPhotos(
   let scanned = 0;
   for (const photo of photos) {
     try {
-      const parsed = photo.photo_url ? parseStoredPath(photo.photo_url) : null;
+      const parsed = photo.storage_path ? parseStoredPath(photo.storage_path) : null;
       if (!parsed) continue;
       const { data: blob } = await supabase.storage.from(parsed.bucket).download(parsed.path);
       if (!blob) continue;
       const items = await scanImage(await blobToDataUrl(blob));
       const res = await upsertScannedEquipment(items, {
         locationId,
-        waterBodyId: photo.water_body_id ?? waterBodyId ?? null,
-        photoPath: photo.photo_url,
+        waterBodyId: photo.body_of_water_id ?? waterBodyId ?? null,
+        photoPath: photo.storage_path,
         photoId: photo.id,
       });
       created += res.created;
@@ -339,11 +348,6 @@ export async function scanPendingEquipmentPhotos(
       scanned++;
     } catch (e) {
       console.error("equipment photo scan failed", e);
-    } finally {
-      await supabase
-        .from("location_photos")
-        .update({ equipment_scanned_at: new Date().toISOString() } as never)
-        .eq("id", photo.id);
     }
   }
   return { scanned, created, updated };

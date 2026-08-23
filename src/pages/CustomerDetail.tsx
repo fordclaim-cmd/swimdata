@@ -18,6 +18,12 @@ import { logActivity } from "@/lib/activity-log";
 import { useQuery } from "@tanstack/react-query";
 import { useParams, useNavigate, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import {
+  toVisitFrequency,
+  updatePrimaryBodyOfWater,
+  upsertRouteAssignment,
+  upsertServiceAgreement,
+} from "@/lib/property-write";
 import { useAuth } from "@/hooks/useAuth";
 import { tenantPath } from "@/lib/storage-paths";
 import { useToast } from "@/hooks/use-toast";
@@ -53,7 +59,7 @@ import { parseDateOnly, toDateOnlyString } from "@/lib/date-only";
 interface CustomerData { id: string; name: string; first_name?: string | null; last_name?: string | null; email: string | null; phone: string | null; notes: string | null; created_at: string; status?: string; customer_type?: string; business_name?: string | null; name_source?: string | null; lead_source?: string | null; lead_pipeline_status?: string | null; }
 interface ContactData { id: string; customer_id: string; name: string; phone: string | null; email: string | null; role: string | null; sort_order: number; }
 interface LocationData { id: string; name: string; address: string; city: string | null; state: string | null; zip: string | null; active: boolean; assigned_agent_id: string | null; day_of_week: number; visit_frequency: string; service_cost: number | null; gate_code?: string | null; pool_type?: string | null; pool_surface?: string | null; pool_size?: string | null; pet_info?: string | null; monthly_service_client: boolean; chemical_preferences?: string | null; service_notes?: string | null; notes?: string | null; }
-interface VisitData { id: string; scheduled_date: string; status: string; visit_type: string; location_id: string; agent_id: string; route_assignment_id?: string | null; locations: { name: string; address: string } | null; }
+interface VisitData { id: string; scheduled_date: string; status: string; visit_type: string; property_id: string; agent_id: string; route_assignment_id?: string | null; locations: { name: string; address: string } | null; }
 
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -284,22 +290,22 @@ export default function CustomerDetail() {
       // Route assignments are the source of truth for who services a property.
       const { data: raData } = await supabase
         .from("route_assignments")
-        .select("location_id, agent_id, day_of_week")
-        .in("location_id", locIds)
+        .select("property_id, agent_id, day_of_week")
+        .in("property_id", locIds)
         .eq("active", true);
       const raMap: Record<string, { agent_id: string; day_of_week: number }[]> = {};
       (raData || []).forEach((r: any) => {
         if (!r.agent_id) return;
-        (raMap[r.location_id] ||= []).push({ agent_id: r.agent_id, day_of_week: r.day_of_week });
+        (raMap[r.property_id] ||= []).push({ agent_id: r.agent_id, day_of_week: r.day_of_week });
       });
       setLocAssignments(raMap);
 
       const todayISO = toDateOnlyString(new Date());
-      const cols = "id, scheduled_date, status, visit_type, location_id, agent_id, route_assignment_id, locations(name, address)";
+      const cols = "id, scheduled_date, status, visit_type, property_id, agent_id, route_assignment_id, locations(name, address)";
       const [pastRes, futureRes] = await Promise.all([
-        supabase.from("visits").select(cols).in("location_id", locIds).lt("scheduled_date", todayISO).order("scheduled_date", { ascending: false }).limit(20),
+        supabase.from("visits").select(cols).in("property_id", locIds).lt("scheduled_date", todayISO).order("scheduled_date", { ascending: false }).limit(20),
         // Upcoming must come back nearest-first, not farthest-first.
-        supabase.from("visits").select(cols).in("location_id", locIds).gte("scheduled_date", todayISO).order("scheduled_date", { ascending: true }).limit(20),
+        supabase.from("visits").select(cols).in("property_id", locIds).gte("scheduled_date", todayISO).order("scheduled_date", { ascending: true }).limit(20),
       ]);
       setRecentVisits([...(futureRes.data || []), ...(pastRes.data || [])] as unknown as VisitData[]);
     }
@@ -330,7 +336,7 @@ export default function CustomerDetail() {
   };
   const visitTechName = (v: VisitData) => {
     if (v.agent_id) return techNames[v.agent_id] || "Assigned";
-    const rows = locAssignments[(v as any).location_id] || [];
+    const rows = locAssignments[(v as any).property_id] || [];
     const day = v.scheduled_date ? parseDateOnly(v.scheduled_date).getDay() : null;
     const match = day !== null ? rows.find(r => r.day_of_week === day) : undefined;
     const agent = match?.agent_id || (rows.length === 1 ? rows[0].agent_id : undefined);
@@ -407,7 +413,7 @@ export default function CustomerDetail() {
     // client has exactly one property and that property has no address yet.
     const soleLoc = locations.length === 1 ? locations[0] : undefined;
     if (soleLoc && !soleLoc.address?.trim()) {
-      await supabase.from("locations").update({ address: editForm.address, city: editForm.city || null, state: normalizeState(editForm.state) || null, zip: editForm.zip || null }).eq("id", soleLoc.id);
+      await supabase.from("properties").update({ line1: editForm.address, city: editForm.city || null, state: normalizeState(editForm.state) || null, postal_code: editForm.zip || null }).eq("id", soleLoc.id);
     }
     // Save additional contacts
     const existingIds = additionalContacts.map(c => c.id);
@@ -457,27 +463,51 @@ export default function CustomerDetail() {
     if (!locForm.address.trim()) { toast({ title: "Address is required", variant: "destructive" }); return; }
     const locAddrError = validateAddressParts({ address: locForm.address, state: locForm.state, zip: locForm.zip });
     if (locAddrError) { toast({ title: "Check the address", description: locAddrError, variant: "destructive" }); return; }
-    const locationPayload = {
-      name: locForm.name.trim() || locForm.address.trim(), address: locForm.address, city: locForm.city || null, state: normalizeState(locForm.state) || null, zip: locForm.zip || null,
-      gate_code: locForm.gate_code || null, pool_size: locForm.pool_size || null, pool_type: locForm.pool_type || null,
-      pool_surface: locForm.pool_surface || null, pet_info: locForm.pet_info || null,
-      // service_cost is stored in cents — convert dollars → cents on save.
-      service_cost: locForm.service_cost ? Math.round(parseFloat(locForm.service_cost) * 100) : null, service_notes: locForm.service_notes || null,
-      notes: locForm.notes || null, monthly_service_client: locForm.monthly_service_client,
-      assigned_agent_id: locForm.agent_id || null, day_of_week: locForm.day_of_week === "unassigned" ? null : parseInt(locForm.day_of_week), visit_frequency: locForm.visit_frequency as any,
+    // The flat "location" is four records: the property, its primary body of
+    // water, its active route assignment and its active service agreement.
+    const propertyPayload = {
+      nickname: locForm.name.trim() || locForm.address.trim(), line1: locForm.address,
+      city: locForm.city || null, state: normalizeState(locForm.state) || null, postal_code: locForm.zip || null,
+      gate_code: locForm.gate_code || null, pet_info: locForm.pet_info || null,
+      service_notes: locForm.service_notes || null, access_notes: locForm.notes || null,
     };
+    const poolPayload = {
+      pool_size: locForm.pool_size || null, pool_type: locForm.pool_type || null,
+      surface_type: locForm.pool_surface || null,
+    };
+    const frequency = toVisitFrequency(locForm.visit_frequency);
+    const dayOfWeek = locForm.day_of_week === "unassigned" ? null : parseInt(locForm.day_of_week);
+    // service_cost is stored in cents — convert dollars → cents on save.
+    const serviceCost = locForm.service_cost ? Math.round(parseFloat(locForm.service_cost) * 100) : null;
+
+    let propertyId = editingLocId;
     if (editingLocId) {
-      // Service cost is locked once set — only admins may change it.
-      const payload: any = { ...locationPayload };
-      if (serviceCostLocked) delete payload.service_cost;
-      const { error } = await supabase.from("locations").update(payload).eq("id", editingLocId);
+      const { error } = await supabase.from("properties").update(propertyPayload).eq("id", editingLocId);
       if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
-      toast({ title: "Location updated" });
     } else {
-      const { error } = await supabase.from("locations").insert({ customer_id: id!, ...locationPayload });
-      if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
-      toast({ title: "Location added" });
+      const { data, error } = await supabase
+        .from("properties")
+        .insert({ customer_id: id!, ...propertyPayload })
+        .select("id")
+        .single();
+      if (error || !data) { toast({ title: "Error", description: error?.message, variant: "destructive" }); return; }
+      propertyId = data.id;
     }
+
+    const { error: waterError } = await updatePrimaryBodyOfWater(propertyId!, poolPayload);
+    if (waterError) { toast({ title: "Error", description: waterError.message, variant: "destructive" }); return; }
+    const { error: routeError } = await upsertRouteAssignment(propertyId!, {
+      agentId: locForm.agent_id || null, dayOfWeek, visitFrequency: frequency,
+    });
+    if (routeError) { toast({ title: "Error", description: routeError.message, variant: "destructive" }); return; }
+    // Service cost is locked once set — only admins may change it.
+    if (serviceCost != null && !(editingLocId && serviceCostLocked)) {
+      const { error: agreementError } = await upsertServiceAgreement(id!, propertyId!, {
+        serviceCost, monthly: locForm.monthly_service_client, visitFrequency: frequency,
+      });
+      if (agreementError) { toast({ title: "Error", description: agreementError.message, variant: "destructive" }); return; }
+    }
+    toast({ title: editingLocId ? "Location updated" : "Location added" });
     setShowLocDialog(false);
     loadData();
   };
@@ -492,9 +522,18 @@ export default function CustomerDetail() {
   const saveRouteAssignment = async () => {
     if (!routeLocId || !routeForm.agent_id) { toast({ title: "Select a location and technician", variant: "destructive" }); return; }
     const dayNum = parseInt(routeForm.day_of_week);
-    const { data: existing } = await supabase.from("locations").select("id").eq("id", routeLocId).eq("day_of_week", dayNum).eq("assigned_agent_id", routeForm.agent_id).maybeSingle();
+    const { data: existing } = await supabase
+      .from("route_assignments")
+      .select("id")
+      .eq("property_id", routeLocId)
+      .eq("day_of_week", dayNum)
+      .eq("agent_id", routeForm.agent_id)
+      .eq("active", true)
+      .maybeSingle();
     if (existing) { toast({ title: "Duplicate assignment", description: "This location is already assigned to this technician on this day.", variant: "destructive" }); return; }
-    const { error } = await supabase.from("locations").update({ assigned_agent_id: routeForm.agent_id, day_of_week: dayNum, visit_frequency: routeForm.visit_frequency as any }).eq("id", routeLocId);
+    const { error } = await upsertRouteAssignment(routeLocId, {
+      agentId: routeForm.agent_id, dayOfWeek: dayNum, visitFrequency: toVisitFrequency(routeForm.visit_frequency),
+    });
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     toast({ title: "Route assignment saved" });
     setShowRouteDialog(false);
@@ -506,7 +545,7 @@ export default function CustomerDetail() {
     if (v.route_assignment_id) {
       const { data } = await supabase
         .from("route_assignments")
-        .select("id, agent_id, day_of_week, visit_frequency, anchor_date, end_date, route_order, location_id")
+        .select("id, agent_id, day_of_week, visit_frequency, anchor_date, end_date, route_order, property_id")
         .eq("id", v.route_assignment_id)
         .maybeSingle();
       ra = data;
@@ -514,7 +553,7 @@ export default function CustomerDetail() {
     setVisitEdit({
       visitId: v.id,
       assignmentId: ra?.id ?? null,
-      locationId: v.location_id,
+      locationId: v.property_id,
       agent_id: ra?.agent_id || v.agent_id || "",
       day_of_week: String(ra?.day_of_week ?? parseDateOnly(v.scheduled_date).getDay()),
       visit_frequency: ra?.visit_frequency || v.visit_type || "weekly_maintenance",
@@ -541,7 +580,7 @@ export default function CustomerDetail() {
     (async () => {
       const { data, error } = await supabase
         .from("visits")
-        .select("id, location_id, locations(name)")
+        .select("id, property_id, locations(name)")
         .eq("agent_id", conflictAgentId)
         .eq("scheduled_date", conflictDate)
         .neq("status", "cancelled")
@@ -551,7 +590,7 @@ export default function CustomerDetail() {
       const stops = (data || []).map((v: any) => ({ id: v.id, name: v.locations?.name || "Unnamed pool" }));
       setVisitConflict({
         checking: false,
-        samePool: (data || []).some((v: any) => v.location_id === conflictLocationId),
+        samePool: (data || []).some((v: any) => v.property_id === conflictLocationId),
         stops,
       });
     })();
@@ -584,7 +623,9 @@ export default function CustomerDetail() {
         const { error: raErr } = await supabase.from("route_assignments").update({
           agent_id: visitEdit.agent_id,
           day_of_week: dayNum,
-          visit_frequency: visitEdit.visit_frequency as any,
+          ...(toVisitFrequency(visitEdit.visit_frequency)
+            ? { visit_frequency: toVisitFrequency(visitEdit.visit_frequency)! }
+            : {}),
           end_date: endDate,
         }).eq("id", visitEdit.assignmentId);
         if (raErr) throw raErr;
@@ -606,10 +647,10 @@ export default function CustomerDetail() {
           if (endDate && iso > endDate) break;
           rows.push({
             route_assignment_id: visitEdit.assignmentId,
-            location_id: visitEdit.locationId,
+            property_id: visitEdit.locationId,
             agent_id: visitEdit.agent_id,
             scheduled_date: iso,
-            visit_type: visitEdit.visit_frequency,
+            visit_type: "recurring",
             status: "scheduled",
           });
           d.setDate(d.getDate() + interval);
@@ -619,11 +660,8 @@ export default function CustomerDetail() {
             .upsert(rows, { onConflict: "route_assignment_id,scheduled_date", ignoreDuplicates: true });
           if (insErr) throw insErr;
         }
-        await supabase.from("locations").update({
-          assigned_agent_id: visitEdit.agent_id,
-          day_of_week: dayNum,
-          visit_frequency: visitEdit.visit_frequency as any,
-        }).eq("id", visitEdit.locationId);
+        // The route assignment updated above is the source of truth for the
+        // technician, day and cadence — there is nothing to mirror back.
       }
       toast({ title: "Schedule updated" });
       logActivity({
@@ -734,7 +772,7 @@ export default function CustomerDetail() {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("customer_comments")
-        .select("id, body, user_id, created_at, location_id")
+        .select("id, body, user_id, created_at, property_id")
         .eq("customer_id", id)
         .order("created_at", { ascending: false });
       if (error) throw error;
@@ -783,7 +821,7 @@ export default function CustomerDetail() {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("customer_subscriptions")
-        .select("id, status, amount, created_at, canceled_at, location_id")
+        .select("id, status, amount, created_at, canceled_at, property_id")
         .eq("customer_id", id!)
         .order("created_at", { ascending: false });
       if (error) throw error;
@@ -885,8 +923,8 @@ export default function CustomerDetail() {
         id: `sub-start-${s.id}`,
         label: "Subscription started",
         detail: `${s.amount ? `$${(Number(s.amount) / 100).toFixed(2)}/month` : "Autopay"}${
-          locations.find((l) => l.id === s.location_id)?.name
-            ? ` · ${locations.find((l) => l.id === s.location_id)?.name}`
+          locations.find((l) => l.id === s.property_id)?.name
+            ? ` · ${locations.find((l) => l.id === s.property_id)?.name}`
             : ""
         }`,
         user_id: null as string | null,
@@ -1406,9 +1444,9 @@ export default function CustomerDetail() {
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-2">
                               <Badge variant="secondary" className="text-[10px] px-1.5 py-0">note</Badge>
-                              {(n as any).location_id && (
+                              {(n as any).property_id && (
                                 <Badge variant="outline" className="text-[10px] px-1.5 py-0">
-                                  {locations.find((l) => l.id === (n as any).location_id)?.name || locations.find((l) => l.id === (n as any).location_id)?.address || "Property"}
+                                  {locations.find((l) => l.id === (n as any).property_id)?.name || locations.find((l) => l.id === (n as any).property_id)?.address || "Property"}
                                 </Badge>
                               )}
                               <span className="text-xs text-muted-foreground">{format(new Date(n.created_at), "MMM d, yyyy")}</span>
@@ -1422,7 +1460,7 @@ export default function CustomerDetail() {
                                 variant="ghost"
                                 size="icon"
                                 className="h-7 w-7"
-                                onClick={() => { setEditingNoteId(n.id); setNoteBody(n.body || ""); setNoteLocationId((n as any).location_id || ""); setNoteOpen(true); }}
+                                onClick={() => { setEditingNoteId(n.id); setNoteBody(n.body || ""); setNoteLocationId((n as any).property_id || ""); setNoteOpen(true); }}
                               >
                                 <Pencil className="h-3.5 w-3.5 text-muted-foreground" />
                               </Button>
@@ -1939,8 +1977,8 @@ export default function CustomerDetail() {
                 if (!id || !user) return;
                 setNoteSaving(true);
                 const { error } = editingNoteId
-                  ? await supabase.from("customer_comments").update({ body: noteBody.trim(), location_id: noteLocationId || null } as any).eq("id", editingNoteId)
-                  : await supabase.from("customer_comments").insert({ customer_id: id, user_id: user.id, body: noteBody.trim(), location_id: noteLocationId || null } as any);
+                  ? await supabase.from("customer_comments").update({ body: noteBody.trim(), property_id: noteLocationId || null }).eq("id", editingNoteId)
+                  : await supabase.from("customer_comments").insert({ customer_id: id!, user_id: user.id, body: noteBody.trim(), property_id: noteLocationId || null });
                 setNoteSaving(false);
                 if (error) { toast({ title: "Could not save note", variant: "destructive" }); return; }
                 setNoteOpen(false);

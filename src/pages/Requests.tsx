@@ -47,13 +47,13 @@ const requestTypeConfig: Record<string, { label: string; color: string; dot: str
 
 const statusConfig: Record<string, { label: string; color: string; dot: string }> = {
   new: { label: "Please Select", color: STATUS_BADGE.info, dot: STATUS_DOT.info },
-  assessment_complete: { label: "Assessment complete", color: STATUS_BADGE.success, dot: STATUS_DOT.success },
+  triaged: { label: "Assessment complete", color: STATUS_BADGE.success, dot: STATUS_DOT.success },
   overdue: { label: "Overdue", color: STATUS_BADGE.destructive, dot: STATUS_DOT.destructive },
   today: { label: "Today", color: STATUS_BADGE.warning, dot: STATUS_DOT.warning },
   upcoming: { label: "Upcoming", color: STATUS_BADGE.info, dot: STATUS_DOT.info },
   unscheduled: { label: "Unscheduled", color: STATUS_BADGE.warning, dot: STATUS_DOT.warning },
   converted: { label: "Converted", color: STATUS_BADGE.primary, dot: STATUS_DOT.primary },
-  archived: { label: "Archived", color: STATUS_BADGE.neutral, dot: STATUS_DOT.neutral },
+  closed: { label: "Archived", color: STATUS_BADGE.neutral, dot: STATUS_DOT.neutral },
 };
 
 type SortKey = "client" | "title" | "scheduled" | "status" | "type";
@@ -107,7 +107,7 @@ export default function Requests() {
 
 
   // Compute an effective status client-side because the stored data only ever
-  // holds "new" / "archived" — mirrors the Invoices page pattern.
+  // holds "new" / "closed" — mirrors the Invoices page pattern.
   const withEffective = useMemo(() => {
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
@@ -133,7 +133,7 @@ export default function Requests() {
   // Stats
   const stats = useMemo(() => {
     const newCount = withEffective.filter((r) => r._effectiveStatus === "new").length;
-    const assessmentCount = withEffective.filter((r) => r._effectiveStatus === "assessment_complete").length;
+    const assessmentCount = withEffective.filter((r) => r._effectiveStatus === "triaged").length;
     const overdueCount = withEffective.filter((r) => r._effectiveStatus === "overdue").length;
     const todayCount = withEffective.filter((r) => r._effectiveStatus === "today").length;
     const upcomingCount = withEffective.filter((r) => r._effectiveStatus === "upcoming").length;
@@ -157,7 +157,7 @@ export default function Requests() {
     if (statusFilter !== "all") list = list.filter((r) => r._effectiveStatus === statusFilter);
     // "All" means all *active* work orders — archived ones stay out of the
     // working list and are only reachable via Status → Archived.
-    else list = list.filter((r) => r._effectiveStatus !== "archived");
+    else list = list.filter((r) => r._effectiveStatus !== "closed");
     if (typeFilter !== "all") list = list.filter((r) => r.request_type === typeFilter);
     if (search.trim()) {
       const q = search.toLowerCase();
@@ -201,7 +201,7 @@ export default function Requests() {
     const ids = Array.from(selectedIds);
     const { error } = await supabase
       .from("requests")
-      .update({ status: "archived" })
+      .update({ status: "closed" })
       .in("id", ids);
     setBulkArchiving(false);
     invalidateWorkOrderRelated(queryClient);
@@ -217,7 +217,7 @@ export default function Requests() {
   // flips into a green "Make Active" button.
   const selectedAllArchived =
     selectedIds.size > 0 &&
-    requests.filter((r) => selectedIds.has(r.id)).every((r) => r.status === "archived");
+    requests.filter((r) => selectedIds.has(r.id)).every((r) => r.status === "closed");
 
   const handleBulkActivate = async () => {
     if (bulkArchiving || selectedIds.size === 0) return;

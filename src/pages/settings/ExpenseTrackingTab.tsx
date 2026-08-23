@@ -42,7 +42,6 @@ export default function ExpenseTrackingTab() {
       const { data } = await supabase
         .from("company_settings")
         .select("mileage_rate_cents")
-        .eq("id", 1)
         .maybeSingle();
       if (data?.mileage_rate_cents != null) setMileageCents(data.mileage_rate_cents);
     })();
@@ -50,11 +49,11 @@ export default function ExpenseTrackingTab() {
 
   const saveMileage = async () => {
     setSavingMileage(true);
-    // Upsert so a missing singleton row can't silently no-op the save.
+    // Upsert so a missing singleton row can't silently no-op the save. The row
+    // is keyed on company_id, which defaults to the caller's tenant.
     const { error } = await supabase
       .from("company_settings")
-      .upsert({ id: 1, mileage_rate_cents: mileageCents, updated_at: new Date().toISOString() } as any)
-      .eq("id", 1);
+      .upsert({ mileage_rate_cents: mileageCents, updated_at: new Date().toISOString() }, { onConflict: "company_id" });
     setSavingMileage(false);
     if (error) toast({ title: "Couldn't save mileage rate", description: error.message, variant: "destructive" });
     else toast({ title: "Mileage rate saved" });

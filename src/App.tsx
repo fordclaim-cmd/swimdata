@@ -21,6 +21,8 @@ import { useNewLeadToast } from "@/hooks/useNewLeadToast";
 import { usePushTokenRegistration } from "@/hooks/usePushTokenRegistration";
 import { useWeekRoutePrewarm } from "@/hooks/useWeekRoutePrewarm";
 import OfflineBanner from "@/components/OfflineBanner";
+import TrialBanner from "@/components/TrialBanner";
+import PlanGate from "@/components/PlanGate";
 import { AppUpdatePrompt } from "@/components/AppUpdatePrompt";
 import { prefetchRoute } from "@/lib/route-prefetch";
 
@@ -376,10 +378,16 @@ function AppLayout({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
+    // PlanGate wraps the whole shell: an expired or cancelled account sees the
+    // paywall instead of the app, rather than a working-looking UI whose every
+    // query is denied. It renders children untouched while the company row is
+    // loading or unreadable, so a network blip never locks anyone out.
+    <PlanGate>
     <div className="app-shell flex w-full h-[100dvh] overflow-hidden">
       <AppSidebar />
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <DesktopTopBar />
+        <TrialBanner />
         <OfflineBanner />
         <main
           className="flex-1 overflow-y-auto overflow-x-hidden md:pt-0 pb-14 md:pb-0"
@@ -397,6 +405,7 @@ function AppLayout({ children }: { children: React.ReactNode }) {
       <KeyboardDismissButton />
       <AppUpdatePrompt />
     </div>
+    </PlanGate>
   );
 }
 

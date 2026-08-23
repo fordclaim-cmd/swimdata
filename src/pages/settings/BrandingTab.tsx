@@ -38,7 +38,6 @@ export default function BrandingTab({ onNavigateToBusinessProfiles }: { onNaviga
       const { data, error } = await supabase
         .from("company_settings")
         .select("brand_main_color, brand_accent_color, logo_path, email_header_text, email_footer_text")
-        .eq("id", 1)
         .maybeSingle();
       if (error) {
         toast({ title: "Couldn't load branding", description: error.message, variant: "destructive" });
@@ -61,17 +60,16 @@ export default function BrandingTab({ onNavigateToBusinessProfiles }: { onNaviga
     setSaving(true);
     // Upsert (not update): update() on a missing row "succeeds" with 0 rows
     // affected — a silent no-op. Upsert guarantees the singleton exists.
+    // The row is keyed on company_id, which defaults to the caller's tenant.
     const { error } = await supabase
       .from("company_settings")
       .upsert({
-        id: 1,
         brand_main_color: state.brand_main_color,
         brand_accent_color: state.brand_accent_color,
         email_header_text: state.email_header_text,
         email_footer_text: state.email_footer_text,
         updated_at: new Date().toISOString(),
-      } as any)
-      .eq("id", 1);
+      }, { onConflict: "company_id" });
     setSaving(false);
     if (error) {
       toast({ title: "Couldn't save branding", description: error.message, variant: "destructive" });

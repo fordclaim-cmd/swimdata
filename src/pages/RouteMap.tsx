@@ -769,7 +769,7 @@ export default function RouteMap() {
             updates[id] = { lat: res.lat, lng: res.lng };
             // Only persist coords when the stop has a real service location row.
             if (locationId) {
-              supabase.from("locations").update({ lat: res.lat, lng: res.lng }).eq("id", locationId).then(() => {});
+              supabase.from("properties").update({ latitude: res.lat, longitude: res.lng }).eq("id", locationId).then(() => {});
             } else if (stop.kind === "request") {
               // Lead/customer-address work orders have no location row — cache the
               // resolved coords on the work order so the pin shows up instantly next time.

@@ -434,34 +434,35 @@ export async function retryNativeQueueItem(id: string) {
 /* ------------------------------------------------------------------ */
 
 async function writeRow(item: NativeQueueItem): Promise<boolean> {
-  const { error } = await supabase.from("location_photos").upsert(
+  // Same target as uploadLocationPhoto: the real visit_photos table, because
+  // the location_photos compat view neither exposes body_of_water_id nor
+  // supports the ON CONFLICT this replay-safe upsert needs.
+  const { error } = await supabase.from("visit_photos").upsert(
     {
       id: item.id,
-      location_id: item.opts.locationId as string,
-      photo_url: `${BUCKET}/${item.storagePath}`,
-      uploaded_by: item.opts.uploadedBy,
-      category: item.opts.category ?? null,
+      property_id: item.opts.locationId as string,
+      storage_path: `${BUCKET}/${item.storagePath}`,
+      taken_by: item.opts.uploadedBy,
+      phase: item.opts.category ?? null,
       caption: item.opts.caption ?? null,
       visit_id: item.opts.visitId ?? null,
       job_id: item.opts.jobId ?? null,
-      request_id: item.opts.requestId ?? null,
-      water_body_id: item.opts.waterBodyId ?? null,
+      body_of_water_id: item.opts.waterBodyId ?? null,
       lat: item.lat,
       lng: item.lng,
       taken_at: item.capturedAt,
       media_type: item.mediaType,
-      content_hash: item.contentHash ?? null,
     },
     { onConflict: "id" },
   );
   if (error) {
-    // Dedupe index fired — the identical photo is already recorded. Treat the
-    // queue item as done and drop the redundant storage object.
+    // A unique violation means the identical photo is already recorded. Treat
+    // the queue item as done and drop the redundant storage object.
     if (isDuplicatePhotoError(error)) {
       try { await supabase.storage.from(BUCKET).remove([item.storagePath]); } catch { /* best effort */ }
       return true;
     }
-    console.error("location_photos upsert failed:", error);
+    console.error("visit_photos upsert failed:", error);
     return false;
   }
   return true;

@@ -49,7 +49,7 @@ const statusConfig: Record<string, { label: string; color: string }> = {
   converted: { label: "Converted", color: "bg-primary/10 text-primary border-primary/20" },
   rejected: { label: "Rejected", color: "bg-destructive/10 text-destructive border-destructive/20" },
   changes_requested: { label: "Changes Requested", color: "bg-orange-50 text-orange-700 border-orange-200" },
-  archived: { label: "Archived", color: "bg-muted text-muted-foreground border-border" },
+  expired: { label: "Archived", color: "bg-muted text-muted-foreground border-border" },
 };
 
 interface EditLineItem {
@@ -144,7 +144,7 @@ export default function QuoteDetail() {
   const { data: docSettings } = useQuery({
     queryKey: ["document-settings-for-quote-detail"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("document_settings").select("quote_deposit_language, quote_show_qty, quote_show_unit_price, quote_show_total_cost, quote_show_totals_footer, quote_refer_as_estimate, quote_show_signature_line").eq("id", 1).single();
+      const { data, error } = await supabase.from("document_settings").select("quote_deposit_language, quote_show_qty, quote_show_unit_price, quote_show_total_cost, quote_show_totals_footer, quote_refer_as_estimate, quote_show_signature_line").maybeSingle();
       if (error) throw error;
       return data;
     },
@@ -160,22 +160,9 @@ export default function QuoteDetail() {
     staleTime: 1000 * 60 * 5,
   });
 
-  // Query deposit payments (invoices) linked to this quote
-  const { data: depositPayments = [] } = useQuery({
-    queryKey: ["quote-deposit-payments", id],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("invoices")
-        .select("id, invoice_number, amount_paid, status, paid_at, notes, description")
-        .eq("quote_id", id!)
-        .order("created_at", { ascending: false });
-      if (error) throw error;
-      return data || [];
-    },
-    enabled: !!id,
-  });
-
-  const totalDepositPaidCents = depositPayments.reduce((sum, inv) => sum + (inv.amount_paid || 0), 0);
+  // Invoices carry no quote_id, so the deposit ledger lives on the quote row
+  // itself (quotes.deposit_paid_cents) rather than on a list of invoices.
+  const totalDepositPaidCents = Number(quote?.deposit_paid_cents || 0);
 
   const { data: allProfiles = [] } = useQuery({
     queryKey: ["route-techs"],
@@ -290,7 +277,6 @@ export default function QuoteDetail() {
           unit_amount: Math.round(li.unit_amount * 100),
           amount: Math.round(li.quantity * li.unit_amount * 100),
           sort_order: idx,
-          image_url: imageUrl,
         };
       }));
       if (inserts.length > 0) {
@@ -305,7 +291,7 @@ export default function QuoteDetail() {
         deposit_mode: editDepositMode === "deposit" ? "deposit" : "none",
         deposit_type: editDepositType,
         deposit_value: editDepositValue,
-      } as any).eq("id", id!);
+      }).eq("id", id!);
       invalidate();
       setEditingLineItems(false);
       toast({ title: "Line items updated" });
@@ -376,7 +362,7 @@ export default function QuoteDetail() {
         name,
         description: description || null,
         unit_cost: unitCost,
-        unit_price: unitCost,
+        unit_price_cents: Math.round(unitCost * 100),
         type: "service",
       });
       if (error) throw error;
@@ -398,14 +384,14 @@ export default function QuoteDetail() {
         title: quote.subject || `Job from Quote`,
         description: `Converted from quote. ${quote.notes || ""}`,
         customer_id: quote.customer_id,
-        location_id: quote.location_id,
+        property_id: quote.property_id,
         quote_id: quote.id,
-        job_type: "service_call" as any,
-        status: "pending" as any,
-        priority: "normal" as any,
+        job_type: "service_call",
+        status: "unscheduled",
+        priority: "normal",
         estimated_cost: quote.amount_total / 100,
         created_by: user?.id,
-      } as any).select("id").single();
+      }).select("id").single();
 
       if (jobErr) throw jobErr;
       // Check the status flip — if it fails the quote stays convertible and a
@@ -438,7 +424,7 @@ export default function QuoteDetail() {
       const { data: newQuote, error: qErr } = await supabase.from("quotes").insert({
         subject: `${quote.subject || "Quote"} (Copy)`,
         customer_id: quote.customer_id,
-        location_id: quote.location_id,
+        property_id: quote.property_id,
         notes: quote.notes,
         contract_text: quote.contract_text,
         internal_notes: quote.internal_notes,
@@ -450,7 +436,7 @@ export default function QuoteDetail() {
         deposit_value: quote.deposit_value,
         status: "draft",
         created_by: user?.id,
-      } as any).select("id").single();
+      }).select("id").single();
       if (qErr) throw qErr;
 
       if (lineItems.length > 0) {
@@ -461,7 +447,6 @@ export default function QuoteDetail() {
           unit_amount: li.unit_amount,
           amount: li.amount,
           sort_order: li.sort_order,
-          image_url: li.image_url,
         }));
         const { error: liErr } = await supabase.from("quote_line_items").insert(rows);
         if (liErr) throw liErr;
@@ -620,7 +605,7 @@ export default function QuoteDetail() {
                 <DropdownMenuItem onClick={() => updateStatus("changes_requested")} disabled={acting}>
                   <XCircle className="h-4 w-4 mr-2 text-orange-500" /> Changes Requested
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => updateStatus("archived")} disabled={acting}>
+                <DropdownMenuItem onClick={() => updateStatus("expired")} disabled={acting}>
                   <Archive className="h-4 w-4 mr-2" /> Archive
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
@@ -709,7 +694,7 @@ export default function QuoteDetail() {
                 <DropdownMenuItem onClick={() => updateStatus("changes_requested")} disabled={acting}>
                   <XCircle className="h-4 w-4 mr-2 text-orange-500" /> Changes Requested
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => updateStatus("archived")} disabled={acting}>
+                <DropdownMenuItem onClick={() => updateStatus("expired")} disabled={acting}>
                   <Archive className="h-4 w-4 mr-2" /> Archive
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
@@ -1246,7 +1231,7 @@ export default function QuoteDetail() {
           )}
 
           {/* Deposit Payments Recorded */}
-          {depositPayments.length > 0 && (
+          {totalDepositPaidCents > 0 && (
             <Card>
               <CardContent className="p-4">
                 <h3 className="font-semibold text-sm text-foreground mb-3 flex items-center gap-2">
@@ -1254,23 +1239,6 @@ export default function QuoteDetail() {
                   Deposit Payments
                 </h3>
                 <div className="space-y-2.5">
-                  {depositPayments.map((inv) => (
-                    <div key={inv.id} className="flex justify-between items-center text-sm cursor-pointer hover:bg-muted/50 -mx-2 px-2 py-1 rounded" onClick={() => navigate(`/invoices/${inv.id}`)}>
-                      <div>
-                        <span className="font-medium text-foreground">Invoice #{inv.invoice_number}</span>
-                        {inv.paid_at && (
-                          <p className="text-xs text-muted-foreground">{format(new Date(inv.paid_at), "MMM d, yyyy")}</p>
-                        )}
-                        {inv.notes && (
-                          <p className="text-xs text-muted-foreground">{inv.notes}</p>
-                        )}
-                      </div>
-                      <Badge variant="secondary" className="bg-emerald-100 text-emerald-800 text-xs">
-                        {formatCents(inv.amount_paid)}
-                      </Badge>
-                    </div>
-                  ))}
-                  <Separator />
                   <div className="flex justify-between text-sm font-semibold">
                     <span>Total Deposited</span>
                     <span className="text-emerald-600">{formatCents(totalDepositPaidCents)}</span>

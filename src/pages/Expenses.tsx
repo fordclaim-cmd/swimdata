@@ -203,6 +203,7 @@ export default function Expenses() {
         title: itemName.trim(),
         description: details.trim() || null,
         amount: parseFloat(total) || 0,
+        amount_cents: Math.round((parseFloat(total) || 0) * 100),
         expense_date: expenseDate,
         // Techs never see the "Reimburse to" control, so their submissions must
         // default to Reimbursable rather than silently filing as non-reimbursable.

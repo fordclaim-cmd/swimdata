@@ -69,7 +69,6 @@ function BusinessProfileContent() {
       const { data, error } = await supabase
         .from("company_settings")
         .select("about_text, policies_text, services_text, brand_main_color, brand_accent_color, logo_path, social_facebook, social_instagram, social_x, social_yelp, social_angi, social_google")
-        .eq("id", 1)
         .maybeSingle();
       if (error) throw error;
       return data;
@@ -79,7 +78,7 @@ function BusinessProfileContent() {
 
   useEffect(() => {
     if (!bpSettings || profileLoaded) return;
-    const s = bpSettings as any;
+    const s = bpSettings;
     setAbout(s.about_text || "");
     setPolicies(s.policies_text || "");
     setServices(s.services_text || "");
@@ -136,7 +135,8 @@ function BusinessProfileContent() {
   const { data: docSettings } = useQuery({
     queryKey: ["document-settings"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("document_settings").select("*").eq("id", 1).single();
+      // Per-tenant singleton keyed on company_id — RLS already picks the row.
+      const { data, error } = await supabase.from("document_settings").select("*").single();
       if (error) throw error;
       return data;
     },
@@ -177,7 +177,8 @@ function BusinessProfileContent() {
   }, [docSettings, docSettingsLoaded]);
 
   const saveDocSettings = async () => {
-    const { error } = await supabase.from("document_settings").update({
+    // Upsert on the tenant key so a missing singleton can't silently no-op.
+    const { error } = await supabase.from("document_settings").upsert({
       quote_refer_as_estimate: referAsEstimate,
       quote_show_qty: showQty,
       quote_show_unit_price: showUnitPrice,
@@ -206,7 +207,7 @@ function BusinessProfileContent() {
       style_show_company_email: showCompanyEmail,
       style_show_company_website: showCompanyWebsite,
       style_show_client_phone: showClientPhone,
-    } as any).eq("id", 1);
+    }, { onConflict: "company_id" });
     if (error) {
       toast({ title: "Error saving", description: error.message, variant: "destructive" });
     } else {
@@ -224,7 +225,7 @@ function BusinessProfileContent() {
     setSaving(true);
     const { error } = await supabase
       .from("company_settings")
-      .update({
+      .upsert({
         about_text: about,
         policies_text: policies,
         services_text: services,
@@ -238,8 +239,7 @@ function BusinessProfileContent() {
         social_angi: socials.angi,
         social_google: socials.google,
         updated_at: new Date().toISOString(),
-      } as any)
-      .eq("id", 1);
+      }, { onConflict: "company_id" });
     setSaving(false);
     if (error) {
       toast({ title: "Error saving", description: error.message, variant: "destructive" });
@@ -283,8 +283,7 @@ function BusinessProfileContent() {
 
       const { error: updErr } = await supabase
         .from("company_settings")
-        .update({ logo_path: newPath, updated_at: new Date().toISOString() } as any)
-        .eq("id", 1);
+        .upsert({ logo_path: newPath, updated_at: new Date().toISOString() }, { onConflict: "company_id" });
       if (updErr) throw updErr;
       setLogoPath(newPath);
       queryClient.invalidateQueries({ queryKey: ["company-settings-business-profile"] });
@@ -305,8 +304,7 @@ function BusinessProfileContent() {
     }
     const { error } = await supabase
       .from("company_settings")
-      .update({ logo_path: null, updated_at: new Date().toISOString() } as any)
-      .eq("id", 1);
+      .upsert({ logo_path: null, updated_at: new Date().toISOString() }, { onConflict: "company_id" });
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       return;

@@ -64,7 +64,7 @@ export default function AdminDuplicateCustomers() {
 
       const ids = (customers ?? []).map((c) => c.id);
       // Fetch counts in parallel — only for tables that exist on this customer set
-      const countFor = async (table: "locations" | "invoices" | "jobs" | "quotes") => {
+      const countFor = async (table: "properties" | "invoices" | "jobs" | "quotes") => {
         if (ids.length === 0) return new Map<string, number>();
         const { data } = await supabase.from(table).select("customer_id").in("customer_id", ids);
         const m = new Map<string, number>();
@@ -72,7 +72,7 @@ export default function AdminDuplicateCustomers() {
         return m;
       };
       const [locs, invs, jbs, qts] = await Promise.all([
-        countFor("locations"),
+        countFor("properties"),
         countFor("invoices"),
         countFor("jobs"),
         countFor("quotes"),
@@ -129,23 +129,11 @@ export default function AdminDuplicateCustomers() {
     load();
   }, []);
 
-  const handleMerge = async (keeperId: string, dupId: string) => {
-    if (!confirm("Merge this record into the keeper? All pools, invoices, jobs, quotes, calls and messages will be re-pointed and the duplicate deleted. This cannot be undone.")) return;
-    setBusy(dupId);
-    try {
-      const { data, error } = await supabase.rpc("merge_customers", {
-        keeper_id: keeperId,
-        dup_id: dupId,
-      });
-      if (error) throw error;
-      toast({ title: "Merged", description: JSON.stringify(data) });
-      await load();
-    } catch (e: any) {
-      toast({ title: "Merge failed", description: e.message, variant: "destructive" });
-    } finally {
-      setBusy(null);
-    }
-  };
+  // Merging re-points ~16 child tables and deletes the duplicate; it is only safe
+  // inside one transaction, which means the server-side `merge_customers` routine.
+  // That routine does not exist on this database, so the action stays unavailable
+  // rather than being faked with a non-atomic sequence of client-side updates.
+  const MERGE_UNAVAILABLE = "Merging is unavailable — the server-side merge routine is not installed on this database.";
 
   const handleDelete = async (id: string, hasActivity: boolean) => {
     const msg = hasActivity
@@ -280,11 +268,10 @@ export default function AdminDuplicateCustomers() {
                           key={other.id}
                           size="sm"
                           variant="default"
-                          disabled={!!busy}
-                          onClick={() => handleMerge(other.id, r.id)}
-                          title={`Merge this into "${other.name || "(no name)"}"`}
+                          disabled
+                          title={MERGE_UNAVAILABLE}
                         >
-                          {busy === r.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ArrowRight className="h-3.5 w-3.5" />}
+                          <ArrowRight className="h-3.5 w-3.5" />
                           <span className="ml-1 truncate max-w-[140px]">Merge into {other.name || "(no name)"}</span>
                         </Button>
                       ))}

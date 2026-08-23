@@ -33,14 +33,19 @@ export function RequestPhotos({ requestId, locationId, location }: Props) {
 
   
 
+  // Photos are scoped to the request's PROPERTY, not the request itself: there
+  // is no request_id column on visit_photos (or its location_photos view), so
+  // the property is the only association the schema can express. `location_id`
+  // is a select alias over property_id purely to satisfy LightboxPhoto, which
+  // is shared with call sites outside this file.
   const { data: allMedia = [] } = useQuery({
-    queryKey: ["request-photos", requestId],
+    queryKey: ["request-photos", requestId, locationId],
     queryFn: async () => {
+      if (!locationId) return [] as LightboxPhoto[];
       const { data, error } = await supabase
         .from("location_photos")
-        .select("id, photo_url, caption, category, created_at, location_id, uploaded_by, media_type, taken_at, lat, lng")
-        .eq("request_id", requestId)
-        .is("deleted_at", null)
+        .select("id, photo_url, caption, category, created_at, property_id:property_id, uploaded_by, media_type, taken_at, lat, lng")
+        .eq("property_id", locationId)
         .order("created_at", { ascending: false });
       if (error) throw error;
       return (data || []) as LightboxPhoto[];
@@ -88,7 +93,6 @@ export function RequestPhotos({ requestId, locationId, location }: Props) {
           locationId,
           uploadedBy: user?.id ?? null,
           companyId,
-          requestId,
         }, geoP);
         if (r.queued) queued++;
         else if (r.ok) ok++;

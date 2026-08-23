@@ -15,7 +15,7 @@ import { toDateOnlyString, parseDateOnly } from "@/lib/date-only";
 
 export interface BulkMoveStop {
   id: string;
-  location_id: string | null;
+  property_id: string | null;
   scheduled_date: string;
   agent_id?: string | null;
   locations?: { name?: string } | null;
@@ -58,18 +58,22 @@ export default function BulkMoveStopsDialog({
     let cancelled = false;
     (async () => {
       setChecking(true);
-      const locIds = stops.map((s) => s.location_id).filter(Boolean) as string[];
+      const locIds = stops.map((s) => s.property_id).filter(Boolean) as string[];
+      // Embeds `properties`, not the `locations` compat view: PostgREST resolves
+      // embeds from foreign keys and a view has none, so `locations(name)` could
+      // never have joined. `name` is likewise a view-only alias — the underlying
+      // column is nickname, falling back to the street line.
       const { data } = await supabase
         .from("visits")
-        .select("id, location_id, locations(name)")
+        .select("id, property_id, properties(nickname, line1)")
         .eq("scheduled_date", newDate)
-        .in("location_id", locIds.length ? locIds : ["00000000-0000-0000-0000-000000000000"])
+        .in("property_id", locIds.length ? locIds : ["00000000-0000-0000-0000-000000000000"])
         .neq("status", "cancelled");
       if (cancelled) return;
       const movingIds = new Set(stops.map((s) => s.id));
       const dupes = (data || [])
         .filter((v: any) => !movingIds.has(v.id))
-        .map((v: any) => v.locations?.name || "Pool");
+        .map((v: any) => v.properties?.nickname?.trim() || v.properties?.line1 || "Pool");
       setConflicts(Array.from(new Set(dupes)));
       setChecking(false);
     })();

@@ -89,7 +89,7 @@ export default function RouteAssignments() {
           paginateAll((from, to) =>
             supabase
               .from("route_assignments")
-              .select("id, location_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, lat, lng, customers(name))")
+              .select("id, property_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, lat, lng, customers(name))")
               .eq("active", true)
               .order("route_order")
               .range(from, to)
@@ -130,7 +130,7 @@ export default function RouteAssignments() {
           poolCount: locs.length,
           locations: locs.map((l: any) => ({
             assignmentId: l.id,
-            id: l.location_id,
+            id: l.property_id,
             name: l.locations?.name || "Unnamed Pool",
             address: l.locations?.address || "",
             lat: l.locations?.lat ?? null,
@@ -171,7 +171,7 @@ export default function RouteAssignments() {
     const location = allLocations.find((l) => l.id === locationId);
     const tempAssignment = {
       id: `temp-${locationId}-${techId}-${day}-${Date.now()}`,
-      location_id: locationId,
+      property_id: locationId,
       agent_id: techId,
       day_of_week: day,
       visit_frequency: location?.visit_frequency || "weekly_maintenance",
@@ -182,13 +182,13 @@ export default function RouteAssignments() {
     const { data, error } = await supabase
       .from("route_assignments")
       .insert({
-        location_id: locationId,
+        property_id: locationId,
         agent_id: techId,
         day_of_week: day,
         visit_frequency: (location?.visit_frequency || "weekly_maintenance") as any,
         route_order: tempAssignment.route_order,
       })
-      .select("id, location_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, lat, lng, customers(name))")
+      .select("id, property_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, lat, lng, customers(name))")
       .single();
     if (error) {
       // Roll back only this row — a blanket restore would wipe out any other
@@ -232,11 +232,11 @@ export default function RouteAssignments() {
     // Older visits were generated before route_assignment_id existed (or lost
     // the link on a rebuild). Left behind they keep showing on the Routes
     // Dashboard while Route Builder shows nothing — the exact drift we fix.
-    if (removedRow?.location_id) {
+    if (removedRow?.property_id) {
       await supabase
         .from("visits")
         .delete()
-        .eq("location_id", removedRow.location_id)
+        .eq("property_id", removedRow.property_id)
         .is("route_assignment_id", null)
         .is("job_id", null)
         .eq("status", "scheduled")

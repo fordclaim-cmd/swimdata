@@ -9,7 +9,15 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { StorageImage } from "@/components/StorageImage";
 import { useParams, useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
-import { takePhoto } from "@/lib/camera";
+import {
+  primaryBodyOfWaterId,
+  setAttachedSpa,
+  setMonthlyBilling,
+  toVisitFrequency,
+  updatePrimaryBodyOfWater,
+  upsertRouteAssignment,
+  upsertServiceAgreement,
+} from "@/lib/property-write";
 import { uploadLocationPhoto } from "@/lib/upload-location-photo";
 import { queuePhotoForLater, isNetworkFailure } from "@/lib/photo-outbox";
 import { captureGeotag } from "@/lib/image-compress";
@@ -103,7 +111,7 @@ export default function LocationDetail() {
   // Dialog state (kept as local state since it's purely UI)
   const [equipDialog, setEquipDialog] = useState(false);
   const [editEquip, setEditEquip] = useState<any>(null);
-  const [equipForm, setEquipForm] = useState({ name: "", brand: "", model: "", serial_number: "", condition: "", notes: "", install_date: "", horsepower: "", voltage: "", amperage: "", speed_type: "", size: "", year: "" });
+  const [equipForm, setEquipForm] = useState({ name: "", brand: "", model: "", serial_number: "", condition: "", notes: "", install_date: "" });
 
   const [readingDialog, setReadingDialog] = useState(false);
   const [readingForm, setReadingForm] = useState({ free_chlorine: "", total_chlorine: "", ph: "", alkalinity: "", calcium_hardness: "", cya: "", tds: "", salt_level: "", water_temperature: "", notes: "" });
@@ -120,7 +128,7 @@ export default function LocationDetail() {
   const autoScanRef = useRef<string | null>(null);
 
   const [checklistDialog, setChecklistDialog] = useState(false);
-  const [checklistForm, setChecklistForm] = useState<{ name: string; items: { label: string; requires_photo: boolean; photo_path?: string | null }[] }>({ name: "", items: [{ label: "", requires_photo: false, photo_path: null }] });
+  const [checklistForm, setChecklistForm] = useState<{ name: string; items: { label: string }[] }>({ name: "", items: [{ label: "" }] });
 
   const [deleteTarget, setDeleteTarget] = useState<{ type: string; id: string; name: string } | null>(null);
   const [archiveDialog, setArchiveDialog] = useState(false);
@@ -128,9 +136,7 @@ export default function LocationDetail() {
   const [deleteDialog, setDeleteDialog] = useState(false);
   const [locFabOpen, setLocFabOpen] = useState(false);
 
-  const [guideFields, setGuideFields] = useState({
-    content: "", pool_type_notes: "", unique_items: "", tech_notes: "", instructions: "",
-  });
+  const [guideFields, setGuideFields] = useState({ content: "" });
   const [guideMediaUploading, setGuideMediaUploading] = useState(false);
   const [guideMediaPreview, setGuideMediaPreview] = useState<{ url: string; type: string } | null>(null);
   const guidePhotoRef = useRef<HTMLInputElement>(null);
@@ -193,25 +199,26 @@ export default function LocationDetail() {
       try {
         raced = await raceTimeout(Promise.all([
           supabase.from("locations").select("*, customers(*)").eq("id", id).single(),
-          supabase.from("equipment").select("*").eq("location_id", id).eq("status", "active").order("created_at"),
-          supabase.from("chemical_readings").select("*").eq("location_id", id).order("reading_date", { ascending: false }).limit(20),
-          supabase.from("location_photos").select("*").eq("location_id", id).is("deleted_at", null).order("created_at", { ascending: false }),
-          supabase.from("checklist_templates").select("*, checklist_items(*)").or(`location_id.eq.${id},is_global.eq.true`).order("created_at"),
+          supabase.from("equipment").select("*").eq("property_id", id).eq("status", "active").order("created_at"),
+          supabase.from("chemical_readings").select("*").eq("property_id", id).order("reading_date", { ascending: false }).limit(20),
+          supabase.from("location_photos").select("*").eq("property_id", id).is("deleted_at", null).order("created_at", { ascending: false }),
+          // A template with no property is the company-wide one.
+          supabase.from("checklist_templates").select("*, checklist_items(*)").or(`property_id.eq.${id},property_id.is.null`).order("created_at"),
           // Bound to the near future so the 20-row window covers recent past + the actual
           // next visit, not visits a year+ out (routes are generated far ahead).
           supabase
             .from("visits")
             .select("*")
-            .eq("location_id", id)
+            .eq("property_id", id)
             .lte("scheduled_date", toDateOnlyString(new Date(Date.now() + 60 * 86400000)))
             .order("scheduled_date", { ascending: false })
             .limit(20),
-          supabase.from("pool_guides").select("*, guide_media(*)").eq("location_id", id).order("updated_at", { ascending: false }).limit(1),
+          supabase.from("pool_guides").select("*, guide_media(*)").eq("property_id", id).order("updated_at", { ascending: false }).limit(1),
           supabase.from("profiles").select("user_id, full_name"),
           supabase
             .from("route_assignments")
-            .select("location_id, agent_id, day_of_week, visit_frequency, end_date, active")
-            .eq("location_id", id)
+            .select("property_id, agent_id, day_of_week, visit_frequency, end_date, active")
+            .eq("property_id", id)
             .eq("active", true),
         ]));
       } catch {
@@ -295,13 +302,7 @@ export default function LocationDetail() {
   // Sync guide fields when data loads
   useEffect(() => {
     if (poolGuide) {
-      setGuideFields({
-        content: poolGuide.content || "",
-        pool_type_notes: poolGuide.pool_type_notes || "",
-        unique_items: poolGuide.unique_items || "",
-        tech_notes: poolGuide.tech_notes || "",
-        instructions: poolGuide.instructions || "",
-      });
+      setGuideFields({ content: poolGuide.content || "" });
     }
   }, [poolGuide]);
 
@@ -338,10 +339,10 @@ export default function LocationDetail() {
   const openEquipForm = (eq?: any) => {
     if (eq) {
       setEditEquip(eq);
-      setEquipForm({ name: eq.name, brand: eq.brand || "", model: eq.model || "", serial_number: eq.serial_number || "", condition: eq.condition || "", notes: eq.notes || "", install_date: eq.install_date || "", horsepower: eq.horsepower || "", voltage: eq.voltage || "", amperage: eq.amperage || "", speed_type: eq.speed_type || "", size: eq.size || "", year: eq.year || "" });
+      setEquipForm({ name: eq.name, brand: eq.brand || "", model: eq.model || "", serial_number: eq.serial_number || "", condition: eq.condition || "", notes: eq.notes || "", install_date: eq.installed_on || "" });
     } else {
       setEditEquip(null);
-      setEquipForm({ name: "", brand: "", model: "", serial_number: "", condition: "", notes: "", install_date: "", horsepower: "", voltage: "", amperage: "", speed_type: "", size: "", year: "" });
+      setEquipForm({ name: "", brand: "", model: "", serial_number: "", condition: "", notes: "", install_date: "" });
     }
     setEquipDialog(true);
   };
@@ -349,14 +350,11 @@ export default function LocationDetail() {
   const saveEquipment = async () => {
     if (!equipForm.name.trim()) { toast({ title: "Name required", variant: "destructive" }); return; }
     const payload = {
-      location_id: id!, name: equipForm.name.trim(),
+      property_id: id!, name: equipForm.name.trim(),
       brand: equipForm.brand.trim() || null, model: equipForm.model.trim() || null,
       serial_number: equipForm.serial_number.trim() || null, condition: equipForm.condition.trim() || null,
-      notes: equipForm.notes.trim() || null, install_date: equipForm.install_date || null,
-      horsepower: equipForm.horsepower.trim() || null, voltage: equipForm.voltage.trim() || null,
-      amperage: equipForm.amperage.trim() || null, speed_type: equipForm.speed_type.trim() || null,
-      size: equipForm.size.trim() || null, year: equipForm.year.trim() || null,
-      water_body_id: bodyIdFor(activeBody),
+      notes: equipForm.notes.trim() || null, installed_on: equipForm.install_date || null,
+      body_of_water_id: bodyIdFor(activeBody),
     };
     const { error } = editEquip
       ? await supabase.from("equipment").update(payload).eq("id", editEquip.id)
@@ -433,14 +431,56 @@ export default function LocationDetail() {
     }
   };
 
-  // Chemical reading
+  // Chemical reading.
+  // `chemical_readings` is a read-only pivot over `readings`: one row per value,
+  // each hanging off a visit and a body of water. Recording a reading from the
+  // pool page therefore writes the visit first, then one row per entered value.
   const saveReading = async () => {
-    const nums: Record<string, number | null> = {};
+    if (!id) return;
+    const entered: [string, number][] = [];
     for (const k of ["free_chlorine", "total_chlorine", "ph", "alkalinity", "calcium_hardness", "cya", "tds", "salt_level", "water_temperature"] as const) {
       const v = (readingForm as any)[k];
-      nums[k] = v !== "" ? parseFloat(v) : null;
+      if (v !== "" && Number.isFinite(parseFloat(v))) entered.push([k, parseFloat(v)]);
     }
-    const { error } = await supabase.from("chemical_readings").insert({ location_id: id!, recorded_by: user?.id, notes: readingForm.notes.trim() || null, water_body_id: bodyIdFor(activeBody), ...nums });
+    const notes = readingForm.notes.trim();
+    if (entered.length === 0 && !notes) { toast({ title: "Nothing to save", description: "Enter at least one value.", variant: "destructive" }); return; }
+
+    const bodyId = bodyIdFor(activeBody) ?? (await primaryBodyOfWaterId(id));
+    if (!bodyId) { toast({ title: "Error", description: "This pool has no body of water to record against.", variant: "destructive" }); return; }
+
+    const recordedAt = new Date().toISOString();
+    const { data: visit, error: visitError } = await supabase
+      .from("visits")
+      .insert({
+        property_id: id,
+        scheduled_date: toDateOnlyString(new Date()),
+        status: "completed",
+        visit_type: "one_off",
+        agent_id: user?.id ?? null,
+        completed_at: recordedAt,
+      })
+      .select("id")
+      .single();
+    if (visitError || !visit) { toast({ title: "Error", description: visitError?.message, variant: "destructive" }); return; }
+
+    const defs = await Promise.all([
+      ...entered.map(([code]) => supabase.rpc("reading_def", { p_code: code })),
+      ...(notes ? [supabase.rpc("reading_def", { p_code: "notes", p_kind: "text" as const })] : []),
+    ]);
+    const defError = defs.find((d) => d.error)?.error;
+    if (defError) { toast({ title: "Error", description: defError.message, variant: "destructive" }); return; }
+
+    const rows = [
+      ...entered.map(([, value], i) => ({
+        visit_id: visit.id, body_of_water_id: bodyId, definition_id: defs[i].data as string,
+        value_numeric: value, recorded_at: recordedAt, recorded_by: user?.id ?? null,
+      })),
+      ...(notes ? [{
+        visit_id: visit.id, body_of_water_id: bodyId, definition_id: defs[defs.length - 1].data as string,
+        value_text: notes, recorded_at: recordedAt, recorded_by: user?.id ?? null,
+      }] : []),
+    ];
+    const { error } = await supabase.from("readings").insert(rows);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     toast({ title: "Reading saved" });
     setReadingDialog(false);
@@ -576,24 +616,29 @@ export default function LocationDetail() {
     const validItems = checklistForm.items.filter(i => i.label.trim());
     if (!validItems.length) { toast({ title: "Add at least one note", variant: "destructive" }); return; }
     const { data: tmpl, error } = await supabase.from("checklist_templates").insert({
-      name: checklistForm.name.trim(), location_id: id!, created_by: user?.id,
+      name: checklistForm.name.trim(), property_id: id!, created_by: user?.id,
     }).select().single();
     if (error || !tmpl) { toast({ title: "Error", variant: "destructive" }); return; }
     await supabase.from("checklist_items").insert(validItems.map((item, i) => ({
-      template_id: tmpl.id, label: item.label.trim(), requires_photo: item.requires_photo, photo_path: item.photo_path || null, sort_order: i,
+      template_id: tmpl.id, label: item.label.trim(), sort_order: i,
     })));
     toast({ title: "Opportunity created" });
     setChecklistDialog(false);
-    setChecklistForm({ name: "", items: [{ label: "", requires_photo: false, photo_path: null }] });
+    setChecklistForm({ name: "", items: [{ label: "" }] });
     invalidate();
   };
 
-  // Generic delete
+  // Generic delete. A "reading" is one row per value in `readings`, grouped by
+  // visit — the delete target carries that visit id rather than a single row id.
   const confirmDelete = async () => {
     if (!deleteTarget) return;
     const { type, id: targetId } = deleteTarget;
-    const table = type === "equipment" ? "equipment" : type === "reading" ? "chemical_readings" : "checklist_templates";
-    const { error } = await supabase.from(table).delete().eq("id", targetId);
+    const { error } =
+      type === "equipment"
+        ? await supabase.from("equipment").delete().eq("id", targetId)
+        : type === "reading"
+          ? await supabase.from("readings").delete().eq("visit_id", targetId)
+          : await supabase.from("checklist_templates").delete().eq("id", targetId);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     toast({ title: "Deleted" });
     setDeleteTarget(null);
@@ -613,7 +658,7 @@ export default function LocationDetail() {
     let guideId = poolGuide?.id;
     if (!guideId) {
       const { data, error } = await supabase.from("pool_guides").insert({
-        location_id: id, content: guideFields.content.trim() || "", created_by: user?.id!,
+        property_id: id, title: "Pool Guide", content: guideFields.content.trim() || "", created_by: user?.id!,
       }).select().single();
       if (error || !data) { toast({ title: "Error creating guide", variant: "destructive" }); return; }
       guideId = data.id;
@@ -636,7 +681,7 @@ export default function LocationDetail() {
     if (upErr) { toast({ title: "Upload failed", description: upErr.message, variant: "destructive" }); setGuideMediaUploading(false); return; }
     const storedPath = `guide-media/${path}`;
     await supabase.from("guide_media").insert({
-      guide_id: guideId, location_id: id, media_url: storedPath, media_type: mediaType, uploaded_by: user?.id,
+      guide_id: guideId, property_id: id, media_url: storedPath, media_type: mediaType, uploaded_by: user?.id,
     });
     setGuideMediaUploading(false);
     toast({ title: `${mediaType.charAt(0).toUpperCase() + mediaType.slice(1)} uploaded` });
@@ -662,17 +707,13 @@ export default function LocationDetail() {
   const saveGuideNotes = async () => {
     const payload = {
       content: guideFields.content.trim() || null,
-      pool_type_notes: guideFields.pool_type_notes.trim() || null,
-      unique_items: guideFields.unique_items.trim() || null,
-      tech_notes: guideFields.tech_notes.trim() || null,
-      instructions: guideFields.instructions.trim() || null,
       updated_by: user?.id,
     };
     let error;
     if (poolGuide) {
       ({ error } = await supabase.from("pool_guides").update(payload).eq("id", poolGuide.id));
     } else {
-      ({ error } = await supabase.from("pool_guides").insert({ ...payload, location_id: id!, created_by: user?.id! }));
+      ({ error } = await supabase.from("pool_guides").insert({ ...payload, property_id: id!, title: "Pool Guide", created_by: user?.id! }));
     }
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     toast({ title: "Notes saved" });
@@ -735,33 +776,51 @@ export default function LocationDetail() {
           zip: locForm.zip,
         })
       : {};
-    // service_cost is stored in cents — convert dollars → cents on save.
-    const { error } = await supabase.from("locations").update({
-      name: locForm.name?.trim() || locForm.address.trim(), address: locForm.address.trim(),
-      city: locForm.city.trim(), state: normalizeState(locForm.state) || locForm.state.trim(), zip: locForm.zip.trim(),
-      ...coords,
+    // The flat "location" is four records: the property itself, its primary body
+    // of water, its active route assignment and its active service agreement.
+    const frequency = toVisitFrequency(locForm.visit_frequency);
+    const { error } = await supabase.from("properties").update({
+      nickname: locForm.name?.trim() || locForm.address.trim(), line1: locForm.address.trim(),
+      city: locForm.city.trim(), state: normalizeState(locForm.state) || locForm.state.trim(),
+      postal_code: locForm.zip.trim(),
+      ...(coords.lat != null ? { latitude: coords.lat, longitude: coords.lng } : {}),
       gate_code: locForm.gate_code || null, pet_info: locForm.pet_info || null,
-      pool_size: locForm.pool_size || null, pool_type: locForm.pool_type || null,
-      pool_surface: locForm.pool_surface || null, chemical_preferences: locForm.chemical_preferences || null,
-      // Service cost is locked once set — only admins may change it.
-      ...(serviceCostLocked ? {} : { service_cost: costStr ? Math.round(parseFloat(costStr) * 100) : null }),
-      service_notes: locForm.service_notes || null, notes: locForm.notes || null,
+      service_notes: locForm.service_notes || null, access_notes: locForm.notes || null,
       preferred_time: locForm.preferred_time || null,
-      day_of_week: newDay,
-      assigned_agent_id: newAgent,
-      visit_frequency: locForm.visit_frequency as any,
       zone: locForm.zone || null,
-      has_spa: !!locForm.has_spa,
       has_screen_enclosure: !!locForm.has_screen_enclosure,
       heavy_debris_load: !!locForm.heavy_debris_load,
       active: !!locForm.active,
     }).eq("id", id!);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
+
+    const { error: waterError } = await updatePrimaryBodyOfWater(id!, {
+      pool_size: locForm.pool_size || null, pool_type: locForm.pool_type || null,
+      surface_type: locForm.pool_surface || null, chemical_preferences: locForm.chemical_preferences || null,
+    });
+    if (waterError) { toast({ title: "Error", description: waterError.message, variant: "destructive" }); return; }
+    const { error: spaError } = await setAttachedSpa(id!, !!locForm.has_spa);
+    if (spaError) { toast({ title: "Error", description: spaError.message, variant: "destructive" }); return; }
+    const { error: routeError } = await upsertRouteAssignment(id!, {
+      agentId: newAgent, dayOfWeek: newDay, visitFrequency: frequency,
+    });
+    if (routeError) { toast({ title: "Error", description: routeError.message, variant: "destructive" }); return; }
+    // Service cost is locked once set — only admins may change it.
+    if (!serviceCostLocked && costStr && location?.customer_id) {
+      // service_cost is stored in cents — convert dollars → cents on save.
+      const { error: agreementError } = await upsertServiceAgreement(location.customer_id, id!, {
+        serviceCost: Math.round(parseFloat(costStr) * 100),
+        monthly: !!location?.monthly_service_client,
+        visitFrequency: frequency,
+      });
+      if (agreementError) { toast({ title: "Error", description: agreementError.message, variant: "destructive" }); return; }
+    }
+
     if (routeChanged) {
       const today = toDateOnlyString(new Date());
       // Clear future scheduled visits, then rebuild them from the updated route assignment
-      await supabase.from("visits").delete().eq("location_id", id!).gte("scheduled_date", today).eq("status", "scheduled");
-      const { error: matErr } = await supabase.rpc("materialize_route_visits", { days_ahead: 60 });
+      await supabase.from("visits").delete().eq("property_id", id!).gte("scheduled_date", today).eq("status", "scheduled");
+      const { error: matErr } = await supabase.functions.invoke("materialize-visits", { body: { days_ahead: 60 } });
       if (matErr) {
         toast({ title: "Saved, but visits didn't rebuild", description: matErr.message, variant: "destructive" });
       } else {
@@ -789,29 +848,20 @@ export default function LocationDetail() {
       toast({ title: "Pool is archived", description: "Restore this pool to active before making it a Monthly Service Client.", variant: "destructive" });
       return;
     }
-    // Admins force the status with an override that survives archiving and tech changes.
-    const patch = isAdmin
-      ? { monthly_override: checked, monthly_service_client: checked }
-      : { monthly_service_client: true };
-    const { error } = await supabase.from("locations").update(patch).eq("id", id!);
+    // Monthly is the active agreement's rate type — there is no separate flag.
+    const { error, applied } = await setMonthlyBilling(id!, checked);
     if (error) { toast({ title: checked ? "Couldn't turn on Monthly" : "Couldn't turn off Monthly", description: humanizeError(error), variant: "destructive" }); return; }
-    if (isAdmin) toast({ title: checked ? "Monthly on (admin override)" : "Non-Monthly (admin override)" });
+    if (!applied) { toast({ title: "No service agreement", description: "Add a service cost in Details before changing the Monthly status.", variant: "destructive" }); return; }
+    toast({ title: checked ? "Monthly on" : "Non-Monthly" });
     invalidate();
     queryClient.invalidateQueries({ queryKey: ["route-assignments"] });
   };
 
-  // Clear the admin override and hand the status back to the automatic rules.
-  const handleResetMonthlyAuto = async () => {
-    const { error } = await supabase.from("locations").update({ monthly_override: null }).eq("id", id!);
-    if (error) { toast({ title: "Couldn't switch back to auto", description: humanizeError(error), variant: "destructive" }); return; }
-    toast({ title: "Monthly status back to automatic" });
-    invalidate();
-  };
-
   const confirmDisableMonthlyNow = async () => {
-    const { error } = await supabase.from("locations").update({ monthly_service_client: false }).eq("id", id!);
+    const { error, applied } = await setMonthlyBilling(id!, false);
     setConfirmDisableMonthly(false);
     if (error) { toast({ title: "Couldn't turn off Monthly", description: humanizeError(error), variant: "destructive" }); return; }
+    if (!applied) { toast({ title: "No service agreement", description: "This pool has no active agreement to bill monthly.", variant: "destructive" }); return; }
     toast({ title: "Monthly disabled", description: "Removed from all route assignments." });
     invalidate();
     queryClient.invalidateQueries({ queryKey: ["route-assignments"] });
@@ -820,18 +870,18 @@ export default function LocationDetail() {
   const handleToggleActive = async () => {
     if (!location) return;
     const newActive = !location.active;
-    const { error } = await supabase.from("locations").update({ active: newActive }).eq("id", id!);
+    const { error } = await supabase.from("properties").update({ active: newActive }).eq("id", id!);
     if (error) { toast({ title: newActive ? "Couldn't restore pool" : "Couldn't archive pool", description: humanizeError(error), variant: "destructive" }); return; }
     if (!newActive) {
       const today = toDateOnlyString(new Date());
-      await supabase.from("visits").delete().eq("location_id", id!).gte("scheduled_date", today).in("status", ["scheduled"]);
+      await supabase.from("visits").delete().eq("property_id", id!).gte("scheduled_date", today).in("status", ["scheduled"]);
     }
     toast({ title: newActive ? "Location restored" : "Location archived" });
     invalidate();
   };
 
   const handleDeleteLocation = async () => {
-    const { error } = await supabase.from("locations").delete().eq("id", id!);
+    const { error } = await supabase.from("properties").delete().eq("id", id!);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     setDeleteDialog(false);
     toast({ title: "Location deleted" });
@@ -921,21 +971,11 @@ export default function LocationDetail() {
                       onCheckedChange={handleToggleMonthly}
                       aria-label="Toggle monthly service status"
                     />
-                    {location.monthly_override === null || location.monthly_override === undefined ? (
-                      <span className="text-[10px] text-muted-foreground">(auto — based on assigned tech)</span>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={handleResetMonthlyAuto}
-                        className="text-[10px] text-primary hover:underline"
-                      >
-                        (admin override — set back to auto)
-                      </button>
-                    )}
+                    <span className="text-[10px] text-muted-foreground">(billed monthly on the service agreement)</span>
                   </>
                 ) : (
                   <span className="text-[10px] text-muted-foreground">
-                    (auto — based on assigned tech)
+                    (billed monthly on the service agreement)
                   </span>
                 )}
               </div>
@@ -949,7 +989,7 @@ export default function LocationDetail() {
                     checked={!!location.send_visit_reports}
                     onCheckedChange={async (v) => {
                       const { error } = await supabase
-                        .from("locations")
+                        .from("properties")
                         .update({ send_visit_reports: v })
                         .eq("id", id!);
                       if (error) {
@@ -1352,24 +1392,7 @@ export default function LocationDetail() {
                   <p className="text-xs text-muted-foreground">{[eq.brand, eq.model].filter(Boolean).join(" • ")}</p>
                   {eq.serial_number && <p className="text-xs text-muted-foreground">S/N: {eq.serial_number}</p>}
                   {eq.condition && <p className="text-xs text-muted-foreground">Condition: {eq.condition}</p>}
-                  {(() => {
-                    const fields: [string, string][] = ([
-                      ["Horsepower", eq.horsepower], ["Volts", eq.voltage], ["Amps", eq.amperage],
-                      ["Speed", eq.speed_type], ["Size", eq.size], ["Year", eq.year],
-                    ] as [string, any][]).filter(([, v]) => !!v) as [string, string][];
-                    if (!fields.length) return null;
-                    return (
-                      <dl className="mt-2 grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1">
-                        {fields.map(([k, v]) => (
-                          <div key={k} className="min-w-0">
-                            <dt className="text-[10px] uppercase tracking-wide text-muted-foreground">{k}</dt>
-                            <dd className="text-xs font-medium text-foreground truncate">{v}</dd>
-                          </div>
-                        ))}
-                      </dl>
-                    );
-                  })()}
-                  {eq.ai_detected && <p className="text-[10px] text-muted-foreground mt-1">Detected by AI from photo</p>}
+                  {eq.installed_on && <p className="text-xs text-muted-foreground">Installed: {eq.installed_on}</p>}
                 </div>
                 {canEdit && (
                   <div className="flex gap-1">
@@ -1418,7 +1441,7 @@ export default function LocationDetail() {
                       <TableCell className="text-xs">{r.salt_level ?? "—"}</TableCell>
                       {canEdit && (
                         <TableCell>
-                          <button onClick={() => setDeleteTarget({ type: "reading", id: r.id, name: "reading" })} className="p-1 hover:bg-destructive/10 rounded">
+                          <button onClick={() => setDeleteTarget({ type: "reading", id: r.visit_id, name: "reading" })} className="p-1 hover:bg-destructive/10 rounded">
                             <Trash2 className="h-3 w-3 text-destructive" />
                           </button>
                         </TableCell>
@@ -1444,7 +1467,7 @@ export default function LocationDetail() {
               <div key={t.id} className="rounded-lg border border-border p-3">
                 <div className="flex items-center justify-between mb-2">
                   <p className="font-medium text-sm text-foreground">{t.name}</p>
-                  {canEdit && t.location_id === id && (
+                  {canEdit && t.property_id === id && (
                     <button onClick={() => setDeleteTarget({ type: "checklist", id: t.id, name: t.name })} className="p-1 hover:bg-destructive/10 rounded">
                       <Trash2 className="h-3.5 w-3.5 text-destructive" />
                     </button>
@@ -1455,7 +1478,6 @@ export default function LocationDetail() {
                     <div key={item.id} className="flex items-center gap-2 text-xs text-muted-foreground">
                       <CheckCircle2 className="h-3 w-3 text-muted-foreground/50" />
                       <span>{item.label}</span>
-                      {item.requires_photo && <Camera className="h-3 w-3 text-primary/50" />}
                     </div>
                   ))}
                 </div>
@@ -1507,16 +1529,6 @@ export default function LocationDetail() {
               <div><Label>Serial Number</Label><Input value={equipForm.serial_number} onChange={(e) => setEquipForm(f => ({ ...f, serial_number: e.target.value }))} /></div>
               <div><Label>Condition</Label><Input value={equipForm.condition} onChange={(e) => setEquipForm(f => ({ ...f, condition: e.target.value }))} /></div>
             </div>
-            <div className="grid grid-cols-3 gap-3">
-              <div><Label>Horsepower</Label><Input value={equipForm.horsepower} onChange={(e) => setEquipForm(f => ({ ...f, horsepower: e.target.value }))} /></div>
-              <div><Label>Volts</Label><Input value={equipForm.voltage} onChange={(e) => setEquipForm(f => ({ ...f, voltage: e.target.value }))} /></div>
-              <div><Label>Amps</Label><Input value={equipForm.amperage} onChange={(e) => setEquipForm(f => ({ ...f, amperage: e.target.value }))} /></div>
-            </div>
-            <div className="grid grid-cols-3 gap-3">
-              <div><Label>Speed</Label><Input value={equipForm.speed_type} onChange={(e) => setEquipForm(f => ({ ...f, speed_type: e.target.value }))} /></div>
-              <div><Label>Size</Label><Input value={equipForm.size} onChange={(e) => setEquipForm(f => ({ ...f, size: e.target.value }))} /></div>
-              <div><Label>Year</Label><Input value={equipForm.year} onChange={(e) => setEquipForm(f => ({ ...f, year: e.target.value }))} /></div>
-            </div>
             <div><Label>Install Date</Label><Input type="date" value={equipForm.install_date} onChange={(e) => setEquipForm(f => ({ ...f, install_date: e.target.value }))} /></div>
             <div><Label>Notes</Label><Textarea value={equipForm.notes} onChange={(e) => setEquipForm(f => ({ ...f, notes: e.target.value }))} rows={2} /></div>
           </div>
@@ -1553,7 +1565,7 @@ export default function LocationDetail() {
       {/* Checklist Dialog */}
       <Dialog open={checklistDialog} onOpenChange={setChecklistDialog}>
         <DialogContent>
-          <DialogHeader><DialogTitle>Create Opportunity</DialogTitle><DialogDescription>Add a recommendation with optional notes and photos</DialogDescription></DialogHeader>
+          <DialogHeader><DialogTitle>Create Opportunity</DialogTitle><DialogDescription>Add a recommendation with optional notes</DialogDescription></DialogHeader>
           <div className="space-y-3 py-2">
             <div><Label>Recommendation <span className="text-destructive">*</span></Label><Input value={checklistForm.name} onChange={(e) => setChecklistForm(f => ({ ...f, name: e.target.value }))} placeholder="e.g. Replace pool pump" /></div>
             {checklistForm.items.map((item, idx) => (
@@ -1569,43 +1581,13 @@ export default function LocationDetail() {
                     placeholder={`Additional note ${idx + 1}`}
                     rows={2}
                   />
-                  {item.photo_path && (
-                    <div className="relative inline-block">
-                      <StorageImage storedPath={item.photo_path} className="h-20 w-20 object-cover rounded border" alt="" />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const items = [...checklistForm.items];
-                          items[idx] = { ...items[idx], photo_path: null };
-                          setChecklistForm(f => ({ ...f, items }));
-                        }}
-                        className="absolute -top-1 -right-1 bg-destructive text-destructive-foreground rounded-full p-0.5"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </div>
-                  )}
                 </div>
-                <button
-                  type="button"
-                  title="Attach photo"
-                  onClick={async () => {
-                    const path = await takePhoto();
-                    if (!path) return;
-                    const items = [...checklistForm.items];
-                    items[idx] = { ...items[idx], photo_path: path, requires_photo: true };
-                    setChecklistForm(f => ({ ...f, items }));
-                  }}
-                  className="p-2 rounded border hover:bg-accent"
-                >
-                  <Camera className="h-4 w-4 text-muted-foreground" />
-                </button>
                 {checklistForm.items.length > 1 && (
                   <button type="button" className="p-2" onClick={() => setChecklistForm(f => ({ ...f, items: f.items.filter((_, i) => i !== idx) }))}><X className="h-3.5 w-3.5 text-destructive" /></button>
                 )}
               </div>
             ))}
-            <Button size="sm" variant="outline" onClick={() => setChecklistForm(f => ({ ...f, items: [...f.items, { label: "", requires_photo: false, photo_path: null }] }))}>
+            <Button size="sm" variant="outline" onClick={() => setChecklistForm(f => ({ ...f, items: [...f.items, { label: "" }] }))}>
               <Plus className="h-3 w-3 mr-1" /> Add Note
             </Button>
           </div>

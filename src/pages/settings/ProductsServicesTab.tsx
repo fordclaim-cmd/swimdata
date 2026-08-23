@@ -38,7 +38,17 @@ import CustomerCombobox from "@/components/CustomerCombobox";
 import { useIsMobile } from "@/hooks/use-mobile";
 import BrandingTab from "@/pages/settings/BrandingTab";
 import ExpenseTrackingTab from "@/pages/settings/ExpenseTrackingTab";
+import { productPrice } from "@/hooks/use-products-services";
 
+/**
+ * Internal cost in dollars. The catalog stores `unit_cost_cents`; `unit_cost`
+ * is the legacy dollar-denominated column kept as the fallback for older rows.
+ */
+function productCost(p: { unit_cost_cents?: number | null; unit_cost?: number | null }): number {
+  const cost = Number(p?.unit_cost_cents ?? 0) / 100;
+  if (cost > 0) return cost;
+  return Number(p?.unit_cost ?? 0) || 0;
+}
 
 function ProductsServicesContent() {
   const { toast } = useToast();
@@ -56,16 +66,16 @@ function ProductsServicesContent() {
   const [formCost, setFormCost] = useState("");
   const [formPrice, setFormPrice] = useState("");
 
-  // Load/persist the "Show costs" toggle from company_settings.
+  // Load/persist the "Show costs" toggle from company_settings. The row is a
+  // per-tenant singleton keyed on company_id, so RLS alone selects the right one.
   useEffect(() => {
     supabase
       .from("company_settings")
       .select("show_costs")
-      .eq("id", 1)
       .maybeSingle()
       .then(({ data }) => {
-        if (data && typeof (data as any).show_costs === "boolean") {
-          setShowCosts((data as any).show_costs);
+        if (typeof data?.show_costs === "boolean") {
+          setShowCosts(data.show_costs);
         }
         setShowCostsLoaded(true);
       });
@@ -74,10 +84,10 @@ function ProductsServicesContent() {
   const handleShowCostsChange = async (val: boolean) => {
     setShowCosts(val);
     // Upsert so a missing singleton row can't silently no-op the toggle.
+    // company_id is defaulted to the caller's tenant, so it is also the conflict target.
     const { error } = await supabase
       .from("company_settings")
-      .upsert({ id: 1, show_costs: val, updated_at: new Date().toISOString() } as any)
-      .eq("id", 1);
+      .upsert({ show_costs: val, updated_at: new Date().toISOString() }, { onConflict: "company_id" });
     if (error) {
       toast({ title: "Error saving", description: error.message, variant: "destructive" });
       setShowCosts(!val);
@@ -89,7 +99,7 @@ function ProductsServicesContent() {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("products_services")
-        .select("id, name, description, type, unit_cost, unit_price")
+        .select("id, name, description, type, unit_cost, unit_cost_cents, unit_price_cents")
         .order("name");
       if (error) throw error;
       return data || [];
@@ -99,11 +109,21 @@ function ProductsServicesContent() {
 
   const saveMutation = useMutation({
     mutationFn: async (item: { id?: string; name: string; description: string; type: string; unit_cost: number; unit_price: number }) => {
+      // The catalog stores money in cents; `unit_cost` is the legacy dollar
+      // column other readers still fall back to, so keep it in step.
+      const row = {
+        name: item.name,
+        description: item.description,
+        type: item.type,
+        unit_cost: item.unit_cost,
+        unit_cost_cents: Math.round(item.unit_cost * 100),
+        unit_price_cents: Math.round(item.unit_price * 100),
+      };
       if (item.id) {
-        const { error } = await supabase.from("products_services").update({ name: item.name, description: item.description, type: item.type, unit_cost: item.unit_cost, unit_price: item.unit_price, updated_at: new Date().toISOString() }).eq("id", item.id);
+        const { error } = await supabase.from("products_services").update({ ...row, updated_at: new Date().toISOString() }).eq("id", item.id);
         if (error) throw error;
       } else {
-        const { error } = await supabase.from("products_services").insert({ name: item.name, description: item.description, type: item.type, unit_cost: item.unit_cost, unit_price: item.unit_price });
+        const { error } = await supabase.from("products_services").insert(row);
         if (error) throw error;
       }
     },
@@ -123,7 +143,7 @@ function ProductsServicesContent() {
   const resetForm = () => { setAddOpen(false); setEditItem(null); setFormName(""); setFormDesc(""); setFormType("service"); setFormCost(""); setFormPrice(""); };
 
   const openEdit = (item: any) => {
-    setEditItem(item); setFormName(item.name); setFormDesc(item.description || ""); setFormType(item.type); setFormCost(String(item.unit_cost || "")); setFormPrice(String(item.unit_price || item.unit_cost || "")); setAddOpen(true);
+    setEditItem(item); setFormName(item.name); setFormDesc(item.description || ""); setFormType(item.type); setFormCost(String(productCost(item) || "")); setFormPrice(String(productPrice(item) || "")); setAddOpen(true);
   };
 
   const handleSubmit = () => {
@@ -143,7 +163,7 @@ function ProductsServicesContent() {
   const paginated = filtered.slice((page - 1) * perPage, page * perPage);
 
   const handleExport = () => {
-    const csv = ["Name,Description,Type,Unit Cost,Unit Price", ...items.map((i: any) => `"${i.name}","${i.description || ""}","${i.type}","${i.unit_cost || 0}","${i.unit_price ?? i.unit_cost ?? 0}"`)].join("\n");
+    const csv = ["Name,Description,Type,Unit Cost,Unit Price", ...items.map((i: any) => `"${i.name}","${i.description || ""}","${i.type}","${productCost(i)}","${productPrice(i)}"`)].join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a"); a.href = url; a.download = "products_services.csv"; a.click();
@@ -201,12 +221,14 @@ function ProductsServicesContent() {
         const costStr = idx.cost >= 0 ? r[idx.cost].replace(/[$,]/g, "").trim() : "0";
         const priceStr = idx.price >= 0 ? r[idx.price].replace(/[$,]/g, "").trim() : "";
         const cost = parseFloat(costStr) || 0;
+        const price = priceStr === "" ? cost : parseFloat(priceStr) || 0;
         return {
           name: (r[idx.name] || "").trim(),
           description: idx.description >= 0 ? (r[idx.description] || "").trim() : "",
           type,
           unit_cost: cost,
-          unit_price: priceStr === "" ? cost : parseFloat(priceStr) || 0,
+          unit_cost_cents: Math.round(cost * 100),
+          unit_price_cents: Math.round(price * 100),
         };
       }).filter(r => r.name.length > 0);
 
@@ -355,8 +377,8 @@ function ProductsServicesContent() {
                     </button>
                   </div>
                   <div className="px-3 py-2.5 text-sm text-muted-foreground truncate">{item.description || "—"}</div>
-                  {showCosts && <div className="px-3 py-2.5 text-sm text-muted-foreground text-right">${Number(item.unit_cost || 0).toFixed(2)}</div>}
-                  <div className="px-3 py-2.5 text-sm text-foreground text-right">${Number(item.unit_price ?? item.unit_cost ?? 0).toFixed(2)}</div>
+                  {showCosts && <div className="px-3 py-2.5 text-sm text-muted-foreground text-right">${productCost(item).toFixed(2)}</div>}
+                  <div className="px-3 py-2.5 text-sm text-foreground text-right">${productPrice(item).toFixed(2)}</div>
                   <div className="px-3 py-2.5 text-sm text-muted-foreground w-24 text-right capitalize">{item.type}</div>
                 </div>
               ))

@@ -51,7 +51,7 @@ export async function uploadVoiceMemo(blob: Blob, opts: UploadVoiceMemoOpts) {
   }
 
   const { error: insErr } = await supabase.from("location_photos").insert({
-    location_id: opts.locationId ?? null,
+    property_id: opts.locationId ?? null,
     photo_url: `location-photos/${path}`,
     uploaded_by: opts.uploadedBy,
     caption: opts.caption ?? null,

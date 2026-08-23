@@ -10,13 +10,9 @@ import { Switch } from "@/components/ui/switch";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Card, CardContent } from "@/components/ui/card";
-import { Separator } from "@/components/ui/separator";
-import { REQUEST_TYPES } from "@/lib/request-types";
 
 const FIELD_TYPES = [
   { value: "text", label: "Text" },
@@ -57,40 +53,19 @@ type FieldDef = {
   id: string;
   entity_type: string;
   field_type: string;
-  applies_to_types: string[] | null;
-  internal_name: string;
+  key: string;
   display_name: string;
-  description: string | null;
-  is_required: boolean;
-  default_value: string | null;
   options: string[] | null;
-  validation_rules: Record<string, unknown> | null;
-  is_filterable: boolean;
-  is_sortable: boolean;
-  is_groupable: boolean;
-  is_summable: boolean;
-  is_chartable: boolean;
   sort_order: number;
   is_active: boolean;
-  created_at: string;
 };
 
 const emptyForm = {
   entity_type: "location" as string,
   field_type: "text" as string,
-  applies_to_types: [] as string[],
-  internal_name: "",
+  key: "",
   display_name: "",
-  description: "",
-  is_required: false,
-  default_value: "",
   options: [] as string[],
-  validation_rules: {} as Record<string, unknown>,
-  is_filterable: true,
-  is_sortable: true,
-  is_groupable: false,
-  is_summable: false,
-  is_chartable: false,
 };
 
 export default function AdminCustomFields() {
@@ -108,7 +83,7 @@ export default function AdminCustomFields() {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("custom_field_definitions")
-        .select("*")
+        .select("id, entity_type, field_type, key, display_name, options, sort_order, is_active")
         .order("sort_order", { ascending: true });
       if (error) throw error;
       return (data ?? []) as FieldDef[];
@@ -118,21 +93,11 @@ export default function AdminCustomFields() {
   const saveMutation = useMutation({
     mutationFn: async (payload: typeof form & { id?: string }) => {
       const row = {
-        entity_type: payload.entity_type as any,
-        applies_to_types: payload.entity_type === "request" && payload.applies_to_types.length ? payload.applies_to_types : null,
-        field_type: payload.field_type as "text" | "long_text" | "number" | "decimal" | "currency" | "date" | "datetime" | "boolean" | "single_select" | "multi_select" | "user",
-        internal_name: payload.internal_name,
+        entity_type: payload.entity_type,
+        field_type: payload.field_type,
+        key: payload.key,
         display_name: payload.display_name,
-        description: payload.description || null,
-        is_required: payload.is_required,
-        default_value: payload.default_value || null,
-        options: payload.options.length ? (payload.options as unknown as any) : null,
-        validation_rules: Object.keys(payload.validation_rules).length ? (payload.validation_rules as unknown as any) : null,
-        is_filterable: payload.is_filterable,
-        is_sortable: payload.is_sortable,
-        is_groupable: payload.is_groupable,
-        is_summable: payload.is_summable,
-        is_chartable: payload.is_chartable,
+        options: payload.options.length ? payload.options : null,
       };
       if (payload.id) {
         const { error } = await supabase.from("custom_field_definitions").update(row).eq("id", payload.id);
@@ -175,7 +140,7 @@ export default function AdminCustomFields() {
   const filtered = useMemo(() => {
     return fields
       .filter((f) => f.entity_type === entityTab)
-      .filter((f) => !search || f.display_name.toLowerCase().includes(search.toLowerCase()) || f.internal_name.toLowerCase().includes(search.toLowerCase()));
+      .filter((f) => !search || f.display_name.toLowerCase().includes(search.toLowerCase()) || f.key.toLowerCase().includes(search.toLowerCase()));
   }, [fields, entityTab, search]);
 
   const entityCounts = useMemo(() => {
@@ -196,19 +161,9 @@ export default function AdminCustomFields() {
     setForm({
       entity_type: f.entity_type,
       field_type: f.field_type,
-      applies_to_types: f.applies_to_types ?? [],
-      internal_name: f.internal_name,
+      key: f.key,
       display_name: f.display_name,
-      description: f.description || "",
-      is_required: f.is_required,
-      default_value: f.default_value || "",
-      options: (f.options as string[]) || [],
-      validation_rules: (f.validation_rules as Record<string, unknown>) || {},
-      is_filterable: f.is_filterable,
-      is_sortable: f.is_sortable,
-      is_groupable: f.is_groupable,
-      is_summable: f.is_summable,
-      is_chartable: f.is_chartable,
+      options: f.options ?? [],
     });
     setOptionInput("");
     setDialogOpen(true);
@@ -225,7 +180,7 @@ export default function AdminCustomFields() {
 
   function handleDisplayNameChange(val: string) {
     const updates: Partial<typeof form> = { display_name: val };
-    if (!editingId) updates.internal_name = autoInternalName(val);
+    if (!editingId) updates.key = autoInternalName(val);
     setForm((p) => ({ ...p, ...updates }));
   }
 
@@ -242,14 +197,13 @@ export default function AdminCustomFields() {
 
   function handleSave() {
     if (!form.display_name.trim()) { toast.error("Display name is required"); return; }
-    if (!form.internal_name.trim()) { toast.error("Internal name is required"); return; }
+    if (!form.key.trim()) { toast.error("Internal name is required"); return; }
     if ((form.field_type === "single_select" || form.field_type === "multi_select") && form.options.length === 0) {
       toast.error("Add at least one option for select fields"); return;
     }
     saveMutation.mutate(editingId ? { ...form, id: editingId } : form);
   }
 
-  const isNumericType = ["number", "decimal", "currency"].includes(form.field_type);
   const isSelectType = ["single_select", "multi_select"].includes(form.field_type);
 
   return (
@@ -312,19 +266,10 @@ export default function AdminCustomFields() {
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-medium text-foreground truncate">{f.display_name}</span>
-                          <code className="text-xs text-muted-foreground bg-muted px-1.5 py-0.5 rounded">{f.internal_name}</code>
+                          <code className="text-xs text-muted-foreground bg-muted px-1.5 py-0.5 rounded">{f.key}</code>
                           <Badge className={`text-xs ${FIELD_TYPE_COLORS[f.field_type] || ""}`} variant="secondary">
                             {FIELD_TYPES.find((t) => t.value === f.field_type)?.label}
                           </Badge>
-                          {f.is_required && <Badge variant="destructive" className="text-xs">Required</Badge>}
-                        </div>
-                        {f.description && <p className="text-xs text-muted-foreground mt-0.5 truncate">{f.description}</p>}
-                        <div className="flex gap-2 mt-1 flex-wrap">
-                          {f.is_filterable && <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">Filterable</span>}
-                          {f.is_sortable && <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">Sortable</span>}
-                          {f.is_groupable && <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">Groupable</span>}
-                          {f.is_summable && <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">Summable</span>}
-                          {f.is_chartable && <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground">Chartable</span>}
                         </div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
@@ -384,40 +329,10 @@ export default function AdminCustomFields() {
               <Input placeholder="e.g. Pool Volume" value={form.display_name} onChange={(e) => handleDisplayNameChange(e.target.value)} />
             </div>
 
-            {form.entity_type === "request" && (
-              <div className="space-y-1.5">
-                <Label>Applies to work order types</Label>
-                <div className="flex flex-wrap gap-1.5">
-                  {REQUEST_TYPES.map((t) => {
-                    const on = form.applies_to_types.includes(t);
-                    return (
-                      <Badge
-                        key={t}
-                        variant={on ? "default" : "outline"}
-                        className="cursor-pointer"
-                        onClick={() =>
-                          setForm((p) => ({
-                            ...p,
-                            applies_to_types: on ? p.applies_to_types.filter((x) => x !== t) : [...p.applies_to_types, t],
-                          }))
-                        }
-                      >
-                        {t}
-                      </Badge>
-                    );
-                  })}
-                </div>
-                <p className="text-xs text-muted-foreground">Leave empty to show on all work order types.</p>
-              </div>
-            )}
             <div className="space-y-1.5">
               <Label>Internal Name</Label>
-              <Input placeholder="pool_volume" value={form.internal_name} onChange={(e) => setForm((p) => ({ ...p, internal_name: e.target.value }))} disabled={!!editingId} className="font-mono text-sm" />
+              <Input placeholder="pool_volume" value={form.key} onChange={(e) => setForm((p) => ({ ...p, key: e.target.value }))} disabled={!!editingId} className="font-mono text-sm" />
               <p className="text-xs text-muted-foreground">Snake_case identifier. Cannot be changed after creation.</p>
-            </div>
-            <div className="space-y-1.5">
-              <Label>Description</Label>
-              <Textarea placeholder="Optional description..." value={form.description} onChange={(e) => setForm((p) => ({ ...p, description: e.target.value }))} rows={2} />
             </div>
 
             {/* Options for select types */}
@@ -446,66 +361,6 @@ export default function AdminCustomFields() {
               </div>
             )}
 
-            {/* Default + Required */}
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label>Default Value</Label>
-                <Input placeholder="Optional" value={form.default_value} onChange={(e) => setForm((p) => ({ ...p, default_value: e.target.value }))} />
-              </div>
-              <div className="flex items-end pb-1">
-                <div className="flex items-center gap-2">
-                  <Checkbox checked={form.is_required} onCheckedChange={(v) => setForm((p) => ({ ...p, is_required: !!v }))} id="req" />
-                  <Label htmlFor="req" className="text-sm font-normal">Required field</Label>
-                </div>
-              </div>
-            </div>
-
-            {/* Validation for numeric */}
-            {isNumericType && (
-              <div className="space-y-1.5">
-                <Label>Validation</Label>
-                <div className="grid grid-cols-2 gap-3">
-                  <Input
-                    type="number"
-                    placeholder="Min value"
-                    value={(form.validation_rules as any)?.min ?? ""}
-                    onChange={(e) => setForm((p) => ({ ...p, validation_rules: { ...p.validation_rules, min: e.target.value ? Number(e.target.value) : undefined } }))}
-                  />
-                  <Input
-                    type="number"
-                    placeholder="Max value"
-                    value={(form.validation_rules as any)?.max ?? ""}
-                    onChange={(e) => setForm((p) => ({ ...p, validation_rules: { ...p.validation_rules, max: e.target.value ? Number(e.target.value) : undefined } }))}
-                  />
-                </div>
-              </div>
-            )}
-
-            <Separator />
-
-            {/* Reporting */}
-            <div className="space-y-2">
-              <Label className="text-sm font-medium">Reporting Properties</Label>
-              <div className="grid grid-cols-2 gap-x-4 gap-y-2">
-                {[
-                  { key: "is_filterable", label: "Filterable" },
-                  { key: "is_sortable", label: "Sortable" },
-                  { key: "is_groupable", label: "Groupable" },
-                  { key: "is_summable", label: "Summable", numeric: true },
-                  { key: "is_chartable", label: "Use in Charts" },
-                ].map((prop) => (
-                  <div key={prop.key} className="flex items-center gap-2">
-                    <Checkbox
-                      checked={(form as any)[prop.key]}
-                      onCheckedChange={(v) => setForm((p) => ({ ...p, [prop.key]: !!v }))}
-                      id={prop.key}
-                      disabled={prop.numeric && !isNumericType}
-                    />
-                    <Label htmlFor={prop.key} className="text-sm font-normal">{prop.label}</Label>
-                  </div>
-                ))}
-              </div>
-            </div>
           </div>
           <DialogFooter className="mt-4">
             <Button variant="outline" onClick={closeDialog}>Cancel</Button>

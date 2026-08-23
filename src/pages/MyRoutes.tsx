@@ -60,7 +60,7 @@ interface VisitRow {
   id: string;
   scheduled_time: string | null;
   status: string;
-  location_id: string;
+  property_id: string;
   route_order?: number | null;
   locations: { name: string; address: string; city?: string | null; state?: string | null; zip?: string | null; customers: { name: string } | null } | null;
 }
@@ -143,7 +143,7 @@ export default function MyRoutes() {
       const raced = await raceTimeout(
         supabase
           .from("visits")
-          .select("id, scheduled_time, status, location_id, route_order, locations(name, address, city, state, zip, customers(name))")
+          .select("id, scheduled_time, status, property_id, route_order, locations(name, address, city, state, zip, customers(name))")
           .eq("agent_id", user!.id)
           .eq("scheduled_date", todayStr)
           .order("route_order", { ascending: true })
@@ -191,7 +191,7 @@ export default function MyRoutes() {
           .select("id, title, job_type, scheduled_time, status, route_order, customers(name, address, city, state, zip), locations(name, address, city, state, zip, customers(name))")
           .eq("assigned_agent_id", user!.id)
           .eq("scheduled_date", todayStr)
-          .in("status", ["pending", "scheduled", "in_progress", "completed"]),
+          .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]),
         supabase
           .from("requests")
           .select("id, title, description, request_type, scheduled_time, status, route_order, location_override, customers(name, address, city, state, zip), locations(name, address, city, state, zip, customers(name))")
@@ -211,7 +211,7 @@ export default function MyRoutes() {
         // Fall back to the customer's own address when no property is linked.
         address: j.locations?.address || j.customers?.address || "",
         badge: j.job_type || "Job",
-        status: j.status,
+        status: j.status === "complete" ? "completed" : j.status,
         route_order: j.route_order ?? 9999,
       }));
       const reqs: ExtraStop[] = ((reqRes.data as any[]) || []).map((r) => ({

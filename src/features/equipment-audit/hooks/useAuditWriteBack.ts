@@ -11,13 +11,15 @@ export interface WriteBackArgs {
   confirmed: ConfirmedValue[];
 }
 
-const SELECT_COLS = `id, equipment_type, status, ${WRITABLE_FIELDS.join(", ")}`;
+// `category` is what the normalized equipment table calls the old
+// `equipment_type` column.
+const SELECT_COLS = `id, category, status, ${WRITABLE_FIELDS.join(", ")}`;
 
 export async function loadActiveEquipment(locationId: string): Promise<EquipmentSnapshot[]> {
   const { data, error } = await supabase
     .from("equipment")
     .select(SELECT_COLS)
-    .eq("location_id", locationId)
+    .eq("property_id", locationId)
     .eq("status", "active")
     .order("created_at");
   if (error) throw error;
@@ -29,29 +31,11 @@ export async function loadActiveEquipment(locationId: string): Promise<Equipment
     }
     return {
       id: String(r.id),
-      component: String(r.equipment_type || "other").toLowerCase() as ComponentKind,
+      component: String(r.category || "other").toLowerCase() as ComponentKind,
       status: "active" as const,
       values,
     };
   });
-}
-
-async function logChanges(
-  equipmentItemId: string,
-  auditId: string,
-  changes: { fieldName: string; oldValue: string | null; newValue: string | null; sourcePhotoId: string | null }[],
-) {
-  if (!changes.length) return;
-  await supabase.from("equipment_field_history").insert(
-    changes.map((c) => ({
-      equipment_item_id: equipmentItemId,
-      field_name: c.fieldName,
-      old_value: c.oldValue,
-      new_value: c.newValue,
-      audit_id: auditId,
-      source_photo_id: c.sourcePhotoId,
-    })),
-  );
 }
 
 export function useAuditWriteBack() {
@@ -62,43 +46,38 @@ export function useAuditWriteBack() {
     try {
       const existing = await loadActiveEquipment(args.locationId);
       const plan = planWriteBack(existing, args.confirmed);
-      const now = new Date().toISOString();
 
+      // The equipment table has no superseded_at / superseded_by_audit_id /
+      // last_verified_at / last_verified_audit_id columns and there is no
+      // equipment_field_history relation, so an audit leaves no provenance
+      // trail beyond the status flip and the values themselves.
       for (const op of plan.ops) {
         if (op.kind === "supersede") {
           const { error } = await supabase
             .from("equipment")
-            .update({ status: "superseded", superseded_at: now, superseded_by_audit_id: args.auditId })
+            .update({ status: "superseded" })
             .eq("id", op.equipmentId);
           if (error) throw error;
         } else if (op.kind === "verify") {
           const { error } = await supabase
             .from("equipment")
-            .update({
-              ...op.patch,
-              last_verified_at: now,
-              last_verified_audit_id: args.auditId,
-            } as never)
+            .update({ ...op.patch } as never)
             .eq("id", op.equipmentId);
           if (error) throw error;
-          await logChanges(op.equipmentId, args.auditId, op.changes);
         } else {
-          const { data, error } = await supabase
+          const { error } = await supabase
             .from("equipment")
             .insert({
               ...op.values,
-              location_id: args.locationId,
-              water_body_id: args.waterBodyId ?? null,
-              equipment_type: op.component,
+              property_id: args.locationId,
+              body_of_water_id: args.waterBodyId ?? null,
+              category: op.component,
               name: op.values.name ?? op.component,
               status: "active",
-              last_verified_at: now,
-              last_verified_audit_id: args.auditId,
             } as never)
             .select("id")
             .single();
           if (error) throw error;
-          await logChanges(String((data as { id: string }).id), args.auditId, op.changes);
         }
       }
       return plan;

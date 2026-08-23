@@ -171,7 +171,7 @@ async function geocodeAddressInBrowser(address: string, apiKey: string): Promise
 interface VisitWithLocation {
   id: string;
   agent_id: string;
-  location_id: string;
+  property_id: string;
   route_assignment_id?: string | null;
   scheduled_date: string;
   scheduled_time: string | null;
@@ -201,7 +201,7 @@ interface TechProfile {
   agent_type: string;
 }
 
-const ROUTE_VISIT_SELECT = "id,agent_id,location_id,route_assignment_id,scheduled_date,scheduled_time,status,visit_type,notes,skip_reason,missed_reason,route_order,started_at,completed_at,no_photo_confirmed,created_at,created_by,locations(id,name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))";
+const ROUTE_VISIT_SELECT = "id,agent_id,property_id,route_assignment_id,scheduled_date,scheduled_time,status,visit_type,notes,skip_reason,missed_reason,route_order,started_at,completed_at,no_photo_confirmed,created_at,created_by,locations(id,name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))";
 // Route Map View - isolated component to avoid Google Maps Loader conflicts
 function RouteMapView({ apiKey, visits, mapCenter, selectedMapPin, setSelectedMapPin }: {
   apiKey: string;
@@ -568,8 +568,12 @@ export default function RouteDashboard() {
   const techSelectedByUserRef = useRef(false);
   const [expandedTechIds, setExpandedTechIds] = useState<Set<string>>(new Set());
   const [visits, setVisits] = useState<VisitWithLocation[]>([]);
+  // BulkMoveStopsDialog / StopDetailsDrawer still declare their prop as
+  // `location_id`. Until those components are migrated to `property_id` they
+  // are fed both names — the row itself only ever carries `property_id`.
+  const withLegacyStopKey = (v: VisitWithLocation) => ({ ...v, location_id: v.property_id });
   const selectedStops = useMemo(
-    () => visits.filter((v) => selectedStopIds.has(v.id)),
+    () => visits.filter((v) => selectedStopIds.has(v.id)).map(withLegacyStopKey),
     [visits, selectedStopIds]
   );
   const [allDayVisits, setAllDayVisits] = useState<VisitWithLocation[]>([]);
@@ -647,10 +651,10 @@ export default function RouteDashboard() {
     return (jobsData || []).map((j: any) => ({
       id: `job-${j.id}`,
       agent_id: j.assigned_agent_id || "",
-      location_id: j.location_id || "",
+      property_id: j.property_id || "",
       scheduled_date: j.scheduled_date,
       scheduled_time: j.scheduled_time,
-      status: j.status === "pending" ? "scheduled" : j.status,
+      status: j.status === "unscheduled" ? "scheduled" : j.status === "complete" ? "completed" : j.status,
       visit_type: j.job_type,
       route_order: j.route_order ?? 9999,
       notes: j.notes,
@@ -683,7 +687,7 @@ export default function RouteDashboard() {
       const resolvedLocation =
         (ov && ov.address
           ? {
-              id: r.location_id || null,
+              id: r.property_id || null,
               name: ov.name || cust?.name || null,
               address: ov.address,
               city: ov.city || null,
@@ -711,7 +715,7 @@ export default function RouteDashboard() {
       return {
       id: `request-${r.id}`,
       agent_id: r.assigned_to || "",
-      location_id: r.location_id || "",
+      property_id: r.property_id || "",
       scheduled_date: r.scheduled_date,
       scheduled_time: r.scheduled_time,
       status:
@@ -777,11 +781,11 @@ export default function RouteDashboard() {
       .from("jobs")
       .select("*, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
       .eq("scheduled_date", dateStr)
-      .in("status", ["pending", "scheduled", "in_progress", "completed"]);
+      .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]);
 
     const requestsQuery = supabase
       .from("requests")
-      .select("id, title, request_type, status, scheduled_date, scheduled_time, route_order, location_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
+      .select("id, title, request_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
       .eq("scheduled_date", dateStr)
       .not("status", "eq", "archived")
       .not("assigned_to", "is", null);
@@ -860,7 +864,7 @@ export default function RouteDashboard() {
             locationName: it.customers?.name || it.locations?.customers?.name || it.locations?.name || it.title || "Unknown",
               address: it.locations?.address || "",
               status: it.status,
-              locationId: it.location_id || "",
+              locationId: it.property_id || "",
               routeOrder: it.route_order ?? (isJob ? 9999 : isRequest ? 9998 : 999),
               startedAt: it.started_at ?? null,
               completedAt: it.completed_at ?? null,
@@ -922,7 +926,7 @@ export default function RouteDashboard() {
         paginateAll((from, to) =>
           supabase
             .from("visits")
-            .select("location_id")
+            .select("property_id")
             .gte("scheduled_date", weekKey)
             .lte("scheduled_date", weekEndStr)
             .neq("status", "cancelled")
@@ -933,7 +937,7 @@ export default function RouteDashboard() {
         return [null, null] as any;
       });
       if (cancelled || !allLocs) return;
-      const scheduledLocIds = new Set((weekVisits || []).map((v: any) => v.location_id));
+      const scheduledLocIds = new Set((weekVisits || []).map((v: any) => v.property_id));
       setUnscheduledLocations(allLocs.filter((l) => !scheduledLocIds.has(l.id)));
     }
     loadUnscheduled();
@@ -1078,7 +1082,7 @@ export default function RouteDashboard() {
       const { data: assignment, error: assignmentError } = await supabase
         .from("route_assignments")
         .insert({
-          location_id: loc.id,
+          property_id: loc.id,
           agent_id: assignTechId,
           day_of_week: dayOfWeek,
           visit_frequency: frequency,
@@ -1102,7 +1106,7 @@ export default function RouteDashboard() {
       for (let w = 0; w < 52; w++) {
         const d = addDays(selectedDate, w * intervalDays);
         inserts.push({
-          location_id: loc.id,
+          property_id: loc.id,
           agent_id: assignTechId,
           route_assignment_id: assignment?.id ?? null,
           scheduled_date: format(d, "yyyy-MM-dd"),
@@ -1124,7 +1128,7 @@ export default function RouteDashboard() {
       }
     } else {
       const { error } = await supabase.from("visits").insert({
-        location_id: loc.id,
+        property_id: loc.id,
         agent_id: assignTechId,
         scheduled_date: dateStr,
         visit_type: loc.visit_frequency || "weekly_maintenance",
@@ -1190,7 +1194,7 @@ export default function RouteDashboard() {
           v.locations.lat = geo.lat;
           v.locations.lng = geo.lng;
           dbUpdates.push(
-            supabase.from("locations").update({ lat: geo.lat, lng: geo.lng }).eq("id", v.location_id)
+            supabase.from("properties").update({ latitude: geo.lat, longitude: geo.lng }).eq("id", v.property_id)
           );
         } else {
           failed++;
@@ -1401,8 +1405,8 @@ export default function RouteDashboard() {
           }
           if (loc.id) {
             await supabase
-              .from("locations")
-              .update({ lat: result.lat, lng: result.lng })
+              .from("properties")
+              .update({ latitude: result.lat, longitude: result.lng })
               .eq("id", loc.id);
           } else if (String(v.id).startsWith("request-")) {
             // Work order without a linked property: persist coords on the override
@@ -2079,7 +2083,7 @@ export default function RouteDashboard() {
       />
 
       <StopDetailsDrawer
-        visit={drawerStop as any}
+        visit={drawerStop ? (withLegacyStopKey(drawerStop) as any) : null}
         open={Boolean(drawerStop)}
         onOpenChange={(o) => { if (!o) setDrawerStop(null); }}
         techName={techs.find((t) => t.user_id === drawerStop?.agent_id)?.full_name || null}

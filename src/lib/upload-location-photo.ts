@@ -24,7 +24,6 @@ export type UploadLocationPhotoOpts = {
   caption?: string | null;
   visitId?: string | null;
   jobId?: string | null;
-  requestId?: string | null;
   /** Optional body of water (extra pool/spa) this photo belongs to. */
   waterBodyId?: string | null;
   /** If provided, reuse a pre-captured geotag (e.g. one geo capture for a batch). */
@@ -96,7 +95,7 @@ function isTransportError(error: unknown): boolean {
 
 /**
  * Single source of truth for uploading a photo to the `location-photos` bucket
- * and recording it in `location_photos`. Always compresses (CompanyCam-style)
+ * and recording it in `visit_photos`. Always compresses (CompanyCam-style)
  * and always writes lat/lng/taken_at metadata so Google can ingest the EXIF
  * data when we feed photos into Google Business Profile / Maps.
  */
@@ -207,26 +206,28 @@ export async function uploadLocationPhoto(
   }
 
   const storedPath = `location-photos/${path}`;
+  // Written straight to visit_photos, not through the location_photos compat
+  // view: the view does not expose body_of_water_id (so the pool/spa a photo
+  // belongs to would be dropped), and ON CONFLICT — which the photoId upsert
+  // depends on for clean retries — needs the real table's primary key.
   const insertRes = await withTimeout<{ data: { id: string } | null; error: any }>(
     Promise.resolve(
       supabase
-        .from("location_photos")
+        .from("visit_photos")
         .upsert({
       id: photoId,
-      location_id: opts.locationId as string,
-      photo_url: storedPath,
-      uploaded_by: opts.uploadedBy,
-      category: opts.category ?? null,
+      property_id: opts.locationId as string,
+      storage_path: storedPath,
+      taken_by: opts.uploadedBy,
+      phase: opts.category ?? null,
       caption: opts.caption ?? null,
       visit_id: opts.visitId ?? null,
       job_id: opts.jobId ?? null,
-      request_id: opts.requestId ?? null,
-      water_body_id: opts.waterBodyId ?? null,
+      body_of_water_id: opts.waterBodyId ?? null,
       lat: geo?.lat ?? null,
       lng: geo?.lng ?? null,
       taken_at: takenAt,
       media_type: isVideo ? "video" : "photo",
-      content_hash: contentHash,
       derivatives_ready: derivativesReady,
         }, { onConflict: "id" })
         .select("id")
@@ -259,7 +260,7 @@ export async function uploadLocationPhoto(
     // committed row pointing at missing bytes. Keep the object (the retry path
     // upserts the same photoId, so nothing duplicates) and throw a
     // network-classified error so the outbox retries cleanly.
-    console.error("location_photos insert failed:", insErr);
+    console.error("visit_photos insert failed:", insErr);
     const ambiguousTimeout = isTransportError(insErr);
     if (!ambiguousTimeout) {
       try { await supabase.storage.from("location-photos").remove([path]); } catch { /* best effort */ }

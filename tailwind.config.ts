@@ -32,7 +32,13 @@ export default {
                 hairline: "#E5EAF2", // border
                 check: "#16A34A",    // green success ticks
               },
-              border: "hsl(var(--border))",
+              // Sunshine accent, exposed through the CSS-variable contract so the
+        // app can use it the same way marketing uses `sofi-yellow`.
+        "brand-accent": {
+          DEFAULT: "hsl(var(--brand-accent))",
+          foreground: "hsl(var(--brand-accent-foreground))",
+        },
+        border: "hsl(var(--border))",
         input: "hsl(var(--input))",
         ring: "hsl(var(--ring))",
         background: "hsl(var(--background))",

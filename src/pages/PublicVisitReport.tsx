@@ -112,7 +112,6 @@ export default function PublicVisitReport() {
             caption: p.caption ?? null,
             category: null,
             created_at: p.created_at ?? p.taken_at ?? new Date().toISOString(),
-            location_id: "",
             uploaded_by: null,
             media_type: p.media_type === "video" ? "video" : "photo",
             taken_at: p.taken_at ?? null,

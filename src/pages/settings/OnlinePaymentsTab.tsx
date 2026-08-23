@@ -56,7 +56,7 @@ Thank you!`;
   const { data: settings } = useQuery({
     queryKey: ["company-settings-email-tpl"],
     queryFn: async () => {
-      const { data } = await supabase.from("company_settings").select("subscription_email_template").limit(1).single();
+      const { data } = await supabase.from("company_settings").select("subscription_email_template").maybeSingle();
       return data;
     },
     staleTime: 1000 * 60 * 30,
@@ -68,14 +68,17 @@ Thank you!`;
 
   useEffect(() => {
     if (settings) {
-      setTemplate((settings as any).subscription_email_template || DEFAULT_TEMPLATE);
+      setTemplate(settings.subscription_email_template || DEFAULT_TEMPLATE);
     }
   }, [settings]);
 
   const handleSave = async () => {
     setSaving(true);
     try {
-      const { error } = await supabase.from("company_settings").update({ subscription_email_template: template } as any).eq("id", 1);
+      // Per-tenant singleton keyed on company_id, which defaults to the caller's tenant.
+      const { error } = await supabase
+        .from("company_settings")
+        .upsert({ subscription_email_template: template }, { onConflict: "company_id" });
       if (error) throw error;
       queryClient.invalidateQueries({ queryKey: ["company-settings-email-tpl"] });
       toast({ title: "Saved", description: "Subscription email template updated." });
@@ -162,7 +165,7 @@ function OnlinePaymentsContent() {
       const { data: invs, error: invErr } = await supabase
         .from("invoices")
         .select("amount_due, amount_paid")
-        .in("status", ["sent", "open", "partial"]);
+        .in("status", ["sent", "partial"]);
       if (invErr) throw invErr;
       const receivablesCents = (invs || []).reduce((s, i: any) => s + Math.max(0, (i.amount_due || 0) - (i.amount_paid || 0)), 0);
 
@@ -211,7 +214,6 @@ function OnlinePaymentsContent() {
       const { data, error } = await supabase
         .from("company_settings")
         .select("default_payment_option, accept_online_invoice_payments, accept_online_quote_deposits, allow_deposits, default_deposit_type, default_deposit_value, payment_notification_email, send_payment_receipts")
-        .eq("id", 1)
         .maybeSingle();
       // On load failure keep Save disabled: a failed read followed by save
       // would overwrite the real payment settings with the defaults below.
@@ -238,7 +240,6 @@ function OnlinePaymentsContent() {
     const { error } = await supabase
       .from("company_settings")
       .upsert({
-        id: 1,
         default_payment_option: defaultPaymentOption,
         accept_online_invoice_payments: acceptInvoicePayments,
         accept_online_quote_deposits: acceptQuotePayments,
@@ -247,8 +248,7 @@ function OnlinePaymentsContent() {
         default_deposit_value: defaultDepositValue,
         payment_notification_email: paymentNotificationEmail.trim(),
         send_payment_receipts: sendReceipts,
-      } as any)
-      .eq("id", 1);
+      }, { onConflict: "company_id" });
     setSavingSettings(false);
     if (error) toast({ title: "Save failed", description: error.message, variant: "destructive" });
     else {

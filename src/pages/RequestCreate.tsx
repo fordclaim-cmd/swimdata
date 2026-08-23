@@ -279,15 +279,18 @@ export default function RequestCreate() {
       return;
     }
     setSavingAddress(true);
-    const payload = {
-      address: addrForm.address.trim(),
-      city: addrForm.city.trim() || null,
-      state: addrForm.state.trim().toUpperCase() || null,
-      zip: addrForm.zip.trim() || null,
-    };
+    const address = addrForm.address.trim();
+    const city = addrForm.city.trim() || null;
+    const state = addrForm.state.trim().toUpperCase() || null;
+    const zip = addrForm.zip.trim() || null;
+    // Properties store the street on `line1` and the postcode on `postal_code`;
+    // the flat address/zip pair only exists on the customer record.
     const { error } = selectedLocation
-      ? await supabase.from("locations").update(payload).eq("id", selectedLocation.id)
-      : await supabase.from("customers").update(payload as any).eq("id", customerId);
+      ? await supabase
+          .from("properties")
+          .update({ line1: address, city, state, postal_code: zip })
+          .eq("id", selectedLocation.id)
+      : await supabase.from("customers").update({ address, city, state, zip }).eq("id", customerId);
     setSavingAddress(false);
     if (error) {
       toast.error("Could not save address", { description: error.message });
@@ -316,16 +319,15 @@ export default function RequestCreate() {
     }
     setSavingProp(true);
     const { data, error } = await supabase
-      .from("locations")
+      .from("properties")
       .insert({
         customer_id: propForm.customerId,
-        name: propForm.name.trim() || propForm.address.trim(),
-        address: propForm.address.trim(),
+        nickname: propForm.name.trim() || propForm.address.trim(),
+        line1: propForm.address.trim(),
         city: propForm.city.trim() || null,
         state: propForm.state.trim().toUpperCase() || null,
-        zip: propForm.zip.trim() || null,
-        monthly_service_client: false,
-      } as any)
+        postal_code: propForm.zip.trim() || null,
+      })
       .select("id, customer_id")
       .single();
     setSavingProp(false);

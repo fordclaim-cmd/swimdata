@@ -224,12 +224,12 @@ export async function completeVisit(visitId: string, photoFile: File | null, not
   return data;
 }
 
-// Fetch visit history for a location
-export async function fetchLocationVisits(locationId: string) {
+// Fetch visit history for a property
+export async function fetchLocationVisits(propertyId: string) {
   const { data, error } = await supabase
     .from("visits")
     .select("*")
-    .eq("location_id", locationId)
+    .eq("property_id", propertyId)
     .order("scheduled_date", { ascending: false })
     .limit(20);
 
