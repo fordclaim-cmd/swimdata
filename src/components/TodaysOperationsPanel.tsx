@@ -104,14 +104,17 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
           )
           .eq("scheduled_date", dateStr)
           .not("status", "eq", "cancelled"),
-        // request_status has no 'cancelled' value — archived is the closed state.
+        // request_status is (new, PENDING, SUCCESS, triaged, scheduled, ERROR,
+        // converted, closed, cancelled) — it has no 'archived'. Filtering on a
+        // value outside the enum fails the cast and 400s the WHOLE query, so
+        // this panel showed no requests at all rather than hiding dead ones.
         supabase
           .from("requests")
           .select(
             "id, assigned_to, status, scheduled_time, route_order, title, created_at, created_by, updated_at, location_override, customers(name, address), locations(name, address)"
           )
           .eq("scheduled_date", dateStr)
-          .not("status", "eq", "archived"),
+          .not("status", "in", "(closed,cancelled)"),
       ]);
       if (cancelled) return;
       setTechs((tRes.data || []) as Tech[]);

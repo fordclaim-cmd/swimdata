@@ -176,7 +176,7 @@ export default function TechRouteDetail() {
           .select("id, title, description, request_type, status, updated_at, scheduled_date, scheduled_time, route_order, property_id, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
           .eq("assigned_to", techId)
           .eq("scheduled_date", date)
-          .not("status", "eq", "archived"),
+          .not("status", "in", "(closed,cancelled)"),
       ]);
       const raced = await Promise.race([fetchAll, timeout]);
       if (requestId !== requestSeq.current) return;

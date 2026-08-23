@@ -92,6 +92,7 @@ const Quotes = lazy(() => import("./pages/Quotes"));
 const QuoteCreate = lazy(() => import("./pages/QuoteCreate"));
 const QuoteDetail = lazy(() => import("./pages/QuoteDetail"));
 const CollectDeposit = lazy(() => import("./pages/CollectDeposit"));
+const CollectPayment = lazy(() => import("./pages/CollectPayment"));
 const Requests = lazy(() => import("./pages/Requests"));
 const RequestCreate = lazy(() => import("./pages/RequestCreate"));
 const RequestDetail = lazy(() => import("./pages/RequestDetail"));
@@ -464,6 +465,7 @@ function AppRoutes() {
         <Route path="/invoices" element={<ProtectedRoute><AppLayout><Invoices /></AppLayout></ProtectedRoute>} />
         <Route path="/invoices/new" element={<ProtectedRoute><AppLayout><InvoiceCreate /></AppLayout></ProtectedRoute>} />
         <Route path="/invoices/:id" element={<ProtectedRoute><AppLayout><InvoiceDetail /></AppLayout></ProtectedRoute>} />
+        <Route path="/invoices/:id/collect-payment" element={<ProtectedRoute><AppLayout><CollectPayment /></AppLayout></ProtectedRoute>} />
         <Route path="/payments" element={<ProtectedRoute><AppLayout><Payments /></AppLayout></ProtectedRoute>} />
         <Route path="/payments/payout/:id" element={<ProtectedRoute><AppLayout><PayoutDetail /></AppLayout></ProtectedRoute>} />
         <Route path="/payments/transaction/:id" element={<ProtectedRoute><AppLayout><PaymentDetail /></AppLayout></ProtectedRoute>} />

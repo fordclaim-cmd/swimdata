@@ -197,7 +197,7 @@ export default function MyRoutes() {
           .select("id, title, description, request_type, scheduled_time, status, route_order, location_override, customers(name, address, city, state, zip), locations(name, address, city, state, zip, customers(name))")
           .eq("assigned_to", user!.id)
           .eq("scheduled_date", todayStr)
-          .not("status", "eq", "archived"),
+          .not("status", "in", "(closed,cancelled)"),
       ]));
       if ((raced as any).__timeout) return cached?.data ?? [];
       const [jobsRes, reqRes] = raced as any;

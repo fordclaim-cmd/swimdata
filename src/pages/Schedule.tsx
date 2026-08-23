@@ -182,7 +182,7 @@ export default function Schedule() {
       .gte("scheduled_date", startStr)
       .lte("scheduled_date", endStr)
       .not("assigned_to", "is", null)
-      .not("status", "eq", "archived");
+      .not("status", "in", "(closed,cancelled)");
 
     if (!isAdmin) requestQuery.eq("assigned_to", user!.id);
 
@@ -277,7 +277,7 @@ export default function Schedule() {
           .from("requests")
           .select("id, request_type, property_id, customer_id, scheduled_date, locations(name, address, city, zip:zip, customers(name))")
           .is("assigned_to", null)
-          .not("status", "eq", "archived")
+          .not("status", "in", "(closed,cancelled)")
           .order("created_at"),
       ]);
 

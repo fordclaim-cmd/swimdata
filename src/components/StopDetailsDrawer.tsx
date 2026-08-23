@@ -113,7 +113,11 @@ export default function StopDetailsDrawer({
           locationId: visit.location_id,
           uploadedBy: user?.id || null,
           companyId,
-          category: "general",
+          // `visit_photos_phase_check` allows only
+          // (before, after, issue, equipment, other). "general" failed the
+          // CHECK, so every service photo taken from this screen was
+          // uploaded to storage and then lost when the row insert threw.
+          category: "other",
           visitId: visit.id,
         }, geoPromise);
         if (r.queued) queued++;

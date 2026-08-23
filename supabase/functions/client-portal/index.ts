@@ -65,13 +65,29 @@ Deno.serve(async (req) => {
           .single(),
         supabase
           .from("company_settings")
-          .select("company_name, phone, email, website, street1, street2, city, state, zip")
+          .select("company_name, phone, email, website, street1, street2, city, state, zip, logo_path")
           .limit(1)
           .maybeSingle(),
       ]);
+
+      // The portal is unauthenticated, so the browser cannot sign a storage URL
+      // itself — the logo has to be signed here, with the service role, or the
+      // client sees an unbranded page while their logo sits in the bucket.
+      let logoUrl: string | null = null;
+      if (company?.logo_path) {
+        const stored: string = company.logo_path;
+        const slash = stored.indexOf("/");
+        if (slash > 0) {
+          const { data: signed } = await supabase.storage
+            .from(stored.slice(0, slash))
+            .createSignedUrl(stored.slice(slash + 1), 3600);
+          logoUrl = signed?.signedUrl ?? null;
+        }
+      }
+
       return json({
         customer,
-        company,
+        company: company ? { ...company, logo_url: logoUrl } : company,
         stripe_publishable_key: Deno.env.get("STRIPE_PUBLISHABLE_KEY") || null,
       });
     }
@@ -98,13 +114,15 @@ Deno.serve(async (req) => {
         .maybeSingle();
       if (!invoice) return json({ error: "Invoice not found" }, 404);
 
-      // Get optional location info if linked
+      // Get optional location info if linked. The column is `property_id` —
+      // `location_id` does not exist on invoices, so the old lookup was always
+      // skipped and the property address never reached the portal.
       let location: any = null;
-      if (invoice.location_id) {
+      if (invoice.property_id) {
         const { data: loc } = await supabase
           .from("locations")
           .select("name, address, city, state, zip")
-          .eq("id", invoice.location_id)
+          .eq("id", invoice.property_id)
           .maybeSingle();
         location = loc;
       }
@@ -192,22 +210,57 @@ Deno.serve(async (req) => {
       if (!invoiceId) return json({ error: "Unknown payment" }, 400);
       const { data: invoice } = await supabase
         .from("invoices")
-        .select("id, customer_id, amount_due")
+        .select("id, company_id, customer_id, amount_due, amount_paid")
         .eq("id", invoiceId)
         .eq("customer_id", customerId)
         .maybeSingle();
       if (!invoice) return json({ error: "Invoice not found" }, 404);
       if (intent.status === "succeeded") {
-        // Credit only the base (invoice) amount; surcharge is processor fee retained by the business.
+        // This action is re-entrant — a refresh or a double submit calls it
+        // again with the same intent. The ledger row is the guard: if this
+        // intent is already booked, do nothing rather than credit it twice.
+        const { data: already } = await supabase
+          .from("payments")
+          .select("id")
+          .eq("stripe_payment_intent_id", intent.id)
+          .maybeSingle();
+        if (already) return json({ status: intent.status, already_recorded: true });
+
+        // Credit only the base (invoice) amount; the surcharge is a processor
+        // fee, not invoice credit.
         const baseAmount = Number(intent.metadata?.base_amount_cents) || invoice.amount_due;
+        // ADD to what was already paid. This used to overwrite `amount_paid`,
+        // which silently erased any earlier partial payment: a $680 invoice
+        // part-paid $200 in the office, then paid off here, ended up recorded
+        // as $480 paid and marked "paid" — $200 gone from the books.
+        const newPaid = (invoice.amount_paid || 0) + baseAmount;
+        const fullyPaid = newPaid >= (invoice.amount_due || 0);
+
         await supabase
           .from("invoices")
           .update({
-            status: "paid",
-            amount_paid: baseAmount,
-            paid_at: new Date().toISOString(),
+            status: fullyPaid ? "paid" : "partial",
+            amount_paid: newPaid,
+            paid_at: fullyPaid ? new Date().toISOString() : null,
+            stripe_payment_intent_id: intent.id,
           })
           .eq("id", invoice.id);
+
+        // Portal payments belong in the same ledger the office screens read,
+        // otherwise they never show up under Payments.
+        const { error: payErr } = await supabase.from("payments").insert({
+          company_id: invoice.company_id,
+          invoice_id: invoice.id,
+          customer_id: invoice.customer_id,
+          amount_cents: intent.amount_received || baseAmount,
+          net_cents: baseAmount,
+          fee_cents: Number(intent.metadata?.surcharge_cents) || 0,
+          method: intent.payment_method_types?.includes("us_bank_account") ? "ach" : "card",
+          status: "succeeded",
+          notes: "Paid by client in the customer portal",
+          stripe_payment_intent_id: intent.id,
+        });
+        if (payErr) console.error("[client-portal] payment row insert failed", payErr);
       }
       return json({ status: intent.status });
     }
@@ -374,14 +427,21 @@ Deno.serve(async (req) => {
         .eq("customer_id", customerId);
       const locIds = (locs || []).map((l: any) => l.id);
       if (!locIds.length) return json({ appointments: [] });
-      const { data: visits } = await supabase
+      // visits keys its location as `property_id`; the old `location_id` filter
+      // matched no column, so the Appointments tab came back empty for everyone.
+      const { data: visits, error: visitsErr } = await supabase
         .from("visits")
-        .select("id, scheduled_date, scheduled_time, status, notes, location_id, visit_type")
-        .in("location_id", locIds)
+        .select("id, scheduled_date, scheduled_time, status, notes, property_id, visit_type")
+        .in("property_id", locIds)
         .order("scheduled_date", { ascending: false })
         .limit(100);
+      if (visitsErr) return json({ error: visitsErr.message }, 500);
       const byLoc = new Map((locs || []).map((l: any) => [l.id, l]));
-      const enriched = (visits || []).map((v: any) => ({ ...v, location: byLoc.get(v.location_id) || null }));
+      const enriched = (visits || []).map((v: any) => ({
+        ...v,
+        location_id: v.property_id,
+        location: byLoc.get(v.property_id) || null,
+      }));
       return json({ appointments: enriched });
     }
 

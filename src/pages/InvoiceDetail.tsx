@@ -1,11 +1,11 @@
 import { RecordProvenance } from "@/components/RecordProvenance";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { MobileLineItem } from "@/components/MobileLineItem";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useKeyboardVisible } from "@/hooks/useKeyboardVisible";
 import { cn } from "@/lib/utils";
 import { logActivity } from "@/lib/activity-log";
-import { useParams, useNavigate, Navigate } from "react-router-dom";
+import { useParams, useNavigate, Navigate, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -37,6 +37,11 @@ const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: 
   draft: { label: "Draft", dotColor: "bg-muted-foreground", bgColor: "bg-muted" },
   sent: { label: "Awaiting Payment", dotColor: "bg-warning", bgColor: "bg-warning-surface" },
   open: { label: "Awaiting Payment", dotColor: "bg-warning", bgColor: "bg-warning-surface" },
+  // `partial` is a real invoice_status, written whenever a payment covers only
+  // part of the balance. Without an entry here it fell through to the `draft`
+  // fallback, so a part-paid invoice displayed as "Draft".
+  partial: { label: "Partially Paid", dotColor: "bg-warning", bgColor: "bg-warning-surface" },
+  bad_debt: { label: "Bad Debt", dotColor: "bg-destructive", bgColor: "bg-critical-surface text-critical-on-surface" },
   paid: { label: "Paid", dotColor: "bg-success", bgColor: "bg-success-surface text-success-on-surface" },
   void: { label: "Void", dotColor: "bg-destructive", bgColor: "bg-critical-surface text-critical-on-surface" },
   uncollectible: { label: "Uncollectible", dotColor: "bg-destructive", bgColor: "bg-critical-surface text-critical-on-surface" },
@@ -59,6 +64,22 @@ export default function InvoiceDetail() {
   const [clientPreviewOpen, setClientPreviewOpen] = useState(false);
   // Void is destructive — confirm first.
   const [confirmVoidOpen, setConfirmVoidOpen] = useState(false);
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  // Stripe Checkout sends the user back here after Collect Payment. The invoice
+  // is credited by the webhook, which can land a beat later than the redirect,
+  // so refetch rather than trusting whatever the cache already holds.
+  useEffect(() => {
+    if (searchParams.get("payment") !== "success") return;
+    toast({
+      title: "Payment received",
+      description: "The invoice will update as soon as Stripe confirms the charge.",
+    });
+    queryClient.invalidateQueries({ queryKey: ["invoice", id] });
+    queryClient.invalidateQueries({ queryKey: ["invoices"] });
+    searchParams.delete("payment");
+    setSearchParams(searchParams, { replace: true });
+  }, [searchParams, setSearchParams, queryClient, id, toast]);
 
   const { data: invoice, isLoading } = useQuery({
     queryKey: ["invoice", id],
@@ -248,7 +269,9 @@ export default function InvoiceDetail() {
   const status = invoice.status || "draft";
   const statusConfig = STATUS_CONFIG[status] || STATUS_CONFIG.draft;
   const isDraft = status === "draft";
-  const isSentOrOpen = ["sent", "open"].includes(status);
+  // A part-paid invoice is still an open, actionable invoice — it can be
+  // voided, re-sent and previewed like any other unpaid one.
+  const isSentOrOpen = ["sent", "open", "partial"].includes(status);
   const customerAddress = location
     ? `${location.address}${location.city ? `, ${location.city}` : ""}${location.state ? `, ${location.state}` : ""} ${location.zip || ""}`
     : null;
@@ -278,13 +301,20 @@ export default function InvoiceDetail() {
           </div>
 
           <div className="flex items-center gap-2">
+            {/* Collect payment — the primary action while money is still owed */}
+            {balance > 0 && status !== "paid" && status !== "void" && (
+              <Button onClick={() => navigate(`/invoices/${id}/collect-payment`)} className="gap-1.5">
+                <CreditCard className="h-4 w-4" />
+                Collect Payment
+              </Button>
+            )}
             {/* Auto-charge button if customer has autopay and invoice is unpaid */}
             {autopayMethod && status !== "paid" && status !== "void" && (
               <Button
                 onClick={handleAutoCharge}
                 disabled={autoChargeLoading}
-                className="gap-1.5"
-                variant="default"
+                className="gap-1.5 bg-card"
+                variant="outline"
               >
                 {autoChargeLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <CreditCard className="h-4 w-4" />}
                 Charge {autopayMethod.payment_type === "card" ? "Card" : "ACH"} •••• {autopayMethod.last4}
