@@ -11,6 +11,11 @@ import appIcon from "@/assets/logo-lockup.png"; // trimmed/compressed copy of as
 
 const REMEMBER_ME_KEY = "auth_remember_email";
 
+/** Extract a human-readable message from an unknown thrown value. */
+function errMsg(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}
+
 export default function Auth() {
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
@@ -68,8 +73,8 @@ export default function Auth() {
         return;
       }
       // Redirect in progress - don't reset loading state.
-    } catch (err: any) {
-      toast({ title: "Error", description: err?.message || "Google sign-in failed", variant: "destructive" });
+    } catch (err: unknown) {
+      toast({ title: "Error", description: errMsg(err, "Google sign-in failed"), variant: "destructive" });
       setGoogleLoading(false);
     }
   }
@@ -90,10 +95,10 @@ export default function Auth() {
         supabase.auth.signInWithPassword({ email: loginEmail, password }),
         30000,
         "Sign in"
-      ).catch((err) => ({ error: err as any, retryable: true } as any));
+      ).catch((err: unknown) => ({ error: { message: errMsg(err, "Sign in failed.") }, retryable: true }));
 
       // One silent retry: the backend can be briefly slow right after a restart.
-      if ((result as any)?.retryable) {
+      if (result && "retryable" in result) {
         await new Promise((r) => setTimeout(r, 1200));
         result = await withTimeout(
           supabase.auth.signInWithPassword({ email: loginEmail, password }),
@@ -101,7 +106,7 @@ export default function Auth() {
           "Sign in"
         );
       }
-      const { error } = result as { error: any };
+      const { error } = result as { error: { message: string } | null };
       if (error) {
         const msg = /invalid login credentials/i.test(error.message)
           ? "Incorrect email or password. Please try again."
@@ -113,10 +118,10 @@ export default function Auth() {
       } else {
         await Preferences.remove({ key: REMEMBER_ME_KEY });
       }
-    } catch (err: any) {
-      const msg = err?.message || "Network error. Try again.";
+    } catch (err: unknown) {
+      const msg = errMsg(err, "Network error. Try again.");
       setLoginError(/network/i.test(msg) ? "Network error — check your connection and try again." : msg);
-      toast({ title: "Sign-in failed", description: err?.message || "Network error. Try again.", variant: "destructive" });
+      toast({ title: "Sign-in failed", description: msg, variant: "destructive" });
     } finally {
       setLoading(false);
     }
@@ -144,8 +149,8 @@ export default function Auth() {
       toast({ title: "Check your inbox", description: "If an account exists, a reset link has been sent." });
       setForgotOpen(false);
       setForgotEmail("");
-    } catch (err: any) {
-      toast({ title: "Couldn't send reset", description: err?.message || "Try again.", variant: "destructive" });
+    } catch (err: unknown) {
+      toast({ title: "Couldn't send reset", description: errMsg(err, "Try again."), variant: "destructive" });
     } finally {
       setForgotLoading(false);
     }
