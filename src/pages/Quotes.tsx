@@ -7,6 +7,7 @@ import { fetchRouteTechs } from "@/lib/route-techs";
 import { useAuth } from "@/hooks/useAuth";
 import { usePermissions } from "@/hooks/usePermissions";
 import { PERMISSION_KEYS } from "@/lib/permission-keys";
+import { STATUS_DOT, STATUS_BADGE } from "@/lib/status-colors";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { Plus, Search, ArrowUp, ArrowDown, FileText, ChevronRight, ChevronDown, Check, Calendar, Archive, X } from "lucide-react";
@@ -35,13 +36,13 @@ const dateRangeOptions: { value: DateRange; label: string }[] = [
 ];
 
 const statusConfig: Record<string, { label: string; dotColor: string }> = {
-  draft: { label: "Draft", dotColor: "bg-muted-foreground" },
-  sent: { label: "Awaiting response", dotColor: "bg-amber-400" },
-  approved: { label: "Approved", dotColor: "bg-emerald-500" },
-  converted: { label: "Converted", dotColor: "bg-primary" },
-  rejected: { label: "Rejected", dotColor: "bg-destructive" },
-  changes_requested: { label: "Changes Requested", dotColor: "bg-orange-400" },
-  archived: { label: "Archived", dotColor: "bg-muted-foreground" },
+  draft: { label: "Draft", dotColor: STATUS_DOT.neutral },
+  sent: { label: "Awaiting response", dotColor: STATUS_DOT.warning },
+  approved: { label: "Approved", dotColor: STATUS_DOT.success },
+  converted: { label: "Converted", dotColor: STATUS_DOT.primary },
+  rejected: { label: "Rejected", dotColor: STATUS_DOT.destructive },
+  changes_requested: { label: "Changes Requested", dotColor: STATUS_DOT.info },
+  archived: { label: "Archived", dotColor: STATUS_DOT.neutral },
 };
 
 type SortKey = "customer" | "date" | "status" | "total";
@@ -173,7 +174,7 @@ export default function Quotes() {
 
   const { visibleItems: visibleQuotes, hasMore: quotesHasMore, sentinelRef: quotesSentinel } = useInfiniteScroll(filtered);
 
-  if (!canAccess) return <Navigate to="/" replace />;
+  if (!canAccess) return <Navigate to="/home" replace />;
 
   const handleSort = (key: SortKey) => {
     if (sortKey === key) setSortDir(d => d === "asc" ? "desc" : "asc");
@@ -241,7 +242,7 @@ export default function Quotes() {
   };
 
   return (
-    <div className="min-h-screen bg-background pb-20">
+    <div className="min-h-screen bg-background pb-[calc(5.75rem+env(safe-area-inset-bottom))]">
       <MobileHeader title="Quotes" />
 
       <div className="p-4 md:p-6 space-y-6 w-full">
@@ -266,10 +267,10 @@ export default function Quotes() {
             <h3 className="text-sm font-bold text-card-foreground mb-3">Overview</h3>
             <div className="space-y-1.5">
               {[
-                { dot: "bg-muted-foreground", label: "Draft", count: stats.draft },
-                { dot: "bg-amber-400", label: "Awaiting response", count: stats.sent },
-                { dot: "bg-destructive", label: "Rejected", count: stats.rejected },
-                { dot: "bg-emerald-500", label: "Approved", count: stats.approved },
+                { dot: STATUS_DOT.neutral, label: "Draft", count: stats.draft },
+                { dot: STATUS_DOT.warning, label: "Awaiting response", count: stats.sent },
+                { dot: STATUS_DOT.destructive, label: "Rejected", count: stats.rejected },
+                { dot: STATUS_DOT.success, label: "Approved", count: stats.approved },
               ].map(item => (
                 <div key={item.label} className="flex items-center gap-2 text-sm text-muted-foreground">
                   <span className={`h-2 w-2 rounded-full ${item.dot} shrink-0`} />
@@ -310,9 +311,9 @@ export default function Quotes() {
         </div>
 
         {/* All quotes heading + filters */}
-        <GradientPanelHeader className="rounded-xl shadow-md space-y-3">
+        <GradientPanelHeader className="space-y-3 mb-0">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            <h2 className="text-lg font-extrabold text-heading tracking-normal">
+            <h2 className="text-lg font-display font-bold text-heading tracking-normal">
               All quotes <span className="text-muted-foreground font-normal text-sm">({filtered.length} results)</span>
             </h2>
             <div className="relative max-w-xs w-full">
@@ -322,7 +323,7 @@ export default function Quotes() {
                 placeholder="Search quotes..."
                 value={search}
                 onChange={e => setSearch(e.target.value)}
-                className="w-full rounded-lg border border-border bg-card py-2 pl-9 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring/40"
+                className="w-full rounded-full border-transparent bg-muted/70 py-2 pl-9 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:border-primary focus-visible:ring-[3px] focus-visible:ring-ring/20"
               />
             </div>
           </div>
@@ -333,8 +334,8 @@ export default function Quotes() {
                 <button
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-full border transition-colors ${
                     statusFilter !== "all"
-                      ? "bg-heading text-white border-heading"
-                      : "bg-card text-foreground border-input hover:bg-muted"
+                      ? "bg-primary text-primary-foreground border-primary"
+                      : "bg-muted text-foreground border-transparent hover:bg-accent"
                   }`}
                 >
                   Status | {currentStatusLabel}
@@ -381,8 +382,8 @@ export default function Quotes() {
                 <button
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-full border transition-colors ${
                     dateRange !== "all"
-                      ? "bg-heading text-white border-heading"
-                      : "bg-card text-foreground border-input hover:bg-muted"
+                      ? "bg-primary text-primary-foreground border-primary"
+                      : "bg-muted text-foreground border-transparent hover:bg-accent"
                   }`}
                 >
                   <Calendar className="h-3 w-3" />
@@ -443,8 +444,8 @@ export default function Quotes() {
                 <button
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-full border transition-colors ${
                     salespersonFilter !== "all"
-                      ? "bg-heading text-white border-heading"
-                      : "bg-card text-foreground border-input hover:bg-muted"
+                      ? "bg-primary text-primary-foreground border-primary"
+                      : "bg-muted text-foreground border-transparent hover:bg-accent"
                   }`}
                 >
                   Salesperson | {salespersonFilter === "all" ? "All" : (profileMap[salespersonFilter] || "Unknown")}

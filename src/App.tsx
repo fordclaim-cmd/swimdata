@@ -29,15 +29,17 @@ const Landing = lazy(() => import("@/marketing/Landing"));
 const Pricing = lazy(() => import("@/marketing/Pricing"));
 const SignupStart = lazy(() => import("@/marketing/SignupStart"));
 
-/** Unknown root-level path → same path under /app so legacy links work. */
+/** Unknown root-level path → the historical CRM path (strip any /app prefix).
+ *  Marketing links previously pointed at /app/auth, which matched this splat
+ *  route with rest="app/auth" and looped forever on a blank page. */
 function AppForwarder() {
   const { "*": rest } = useParams();
   const { search, hash } = useLocation();
-  return <Navigate to={`/app/${rest ?? ""}${search}${hash}`} replace />;
+  const target = `/${rest ?? ""}${search}${hash}`.replace(/^\/\/+/, "/");
+  return <Navigate to={target} replace />;
 }
 
 // Eager-load only what's needed for first paint (auth + landing redirect)
-import Index from "./pages/Index";
 import Auth from "./pages/Auth";
 import AcceptInvite from "./pages/AcceptInvite";
 
@@ -413,7 +415,7 @@ function AppLayout({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <div className="flex w-full h-[100dvh] overflow-hidden">
+    <div className="app-shell flex w-full h-[100dvh] overflow-hidden">
       <AppSidebar />
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <DesktopTopBar />

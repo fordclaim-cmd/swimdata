@@ -38,6 +38,8 @@ interface Photo {
   taken_at: string | null;
   lat: number | null;
   lng: number | null;
+  /** True when d320/d1200 pre-baked derivatives exist for this row. */
+  derivatives_ready?: boolean;
 }
 
 interface Profile {
@@ -196,7 +198,7 @@ export default function Photos() {
     queryFn: async ({ pageParam }) => {
       let q = supabase
         .from("location_photos")
-        .select("id, photo_url, caption, category, created_at, location_id, uploaded_by, media_type, job_id, taken_at, lat, lng")
+        .select("id, photo_url, caption, category, created_at, location_id, uploaded_by, media_type, job_id, taken_at, lat, lng, derivatives_ready")
         .is("deleted_at", null)
         .order("created_at", { ascending: false })
         .order("id", { ascending: false })
@@ -525,40 +527,80 @@ export default function Photos() {
   }, [photos, thumbOpts]);
 
   useEffect(() => {
-    // Only request thumbnail transforms for photos — videos have no
-    // server-side thumbnail; we render a <video preload="metadata"> instead.
-    const paths = visibleGroups
-      .flatMap(([, ps]) => ps.filter((p) => p.media_type !== "video").map((p) => p.photo_url))
-      .filter(Boolean);
-    if (paths.length === 0) return;
+    // Only request thumbnails for photos — videos have no server-side
+    // thumbnail; we render a <video preload="metadata"> instead.
+    const photoRows = visibleGroups
+      .flatMap(([, ps]) => ps.filter((p) => p.media_type !== "video"));
+    if (photoRows.length === 0) return;
     let cancelled = false;
 
-    // CompanyCam model: resolve signed URLs once, then route each fetch
-    // through the persistent disk cache. Cached tiles paint from local bytes
-    // with zero network; misses are written to the cache on the way in.
+    // CompanyCam model, per row:
+    //   derivatives_ready → sign the pre-baked d320 object (no resize step)
+    //   legacy row        → on-the-fly transform URL (unchanged behavior)
+    // Both then route through the persistent disk cache so revisits paint
+    // from local bytes with zero network.
     const tKey = transformKeyOf(thumbOpts);
     const useDiskCache = cacheStorageAvailable();
 
+    const derivPathOf = (p: Photo): string | null => {
+      const stripped = p.photo_url.replace(/^location-photos\//, "");
+      const folder = stripped.split("/")[0];
+      const id = stripped.split("/").pop()?.replace(/\.[^.]+$/, "");
+      return folder && id && folder !== stripped && id !== folder
+        ? `location-photos/${folder}/d320/${id}.jpg`
+        : null;
+    };
+
+    const readyRows = photoRows.filter((p) => p.derivatives_ready);
+    const legacyPaths = photoRows
+      .filter((p) => !p.derivatives_ready)
+      .map((p) => p.photo_url)
+      .filter(Boolean);
+
     (async () => {
-      const map = await resolveSignedUrls(paths, thumbOpts);
+      const urlMap = new Map<string, string>();
+      const pathToRowPath = new Map<string, string>();
+
+      if (readyRows.length > 0) {
+        const derivPaths = readyRows
+          .map((p) => derivPathOf(p))
+          .filter((v): v is string => !!v);
+        const derivMap = await resolveSignedUrls(derivPaths);
+        for (const p of readyRows) {
+          const dp = derivPathOf(p);
+          const url = dp ? derivMap.get(dp) : undefined;
+          if (url) {
+            urlMap.set(p.photo_url, url);
+            pathToRowPath.set(dp!, p.photo_url);
+          }
+        }
+      }
+
+      if (legacyPaths.length > 0) {
+        const legacyMap = await resolveSignedUrls(legacyPaths, thumbOpts);
+        for (const [k, v] of legacyMap) {
+          urlMap.set(k, v);
+          pathToRowPath.set(k, k);
+        }
+      }
+
       if (cancelled) return;
       setThumbUrls((prev) => {
         const next = new Map(prev);
-        for (const [k, v] of map) next.set(k, v);
+        for (const [k, v] of urlMap) next.set(k, v);
         return next;
       });
 
       if (!useDiskCache) return;
       // Warm local bytes for every tile not yet hydrated from the disk cache.
-      for (const [storedPath, url] of map) {
+      for (const [storedPath, url] of urlMap) {
         if (cancelled) return;
-        const cached = await getCachedSignedUrl(storedPath, thumbOpts);
-        void cached; // signed-URL cache already consulted above
+        const rowPath = pathToRowPath.get(storedPath) ?? storedPath;
         fetchThumbViaCache(url, storedPath, tKey).then((objUrl) => {
           if (!objUrl || cancelled) { if (objUrl) URL.revokeObjectURL(objUrl); return; }
           setThumbUrls((prev2) => {
             const next = new Map(prev2);
-            next.set(storedPath, objUrl);
+            next.set(rowPath, objUrl);
             return next;
           });
         });

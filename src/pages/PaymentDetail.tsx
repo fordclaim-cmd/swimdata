@@ -81,7 +81,7 @@ export default function PaymentDetail() {
     enabled: !!id && canAccess,
   });
 
-  if (!canAccess) return <Navigate to="/" replace />;
+  if (!canAccess) return <Navigate to="/home" replace />;
 
   if (isLoading) {
     return (

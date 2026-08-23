@@ -454,7 +454,7 @@ export default function InvoiceCreate() {
     [subtotal, discountDollars, taxDollars, depositAmount]
   );
 
-  if (!canAccess) return <Navigate to="/" replace />;
+  if (!canAccess) return <Navigate to="/home" replace />;
 
   const addLineItem = () =>
     setLineItems((prev) => [...prev, { description: "", detailDescription: "", quantity: 1, unit_amount: 0 }]);

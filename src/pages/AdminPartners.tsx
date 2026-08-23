@@ -111,7 +111,7 @@ export default function AdminPartners() {
   }, [authLoading, isAdmin]);
 
   if (authLoading) return null;
-  if (!isAdmin) return <Navigate to="/" replace />;
+  if (!isAdmin) return <Navigate to="/home" replace />;
 
   const markPaid = async (payoutId: string) => {
     const { error } = await supabase

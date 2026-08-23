@@ -65,7 +65,7 @@ export default function AdminPartnerLeads() {
   }, [authLoading, canAccess]);
 
   if (authLoading) return null;
-  if (!canAccess) return <Navigate to="/" replace />;
+  if (!canAccess) return <Navigate to="/home" replace />;
 
   const reject = async (id: string) => {
     if (!confirm("Reject this partner lead?")) return;

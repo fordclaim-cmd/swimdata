@@ -313,7 +313,7 @@ export default function Invoices() {
 
   const { visibleItems: visibleInvoices, hasMore: invoicesHasMore, sentinelRef: invoicesSentinel } = useInfiniteScroll(filteredInvoices);
 
-  if (!canAccess) return <Navigate to="/" replace />;
+  if (!canAccess) return <Navigate to="/home" replace />;
 
   const toggleSort = (field: SortField) => {
     if (sortField === field) setSortDir((d) => (d === "asc" ? "desc" : "asc"));
@@ -470,7 +470,7 @@ export default function Invoices() {
   };
 
   return (
-    <div className="min-h-screen bg-background pb-20">
+    <div className="min-h-screen bg-background pb-[calc(5.75rem+env(safe-area-inset-bottom))]">
       <MobileHeader title="Invoices" />
 
       <div className="p-4 md:p-6 space-y-6 w-full">
@@ -735,7 +735,7 @@ export default function Invoices() {
                 </div>
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-1.5">
-                    <span className="h-2 w-2 rounded-full bg-amber-500" />
+                    <span className="h-2 w-2 rounded-full bg-warning" />
                     <span className="text-muted-foreground">Sent ({stats.sentCount})</span>
                   </div>
                   <span className="font-medium text-foreground">{formatDollars(stats.sentAmount)}</span>
@@ -819,11 +819,11 @@ export default function Invoices() {
                   {[
                     { value: "all", label: "All", dotColor: "", count: null },
                     { value: "past_due", label: "Awaiting payment: past due", dotColor: "bg-destructive", count: stats.pastDueCount },
-                    { value: "not_yet_due", label: "Awaiting payment: not yet due", dotColor: "bg-amber-500", count: stats.notYetDueCount },
-                    { value: "awaiting_all", label: "Awaiting payment: all", dotColor: "bg-amber-400", count: stats.awaitingAllCount },
+                    { value: "not_yet_due", label: "Awaiting payment: not yet due", dotColor: STATUS_DOT.warning, count: stats.notYetDueCount },
+                    { value: "awaiting_all", label: "Awaiting payment: all", dotColor: "bg-warning/70", count: stats.awaitingAllCount },
                     { value: "draft", label: "Draft", dotColor: "bg-muted-foreground", count: stats.draftCount },
-                    { value: "sent", label: "Sent", dotColor: "bg-amber-500", count: stats.sentCount },
-                    { value: "paid", label: "Paid", dotColor: "bg-emerald-500", count: stats.paidCount },
+                    { value: "sent", label: "Sent", dotColor: STATUS_DOT.warning, count: stats.sentCount },
+                    { value: "paid", label: "Paid", dotColor: STATUS_DOT.success, count: stats.paidCount },
                     { value: "void", label: "Void", dotColor: "bg-destructive", count: invoices.filter((i: any) => i.status === "void").length },
                   ]
                     .filter(s => !statusSearchQuery || s.label.toLowerCase().includes(statusSearchQuery.toLowerCase()))
@@ -1064,12 +1064,12 @@ export default function Invoices() {
                     {(inv.status === "draft" || ["sent","open"].includes(inv.status)) && (
                       <div className="flex gap-2 pt-1 border-t border-border" onClick={e => e.stopPropagation()}>
                         {inv.status === "draft" && (
-                          <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => handleAction(inv.id, "finalize")} className="gap-1 text-xs h-8">
+                          <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => handleAction(inv.id, "finalize")} className="gap-1 text-xs h-11 px-3">
                             {actionPendingId === inv.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />} Send
                           </Button>
                         )}
                         {["sent", "open"].includes(inv.status) && (
-                          <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => setConfirmVoidId(inv.id)} className="gap-1 text-xs h-8 text-destructive">
+                          <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => setConfirmVoidId(inv.id)} className="gap-1 text-xs h-11 px-3 text-destructive">
                             {actionPendingId === inv.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Ban className="h-3 w-3" />} Void
                           </Button>
                         )}

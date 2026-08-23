@@ -392,6 +392,42 @@ serve(async (req) => {
         console.log(`Unhandled event type: ${event.type}`);
     }
 
+    // ── Stripe-hosted invoice payments (emailed invoices) ──
+    // `finalize` sends a real Stripe Invoice; its payments emit invoice.paid /
+    // invoice.payment_succeeded. Without these handlers the emailed-invoice
+    // path never auto-marked paid — someone had to press Sync.
+    if (event.type === "invoice.paid" || event.type === "invoice.payment_succeeded") {
+      const stripeInv = event.data.object as Stripe.Invoice;
+      // Our rows store the Stripe Invoice id in stripe_invoice_id (the
+      // checkout/PaymentIntent paths store a payment_intent id there, so
+      // matching on this column is unambiguous for hosted invoices).
+      const { data: inv } = await supabase
+        .from("invoices")
+        .select("id, amount_due, amount_paid, status")
+        .eq("stripe_invoice_id", stripeInv.id)
+        .maybeSingle();
+
+      if (!inv) {
+        console.log(`invoice.paid for unknown Stripe invoice ${stripeInv.id} — skipping`);
+      } else if (inv.status === "paid") {
+        console.log(`Invoice ${inv.id} already paid — skipping`);
+      } else {
+        const paidCents = stripeInv.amount_paid || 0;
+        const newPaid = Math.max(inv.amount_paid || 0, paidCents);
+        const newStatus = paidCents >= (stripeInv.amount_due || inv.amount_due || 0) ? "paid" : "partial";
+        const { error } = await supabase
+          .from("invoices")
+          .update({
+            status: newStatus,
+            amount_paid: newPaid,
+            paid_at: new Date().toISOString(),
+          })
+          .eq("id", inv.id);
+        if (error) console.error(`Error marking invoice ${inv.id} paid from webhook:`, error);
+        else console.log(`Invoice ${inv.id} marked ${newStatus} via Stripe hosted invoice (${paidCents} cents)`);
+      }
+    }
+
     return new Response(JSON.stringify({ received: true }), {
       status: 200,
       headers: { "Content-Type": "application/json" },

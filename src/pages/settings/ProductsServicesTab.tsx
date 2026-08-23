@@ -74,9 +74,10 @@ function ProductsServicesContent() {
 
   const handleShowCostsChange = async (val: boolean) => {
     setShowCosts(val);
+    // Upsert so a missing singleton row can't silently no-op the toggle.
     const { error } = await supabase
       .from("company_settings")
-      .update({ show_costs: val, updated_at: new Date().toISOString() } as any)
+      .upsert({ id: 1, show_costs: val, updated_at: new Date().toISOString() } as any)
       .eq("id", 1);
     if (error) {
       toast({ title: "Error saving", description: error.message, variant: "destructive" });
@@ -339,7 +340,18 @@ function ProductsServicesContent() {
                 <div key={item.id} className={`grid ${showCosts ? "grid-cols-[1fr_2fr_100px_100px_auto]" : "grid-cols-[1fr_2fr_100px_auto]"} gap-0 border-b border-border last:border-0 hover:bg-muted/30 group cursor-pointer`} onClick={() => openEdit(item)}>
                   <div className="px-3 py-2.5 text-sm text-foreground flex items-center gap-2">
                     {item.name}
-                    <button onClick={(e) => { e.stopPropagation(); deleteMutation.mutate(item.id); }} className="opacity-0 group-hover:opacity-100 transition-opacity">
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        // Destructive — confirm first. This was a one-tap
+                        // instant delete hiding behind a hover-revealed icon.
+                        if (window.confirm(`Delete "${item.name}"? This cannot be undone.`)) {
+                          deleteMutation.mutate(item.id);
+                        }
+                      }}
+                      className="opacity-0 group-hover:opacity-100 transition-opacity"
+                      title="Delete item"
+                    >
                       <Trash2 className="h-3.5 w-3.5 text-destructive" />
                     </button>
                   </div>

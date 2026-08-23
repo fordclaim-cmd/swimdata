@@ -218,7 +218,7 @@ export default function QuoteCreate() {
   const taxAmount = Math.round((subtotalCents - discountCents) * taxRate / 100);
   const totalCents = subtotalCents - discountCents + taxAmount;
 
-  if (!canAccess) return <Navigate to="/" replace />;
+  if (!canAccess) return <Navigate to="/home" replace />;
 
   const addLineItem = () => setLineItems(prev => [...prev, { id: makeLineId(), name: "", description: "", quantity: 1, unit_amount: 0, optional: false, image_file: null, image_preview: null }]);
 
@@ -771,10 +771,20 @@ export default function QuoteCreate() {
                         created_by: user?.id,
                       } as any).select("id").single();
                       if (jobErr) throw jobErr;
-                      await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() } as any).eq("id", id);
+                      // Check the status flip — if it fails, the quote stays
+                      // convertible and a retry inserts a duplicate job.
+                      const { error: convErr } = await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() } as any).eq("id", id);
                       queryClient.invalidateQueries({ queryKey: ["quotes"] });
                       queryClient.invalidateQueries({ queryKey: ["jobs"] });
-                      toast({ title: "Quote converted to job" });
+                      if (convErr) {
+                        toast({
+                          title: "Job created, but quote not marked converted",
+                          description: `${convErr.message} — don't convert again or you'll get a duplicate job.`,
+                          variant: "destructive",
+                        });
+                      } else {
+                        toast({ title: "Quote converted to job" });
+                      }
                       navigate(`/jobs/${job.id}`);
                     } catch (err: any) {
                       toast({ title: "Conversion failed", description: err.message, variant: "destructive" });

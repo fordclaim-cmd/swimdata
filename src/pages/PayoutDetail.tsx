@@ -91,7 +91,7 @@ export default function PayoutDetail() {
     enabled: !!id && canAccess,
   });
 
-  if (!canAccess) return <Navigate to="/" replace />;
+  if (!canAccess) return <Navigate to="/home" replace />;
 
   const payout = data?.payout;
   const transactions = data?.transactions || [];

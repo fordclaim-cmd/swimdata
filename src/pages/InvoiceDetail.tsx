@@ -181,7 +181,7 @@ export default function InvoiceDetail() {
     },
   });
 
-  if (!canAccess) return <Navigate to="/" replace />;
+  if (!canAccess) return <Navigate to="/home" replace />;
 
   if (!isOnline && !invoice) {
     return (

@@ -39,7 +39,7 @@ export default function SignupStart() {
         password,
         options: {
           data: { company_name: companyName.trim() },
-          emailRedirectTo: `${window.location.origin}/app/auth`,
+          emailRedirectTo: `${window.location.origin}/auth`,
         },
       });
       if (error) throw error;
@@ -144,7 +144,7 @@ export default function SignupStart() {
 
                 <p className="text-center text-xs text-slate-500">
                   Already have an account?{" "}
-                  <Link to="/app/auth" className="font-medium text-sky-700 hover:underline">
+                  <Link to="/auth" className="font-medium text-sky-700 hover:underline">
                     Sign in
                   </Link>
                 </p>

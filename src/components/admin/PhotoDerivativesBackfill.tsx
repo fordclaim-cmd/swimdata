@@ -82,15 +82,15 @@ export default function PhotoDerivativesBackfill() {
 
         await supabase
           .from("location_photos")
-          .update({ derivatives_ready: true } as any)
+          .update({ derivatives_ready: true } as never)
           .eq("id", row.id);
         okCount++;
-      } catch (e: any) {
-        console.warn("[derivatives-backfill] failed:", row.id, e?.message || e);
+      } catch (e) {
+        console.warn("[derivatives-backfill] failed:", row.id, e instanceof Error ? e.message : e);
         // Mark failed rows so they don't loop forever this session.
         await supabase
           .from("location_photos")
-          .update({ derivatives_ready: true } as any)
+          .update({ derivatives_ready: true } as never)
           .eq("id", row.id);
         setFailed((f) => f + 1);
       }

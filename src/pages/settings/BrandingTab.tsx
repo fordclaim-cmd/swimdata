@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { useSignedUrl } from "@/hooks/useSignedUrl";
@@ -27,6 +28,7 @@ const DEFAULT: BrandingSettings = {
 
 export default function BrandingTab({ onNavigateToBusinessProfiles }: { onNavigateToBusinessProfiles?: () => void }) {
   const { toast } = useToast();
+  const queryClient = useQueryClient();
   const [state, setState] = useState<BrandingSettings>(DEFAULT);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -57,9 +59,12 @@ export default function BrandingTab({ onNavigateToBusinessProfiles }: { onNaviga
 
   const save = async () => {
     setSaving(true);
+    // Upsert (not update): update() on a missing row "succeeds" with 0 rows
+    // affected — a silent no-op. Upsert guarantees the singleton exists.
     const { error } = await supabase
       .from("company_settings")
-      .update({
+      .upsert({
+        id: 1,
         brand_main_color: state.brand_main_color,
         brand_accent_color: state.brand_accent_color,
         email_header_text: state.email_header_text,
@@ -71,6 +76,9 @@ export default function BrandingTab({ onNavigateToBusinessProfiles }: { onNaviga
     if (error) {
       toast({ title: "Couldn't save branding", description: error.message, variant: "destructive" });
     } else {
+      // Document headers, CollectDeposit, InvoiceCreate etc. read colors from
+      // this key — invalidate so they re-render without waiting for staleness.
+      await queryClient.invalidateQueries({ queryKey: ["company-settings"] });
       toast({ title: "Branding saved" });
     }
   };

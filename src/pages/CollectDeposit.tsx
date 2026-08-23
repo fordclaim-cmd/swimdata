@@ -54,7 +54,7 @@ export default function CollectDeposit() {
     enabled: canAccess,
   });
 
-  if (!canAccess) return <Navigate to="/" replace />;
+  if (!canAccess) return <Navigate to="/home" replace />;
 
   if (isLoading) {
     return (

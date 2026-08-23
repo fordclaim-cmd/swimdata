@@ -184,10 +184,13 @@ export default function Schedule() {
         }
 
         if (newVisits.length > 0) {
-          await supabase.from("visits").upsert(newVisits, {
+          // Surface failures — a silently-dropped JIT batch looked like data
+          // loss (empty week) with no hint anything went wrong.
+          const { error: jitErr } = await supabase.from("visits").upsert(newVisits, {
             onConflict: "agent_id,location_id,scheduled_date",
             ignoreDuplicates: true,
           });
+          if (jitErr) console.error("JIT visit generation failed:", jitErr.message);
         }
       }
     }

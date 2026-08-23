@@ -9,7 +9,7 @@ import { prefetchRoute } from "@/lib/route-prefetch";
 const baseTabs = [
   { path: "/home", label: "Home", icon: Home, managerOnly: true },
   { path: "/search", label: "Search", icon: Search },
-  { path: "/", label: "Route", icon: MapPin },
+  { path: "/my-routes", label: "Route", icon: MapPin },
   { path: "/map", label: "Map", icon: Map },
   { path: "/photos", label: "Photos", icon: Image, managerOnly: true },
   { path: "/notifications", label: "Alerts", icon: Bell },
@@ -60,7 +60,7 @@ export default function MobileTabBar() {
   // switching between Home / Search / Route / Map / Photos is instant.
   useEffect(() => {
     const warm = () => {
-      ["/home", "/search", "/", "/map", "/photos"].forEach((p) => prefetchRoute(p));
+      ["/home", "/search", "/my-routes", "/map", "/photos"].forEach((p) => prefetchRoute(p));
     };
     const win = window as any;
     const id = typeof win.requestIdleCallback === "function"
@@ -76,7 +76,7 @@ export default function MobileTabBar() {
   }, []);
 
   const isActive = (path: string) => {
-    if (path === "/") return location.pathname === "/" || location.pathname.startsWith("/route/");
+    if (path === "/my-routes") return location.pathname.startsWith("/my-routes") || location.pathname.startsWith("/route/");
     if (path === "/home") return location.pathname === "/home";
     if (path === "/map") return location.pathname === "/map";
     return location.pathname.startsWith(path);
