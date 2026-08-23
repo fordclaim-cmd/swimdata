@@ -7,7 +7,7 @@ import { useToast } from "@/hooks/use-toast";
 import { Helmet } from "react-helmet-async";
 import { Preferences } from "@capacitor/preferences";
 import { DEFAULT_COMPANY_NAME as COMPANY_NAME, DEFAULT_COMPANY_DOMAIN } from "@/lib/company";
-import appIcon from "@/assets/app-icon.png";
+import appIcon from "@/assets/logo-lockup.png";
 
 const REMEMBER_ME_KEY = "auth_remember_email";
 
@@ -171,7 +171,7 @@ export default function Auth() {
           <img
             src={appIcon}
             alt={`${COMPANY_NAME} logo`}
-            className="h-20 w-20 rounded-2xl ring-1 ring-border sm:h-24 sm:w-24"
+            className="h-16 w-auto sm:h-20"
           />
         </Link>
       </header>

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Helmet } from "react-helmet-async";
-import { Waves, Menu, X } from "lucide-react";
+import { Menu, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 const CANONICAL = "https://www.onepolerapp.com";
@@ -25,12 +25,14 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
       </Helmet>
       <header className="sticky top-0 z-40 border-b bg-white/90 backdrop-blur">
         <div className="mx-auto max-w-6xl px-4 h-16 flex items-center justify-between">
-          <Link to="/" className="flex items-center gap-2 font-bold text-lg">
-            <span className="grid size-8 place-items-center rounded-lg bg-sky-600 text-white">
-              <Waves className="size-5" />
-            </span>
-            OnePolerApp
-          </Link>
+          <Link to="/" className="flex items-center gap-2">
+                      <img
+                        src="/4-wordmark-lockup.png"
+                        alt="OnePolerApp"
+                        className="h-7 w-auto object-contain"
+                        loading="eager"
+                      />
+                    </Link>
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
             <Link to="/pricing" className="text-slate-600 hover:text-slate-900">Pricing</Link>
             <Link to="/auth" className="text-slate-600 hover:text-slate-900">Sign in</Link>
@@ -62,16 +64,17 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
       <footer className="border-t bg-slate-50">
         <div className="mx-auto max-w-6xl px-4 py-10 grid gap-8 md:grid-cols-4 text-sm">
           <div>
-            <div className="flex items-center gap-2 font-bold">
-              <span className="grid size-7 place-items-center rounded-lg bg-sky-600 text-white">
-                <Waves className="size-4" />
-              </span>
-              OnePolerApp
-            </div>
-            <p className="mt-3 text-slate-500">
-              The operating system for pool service companies.
-            </p>
-          </div>
+                      <div className="flex items-center gap-2">
+                        <img
+                          src="/4-wordmark-lockup.png"
+                          alt="OnePolerApp"
+                          className="h-6 w-auto object-contain"
+                        />
+                      </div>
+                      <p className="mt-3 text-slate-500">
+                        The operating system for pool service companies.
+                      </p>
+                    </div>
           <div>
             <p className="font-semibold mb-2">Product</p>
             <ul className="space-y-1 text-slate-500">
