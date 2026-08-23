@@ -1,3 +1,4 @@
+import { isServiceRoleCaller } from '../_shared/service-role.ts'
 import { createClient } from 'npm:@supabase/supabase-js@2'
 
 const corsHeaders = {
@@ -45,7 +46,14 @@ Deno.serve(async (req) => {
   const authHeader = req.headers.get('Authorization') ?? ''
 
   let authorized = false
-  if (cronSecret && safeEqual(req.headers.get('x-cron-secret') ?? '', cronSecret)) {
+  // The scheduler sends the service-role key as a Bearer token and no
+  // x-cron-secret header. CRON_SECRET is not configured, so the first branch
+  // never matched and the second handed a service-role JWT to getUser(), which
+  // cannot resolve a user -- every hourly run 401'd, invisibly (pg_net is async,
+  // so cron.job_run_details still said "succeeded").
+  if (isServiceRoleCaller(authHeader, serviceKey)) {
+    authorized = true
+  } else if (cronSecret && safeEqual(req.headers.get('x-cron-secret') ?? '', cronSecret)) {
     authorized = true
   } else if (authHeader.startsWith('Bearer ')) {
     const jwt = authHeader.slice(7).trim()

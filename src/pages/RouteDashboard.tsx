@@ -588,7 +588,8 @@ export default function RouteDashboard() {
     if (!isMovableStop(v)) return;
     setSelectedStopIds((prev) => {
       const next = new Set(prev);
-      next.has(v.id) ? next.delete(v.id) : next.add(v.id);
+      if (next.has(v.id)) next.delete(v.id);
+      else next.add(v.id);
       return next;
     });
   }, []);

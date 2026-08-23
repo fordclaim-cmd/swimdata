@@ -275,13 +275,31 @@ Deno.serve(async (req) => {
           { apiKey, sendUrl: Deno.env.get('RESEND_SEND_URL') }
         )
 
-        // Log success
-        await supabase.from('email_send_log').insert({
+        // Log success.
+        //
+        // The error is CHECKED now. It used to be fire-and-forget, and the
+        // insert was failing every time -- company_id was NOT NULL defaulting
+        // to auth_company_id(), which is NULL under the service role. Mail went
+        // out and nothing was ever recorded, which also broke the duplicate
+        // guard above (it looks for an existing status='sent' row). A silent
+        // logging failure is worse than a noisy one: it hides itself.
+        const { error: logError } = await supabase.from('email_send_log').insert({
           message_id: payload.message_id,
           template_name: payload.label || queue,
           recipient_email: payload.to,
           status: 'sent',
+          sent_at: new Date().toISOString(),
+          // Carried on the payload by enqueue_email. Null for platform mail
+          // such as a signup confirmation, which has no tenant yet.
+          company_id: payload.company_id ?? null,
         })
+        if (logError) {
+          console.error('Sent, but failed to write email_send_log', {
+            queue,
+            message_id: payload.message_id,
+            error: logError,
+          })
+        }
 
         // Delete from queue
         const { error: delError } = await supabase.rpc('delete_email', {

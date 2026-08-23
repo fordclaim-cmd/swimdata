@@ -170,15 +170,11 @@ export default function Pools() {
     queryKey: ["pools-locations", statusFilter, user?.id, isAdmin, isManager],
     queryFn: async () => {
       if (!user) return [];
-      let showAll = isAdmin || isManager;
-      if (!showAll) {
-        const { data: profile } = await supabase
-          .from("profiles")
-          .select("agent_type")
-          .eq("user_id", user.id)
-          .single();
-        if (profile?.agent_type === "manager") showAll = true;
-      }
+      // Access level decides visibility — nothing else. This used to widen
+      // access to EVERY property when `agent_type === "manager"`, i.e. a job
+      // title granted company-wide data access without any role change and
+      // without showing up anywhere in Manage Team.
+      const showAll = isAdmin || isManager;
       if (showAll) {
         return await paginateAll((from, to) =>
           supabase
