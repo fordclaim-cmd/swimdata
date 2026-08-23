@@ -4,7 +4,7 @@ import { useMapKey as __useMapKey } from "@/hooks/useMapKey";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { isMissedVisit, MISSED_LABEL, MISSED_CLASS } from "@/lib/visit-status";
-import { getDayName, openNavigation, getNavigationUrl, VISIT_TYPE_LABELS, VISIT_STATUS_LABELS } from "@/lib/pool-data";
+import { getDayName, openNavigation, getNavigationUrl, VISIT_TYPE_LABELS, VISIT_FREQUENCY_LABELS, VISIT_STATUS_LABELS } from "@/lib/pool-data";
 import { geocodeAddress } from "@/lib/geocode";
 import { format, addDays, startOfWeek, isSameDay } from "date-fns";
 import { cacheGet, cacheSet } from "@/lib/offline-cache";
@@ -501,7 +501,7 @@ function UnscheduledCard({ location, onAssign, selectedTechId, techName, techs }
           </span>
           {location.visit_frequency && (
             <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-muted text-muted-foreground border border-border">
-              {VISIT_TYPE_LABELS[location.visit_frequency] || location.visit_frequency}
+              {VISIT_FREQUENCY_LABELS[location.visit_frequency] || location.visit_frequency}
             </span>
           )}
         </div>

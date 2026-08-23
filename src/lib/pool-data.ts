@@ -81,13 +81,55 @@ export function getMultiStopNavigationUrl(
   return url;
 }
 
+/**
+ * The KIND of a visit -- public.visit_type (recurring | one_off | callback).
+ *
+ * This map used to hold the legacy single-enum vocabulary
+ * (weekly_maintenance, biweekly_maintenance, triweekly_maintenance, ...) and
+ * was used for BOTH a visit's type and a route's frequency, because the old
+ * schema had one enum for both. The normalized schema splits them:
+ *   visit_type      -> what kind of visit this is
+ *   visit_frequency -> how often the route repeats
+ * Conflating them is why Schedule's "Add Visit" dialog offered
+ * "weekly_maintenance" as a visit_type -- a value the enum rejects, so every
+ * manual visit insert failed.
+ *
+ * Legacy keys are retained so historical rows still render a friendly label.
+ */
 export const VISIT_TYPE_LABELS: Record<string, string> = {
+  recurring: "Recurring Service",
+  one_off: "One-Off",
+  callback: "Callback",
+  // legacy values, read-only
   weekly_maintenance: "Weekly Maintenance",
   biweekly_maintenance: "Bi-Weekly Maintenance",
   triweekly_maintenance: "Tri-Weekly Maintenance",
   repair: "Repair",
   service_call: "Service Call",
   sales_call: "Sales Call",
+};
+
+/** Visit types a user may pick when creating a visit by hand. */
+export const VISIT_TYPE_OPTIONS: Record<string, string> = {
+  recurring: "Recurring Service",
+  one_off: "One-Off",
+  callback: "Callback",
+};
+
+/**
+ * How often a route stop repeats -- public.visit_frequency.
+ * Distinct from VISIT_TYPE_LABELS; see the note above.
+ */
+export const VISIT_FREQUENCY_LABELS: Record<string, string> = {
+  weekly: "Weekly",
+  twice_weekly: "Twice Weekly",
+  biweekly: "Bi-Weekly",
+  monthly: "Monthly",
+  custom: "Custom",
+  // legacy values, read-only
+  weekly_maintenance: "Weekly Maintenance",
+  biweekly_maintenance: "Bi-Weekly Maintenance",
+  triweekly_maintenance: "Tri-Weekly Maintenance",
 };
 
 export const VISIT_STATUS_LABELS: Record<string, string> = {

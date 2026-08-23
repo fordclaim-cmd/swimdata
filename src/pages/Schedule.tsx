@@ -4,7 +4,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useMapKey as __useMapKey } from "@/hooks/useMapKey";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
-import { VISIT_TYPE_LABELS } from "@/lib/pool-data";
+import { VISIT_TYPE_LABELS, VISIT_TYPE_OPTIONS } from "@/lib/pool-data";
 import { format, addDays, subDays, startOfWeek, isSameDay, addWeeks, subWeeks, differenceInDays } from "date-fns";
 import {
   ChevronLeft, ChevronRight, ChevronDown, Plus, Calendar as CalendarIcon, RefreshCw,
@@ -94,7 +94,7 @@ export default function Schedule() {
   // Add dialog
   const [showAdd, setShowAdd] = useState(false);
   const [locations, setLocations] = useState<any[]>([]);
-  const [addForm, setAddForm] = useState({ property_id: "", visit_type: "weekly_maintenance", scheduled_time: "", agent_id: "", scheduled_date: "" });
+  const [addForm, setAddForm] = useState({ property_id: "", visit_type: "recurring", scheduled_time: "", agent_id: "", scheduled_date: "" });
 
   const weekStart = startOfWeek(currentDate, { weekStartsOn: 0 });
   const weekDays = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
@@ -121,78 +121,40 @@ export default function Schedule() {
     if (user) loadTechs();
   }, [user, isAdmin]);
 
-  // Load visits + jobs for the week, with JIT generation for the next 30 days
+  // Load visits + jobs for the week. Any missing recurring visits for the
+  // viewed range are generated server-side first.
   const loadVisits = async () => {
     setLoading(true);
 
     const today = new Date();
     const thirtyDaysOut = addDays(today, 30);
 
-    // JIT: for each day in the viewed week that is within the next 30 days,
-    // create missing visits for assigned locations
+    // Materialise the viewed week (capped at 30 days out, as before) through
+    // the database rather than building rows in the browser.
+    //
+    // The previous client-side loop could never have worked against this
+    // schema: it sent visit_type "weekly_maintenance" (not a member of
+    // visit_type: recurring | one_off | callback), used
+    // onConflict "agent_id,property_id,scheduled_date" for which no unique
+    // constraint exists, and never set route_assignment_id -- so anything it
+    // did create would have been orphaned from its route and later deleted as
+    // stale by rebuild_route_day.
+    //
+    // materialize_my_route_visits is tenant-scoped, idempotent, and derives the
+    // cadence (weekly / biweekly / monthly) from route_assignments.
     const jitDays = weekDays.filter((d) => {
       const diff = differenceInDays(d, today);
       return diff >= 0 && diff <= 30;
     });
 
     if (jitDays.length > 0) {
-      // Get all assigned locations grouped by day_of_week
-      const dayOfWeekValues = [...new Set(jitDays.map((d) => d.getDay()))];
-      const locsQuery = supabase
-        .from("locations")
-        .select("id, assigned_agent_id, visit_frequency, day_of_week")
-        .eq("active", true)
-        .not("assigned_agent_id", "is", null)
-        .in("day_of_week", dayOfWeekValues);
-
-      if (!isAdmin) locsQuery.eq("assigned_agent_id", user!.id);
-
-      const { data: assignedLocs } = await locsQuery;
-
-      if (assignedLocs && assignedLocs.length > 0) {
-        // Get existing visits for these dates to avoid duplicates
-        const jitStart = format(jitDays[0], "yyyy-MM-dd");
-        const jitEnd = format(jitDays[jitDays.length - 1], "yyyy-MM-dd");
-        const { data: existingVisits } = await supabase
-          .from("visits")
-          .select("agent_id, property_id, scheduled_date")
-          .gte("scheduled_date", jitStart)
-          .lte("scheduled_date", jitEnd);
-
-        const existingKeys = new Set(
-          (existingVisits || []).map((v: any) => `${v.agent_id}::${v.property_id}::${v.scheduled_date}`)
-        );
-
-        const newVisits: any[] = [];
-        for (const day of jitDays) {
-          const dow = day.getDay();
-          const dateStr = format(day, "yyyy-MM-dd");
-          const locsForDay = assignedLocs.filter((l) => l.day_of_week === dow);
-          for (const loc of locsForDay) {
-            const key = `${loc.assigned_agent_id}::${loc.id}::${dateStr}`;
-            if (!existingKeys.has(key)) {
-              newVisits.push({
-                property_id: loc.id,
-                agent_id: loc.assigned_agent_id!,
-                scheduled_date: dateStr,
-                visit_type: loc.visit_frequency || "weekly_maintenance",
-                status: "scheduled" as const,
-              });
-              existingKeys.add(key);
-            }
-          }
-        }
-
-        if (newVisits.length > 0) {
-          // Surface failures — a silently-dropped JIT batch looked like data
-          // loss (empty week) with no hint anything went wrong.
-          const { error: jitErr } = await supabase.from("visits").upsert(newVisits, {
-            onConflict: "agent_id,property_id,scheduled_date",
-            ignoreDuplicates: true,
-          });
-          if (jitErr) console.error("JIT visit generation failed:", jitErr.message);
-        }
-      }
+      const { error: jitErr } = await supabase.rpc("materialize_my_route_visits", {
+        _start: format(jitDays[0], "yyyy-MM-dd"),
+        _end: format(jitDays[jitDays.length - 1], "yyyy-MM-dd"),
+      });
+      // Surface failures -- a silently-dropped batch looked like data loss
+      // (empty week) with no hint anything went wrong.
+      if (jitErr) console.error("Visit generation failed:", jitErr.message);
     }
 
     // Now fetch the actual data for the week
@@ -398,7 +360,7 @@ export default function Schedule() {
   const openAdd = async () => {
     const { data } = await supabase.from("locations").select("*, customers(*)").eq("active", true).order("name");
     setLocations(data || []);
-    setAddForm({ property_id: "", visit_type: "weekly_maintenance", scheduled_time: "", agent_id: techs[0]?.user_id || "", scheduled_date: format(new Date(), "yyyy-MM-dd") });
+    setAddForm({ property_id: "", visit_type: "recurring", scheduled_time: "", agent_id: techs[0]?.user_id || "", scheduled_date: format(new Date(), "yyyy-MM-dd") });
     setShowAdd(true);
   };
 
@@ -1146,7 +1108,7 @@ export default function Schedule() {
               <Select value={addForm.visit_type} onValueChange={(v) => setAddForm((f) => ({ ...f, visit_type: v }))}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  {Object.entries(VISIT_TYPE_LABELS).map(([val, label]) => (
+                  {Object.entries(VISIT_TYPE_OPTIONS).map(([val, label]) => (
                     <SelectItem key={val} value={val}>{label}</SelectItem>
                   ))}
                 </SelectContent>

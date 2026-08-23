@@ -7,6 +7,7 @@ import { format, startOfMonth, endOfMonth, subMonths, startOfWeek, endOfWeek } f
 import MobileHeader from "@/components/MobileHeader";
 import { FadeIn } from "@/components/FadeIn";
 import TodaysOperationsPanel from "@/components/TodaysOperationsPanel";
+import WeeklyRouteBoard from "@/components/WeeklyRouteBoard";
 import {
   DollarSign,
   Users,
@@ -955,7 +956,12 @@ export default function HomeDashboard() {
         </div>
 
         {(isManager || isAdmin) ? (
-          <TodaysOperationsPanel />
+          <>
+            {/* Week at a glance, with prev/next. Cycling forward materialises
+                that week's visits from the route cadence. */}
+            <WeeklyRouteBoard />
+            <TodaysOperationsPanel />
+          </>
         ) : (
         <button
           onClick={() => navigate("/schedule")}

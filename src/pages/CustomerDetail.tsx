@@ -787,7 +787,7 @@ export default function CustomerDetail() {
     queryFn: async () => {
       const { data, error } = await (supabase as any)
         .from("customer_reports")
-        .select("id, title, report_type, source, performed_by, report_date, notes, file_path, file_name, created_at, created_by, ai_summary, ai_key_points, ai_status, ai_error")
+        .select("id, title, report_type, source, performed_by, report_date, notes, property_id, file_path, file_name, created_at, created_by, ai_summary, ai_key_points, ai_status, ai_error")
         .eq("customer_id", id)
         .order("report_date", { ascending: false });
       if (error) throw error;
@@ -1555,7 +1555,7 @@ export default function CustomerDetail() {
                                     source: r.source || "internal",
                                     performed_by: r.performed_by || "",
                                     report_date: r.report_date || toDateOnlyString(new Date()),
-                                    location_id: r.location_id || "",
+                                    location_id: r.property_id || "",
                                     notes: r.notes || "",
                                   });
                                   setReportOpen(true);
@@ -2083,7 +2083,7 @@ export default function CustomerDetail() {
                   filePath = path;
                 }
                 const baseFields = {
-                  location_id: reportForm.location_id || null,
+                  property_id: reportForm.location_id || null,
                   title: reportForm.title.trim(),
                   report_type: reportForm.report_type,
                   source: reportForm.source,
