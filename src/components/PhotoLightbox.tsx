@@ -13,7 +13,7 @@ import { Separator } from "@/components/ui/separator";
 import {
   Tag, X, MapPin, Send, Trash2, Pencil, Check, MessageCircle,
   Maximize2, ZoomIn, ZoomOut, Download, ChevronLeft, ChevronRight,
-  RotateCcw, RotateCw, Loader2,
+  RotateCcw, RotateCw, Loader2, PlusCircle, CheckSquare,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { toast as sonnerToast } from "sonner";
@@ -529,60 +529,57 @@ export function PhotoLightbox({
 
   const gridClass = readOnly
     ? "grid grid-cols-1 h-full min-h-0 bg-background"
-    : "grid grid-cols-1 grid-rows-[55vh_1fr] md:grid-rows-1 md:grid-cols-[1fr_400px] h-full min-h-0 bg-background";
+    : "grid grid-cols-1 grid-rows-[55vh_1fr] md:grid-rows-1 md:grid-cols-[1fr_380px] h-full min-h-0 bg-background";
 
   return (
     <Dialog open={!!photo} onOpenChange={(o) => !o && onClose()}>
       <DialogContent
-        className="p-0 w-screen h-[100dvh] max-w-[100vw] rounded-none overflow-hidden gap-0 md:w-[95vw] md:h-[90vh] md:max-w-[1200px] md:rounded-xl"
+        className="p-0 w-screen h-[100dvh] max-w-[100vw] rounded-none overflow-hidden gap-0 md:w-[96vw] md:h-[92vh] md:max-w-[1400px] md:rounded-2xl border-border shadow-2xl"
       >
         <div className={gridClass}>
           <div
             ref={mediaWrapRef}
-            className="relative bg-black flex items-center justify-center overflow-hidden min-h-0 group/media"
+            className="relative bg-slate-950 flex items-center justify-center overflow-hidden min-h-0 group/media"
             onPointerDown={onPointerDown}
             onPointerUp={onPointerUp}
             onPointerCancel={() => { swipeStartX.current = null; }}
           >
             {photo.media_type === "photo" && (
-              <div className="absolute top-3 left-3 z-20 opacity-100 md:opacity-0 md:group-hover/media:opacity-100 transition-opacity">
-                <div className="flex items-center gap-0.5 bg-background/95 backdrop-blur rounded-lg shadow-lg border border-border px-1 py-1">
-                  <ToolbarBtn label="Fullscreen" onClick={toggleFullscreen}>
-                    <Maximize2 className="h-4 w-4" strokeWidth={2.5} />
+              <div className="absolute top-4 left-4 z-20 opacity-100 md:opacity-0 md:group-hover/media:opacity-100 transition-opacity">
+                <div className="flex items-center gap-1 bg-slate-900/90 backdrop-blur rounded-full shadow-2xl border border-white/10 px-2 py-1 text-white/80">
+                  <ToolbarBtn label="Rotate left" onClick={() => rotatePhoto(-90)}>
+                    <RotateCcw className="h-4 w-4 text-white/90" strokeWidth={2.2} />
+                  </ToolbarBtn>
+                  <ToolbarBtn label="Rotate right" onClick={() => rotatePhoto(90)}>
+                    <RotateCw className="h-4 w-4 text-white/90" strokeWidth={2.2} />
+                  </ToolbarBtn>
+                  <div className="w-px h-3.5 bg-white/20 mx-0.5" />
+                  <ToolbarBtn label="Zoom in" onClick={() => setZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))}>
+                    <ZoomIn className="h-4 w-4 text-white/90" strokeWidth={2.2} />
                   </ToolbarBtn>
                   <ToolbarBtn label="Zoom out" onClick={() => setZoom((z) => Math.max(1, +(z - 0.25).toFixed(2)))}>
-                    <ZoomOut className="h-4 w-4" strokeWidth={2.5} />
+                    <ZoomOut className="h-4 w-4 text-white/90" strokeWidth={2.2} />
                   </ToolbarBtn>
-                  <ToolbarBtn label="Zoom in" onClick={() => setZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))}>
-                    <ZoomIn className="h-4 w-4" strokeWidth={2.5} />
+                  <ToolbarBtn label="Fullscreen" onClick={toggleFullscreen}>
+                    <Maximize2 className="h-4 w-4 text-white/90" strokeWidth={2.2} />
                   </ToolbarBtn>
-                  {!readOnly && (
-                    <>
-                      <ToolbarBtn label="Rotate left" onClick={() => rotatePhoto(-90)}>
-                        <RotateCcw className="h-4 w-4" strokeWidth={2.5} />
-                      </ToolbarBtn>
-                      <ToolbarBtn label="Rotate right" onClick={() => rotatePhoto(90)}>
-                        <RotateCw className="h-4 w-4" strokeWidth={2.5} />
-                      </ToolbarBtn>
-                    </>
-                  )}
+                  <div className="w-px h-3.5 bg-white/20 mx-0.5" />
                   <ToolbarBtn label="Download" onClick={downloadPhoto}>
-                    <Download className="h-4 w-4" strokeWidth={2.5} />
+                    <Download className="h-4 w-4 text-white/90" strokeWidth={2.2} />
                   </ToolbarBtn>
                   {!readOnly && (
                     <ToolbarBtn label="Delete" onClick={deletePhoto} danger>
-                      <Trash2 className="h-4 w-4" strokeWidth={2.5} />
+                      <Trash2 className="h-4 w-4 text-rose-400" strokeWidth={2.2} />
                     </ToolbarBtn>
                   )}
                 </div>
               </div>
             )}
 
-            {/* Rotation status: kept in the media area (bottom-left) so it can
-                never cover the toolbar the way a toast does. */}
+            {/* Rotation status */}
             {rotating && (
-              <div className="absolute bottom-3 left-3 z-20 flex items-center gap-2 rounded-full bg-background/90 backdrop-blur px-3 py-1.5 text-xs font-medium text-foreground shadow-lg border border-border">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={2.5} />
+              <div className="absolute bottom-4 left-4 z-20 flex items-center gap-2 rounded-full bg-slate-900/90 backdrop-blur px-3 py-1.5 text-xs font-medium text-white shadow-lg border border-white/10">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" strokeWidth={2.5} />
                 Saving rotation…
               </div>
             )}
@@ -593,19 +590,19 @@ export function PhotoLightbox({
                   type="button"
                   onClick={(e) => { e.stopPropagation(); goPrev(); }}
                   aria-label="Previous photo"
-                  className="absolute left-3 top-1/2 -translate-y-1/2 z-20 p-2 rounded-full bg-background/70 hover:bg-background text-foreground shadow"
+                  className="absolute left-4 top-1/2 -translate-y-1/2 z-20 h-10 w-10 rounded-full bg-white/10 hover:bg-white/25 text-white flex items-center justify-center shadow-lg backdrop-blur transition-all"
                 >
-                  <ChevronLeft className="h-5 w-5" strokeWidth={2.5} />
+                  <ChevronLeft className="h-6 w-6" strokeWidth={2.5} />
                 </button>
                 <button
                   type="button"
                   onClick={(e) => { e.stopPropagation(); goNext(); }}
                   aria-label="Next photo"
-                  className="absolute right-3 top-1/2 -translate-y-1/2 z-20 p-2 rounded-full bg-background/70 hover:bg-background text-foreground shadow"
+                  className="absolute right-4 top-1/2 -translate-y-1/2 z-20 h-10 w-10 rounded-full bg-white/10 hover:bg-white/25 text-white flex items-center justify-center shadow-lg backdrop-blur transition-all"
                 >
-                  <ChevronRight className="h-5 w-5" strokeWidth={2.5} />
+                  <ChevronRight className="h-6 w-6" strokeWidth={2.5} />
                 </button>
-                <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-20 text-xs px-2 py-1 rounded bg-background/70 text-foreground">
+                <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 text-xs font-medium px-2.5 py-1 rounded-full bg-slate-900/80 backdrop-blur border border-white/10 text-white/90">
                   {safeIndex + 1} / {photos!.length}
                 </div>
               </>
@@ -653,7 +650,7 @@ export function PhotoLightbox({
             {readOnly && (
               <button
                 onClick={onClose}
-                className="absolute top-3 right-3 z-30 p-1.5 rounded-md bg-background/80 hover:bg-background transition-colors"
+                className="absolute top-4 right-4 z-30 p-1.5 rounded-full bg-black/60 text-white hover:bg-black/80 transition-colors"
                 aria-label="Close"
               >
                 <X className="h-5 w-5" strokeWidth={2.5} />
@@ -662,7 +659,7 @@ export function PhotoLightbox({
             {!readOnly && (
               <button
                 onClick={onClose}
-                className="absolute top-3 right-3 z-30 p-1.5 rounded-md bg-background/80 hover:bg-background transition-colors md:hidden"
+                className="absolute top-4 right-4 z-30 p-1.5 rounded-full bg-black/60 text-white hover:bg-black/80 transition-colors md:hidden"
                 aria-label="Close"
               >
                 <X className="h-5 w-5" strokeWidth={2.5} />
@@ -671,92 +668,121 @@ export function PhotoLightbox({
           </div>
 
           {!readOnly && (
-          <div className="relative flex flex-col h-full border-l border-border min-h-0">
-            <button
-              onClick={onClose}
-              className="absolute top-3 right-3 z-10 p-1.5 rounded-md hover:bg-muted transition-colors"
-              aria-label="Close"
-            >
-              <X className="h-5 w-5" strokeWidth={2.5} />
-            </button>
+          <div className="relative flex flex-col h-full bg-card border-l border-border min-h-0 justify-between shadow-lg">
+            
+            {/* Scrollable Inspector Body */}
+            <div className="overflow-y-auto flex-1 min-h-0 p-5 space-y-5">
+              
+              {/* Header: Location & Close Button */}
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <h2 className="text-lg font-bold text-foreground leading-snug truncate">
+                    {location?.name || "Untitled location"}
+                  </h2>
+                  {addressLine && (
+                    <p className="text-xs text-muted-foreground mt-0.5 flex items-center gap-1 truncate">
+                      <MapPin className="h-3.5 w-3.5 shrink-0 text-muted-foreground" strokeWidth={2.2} />
+                      <span className="truncate">{addressLine}</span>
+                    </p>
+                  )}
+                  {photo.lat != null && photo.lng != null && (
+                    <a
+                      href={getNavigationUrl(`${photo.lat},${photo.lng}`)}
+                      onClick={(e) => openNavigation(`${photo.lat},${photo.lng}`, e)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-xs text-primary hover:underline mt-1 inline-flex items-center gap-1 font-mono"
+                    >
+                      <MapPin className="h-3 w-3" strokeWidth={2.5} />
+                      {photo.lat.toFixed(6)}, {photo.lng.toFixed(6)}
+                    </a>
+                  )}
+                </div>
 
-            <div className="overflow-y-auto flex-1 min-h-0">
-              <div className="px-5 pt-5 pb-4">
-                <h2 className="text-xl font-bold text-foreground pr-8 leading-tight">
-                  {location?.name || "Untitled location"}
-                </h2>
-                {addressLine && (
-                  <p className="text-xs text-muted-foreground mt-1 flex items-center gap-1">
-                    <MapPin className="h-3 w-3" strokeWidth={2.5} /> {addressLine}
-                  </p>
-                )}
-                {photo.lat != null && photo.lng != null && (
-                  <a
-                    href={getNavigationUrl(`${photo.lat},${photo.lng}`)} onClick={(e) => openNavigation(`${photo.lat},${photo.lng}`, e)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-xs text-primary hover:underline mt-1 flex items-center gap-1 font-mono"
-                  >
-                    <MapPin className="h-3 w-3" strokeWidth={2.5} />
-                    {photo.lat.toFixed(6)}, {photo.lng.toFixed(6)}
-                  </a>
-                )}
+                <button
+                  onClick={onClose}
+                  className="text-muted-foreground hover:text-foreground p-1.5 rounded-lg hover:bg-muted transition-colors shrink-0"
+                  aria-label="Close"
+                >
+                  <X className="h-5 w-5" strokeWidth={2.5} />
+                </button>
+              </div>
 
-                <div className="mt-4 flex items-center gap-3">
-                  <Avatar className="h-9 w-9">
-                    <AvatarFallback className="bg-primary text-primary-foreground text-xs font-semibold">
+              {/* Uploader Card */}
+              <div className="flex items-center justify-between p-3 rounded-xl bg-muted/60 border border-border/80">
+                <div className="flex items-center gap-2.5">
+                  <Avatar className="h-8 w-8">
+                    <AvatarFallback className="bg-primary text-primary-foreground text-xs font-bold">
                       {uploaderInitials}
                     </AvatarFallback>
                   </Avatar>
-                  <div>
-                    <p className="text-sm font-semibold text-foreground">{uploaderName}</p>
-                    <p className="text-xs text-muted-foreground">
-                      <span className="opacity-60">Taken</span>{" "}
+                  <div className="leading-tight">
+                    <p className="text-xs font-bold text-foreground">{uploaderName}</p>
+                    <p className="text-[11px] text-muted-foreground">
                       {format(parseISO(photo.taken_at || photo.created_at), "MM/dd/yyyy, h:mm a")} {localTimeZone}
-                    </p>
-                    <p className="text-xs text-muted-foreground">
-                      <span className="opacity-60">Uploaded</span>{" "}
-                      {format(parseISO(photo.created_at), "MM/dd/yyyy, h:mm a")} {localTimeZone}
                     </p>
                   </div>
                 </div>
+              </div>
 
-                <div className="mt-4 flex items-center flex-wrap gap-2">
-                  {photo.category ? (
-                    <Badge variant="secondary" className="gap-1 pr-1">
-                      <Tag className="h-3 w-3" strokeWidth={2.5} /> {photo.category}
+              {/* Tags Section */}
+              <div>
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-bold text-foreground flex items-center gap-1">
+                    <Tag className="h-3.5 w-3.5 text-primary" strokeWidth={2.2} />
+                    Tags
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {photo.category && (
+                    <Badge variant="default" className="gap-1 pr-1 bg-primary text-primary-foreground font-semibold text-xs">
+                      {photo.category}
                       <button
                         onClick={() => setTag(null)}
-                        className="ml-1 p-0.5 rounded hover:bg-background/50"
+                        className="ml-0.5 p-0.5 rounded hover:bg-primary-foreground/20"
                         aria-label="Remove tag"
                       >
                         <X className="h-3 w-3" strokeWidth={2.5} />
                       </button>
                     </Badge>
-                  ) : (
-                    <span className="text-xs font-semibold text-primary flex items-center gap-1">
-                      <Tag className="h-3.5 w-3.5" strokeWidth={2.5} /> Add Tag
-                    </span>
                   )}
-                  <div className="flex flex-wrap gap-1.5">
-                    {TAG_OPTIONS.filter((t) => t !== photo.category).map((t) => (
-                      <button
-                        key={t}
-                        onClick={() => setTag(t)}
-                        className="text-xs px-2 py-1 rounded-md border border-border hover:bg-muted transition-colors"
-                      >
-                        {t}
-                      </button>
-                    ))}
-                  </div>
+                  {TAG_OPTIONS.filter((t) => t !== photo.category).map((t) => (
+                    <button
+                      key={t}
+                      onClick={() => setTag(t)}
+                      className="text-xs px-2.5 py-1 rounded-lg border border-border bg-card hover:bg-muted font-medium transition-colors text-muted-foreground hover:text-foreground"
+                    >
+                      + {t}
+                    </button>
+                  ))}
                 </div>
               </div>
 
-              <Separator />
-
-              <div className="px-5 py-4">
+              {/* Tasks Section (CompanyCam style) */}
+              <div className="pt-2 border-t border-border/60">
                 <div className="flex items-center justify-between mb-2">
-                  <h3 className="text-sm font-bold text-foreground">Description</h3>
+                  <span className="text-xs font-bold text-foreground flex items-center gap-1">
+                    <CheckSquare className="h-3.5 w-3.5 text-primary" strokeWidth={2.2} />
+                    Tasks
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => toast({ title: "Tasks", description: "Attach task to location" })}
+                    className="text-xs font-bold text-primary hover:underline inline-flex items-center gap-1"
+                  >
+                    <PlusCircle className="h-3.5 w-3.5" />
+                    New Task
+                  </button>
+                </div>
+                <div className="text-xs text-muted-foreground italic bg-muted/40 p-2.5 rounded-lg border border-dashed border-border text-center">
+                  No tasks attached to this photo.
+                </div>
+              </div>
+
+              {/* Description Section */}
+              <div className="pt-2 border-t border-border/60">
+                <div className="flex items-center justify-between mb-1.5">
+                  <h3 className="text-xs font-bold text-foreground">Description</h3>
                   {!editingCaption && (
                     <button
                       onClick={() => { setCaptionDraft(photo.caption || ""); setEditingCaption(true); }}
@@ -773,34 +799,34 @@ export function PhotoLightbox({
                       onChange={(e) => setCaptionDraft(e.target.value)}
                       placeholder="Add a description…"
                       rows={3}
+                      className="text-xs"
                       autoFocus
                     />
                     <div className="flex justify-end gap-2">
-                      <Button size="sm" variant="ghost" onClick={() => setEditingCaption(false)}>Cancel</Button>
-                      <Button size="sm" onClick={saveCaption}>
+                      <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => setEditingCaption(false)}>Cancel</Button>
+                      <Button size="sm" className="h-7 text-xs" onClick={saveCaption}>
                         <Check className="h-3.5 w-3.5 mr-1" strokeWidth={2.5} /> Save
                       </Button>
                     </div>
                   </div>
                 ) : photo.caption ? (
-                  <p className="text-sm text-foreground whitespace-pre-wrap">{photo.caption}</p>
+                  <p className="text-xs text-foreground bg-muted/50 p-2.5 rounded-lg border border-border whitespace-pre-wrap">{photo.caption}</p>
                 ) : (
-                  <p className="text-sm text-muted-foreground italic">No description yet.</p>
+                  <p className="text-xs text-muted-foreground italic">No description yet.</p>
                 )}
               </div>
 
-              <Separator />
-
-              <div className="px-5 py-4">
-                <h3 className="text-sm font-bold text-foreground flex items-center gap-2 mb-3">
-                  <MessageCircle className="h-4 w-4" strokeWidth={2.5} />
+              {/* Comments Section */}
+              <div className="pt-2 border-t border-border/60">
+                <h3 className="text-xs font-bold text-foreground flex items-center gap-1.5 mb-2.5">
+                  <MessageCircle className="h-3.5 w-3.5 text-primary" strokeWidth={2.2} />
                   Comments
                   {comments.length > 0 && (
                     <span className="text-xs font-normal text-muted-foreground">({comments.length})</span>
                   )}
                 </h3>
                 {comments.length === 0 ? (
-                  <p className="text-xs text-muted-foreground italic">No comments yet. Be the first.</p>
+                  <p className="text-xs text-muted-foreground italic">No comments yet.</p>
                 ) : (
                   <ul className="space-y-3">
                     {comments.map((c) => {
@@ -808,16 +834,16 @@ export function PhotoLightbox({
                       const initials = name.split(" ").map((n) => n[0]).join("").toUpperCase().slice(0, 2);
                       const mine = c.user_id === user?.id;
                       return (
-                        <li key={c.id} className="flex gap-2.5">
-                          <Avatar className="h-7 w-7 shrink-0">
-                            <AvatarFallback className="bg-muted text-foreground text-[10px] font-semibold">
+                        <li key={c.id} className="flex gap-2">
+                          <Avatar className="h-6 w-6 shrink-0 mt-0.5">
+                            <AvatarFallback className="bg-primary/10 text-primary text-[9px] font-bold">
                               {initials || "??"}
                             </AvatarFallback>
                           </Avatar>
-                          <div className="flex-1 min-w-0">
+                          <div className="flex-1 min-w-0 bg-muted/40 p-2 rounded-lg border border-border/50">
                             <div className="flex items-baseline gap-2">
-                              <span className="text-xs font-semibold text-foreground truncate">{name}</span>
-                              <span className="text-[10px] text-muted-foreground">
+                              <span className="text-[11px] font-bold text-foreground truncate">{name}</span>
+                              <span className="text-[9px] text-muted-foreground">
                                 {formatDistanceToNow(parseISO(c.created_at), { addSuffix: true })}
                               </span>
                               {mine && (
@@ -830,7 +856,7 @@ export function PhotoLightbox({
                                 </button>
                               )}
                             </div>
-                            <p className="text-sm text-foreground whitespace-pre-wrap break-words">{c.body}</p>
+                            <p className="text-xs text-foreground whitespace-pre-wrap break-words mt-0.5">{c.body}</p>
                           </div>
                         </li>
                       );
@@ -839,9 +865,11 @@ export function PhotoLightbox({
                   </ul>
                 )}
               </div>
+
             </div>
 
-            <div className="border-t border-border p-3 bg-background">
+            {/* Bottom Sticky Comment Input */}
+            <div className="border-t border-border p-3 bg-muted/30">
               <form
                 onSubmit={(e) => { e.preventDefault(); postComment(); }}
                 className="flex gap-2"
@@ -849,19 +877,23 @@ export function PhotoLightbox({
                 <Input
                   value={commentDraft}
                   onChange={(e) => setCommentDraft(e.target.value)}
-                  placeholder="Add a comment…"
+                  placeholder="Add a comment… (@ to mention)"
+                  className="h-8 text-xs bg-background"
                   disabled={posting}
                 />
                 <Button
                   type="submit"
-                  size="icon"
+                  size="sm"
+                  className="h-8 px-3 text-xs font-bold gap-1"
                   disabled={!commentDraft.trim() || posting}
                   aria-label="Post comment"
                 >
-                  <Send className="h-4 w-4" strokeWidth={2.5} />
+                  <Send className="h-3.5 w-3.5" strokeWidth={2.5} />
+                  Post
                 </Button>
               </form>
             </div>
+
           </div>
           )}
         </div>

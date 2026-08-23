@@ -65,12 +65,12 @@ function useDebouncedCallback(fn: () => void, delay: number) {
 async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, userId: string | undefined) {
   const selectedDayOfWeek = new Date(dateStr + "T12:00:00").getDay();
   const profilesQuery = supabase.from("profiles").select("user_id, full_name, agent_type").order("full_name");
-  const visitQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, location_id").eq("scheduled_date", dateStr);
+  const visitQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, property_id").eq("scheduled_date", dateStr);
   const jobQuery = supabase.from("jobs").select("assigned_agent_id, status, completed_at, created_at").eq("scheduled_date", dateStr).not("status", "eq", "cancelled");
-  const requestQuery = supabase.from("requests").select("assigned_to, status, updated_at").eq("scheduled_date", dateStr).not("status", "eq", "archived").not("assigned_to", "is", null);
+  const requestQuery = supabase.from("requests").select("assigned_to, status, updated_at").eq("scheduled_date", dateStr).not("status", "eq", "closed").not("assigned_to", "is", null);
   const locsQuery = supabase
     .from("route_assignments")
-    .select("id, location_id, agent_id, visit_frequency, route_order, anchor_date, end_date, day_of_week")
+    .select("id, property_id, agent_id, visit_frequency, route_order, anchor_date, end_date, day_of_week")
     .eq("day_of_week", selectedDayOfWeek)
     .eq("active", true);
   const photosQuery = supabase.from("location_photos").select("uploaded_by").gte("created_at", dateStr + "T00:00:00").lt("created_at", dateStr + "T23:59:59.999");

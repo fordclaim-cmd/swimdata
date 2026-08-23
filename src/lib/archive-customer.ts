@@ -26,25 +26,31 @@ export async function archiveCustomers(
 ): Promise<void> {
   if (ids.length === 0) return;
 
-  const { data: locs } = await supabase
-    .from("locations")
+  const { data: props } = await supabase
+    .from("properties")
     .select("id")
     .in("customer_id", ids);
-  const locIds = (locs || []).map((l) => l.id);
+  const propertyIds = (props || []).map((p) => p.id);
 
-  if (locIds.length > 0) {
-    // Pull pools off routes first so nothing regenerates behind us.
-    await supabase.from("route_assignments").update({ active: false }).in("location_id", locIds);
+  if (propertyIds.length > 0) {
+    // Pull pools off routes first so nothing regenerates behind us. Deactivating
+    // the route assignment is what clears the assigned agent now that the agent
+    // lives on route_assignments rather than on the property row.
+    await supabase.from("route_assignments").update({ active: false }).in("property_id", propertyIds);
+    // Cancelling the agreement is what stops monthly billing now that the
+    // monthly flag is derived from service_agreements.rate_type.
     await supabase
-      .from("locations")
-      .update({ active: false, monthly_service_client: false, assigned_agent_id: null })
-      .in("id", locIds);
+      .from("service_agreements")
+      .update({ status: "cancelled" })
+      .in("property_id", propertyIds)
+      .eq("status", "active");
+    await supabase.from("properties").update({ active: false }).in("id", propertyIds);
 
     const today = toDateOnlyString(new Date());
     await supabase
       .from("visits")
       .delete()
-      .in("location_id", locIds)
+      .in("property_id", propertyIds)
       .gte("scheduled_date", today)
       .in("status", ["scheduled"]);
   }

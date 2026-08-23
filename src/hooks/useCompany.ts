@@ -59,9 +59,9 @@ export function useCompany(): CompanyAccess {
       const { data, error } = await supabase
         .from("companies")
         .select(
-          "id, name, slug, status, plan, trial_ends_at, addon_photo_app, " +
-            "stripe_platform_customer_id, stripe_connect_account_id, " +
-            "connect_charges_enabled, connect_payouts_enabled, timezone",
+          // Kept as one literal: a concatenated select widens to `string`, which
+          // defeats PostgREST's response typing and yields GenericStringError.
+          "id, name, slug, status, plan, trial_ends_at, addon_photo_app, stripe_platform_customer_id, stripe_connect_account_id, connect_charges_enabled, connect_payouts_enabled, timezone",
         )
         .eq("id", companyId!)
         .maybeSingle();

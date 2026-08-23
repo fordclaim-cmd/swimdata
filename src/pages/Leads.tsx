@@ -866,10 +866,9 @@ export default function Leads() {
       const { data: settings } = await supabase
         .from("company_settings")
         .select("google_ads_webhook_url")
-        .eq("id", 1)
         .maybeSingle();
 
-      const webhookUrl = (settings as any)?.google_ads_webhook_url;
+      const webhookUrl = settings?.google_ads_webhook_url;
       if (!webhookUrl) return;
 
       // Fetch full customer data for attribution fields

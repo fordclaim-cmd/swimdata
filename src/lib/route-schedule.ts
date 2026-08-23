@@ -6,20 +6,20 @@ export type LocationSchedule = {
   techIds: string[];
 };
 
-/** Active (non-expired) route assignments grouped by location. */
-export async function fetchLocationSchedules(locationIds?: string[]): Promise<Record<string, LocationSchedule>> {
+/** Active (non-expired) route assignments grouped by property. */
+export async function fetchLocationSchedules(propertyIds?: string[]): Promise<Record<string, LocationSchedule>> {
   const today = new Date().toISOString().slice(0, 10);
   let q = supabase
     .from("route_assignments")
-    .select("location_id, agent_id, day_of_week, end_date, active")
+    .select("property_id, agent_id, day_of_week, end_date, active")
     .eq("active", true)
     .or(`end_date.is.null,end_date.gte.${today}`);
-  if (locationIds && locationIds.length) q = q.in("location_id", locationIds);
+  if (propertyIds && propertyIds.length) q = q.in("property_id", propertyIds);
   const { data } = await q;
   const map: Record<string, LocationSchedule> = {};
   for (const r of data || []) {
-    if (!r.location_id) continue;
-    const entry = (map[r.location_id] ||= { days: [], techIds: [] });
+    if (!r.property_id) continue;
+    const entry = (map[r.property_id] ||= { days: [], techIds: [] });
     if (typeof r.day_of_week === "number" && !entry.days.includes(r.day_of_week)) entry.days.push(r.day_of_week);
     if (r.agent_id && !entry.techIds.includes(r.agent_id)) entry.techIds.push(r.agent_id);
   }

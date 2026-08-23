@@ -57,10 +57,10 @@ export async function fetchRouteChanges(rangeStart: string, rangeEnd: string, lo
     paginateAll<any>((from, to) =>
       supabase
         .from("visits")
-        .select(`location_id, created_at, locations!inner(${LOCATION_SELECT})`)
+        .select(`property_id, created_at, locations!inner(${LOCATION_SELECT})`)
         .not("agent_id", "is", null)
-        .not("location_id", "is", null)
-        .in("visit_type", ["weekly_maintenance", "biweekly_maintenance", "triweekly_maintenance"])
+        .not("property_id", "is", null)
+        .in("visit_type", ["recurring"])
         .gte("created_at", rangeStart)
         .lte("created_at", rangeEnd)
         .order("created_at")
