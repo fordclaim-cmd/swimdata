@@ -72,7 +72,7 @@ async function fetchHomeDashboard() {
     supabase.from("customers").select("id", { count: "exact", head: true }).eq("status", "active"),
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true),
     supabase.from("requests").select("id, title, status, requested_date, customers(name)").eq("status", "new").order("requested_date", { ascending: false }).limit(5),
-    supabase.from("requests").select("id, title, status, requested_date, customers(name)").eq("status", "overdue").order("requested_date", { ascending: false }).limit(5),
+    supabase.from("requests").select("id, title, status, requested_date, customers(name)").eq("status", "new").lt("scheduled_date", today).order("requested_date", { ascending: false }).limit(5),
     supabase.from("quotes").select("id, status, amount_total, subject, customers(name), created_at").in("status", ["draft", "sent"]).order("created_at", { ascending: false }).limit(20),
     supabase.from("jobs").select("id, status, estimated_cost, scheduled_date, title, customers(name), customer_id").is("deleted_at", null).not("status", "eq", "cancelled").gte("scheduled_date", lastMonthStart).limit(500),
     supabase.from("visits").select("id", { count: "exact", head: true }).eq("scheduled_date", today).not("status", "eq", "cancelled"),
@@ -81,7 +81,7 @@ async function fetchHomeDashboard() {
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true).is("assigned_agent_id", null),
     supabase.from("expenses").select("amount").gte("expense_date", thisMonthStart).lte("expense_date", thisMonthEnd).limit(1000),
     supabase.from("locations").select("id, customer_id, service_cost, name, address, customers(name)").eq("active", true).eq("monthly_service_client", true).limit(1000),
-    supabase.from("customer_subscriptions").select("customer_id, location_id, status").eq("status", "active").limit(1000),
+    supabase.from("customer_subscriptions").select("customer_id, property_id, status").eq("status", "active").limit(1000),
     supabase.from("customer_payment_methods").select("customer_id, autopay_enabled").eq("autopay_enabled", true).limit(1000),
   ]);
 
@@ -127,13 +127,13 @@ async function fetchHomeDashboard() {
 
   // Upcoming jobs this week
   const upcomingJobs = (jobsData || []).filter(j =>
-    (j.status === "scheduled" || j.status === "pending") &&
+    (j.status === "scheduled" || j.status === "unscheduled") &&
     j.scheduled_date && j.scheduled_date >= weekStart && j.scheduled_date <= weekEnd
   );
   const upcomingJobsValue = upcomingJobs.reduce((s, j) => s + (j.estimated_cost || 0), 0);
   const activeJobsList = (jobsData || []).filter(j => j.status === "in_progress" || j.status === "scheduled");
   const activeJobs = activeJobsList.length;
-  const completedJobs = (jobsData || []).filter(j => j.status === "completed").length;
+  const completedJobs = (jobsData || []).filter(j => j.status === "complete").length;
 
   // Revenue breakdown
   const paidThisMonth = thisMonthInvoices.filter(i => i.status === "paid");
@@ -153,7 +153,7 @@ async function fetchHomeDashboard() {
   // Week-over-week job comparison
   const lastWeekStart = format(startOfWeek(subMonths(now, 0), { weekStartsOn: 0 }), "yyyy-MM-dd");
   const lastMonthJobs = (jobsData || []).filter(j =>
-    (j.status === "scheduled" || j.status === "pending") &&
+    (j.status === "scheduled" || j.status === "unscheduled") &&
     j.scheduled_date && j.scheduled_date >= lastMonthStart && j.scheduled_date <= lastMonthEnd
   );
 
@@ -162,7 +162,7 @@ async function fetchHomeDashboard() {
 
   // Uninvoiced monthly pools: active monthly locations without subscription/autopay and no paid/sent invoice this month
   const subCustomerIds = new Set((activeSubscriptions || []).map(s => s.customer_id));
-  const subLocationIds = new Set((activeSubscriptions || []).map(s => s.location_id).filter(Boolean));
+  const subPropertyIds = new Set((activeSubscriptions || []).map(s => s.property_id).filter(Boolean));
   const autopayCustomerIds = new Set((autopayMethods || []).map(m => m.customer_id));
 
   const thisMonthInvoiceCustomerIds = new Set(
@@ -172,8 +172,8 @@ async function fetchHomeDashboard() {
   );
 
   const uninvoicedMonthlyList = (monthlyLocations || []).filter(loc => {
-    // Exclude if has active subscription for this location or customer
-    if (subLocationIds.has(loc.id) || subCustomerIds.has(loc.customer_id)) return false;
+    // Exclude if has active subscription for this property or customer
+    if (subPropertyIds.has(loc.id) || subCustomerIds.has(loc.customer_id)) return false;
     // Exclude if customer has autopay enabled
     if (autopayCustomerIds.has(loc.customer_id)) return false;
     // Include if no invoice sent/paid this month for this customer

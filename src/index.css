@@ -57,40 +57,51 @@ body:has(.marketing-page) {
 
 @layer base {
   :root {
-    /* ===== Jobber Atlantis semantic colors ===== */
+    /* ===== OnePolerApp brand palette =====
+       Retuned 2026-08-23 from the taupe/muted "Atlantis" set so the signed-in
+       app matches the marketing site. The marketing pages use literal
+       `sofi-*` Tailwind colors; the app uses this CSS-variable contract, so
+       the ONE correct way to re-theme ~300 components is to retune these
+       values — not to sprinkle sofi- classes through the component tree.
+       Hex source of truth is tailwind.config.ts `sofi`:
+         blue #0066FF  navy #0A1F3F  yellow #FFD400
+         tile #E6F0FF  tint #F5F8FF  hairline #E5EAF2  slate #5A6878     */
 
-    /* Jobber web: white main canvas; taupe reserved for sidebar + mobile */
     --background: 0 0% 100%;
-    /* Body text: Atlantis `text` — dark blue-grey */
-    --foreground: 198 35% 21%;
+    /* Body text: sofi navy — ink, never pure black */
+    --foreground: 216 73% 14%;
 
-    /* Surfaces are pure white cards on the taupe canvas */
     --card: 0 0% 100%;
-    --card-foreground: 198 35% 21%;
+    --card-foreground: 216 73% 14%;
 
     --popover: 0 0% 100%;
-    --popover-foreground: 198 35% 21%;
+    --popover-foreground: 216 73% 14%;
 
-    /* Brand blue (interactive) */
-    --primary: 207 60% 34%;
+    /* Brand blue (interactive) — sofi blue #0066FF */
+    --primary: 216 100% 50%;
     --primary-foreground: 0 0% 100%;
 
-    --secondary: 40 9% 85%;            /* taupe-300 */
-    --secondary-foreground: 197 90% 12%;
+    --secondary: 222 100% 98%;         /* sofi tint  #F5F8FF */
+    --secondary-foreground: 216 73% 14%;
 
-    --muted: 40 9% 85%;
-    --muted-foreground: 197 21% 36%;   /* Atlantis text--secondary */
+    --muted: 222 100% 98%;             /* sofi tint  #F5F8FF */
+    --muted-foreground: 212 14% 41%;   /* sofi slate #5A6878 */
 
-    /* Focus/selection tint: blue lightest */
-    --accent: 207 30% 94%;
-    --accent-foreground: 207 64% 18%;
+    /* Focus/selection tint — sofi tile #E6F0FF */
+    --accent: 216 100% 95%;
+    --accent-foreground: 216 73% 14%;
 
-    --destructive: 6 64% 51%;          /* Atlantis red */
+    --destructive: 6 64% 51%;
     --destructive-foreground: 0 0% 100%;
 
-    --border: 200 13% 87%;             /* Atlantis border */
-    --input: 200 13% 87%;
-    --ring: 207 60% 34%;
+    --border: 217 33% 92%;             /* sofi hairline #E5EAF2 */
+    --input: 217 33% 92%;
+    --ring: 216 100% 50%;
+
+    /* Sunshine accent #FFD400 — highlights and badges, never body text:
+       yellow on white fails contrast, so pair it with --foreground. */
+    --brand-accent: 50 100% 50%;
+    --brand-accent-foreground: 216 73% 14%;
 
     /* Radius scale — Atlantis: base 8px, large 16px */
     --radius: 0.5rem;                  /* 8px — buttons, inputs */
@@ -183,33 +194,40 @@ body:has(.marketing-page) {
   }
 
   .dark {
-    --background: 30 4% 11%;
-    --foreground: 195 12% 94%;
+    /* Dark is not an inversion: #0066FF on a dark ground is too heavy and the
+       navy ink becomes the background. Hue is held at 216 so the brand reads
+       the same; lightness is lifted until text and controls stay legible. */
+    --background: 216 45% 8%;
+    --foreground: 216 30% 94%;
 
-    --card: 30 3% 15%;
-    --card-foreground: 195 12% 94%;
+    --card: 216 40% 12%;
+    --card-foreground: 216 30% 94%;
 
-    --popover: 30 3% 15%;
-    --popover-foreground: 195 12% 94%;
+    --popover: 216 40% 12%;
+    --popover-foreground: 216 30% 94%;
 
-    --primary: 207 40% 55%;
-    --primary-foreground: 197 90% 12%;
+    /* Lifted brand blue — carries white text on the dark card. */
+    --primary: 216 100% 66%;
+    --primary-foreground: 216 73% 10%;
 
-    --secondary: 40 3% 23%;
-    --secondary-foreground: 195 12% 94%;
+    --secondary: 216 30% 18%;
+    --secondary-foreground: 216 30% 94%;
 
-    --muted: 40 3% 23%;
-    --muted-foreground: 196 12% 70%;
+    --muted: 216 30% 18%;
+    --muted-foreground: 214 18% 70%;
 
-    --accent: 207 50% 16%;
-    --accent-foreground: 207 60% 92%;
+    --accent: 216 55% 20%;
+    --accent-foreground: 216 100% 88%;
 
-    --destructive: 6 64% 51%;
+    --destructive: 6 64% 55%;
     --destructive-foreground: 216 40% 98%;
 
-    --border: 40 3% 23%;
-    --input: 40 3% 23%;
-    --ring: 207 40% 55%;
+    --border: 216 28% 22%;
+    --input: 216 28% 22%;
+    --ring: 216 100% 66%;
+
+    --brand-accent: 50 100% 55%;
+    --brand-accent-foreground: 216 73% 10%;
 
     --gold: 51 64% 49%;
     --gold-foreground: 51 64% 24%;

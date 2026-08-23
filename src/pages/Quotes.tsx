@@ -42,7 +42,7 @@ const statusConfig: Record<string, { label: string; dotColor: string }> = {
   converted: { label: "Converted", dotColor: STATUS_DOT.primary },
   rejected: { label: "Rejected", dotColor: STATUS_DOT.destructive },
   changes_requested: { label: "Changes Requested", dotColor: STATUS_DOT.info },
-  archived: { label: "Archived", dotColor: STATUS_DOT.neutral },
+  expired: { label: "Archived", dotColor: STATUS_DOT.neutral },
 };
 
 type SortKey = "customer" | "date" | "status" | "total";
@@ -119,7 +119,7 @@ export default function Quotes() {
     const converted = quotes.filter(q => q.status === "converted").length;
     const rejected = quotes.filter(q => q.status === "rejected").length;
     const changes_requested = quotes.filter(q => q.status === "changes_requested").length;
-    const archived = quotes.filter(q => q.status === "archived").length;
+    const archived = quotes.filter(q => q.status === "expired").length;
     const total = quotes.length;
     const conversionRate = total > 0 ? Math.round((converted / total) * 100) : 0;
     const sentTotal = quotes.filter(q => q.status === "sent").reduce((s, q) => s + (q.amount_total || 0), 0);
@@ -230,7 +230,7 @@ export default function Quotes() {
     if (selectedIds.size === 0) return;
     setBulkArchiving(true);
     const ids = Array.from(selectedIds);
-    const { error } = await supabase.from("quotes").update({ status: "archived" }).in("id", ids);
+    const { error } = await supabase.from("quotes").update({ status: "expired" }).in("id", ids);
     setBulkArchiving(false);
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });

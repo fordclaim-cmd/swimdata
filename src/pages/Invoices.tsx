@@ -177,7 +177,7 @@ export default function Invoices() {
   const { data: activeSubscriptions = [], isLoading: subsLoading } = useQuery({
     queryKey: ["uninvoiced-subscriptions"],
     queryFn: async () => {
-      const data = await sbData<any[]>(supabase.from("customer_subscriptions").select("customer_id, location_id").eq("status", "active"));
+      const data = await sbData<any[]>(supabase.from("customer_subscriptions").select("customer_id, property_id").eq("status", "active"));
       return data || [];
     },
     enabled: canAccess && activeTab === "uninvoiced",
@@ -197,7 +197,7 @@ export default function Invoices() {
   const uninvoicedList = useMemo(() => {
     if (activeTab !== "uninvoiced") return [];
     const subCustomerIds = new Set(activeSubscriptions.map((s: any) => s.customer_id));
-    const subLocationIds = new Set(activeSubscriptions.map((s: any) => s.location_id).filter(Boolean));
+    const subLocationIds = new Set(activeSubscriptions.map((s: any) => s.property_id).filter(Boolean));
     const autopayCustomerIds = new Set(autopayMethods.map((m: any) => m.customer_id));
     const thisMonthInvoiceCustomerIds = new Set(
       invoices
@@ -398,7 +398,7 @@ export default function Invoices() {
       const amountCents = Math.round(parseFloat(recurringAmount) * 100);
       const { error } = await supabase.from("recurring_invoice_configs").insert({
         customer_id: recurringCustomerId,
-        location_id: recurringLocationId || null,
+        property_id: recurringLocationId || null,
         description: recurringDescription || "Monthly Pool Service",
         amount: amountCents,
         day_of_month: parseInt(recurringDay),

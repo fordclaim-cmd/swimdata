@@ -35,9 +35,10 @@ export function JobPhotos({ jobId, locationId, location }: Props) {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("location_photos")
-        .select("id, photo_url, caption, category, created_at, location_id, uploaded_by, media_type, taken_at, lat, lng")
+        // `property_id` is a select alias over the real property_id column,
+        // kept only because LightboxPhoto is shared with other call sites.
+        .select("id, photo_url, caption, category, created_at, property_id:property_id, uploaded_by, media_type, taken_at, lat, lng")
         .eq("job_id", jobId)
-        .is("deleted_at", null)
         .order("created_at", { ascending: false });
       if (error) throw error;
       return (data || []) as LightboxPhoto[];

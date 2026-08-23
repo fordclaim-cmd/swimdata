@@ -8,6 +8,7 @@ import { ArrowLeft, Plus, User, MapPin, Loader2, Megaphone } from "lucide-react"
 import { toast } from "sonner";
 import { logActivity } from "@/lib/activity-log";
 import { geocodeAddress, coordsFor } from "@/lib/geocode";
+import { updatePrimaryBodyOfWater, upsertRouteAssignment, upsertServiceAgreement } from "@/lib/property-write";
 import PhoneInput from "@/components/PhoneInput";
 import CustomerCombobox from "@/components/CustomerCombobox";
 import { formatZip, formatState } from "@/lib/address-utils";
@@ -210,26 +211,37 @@ export default function AddCustomer() {
     if (!assignedTechId && !allowNoTech) { setNoRoutePrompt(true); return; }
 
     setSaving(true);
-    const { error } = await supabase
-      .from("locations")
+    const coords = await coordsFor({ address, city, state: normalizeState(state) || state, zip });
+    const { data: prop, error } = await supabase
+      .from("properties")
       .insert({
         customer_id: customerId,
-        assigned_agent_id: assignedTechId || null,
-        name: poolName.trim() || address.trim(),
-        address: address.trim(),
+        nickname: poolName.trim() || address.trim(),
+        line1: address.trim(),
         city: city.trim(),
         state: normalizeState(state) || state.trim(),
-        zip: zip.trim(),
-        ...(await coordsFor({ address, city, state: normalizeState(state) || state, zip })),
-        pool_size: poolSize.trim() || null,
-        day_of_week: dayOfWeek,
-        // service_cost is stored in cents — convert dollars → cents on save.
-        service_cost: serviceCost ? Math.round(parseFloat(serviceCost) * 100) : null,
+        postal_code: zip.trim(),
+        latitude: coords.lat,
+        longitude: coords.lng,
         service_notes: serviceNotes.trim() || null,
         gate_code: gateCode.trim() || null,
         pet_info: petInfo.trim() || null,
+      })
+      .select("id")
+      .single();
+    if (error || !prop) { setSaving(false); toast.error("Failed to create pool"); console.error(error); return; }
+    // Pool size belongs to the body of water the property just auto-created; the
+    // technician and day to a route assignment; the price to a service agreement.
+    if (poolSize.trim()) {
+      await updatePrimaryBodyOfWater(prop.id, { pool_size: poolSize.trim() });
+    }
+    await upsertRouteAssignment(prop.id, { agentId: assignedTechId || null, dayOfWeek });
+    if (serviceCost) {
+      // service_cost is stored in cents — convert dollars → cents on save.
+      await upsertServiceAgreement(customerId, prop.id, {
+        serviceCost: Math.round(parseFloat(serviceCost) * 100),
       });
-    if (error) { setSaving(false); toast.error("Failed to create pool"); console.error(error); return; }
+    }
 
     if (assignedTechId) {
       // Active route assignment exists → this record is a real client.

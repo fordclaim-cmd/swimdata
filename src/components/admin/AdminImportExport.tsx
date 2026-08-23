@@ -1,6 +1,12 @@
 import { useState, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import {
+  toVisitFrequency,
+  updatePrimaryBodyOfWater,
+  upsertRouteAssignment,
+  upsertServiceAgreement,
+} from "@/lib/property-write";
 import { useAuth } from "@/hooks/useAuth";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -439,33 +445,44 @@ export default function AdminImportExport() {
             }
 
             if (existing) {
-              const { error } = await supabase.from("locations").update({
-                assigned_agent_id: agentId,
-                day_of_week: dayOfWeek,
-                visit_frequency: visitFrequency as any,
-                city: getValue(row, "city") || undefined,
-                state: getValue(row, "state") || undefined,
-                zip: getValue(row, "zip") || undefined,
-                notes: getValue(row, "notes") || undefined,
-              }).eq("id", existing.id);
-              if (error) throw error;
+              // Address parts live on the property; the tech, day and cadence
+              // live on its active route assignment.
+              const propPatch = {
+                ...(getValue(row, "city") ? { city: getValue(row, "city") } : {}),
+                ...(getValue(row, "state") ? { state: getValue(row, "state") } : {}),
+                ...(getValue(row, "zip") ? { postal_code: getValue(row, "zip") } : {}),
+                ...(getValue(row, "notes") ? { access_notes: getValue(row, "notes") } : {}),
+              };
+              if (Object.keys(propPatch).length > 0) {
+                const { error } = await supabase.from("properties").update(propPatch).eq("id", existing.id);
+                if (error) throw error;
+              }
+              const { error: routeErr } = await upsertRouteAssignment(existing.id, {
+                agentId,
+                dayOfWeek,
+                visitFrequency: toVisitFrequency(visitFrequency),
+              });
+              if (routeErr) throw routeErr;
               updated++;
               seenAddressesThisRun.add(addrKey);
               addLog({ row: rowNum, status: "updated", message: "Existing location updated", customer: customerName, address });
             } else {
-              const { data: loc, error } = await supabase.from("locations").insert({
+              const { data: loc, error } = await supabase.from("properties").insert({
                 customer_id: customerId,
-                name: getValue(row, "location_name") || address,
-                address,
+                nickname: getValue(row, "location_name") || address,
+                line1: address,
                 city: getValue(row, "city") || null,
                 state: getValue(row, "state") || null,
-                zip: getValue(row, "zip") || null,
-                day_of_week: dayOfWeek,
-                visit_frequency: visitFrequency as any,
-                assigned_agent_id: agentId,
-                notes: getValue(row, "notes") || null,
+                postal_code: getValue(row, "zip") || null,
+                access_notes: getValue(row, "notes") || null,
               }).select("id").single();
               if (error) throw error;
+              const { error: routeErr } = await upsertRouteAssignment(loc.id, {
+                agentId,
+                dayOfWeek,
+                visitFrequency: toVisitFrequency(visitFrequency),
+              });
+              if (routeErr) throw routeErr;
               locByAddress.set(addrKey, { id: loc.id, customer_id: customerId });
               seenAddressesThisRun.add(addrKey);
               locations++;
@@ -525,17 +542,34 @@ export default function AdminImportExport() {
         // service_cost is stored in cents — CSV column is dollars.
         const serviceCost = costStr ? Math.round(parseFloat(costStr) * 100) : null;
 
-        const { error: locError } = await supabase.from("locations").insert({
-          customer_id: customerId, name: getValue(row, "location_name") || `${customerName}'s Pool`,
-          address, city: getValue(row, "city") || null, state: getValue(row, "state") || null, zip: getValue(row, "zip") || null,
-          pool_size: getValue(row, "pool_size") || null, pool_type: getValue(row, "pool_type") || null,
-          pool_surface: getValue(row, "pool_surface") || null, chemical_preferences: getValue(row, "chemical_preferences") || null,
-          day_of_week: dayOfWeek, service_cost: serviceCost,
-          visit_frequency: visitFrequency as any, assigned_agent_id: user?.id || null,
+        const { data: prop, error: locError } = await supabase.from("properties").insert({
+          customer_id: customerId, nickname: getValue(row, "location_name") || `${customerName}'s Pool`,
+          line1: address, city: getValue(row, "city") || null, state: getValue(row, "state") || null,
+          postal_code: getValue(row, "zip") || null,
           gate_code: getValue(row, "gate_code") || null, pet_info: getValue(row, "pet_info") || null,
-          notes: getValue(row, "notes") || null, service_notes: getValue(row, "service_notes") || null,
-        });
+          access_notes: getValue(row, "notes") || null, service_notes: getValue(row, "service_notes") || null,
+        }).select("id").single();
         if (locError) throw locError;
+        // The pool description belongs to the body of water the property just
+        // auto-created; the route and the price to their own records.
+        const frequency = toVisitFrequency(visitFrequency);
+        const { error: waterErr } = await updatePrimaryBodyOfWater(prop.id, {
+          pool_size: getValue(row, "pool_size") || null,
+          pool_type: getValue(row, "pool_type") || null,
+          surface_type: getValue(row, "pool_surface") || null,
+          chemical_preferences: getValue(row, "chemical_preferences") || null,
+        });
+        if (waterErr) throw waterErr;
+        const { error: routeErr } = await upsertRouteAssignment(prop.id, {
+          agentId: user?.id || null, dayOfWeek, visitFrequency: frequency,
+        });
+        if (routeErr) throw routeErr;
+        if (serviceCost != null) {
+          const { error: agrErr } = await upsertServiceAgreement(customerId, prop.id, {
+            serviceCost, visitFrequency: frequency,
+          });
+          if (agrErr) throw agrErr;
+        }
         locations++;
         addLog({ row: rowNum, status: "created", message: "Location created", customer: customerName, address });
       } catch (err: any) { console.error("Row import error:", err); errors++; addLog({ row: rowNum, status: "error", message: err?.message || String(err), customer: customerName0, address: address0 }); }

@@ -4854,10 +4854,13 @@ export type Database = {
           action: string
           actor_id: string | null
           agent_id: string | null
+          assignment_id: string | null
           changed_at: string
           company_id: string
           day_of_week: number | null
+          details: Json | null
           id: string
+          location_label: string | null
           previous_agent_id: string | null
           previous_day_of_week: number | null
           previous_route_order: number | null
@@ -4869,10 +4872,13 @@ export type Database = {
           action: string
           actor_id?: string | null
           agent_id?: string | null
+          assignment_id?: string | null
           changed_at?: string
           company_id?: string
           day_of_week?: number | null
+          details?: Json | null
           id?: string
+          location_label?: string | null
           previous_agent_id?: string | null
           previous_day_of_week?: number | null
           previous_route_order?: number | null
@@ -4884,10 +4890,13 @@ export type Database = {
           action?: string
           actor_id?: string | null
           agent_id?: string | null
+          assignment_id?: string | null
           changed_at?: string
           company_id?: string
           day_of_week?: number | null
+          details?: Json | null
           id?: string
+          location_label?: string | null
           previous_agent_id?: string | null
           previous_day_of_week?: number | null
           previous_route_order?: number | null
@@ -4937,6 +4946,13 @@ export type Database = {
             isOneToOne: false
             referencedRelation: "user_roles"
             referencedColumns: ["user_id"]
+          },
+          {
+            foreignKeyName: "route_change_log_assignment_id_fkey"
+            columns: ["assignment_id"]
+            isOneToOne: false
+            referencedRelation: "route_assignments"
+            referencedColumns: ["id"]
           },
           {
             foreignKeyName: "route_change_log_company_id_fkey"
@@ -5070,6 +5086,153 @@ export type Database = {
           },
           {
             foreignKeyName: "route_drop_alerts_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+        ]
+      }
+      route_edit_locks: {
+        Row: {
+          agent_id: string
+          company_id: string
+          day_of_week: number
+          id: string
+          locked_at: string
+          locked_by: string | null
+        }
+        Insert: {
+          agent_id: string
+          company_id?: string
+          day_of_week: number
+          id?: string
+          locked_at?: string
+          locked_by?: string | null
+        }
+        Update: {
+          agent_id?: string
+          company_id?: string
+          day_of_week?: number
+          id?: string
+          locked_at?: string
+          locked_by?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "route_edit_locks_agent_id_fkey"
+            columns: ["agent_id"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "route_edit_locks_agent_id_fkey"
+            columns: ["agent_id"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "route_edit_locks_agent_id_fkey"
+            columns: ["agent_id"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["user_id"]
+          },
+          {
+            foreignKeyName: "route_edit_locks_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "route_edit_locks_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+          {
+            foreignKeyName: "route_edit_locks_locked_by_fkey"
+            columns: ["locked_by"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "route_edit_locks_locked_by_fkey"
+            columns: ["locked_by"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "route_edit_locks_locked_by_fkey"
+            columns: ["locked_by"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["user_id"]
+          },
+        ]
+      }
+      route_stop_snapshots: {
+        Row: {
+          agent_id: string | null
+          company_id: string
+          day_of_week: number | null
+          id: string
+          snapshot_date: string
+          stop_count: number
+        }
+        Insert: {
+          agent_id?: string | null
+          company_id?: string
+          day_of_week?: number | null
+          id?: string
+          snapshot_date?: string
+          stop_count?: number
+        }
+        Update: {
+          agent_id?: string | null
+          company_id?: string
+          day_of_week?: number | null
+          id?: string
+          snapshot_date?: string
+          stop_count?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "route_stop_snapshots_agent_id_fkey"
+            columns: ["agent_id"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "route_stop_snapshots_agent_id_fkey"
+            columns: ["agent_id"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "route_stop_snapshots_agent_id_fkey"
+            columns: ["agent_id"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["user_id"]
+          },
+          {
+            foreignKeyName: "route_stop_snapshots_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "route_stop_snapshots_company_id_fkey"
             columns: ["company_id"]
             isOneToOne: false
             referencedRelation: "v_company_usage"
@@ -5688,15 +5851,20 @@ export type Database = {
           caption: string | null
           company_id: string
           compressed_at: string | null
+          content_hash: string | null
           created_at: string
+          deleted_at: string | null
+          deleted_by: string | null
           derivatives_ready: boolean
+          equipment_scanned_at: string | null
           id: string
           job_id: string | null
           lat: number | null
           lng: number | null
           media_type: string | null
           phase: string | null
-          property_id: string
+          property_id: string | null
+          request_id: string | null
           storage_path: string
           taken_at: string
           taken_by: string | null
@@ -5707,15 +5875,20 @@ export type Database = {
           caption?: string | null
           company_id?: string
           compressed_at?: string | null
+          content_hash?: string | null
           created_at?: string
+          deleted_at?: string | null
+          deleted_by?: string | null
           derivatives_ready?: boolean
+          equipment_scanned_at?: string | null
           id?: string
           job_id?: string | null
           lat?: number | null
           lng?: number | null
           media_type?: string | null
           phase?: string | null
-          property_id: string
+          property_id?: string | null
+          request_id?: string | null
           storage_path: string
           taken_at?: string
           taken_by?: string | null
@@ -5726,15 +5899,20 @@ export type Database = {
           caption?: string | null
           company_id?: string
           compressed_at?: string | null
+          content_hash?: string | null
           created_at?: string
+          deleted_at?: string | null
+          deleted_by?: string | null
           derivatives_ready?: boolean
+          equipment_scanned_at?: string | null
           id?: string
           job_id?: string | null
           lat?: number | null
           lng?: number | null
           media_type?: string | null
           phase?: string | null
-          property_id?: string
+          property_id?: string | null
+          request_id?: string | null
           storage_path?: string
           taken_at?: string
           taken_by?: string | null
@@ -5770,6 +5948,27 @@ export type Database = {
             referencedColumns: ["company_id"]
           },
           {
+            foreignKeyName: "visit_photos_deleted_by_fkey"
+            columns: ["deleted_by"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "visit_photos_deleted_by_fkey"
+            columns: ["deleted_by"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "visit_photos_deleted_by_fkey"
+            columns: ["deleted_by"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["user_id"]
+          },
+          {
             foreignKeyName: "visit_photos_property_id_fkey"
             columns: ["property_id"]
             isOneToOne: false
@@ -5789,6 +5988,13 @@ export type Database = {
             isOneToOne: false
             referencedRelation: "v_property_water"
             referencedColumns: ["property_id"]
+          },
+          {
+            foreignKeyName: "visit_photos_request_id_fkey"
+            columns: ["request_id"]
+            isOneToOne: false
+            referencedRelation: "requests"
+            referencedColumns: ["id"]
           },
           {
             foreignKeyName: "visit_photos_taken_by_fkey"
@@ -6442,8 +6648,12 @@ export type Database = {
           category: string | null
           company_id: string | null
           compressed_at: string | null
+          content_hash: string | null
           created_at: string | null
+          deleted_at: string | null
+          deleted_by: string | null
           derivatives_ready: boolean | null
+          equipment_scanned_at: string | null
           id: string | null
           job_id: string | null
           lat: number | null
@@ -6451,17 +6661,23 @@ export type Database = {
           media_type: string | null
           photo_url: string | null
           property_id: string | null
+          request_id: string | null
           taken_at: string | null
           uploaded_by: string | null
           visit_id: string | null
+          water_body_id: string | null
         }
         Insert: {
           caption?: string | null
           category?: string | null
           company_id?: string | null
           compressed_at?: string | null
+          content_hash?: string | null
           created_at?: string | null
+          deleted_at?: string | null
+          deleted_by?: string | null
           derivatives_ready?: boolean | null
+          equipment_scanned_at?: string | null
           id?: string | null
           job_id?: string | null
           lat?: number | null
@@ -6469,17 +6685,23 @@ export type Database = {
           media_type?: string | null
           photo_url?: string | null
           property_id?: string | null
+          request_id?: string | null
           taken_at?: string | null
           uploaded_by?: string | null
           visit_id?: string | null
+          water_body_id?: string | null
         }
         Update: {
           caption?: string | null
           category?: string | null
           company_id?: string | null
           compressed_at?: string | null
+          content_hash?: string | null
           created_at?: string | null
+          deleted_at?: string | null
+          deleted_by?: string | null
           derivatives_ready?: boolean | null
+          equipment_scanned_at?: string | null
           id?: string | null
           job_id?: string | null
           lat?: number | null
@@ -6487,11 +6709,27 @@ export type Database = {
           media_type?: string | null
           photo_url?: string | null
           property_id?: string | null
+          request_id?: string | null
           taken_at?: string | null
           uploaded_by?: string | null
           visit_id?: string | null
+          water_body_id?: string | null
         }
         Relationships: [
+          {
+            foreignKeyName: "visit_photos_body_of_water_id_fkey"
+            columns: ["water_body_id"]
+            isOneToOne: false
+            referencedRelation: "bodies_of_water"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "visit_photos_body_of_water_id_fkey"
+            columns: ["water_body_id"]
+            isOneToOne: false
+            referencedRelation: "water_bodies"
+            referencedColumns: ["id"]
+          },
           {
             foreignKeyName: "visit_photos_company_id_fkey"
             columns: ["company_id"]
@@ -6505,6 +6743,27 @@ export type Database = {
             isOneToOne: false
             referencedRelation: "v_company_usage"
             referencedColumns: ["company_id"]
+          },
+          {
+            foreignKeyName: "visit_photos_deleted_by_fkey"
+            columns: ["deleted_by"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "visit_photos_deleted_by_fkey"
+            columns: ["deleted_by"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "visit_photos_deleted_by_fkey"
+            columns: ["deleted_by"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["user_id"]
           },
           {
             foreignKeyName: "visit_photos_property_id_fkey"
@@ -6526,6 +6785,13 @@ export type Database = {
             isOneToOne: false
             referencedRelation: "v_property_water"
             referencedColumns: ["property_id"]
+          },
+          {
+            foreignKeyName: "visit_photos_request_id_fkey"
+            columns: ["request_id"]
+            isOneToOne: false
+            referencedRelation: "requests"
+            referencedColumns: ["id"]
           },
           {
             foreignKeyName: "visit_photos_taken_by_fkey"
@@ -6904,10 +7170,23 @@ export type Database = {
       }
     }
     Functions: {
+      acquire_route_edit_lock: {
+        Args: { _agent: string; _day: number; _user: string }
+        Returns: boolean
+      }
+      assign_route_day_tech: {
+        Args: { _day: number; _new_agent: string }
+        Returns: number
+      }
       auth_claims: { Args: never; Returns: Json }
       auth_company_id: { Args: never; Returns: string }
       auth_record_scope: { Args: never; Returns: string }
       auth_role: { Args: never; Returns: string }
+      check_route_stop_drops: { Args: never; Returns: number }
+      clear_route_stops: {
+        Args: { _agent: string; _day: number; _ids: string[] }
+        Returns: number
+      }
       create_company: {
         Args: {
           _name: string
@@ -6918,18 +7197,86 @@ export type Database = {
         Returns: string
       }
       custom_access_token_hook: { Args: { event: Json }; Returns: Json }
+      delete_email: {
+        Args: { message_id: number; queue_name: string }
+        Returns: boolean
+      }
+      enqueue_email: {
+        Args: { payload: Json; queue_name: string }
+        Returns: number
+      }
+      get_assignable_staff: {
+        Args: never
+        Returns: {
+          agent_type: string
+          full_name: string
+          user_id: string
+        }[]
+      }
+      get_lead_comm_stats: {
+        Args: never
+        Returns: {
+          customer_id: string
+          last_outbound_at: string
+          outbound_calls: number
+          outbound_texts: number
+          outbound_total: number
+        }[]
+      }
+      get_lead_last_contact: {
+        Args: never
+        Returns: {
+          customer_id: string
+          last_contacted_at: string
+        }[]
+      }
+      get_own_agent_type: { Args: { _user_id: string }; Returns: string }
       has_company_role: { Args: { _roles: string[] }; Returns: boolean }
       has_entitlement: { Args: { _feature: string }; Returns: boolean }
       has_grant: {
         Args: { _key: Database["public"]["Enums"]["grant_key"] }
         Returns: boolean
       }
+      has_role: { Args: { _role: string; _user_id: string }; Returns: boolean }
+      materialize_route_visits: {
+        Args: { days_ahead?: number }
+        Returns: number
+      }
+      move_route_day: {
+        Args: {
+          _agent: string
+          _dry_run?: boolean
+          _from_date: string
+          _from_day: number
+          _mode?: string
+          _to_day: number
+        }
+        Returns: Json
+      }
+      move_to_dlq: {
+        Args: {
+          dlq_name: string
+          message_id: number
+          payload: Json
+          source_queue: string
+        }
+        Returns: number
+      }
       next_document_number: {
         Args: { _company: string; _doc_type: string }
         Returns: number
       }
+      norm_phone: { Args: { _p: string }; Returns: string }
       plan_pool_limit: { Args: { p_plan: string }; Returns: number }
       plan_property_limit: { Args: { _plan: string }; Returns: number }
+      read_email_batch: {
+        Args: { batch_size: number; queue_name: string; vt: number }
+        Returns: {
+          message: Json
+          msg_id: number
+          read_ct: number
+        }[]
+      }
       reading_def: {
         Args: {
           p_code: string
@@ -6937,10 +7284,94 @@ export type Database = {
         }
         Returns: string
       }
+      reassign_route_stops: {
+        Args: {
+          _agent: string
+          _day: number
+          _ids: string[]
+          _new_agent: string
+        }
+        Returns: number
+      }
+      rebuild_route_day: {
+        Args: {
+          _agent: string
+          _day: number
+          _dry_run?: boolean
+          _end: string
+          _start: string
+        }
+        Returns: Json
+      }
+      release_route_edit_lock: {
+        Args: { _agent: string; _day: number }
+        Returns: undefined
+      }
+      remove_location_from_route: {
+        Args: { _location_id: string }
+        Returns: number
+      }
+      reorder_route_stops: {
+        Args: {
+          _agent: string
+          _boundary?: string
+          _day: number
+          _ids: string[]
+        }
+        Returns: undefined
+      }
+      route_sync_issues: {
+        Args: never
+        Returns: {
+          assignment_agent_id: string
+          assignment_agent_name: string
+          assignment_day: number
+          assignment_id: string
+          customer_name: string
+          location_active: boolean
+          location_id: string
+          location_name: string
+          next_visit_date: string
+          reason: string
+          visit_agent_id: string
+          visit_agent_name: string
+          visit_count: number
+          visit_days: number[]
+        }[]
+      }
+      run_route_trigger_regression_tests: {
+        Args: never
+        Returns: {
+          detail: string
+          passed: boolean
+          test_name: string
+        }[]
+      }
       storage_tenant_buckets: { Args: never; Returns: string[] }
+      swap_route_day_techs: {
+        Args: {
+          _agent_a: string
+          _agent_b: string
+          _day_a: number
+          _day_b: number
+        }
+        Returns: Json
+      }
+      sync_assignment_from_visits: {
+        Args: { _agent_id: string; _day: number; _location_id: string }
+        Returns: string
+      }
+      sync_visits_from_assignment: {
+        Args: { _location_id: string }
+        Returns: number
+      }
       tenantize: {
         Args: { _restrictive_fence?: boolean; _table: string }
         Returns: undefined
+      }
+      unassign_route_day: {
+        Args: { _agent: string; _day: number }
+        Returns: number
       }
     }
     Enums: {

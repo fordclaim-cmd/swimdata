@@ -32,7 +32,7 @@ import { removeStoredPaths } from "@/lib/storage-utils";
 import { PhotoLightbox, type LightboxPhoto } from "@/components/PhotoLightbox";
 import { parseDateOnly } from "@/lib/date-only";
 
-type TaskStatus = "open" | "in_progress" | "completed" | "cancelled";
+type TaskStatus = "open" | "in_progress" | "done" | "cancelled";
 type TaskPriority = "low" | "normal" | "high" | "urgent";
 
 interface TaskRow {
@@ -44,7 +44,7 @@ interface TaskRow {
   status: string;
   priority: string;
   customer_id: string | null;
-  location_id: string | null;
+  property_id: string | null;
   assigned_to: string | null;
   created_by: string | null;
   completed_at: string | null;
@@ -55,7 +55,7 @@ interface TaskRow {
 const statusConfig: Record<TaskStatus, { label: string; color: string; icon: React.ElementType }> = {
   open: { label: "Open", color: "bg-blue-100 text-blue-800", icon: Clock },
   in_progress: { label: "In Progress", color: "bg-amber-100 text-amber-800", icon: AlertCircle },
-  completed: { label: "Completed", color: "bg-green-100 text-green-800", icon: CheckCircle2 },
+  done: { label: "Completed", color: "bg-green-100 text-green-800", icon: CheckCircle2 },
   cancelled: { label: "Cancelled", color: "bg-muted text-muted-foreground", icon: X },
 };
 
@@ -87,7 +87,7 @@ export default function Tasks() {
   const [priority, setPriority] = useState<TaskPriority>("normal");
   const [status, setStatus] = useState<TaskStatus>("open");
   const [customerId, setCustomerId] = useState<string>("");
-  const [locationId, setLocationId] = useState<string>("");
+  const [propertyId, setPropertyId] = useState<string>("");
   const [assignedTo, setAssignedTo] = useState<string>("");
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
 
@@ -175,7 +175,7 @@ export default function Tasks() {
     setPriority("normal");
     setStatus("open");
     setCustomerId("");
-    setLocationId("");
+    setPropertyId("");
     setAssignedTo("");
     setPendingFiles([]);
     setEditingTask(null);
@@ -190,7 +190,7 @@ export default function Tasks() {
     setPriority(task.priority as TaskPriority);
     setStatus(task.status as TaskStatus);
     setCustomerId(task.customer_id || "");
-    setLocationId(task.location_id || "");
+    setPropertyId(task.property_id || "");
     setAssignedTo(task.assigned_to || "");
     setPendingFiles([]);
     setDialogOpen(true);
@@ -246,14 +246,14 @@ export default function Tasks() {
         priority,
         status,
         customer_id: customerId || null,
-        location_id: locationId || null,
+        property_id: propertyId || null,
         assigned_to: assignedTo || null,
       };
 
       if (editingTask) {
         // completed_at must track status in BOTH directions — reopening a task
         // used to keep the stale completion timestamp forever.
-        payload.completed_at = status === "completed" ? new Date().toISOString() : null;
+        payload.completed_at = status === "done" ? new Date().toISOString() : null;
         const { error } = await supabase.from("tasks").update(payload).eq("id", editingTask.id);
         if (error) throw error;
         if (pendingFiles.length > 0) await uploadFiles(editingTask.id, pendingFiles);
@@ -268,7 +268,7 @@ export default function Tasks() {
       queryClient.invalidateQueries({ queryKey: ["tasks"] });
       queryClient.invalidateQueries({ queryKey: ["task-attachments"] });
       toast({ title: editingTask ? "Task updated" : "Task created" });
-      const taskAction = editingTask ? (status === "completed" && editingTask.status !== "completed" ? "completed" : "updated") : "created";
+      const taskAction = editingTask ? (status === "done" && editingTask.status !== "done" ? "completed" : "updated") : "created";
       logActivity({ action: taskAction, entityType: "task", entityId: editingTask?.id, entityLabel: subject });
       setDialogOpen(false);
       resetForm();
@@ -354,7 +354,7 @@ export default function Tasks() {
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <Label>Customer</Label>
-                    <Select value={customerId} onValueChange={(v) => { setCustomerId(v); setLocationId(""); }}>
+                    <Select value={customerId} onValueChange={(v) => { setCustomerId(v); setPropertyId(""); }}>
                       <SelectTrigger><SelectValue placeholder="Select customer" /></SelectTrigger>
                       <SelectContent>
                         {customers.map((c) => (
@@ -365,7 +365,7 @@ export default function Tasks() {
                   </div>
                   <div>
                     <Label>Location</Label>
-                    <Select value={locationId} onValueChange={setLocationId}>
+                    <Select value={propertyId} onValueChange={setPropertyId}>
                       <SelectTrigger><SelectValue placeholder="Select location" /></SelectTrigger>
                       <SelectContent>
                         {filteredLocations.map((l) => (
@@ -437,7 +437,7 @@ export default function Tasks() {
                         <SelectContent>
                           <SelectItem value="open">Open</SelectItem>
                           <SelectItem value="in_progress">In Progress</SelectItem>
-                          <SelectItem value="completed">Completed</SelectItem>
+                          <SelectItem value="done">Completed</SelectItem>
                           <SelectItem value="cancelled">Cancelled</SelectItem>
                         </SelectContent>
                       </Select>
@@ -479,7 +479,6 @@ export default function Tasks() {
                           caption: a.caption ?? null,
                           category: null,
                           created_at: a.created_at,
-                          location_id: "",
                           uploaded_by: a.uploaded_by ?? null,
                           media_type: a.file_type === "video" ? "video" : "photo",
                         }));
@@ -524,7 +523,7 @@ export default function Tasks() {
               <SelectItem value="all">All Status</SelectItem>
               <SelectItem value="open">Open</SelectItem>
               <SelectItem value="in_progress">In Progress</SelectItem>
-              <SelectItem value="completed">Completed</SelectItem>
+              <SelectItem value="done">Completed</SelectItem>
               <SelectItem value="cancelled">Cancelled</SelectItem>
             </SelectContent>
           </Select>
@@ -554,10 +553,10 @@ export default function Tasks() {
                         </div>
                         <div className="flex items-center gap-3 mt-1.5 text-xs text-muted-foreground flex-wrap">
                           {task.customer_id && <span>{getCustomerName(task.customer_id)}</span>}
-                          {task.location_id && <span>• {getLocationName(task.location_id)}</span>}
+                          {task.property_id && <span>• {getLocationName(task.property_id)}</span>}
                           {task.assigned_to && <span>• Assigned: {getProfileName(task.assigned_to)}</span>}
                           {task.due_date && (
-                            <span className={cn(parseDateOnly(task.due_date) < new Date() && task.status !== "completed" ? "text-destructive font-medium" : "")}>
+                            <span className={cn(parseDateOnly(task.due_date) < new Date() && task.status !== "done" ? "text-destructive font-medium" : "")}>
                               • Due: {format(new Date(task.due_date + "T00:00:00"), "MMM d, yyyy")}
                             </span>
                           )}

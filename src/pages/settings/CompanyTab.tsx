@@ -43,6 +43,7 @@ import ExpenseTrackingTab from "@/pages/settings/ExpenseTrackingTab";
 function CompanySettingsContent() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
+  const { companyId } = useAuth();
   const [companyName, setCompanyName] = useState("");
   const [phone, setPhone] = useState("");
   const [website, setWebsite] = useState("");
@@ -80,7 +81,9 @@ function CompanySettingsContent() {
   ]);
 
   useEffect(() => {
-    supabase.from("company_settings").select("*").eq("id", 1).maybeSingle().then(({ data, error }) => {
+    // company_settings is a per-tenant singleton keyed on company_id, so RLS
+    // already narrows the read to exactly one row.
+    supabase.from("company_settings").select("*").maybeSingle().then(({ data, error }) => {
       // If the load fails, keep Save disabled: upserting the blank defaults
       // would silently overwrite the real company record.
       if (error) setLoadError(error.message);
@@ -97,42 +100,57 @@ function CompanySettingsContent() {
         setCountry(data.country || "United States");
         setTaxName(data.tax_name || "Sales Tax");
         setTaxId(data.tax_id || "");
-        setTaxIdSecondary((data as any).tax_id_secondary || "");
-        setTaxDescription((data as any).tax_description || "");
+        setTaxIdSecondary(data.tax_id_secondary || "");
+        setTaxDescription(data.tax_description || "");
         setTaxRate(String(data.tax_rate || 0));
         setCcSurchargePct(String(data.cc_surcharge_pct ?? 3));
-        setTimezone((data as any).timezone || "America/New_York");
         setDateFormat(data.date_format || "MM/DD/YYYY");
         setTimeFormat(data.time_format || "12h");
         setFirstDay(data.first_day || "sunday");
-        setShowBusinessHours((data as any).show_business_hours ?? true);
+        setShowBusinessHours(data.show_business_hours ?? true);
         if (data.business_hours) setBusinessHours(data.business_hours as any);
       }
       setLoaded(true);
     });
   }, []);
 
+  // The tenant's timezone lives on `companies`, not on company_settings.
+  useEffect(() => {
+    if (!companyId) return;
+    supabase
+      .from("companies")
+      .select("timezone")
+      .eq("id", companyId)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (data?.timezone) setTimezone(data.timezone);
+      });
+  }, [companyId]);
+
   const handleSave = async () => {
     setSaving(true);
+    // company_id defaults to the caller's tenant and is the singleton's key.
     const { error } = await supabase.from("company_settings").upsert({
-      id: 1,
       company_name: companyName,
       phone, email, website, street1, street2, city, state, zip, country,
       tax_name: taxName, tax_id: taxId, tax_rate: parseFloat(taxRate) || 0,
       tax_id_secondary: taxIdSecondary,
       tax_description: taxDescription,
       cc_surcharge_pct: parseFloat(ccSurchargePct) || 0,
-      timezone,
       date_format: dateFormat, time_format: timeFormat, first_day: firstDay,
       show_business_hours: showBusinessHours,
       business_hours: businessHours,
       updated_at: new Date().toISOString(),
-    } as any);
+    }, { onConflict: "company_id" });
+    const tzError = companyId
+      ? (await supabase.from("companies").update({ timezone }).eq("id", companyId)).error
+      : null;
     setSaving(false);
-    if (error) {
-      toast({ title: "Error saving settings", description: error.message, variant: "destructive" });
+    if (error || tzError) {
+      toast({ title: "Error saving settings", description: (error ?? tzError)!.message, variant: "destructive" });
     } else {
       queryClient.invalidateQueries({ queryKey: ["company-settings"] });
+      queryClient.invalidateQueries({ queryKey: ["company", companyId] });
       toast({ title: "Settings updated" });
     }
   };

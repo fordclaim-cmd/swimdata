@@ -1,6 +1,12 @@
 import { useState, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import {
+  toVisitFrequency,
+  updatePrimaryBodyOfWater,
+  upsertRouteAssignment,
+  upsertServiceAgreement,
+} from "@/lib/property-write";
 import { useAuth } from "@/hooks/useAuth";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -254,28 +260,39 @@ export default function ImportData() {
             const freqStr = getValue(row, "frequency").toLowerCase().replace(/[^a-z ]/g, "");
             const visitFrequency = FREQUENCY_MAP[freqStr] || "weekly_maintenance";
             const costStr = getValue(row, "service_cost").replace(/[^0-9.]/g, "");
-            const { error: locError } = await supabase.from("locations").insert({
+            const { data: prop, error: locError } = await supabase.from("properties").insert({
               customer_id: customerId,
-              name: getValue(row, "location_name") || address,
-              address,
+              nickname: getValue(row, "location_name") || address,
+              line1: address,
               city: getValue(row, "city") || null,
               state: getValue(row, "state") || null,
-              zip: getValue(row, "zip") || null,
-              pool_size: getValue(row, "pool_size") || null,
-              pool_type: getValue(row, "pool_type") || null,
-              pool_surface: getValue(row, "pool_surface") || null,
-              chemical_preferences: getValue(row, "chemical_preferences") || null,
-              day_of_week: dayOfWeek,
-              // service_cost is stored in cents — CSV column is dollars.
-              service_cost: costStr ? Math.round(parseFloat(costStr) * 100) : null,
-              visit_frequency: visitFrequency as any,
-              assigned_agent_id: user?.id || null,
+              postal_code: getValue(row, "zip") || null,
               gate_code: getValue(row, "gate_code") || null,
               pet_info: getValue(row, "pet_info") || null,
-              notes: getValue(row, "notes") || null,
+              access_notes: getValue(row, "notes") || null,
               service_notes: getValue(row, "service_notes") || null,
-            });
+            }).select("id").single();
             if (locError) throw locError;
+            // Pool description, route and price each live on their own record.
+            const frequency = toVisitFrequency(visitFrequency);
+            const { error: waterErr } = await updatePrimaryBodyOfWater(prop.id, {
+              pool_size: getValue(row, "pool_size") || null,
+              pool_type: getValue(row, "pool_type") || null,
+              surface_type: getValue(row, "pool_surface") || null,
+              chemical_preferences: getValue(row, "chemical_preferences") || null,
+            });
+            if (waterErr) throw waterErr;
+            const { error: routeErr } = await upsertRouteAssignment(prop.id, {
+              agentId: user?.id || null, dayOfWeek, visitFrequency: frequency,
+            });
+            if (routeErr) throw routeErr;
+            if (costStr) {
+              // service_cost is stored in cents — CSV column is dollars.
+              const { error: agrErr } = await upsertServiceAgreement(customerId, prop.id, {
+                serviceCost: Math.round(parseFloat(costStr) * 100), visitFrequency: frequency,
+              });
+              if (agrErr) throw agrErr;
+            }
             created++;
             existingKey.add(key);
           } catch (err) {
@@ -342,31 +359,38 @@ export default function ImportData() {
             const existingLocId = locByKey.get(key);
 
             if (existingLocId) {
-              const { error: upErr } = await supabase.from("locations").update({
-                assigned_agent_id: agentId,
-                day_of_week: dayOfWeek,
-                visit_frequency: visitFrequency as any,
-                city: getValue(row, "city") || undefined,
-                state: getValue(row, "state") || undefined,
-                zip: getValue(row, "zip") || undefined,
-                notes: getValue(row, "notes") || undefined,
-              }).eq("id", existingLocId);
-              if (upErr) throw upErr;
+              // Address parts live on the property; the tech, day and cadence
+              // live on its active route assignment.
+              const propPatch = {
+                ...(getValue(row, "city") ? { city: getValue(row, "city") } : {}),
+                ...(getValue(row, "state") ? { state: getValue(row, "state") } : {}),
+                ...(getValue(row, "zip") ? { postal_code: getValue(row, "zip") } : {}),
+                ...(getValue(row, "notes") ? { access_notes: getValue(row, "notes") } : {}),
+              };
+              if (Object.keys(propPatch).length > 0) {
+                const { error: upErr } = await supabase.from("properties").update(propPatch).eq("id", existingLocId);
+                if (upErr) throw upErr;
+              }
+              const { error: routeErr } = await upsertRouteAssignment(existingLocId, {
+                agentId, dayOfWeek, visitFrequency: toVisitFrequency(visitFrequency),
+              });
+              if (routeErr) throw routeErr;
               updated++;
             } else {
-              const { data: locIns, error: locErr } = await supabase.from("locations").insert({
+              const { data: locIns, error: locErr } = await supabase.from("properties").insert({
                 customer_id: customerId,
-                name: getValue(row, "location_name") || address,
-                address,
+                nickname: getValue(row, "location_name") || address,
+                line1: address,
                 city: getValue(row, "city") || null,
                 state: getValue(row, "state") || null,
-                zip: getValue(row, "zip") || null,
-                day_of_week: dayOfWeek,
-                visit_frequency: visitFrequency as any,
-                assigned_agent_id: agentId,
-                notes: getValue(row, "notes") || null,
+                postal_code: getValue(row, "zip") || null,
+                access_notes: getValue(row, "notes") || null,
               }).select("id").single();
               if (locErr) throw locErr;
+              const { error: routeErr } = await upsertRouteAssignment(locIns.id, {
+                agentId, dayOfWeek, visitFrequency: toVisitFrequency(visitFrequency),
+              });
+              if (routeErr) throw routeErr;
               locByKey.set(key, locIns.id);
               created++;
             }

@@ -43,12 +43,12 @@ import { JobPhotos } from "@/components/JobPhotos";
 import { fetchRouteTechs } from "@/lib/route-techs";
 
 const statusConfig: Record<string, { label: string; color: string; dot: string; icon: any }> = {
-  pending: { label: "Pending", color: "bg-amber-50 text-amber-700 border-amber-200", dot: "bg-amber-500", icon: Clock },
+  unscheduled: { label: "Unscheduled", color: "bg-amber-50 text-amber-700 border-amber-200", dot: "bg-amber-500", icon: Clock },
   scheduled: { label: "Scheduled", color: "bg-blue-50 text-blue-700 border-blue-200", dot: "bg-blue-500", icon: CalendarDays },
   in_progress: { label: "In Progress", color: "bg-primary/5 text-primary border-primary/20", dot: "bg-primary", icon: Wrench },
-  completed: { label: "Completed", color: "bg-success-surface text-success-on-surface border-success/20", dot: "bg-success", icon: CheckCircle2 },
+  complete: { label: "Completed", color: "bg-success-surface text-success-on-surface border-success/20", dot: "bg-success", icon: CheckCircle2 },
+  invoiced: { label: "Invoiced", color: "bg-muted text-muted-foreground border-border", dot: "bg-muted-foreground", icon: Pause },
   cancelled: { label: "Cancelled", color: "bg-muted text-muted-foreground border-border", dot: "bg-muted-foreground", icon: XCircle },
-  on_hold: { label: "On Hold", color: "bg-muted text-muted-foreground border-border", dot: "bg-muted-foreground", icon: Pause },
 };
 
 const jobTypeLabels: Record<string, string> = {
@@ -73,8 +73,6 @@ export default function JobDetail() {
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const isMobile = useIsMobile();
-  const [notesValue, setNotesValue] = useState<string | null>(null);
-  const [savingNotes, setSavingNotes] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
   const [clientPreviewOpen, setClientPreviewOpen] = useState(false);
@@ -97,7 +95,7 @@ export default function JobDetail() {
   const { data: docSettings } = useQuery({
     queryKey: ["document-settings-for-job"],
     queryFn: async () => {
-      const { data } = await supabase.from("document_settings").select("job_contract_disclaimer, job_show_signature_line").eq("id", 1).single();
+      const { data } = await supabase.from("document_settings").select("job_contract_disclaimer, job_show_signature_line").maybeSingle();
       return data;
     },
     staleTime: 1000 * 60 * 5,
@@ -122,7 +120,7 @@ export default function JobDetail() {
     queryFn: async () => {
       const { data } = await supabase
         .from("quotes")
-        .select("id, amount_total, deposit_mode, deposit_type, deposit_value, discount_amount, tax_rate")
+        .select("id, amount_total, deposit_mode, deposit_type, deposit_value, discount_amount, tax_rate, deposit_paid_cents")
         .eq("id", job!.quote_id!)
         .single();
       return data;
@@ -144,21 +142,8 @@ export default function JobDetail() {
     enabled: !!job?.quote_id,
   });
 
-  // Fetch actual deposit payments from quote
-  const { data: depositPayments = [] } = useQuery({
-    queryKey: ["job-deposit-payments", job?.quote_id],
-    queryFn: async () => {
-      const { data } = await supabase
-        .from("invoices")
-        .select("id, invoice_number, amount_paid, status, paid_at, notes, description")
-        .eq("quote_id", job!.quote_id!)
-        .order("created_at", { ascending: false });
-      return data || [];
-    },
-    enabled: !!job?.quote_id && !!job?.customer_id,
-  });
-
-  const totalDepositPaidCents = depositPayments.reduce((sum, inv) => sum + (inv.amount_paid || 0), 0);
+  // Invoices carry no quote_id, so the quote row itself is the deposit ledger.
+  const totalDepositPaidCents = Number(linkedQuote?.deposit_paid_cents || 0);
   const { data: invoices = [] } = useQuery({
     queryKey: ["job-invoices", id],
     queryFn: async () => {
@@ -242,18 +227,9 @@ export default function JobDetail() {
     } else {
       queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
       toast({ title: "Job updated" });
-      const action = updates.status === "completed" ? "completed" : "updated";
+      const action = updates.status === "complete" ? "completed" : "updated";
       logActivity({ action, entityType: "job", entityId: id, entityLabel: job?.title || `Job #${job?.job_number}` });
     }
-  };
-
-  const handleSaveNotes = async () => {
-    if (notesValue === null || !id) return;
-    setSavingNotes(true);
-    await supabase.from("jobs").update({ notes: notesValue }).eq("id", id);
-    setSavingNotes(false);
-    queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
-    toast({ title: "Notes saved" });
   };
 
   const formatCurrency = (val: number) =>
@@ -276,7 +252,7 @@ export default function JobDetail() {
     );
   }
 
-  const sc = statusConfig[job.status] || statusConfig.pending;
+  const sc = statusConfig[job.status] || statusConfig.unscheduled;
   const StatusIcon = sc.icon;
   // Only expenses that are actually owed count against job profit.
   const totalExpenses = expenses
@@ -285,7 +261,6 @@ export default function JobDetail() {
   const estimatedCost = Number(job.estimated_cost) || 0;
   const actualCost = Number(job.actual_cost) || 0;
   const profit = estimatedCost - actualCost - totalExpenses;
-  const currentNotes = notesValue !== null ? notesValue : (job.notes || "");
 
   // Deposit calculations - use actual paid amount, fall back to quote settings
   const depositSettingsAmount = (() => {
@@ -320,7 +295,7 @@ export default function JobDetail() {
             <Wrench className="h-5 w-5 text-primary" />
             <h1 className="text-2xl font-bold text-foreground">{job.title}</h1>
             {canEdit ? (
-              <JobStatusSelect status={job.status} onChange={(v) => handleUpdate({ status: v, completed_at: v === "completed" ? new Date().toISOString() : (job.status === "completed" ? null : job.completed_at) })} disabled={updating} />
+              <JobStatusSelect status={job.status} onChange={(v) => handleUpdate({ status: v, completed_at: v === "complete" ? new Date().toISOString() : (job.status === "complete" ? null : job.completed_at) })} disabled={updating} />
             ) : (
               <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${sc.color}`}>
                 <span className={`h-1.5 w-1.5 rounded-full ${sc.dot}`} />
@@ -355,7 +330,7 @@ export default function JobDetail() {
         {/* Mobile status + actions */}
         <div className="md:hidden flex items-center justify-between gap-2">
           {canEdit ? (
-            <JobStatusSelect status={job.status} onChange={(v) => handleUpdate({ status: v, completed_at: v === "completed" ? new Date().toISOString() : (job.status === "completed" ? null : job.completed_at) })} disabled={updating} />
+            <JobStatusSelect status={job.status} onChange={(v) => handleUpdate({ status: v, completed_at: v === "complete" ? new Date().toISOString() : (job.status === "complete" ? null : job.completed_at) })} disabled={updating} />
           ) : (
             <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${sc.color}`}>
               <span className={`h-1.5 w-1.5 rounded-full ${sc.dot}`} />
@@ -893,32 +868,12 @@ export default function JobDetail() {
           </Card>
         )}
 
-        {/* Internal notes */}
-        <Card>
-          <CardContent className="p-4 md:p-6">
-            <h2 className="text-base font-bold text-foreground mb-1">Internal notes</h2>
-            <p className="text-xs text-muted-foreground mb-3">Add an internal note only seen by your team.</p>
-            <Textarea
-              value={currentNotes}
-              onChange={(e) => setNotesValue(e.target.value)}
-              placeholder="Add notes..."
-              className="min-h-[100px] text-sm mb-3"
-            />
-            {notesValue !== null && notesValue !== (job.notes || "") && (
-              <Button size="sm" onClick={handleSaveNotes} disabled={savingNotes}>
-                {savingNotes && <Loader2 className="h-3.5 w-3.5 animate-spin mr-1.5" />}
-                Save Notes
-              </Button>
-            )}
-          </CardContent>
-        </Card>
-
         <RecordProvenance record={job as any} className="px-1" />
 
         {/* Photos */}
         <JobPhotos
           jobId={job.id}
-          locationId={job.location_id ?? null}
+          locationId={job.property_id ?? null}
           location={(job as any).locations ? {
             id: (job as any).locations.id,
             name: (job as any).locations.name,
@@ -965,11 +920,11 @@ function JobStatusSelect({ status, onChange, disabled }: { status: string; onCha
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
-        <SelectItem value="pending">Pending</SelectItem>
+        <SelectItem value="unscheduled">Unscheduled</SelectItem>
         <SelectItem value="scheduled">Scheduled</SelectItem>
         <SelectItem value="in_progress">In Progress</SelectItem>
-        <SelectItem value="on_hold">On Hold</SelectItem>
-        <SelectItem value="completed">Completed</SelectItem>
+        <SelectItem value="complete">Completed</SelectItem>
+        <SelectItem value="invoiced">Invoiced</SelectItem>
         <SelectItem value="cancelled">Cancelled</SelectItem>
       </SelectContent>
     </Select>
@@ -985,8 +940,8 @@ function MoreActionsContent({ job, navigate, canEdit, handleUpdate, onViewAsClie
 }) {
   return (
     <>
-      {canEdit && job.status !== "completed" && job.status !== "cancelled" && (
-        <DropdownMenuItem onClick={() => handleUpdate({ status: "completed", completed_at: new Date().toISOString() })}>
+      {canEdit && job.status !== "complete" && job.status !== "cancelled" && (
+        <DropdownMenuItem onClick={() => handleUpdate({ status: "complete", completed_at: new Date().toISOString() })}>
           <Lock className="h-4 w-4 mr-2" /> Close Job
         </DropdownMenuItem>
       )}

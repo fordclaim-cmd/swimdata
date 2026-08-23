@@ -5,8 +5,14 @@
  * worked (weak signal, background upload with no visible progress), which
  * filled the feed with identical thumbnails. Hashing the original bytes lets
  * us recognise "this exact file is already saved for this pool" and skip it.
+ *
+ * SCOPE: the fingerprint is process-local. `visit_photos` — and the
+ * `location_photos` compat view over it — has no `content_hash` column, so a
+ * hash cannot be stored or looked up across sessions. The in-flight guard in
+ * photo-outbox.ts and the queue guard in native-photo-queue.ts still compare
+ * hashes and still catch the double-tap case they were written for; only the
+ * cross-session database lookup is unavailable.
  */
-import { supabase } from "@/integrations/supabase/client";
 
 export async function sha256Hex(blob: Blob): Promise<string | null> {
   try {
@@ -20,7 +26,7 @@ export async function sha256Hex(blob: Blob): Promise<string | null> {
   }
 }
 
-/** Postgres unique-violation raised by the dedupe index. */
+/** Postgres unique-violation raised while recording a photo row. */
 export function isDuplicatePhotoError(err: any): boolean {
   const code = err?.code || err?.details?.code;
   const msg = String(err?.message || "").toLowerCase();
@@ -28,26 +34,13 @@ export function isDuplicatePhotoError(err: any): boolean {
 }
 
 /**
- * Returns the existing photo id when this exact file is already stored for the
- * same pool (or same uploader for unassigned photos). Best effort — a failed
- * lookup (offline) returns null and the unique index still protects us.
+ * Cross-session duplicate lookup. Always null: there is no `content_hash`
+ * column on visit_photos to query, so issuing the request could only ever
+ * return PostgREST 42703. Callers fall back to their local guards.
  */
 export async function findDuplicatePhoto(
-  hash: string,
-  scopeId: string,
+  _hash: string,
+  _scopeId: string,
 ): Promise<string | null> {
-  try {
-    const { data } = await supabase
-      .from("location_photos")
-      .select("id, location_id, uploaded_by")
-      .eq("content_hash", hash)
-      .is("deleted_at", null)
-      .limit(20);
-    const match = (data || []).find(
-      (r: any) => (r.location_id ?? r.uploaded_by) === scopeId,
-    );
-    return match?.id ?? null;
-  } catch {
-    return null;
-  }
+  return null;
 }

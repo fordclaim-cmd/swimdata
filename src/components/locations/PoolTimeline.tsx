@@ -5,7 +5,7 @@ import { useTechNames } from "@/hooks/useTechNames";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
-import { History, MapPin, UserCog, Repeat, Archive, CalendarDays, ShieldCheck } from "lucide-react";
+import { History, MapPin, UserCog } from "lucide-react";
 import { parseDateOnly } from "@/lib/date-only";
 
 const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
@@ -39,32 +39,28 @@ export default function PoolTimeline({ locationId }: { locationId: string }) {
   const { data, isLoading } = useQuery({
     queryKey: ["pool-timeline", locationId],
     queryFn: async () => {
-      const [assignments, changes, service] = await Promise.all([
+      // There is no location_service_history relation in the schema, so the
+      // per-field service events (technician / day / frequency / monthly /
+      // archived) it used to supply cannot be read. Its failed request was
+      // aborting this whole query, which is why the timeline rendered nothing.
+      const [assignments, changes] = await Promise.all([
         supabase
           .from("route_assignments")
           .select("id, agent_id, day_of_week, visit_frequency, route_order, active, anchor_date, end_date, created_at")
-          .eq("location_id", locationId)
+          .eq("property_id", locationId)
           .order("created_at", { ascending: false }),
         supabase
           .from("route_change_log")
           .select("id, action, source, agent_id, previous_agent_id, day_of_week, previous_day_of_week, route_order, previous_route_order, actor_id, changed_at")
-          .eq("location_id", locationId)
-          .order("changed_at", { ascending: false })
-          .limit(300),
-        supabase
-          .from("location_service_history")
-          .select("id, field, previous_value, new_value, actor_id, changed_at")
-          .eq("location_id", locationId)
+          .eq("property_id", locationId)
           .order("changed_at", { ascending: false })
           .limit(300),
       ]);
       if (assignments.error) throw assignments.error;
       if (changes.error) throw changes.error;
-      if (service.error) throw service.error;
       return {
         assignments: assignments.data ?? [],
         changes: changes.data ?? [],
-        service: service.data ?? [],
       };
     },
   });
@@ -125,44 +121,6 @@ export default function PoolTimeline({ locationId }: { locationId: string }) {
       });
     }
 
-    const serviceLabels: Record<
-      string,
-      { icon: typeof MapPin; label: (p: string | null, n: string | null) => string; tone?: TimelineEvent["tone"] }
-    > = {
-      assigned_agent_id: { icon: UserCog, label: (p, n) => `Technician changed ${who(p)} → ${who(n)}` },
-      day_of_week: {
-        icon: CalendarDays,
-        label: (p, n) =>
-          `Service day changed ${dayName(p === null ? null : Number(p))} → ${dayName(n === null ? null : Number(n))}`,
-      },
-      visit_frequency: { icon: Repeat, label: (p, n) => `Visit frequency changed ${freqLabel(p)} → ${freqLabel(n)}` },
-      monthly_service_client: {
-        icon: ShieldCheck,
-        label: (_p, n) => (n === "true" ? "Marked Monthly service client" : "Marked Non-Monthly"),
-      },
-      monthly_override: {
-        icon: ShieldCheck,
-        label: (_p, n) =>
-          n === null
-            ? "Monthly admin override cleared (back to auto)"
-            : `Monthly admin override set to ${n === "true" ? "Monthly" : "Non-Monthly"}`,
-      },
-      active: { icon: Archive, label: (_p, n) => (n === "true" ? "Pool reactivated" : "Pool archived"), tone: "warning" },
-    };
-
-    for (const s of data.service as any[]) {
-      const cfg = serviceLabels[s.field];
-      if (!cfg) continue;
-      list.push({
-        id: `svc-${s.id}`,
-        at: s.changed_at,
-        icon: cfg.icon,
-        title: cfg.label(s.previous_value ?? null, s.new_value ?? null),
-        actorId: s.actor_id,
-        tone: cfg.tone,
-      });
-    }
-
     for (const a of data.assignments as any[]) {
       if (a.end_date) {
         list.push({
@@ -197,7 +155,7 @@ export default function PoolTimeline({ locationId }: { locationId: string }) {
           <Badge variant="outline" className="ml-1 text-[10px]">Admin / Manager</Badge>
         </CardTitle>
         <CardDescription>
-          Every route stop, technician change and visit-frequency change recorded for this pool, newest first.
+          Every route stop and technician change recorded for this pool, newest first.
           {activeStops.length > 0 &&
             ` Currently ${activeStops.length} active route stop${activeStops.length === 1 ? "" : "s"}.`}
         </CardDescription>

@@ -37,7 +37,6 @@ interface Settings {
   include_notes: boolean;
   include_photos: boolean;
   max_inline_photos: number;
-  auto_send_enabled: boolean;
 }
 
 interface LocationRow {
@@ -58,7 +57,7 @@ interface SendRow {
   status: string;
   error_message: string | null;
   created_at: string;
-  location_id: string;
+  property_id: string;
 }
 
 const PLACEHOLDER_HELP = [
@@ -148,7 +147,7 @@ export default function CustomerReportsTab() {
     const { data: visit, error: vErr } = await supabase
       .from("visits")
       .select("id, scheduled_date")
-      .eq("location_id", loc.id)
+      .eq("property_id", loc.id)
       .eq("status", "completed")
       .order("scheduled_date", { ascending: false })
       .limit(1)
@@ -201,7 +200,7 @@ export default function CustomerReportsTab() {
         .order("name"),
       supabase
         .from("customer_report_sends")
-        .select("id, visit_id, recipient_email, status, error_message, created_at, location_id")
+        .select("id, visit_id, recipient_email, status, error_message, created_at, property_id")
         .order("created_at", { ascending: false })
         .limit(25),
     ]);
@@ -240,7 +239,6 @@ export default function CustomerReportsTab() {
         sign_off: settings.sign_off,
         include_notes: settings.include_notes,
         include_photos: settings.include_photos,
-        auto_send_enabled: settings.auto_send_enabled,
         max_inline_photos: Math.max(0, Math.min(12, settings.max_inline_photos || 0)),
       })
       .eq("id", settings.id);
@@ -257,7 +255,7 @@ export default function CustomerReportsTab() {
       prev.map((l) => (l.id === loc.id ? { ...l, send_visit_reports: value } : l))
     );
     const { error } = await supabase
-      .from("locations")
+      .from("properties")
       .update({ send_visit_reports: value })
       .eq("id", loc.id);
     if (error) {
@@ -303,45 +301,6 @@ export default function CustomerReportsTab() {
 
   return (
     <div className="space-y-5">
-      {/* Delivery mode */}
-      <div className="bg-card rounded-xl border border-border p-5">
-        <div className="flex items-start justify-between gap-4 flex-wrap">
-          <div>
-            <h3 className="text-sm font-bold text-foreground">Delivery Mode</h3>
-            <p className="text-xs text-muted-foreground mt-0.5 max-w-xl">
-              {settings.auto_send_enabled
-                ? "Automatic: reports for completed stops are emailed straight to the customer at 6:00 PM the same day."
-                : "Review first: completed stops create a draft in the Drafts tab. Nothing is emailed until someone approves it."}
-            </p>
-          </div>
-          <div className="flex items-center gap-3">
-            <Badge variant={settings.auto_send_enabled ? "default" : "secondary"}>
-              {settings.auto_send_enabled ? "Auto-send at 6 PM" : "Drafts for review"}
-            </Badge>
-            <Switch
-              checked={settings.auto_send_enabled}
-              onCheckedChange={async (v) => {
-                setSettings({ ...settings, auto_send_enabled: v });
-                const { error } = await supabase
-                  .from("customer_report_settings")
-                  .update({ auto_send_enabled: v })
-                  .eq("id", settings.id);
-                if (error) {
-                  setSettings({ ...settings, auto_send_enabled: !v });
-                  toast.error("Could not update", { description: error.message });
-                  return;
-                }
-                toast.success(
-                  v
-                    ? "Auto-send enabled — reports go out at 6 PM"
-                    : "Switched to draft review mode"
-                );
-              }}
-            />
-          </div>
-        </div>
-      </div>
-
       {/* Header KPIs */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <KpiTile label="Eligible Pools" value={optedInCount} icon={Mail} />

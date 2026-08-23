@@ -32,7 +32,6 @@ import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
 import { cn } from "@/lib/utils";
 import { useKeyboardVisible } from "@/hooks/useKeyboardVisible";
 import LineItemPickerSheet from "@/components/LineItemPickerSheet";
-import PartnerReferralSelector, { type PartnerReferralValue } from "@/components/PartnerReferralSelector";
 import SubscriptionLinkEmailDialog from "@/components/SubscriptionLinkEmailDialog";
 import NewClientDialog from "@/components/NewClientDialog";
 import { MoneyInput } from "@/components/ui/money-input";
@@ -138,11 +137,6 @@ export default function InvoiceCreate() {
   const [generatingSubLink, setGeneratingSubLink] = useState(false);
 
   // Partner referral
-  const [partnerReferral, setPartnerReferral] = useState<PartnerReferralValue>({
-    partner_company_id: null,
-    rev_share_type: null,
-    rev_share_value: null,
-  });
 
   // Pre-populate from job
   const { data: jobData } = useQuery({
@@ -176,7 +170,7 @@ export default function InvoiceCreate() {
         // Fetch quote to get total
         const { data: quote } = await supabase
           .from("quotes")
-          .select("amount_total, deposit_mode, deposit_type, deposit_value, tax_rate, discount_amount")
+          .select("amount_total, deposit_mode, deposit_type, deposit_value, tax_rate, discount_amount, deposit_paid_cents")
           .eq("id", (job as any).quote_id)
           .single();
         if (quote) {
@@ -196,16 +190,10 @@ export default function InvoiceCreate() {
           depositPaidCents = paidInvoices.reduce((sum: number, inv: any) => sum + (inv.amount_paid || 0), 0);
         }
 
-        // Also check invoices linked to this quote (deposits collected directly)
-        if (depositPaidCents === 0) {
-          const { data: depositInvoices } = await supabase
-            .from("invoices")
-            .select("amount_paid")
-            .eq("status", "paid")
-            .eq("quote_id", (job as any).quote_id);
-          if (depositInvoices && depositInvoices.length > 0) {
-            depositPaidCents = depositInvoices.reduce((sum: number, inv: any) => sum + (inv.amount_paid || 0), 0);
-          }
+        // Deposits collected straight off the quote: invoices carry no
+        // quote_id, so the quote row itself is the deposit ledger.
+        if (depositPaidCents === 0 && quote) {
+          depositPaidCents = Number(quote.deposit_paid_cents || 0);
         }
       }
       if (items.length === 0 && job.estimated_cost) {
@@ -220,7 +208,7 @@ export default function InvoiceCreate() {
     if (jobData && !prepopulated) {
       const { job, items, depositPaidCents, quoteId, quoteTaxRate, quoteDiscountCents } = jobData;
       setSelectedCustomerId(job.customer_id || "");
-      setSelectedLocationId(job.location_id || "");
+      setSelectedLocationId(job.property_id || "");
       setSubject(`Invoice for Job #${job.job_number}`);
       setLinkedJobId(job.id);
       setLinkedQuoteId(quoteId || null);
@@ -270,7 +258,7 @@ export default function InvoiceCreate() {
     if (editData && !editPrepopulated) {
       setSelectedCustomerId(editData.customer_id);
       // Will be replaced with junction rows below if any exist
-      setSelectedLocationIds(editData.location_id ? [editData.location_id] : []);
+      setSelectedLocationIds(editData.property_id ? [editData.property_id] : []);
       setSubject(editData.description || "");
       setNotes("");
       setInternalNotes(editData.notes || "");
@@ -283,13 +271,6 @@ export default function InvoiceCreate() {
       if (editData.due_date) {
         setPaymentDue("custom");
         setDueDate(editData.due_date);
-      }
-      if ((editData as any).partner_company_id) {
-        setPartnerReferral({
-          partner_company_id: (editData as any).partner_company_id,
-          rev_share_type: (editData as any).rev_share_type ?? null,
-          rev_share_value: (editData as any).rev_share_value ?? null,
-        });
       }
       if ((editData as any).accept_card !== undefined && (editData as any).accept_card !== null) {
         setAcceptCard(!!(editData as any).accept_card);
@@ -330,7 +311,6 @@ export default function InvoiceCreate() {
       const { data } = await supabase
         .from("company_settings")
         .select("default_payment_option, accept_online_invoice_payments")
-        .eq("id", 1)
         .maybeSingle();
       if (cancelled) return;
       if (data && data.accept_online_invoice_payments !== false) {
@@ -360,7 +340,7 @@ export default function InvoiceCreate() {
   const { data: docSettings } = useQuery({
     queryKey: ["document-settings-for-invoice"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("document_settings").select("invoice_contract_disclaimer").eq("id", 1).single();
+      const { data, error } = await supabase.from("document_settings").select("invoice_contract_disclaimer").maybeSingle();
       if (error) throw error;
       return data;
     },
@@ -555,9 +535,6 @@ export default function InvoiceCreate() {
             due_date: dueDate || null,
             description: subject,
             notes: internalNotes,
-            partner_company_id: partnerReferral.partner_company_id,
-            rev_share_type: partnerReferral.rev_share_type,
-            rev_share_value: partnerReferral.rev_share_value,
             accept_card: acceptCard,
             accept_ach: acceptACH,
           },
@@ -567,15 +544,9 @@ export default function InvoiceCreate() {
         }
         // Sync property links
         await supabase.from("invoice_locations").delete().eq("invoice_id", editId);
-        // Persist document-level totals metadata
-        await supabase.from("invoices").update({
-          tax_rate: taxRate,
-          discount_amount: toCents(discountDollars),
-          quote_id: linkedQuoteId,
-        } as any).eq("id", editId);
         if (selectedLocationIds.length > 0) {
           await supabase.from("invoice_locations").insert(
-            selectedLocationIds.map((lid) => ({ invoice_id: editId, location_id: lid }))
+            selectedLocationIds.map((lid) => ({ invoice_id: editId, property_id: lid }))
           );
         }
         toast({ title: "Invoice updated" });
@@ -605,9 +576,6 @@ export default function InvoiceCreate() {
             due_date: dueDate || null,
             description: subject,
             notes: internalNotes,
-            partner_company_id: partnerReferral.partner_company_id,
-            rev_share_type: partnerReferral.rev_share_type,
-            rev_share_value: partnerReferral.rev_share_value,
             accept_card: acceptCard,
             accept_ach: acceptACH,
           },
@@ -617,16 +585,9 @@ export default function InvoiceCreate() {
         }
 
         const newInvoiceId = data?.invoice?.id;
-        if (newInvoiceId) {
-          await supabase.from("invoices").update({
-            tax_rate: taxRate,
-            discount_amount: toCents(discountDollars),
-            quote_id: linkedQuoteId,
-          } as any).eq("id", newInvoiceId);
-        }
         if (newInvoiceId && selectedLocationIds.length > 0) {
           await supabase.from("invoice_locations").insert(
-            selectedLocationIds.map((lid) => ({ invoice_id: newInvoiceId, location_id: lid }))
+            selectedLocationIds.map((lid) => ({ invoice_id: newInvoiceId, property_id: lid }))
           );
         }
 

@@ -20,18 +20,19 @@ const WEEK_OPTIONS = [
 interface MonthlyLoc {
   id: string;
   service_cost: number | null;
-  monthly_activated_at: string | null;
-  monthly_deactivated_at: string | null;
   monthly_service_client: boolean | null;
   created_at: string;
 }
 
 async function fetchMonthlyLocations() {
+  // Monthly status is derived from the active service agreement's rate type, so
+  // there are no activation/deactivation stamps to page through — a pool counts
+  // as monthly from the day its property record was created.
   return paginateAll<MonthlyLoc>((from, to) =>
     supabase
       .from("locations")
-      .select("id, service_cost, monthly_activated_at, monthly_deactivated_at, monthly_service_client, created_at")
-      .or("monthly_service_client.eq.true,monthly_deactivated_at.not.is.null")
+      .select("id, service_cost, monthly_service_client, created_at")
+      .eq("monthly_service_client", true)
       .range(from, to),
   );
 }
@@ -58,12 +59,9 @@ export default function MonthlyForecastTab() {
       let count = 0;
       let cents = 0;
       locs.forEach((l) => {
-        const start = l.monthly_activated_at;
-        // Treat rows flagged monthly but with no activation stamp as active since creation.
-        const effStart = start || (l.monthly_service_client ? l.created_at : null);
+        // Rows flagged monthly count as active since the property was created.
+        const effStart = l.monthly_service_client ? l.created_at : null;
         if (!effStart || effStart > cutoff) return;
-        const end = l.monthly_deactivated_at;
-        if (end && end <= cutoff) return;
         count += 1;
         cents += Number(l.service_cost) || 0;
       });

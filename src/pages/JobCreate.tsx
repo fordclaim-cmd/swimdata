@@ -5,6 +5,7 @@ import { useTelHref } from "@/hooks/use-phone-href";
 import { useNavigate, useSearchParams, Link } from "react-router-dom";
 
 import { supabase } from "@/integrations/supabase/client";
+import type { Database } from "@/integrations/supabase/types";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
@@ -14,7 +15,6 @@ import { cn } from "@/lib/utils";
 import ProductServicePicker from "@/components/ProductServicePicker";
 import LineItemPickerSheet from "@/components/LineItemPickerSheet";
 import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
-import PartnerReferralSelector, { type PartnerReferralValue } from "@/components/PartnerReferralSelector";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import CustomerCombobox from "@/components/CustomerCombobox";
 import { fetchRouteTechs } from "@/lib/route-techs";
@@ -106,15 +106,7 @@ export default function JobCreate() {
   ]);
   const [addLineItemOpen, setAddLineItemOpen] = useState(false);
 
-  // Notes
-  const [notes, setNotes] = useState("");
-
   // Partner referral
-  const [partnerReferral, setPartnerReferral] = useState<PartnerReferralValue>({
-    partner_company_id: null,
-    rev_share_type: null,
-    rev_share_value: null,
-  });
 
   const queryClient = useQueryClient();
 
@@ -124,7 +116,7 @@ export default function JobCreate() {
 
   const saveNewProduct = useMutation({
     mutationFn: async ({ name, description, unitCost }: { name: string; description: string; unitCost: number }) => {
-      const { error } = await supabase.from("products_services").insert({ name, description: description || null, unit_cost: unitCost || null, unit_price: unitCost || 0 });
+      const { error } = await supabase.from("products_services").insert({ name, description: description || null, unit_cost: unitCost || null, unit_price_cents: Math.round((unitCost || 0) * 100) });
       if (error) throw error;
     },
     onSuccess: () => invalidateProducts(),
@@ -151,7 +143,7 @@ export default function JobCreate() {
     queryFn: async () => {
       const { data } = await supabase
         .from("requests")
-        .select("id, title, description, customer_id, location_id")
+        .select("id, title, description, customer_id, property_id")
         .eq("id", requestId)
         .single();
       return data;
@@ -163,9 +155,8 @@ export default function JobCreate() {
     if (!sourceRequest) return;
     setTitle((prev) => prev || sourceRequest.title || "");
     setInstructions((prev) => prev || sourceRequest.description || "");
-    setNotes((prev) => prev || sourceRequest.description || "");
     setCustomerId((prev) => prev || sourceRequest.customer_id || "");
-    setLocationId((prev) => prev || sourceRequest.location_id || "");
+    setLocationId((prev) => prev || sourceRequest.property_id || "");
   }, [sourceRequest]);
 
   // Load job data for edit/clone mode
@@ -189,18 +180,10 @@ export default function JobCreate() {
     if (!sourceJob || loaded) return;
     setTitle(sourceJob.title || "");
     setCustomerId(sourceJob.customer_id || "");
-    setLocationId(sourceJob.location_id || "");
+    setLocationId(sourceJob.property_id || "");
     setPriority(sourceJob.priority || "normal");
     setTeamMembers(sourceJob.assigned_agent_id ? [sourceJob.assigned_agent_id] : []);
     setSalespersonId(sourceJob.created_by || "");
-    setNotes(sourceJob.notes || "");
-    if ((sourceJob as any).partner_company_id) {
-      setPartnerReferral({
-        partner_company_id: (sourceJob as any).partner_company_id,
-        rev_share_type: (sourceJob as any).rev_share_type ?? null,
-        rev_share_value: (sourceJob as any).rev_share_value ?? null,
-      });
-    }
     if (sourceJob.scheduled_date) {
       setScheduledDate(sourceJob.scheduled_date);
     }
@@ -307,20 +290,16 @@ export default function JobCreate() {
     const jobData = {
       title,
       description: lineItems.filter((li) => li.description).map((li) => li.description).join("\n") || null,
-      customer_id: customerId || null,
-      location_id: locationId || null,
+      customer_id: customerId,
+      property_id: locationId || null,
       assigned_agent_id: teamMembers[0] || null,
-      job_type: mapJobSubType() as any,
-      priority: priority as any,
+      job_type: mapJobSubType(),
+      priority: priority as Database["public"]["Enums"]["job_priority"],
       scheduled_date: finalDate,
       scheduled_time: finalStartTime,
       estimated_cost: totalPrice || null,
       actual_cost: totalCost || null,
-      notes: notes || null,
-      status: (finalDate ? "scheduled" : "pending") as any,
-      partner_company_id: partnerReferral.partner_company_id,
-      rev_share_type: partnerReferral.rev_share_type,
-      rev_share_value: partnerReferral.rev_share_value,
+      status: (finalDate ? "scheduled" : "unscheduled") as Database["public"]["Enums"]["job_status"],
     };
 
     let error;
@@ -984,15 +963,8 @@ export default function JobCreate() {
           </div>
         </div>
 
-        {/* Notes */}
-        <div className="bg-card border border-border rounded-lg p-6 mb-6">
-          <h2 className="text-lg font-bold text-foreground mb-3">Notes</h2>
-          <Textarea value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Leave an internal note for yourself or a team member..." rows={4} />
-        </div>
-
         {/* Partner Referral */}
         <div className="mb-6">
-          <PartnerReferralSelector value={partnerReferral} onChange={setPartnerReferral} />
         </div>
 
         {/* Spacer for mobile sticky footer */}

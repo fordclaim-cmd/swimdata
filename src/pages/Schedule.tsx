@@ -31,7 +31,7 @@ interface TechProfile {
 interface VisitData {
   id: string;
   agent_id: string;
-  location_id: string;
+  property_id: string;
   scheduled_date: string;
   scheduled_time: string | null;
   status: string;
@@ -55,7 +55,7 @@ interface VisitData {
 interface UnscheduledItem {
   id: string;
   visit_type: string;
-  location_id: string;
+  property_id: string;
   customer_id: string | null;
   scheduled_date: string;
   locations: {
@@ -94,7 +94,7 @@ export default function Schedule() {
   // Add dialog
   const [showAdd, setShowAdd] = useState(false);
   const [locations, setLocations] = useState<any[]>([]);
-  const [addForm, setAddForm] = useState({ location_id: "", visit_type: "weekly_maintenance", scheduled_time: "", agent_id: "", scheduled_date: "" });
+  const [addForm, setAddForm] = useState({ property_id: "", visit_type: "weekly_maintenance", scheduled_time: "", agent_id: "", scheduled_date: "" });
 
   const weekStart = startOfWeek(currentDate, { weekStartsOn: 0 });
   const weekDays = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
@@ -155,12 +155,12 @@ export default function Schedule() {
         const jitEnd = format(jitDays[jitDays.length - 1], "yyyy-MM-dd");
         const { data: existingVisits } = await supabase
           .from("visits")
-          .select("agent_id, location_id, scheduled_date")
+          .select("agent_id, property_id, scheduled_date")
           .gte("scheduled_date", jitStart)
           .lte("scheduled_date", jitEnd);
 
         const existingKeys = new Set(
-          (existingVisits || []).map((v: any) => `${v.agent_id}::${v.location_id}::${v.scheduled_date}`)
+          (existingVisits || []).map((v: any) => `${v.agent_id}::${v.property_id}::${v.scheduled_date}`)
         );
 
         const newVisits: any[] = [];
@@ -172,7 +172,7 @@ export default function Schedule() {
             const key = `${loc.assigned_agent_id}::${loc.id}::${dateStr}`;
             if (!existingKeys.has(key)) {
               newVisits.push({
-                location_id: loc.id,
+                property_id: loc.id,
                 agent_id: loc.assigned_agent_id!,
                 scheduled_date: dateStr,
                 visit_type: loc.visit_frequency || "weekly_maintenance",
@@ -187,7 +187,7 @@ export default function Schedule() {
           // Surface failures — a silently-dropped JIT batch looked like data
           // loss (empty week) with no hint anything went wrong.
           const { error: jitErr } = await supabase.from("visits").upsert(newVisits, {
-            onConflict: "agent_id,location_id,scheduled_date",
+            onConflict: "agent_id,property_id,scheduled_date",
             ignoreDuplicates: true,
           });
           if (jitErr) console.error("JIT visit generation failed:", jitErr.message);
@@ -198,7 +198,7 @@ export default function Schedule() {
     // Now fetch the actual data for the week
     const visitQuery = supabase
       .from("visits")
-      .select("id, agent_id, location_id, scheduled_date, scheduled_time, status, visit_type, started_at, completed_at, locations(id, name, address, lat, lng, customers(name))")
+      .select("id, agent_id, property_id, scheduled_date, scheduled_time, status, visit_type, started_at, completed_at, locations(id, name, address, lat, lng, customers(name))")
       .gte("scheduled_date", startStr)
       .lte("scheduled_date", endStr)
       .order("scheduled_time", { ascending: true });
@@ -207,7 +207,7 @@ export default function Schedule() {
 
     const jobQuery = supabase
       .from("jobs")
-      .select("id, assigned_agent_id, location_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, locations(id, name, address, lat, lng, customers(name))")
+      .select("id, assigned_agent_id, property_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, locations(id, name, address, lat, lng, customers(name))")
       .gte("scheduled_date", startStr)
       .lte("scheduled_date", endStr)
       .not("assigned_agent_id", "is", null);
@@ -235,7 +235,7 @@ export default function Schedule() {
       if (ids.length === 0) return { data: [] as any[] };
       return await supabase
         .from("jobs")
-        .select("id, assigned_agent_id, location_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, locations(id, name, address, lat, lng, customers(name))")
+        .select("id, assigned_agent_id, property_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, locations(id, name, address, lat, lng, customers(name))")
         .in("id", ids)
         .gte("scheduled_date", startStr)
         .lte("scheduled_date", endStr);
@@ -265,7 +265,7 @@ export default function Schedule() {
     const jobItems: VisitData[] = mergedJobs.map((j) => ({
       id: j.id,
       agent_id: j.assigned_agent_id,
-      location_id: j.location_id,
+      property_id: j.property_id,
       scheduled_date: j.scheduled_date,
       scheduled_time: j.scheduled_time,
       status: j.status,
@@ -281,7 +281,7 @@ export default function Schedule() {
     const requestItems: VisitData[] = ((requestRes.data || []) as any[]).map((r) => ({
       id: r.id,
       agent_id: r.assigned_to,
-      location_id: r.locations?.id || "",
+      property_id: r.locations?.id || "",
       scheduled_date: r.scheduled_date,
       scheduled_time: r.scheduled_time || null,
       status: r.status,
@@ -308,12 +308,12 @@ export default function Schedule() {
       const [{ data: jobData }, { data: reqData }] = await Promise.all([
         supabase
           .from("jobs")
-          .select("id, job_type, location_id, customer_id, scheduled_date, locations(name, address, city, zip:zip, customers(name))")
-          .in("status", ["pending", "scheduled"])
+          .select("id, job_type, property_id, customer_id, scheduled_date, locations(name, address, city, zip:zip, customers(name))")
+          .in("status", ["unscheduled", "scheduled"])
           .order("scheduled_date"),
         supabase
           .from("requests")
-          .select("id, request_type, location_id, customer_id, scheduled_date, locations(name, address, city, zip:zip, customers(name))")
+          .select("id, request_type, property_id, customer_id, scheduled_date, locations(name, address, city, zip:zip, customers(name))")
           .is("assigned_to", null)
           .not("status", "eq", "archived")
           .order("created_at"),
@@ -322,7 +322,7 @@ export default function Schedule() {
       const jobItems: UnscheduledItem[] = (jobData || []).map((j: any) => ({
         id: j.id,
         visit_type: j.job_type,
-        location_id: j.location_id,
+        property_id: j.property_id,
         customer_id: j.customer_id,
         scheduled_date: j.scheduled_date,
         locations: j.locations,
@@ -331,7 +331,7 @@ export default function Schedule() {
       const requestItems: UnscheduledItem[] = (reqData || []).map((r: any) => ({
         id: r.id,
         visit_type: r.request_type || "request",
-        location_id: r.location_id,
+        property_id: r.property_id,
         customer_id: r.customer_id,
         scheduled_date: r.scheduled_date,
         locations: r.locations,
@@ -398,12 +398,12 @@ export default function Schedule() {
   const openAdd = async () => {
     const { data } = await supabase.from("locations").select("*, customers(*)").eq("active", true).order("name");
     setLocations(data || []);
-    setAddForm({ location_id: "", visit_type: "weekly_maintenance", scheduled_time: "", agent_id: techs[0]?.user_id || "", scheduled_date: format(new Date(), "yyyy-MM-dd") });
+    setAddForm({ property_id: "", visit_type: "weekly_maintenance", scheduled_time: "", agent_id: techs[0]?.user_id || "", scheduled_date: format(new Date(), "yyyy-MM-dd") });
     setShowAdd(true);
   };
 
   const handleAdd = async () => {
-    if (!addForm.location_id || !addForm.agent_id) {
+    if (!addForm.property_id || !addForm.agent_id) {
       toast({ title: "Select location and tech", variant: "destructive" });
       return;
     }
@@ -411,7 +411,7 @@ export default function Schedule() {
       .from("visits")
       .select("id")
       .eq("agent_id", addForm.agent_id)
-      .eq("location_id", addForm.location_id)
+      .eq("property_id", addForm.property_id)
       .eq("scheduled_date", addForm.scheduled_date)
       .maybeSingle();
     if (existingVisit) {
@@ -419,7 +419,7 @@ export default function Schedule() {
       return;
     }
     const { error } = await supabase.from("visits").insert({
-      location_id: addForm.location_id,
+      property_id: addForm.property_id,
       agent_id: addForm.agent_id,
       scheduled_date: addForm.scheduled_date,
       visit_type: addForm.visit_type as any,
@@ -1126,7 +1126,7 @@ export default function Schedule() {
             </div>
             <div>
               <Label>Location</Label>
-              <Select value={addForm.location_id} onValueChange={(v) => setAddForm((f) => ({ ...f, location_id: v }))}>
+              <Select value={addForm.property_id} onValueChange={(v) => setAddForm((f) => ({ ...f, property_id: v }))}>
                 <SelectTrigger><SelectValue placeholder="Select location" /></SelectTrigger>
                 <SelectContent>
                   {locations.map((loc) => (

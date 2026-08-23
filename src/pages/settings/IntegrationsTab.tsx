@@ -107,8 +107,9 @@ function GoogleAdsWebhookCard() {
   const [loaded, setLoaded] = useState(false);
 
   useEffect(() => {
-    supabase.from("company_settings").select("google_ads_webhook_url").eq("id", 1).maybeSingle().then(({ data }) => {
-      if (data && (data as any).google_ads_webhook_url) setWebhookUrl((data as any).google_ads_webhook_url);
+    // Per-tenant singleton keyed on company_id — RLS already picks the row.
+    supabase.from("company_settings").select("google_ads_webhook_url").maybeSingle().then(({ data }) => {
+      if (data?.google_ads_webhook_url) setWebhookUrl(data.google_ads_webhook_url);
       setLoaded(true);
     });
   }, []);
@@ -116,10 +117,9 @@ function GoogleAdsWebhookCard() {
   const handleSave = async () => {
     setSaving(true);
     const { error } = await supabase.from("company_settings").upsert({
-      id: 1,
       google_ads_webhook_url: webhookUrl || null,
       updated_at: new Date().toISOString(),
-    } as any);
+    }, { onConflict: "company_id" });
     setSaving(false);
     if (error) toast({ title: "Error", description: error.message, variant: "destructive" });
     else toast({ title: "Webhook saved", description: "Google Ads conversion webhook URL updated." });

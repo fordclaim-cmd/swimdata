@@ -58,14 +58,11 @@ export default function RouteDropAlertsPanel() {
   };
 
   const acknowledge = async (id: string) => {
-    const { data: userRes } = await supabase.auth.getUser();
+    // `acknowledged` is the only flag route_drop_alerts carries — there is no
+    // acknowledged_at / acknowledged_by column, and nothing renders them.
     const { error } = await supabase
       .from("route_drop_alerts")
-      .update({
-        acknowledged: true,
-        acknowledged_at: new Date().toISOString(),
-        acknowledged_by: userRes?.user?.id ?? null,
-      })
+      .update({ acknowledged: true })
       .eq("id", id);
     if (error) {
       toast.error("Could not dismiss alert", { description: error.message });

@@ -22,7 +22,7 @@ interface TechProfile {
 interface Visit {
   id: string;
   agent_id: string;
-  location_id: string;
+  property_id: string;
   status: string;
   visit_type: string;
   scheduled_time: string | null;
@@ -70,20 +70,20 @@ export default function AdminDashboard() {
     async function loadMonthStats(start: string, end: string): Promise<MonthStats> {
       const { data: completedVisits } = await supabase
         .from("visits")
-        .select("id, location_id, locations(customer_id)")
+        .select("id, property_id, locations(customer_id)")
         .eq("status", "completed")
         .gte("scheduled_date", start)
         .lte("scheduled_date", end);
 
       const vArr = completedVisits || [];
       const uniqueCustomers = new Set(vArr.map((v: any) => v.locations?.customer_id).filter(Boolean));
-      const uniqueLocations = new Set(vArr.map((v: any) => v.location_id));
+      const uniqueLocations = new Set(vArr.map((v: any) => v.property_id));
 
       // Count completed jobs in the period
       const { count: jobsCount } = await supabase
         .from("jobs")
         .select("id", { count: "exact", head: true })
-        .eq("status", "completed")
+        .eq("status", "complete")
         .gte("completed_at", start)
         .lte("completed_at", end + "T23:59:59");
 
@@ -113,12 +113,12 @@ export default function AdminDashboard() {
         supabase.from("profiles").select("user_id, full_name, agent_type").order("full_name"),
         supabase
           .from("visits")
-          .select("id, agent_id, location_id, status, visit_type, scheduled_time, route_order, locations(name, address, city, customers(name))")
+          .select("id, agent_id, property_id, status, visit_type, scheduled_time, route_order, locations(name, address, city, customers(name))")
           .eq("scheduled_date", dateStr)
           .order("route_order", { ascending: true }),
       ]);
       setTechs(techRes.data || []);
-      setVisits((visitRes.data || []) as unknown as Visit[]);
+      setVisits(visitRes.data || []);
       setLoading(false);
     }
     load();
@@ -131,10 +131,10 @@ export default function AdminDashboard() {
       .on("postgres_changes", { event: "*", schema: "public", table: "visits", filter: `scheduled_date=eq.${dateStr}` }, () => {
         supabase
           .from("visits")
-          .select("id, agent_id, location_id, status, visit_type, scheduled_time, route_order, locations(name, address, city, customers(name))")
+          .select("id, agent_id, property_id, status, visit_type, scheduled_time, route_order, locations(name, address, city, customers(name))")
           .eq("scheduled_date", dateStr)
           .order("route_order", { ascending: true })
-          .then(({ data }) => setVisits((data || []) as unknown as Visit[]));
+          .then(({ data }) => setVisits(data || []));
       })
       .subscribe();
     return () => { supabase.removeChannel(channel); };

@@ -400,7 +400,10 @@ describe("upload events", () => {
 
     expect(h.state.upserts).toHaveLength(1);
     expect(h.state.upserts[0].id).toBe(item.id);
-    expect(h.state.upserts[0].photo_url).toBe(`location-photos/${item.storagePath}`);
+    // The queue writes the REAL table (visit_photos), not the location_photos
+    // compat view, so the column is storage_path — photo_url is only the view's
+    // alias for it.
+    expect(h.state.upserts[0].storage_path).toBe(`location-photos/${item.storagePath}`);
     expect(h.state.upserts[0].taken_at).toBe(item.capturedAt);
     expect(await q.countNativeQueue()).toBe(0);
     expect(h.files.has(item.localPath)).toBe(false);

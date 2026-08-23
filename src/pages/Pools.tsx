@@ -7,6 +7,7 @@ import { geocodeAddress, coordsFor } from "@/lib/geocode";
 import { formatZip, formatState } from "@/lib/address-utils";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { updatePrimaryBodyOfWater, upsertServiceAgreement } from "@/lib/property-write";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { Search, MapPin, Navigation, Plus, Pencil, Trash2, LayoutList, LayoutGrid, CheckSquare, Archive, ArchiveRestore, ArrowUpDown, ArrowUp, ArrowDown, Loader2, Filter, ChevronRight, User } from "lucide-react";
@@ -323,7 +324,7 @@ export default function Pools() {
     const ids = Array.from(selectedIds);
     try {
       // Archive locations
-      const { error: locErr } = await supabase.from("locations").update({ active: false }).in("id", ids);
+      const { error: locErr } = await supabase.from("properties").update({ active: false }).in("id", ids);
       if (locErr) throw locErr;
 
       // Cancel future scheduled visits
@@ -331,7 +332,7 @@ export default function Pools() {
       const { error: visitErr } = await supabase
         .from("visits")
         .delete()
-        .in("location_id", ids)
+        .in("property_id", ids)
         .gte("scheduled_date", today)
         .in("status", ["scheduled"]);
       if (visitErr) throw visitErr;
@@ -339,8 +340,8 @@ export default function Pools() {
       // Unassign from jobs
       const { error: jobErr } = await supabase
         .from("jobs")
-        .update({ location_id: null })
-        .in("location_id", ids);
+        .update({ property_id: null })
+        .in("property_id", ids);
       if (jobErr) throw jobErr;
 
       toast({ title: `${ids.length} location(s) archived`, description: "Removed from routes and unassigned from jobs." });
@@ -363,7 +364,7 @@ export default function Pools() {
     setArchiving(true);
     const ids = Array.from(selectedIds);
     try {
-      const { error } = await supabase.from("locations").update({ active: true }).in("id", ids);
+      const { error } = await supabase.from("properties").update({ active: true }).in("id", ids);
       if (error) throw error;
       toast({ title: `${ids.length} location(s) restored`, description: "Locations are now active again." });
       setSelectedIds(new Set());
@@ -385,7 +386,7 @@ export default function Pools() {
       setArchiveLoc(loc);
       return;
     }
-    const { error } = await supabase.from("locations").update({ active: true }).eq("id", loc.id);
+    const { error } = await supabase.from("properties").update({ active: true }).eq("id", loc.id);
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       return;
@@ -397,7 +398,7 @@ export default function Pools() {
   const confirmArchive = async () => {
     if (!archiveLoc) return;
     // Archive the location
-    const { error } = await supabase.from("locations").update({ active: false }).eq("id", archiveLoc.id);
+    const { error } = await supabase.from("properties").update({ active: false }).eq("id", archiveLoc.id);
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       setArchiveLoc(null);
@@ -408,7 +409,7 @@ export default function Pools() {
     const { error: visitError } = await supabase
       .from("visits")
       .delete()
-      .eq("location_id", archiveLoc.id)
+      .eq("property_id", archiveLoc.id)
       .gte("scheduled_date", today)
       .in("status", ["scheduled"]);
     if (visitError) {
@@ -443,25 +444,34 @@ export default function Pools() {
     if (!editForm.state.trim()) { toast({ title: "State is required", variant: "destructive" }); return; }
     if (!editForm.zip.trim()) { toast({ title: "Zip is required", variant: "destructive" }); return; }
     const costStr = editForm.service_cost.replace(/[^0-9.]/g, "");
-    const { error } = await supabase.from("locations").update({
+    // Re-resolve the pin from the FULL address so a street-only match in
+    // another part of the county can't linger on the map.
+    const coords = await coordsFor(editForm);
+    const { error } = await supabase.from("properties").update({
       // Keep the pool's own name (e.g. "Clubhouse Pool"); only fall back to the
       // address when the record has never been named.
-      name: (editLoc as any)?.name?.trim() || editForm.address.trim(),
-      address: editForm.address.trim(),
+      nickname: (editLoc as any)?.name?.trim() || editForm.address.trim(),
+      line1: editForm.address.trim(),
       city: editForm.city.trim(),
       state: editForm.state.trim(),
-      zip: editForm.zip.trim(),
-      // Re-resolve the pin from the FULL address so a street-only match in
-      // another part of the county can't linger on the map.
-      ...(await coordsFor(editForm)),
+      postal_code: editForm.zip.trim(),
+      ...(coords.lat != null ? { latitude: coords.lat, longitude: coords.lng } : {}),
       service_notes: editForm.service_notes || null,
-      // service_cost is stored in cents — convert dollars → cents on save.
-      service_cost: costStr ? Math.round(parseFloat(costStr) * 100) : null,
-      pool_size: editForm.pool_size || null,
       gate_code: editForm.gate_code || null,
       pet_info: editForm.pet_info || null,
     }).eq("id", editLoc.id);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
+    // Pool size lives on the body of water, the price on the service agreement.
+    const { error: waterError } = await updatePrimaryBodyOfWater(editLoc.id, { pool_size: editForm.pool_size || null });
+    if (waterError) { toast({ title: "Error", description: waterError.message, variant: "destructive" }); return; }
+    if (costStr && editLoc.customer_id) {
+      // service_cost is stored in cents — convert dollars → cents on save.
+      const { error: agreementError } = await upsertServiceAgreement(editLoc.customer_id, editLoc.id, {
+        serviceCost: Math.round(parseFloat(costStr) * 100),
+        monthly: !!(editLoc as any).monthly_service_client,
+      });
+      if (agreementError) { toast({ title: "Error", description: agreementError.message, variant: "destructive" }); return; }
+    }
     toast({ title: "Location updated" });
     setEditLoc(null);
     invalidatePools();
@@ -475,12 +485,17 @@ export default function Pools() {
     setCostEditId(loc.id);
     setCostValue(loc.service_cost != null ? (Number(loc.service_cost) / 100).toFixed(2) : "");
   };
-  const saveCostEdit = async (locId: string) => {
+  const saveCostEdit = async (loc: any) => {
     const raw = costValue.replace(/[^0-9.]/g, "");
     const cents = raw ? Math.round(parseFloat(raw) * 100) : null;
     if (raw && !Number.isFinite(cents as number)) { toast({ title: "Enter a valid amount", variant: "destructive" }); return; }
+    if (cents == null || !loc.customer_id) { setCostEditId(null); return; }
     setCostSaving(true);
-    const { error } = await supabase.from("locations").update({ service_cost: cents }).eq("id", locId);
+    // The price lives on the property's active service agreement.
+    const { error } = await upsertServiceAgreement(loc.customer_id, loc.id, {
+      serviceCost: cents,
+      monthly: !!loc.monthly_service_client,
+    });
     setCostSaving(false);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     setCostEditId(null);
@@ -512,10 +527,10 @@ export default function Pools() {
     // Collect storage paths for related photos + guide media so we can best-effort
     // clean the storage buckets after the DB cascade delete completes.
     const [{ data: locPhotos }, { data: guideRows }] = await Promise.all([
-      supabase.from("location_photos").select("photo_url").eq("location_id", deleteLoc.id),
-      supabase.from("guide_media").select("media_url").eq("location_id", deleteLoc.id),
+      supabase.from("location_photos").select("photo_url").eq("property_id", deleteLoc.id),
+      supabase.from("guide_media").select("media_url").eq("property_id", deleteLoc.id),
     ]);
-    const { error } = await supabase.from("locations").delete().eq("id", deleteLoc.id);
+    const { error } = await supabase.from("properties").delete().eq("id", deleteLoc.id);
     setSingleDeleting(false);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     const locPaths = (locPhotos || []).map((p: any) => p.photo_url).filter(Boolean);
@@ -916,9 +931,9 @@ export default function Pools() {
                         value={costValue}
                         disabled={costSaving}
                         onChange={(e) => setCostValue(e.target.value)}
-                        onBlur={() => saveCostEdit(loc.id)}
+                        onBlur={() => saveCostEdit(loc)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter") { e.preventDefault(); saveCostEdit(loc.id); }
+                          if (e.key === "Enter") { e.preventDefault(); saveCostEdit(loc); }
                           if (e.key === "Escape") { e.preventDefault(); setCostEditId(null); }
                         }}
                       />

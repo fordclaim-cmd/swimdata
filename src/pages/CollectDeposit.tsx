@@ -153,8 +153,7 @@ export default function CollectDeposit() {
       // Create an invoice for this deposit
       const { data: invoice, error: invoiceErr } = await supabase.from("invoices").insert({
         customer_id: quote.customer_id,
-        location_id: quote.location_id,
-        quote_id: id,
+        property_id: quote.property_id,
         amount_due: totalWithSurchargeCents,
         amount_paid: totalWithSurchargeCents,
         status: "paid",
@@ -187,6 +186,15 @@ export default function CollectDeposit() {
         });
       }
 
+      // Invoices carry no quote_id, so the quote row itself is the ledger for
+      // how much deposit has been collected. Credit it once the invoice is
+      // complete, and fail loudly — a silent miss shows the quote as unpaid.
+      const { error: depositErr } = await supabase
+        .from("quotes")
+        .update({ deposit_paid_cents: Number(quote.deposit_paid_cents || 0) + totalWithSurchargeCents })
+        .eq("id", id!);
+      if (depositErr) throw depositErr;
+
       if (emailReceipt) {
         // Save invoice reference and open email dialog
         setSavedInvoice(invoice);
@@ -201,7 +209,6 @@ export default function CollectDeposit() {
         logActivity({ action: "created", entityType: "invoice", entityId: invoice.id, entityLabel: `Deposit Invoice #${invoice.invoice_number}`, metadata: { deposit: true, amount: chargeAmountCents } });
         // Refresh deposit data before QuoteDetail renders — otherwise it shows
         // a stale (pre-payment) deposit balance from the fresh cache entry.
-        await queryClient.invalidateQueries({ queryKey: ["quote-deposit-payments", id] });
         await queryClient.invalidateQueries({ queryKey: ["quote", id] });
         navigate(`/quotes/${id}`);
       }

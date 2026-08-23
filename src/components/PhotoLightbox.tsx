@@ -29,7 +29,10 @@ export interface LightboxPhoto {
   caption: string | null;
   category: string | null;
   created_at: string;
-  location_id: string;
+  // Named for the normalized column (location_photos exposes property_id like
+  // every other view). Optional: the lightbox never reads it, so callers that
+  // do not have it to hand should not be forced to invent one.
+  property_id?: string | null;
   uploaded_by: string | null;
   media_type: "photo" | "video";
   taken_at?: string | null;

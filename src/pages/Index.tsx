@@ -87,7 +87,7 @@ async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, us
     profilesQuery, visitQuery, jobQuery, requestQuery, locsQuery, photosQuery,
   ]);
 
-  const existingKeys = new Set((visits || []).map(v => `${v.agent_id}::${v.location_id}`));
+  const existingKeys = new Set((visits || []).map(v => `${v.agent_id}::${v.property_id}`));
   // Only materialize stops that are genuinely due on this date:
   //  - never backfill a past date (that's how future-dated assignments leaked
   //    onto yesterday's route),
@@ -96,7 +96,7 @@ async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, us
   const missingLocs = dateStr < todayStr
     ? []
     : (assignedLocs || []).filter((ra: any) => {
-        if (existingKeys.has(`${ra.agent_id}::${ra.location_id}`)) return false;
+        if (existingKeys.has(`${ra.agent_id}::${ra.property_id}`)) return false;
         if (ra.end_date && dateStr > ra.end_date) return false;
         if (ra.anchor_date && dateStr < ra.anchor_date) return false;
         return isValidCadenceDate(dateStr, ra.anchor_date, ra.visit_frequency, ra.day_of_week);
@@ -105,21 +105,21 @@ async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, us
   let finalVisits = visits;
   if (missingLocs.length > 0) {
     const newVisits = missingLocs.map((ra: any, i) => ({
-      location_id: ra.location_id,
+      property_id: ra.property_id,
       agent_id: ra.agent_id,
       route_assignment_id: ra.id,
       scheduled_date: dateStr,
-      visit_type: ra.visit_frequency || "weekly_maintenance",
+      visit_type: "recurring" as const,
       route_order: ra.route_order ?? ((visits?.length || 0) + i),
       status: "scheduled" as const,
     }));
     // Unique partial indexes on (route_assignment_id, scheduled_date) and
-    // (agent_id, location_id, scheduled_date) guard against duplicates.
+    // (agent_id, property_id, scheduled_date) guard against duplicates.
     const { error: insertErr } = await supabase
       .from("visits")
       .upsert(newVisits, { onConflict: "route_assignment_id,scheduled_date", ignoreDuplicates: true });
     if (insertErr) console.warn("[dashboard] JIT visit insert failed", insertErr);
-    const refetchQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, location_id").eq("scheduled_date", dateStr);
+    const refetchQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, property_id").eq("scheduled_date", dateStr);
     if (!canViewAllRoutes && userId) refetchQuery.eq("agent_id", userId);
     const { data: refreshed } = await refetchQuery;
     finalVisits = refreshed;
@@ -154,7 +154,7 @@ async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, us
     if (tech) {
       tech.total++;
       tech.jobCount++;
-      if (j.status === "completed") tech.completed++;
+      if (j.status === "complete") tech.completed++;
       if (j.completed_at) {
         const t = format(new Date(j.completed_at), "h:mm a").toLowerCase();
         if (!tech.endTime || t > tech.endTime) tech.endTime = t;
@@ -167,7 +167,7 @@ async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, us
     if (tech) {
       tech.total++;
       tech.requestCount++;
-      if (r.status === "converted" || r.status === "assessment_complete") tech.completed++;
+      if (r.status === "converted" || r.status === "triaged") tech.completed++;
     }
   }
 
@@ -208,6 +208,9 @@ async function fetchVisitCounts(selectedDate: Date, canViewAllRoutes: boolean, u
 }
 
 async function fetchWorkflowStats() {
+  // "Overdue" is not a stored status any more — it is derived the same way the
+  // Requests page derives it: still `new`, with a scheduled day already past.
+  const todayStr = toDateOnlyString(new Date());
   const [
     { count: requestsNew },
     { count: requestsAssessment },
@@ -222,11 +225,11 @@ async function fetchWorkflowStats() {
     { count: monthlyUnassigned },
   ] = await Promise.all([
     supabase.from("requests").select("id", { count: "exact", head: true }).eq("status", "new"),
-    supabase.from("requests").select("id", { count: "exact", head: true }).eq("status", "assessment_complete"),
-    supabase.from("requests").select("id", { count: "exact", head: true }).eq("status", "overdue"),
+    supabase.from("requests").select("id", { count: "exact", head: true }).eq("status", "triaged"),
+    supabase.from("requests").select("id", { count: "exact", head: true }).eq("status", "new").lt("scheduled_date", todayStr),
     supabase.from("quotes").select("id", { count: "exact", head: true }).eq("status", "draft"),
     supabase.from("quotes").select("id", { count: "exact", head: true }).eq("status", "approved"),
-    supabase.from("quotes").select("amount_total, status").not("status", "eq", "rejected"),
+    supabase.from("quotes").select("amount_total, status").not("status", "eq", "declined"),
     supabase.from("jobs").select("id, status, estimated_cost").is("deleted_at", null).not("status", "eq", "cancelled"),
     supabase.from("invoices").select("id, status, amount_due, amount_paid"),
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true),
@@ -240,7 +243,7 @@ async function fetchWorkflowStats() {
   // Jobs stats
   const activeJobs = (jobsData || []).filter((j: any) => j.status === "in_progress" || j.status === "scheduled").length;
   const activeJobsValue = (jobsData || []).filter((j: any) => j.status === "in_progress" || j.status === "scheduled").reduce((s: number, j: any) => s + (j.estimated_cost || 0), 0);
-  const requiresInvoicing = (jobsData || []).filter((j: any) => j.status === "completed").length;
+  const requiresInvoicing = (jobsData || []).filter((j: any) => j.status === "complete").length;
   const actionRequired = (jobsData || []).filter((j: any) => j.status === "on_hold").length;
 
   // Invoices stats

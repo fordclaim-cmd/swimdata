@@ -52,7 +52,7 @@ const pointerFirstCollisionDetection: CollisionDetection = (args) => {
 interface VisitRow {
   id: string;
   agent_id: string;
-  location_id: string;
+  property_id: string;
   scheduled_date: string;
   scheduled_time: string | null;
   status: string;
@@ -170,10 +170,10 @@ export default function TechRouteDetail() {
           .select("*, customers(name), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
           .eq("assigned_agent_id", techId)
           .eq("scheduled_date", date)
-          .in("status", ["pending", "scheduled", "in_progress", "completed"]),
+          .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]),
         supabase
           .from("requests")
-          .select("id, title, description, request_type, status, updated_at, scheduled_date, scheduled_time, route_order, location_id, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+          .select("id, title, description, request_type, status, updated_at, scheduled_date, scheduled_time, route_order, property_id, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
           .eq("assigned_to", techId)
           .eq("scheduled_date", date)
           .not("status", "eq", "archived"),
@@ -211,7 +211,7 @@ export default function TechRouteDetail() {
       locationName: (v.locations as any)?.customers?.name || v.locations?.name || "Unknown",
       address: v.locations?.address || "",
       status: v.status,
-      locationId: v.location_id,
+      locationId: v.property_id,
       routeOrder: v.route_order ?? 999,
       startedAt: v.started_at,
       completedAt: v.completed_at,
@@ -234,8 +234,8 @@ export default function TechRouteDetail() {
       id: j.id,
       locationName: j.customers?.name || j.locations?.customers?.name || j.locations?.name || j.title,
       address: j.locations?.address || "",
-      status: j.status,
-      locationId: j.location_id || "",
+      status: j.status === "complete" ? "completed" : j.status,
+      locationId: j.property_id || "",
       routeOrder: j.route_order ?? 9999,
       startedAt: null,
       completedAt: j.completed_at,
@@ -264,7 +264,7 @@ export default function TechRouteDetail() {
         "Work Order",
       address: ov?.address || r.locations?.address || r.customers?.address || "",
       status: (r.status === "assessment_complete" || r.status === "converted") ? "completed" : r.status,
-      locationId: r.location_id || "",
+      locationId: r.property_id || "",
       routeOrder: r.route_order ?? 9998,
       startedAt: null,
       completedAt: (r.status === "assessment_complete" || r.status === "converted") ? (r.updated_at ?? null) : null,
@@ -469,7 +469,7 @@ export default function TechRouteDetail() {
           if (geo?.lat && geo?.lng) {
             s.lat = geo.lat;
             s.lng = geo.lng;
-            await supabase.from("locations").update({ lat: geo.lat, lng: geo.lng }).eq("id", s.locationId);
+            await supabase.from("properties").update({ latitude: geo.lat, longitude: geo.lng }).eq("id", s.locationId);
           }
         })
       );

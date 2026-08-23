@@ -34,7 +34,8 @@ const DESTRUCTIVE = new Set(["unassigned", "deleted"]);
 
 interface LogRow {
   id: string;
-  location_id: string | null;
+  property_id: string | null;
+  /** Derived from the embedded property — route_change_log stores no label. */
   location_label: string | null;
   action: string;
   source: string;
@@ -68,7 +69,7 @@ export default function RouteChangeLogPanel() {
       let q = supabase
         .from("route_change_log")
         .select(
-          "id, location_id, location_label, action, source, agent_id, previous_agent_id, day_of_week, previous_day_of_week, route_order, previous_route_order, actor_id, changed_at",
+          "id, property_id, action, source, agent_id, previous_agent_id, day_of_week, previous_day_of_week, route_order, previous_route_order, actor_id, changed_at, locations(name)",
         )
         .gte("changed_at", since.toISOString())
         .order("changed_at", { ascending: false })
@@ -76,7 +77,11 @@ export default function RouteChangeLogPanel() {
       if (actionFilter !== "all") q = q.eq("action", actionFilter);
       const { data, error } = await q;
       if (error) throw error;
-      return (data || []) as LogRow[];
+      // The table has no label column — the pool name comes from the property.
+      return (data || []).map(({ locations, ...r }): LogRow => ({
+        ...r,
+        location_label: locations?.name ?? null,
+      }));
     },
   });
 
@@ -200,8 +205,8 @@ export default function RouteChangeLogPanel() {
               </Badge>
               <div className="min-w-0 flex-1">
                 <div className="text-sm font-medium truncate">
-                  {r.location_id ? (
-                    <Link to={`/location/${r.location_id}`} className="hover:underline">
+                  {r.property_id ? (
+                    <Link to={`/location/${r.property_id}`} className="hover:underline">
                       {r.location_label || "Pool"}
                     </Link>
                   ) : (

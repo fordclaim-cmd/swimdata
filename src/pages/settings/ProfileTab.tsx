@@ -73,7 +73,7 @@ function ProfileContent() {
   const roleLabel = role === "admin" ? "Admin"
     : role === "manager" ? "Manager"
     : role === "office" ? "Office Support"
-    : role === "hr" ? "HR"
+    : role === "reporter" ? "Read Only"
     : (profile ? (AGENT_TYPE_LABELS[profile.agent_type] || profile.agent_type) : "");
 
   const handleChangePassword = async () => {

@@ -8,15 +8,18 @@ import { Button } from "@/components/ui/button";
 import { toast } from "@/hooks/use-toast";
 import { Droplets, Plus, Pencil, Trash2 } from "lucide-react";
 
+/**
+ * `water_bodies` is the one compat view that deliberately keeps `location_id`
+ * (it aliases property_id), so this shape does too. The surface column is
+ * `surface_type`, and the view carries no `notes` or `sort_order`.
+ */
 export type WaterBody = {
   id: string;
   location_id: string;
   name: string;
   pool_type: string | null;
-  pool_surface: string | null;
+  surface_type: string | null;
   pool_size: string | null;
-  notes: string | null;
-  sort_order: number;
 };
 
 export const MAIN_BODY = "main";
@@ -30,7 +33,6 @@ export function useWaterBodies(locationId?: string | null) {
         .from("water_bodies")
         .select("*")
         .eq("location_id", locationId)
-        .order("sort_order")
         .order("created_at");
       if (error) { console.error(error); return [] as WaterBody[]; }
       return (data || []) as WaterBody[];
@@ -67,22 +69,22 @@ export default function WaterBodySelector({ locationId, value, onChange, canEdit
   const { data: bodies = [] } = useWaterBodies(locationId);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<WaterBody | null>(null);
-  const [form, setForm] = useState({ name: "", pool_type: "", pool_surface: "", pool_size: "", notes: "" });
+  const [form, setForm] = useState({ name: "", pool_type: "", surface_type: "", pool_size: "" });
   const [saving, setSaving] = useState(false);
 
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["water-bodies", locationId] });
 
   const openNew = () => {
     setEditing(null);
-    setForm({ name: "", pool_type: "", pool_surface: "", pool_size: "", notes: "" });
+    setForm({ name: "", pool_type: "", surface_type: "", pool_size: "" });
     setDialogOpen(true);
   };
 
   const openEdit = (b: WaterBody) => {
     setEditing(b);
     setForm({
-      name: b.name, pool_type: b.pool_type || "", pool_surface: b.pool_surface || "",
-      pool_size: b.pool_size || "", notes: b.notes || "",
+      name: b.name, pool_type: b.pool_type || "", surface_type: b.surface_type || "",
+      pool_size: b.pool_size || "",
     });
     setDialogOpen(true);
   };
@@ -94,10 +96,8 @@ export default function WaterBodySelector({ locationId, value, onChange, canEdit
       location_id: locationId,
       name: form.name.trim(),
       pool_type: form.pool_type.trim() || null,
-      pool_surface: form.pool_surface.trim() || null,
+      surface_type: form.surface_type.trim() || null,
       pool_size: form.pool_size.trim() || null,
-      notes: form.notes.trim() || null,
-      sort_order: editing ? editing.sort_order : bodies.length + 1,
     };
     const { data, error } = editing
       ? await supabase.from("water_bodies").update(payload).eq("id", editing.id).select("id").maybeSingle()
@@ -183,10 +183,9 @@ export default function WaterBodySelector({ locationId, value, onChange, canEdit
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
               <div><Label>Type</Label><Input value={form.pool_type} onChange={(e) => setForm({ ...form, pool_type: e.target.value })} /></div>
-              <div><Label>Surface</Label><Input value={form.pool_surface} onChange={(e) => setForm({ ...form, pool_surface: e.target.value })} /></div>
+              <div><Label>Surface</Label><Input value={form.surface_type} onChange={(e) => setForm({ ...form, surface_type: e.target.value })} /></div>
             </div>
             <div><Label>Size (gallons)</Label><Input value={form.pool_size} onChange={(e) => setForm({ ...form, pool_size: e.target.value })} /></div>
-            <div><Label>Notes</Label><Input value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} /></div>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDialogOpen(false)}>Cancel</Button>

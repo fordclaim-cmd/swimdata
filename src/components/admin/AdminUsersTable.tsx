@@ -119,12 +119,17 @@ function EnforcedPermissionsCard({ userId }: { userId: string }) {
     ];
     qc.setQueryData(["user-permissions-admin", userId], optimistic);
 
-    const { error } = await supabase
-      .from("user_permissions")
-      .upsert(
-        { user_id: userId, permission_key: key, granted: next },
-        { onConflict: "user_id,permission_key" },
-      );
+    // `user_permissions` is a read-only compat view over `user_grants`; a grant
+    // is the presence of a row, so granting inserts and revoking deletes.
+    const { error } = next
+      ? await supabase
+          .from("user_grants")
+          .upsert({ profile_id: userId, grant_key: key }, { onConflict: "profile_id,grant_key" })
+      : await supabase
+          .from("user_grants")
+          .delete()
+          .eq("profile_id", userId)
+          .eq("grant_key", key);
     if (error) {
       qc.setQueryData(["user-permissions-admin", userId], prev); // rollback
       toast({ title: "Couldn't save permission", description: error.message, variant: "destructive" });
