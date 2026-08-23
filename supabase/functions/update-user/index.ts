@@ -65,8 +65,14 @@ Deno.serve(async (req) => {
     }
 
     // Validate enum fields
-    const validRoles = ["admin", "agent", "manager", "hr", "office"];
-    const validAgentTypes = ["technician", "repairman", "sales", "contractor", "manager", "office_support"];
+    // The ONE access-level vocabulary, matching the user_roles compat view.
+// "hr" is deliberately absent: it is not a company_role, and the
+// user_roles_write trigger silently mapped it to 'tech' — so saving a
+// user as HR quietly DEMOTED them to technician with no error.
+    const validRoles = ["admin", "manager", "office", "agent", "reporter"];
+    // Job title only — carries no access. Kept in sync with JOB_TITLES in
+    // AdminUsersTable.
+    const validAgentTypes = ["technician", "repairman", "sales", "contractor", "manager"];
 
     if (role && !validRoles.includes(role)) {
       return new Response(JSON.stringify({ error: "Invalid role value" }), {

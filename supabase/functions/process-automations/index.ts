@@ -1,3 +1,4 @@
+import { isServiceRoleCaller } from "../_shared/service-role.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.98.0";
 import { corsHeaders } from "https://esm.sh/@supabase/supabase-js@2.98.0/cors";
 import Stripe from "https://esm.sh/stripe@18.5.0";
@@ -18,12 +19,34 @@ Deno.serve(async (req) => {
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const supabase = createClient(supabaseUrl, serviceRoleKey);
 
-    // Auth guard: only admins or service-role (cron) can invoke
+    // Auth guard: admins, or the scheduler using the service-role key.
+    //
+    // TWO BUGS FIXED HERE, both silent:
+    //
+    // 1. The comment always claimed cron was allowed, but there was no
+    //    service-role branch. A service-role JWT is not a USER token, so
+    //    `auth.getUser()` returned no user and the cron invocation 401'd every
+    //    single run. pg_cron reported "succeeded" regardless, because pg_net is
+    //    async and only records that the request was queued -- so the failure
+    //    was invisible from cron.job_run_details.
+    //
+    // 2. A request with NO Authorization header skipped the whole block and ran
+    //    unauthenticated. Only the gateway's verify_jwt stood between this and
+    //    an open endpoint; a guard must not depend on a config file elsewhere.
+    //    It now fails closed.
     const authHeader = req.headers.get("Authorization");
-    if (authHeader?.startsWith("Bearer ")) {
+    const bearer = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
+
+    if (!bearer) {
+      return new Response(JSON.stringify({ error: "Unauthorized" }), {
+        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    if (!isServiceRoleCaller(authHeader, serviceRoleKey)) {
       const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
       const callerClient = createClient(supabaseUrl, anonKey, {
-        global: { headers: { Authorization: authHeader } },
+        global: { headers: { Authorization: authHeader! } },
       });
       const { data: { user }, error: authErr } = await callerClient.auth.getUser();
       if (authErr || !user) {

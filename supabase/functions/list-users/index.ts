@@ -5,13 +5,6 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
 
-/** Title-cases agent_type for display, tolerating null/empty. */
-function formatAgentType(t: string | null | undefined): string {
-  const v = (t ?? "").trim();
-  if (!v) return "Technician";
-  return v.charAt(0).toUpperCase() + v.slice(1);
-}
-
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
 
@@ -53,7 +46,17 @@ Deno.serve(async (req) => {
     // tenant-aware — it returns every user on the platform — so restrict it to
     // the ids that profiles just confirmed belong to this tenant.
     const tenantUserIds = new Set((profiles || []).map(p => p.user_id));
-    const { data: { users: authUsers } } = await supabaseAdmin.auth.admin.listUsers({ perPage: 1000 });
+    const listRes = await supabaseAdmin.auth.admin.listUsers({ perPage: 1000 });
+    // A failure here is NOT fatal — the team list is still useful without
+    // emails — but it must not be silent. This returned "Database error
+    // finding users" for months (GoTrue cannot scan NULL token columns on
+    // seeded auth.users rows), and because the result was destructured
+    // straight into a map, every row simply rendered a blank email and a
+    // "Pending" badge with nothing logged anywhere.
+    if (listRes.error) {
+      console.error("[list-users] auth.admin.listUsers failed:", listRes.error.message);
+    }
+    const authUsers = listRes.data?.users ?? [];
 
     const userMap = new Map(authUsers?.filter(u => tenantUserIds.has(u.id)).map(u => [u.id, u]) || []);
     const roleMap = new Map<string, string[]>();
@@ -66,14 +69,18 @@ Deno.serve(async (req) => {
     const result = (profiles || []).map(p => {
       const authUser = userMap.get(p.user_id);
       const userRoles = roleMap.get(p.user_id) || ["agent"];
-      const topRole = userRoles.includes("admin") ? "Admin" :
-        userRoles.includes("manager") ? "Manager" :
-        userRoles.includes("office") ? "Office" :
-        userRoles.includes("hr") ? "HR" :
-        // agent_type is nullable. Dereferencing it raised a TypeError that the
-        // catch below turned into a blanket HTTP 400, so ONE profile with a
-        // null agent_type took down the whole Manage Team screen for the tenant.
-        formatAgentType(p.agent_type);
+      // ACCESS LEVEL ONLY — never agent_type.
+      //
+      // This used to fall through to formatAgentType() for anyone who wasn't
+      // admin/manager/office, so the Manage Team "Role" column showed a JOB
+      // TITLE ("Technician") for techs and an ACCESS LEVEL ("Admin") for
+      // everyone else — two different things in one column. agent_type is
+      // returned separately below; the client decides how to label each.
+      const topRole = userRoles.includes("admin") ? "admin" :
+        userRoles.includes("manager") ? "manager" :
+        userRoles.includes("office") ? "office" :
+        userRoles.includes("reporter") ? "reporter" :
+        "agent";
 
       return {
         user_id: p.user_id,

@@ -10,7 +10,6 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Switch } from "@/components/ui/switch";
-import { Separator } from "@/components/ui/separator";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
@@ -42,44 +41,48 @@ interface UserRow {
   confirmed: boolean;
 }
 
-const defaultPermissions = {
-  schedules: true,
-  schedules_view_own: true,
-  schedules_view_dispatch: false,
-  schedules_edit_dispatch: false,
-  time_tracking: true,
-  time_tracking_view_own: true,
-  time_tracking_edit_own: false,
-  routes: true,
-  routes_view: true,
-  routes_edit: false,
-  routes_create: false,
-  expenses: true,
-  show_pricing: false,
-  job_costing: false,
-  marketing_tools: false,
-  pipeline: false,
-  details_and_properties: true,
-  details_view_full: true,
-  details_edit: false,
-  details_view_billing: false,
-  details_view_notes: false,
-  requests: true,
-  requests_view: true,
-  requests_edit: false,
-  requests_show_on_client_hub: false,
-  quotes: false,
-  jobs: true,
-  jobs_view: true,
-  jobs_edit: false,
-  jobs_field_crew_schedule: true,
-  jobs_edit_line_items: false,
-  payments: false,
-  two_way_texting: false,
-  reports: false,
-};
+/**
+ * THE access-level vocabulary. One axis, five values, mapping 1:1 onto
+ * `public.company_role` through the `user_roles` compat view:
+ *   admin -> owner | manager -> dispatcher | office -> office
+ *   agent -> tech  | reporter -> read_only
+ *
+ * This replaces the old "Preset permission levels" radio, which was a THIRD
+ * vocabulary (Admin/Manager/Office Support/HR/Limited/Contractor) layered on
+ * top of `role` and `agent_type`. It set `role` as a side effect, silently
+ * rewrote `agent_type`, and offered an "HR" level that the database mapped
+ * straight to technician.
+ *
+ * What a level actually grants lives in two places, both real:
+ *   - role, enforced by RLS through auth_company_id()/has_permission()
+ *   - the per-key grants in the App permissions card below
+ */
+const ACCESS_LEVELS = [
+  { value: "admin", label: "Owner / Admin", desc: "Full access, including billing, team and settings." },
+  { value: "manager", label: "Manager", desc: "Routes, scheduling, clients and money. Cannot manage the team or billing." },
+  { value: "office", label: "Office", desc: "Clients, quotes, jobs and invoices. Cannot delete records." },
+  { value: "agent", label: "Technician", desc: "Their own route: check in, add photos, notes and readings." },
+  { value: "reporter", label: "Read-only", desc: "Can view and run reports. Cannot change anything." },
+] as const;
 
-type Permissions = typeof defaultPermissions;
+type AccessLevel = (typeof ACCESS_LEVELS)[number]["value"];
+
+/** Human label for a canonical access level, tolerating unknown/legacy values. */
+function accessLevelLabel(value: string | null | undefined): string {
+  return ACCESS_LEVELS.find((l) => l.value === (value || "").toLowerCase())?.label ?? "Technician";
+}
+
+/**
+ * Job title. Describes what someone DOES, never what they may access — that is
+ * `role`. Kept in sync with validAgentTypes in the update-user function.
+ */
+const JOB_TITLES = [
+  { value: "technician", label: "Technician" },
+  { value: "repairman", label: "Repairman" },
+  { value: "sales", label: "Sales" },
+  { value: "contractor", label: "Contractor" },
+  { value: "manager", label: "Manager" },
+] as const;
 
 /** Real, DB-backed permission editor. Loads/writes public.user_permissions. */
 function EnforcedPermissionsCard({ userId }: { userId: string }) {
@@ -204,10 +207,8 @@ function UserDetailView({
   const [payType, setPayType] = useState("hourly");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
-  const [role, setRole] = useState<"admin" | "manager" | "office" | "agent" | "hr">("agent");
+  const [role, setRole] = useState<AccessLevel>("agent");
   const [agentType, setAgentType] = useState("technician");
-  const [permissionPreset, setPermissionPreset] = useState("limited");
-  const [perms, setPerms] = useState<Permissions>({ ...defaultPermissions });
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -218,63 +219,21 @@ function UserDetailView({
       setEmail(editUser.email);
       setPhone(editUser.phone || "");
       setUsername(editUser.username || "");
-      const r = editUser.role === "Admin" ? "admin"
-        : editUser.role === "Manager" ? "manager"
-        : editUser.role === "Office" ? "office"
-        : (editUser.role === "Hr" || editUser.role === "HR") ? "hr"
-        : "agent";
-      setRole(r);
-      setAgentType(editUser.agent_type);
-      if (r === "admin") setPermissionPreset("admin");
-      else if (r === "manager") setPermissionPreset("manager");
-      else if (r === "office") setPermissionPreset("office");
-      else if (r === "hr") setPermissionPreset("hr");
-      else setPermissionPreset("limited");
+      // list-users returns the canonical lowercase access level. It used to
+      // return a Title-Cased mix of access levels AND job titles, which is why
+      // this had to string-match "Admin"/"Manager"/"Hr".
+      const r = (editUser.role || "agent").toLowerCase();
+      setRole(
+        (ACCESS_LEVELS.some((l) => l.value === r) ? r : "agent") as AccessLevel,
+      );
+      setAgentType(editUser.agent_type || "technician");
     }
   }, [editUser]);
 
-  useEffect(() => {
-    if (permissionPreset === "admin") {
-      const all: any = {};
-      Object.keys(defaultPermissions).forEach(k => all[k] = true);
-      setPerms(all);
-      setRole("admin");
-    } else if (permissionPreset === "manager") {
-      const mgr: any = {};
-      Object.keys(defaultPermissions).forEach(k => mgr[k] = true);
-      mgr.pipeline = false;
-      setPerms(mgr);
-      setRole("manager");
-    } else if (permissionPreset === "office") {
-      const off: any = {};
-      Object.keys(defaultPermissions).forEach(k => off[k] = true);
-      off.pipeline = false;
-      off.job_costing = false;
-      setPerms(off);
-      setRole("office");
-      setAgentType("office_support");
-    } else if (permissionPreset === "hr") {
-      setPerms({ ...defaultPermissions });
-      setRole("hr");
-    } else if (permissionPreset === "limited") {
-      setPerms({ ...defaultPermissions });
-      setRole("agent");
-    } else if (permissionPreset === "contractor") {
-      const c: any = {};
-      Object.keys(defaultPermissions).forEach(k => c[k] = false);
-      c.schedules = true; c.schedules_view_own = true;
-      c.jobs = true; c.jobs_view = true;
-      setPerms(c);
-      setRole("agent");
-      setAgentType("contractor");
-    }
-  }, [permissionPreset]);
-
-  const togglePerm = (key: keyof Permissions) => setPerms(p => ({ ...p, [key]: !p[key] }));
-
   const handleSave = async () => {
     const fullName = `${firstName} ${lastName}`.trim();
-    if (!fullName || !email) return;
+    if (!fullName) return;
+    if (isNew && !email) return; // an invite has nowhere to go without one
     if (!isNew && password) {
       if (password.length < 8) {
         toast({ title: "Password must be at least 8 characters", variant: "destructive" });
@@ -315,42 +274,12 @@ function UserDetailView({
         if (phone !== (editUser.phone || "")) body.phone = phone;
         if (password) body.password = password;
         if (username !== (editUser.username || "")) body.username = username;
-        const currentRole = editUser.role === "Admin" ? "admin"
-          : editUser.role === "Manager" ? "manager"
-          : editUser.role === "Office" ? "office"
-          : (editUser.role === "Hr" || editUser.role === "HR") ? "hr"
-          : "agent";
+        const currentRole = (editUser.role || "agent").toLowerCase();
         if (role !== currentRole) body.role = role;
         if (agentType !== editUser.agent_type) body.agent_type = agentType;
         const { data, error } = await supabase.functions.invoke("update-user", { body });
         const msg = await readFnError(error, data);
         if (msg) throw new Error(msg);
-
-        // Persist the Permissions card. The granular switches map onto the six
-        // DB-backed permission keys that usePermissions actually enforces;
-        // previously this card was cosmetic and nothing was saved.
-        if (editUser?.user_id) {
-          const permRows = [
-            { permission_key: "customers.create", granted: !!perms.details_and_properties },
-            { permission_key: "quotes.create", granted: !!perms.quotes },
-            { permission_key: "jobs.create", granted: !!perms.jobs_edit },
-            { permission_key: "invoices.create", granted: !!perms.payments },
-            { permission_key: "expenses.create", granted: !!perms.expenses },
-            { permission_key: "reports.view", granted: !!perms.reports },
-          ];
-          const { error: permErr } = await supabase
-            .from("user_permissions")
-            .upsert(
-              permRows.map((r) => ({ ...r, user_id: editUser.user_id })),
-              { onConflict: "user_id,permission_key" },
-            );
-          if (permErr) {
-            toast({ title: "User saved, but permissions failed", description: permErr.message, variant: "destructive" });
-          } else {
-            qc.invalidateQueries({ queryKey: ["user-permissions", editUser.user_id] });
-            qc.invalidateQueries({ queryKey: ["user-permissions-admin", editUser.user_id] });
-          }
-        }
 
         toast({ title: "User updated" });
       }
@@ -360,65 +289,6 @@ function UserDetailView({
     }
     setSaving(false);
   };
-
-  const permSection = (
-    title: string,
-    key: keyof Permissions,
-    desc?: string,
-    children?: { key: keyof Permissions; label: string }[]
-  ) => (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between">
-        <div>
-          <p className="text-sm font-semibold text-foreground">{title}</p>
-          {desc && <p className="text-xs text-muted-foreground">{desc}</p>}
-        </div>
-        <Switch checked={perms[key]} onCheckedChange={() => togglePerm(key)} />
-      </div>
-      {perms[key] && children && (
-        <div className="pl-4 space-y-1.5 mt-1">
-          {children.map(c => (
-            <label key={c.key} className="flex items-center gap-2 text-sm cursor-pointer">
-              <input type="radio" name={key} checked={perms[c.key]} onChange={() => {
-                const updates: any = {};
-                children.forEach(ch => updates[ch.key] = ch.key === c.key);
-                setPerms(p => ({ ...p, ...updates }));
-              }} className="accent-primary" />
-              <span className="text-muted-foreground">{c.label}</span>
-            </label>
-          ))}
-        </div>
-      )}
-      {perms[key] && children === undefined && null}
-    </div>
-  );
-
-  const permCheckboxSection = (
-    title: string,
-    key: keyof Permissions,
-    desc?: string,
-    checkboxes?: { key: keyof Permissions; label: string }[]
-  ) => (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between">
-        <div>
-          <p className="text-sm font-semibold text-foreground">{title}</p>
-          {desc && <p className="text-xs text-muted-foreground">{desc}</p>}
-        </div>
-        <Switch checked={perms[key]} onCheckedChange={() => togglePerm(key)} />
-      </div>
-      {perms[key] && checkboxes && (
-        <div className="pl-4 space-y-1.5 mt-1">
-          {checkboxes.map(c => (
-            <label key={c.key} className="flex items-center gap-2 text-sm cursor-pointer">
-              <Checkbox checked={perms[c.key]} onCheckedChange={() => togglePerm(c.key)} />
-              <span className="text-muted-foreground">{c.label}</span>
-            </label>
-          ))}
-        </div>
-      )}
-    </div>
-  );
 
   return (
     <div className="space-y-6">
@@ -542,180 +412,51 @@ function UserDetailView({
         </CardContent>
       </Card>
 
-      {/* Agent Type */}
+      {/* Access level — the ONE thing that decides what this user may do */}
       <Card className="border-border">
         <CardHeader className="pb-3">
-          <CardTitle className="text-base font-semibold">Agent type</CardTitle>
+          <CardTitle className="text-base font-semibold">Access level</CardTitle>
+          <CardDescription className="text-xs">
+            What this user can reach in the app. Enforced by the database, not just hidden in the UI.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {ACCESS_LEVELS.map((lvl) => (
+            <label key={lvl.value} className="flex cursor-pointer items-start gap-2">
+              <input
+                type="radio"
+                name="access-level"
+                value={lvl.value}
+                checked={role === lvl.value}
+                onChange={() => setRole(lvl.value)}
+                className="accent-primary mt-1"
+              />
+              <div>
+                <span className="text-sm font-medium text-foreground">{lvl.label}</span>
+                <p className="text-xs text-muted-foreground">{lvl.desc}</p>
+              </div>
+            </label>
+          ))}
+        </CardContent>
+      </Card>
+
+      {/* Job title — descriptive only, deliberately separate from access */}
+      <Card className="border-border">
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base font-semibold">Job title</CardTitle>
+          <CardDescription className="text-xs">
+            What this person does day to day. Used for scheduling and filtering — it grants no access on its own.
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <Select value={agentType} onValueChange={setAgentType}>
             <SelectTrigger><SelectValue /></SelectTrigger>
             <SelectContent>
-              <SelectItem value="technician">Technician</SelectItem>
-              <SelectItem value="repairman">Repairman</SelectItem>
-              <SelectItem value="sales">Sales</SelectItem>
-              <SelectItem value="contractor">Contractor</SelectItem>
-              <SelectItem value="manager">Manager</SelectItem>
+              {JOB_TITLES.map((t) => (
+                <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>
+              ))}
             </SelectContent>
           </Select>
-        </CardContent>
-      </Card>
-
-      {/* Permissions */}
-      <Card className="border-border">
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base font-semibold">Permissions</CardTitle>
-          <CardDescription className="text-xs">Set what this user can see and do within the app, including billing, routes, and more.</CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-5">
-          {/* Preset Levels */}
-          <div className="space-y-3">
-            <p className="text-sm font-medium text-foreground">Preset permission levels</p>
-            <p className="text-xs text-muted-foreground">Pick a profile to pre-populate preset permissions for this user's accessibility.</p>
-            {[
-              { value: "admin", label: "Admin", desc: "Full access to all features and settings." },
-              { value: "manager", label: "Manager", desc: "Access to core entity management, configuring routes, and more." },
-            { value: "office", label: "Office Support", desc: "Customer service: add/edit customers, pools, work orders, quotes, jobs, invoices, send items, upload photos, log expenses. Cannot delete." },
-              { value: "hr", label: "HR", desc: "Full access to HR (employees, documents, templates) and read-only access to customers and jobs." },
-              { value: "limited", label: "Limited", desc: "Read-only access to property/customer data, can add photos, notes, readings." },
-              { value: "contractor", label: "Contractor", desc: "Minimal access — viewing only schedules and assigned jobs." },
-            ].map(p => (
-              <label key={p.value} className="flex items-start gap-2 cursor-pointer">
-                <input type="radio" name="preset" value={p.value} checked={permissionPreset === p.value} onChange={() => setPermissionPreset(p.value)} className="accent-primary mt-1" />
-                <div>
-                  <span className="text-sm font-medium text-foreground">{p.label}</span>
-                  <p className="text-xs text-muted-foreground">{p.desc}</p>
-                </div>
-              </label>
-            ))}
-          </div>
-
-          <Separator />
-
-          {/* Granular Permissions */}
-          {permSection("Schedules", "schedules", "Control access to schedules and dispatch.", [
-            { key: "schedules_view_own", label: "View own schedule only (no dispatch)" },
-            { key: "schedules_view_dispatch", label: "View own schedule and dispatch" },
-            { key: "schedules_edit_dispatch", label: "Edit and manage dispatch" },
-          ])}
-          <Separator />
-          {permSection("Time Tracking and Timesheets", "time_tracking", "Allow access to time tracking features.", [
-            { key: "time_tracking_view_own", label: "View own and edit own" },
-            { key: "time_tracking_edit_own", label: "View own, edit own, and edit team" },
-          ])}
-          <Separator />
-          {permCheckboxSection("Routes", "routes", "Control route visibility and management.", [
-            { key: "routes_view", label: "View routes" },
-            { key: "routes_edit", label: "Edit routes" },
-            { key: "routes_create", label: "Create new routes" },
-          ])}
-          <Separator />
-          {permSection("Expenses", "expenses")}
-          <Separator />
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-semibold text-foreground">Show pricing</p>
-              <p className="text-xs text-muted-foreground">Allow viewing pricing on quotes, invoices, and line items.</p>
-            </div>
-            <Switch checked={perms.show_pricing} onCheckedChange={() => togglePerm("show_pricing")} />
-          </div>
-          <Separator />
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-semibold text-foreground">Job costing</p>
-              <p className="text-xs text-muted-foreground">If enabled, viewing profitability data across jobs. This requires an upgrade for cost tracking.</p>
-            </div>
-            <Switch checked={perms.job_costing} onCheckedChange={() => togglePerm("job_costing")} />
-          </div>
-          <Separator />
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-semibold text-foreground">Marketing tools</p>
-              <p className="text-xs text-muted-foreground">Provide access to all marketing features and campaign management.</p>
-            </div>
-            <Switch checked={perms.marketing_tools} onCheckedChange={() => togglePerm("marketing_tools")} />
-          </div>
-          <Separator />
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-semibold text-foreground">Pipeline</p>
-              <p className="text-xs text-muted-foreground">If enabled, see Pipelines to track available clients from initial touching.</p>
-            </div>
-            <Switch checked={perms.pipeline} onCheckedChange={() => togglePerm("pipeline")} />
-          </div>
-          <Separator />
-          {permCheckboxSection("Details and properties", "details_and_properties", "Control what client info users can see and edit.", [
-            { key: "details_view_full", label: "View full client record details" },
-            { key: "details_edit", label: "Edit full client and property info" },
-            { key: "details_view_billing", label: "View billing and invoicing info" },
-            { key: "details_view_notes", label: "View notes on client records" },
-          ])}
-          <Separator />
-          {permCheckboxSection("Requests", "requests", undefined, [
-            { key: "requests_view", label: "View requests" },
-            { key: "requests_edit", label: "Create and edit requests" },
-            { key: "requests_show_on_client_hub", label: "Show requests on their client hub" },
-          ])}
-          <Separator />
-          <div className="flex items-center justify-between">
-            <div><p className="text-sm font-semibold text-foreground">Quotes</p></div>
-            <Switch checked={perms.quotes} onCheckedChange={() => togglePerm("quotes")} />
-          </div>
-          <Separator />
-          {permCheckboxSection("Jobs", "jobs", undefined, [
-            { key: "jobs_view", label: "View jobs" },
-            { key: "jobs_edit", label: "Create and edit jobs" },
-            { key: "jobs_field_crew_schedule", label: "Add / Edit field crew schedule to jobs with start date" },
-            { key: "jobs_edit_line_items", label: "Edit line items on jobs" },
-          ])}
-          <Separator />
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-semibold text-foreground">Payments</p>
-              <p className="text-xs text-muted-foreground">Allow processing or recording payments. Turning this on lets the user apply payment methods to invoices.</p>
-            </div>
-            <Switch checked={perms.payments} onCheckedChange={() => togglePerm("payments")} />
-          </div>
-          <Separator />
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-semibold text-foreground">Two-way text messaging</p>
-              <p className="text-xs text-muted-foreground">Allow this user to send/receive text messages to clients through the messaging center.</p>
-            </div>
-            <Switch checked={perms.two_way_texting} onCheckedChange={() => togglePerm("two_way_texting")} />
-          </div>
-          <Separator />
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm font-semibold text-foreground">Reports</p>
-              <p className="text-xs text-muted-foreground">Allow this user to view and run reports for analytics and data gathering.</p>
-            </div>
-            <Switch checked={perms.reports} onCheckedChange={() => togglePerm("reports")} />
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* Communications */}
-      <Card className="border-border">
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base font-semibold">Communications</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div>
-            <p className="text-sm font-medium text-foreground">Job notifications</p>
-            <div className="pl-4 mt-2 space-y-1.5">
-              <label className="flex items-center gap-2 text-sm"><input type="radio" name="jobNotif" defaultChecked className="accent-primary" /><span className="text-muted-foreground">On — get notified via the mobile app</span></label>
-              <label className="flex items-center gap-2 text-sm"><input type="radio" name="jobNotif" className="accent-primary" /><span className="text-muted-foreground">Off</span></label>
-            </div>
-          </div>
-          <div>
-            <p className="text-sm font-medium text-foreground">Preferred language</p>
-            <p className="text-xs text-muted-foreground mb-2">This preference only applies to the premium suite and must be changed in app.</p>
-            <div className="pl-4 space-y-1.5">
-              <label className="flex items-center gap-2 text-sm"><input type="radio" name="lang" defaultChecked className="accent-primary" /><span className="text-muted-foreground">English</span></label>
-              <label className="flex items-center gap-2 text-sm"><input type="radio" name="lang" className="accent-primary" /><span className="text-muted-foreground">Español</span></label>
-            </div>
-          </div>
         </CardContent>
       </Card>
 
@@ -725,7 +466,11 @@ function UserDetailView({
       {/* Save */}
       <div className="flex justify-end gap-3 pb-8">
         <Button variant="outline" onClick={onBack}>Cancel</Button>
-        <Button onClick={handleSave} disabled={saving || !firstName || !email} className="gap-1.5">
+        {/* An email is required to INVITE someone — that is where it gets sent.
+            Editing an existing member must not depend on it: list-users returns
+            an empty email whenever auth.admin.listUsers fails, which silently
+            disabled Save for every row and made access level unchangeable. */}
+        <Button onClick={handleSave} disabled={saving || !firstName || (isNew && !email)} className="gap-1.5">
           {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
           {saving ? "Saving..." : isNew ? "Send Invite" : "Save Changes"}
         </Button>
@@ -772,12 +517,15 @@ export default function AdminUsersTable() {
   // Roles are stored as "Admin"/"Manager"/"Office"/"HR"/"Agent" — the old
   // check compared against "technician" (an agent_type), so managers could
   // only ever reset their own password.
+  // Managers may reset their own password and those of technicians beneath
+  // them. Gated on ACCESS LEVEL only — this used to also require
+  // agent_type === "technician", so a tech whose job title was "Repairman"
+  // could never be helped by their manager.
   const canResetPassword = (u: UserRow) => {
     if (isAdmin) return true;
     if (!isManager) return false;
     if (u.user_id === user?.id) return true;
-    const r = (u.role || "").toLowerCase();
-    return r === "agent" && (u.agent_type || "").toLowerCase() === "technician";
+    return (u.role || "").toLowerCase() === "agent";
   };
   const filteredUsers = filter === "active" ? users : [];
 
@@ -908,7 +656,7 @@ export default function AdminUsersTable() {
                   {isAdmin && <TableCell>{isSelf ? <Checkbox disabled checked={false} /> : <Checkbox checked={selectedIds.has(u.user_id)} onCheckedChange={() => toggleSelect(u.user_id)} />}</TableCell>}
                   <TableCell className="font-medium whitespace-nowrap">{u.full_name || "—"}</TableCell>
                   <TableCell className="text-muted-foreground text-sm whitespace-nowrap">{u.email}</TableCell>
-                  <TableCell><Badge variant={u.role === "Admin" ? "default" : "secondary"} className="text-xs">{u.role}</Badge></TableCell>
+                  <TableCell><Badge variant={u.role === "admin" ? "default" : "secondary"} className="text-xs">{accessLevelLabel(u.role)}</Badge></TableCell>
                   <TableCell><Badge variant="outline" className={u.confirmed ? "border-[hsl(var(--success))] text-[hsl(var(--success))]" : "border-amber-500 text-amber-500"}>{u.confirmed ? "Verified" : "Pending"}</Badge></TableCell>
                   <TableCell className="text-right">
                     <DropdownMenu>

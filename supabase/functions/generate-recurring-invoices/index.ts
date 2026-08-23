@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
+import { isServiceRoleCaller } from "../_shared/service-role.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
 
 const corsHeaders = {
@@ -19,7 +20,18 @@ serve(async (req) => {
 
   // Auth guard: only admins or service-role (cron) can invoke
   const authHeader = req.headers.get("Authorization");
-  if (authHeader?.startsWith("Bearer ")) {
+
+  // The scheduler calls this with the service-role key. Passing that to
+  // auth.getUser() below can never succeed -- it is not a user token -- so the
+  // nightly invoice run 401'd every time, silently: pg_net is async, so
+  // cron.job_run_details still reported "succeeded".
+  if (!authHeader?.startsWith("Bearer ")) {
+    return new Response(JSON.stringify({ error: "Unauthorized" }), {
+      status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
+  }
+
+  if (!isServiceRoleCaller(authHeader, serviceRoleKey)) {
     const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
     const callerClient = createClient(supabaseUrl, anonKey, {
       global: { headers: { Authorization: authHeader } },

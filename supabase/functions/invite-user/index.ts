@@ -35,6 +35,16 @@ Deno.serve(async (req) => {
       });
     }
 
+    // Same access-level vocabulary as update-user. "hr" is deliberately absent:
+    // it is not a company_role, and it used to be silently mapped to 'tech'.
+    const validRoles = ["admin", "manager", "office", "agent", "reporter"];
+    if (!validRoles.includes(role)) {
+      return new Response(
+        JSON.stringify({ error: `Invalid role "${role}". Valid roles are: ${validRoles.join(", ")}.` }),
+        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
+
     const redirectTo = "https://swimdata-crm.vercel.app/accept-invite";
 
     // Try to invite user via Supabase Auth admin API
