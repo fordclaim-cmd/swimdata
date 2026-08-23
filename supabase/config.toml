@@ -67,3 +67,10 @@ project_id = "nehptsmfefgekpbjflqg"
 
   [functions.billing-portal]
     verify_jwt = true
+
+  # Stripe signs its deliveries with `stripe-signature`; it has no Supabase JWT.
+  # Left unpinned this deployed with verify_jwt = true and the gateway rejected
+  # every event with 401 UNAUTHORIZED_NO_AUTH_HEADER before the function's own
+  # signature check could run. The signature verification IS the authentication.
+  [functions.stripe-webhook]
+    verify_jwt = false

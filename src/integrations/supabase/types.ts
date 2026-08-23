@@ -7485,6 +7485,15 @@ export type Database = {
         }
         Returns: undefined
       }
+      route_board_week: {
+        Args: { _end: string; _start: string }
+        Returns: {
+          agent_id: string
+          completed: number
+          scheduled_date: string
+          total: number
+        }[]
+      }
       route_sync_issues: {
         Args: never
         Returns: {

@@ -22,12 +22,12 @@ import { Button } from "@/components/ui/button";
  * conflict target and route_assignment_id all wrong).
  */
 
-type Row = {
-  id: string;
+/** One cell of the board: how many stops a tech has on a day, and how many are done. */
+type Cell = {
   agent_id: string | null;
-  property_id: string | null;
   scheduled_date: string;
-  status: string;
+  total: number;
+  completed: number;
 };
 
 const DOW = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -65,7 +65,7 @@ export default function WeeklyRouteBoard() {
     queryKey: ["route-board-week", companyId, startStr],
     enabled: !!companyId,
     staleTime: 60 * 1000,
-    queryFn: async (): Promise<Row[]> => {
+    queryFn: async (): Promise<Cell[]> => {
       // Fill in any missing recurring visits for this week before reading it.
       // Idempotent, and scoped to the caller's tenant.
       const { error: genErr } = await supabase.rpc("materialize_my_route_visits", {
@@ -74,39 +74,37 @@ export default function WeeklyRouteBoard() {
       });
       if (genErr) console.error("Visit generation failed:", genErr.message);
 
-      const { data, error } = await supabase
-        .from("visits")
-        .select("id, agent_id, property_id, scheduled_date, status")
-        .eq("company_id", companyId!)
-        .gte("scheduled_date", startStr)
-        .lte("scheduled_date", endStr)
-        .neq("status", "cancelled");
+      // Counts come back pre-aggregated. Selecting the raw visit rows instead
+      // would silently truncate at PostgREST's max-rows cap (1000 by default)
+      // once a company runs ~200 stops/day -- the board would just render fewer
+      // stops than exist, with no error to notice.
+      const { data, error } = await supabase.rpc("route_board_week", {
+        _start: startStr,
+        _end: endStr,
+      });
       if (error) throw error;
-      return (data ?? []) as Row[];
+      return (data ?? []) as Cell[];
     },
   });
 
   const byTechDay = useMemo(() => {
-    const m = new Map<string, Row[]>();
-    for (const v of visits) {
-      const key = `${v.agent_id ?? "unassigned"}::${v.scheduled_date}`;
-      const list = m.get(key);
-      if (list) list.push(v);
-      else m.set(key, [v]);
+    const m = new Map<string, Cell>();
+    for (const c of visits) {
+      m.set(`${c.agent_id ?? "unassigned"}::${c.scheduled_date}`, c);
     }
     return m;
   }, [visits]);
 
   // Only show techs who actually have work this week, plus any unassigned bucket.
   const activeTechs = useMemo(() => {
-    const withWork = new Set(visits.map((v) => v.agent_id ?? "unassigned"));
+    const withWork = new Set(visits.map((c) => c.agent_id ?? "unassigned"));
     const rows = techs.filter((t) => withWork.has(t.id)).map((t) => ({ id: t.id, name: t.full_name || "Unnamed" }));
     if (withWork.has("unassigned")) rows.push({ id: "unassigned", name: "Unassigned" });
     return rows;
   }, [techs, visits]);
 
-  const total = visits.length;
-  const done = visits.filter((v) => v.status === "completed").length;
+  const total = visits.reduce((n, c) => n + Number(c.total), 0);
+  const done = visits.reduce((n, c) => n + Number(c.completed), 0);
   const isThisWeek = isSameDay(weekStart, startOfWeek(new Date(), { weekStartsOn: 0 }));
 
   return (
@@ -188,12 +186,13 @@ export default function WeeklyRouteBoard() {
                   </td>
                   {days.map((d) => {
                     const key = `${t.id}::${format(d, "yyyy-MM-dd")}`;
-                    const stops = byTechDay.get(key) ?? [];
-                    const complete = stops.filter((s) => s.status === "completed").length;
-                    const all = stops.length > 0 && complete === stops.length;
+                    const cell = byTechDay.get(key);
+                    const stops = Number(cell?.total ?? 0);
+                    const complete = Number(cell?.completed ?? 0);
+                    const all = stops > 0 && complete === stops;
                     return (
                       <td key={key} className="px-1 py-1.5 text-center">
-                        {stops.length === 0 ? (
+                        {stops === 0 ? (
                           <span className="text-muted-foreground/30">·</span>
                         ) : (
                           <button
@@ -206,9 +205,9 @@ export default function WeeklyRouteBoard() {
                                 ? "bg-primary/10 text-primary hover:bg-primary/20"
                                 : "bg-muted text-foreground hover:bg-accent")
                             }
-                            title={`${t.name} · ${format(d, "EEE d MMM")} · ${complete}/${stops.length} done`}
+                            title={`${t.name} · ${format(d, "EEE d MMM")} · ${complete}/${stops} done`}
                           >
-                            {stops.length}
+                            {stops}
                           </button>
                         )}
                       </td>
