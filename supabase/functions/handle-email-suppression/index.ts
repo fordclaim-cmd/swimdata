@@ -1,27 +1,35 @@
 import { createClient } from 'npm:@supabase/supabase-js@2'
-import { WebhookError, verifyWebhookRequest } from 'npm:@lovable.dev/webhooks-js'
+import { verifyStandardWebhook, WebhookVerificationError } from '../_shared/standard-webhooks.ts'
 
-// Suppression event payload sent by the Go API when Mailgun reports
-// a bounce, complaint, or unsubscribe.
-interface SuppressionPayload {
-  email: string
-  reason: 'bounce' | 'complaint' | 'unsubscribe'
-  message_id?: string
-  metadata?: Record<string, unknown>
-  is_retry: boolean
-  retry_count: number
-}
+/**
+ * Resend delivery-event webhook — records hard bounces and spam complaints so
+ * we stop mailing addresses that reject us.
+ *
+ * REWRITTEN off `npm:@lovable.dev/webhooks-js`, which authenticated with a
+ * LOVABLE_API_KEY against events relayed by that platform's Go API. This
+ * project has no relationship with it; events now come straight from Resend,
+ * signed with Svix (the Standard Webhooks scheme) and verified locally.
+ *
+ * ONE BEHAVIOURAL FIX WORTH KNOWING: the old handler suppressed on any event it
+ * was handed. Resend distinguishes Permanent from Transient bounces, and a
+ * transient bounce is a full mailbox or a greylisting — temporary. Permanently
+ * suppressing a paying customer's address because their inbox was full for an
+ * afternoon is a silent, hard-to-diagnose way to lose their mail forever, so
+ * only Permanent bounces and complaints suppress here.
+ *
+ * Env:
+ *   RESEND_WEBHOOK_SECRET   signing secret from the Resend dashboard ("whsec_…")
+ */
 
-function parseSuppressionPayload(body: string): SuppressionPayload {
-  const parsed = JSON.parse(body)
-  if (!parsed.data) {
-    throw new Error('Missing data field in payload')
+type Reason = 'bounce' | 'complaint'
+
+interface ResendEvent {
+  type?: string
+  data?: {
+    email_id?: string
+    to?: string[] | string
+    bounce?: { type?: string; subType?: string; message?: string }
   }
-  const data = parsed.data as SuppressionPayload
-  if (!data.email || !data.reason) {
-    throw new Error('Missing required fields: email, reason')
-  }
-  return data
 }
 
 function jsonResponse(data: Record<string, unknown>, status = 200): Response {
@@ -31,132 +39,132 @@ function jsonResponse(data: Record<string, unknown>, status = 200): Response {
   })
 }
 
+/** Never log a full address; enough to correlate, not enough to leak a list. */
+function redact(email: string): string {
+  const [local, domain] = email.split('@')
+  return `${(local ?? '?')[0] ?? '?'}***@${domain ?? '?'}`
+}
+
 Deno.serve(async (req) => {
   if (req.method !== 'POST') {
     return jsonResponse({ error: 'Method not allowed' }, 405)
   }
 
-  const apiKey = Deno.env.get('LOVABLE_API_KEY')
+  const secret = Deno.env.get('RESEND_WEBHOOK_SECRET')
   const supabaseUrl = Deno.env.get('SUPABASE_URL')
   const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
 
-  if (!apiKey || !supabaseUrl || !supabaseServiceKey) {
-    console.error('Missing required environment variables')
+  if (!secret || !supabaseUrl || !supabaseServiceKey) {
+    console.error('Missing required environment variables', {
+      RESEND_WEBHOOK_SECRET: !!secret,
+      SUPABASE_URL: !!supabaseUrl,
+      SUPABASE_SERVICE_ROLE_KEY: !!supabaseServiceKey,
+    })
     return jsonResponse({ error: 'Server configuration error' }, 500)
   }
 
-  // Verify HMAC signature using the Lovable API Key (same as auth-email-hook)
-  let payload: SuppressionPayload
+  // Signature covers the raw bytes, so verify before parsing.
+  const rawBody = await req.text()
   try {
-    const verified = await verifyWebhookRequest({
-      req,
-      secret: apiKey,
-      parser: parseSuppressionPayload,
-    })
-    payload = verified.payload
+    await verifyStandardWebhook({ body: rawBody, headers: req.headers, secret })
   } catch (error) {
-    if (error instanceof WebhookError) {
-      switch (error.code) {
-        case 'invalid_signature':
-          console.error('Invalid webhook signature')
-          return jsonResponse({ error: 'Invalid signature' }, 401)
-        case 'stale_timestamp':
-          console.error('Stale webhook timestamp')
-          return jsonResponse({ error: 'Stale timestamp' }, 401)
-        case 'invalid_payload':
-        case 'invalid_json':
-          console.error('Invalid payload', { code: error.code })
-          return jsonResponse({ error: 'Invalid payload' }, 400)
-        default:
-          console.error('Webhook verification failed', {
-            code: error.code,
-            message: error.message,
-          })
-          return jsonResponse({ error: 'Verification failed' }, 401)
-      }
+    if (error instanceof WebhookVerificationError) {
+      console.error('Resend webhook rejected', { code: error.code })
+      const status = error.code === 'missing_headers' ? 400 : 401
+      return jsonResponse({ error: 'Invalid signature' }, status)
     }
     console.error('Unexpected error during verification', { error })
     return jsonResponse({ error: 'Internal error' }, 500)
   }
 
+  let event: ResendEvent
+  try {
+    event = JSON.parse(rawBody)
+  } catch {
+    return jsonResponse({ error: 'Invalid JSON' }, 400)
+  }
+
+  // Decide whether this event should suppress anything at all.
+  let reason: Reason | null = null
+  if (event.type === 'email.complained') {
+    reason = 'complaint'
+  } else if (event.type === 'email.bounced') {
+    const bounceType = (event.data?.bounce?.type ?? '').toLowerCase()
+    // Undetermined is treated as transient: when Resend cannot tell, the safe
+    // default is to keep mailing rather than to silently blacklist.
+    if (bounceType === 'permanent') reason = 'bounce'
+  }
+
+  if (!reason) {
+    // 200, not an error: delivered/opened/clicked and transient bounces are
+    // normal traffic. A non-2xx would make Resend retry them forever.
+    console.log('Resend event ignored', {
+      type: event.type,
+      bounce_type: event.data?.bounce?.type,
+    })
+    return jsonResponse({ success: true, ignored: true })
+  }
+
+  const recipients = (
+    Array.isArray(event.data?.to) ? event.data!.to : [event.data?.to]
+  ).filter((r): r is string => typeof r === 'string' && r.includes('@'))
+
+  if (!recipients.length) {
+    console.error('Suppression event carried no usable recipient', { type: event.type })
+    return jsonResponse({ error: 'No recipient in payload' }, 400)
+  }
+
   const supabase = createClient(supabaseUrl, supabaseServiceKey)
-  const normalizedEmail = payload.email.toLowerCase()
-
-  // 1. Upsert to suppressed_emails (idempotent — safe for retries)
-  const { error: suppressError } = await supabase
-    .from('suppressed_emails')
-    .upsert(
-      {
-        email: normalizedEmail,
-        reason: payload.reason,
-        metadata: payload.metadata ?? null,
-      },
-      { onConflict: 'email' },
-    )
-
-  if (suppressError) {
-    console.error('Failed to upsert suppressed email', {
-      error: suppressError,
-      email_redacted: normalizedEmail[0] + '***@' + normalizedEmail.split('@')[1],
-    })
-    return jsonResponse({ error: 'Failed to write suppression' }, 500)
+  const metadata = {
+    provider: 'resend',
+    event_type: event.type,
+    email_id: event.data?.email_id ?? null,
+    bounce: event.data?.bounce ?? null,
   }
 
-  // 2. Append a new log entry for the suppression event (never update existing rows)
-  const sendLogStatus = mapReasonToStatus(payload.reason)
-  const sendLogMessage = mapReasonToMessage(payload.reason)
+  for (const raw of recipients) {
+    const email = raw.toLowerCase()
 
-  const { error: insertError } = await supabase
-    .from('email_send_log')
-    .insert({
-      message_id: payload.message_id ?? null,
+    // Idempotent: Resend retries, and a repeat must not error.
+    const { error: suppressError } = await supabase
+      .from('suppressed_emails')
+      .upsert({ email, reason, metadata }, { onConflict: 'email' })
+
+    if (suppressError) {
+      console.error('Failed to upsert suppressed email', {
+        error: suppressError,
+        email_redacted: redact(email),
+      })
+      // 500 so Resend retries — losing a suppression means mailing a
+      // complainant again, which costs sending reputation.
+      return jsonResponse({ error: 'Failed to write suppression' }, 500)
+    }
+
+    // Append-only history; never mutate an existing send-log row.
+    const { error: insertError } = await supabase.from('email_send_log').insert({
+      message_id: event.data?.email_id ?? null,
       template_name: 'system',
-      recipient_email: normalizedEmail,
-      status: sendLogStatus,
-      error_message: sendLogMessage,
-      metadata: payload.metadata ?? null,
+      recipient_email: email,
+      status: reason === 'bounce' ? 'bounced' : 'complained',
+      error_message:
+        reason === 'bounce'
+          ? `Permanent bounce — ${event.data?.bounce?.message ?? 'address rejected'}`
+          : 'Spam complaint — recipient marked email as spam',
+      metadata,
     })
 
-  if (insertError) {
-    // Non-fatal — log and continue. The suppression was already recorded.
-    console.warn('Failed to insert email_send_log', {
-      error: insertError,
+    if (insertError) {
+      // Non-fatal: the suppression itself is recorded, which is what protects
+      // deliverability. Losing the audit line is not worth a retry storm.
+      console.warn('Failed to insert email_send_log', { error: insertError })
+    }
+
+    console.log('Suppression processed', {
+      email_redacted: redact(email),
+      reason,
+      event_type: event.type,
     })
   }
 
-  console.log('Suppression processed', {
-    email_redacted: normalizedEmail[0] + '***@' + normalizedEmail.split('@')[1],
-    reason: payload.reason,
-    is_retry: payload.is_retry,
-    retry_count: payload.retry_count,
-    has_message_id: !!payload.message_id,
-  })
-
-  return jsonResponse({ success: true })
+  return jsonResponse({ success: true, suppressed: recipients.length })
 })
-
-function mapReasonToStatus(
-  reason: string,
-): 'bounced' | 'complained' | 'suppressed' {
-  switch (reason) {
-    case 'bounce':
-      return 'bounced'
-    case 'complaint':
-      return 'complained'
-    default:
-      return 'suppressed'
-  }
-}
-
-function mapReasonToMessage(reason: string): string {
-  switch (reason) {
-    case 'bounce':
-      return 'Permanent bounce — email address is invalid or rejected'
-    case 'complaint':
-      return 'Spam complaint — recipient marked email as spam'
-    case 'unsubscribe':
-      return 'Recipient unsubscribed'
-    default:
-      return 'Email suppressed'
-  }
-}

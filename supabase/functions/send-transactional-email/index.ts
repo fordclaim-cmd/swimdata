@@ -3,20 +3,26 @@ import { renderAsync } from 'npm:@react-email/components@0.0.22'
 import { createClient } from 'npm:@supabase/supabase-js@2'
 import { TEMPLATES } from '../_shared/transactional-email-templates/registry.ts'
 
-// Configuration baked in at scaffold time — do NOT change these manually.
-// To update, re-run the email domain setup flow.
-const SITE_NAME = "floridasbestpools"
-// SENDER_DOMAIN is the verified sender subdomain FQDN (e.g., "notify.example.com").
-// It MUST match the subdomain delegated to Lovable's nameservers — never the root domain.
-// The email API looks up this exact domain; a mismatch causes "No email domain record found".
-const SENDER_DOMAIN = "notify.floridasbestpools.com"
-// FROM_DOMAIN is the domain shown in the From: header (e.g., "example.com").
-// When display_from_root is enabled, this can be the root domain for cleaner branding,
-// even though actual sending uses the subdomain above.
-const FROM_DOMAIN = "notify.floridasbestpools.com"
+// Platform sending identity.
+//
+// These were hardcoded to "floridasbestpools" / notify.floridasbestpools.com
+// by the scaffold this app was copied from. In a product sold to OTHER pool
+// companies that is a real defect, not cosmetics: every tenant's customer mail
+// went out branded as a different company, and every reply routed to that
+// company's inbox -- other operators' customers replying into a stranger's
+// mailbox. Now env-driven, defaulting to the platform's own domain.
+//
+// EMAIL_FROM_DOMAIN must be a domain verified in Resend, or every send 403s.
+const SITE_NAME = Deno.env.get('EMAIL_FROM_NAME') || 'OnePolerApp'
+const FROM_DOMAIN = Deno.env.get('EMAIL_FROM_DOMAIN') || 'notify.onepolerapp.com'
 // Address that receives customer replies to transactional emails.
+//
+// STILL PLATFORM-WIDE, NOT PER-TENANT. Making replies reach the pool company
+// that actually sent the mail needs company_id threaded through this function
+// and every caller of it; none of them pass one today. Until then this is a
+// platform inbox, which is at least correct rather than someone else's.
 const REPLY_TO_EMAIL =
-  Deno.env.get('REPLY_TO_EMAIL') || 'info@floridasbestpools.com'
+  Deno.env.get('REPLY_TO_EMAIL') || `support@${FROM_DOMAIN}`
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -354,7 +360,6 @@ Deno.serve(async (req) => {
       to: effectiveRecipient,
       from: `${SITE_NAME} <noreply@${FROM_DOMAIN}>`,
       reply_to: REPLY_TO_EMAIL,
-      sender_domain: SENDER_DOMAIN,
       subject: resolvedSubject,
       html,
       text: plainText,

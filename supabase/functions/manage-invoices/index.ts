@@ -409,16 +409,20 @@ serve(async (req) => {
 
       // Send via internal transactional pipeline. Use the publishable/anon JWT for
       // the Edge gateway; the email function uses its own service key for DB work.
-      const fallbackPublishableKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Iml4b29pbHFibWNhc3VqdndrbnVjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzIyOTM0ODQsImV4cCI6MjA4Nzg2OTQ4NH0.8W2vUhpNQSDhnxJUcat981vUwG0yPopMF-YaZRBUwEQ";
       // Prefer the service-role key: send-transactional-email requires either
       // the shared email secret or a service-role JWT — anon keys are public
       // and no longer suffice.
+      //
+      // A hardcoded anon-JWT fallback used to sit here. It belonged to a
+      // DIFFERENT company's Supabase project -- a leftover from the app this
+      // one was copied from -- so if every env lookup missed, this function
+      // would silently authenticate against someone else's backend. Missing
+      // config is an error now: failing loudly beats failing into a foreign
+      // project, and this codebase ships to customers.
       const functionInvokeKey = [
         Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"),
         Deno.env.get("SUPABASE_PUBLISHABLE_KEY"),
         Deno.env.get("SUPABASE_ANON_KEY"),
-        Deno.env.get("VITE_SUPABASE_PUBLISHABLE_KEY"),
-        fallbackPublishableKey,
       ].find((key) => key && key.split(".").length === 3);
       if (!functionInvokeKey) {
         console.error("[send_portal_email] Missing function invoke key");
