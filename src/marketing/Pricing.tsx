@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { Helmet } from "react-helmet-async";
 import { Check } from "lucide-react";
 import { MarketingLayout } from "./MarketingLayout";
-import { PLANS, TRIAL_DAYS } from "./plans";
+import { plans, TRIAL_DAYS } from "./plans";
 import { Button } from "@/components/ui/button";
 
 const CANONICAL = "https://www.onepolerapp.com/pricing";
@@ -45,8 +45,8 @@ export default function Pricing() {
           </div>
 
           <div className="mt-10 grid gap-8 md:grid-cols-2">
-            {PLANS.map((plan) => {
-              const price = annual ? plan.annualPrice : plan.monthlyPrice;
+            {plans.map((plan) => {
+              const price = annual ? plan.annualPrice : plan.price;
               return (
                 <div
                   key={plan.id}
