@@ -24,6 +24,8 @@ export default function PhotoDerivativesBackfill() {
   const [done, setDone] = useState(0);
   const [failed, setFailed] = useState(0);
   const stopRef = useRef(false);
+  // Rows that failed this session; retried on next page load, never persisted.
+  const skipRef = useRef<Set<string>>(new Set());
   useEffect(() => { stopRef.current = stopRequested; }, [stopRequested]);
 
   async function refreshRemaining() {
@@ -48,9 +50,11 @@ export default function PhotoDerivativesBackfill() {
       .order("created_at", { ascending: true })
       .limit(BATCH_SIZE);
     if (error || !rows) return 0;
+    const pending = rows.filter((r) => !skipRef.current.has(r.id));
+    if (pending.length === 0) return 0;
 
     let okCount = 0;
-    for (const row of rows) {
+    for (const row of pending) {
       if (stopRef.current) break;
       try {
         // photo_url is "location-photos/<folder>/<id>.jpg"
@@ -87,11 +91,12 @@ export default function PhotoDerivativesBackfill() {
         okCount++;
       } catch (e) {
         console.warn("[derivatives-backfill] failed:", row.id, e instanceof Error ? e.message : e);
-        // Mark failed rows so they don't loop forever this session.
-        await supabase
-          .from("location_photos")
-          .update({ derivatives_ready: true } as never)
-          .eq("id", row.id);
+        // Skip this row for the rest of the session, but do NOT write
+        // derivatives_ready. Marking a failed row as ready is a lie the gallery
+        // acts on: it then serves the pre-baked d320/d1200 objects directly,
+        // which do not exist for this photo, so the image is permanently broken
+        // AND permanently excluded from any future backfill attempt.
+        skipRef.current.add(row.id);
         setFailed((f) => f + 1);
       }
     }

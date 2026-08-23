@@ -98,22 +98,6 @@ const LeadDetail = lazy(() => import("./pages/LeadDetail"));
 const PayoutDetail = lazy(() => import("./pages/PayoutDetail"));
 const PaymentDetail = lazy(() => import("./pages/PaymentDetail"));
 const Notifications = lazy(() => import("./pages/Notifications"));
-const AdminPartners = lazy(() => import("./pages/AdminPartners"));
-const AdminPartnerLeads = lazy(() => import("./pages/AdminPartnerLeads"));
-const PartnerPortal = lazy(() => import("./pages/PartnerPortal"));
-const PartnerDashboard = lazy(() => import("./pages/partner/PartnerDashboard"));
-const PartnerJobs = lazy(() => import("./pages/partner/PartnerJobs"));
-const PartnerInvoices = lazy(() => import("./pages/partner/PartnerInvoices"));
-const PartnerEarnings = lazy(() => import("./pages/partner/PartnerEarnings"));
-const PartnerSubmitLead = lazy(() => import("./pages/partner/PartnerSubmitLead"));
-const Training = lazy(() => import("./pages/training/Training"));
-const TrainingCourseDetail = lazy(() => import("./pages/training/TrainingCourseDetail"));
-const TrainingLesson = lazy(() => import("./pages/training/TrainingLesson"));
-const TrainingAdmin = lazy(() => import("./pages/training/TrainingAdmin"));
-const HR = lazy(() => import("./pages/hr/HR"));
-const HREmployeeForm = lazy(() => import("./pages/hr/EmployeeForm"));
-const HREmployeeDetail = lazy(() => import("./pages/hr/EmployeeDetail"));
-const HRTemplates = lazy(() => import("./pages/hr/HRTemplates"));
 const ClientPortal = lazy(() => import("./pages/portal/ClientPortal"));
 const ResetPassword = lazy(() => import("./pages/ResetPassword"));
 
@@ -236,38 +220,22 @@ class ChunkErrorBoundary extends Component<
   }
 }
 
-function ProtectedRoute({ children, allowPartner = false }: { children: React.ReactNode; allowPartner?: boolean }) {
-  const { user, loading, isPartner } = useAuth();
+function ProtectedRoute({ children }: { children: React.ReactNode }) {
+  const { user, loading } = useAuth();
   if (loading) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Loading...</p></div>;
   if (!user) return <Navigate to="/auth" replace />;
-  if (isPartner && !allowPartner) return <Navigate to="/partner" replace />;
   return <>{children}</>;
 }
 
 function AuthRoute() {
-  const { user, loading, isPartner } = useAuth();
+  const { user, loading } = useAuth();
   if (loading) return null;
-  if (user) return <Navigate to={isPartner ? "/partner" : "/home"} replace />;
+  if (user) return <Navigate to="/home" replace />;
   return <Auth />;
 }
 
-function PartnerOnlyRoute({ children }: { children: React.ReactNode }) {
-  const { user, loading, isPartner } = useAuth();
-  if (loading) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Loading...</p></div>;
-  if (!user) return <Navigate to="/auth" replace />;
-  if (!isPartner) return <Navigate to="/home" replace />;
-  return <>{children}</>;
-}
 
-function InternalOnlyRoute({ children }: { children: React.ReactNode }) {
-  const { user, loading, isPartner } = useAuth();
-  if (loading) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Loading...</p></div>;
-  if (!user) return <Navigate to="/auth" replace />;
-  if (isPartner) return <Navigate to="/partner" replace />;
-  return <>{children}</>;
-}
 
-// HR module: Admin and HR roles only (isHR is true for admin as well).
 function AdminOnlyRoute({ children }: { children: React.ReactNode }) {
   const { user, loading, isAdmin } = useAuth();
   if (loading) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Loading...</p></div>;
@@ -276,13 +244,6 @@ function AdminOnlyRoute({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
-function HROnlyRoute({ children }: { children: React.ReactNode }) {
-  const { user, loading, isHR, isAdmin } = useAuth();
-  if (loading) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Loading...</p></div>;
-  if (!user) return <Navigate to="/auth" replace />;
-  if (!isHR && !isAdmin) return <Navigate to="/home" replace />;
-  return <>{children}</>;
-}
 
 // Admin + Manager only (e.g. Pipeline, Photos)
 function AdminManagerRoute({ children }: { children: React.ReactNode }) {
@@ -463,7 +424,7 @@ function AppRoutes() {
         <Route path="/customers" element={<ProtectedRoute><AppLayout><Customers /></AppLayout></ProtectedRoute>} />
         <Route path="/customer/:id" element={<ProtectedRoute><AppLayout><CustomerDetail /></AppLayout></ProtectedRoute>} />
         <Route path="/schedule" element={<ProtectedRoute><AppLayout><Schedule /></AppLayout></ProtectedRoute>} />
-        <Route path="/profile" element={<ProtectedRoute allowPartner><AppLayout><Profile /></AppLayout></ProtectedRoute>} />
+        <Route path="/profile" element={<ProtectedRoute><AppLayout><Profile /></AppLayout></ProtectedRoute>} />
         <Route path="/my-routes" element={<ProtectedRoute><AppLayout><MyRoutes /></AppLayout></ProtectedRoute>} />
         <Route path="/map" element={<ProtectedRoute><AppLayout><RouteMap /></AppLayout></ProtectedRoute>} />
         <Route path="/visit/:id" element={<ProtectedRoute><AppLayout><VisitDetail /></AppLayout></ProtectedRoute>} />
@@ -507,29 +468,9 @@ function AppRoutes() {
         <Route path="/quotes/new" element={<ProtectedRoute><AppLayout><QuoteCreate /></AppLayout></ProtectedRoute>} />
         <Route path="/quotes/:id" element={<ProtectedRoute><AppLayout><QuoteDetail /></AppLayout></ProtectedRoute>} />
         <Route path="/quotes/:id/collect-deposit" element={<ProtectedRoute><AppLayout><CollectDeposit /></AppLayout></ProtectedRoute>} />
-        <Route path="/admin/partners" element={<ProtectedRoute><AppLayout><AdminPartners /></AppLayout></ProtectedRoute>} />
-        <Route path="/admin/partner-leads" element={<ProtectedRoute><AppLayout><AdminPartnerLeads /></AppLayout></ProtectedRoute>} />
 
-        <Route path="/training" element={<AdminOnlyRoute><AppLayout><Training /></AppLayout></AdminOnlyRoute>} />
-        <Route path="/training/admin" element={<AdminOnlyRoute><AppLayout><TrainingAdmin /></AppLayout></AdminOnlyRoute>} />
-        <Route path="/training/course/:id" element={<AdminOnlyRoute><AppLayout><TrainingCourseDetail /></AppLayout></AdminOnlyRoute>} />
-        <Route path="/training/lesson/:id" element={<AdminOnlyRoute><AppLayout><TrainingLesson /></AppLayout></AdminOnlyRoute>} />
 
-        {/* HR */}
-        <Route path="/hr" element={<HROnlyRoute><AppLayout><HR /></AppLayout></HROnlyRoute>} />
-        <Route path="/hr/templates" element={<HROnlyRoute><AppLayout><HRTemplates /></AppLayout></HROnlyRoute>} />
-        <Route path="/hr/employees/new" element={<HROnlyRoute><AppLayout><HREmployeeForm /></AppLayout></HROnlyRoute>} />
-        <Route path="/hr/employees/:id" element={<HROnlyRoute><AppLayout><HREmployeeDetail /></AppLayout></HROnlyRoute>} />
-        <Route path="/hr/employees/:id/edit" element={<HROnlyRoute><AppLayout><HREmployeeForm /></AppLayout></HROnlyRoute>} />
 
-        {/* Partner Portal */}
-        <Route path="/partner" element={<PartnerOnlyRoute><Suspense fallback={<PageLoader />}><PartnerPortal /></Suspense></PartnerOnlyRoute>}>
-          <Route index element={<Suspense fallback={<PageLoader />}><PartnerDashboard /></Suspense>} />
-          <Route path="jobs" element={<Suspense fallback={<PageLoader />}><PartnerJobs /></Suspense>} />
-          <Route path="invoices" element={<Suspense fallback={<PageLoader />}><PartnerInvoices /></Suspense>} />
-          <Route path="earnings" element={<Suspense fallback={<PageLoader />}><PartnerEarnings /></Suspense>} />
-          <Route path="submit-lead" element={<Suspense fallback={<PageLoader />}><PartnerSubmitLead /></Suspense>} />
-        </Route>
 
         <Route path="/privacy" element={<Suspense fallback={<PageLoader />}><PrivacyPolicy /></Suspense>} />
         <Route path="/terms" element={<Suspense fallback={<PageLoader />}><TermsOfService /></Suspense>} />

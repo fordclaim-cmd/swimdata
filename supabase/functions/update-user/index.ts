@@ -1,4 +1,4 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { assertRowInTenant, requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -16,31 +16,24 @@ Deno.serve(async (req) => {
       });
     }
 
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const adminClient = createClient(supabaseUrl, serviceRoleKey);
-
-    // Verify caller is admin
-    const { data: { user: caller } } = await adminClient.auth.getUser(
-      authHeader.replace("Bearer ", "")
-    );
-    if (!caller) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+    // Verify caller is admin and resolve their tenant. adminClient is still
+    // SERVICE ROLE (RLS off), so the tenant boundary is enforced explicitly on
+    // every statement below.
+    let caller;
+    try {
+      caller = await requireTenant(req, { roles: ["admin"] });
+    } catch (authError) {
+      // Keep the original status codes and error strings.
+      if (authError instanceof TenantAuthError && (authError.status === 401 || authError.status === 403)) {
+        return new Response(
+          JSON.stringify({ error: authError.status === 403 ? "Admin access required" : "Unauthorized" }),
+          { status: authError.status, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+      throw authError;
     }
 
-    const { data: roleCheck } = await adminClient
-      .from("user_roles")
-      .select("role")
-      .eq("user_id", caller.id)
-      .eq("role", "admin")
-      .maybeSingle();
-    if (!roleCheck) {
-      return new Response(JSON.stringify({ error: "Admin access required" }), {
-        status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+    const adminClient = caller.supabase;
 
     let body: Record<string, unknown>;
     try {
@@ -91,6 +84,11 @@ Deno.serve(async (req) => {
       });
     }
 
+    // The target user must belong to the caller's tenant. auth.admin.* is not
+    // tenant-aware, so without this an admin of one company could set the
+    // password of any user on the platform. profiles.id IS the auth user id.
+    await assertRowInTenant(caller, "profiles", user_id);
+
     // Update auth user (email, password)
     const authUpdate: Record<string, unknown> = {};
     if (email && typeof email === "string") authUpdate.email = email.trim().slice(0, 255);
@@ -117,7 +115,8 @@ Deno.serve(async (req) => {
       const { error: profileErr } = await adminClient
         .from("profiles")
         .update(profileUpdate)
-        .eq("user_id", user_id);
+        .eq("user_id", user_id)
+        .eq("company_id", caller.companyId);
       if (profileErr) {
         return new Response(JSON.stringify({ error: "Profile update failed" }), {
           status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -127,10 +126,14 @@ Deno.serve(async (req) => {
 
     // Update role if provided
     if (role && validRoles.includes(role)) {
-      await adminClient.from("user_roles").delete().eq("user_id", user_id);
+      await adminClient
+        .from("user_roles")
+        .delete()
+        .eq("user_id", user_id)
+        .eq("company_id", caller.companyId);
       const { error: roleErr } = await adminClient
         .from("user_roles")
-        .insert({ user_id, role });
+        .insert({ user_id, role, company_id: caller.companyId });
       if (roleErr) {
         return new Response(JSON.stringify({ error: "Role update failed" }), {
           status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -142,6 +145,12 @@ Deno.serve(async (req) => {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (err) {
+    if (err instanceof TenantAuthError) {
+      return new Response(JSON.stringify({ error: err.message }), {
+        status: err.status,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
     console.error("update-user error:", err);
     return new Response(JSON.stringify({ error: "Internal server error" }), {
       status: 500,

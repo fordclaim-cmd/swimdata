@@ -18,7 +18,9 @@ vi.mock("@/lib/native-photo-queue", () => ({
   finalizeStagedCapture: (...args: any[]) => finalizeStagedCapture(...(args as [])),
   discardStagedCapture: (...args: any[]) => discardStagedCapture(...(args as [])),
 }));
-vi.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: "user-1" } }) }));
+/** Mutable so a test can simulate a session with no tenant resolved yet. */
+const auth = vi.hoisted(() => ({ state: { user: { id: "user-1" }, companyId: "co-1" } as any }));
+vi.mock("@/hooks/useAuth", () => ({ useAuth: () => auth.state }));
 vi.mock("sonner", () => ({
   toast: { success: (...a: any[]) => toastSuccess(...a), error: (...a: any[]) => toastError(...a) },
 }));
@@ -56,6 +58,7 @@ describe("PhotoCaptureBar", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     uploadPhotoWithOutbox.mockResolvedValue({ ok: true, queued: false } as any);
+    auth.state = { user: { id: "user-1" }, companyId: "co-1" };
     document.body.style.pointerEvents = "";
   });
 
@@ -114,6 +117,9 @@ describe("PhotoCaptureBar", () => {
     expect(file.name).toBe("shutter.jpg");
     expect(opts.locationId).toBeNull();
     expect(opts.uploadedBy).toBe("user-1");
+    // The tenant rides along with the capture — it becomes the first segment of
+    // the object path, and the offline queue replays it verbatim.
+    expect(opts.companyId).toBe("co-1");
     expect(onUploaded).toHaveBeenCalled();
     await waitFor(() => expect(screen.queryByText(/Assign 1 photo/i)).not.toBeInTheDocument());
   });
@@ -160,5 +166,21 @@ describe("PhotoCaptureBar", () => {
     await user.click(screen.getByRole("button", { name: /^Upload$/ }));
 
     await waitFor(() => expect(toastError).toHaveBeenCalledWith("Network down"));
+  });
+
+  it("refuses the upload when the account has no tenant, keeping the captures", async () => {
+    auth.state = { user: { id: "user-1" }, companyId: null };
+    const user = userEvent.setup();
+    render(<PhotoCaptureBar locations={locations} />);
+    await capture(user, "library");
+
+    await user.click(screen.getByRole("button", { name: /^Upload$/ }));
+
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith("Your account isn't linked to a company yet."),
+    );
+    expect(uploadPhotoWithOutbox).not.toHaveBeenCalled();
+    // Nothing was consumed — the tech can retry once the session resolves.
+    expect(screen.getByText(/Assign 1 photo/i)).toBeInTheDocument();
   });
 });

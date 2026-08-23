@@ -7,6 +7,7 @@ import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { paginateAll } from "@/lib/paginate";
 import { useAuth } from "@/hooks/useAuth";
+import { tenantPath } from "@/lib/storage-paths";
 import { usePermissions } from "@/hooks/usePermissions";
 import { PERMISSION_KEYS } from "@/lib/permission-keys";
 import { Button } from "@/components/ui/button";
@@ -29,7 +30,7 @@ import MobileTabBar from "@/components/MobileTabBar";
 import { parseDateOnly } from "@/lib/date-only";
 
 export default function Expenses() {
-  const { user } = useAuth();
+  const { user, companyId } = useAuth();
   const { canManageEverything, hasPermission } = usePermissions();
   const canCreateExpense = hasPermission(PERMISSION_KEYS.EXPENSES_CREATE);
   const queryClient = useQueryClient();
@@ -181,6 +182,8 @@ export default function Expenses() {
       let receiptUrl: string | null = null;
 
       if (receiptFile) {
+        // Storage is tenant-fenced: every object path must start with the company id.
+        if (!companyId) throw new Error("Your account has no company assigned, so the receipt could not be uploaded.");
         let body: Blob = receiptFile;
         let ext = receiptFile.name.split(".").pop() || "bin";
         if (receiptFile.type?.startsWith("image/")) {
@@ -190,7 +193,7 @@ export default function Expenses() {
             ext = "jpg";
           } catch { body = receiptFile; }
         }
-        const path = `receipts/${crypto.randomUUID()}.${ext}`;
+        const path = tenantPath(companyId, "task-attachments", "receipts", `${crypto.randomUUID()}.${ext}`);
         const { error: uploadError } = await supabase.storage.from("task-attachments").upload(path, body, { contentType: body.type || receiptFile.type });
         if (uploadError) throw uploadError;
         receiptUrl = `task-attachments/${path}`;

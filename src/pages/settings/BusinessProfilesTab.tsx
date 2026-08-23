@@ -7,6 +7,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { StorageImage } from "@/components/StorageImage";
 import { compressImage } from "@/lib/image-compress";
+import { tenantPath } from "@/lib/storage-paths";
 import {
   CheckCircle2, LogOut, Save, Link2, Unlink, RefreshCw, Users, SlidersHorizontal,
   Bell, DatabaseBackup, UserCircle, Plug, Building2, Palette, Briefcase, Package,
@@ -31,7 +32,6 @@ import AdminImportExport from "@/components/admin/AdminImportExport";
 import AdminDuplicateCustomers from "@/components/admin/AdminDuplicateCustomers";
 import PhotoCompressionBackfill from "@/components/admin/PhotoCompressionBackfill";
 import LocationCoordsBackfill from "@/components/admin/LocationCoordsBackfill";
-import AdminAutomations from "@/components/admin/AdminAutomations";
 import AdminAuditLog from "@/components/admin/AdminAuditLog";
 import AdminEmailLog from "@/components/admin/AdminEmailLog";
 import MobileHeader from "@/components/MobileHeader";
@@ -43,6 +43,7 @@ import ExpenseTrackingTab from "@/pages/settings/ExpenseTrackingTab";
 
 function BusinessProfileContent() {
   const { toast } = useToast();
+  const { companyId } = useAuth();
   const queryClient = useQueryClient();
   const [about, setAbout] = useState("");
   const [policies, setPolicies] = useState("");
@@ -253,6 +254,8 @@ function BusinessProfileContent() {
     if (!file) return;
     setUploadingLogo(true);
     try {
+      // Storage is tenant-fenced: every object path must start with the company id.
+      if (!companyId) throw new Error("Your account has no company assigned, so the logo could not be uploaded.");
       let toUpload: Blob = file;
       let ext = file.name.split(".").pop() || "png";
       if (file.type.startsWith("image/") && file.type !== "image/svg+xml") {
@@ -264,7 +267,7 @@ function BusinessProfileContent() {
           /* fall back to original */
         }
       }
-      const path = `logos/logo-${Date.now()}.${ext}`;
+      const path = tenantPath(companyId, "company-branding", "logos", `logo-${Date.now()}.${ext}`);
       const { error: upErr } = await supabase.storage
         .from("company-branding")
         .upload(path, toUpload, { contentType: (toUpload as any).type || file.type, upsert: false });

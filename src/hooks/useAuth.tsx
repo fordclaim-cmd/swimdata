@@ -3,7 +3,11 @@ import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import type { User, Session } from "@supabase/supabase-js";
 
-export type AppRole = "admin" | "manager" | "office" | "agent" | "partner" | "hr" | "reporter";
+// The user_roles compat view maps company_role -> these names:
+//   owner->admin, dispatcher->manager, office->office, tech->agent, read_only->reporter.
+// "partner" and "hr" were removed with those product areas; the view can
+// never return them, so the app must not branch on them either.
+export type AppRole = "admin" | "manager" | "office" | "agent" | "reporter";
 
 interface AuthContextType {
   user: User | null;
@@ -11,11 +15,11 @@ interface AuthContextType {
   loading: boolean;
   isAdmin: boolean;
   isManager: boolean;
-  isPartner: boolean;
-  isHR: boolean;
   isOffice: boolean;
   isReporter: boolean;
   role: AppRole | null;
+  /** The signed-in user's tenant. Null until resolved, or if unprovisioned. */
+  companyId: string | null;
   signOut: () => Promise<void>;
 }
 
@@ -25,15 +29,58 @@ const AuthContext = createContext<AuthContextType>({
   loading: true,
   isAdmin: false,
   isManager: false,
-  isPartner: false,
-  isHR: false,
   isOffice: false,
   isReporter: false,
   role: null,
+  companyId: null,
   signOut: async () => {},
 });
 
 const ROLE_CACHE_KEY = "fbp_role_";
+const COMPANY_CACHE_KEY = "op_company_";
+
+/**
+ * The tenant id, preferred straight off the JWT.
+ *
+ * `custom_access_token_hook` stamps app_metadata.company_id at token issue, so
+ * this is normally free and synchronous — the same value `auth_company_id()`
+ * reads inside every RLS policy. It is only absent if the Auth hook is
+ * disabled or the token predates provisioning, which is why `fetchCompanyId`
+ * below falls back to the authoritative `profiles` row.
+ */
+function companyIdFromSession(user: User | null): string | null {
+  const meta = user?.app_metadata as Record<string, unknown> | undefined;
+  const id = meta?.company_id;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
+function readCachedCompanyId(userId: string): string | null {
+  try {
+    return localStorage.getItem(COMPANY_CACHE_KEY + userId) || null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchCompanyId(userId: string): Promise<string | null> {
+  const { data, error } = await supabase
+    .from("profiles")
+    .select("company_id")
+    .eq("id", userId)
+    .maybeSingle();
+  if (error) {
+    const cached = readCachedCompanyId(userId);
+    if (cached) return cached;
+    throw error;
+  }
+  const id = (data?.company_id as string | null) ?? null;
+  try {
+    if (id) localStorage.setItem(COMPANY_CACHE_KEY + userId, id);
+  } catch {
+    /* ignore */
+  }
+  return id;
+}
 
 /**
  * Reads the persisted Supabase session straight out of localStorage.
@@ -83,13 +130,11 @@ async function fetchRole(userId: string): Promise<AppRole> {
 
   const resolve = (): AppRole => {
   if (roles && roles.length > 0) {
-    // Priority: admin > manager > office > hr > reporter > partner > agent
+    // Priority: admin > manager > office > reporter > agent
     if (roles.some((r) => r.role === "admin")) return "admin";
     if (roles.some((r) => r.role === "manager")) return "manager";
     if (roles.some((r) => r.role === "office")) return "office";
-    if (roles.some((r) => r.role === "hr")) return "hr";
     if (roles.some((r) => r.role === "reporter")) return "reporter";
-    if (roles.some((r) => r.role === "partner")) return "partner";
   }
   return "agent";
   };
@@ -127,6 +172,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   });
 
   const role: AppRole | null = user ? (roleQuery.data ?? null) : null;
+
+  // Tenant id. The JWT claim is authoritative and free; the profiles query is a
+  // fallback for tokens issued without the claim, and is skipped entirely when
+  // the claim is present.
+  const claimCompanyId = companyIdFromSession(user);
+  const companyQuery = useQuery({
+    queryKey: ["auth-company-id", user?.id],
+    queryFn: () => fetchCompanyId(user!.id),
+    enabled: !!user?.id && !claimCompanyId,
+    initialData: user?.id ? readCachedCompanyId(user.id) ?? undefined : undefined,
+    initialDataUpdatedAt: 0,
+    staleTime: 5 * 60 * 1000,
+    retry: 2,
+    retryDelay: 1500,
+  });
+
+  const companyId: string | null = user ? (claimCompanyId ?? companyQuery.data ?? null) : null;
 
   useEffect(() => {
     // Timeout to prevent infinite loading if getSession hangs (e.g. in preview proxy)
@@ -185,20 +247,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await Promise.allSettled([clearAllOps(), clearAllPhotoOps()]);
     } catch { /* best-effort — sign-out must always proceed */ }
     try {
-      if (user?.id) localStorage.removeItem(ROLE_CACHE_KEY + user.id);
+      if (user?.id) {
+        localStorage.removeItem(ROLE_CACHE_KEY + user.id);
+        localStorage.removeItem(COMPANY_CACHE_KEY + user.id);
+      }
     } catch { /* ignore */ }
     await supabase.auth.signOut();
   };
 
   const isAdmin = role === "admin";
   const isManager = role === "manager";
-  const isPartner = role === "partner";
-  const isHR = role === "hr" || role === "admin";
   const isOffice = role === "office";
   const isReporter = role === "reporter";
 
   return (
-    <AuthContext.Provider value={{ user, session, loading, isAdmin, isManager, isPartner, isHR, isOffice, isReporter, role, signOut }}>
+    <AuthContext.Provider value={{ user, session, loading, isAdmin, isManager, isOffice, isReporter, role, companyId, signOut }}>
       {children}
     </AuthContext.Provider>
   );

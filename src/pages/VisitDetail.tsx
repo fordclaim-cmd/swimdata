@@ -44,6 +44,7 @@ import MobileHeader from "@/components/MobileHeader";
 import SendVisitReportButton from "@/components/SendVisitReportButton";
 import { Skeleton } from "@/components/ui/skeleton";
 import { removeStoredPaths } from "@/lib/storage-utils";
+import { tenantPath } from "@/lib/storage-paths";
 
 const DAY_NAMES: Record<number, string> = {
   0: "Sunday",
@@ -92,7 +93,7 @@ function fmtVal(v: unknown, field?: string, names?: Record<string, string>): str
 export default function VisitDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { user, isAdmin, isManager } = useAuth();
+  const { user, isAdmin, isManager, companyId } = useAuth();
   const canViewStaffTools = isAdmin || isManager;
   const { toast } = useToast();
   const { canEditFields } = usePermissions();
@@ -372,6 +373,11 @@ export default function VisitDetail() {
       });
       return;
     }
+    // Every object path starts with the tenant; storage rejects one without it.
+    if (!companyId) {
+      toast({ title: "Upload failed", description: "Your account isn't linked to a company yet.", variant: "destructive" });
+      return;
+    }
     setUploading(true);
     const geoPromise = captureGeotag();
     let uploaded = 0;
@@ -382,6 +388,7 @@ export default function VisitDetail() {
         const r = await uploadPhotoWithOutbox(file, {
           locationId: visit.location_id,
           uploadedBy: user?.id || null,
+          companyId,
           category: "general",
           visitId: visit.id,
           waterBodyId: bodyIdFor(activeBody),
@@ -445,10 +452,16 @@ export default function VisitDetail() {
 
   async function uploadBaPhoto() {
     if (!baFile || !visit?.location_id) return;
+    // Every object path starts with the tenant; storage rejects one without it.
+    if (!companyId) {
+      toast({ title: "Upload failed", description: "Your account isn't linked to a company yet.", variant: "destructive" });
+      return;
+    }
     setBaUploading(true);
     const baOpts = {
       locationId: visit.location_id,
       uploadedBy: user?.id || null,
+      companyId,
       category: baType,
       visitId: visit.id,
       waterBodyId: bodyIdFor(activeBody),
@@ -736,6 +749,10 @@ export default function VisitDetail() {
   const handleGuideMediaUpload = async (e: React.ChangeEvent<HTMLInputElement>, mediaType: string) => {
     const file = e.target.files?.[0];
     if (!file || !visit?.location_id) return;
+    if (!companyId) {
+      toast({ title: "Upload failed", description: "Your account isn't linked to a company yet.", variant: "destructive" });
+      return;
+    }
     let guideId = poolGuide?.id;
     if (!guideId) {
       const { data, error } = await supabase.from("pool_guides").insert({
@@ -758,7 +775,7 @@ export default function VisitDetail() {
         setGuideMediaUploading(false); return;
       }
     }
-    const path = `${visit.location_id}/${Date.now()}.${ext}`;
+    const path = tenantPath(companyId, "guide-media", visit.location_id, `${Date.now()}.${ext}`);
     const { error: upErr } = await supabase.storage.from("guide-media").upload(path, blob, { contentType: blob.type || file.type });
     if (upErr) { toast({ title: "Upload failed", description: upErr.message, variant: "destructive" }); setGuideMediaUploading(false); return; }
     const storedPath = `guide-media/${path}`;

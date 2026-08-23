@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { aiConfig, aiEndpoint, aiHeaders } from "../_shared/ai.ts";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -237,7 +238,7 @@ function dollars(cents: number | null | undefined): number {
   return Math.round(((cents ?? 0) / 100) * 100) / 100;
 }
 
-async function runTool(name: string, args: any, admin: any, userId: string, adminFull?: any): Promise<unknown> {
+async function runTool(name: string, args: any, admin: any, userId: string, companyId: string, adminFull?: any): Promise<unknown> {
   switch (name) {
     case "search_customers": {
       const q = (args.query || "").trim();
@@ -537,6 +538,7 @@ async function runTool(name: string, args: any, admin: any, userId: string, admi
         priority,
         status: "open",
         created_by: userId,
+        company_id: companyId,
       };
       if (args.customer_id) insertPayload.customer_id = args.customer_id;
       if (args.location_id) insertPayload.location_id = args.location_id;
@@ -553,6 +555,7 @@ async function runTool(name: string, args: any, admin: any, userId: string, admi
       // Notify admins/managers via the activity log (Notifications inbox).
       try {
         await (adminFull || admin).from("activity_log").insert([{
+          company_id: companyId,
           user_id: userId,
           action: "poolie_ticket_created",
           entity_type: "task",
@@ -580,11 +583,16 @@ async function runTool(name: string, args: any, admin: any, userId: string, admi
       if (!quoKey) return { error: "Quo (OpenPhone) is not configured — SMS could not be sent. A ticket is still the safest fallback." };
       const svc = adminFull || admin;
 
+      // `svc` is the SERVICE ROLE client: RLS (including tenant_fence) does not
+      // apply to it, so every statement below is filtered by company_id or it
+      // would read — and text — managers at every company on the platform.
+
       // Get sender's name for attribution
       const { data: senderProfile } = await svc
         .from("profiles")
         .select("full_name")
         .eq("user_id", userId)
+        .eq("company_id", companyId)
         .maybeSingle();
       const senderName = senderProfile?.full_name || "a technician";
 
@@ -592,6 +600,7 @@ async function runTool(name: string, args: any, admin: any, userId: string, admi
       const { data: roleRows, error: roleErr } = await svc
         .from("user_roles")
         .select("user_id, role")
+        .eq("company_id", companyId)
         .in("role", ["admin", "manager"]);
       if (roleErr || !roleRows?.length) {
         return { error: "Could not look up managers." };
@@ -601,6 +610,7 @@ async function runTool(name: string, args: any, admin: any, userId: string, admi
       const { data: profiles, error: profErr } = await svc
         .from("profiles")
         .select("user_id, full_name, phone")
+        .eq("company_id", companyId)
         .in("user_id", recipientIds);
       if (profErr) return { error: "Could not look up manager phone numbers." };
 
@@ -620,6 +630,7 @@ async function runTool(name: string, args: any, admin: any, userId: string, admi
       // Log this issue-flag to the Notifications inbox (admins/managers will see it).
       try {
         await svc.from("activity_log").insert([{
+          company_id: companyId,
           user_id: userId,
           action: urgent ? "poolie_issue_flagged_urgent" : "poolie_issue_flagged",
           entity_type: "poolie_notification",
@@ -698,21 +709,15 @@ serve(async (req) => {
 
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
     const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     if (!aiConfig()) throw new Error("AI_API_KEY not configured");
 
     const userClient = createClient(supabaseUrl, anonKey, {
       global: { headers: { Authorization: authHeader } },
     });
-    const token = authHeader.replace("Bearer ", "");
-    const { data: claimsData, error: claimsError } = await userClient.auth.getClaims(token);
-    if (claimsError || !claimsData?.claims) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-    const userId = claimsData.claims.sub;
+    // Validates the bearer token and resolves the caller's tenant from
+    // public.profiles. Throws TenantAuthError, mapped to its status below.
+    const caller = await requireTenant(req);
+    const userId = caller.userId;
 
     const { messages } = await req.json();
     if (!Array.isArray(messages) || messages.length === 0) {
@@ -738,8 +743,9 @@ serve(async (req) => {
     // create_ticket also runs as the user (RLS allows authenticated INSERT on tasks).
     const reader = userClient;
     // Service-role client used ONLY by notify_managers_via_sms to look up
-    // other users' phones (cross-user reads bypass RLS).
-    const adminFull = createClient(supabaseUrl, serviceKey);
+    // other users' phones (cross-user reads bypass RLS). RLS is off for it, so
+    // every query it runs is filtered by caller.companyId.
+    const adminFull = caller.supabase;
 
     // Cap history to keep latency predictable — Poolie rarely needs more than a few turns of context.
     const trimmed = Array.isArray(messages) ? messages.slice(-MAX_HISTORY_MESSAGES) : [];
@@ -789,7 +795,7 @@ serve(async (req) => {
         toolCalls.map(async (tc: any) => {
           let args: any = {};
           try { args = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {}; } catch { args = {}; }
-          const result = await runTool(tc.function?.name, args, reader, userId, adminFull);
+          const result = await runTool(tc.function?.name, args, reader, userId, caller.companyId, adminFull);
           return {
             role: "tool",
             tool_call_id: tc.id,
@@ -806,6 +812,12 @@ serve(async (req) => {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (e: any) {
+    if (e instanceof TenantAuthError) {
+      return new Response(JSON.stringify({ error: e.message }), {
+        status: e.status,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
     console.error("poolie-ai error", e);
     return new Response(JSON.stringify({ error: e?.message || "Internal error" }), {
       status: 500,

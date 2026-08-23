@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { requireTenant, TenantAuthError, type TenantCaller } from "../_shared/tenant.ts";
 import { Image } from "https://deno.land/x/imagescript@1.2.17/mod.ts";
 
 const corsHeaders = {
@@ -29,24 +29,23 @@ const TIME_BUDGET_MS = 1200;
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
 
-  const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-  const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-  const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
-
-  // Require admin caller
-  const authHeader = req.headers.get("Authorization") ?? "";
-  const userClient = createClient(supabaseUrl, anonKey, {
-    global: { headers: { Authorization: authHeader } },
-  });
-  const { data: userRes } = await userClient.auth.getUser();
-  if (!userRes?.user) {
-    return json({ error: "unauthorized" }, 401);
+  // Require admin caller. requireTenant validates the bearer token and resolves
+  // the caller's tenant from public.profiles; every query below is filtered by it.
+  // roles:["admin"] is the same requirement has_role(_role:'admin') enforced.
+  let caller: TenantCaller;
+  try {
+    caller = await requireTenant(req, { roles: ["admin"] });
+  } catch (err) {
+    if (err instanceof TenantAuthError) {
+      const message = err.status === 401
+        ? "unauthorized"
+        : err.status === 403
+        ? "forbidden"
+        : err.message;
+      return json({ error: message }, err.status);
+    }
+    throw err;
   }
-  const { data: isAdmin } = await userClient.rpc("has_role", {
-    _user_id: userRes.user.id,
-    _role: "admin",
-  });
-  if (!isAdmin) return json({ error: "forbidden" }, 403);
 
   let batchSize = DEFAULT_BATCH;
   try {
@@ -56,12 +55,14 @@ Deno.serve(async (req) => {
     }
   } catch { /* no body — use default */ }
 
-  const admin = createClient(supabaseUrl, serviceKey);
+  // SERVICE ROLE client — RLS is off, so every statement carries company_id.
+  const admin = caller.supabase;
 
   // Pull next batch of un-compressed photos (oldest first)
   const { data: rows, error: selErr } = await admin
     .from("location_photos")
     .select("id, photo_url")
+    .eq("company_id", caller.companyId)
     .is("compressed_at", null)
     .eq("media_type", "photo")
     .order("created_at", { ascending: true })
@@ -73,6 +74,7 @@ Deno.serve(async (req) => {
   const { count: remainingBefore } = await admin
     .from("location_photos")
     .select("id", { count: "exact", head: true })
+    .eq("company_id", caller.companyId)
     .is("compressed_at", null)
     .eq("media_type", "photo");
 
@@ -91,7 +93,8 @@ Deno.serve(async (req) => {
       if (!stored || /^https?:\/\//i.test(stored)) {
         await admin.from("location_photos")
           .update({ compressed_at: new Date().toISOString() })
-          .eq("id", row.id);
+          .eq("id", row.id)
+          .eq("company_id", caller.companyId);
         skipped += 1;
         continue;
       }
@@ -105,7 +108,8 @@ Deno.serve(async (req) => {
       if (dlErr?.message?.toLowerCase().includes("object not found")) {
         await admin.from("location_photos")
           .update({ compressed_at: new Date().toISOString() })
-          .eq("id", row.id);
+          .eq("id", row.id)
+          .eq("company_id", caller.companyId);
         skipped += 1;
         continue;
       }
@@ -119,7 +123,8 @@ Deno.serve(async (req) => {
       if (original.length < 250_000) {
         await admin.from("location_photos")
           .update({ compressed_at: new Date().toISOString() })
-          .eq("id", row.id);
+          .eq("id", row.id)
+          .eq("company_id", caller.companyId);
         skipped += 1;
         bytesAfter += original.length;
         continue;
@@ -133,7 +138,8 @@ Deno.serve(async (req) => {
         // don't keep retrying it forever.
         await admin.from("location_photos")
           .update({ compressed_at: new Date().toISOString() })
-          .eq("id", row.id);
+          .eq("id", row.id)
+          .eq("company_id", caller.companyId);
         skipped += 1;
         bytesAfter += original.length;
         continue;
@@ -163,7 +169,8 @@ Deno.serve(async (req) => {
 
       await admin.from("location_photos")
         .update({ compressed_at: new Date().toISOString() })
-        .eq("id", row.id);
+        .eq("id", row.id)
+        .eq("company_id", caller.companyId);
 
       bytesAfter += finalBytes.length;
       processed += 1;

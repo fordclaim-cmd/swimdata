@@ -8,6 +8,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { sbData } from "@/lib/sb";
 import { useAuth } from "@/hooks/useAuth";
+import { tenantPath } from "@/lib/storage-paths";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -66,7 +67,7 @@ const priorityColors: Record<TaskPriority, string> = {
 };
 
 export default function Tasks() {
-  const { user, isAdmin, isManager } = useAuth();
+  const { user, isAdmin, isManager, companyId } = useAuth();
   const canEdit = isAdmin || isManager;
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -209,7 +210,14 @@ export default function Tasks() {
           continue;
         }
       }
-      const path = `${taskId}/${crypto.randomUUID()}.${ext}`;
+      // task-attachments is tenant-fenced: the first path segment must be the
+      // company id or storage RLS rejects the write. TaskCreate.tsx already
+      // routes through tenantPath(); this second writer was missed.
+      if (!companyId) {
+        console.error("Upload skipped: no company on this session");
+        continue;
+      }
+      const path = tenantPath(companyId, "task-attachments", taskId, `${crypto.randomUUID()}.${ext}`);
       const { error: uploadError } = await supabase.storage
         .from("task-attachments")
         .upload(path, blob, { contentType: blob.type || file.type });

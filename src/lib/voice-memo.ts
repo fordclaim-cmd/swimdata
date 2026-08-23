@@ -1,4 +1,5 @@
 import { supabase } from "@/integrations/supabase/client";
+import { tenantPath } from "@/lib/storage-paths";
 
 export function pickAudioMime(): string {
   const candidates = ["audio/webm", "audio/mp4", "audio/ogg"];
@@ -20,6 +21,8 @@ export type UploadVoiceMemoOpts = {
   visitId?: string | null;
   jobId?: string | null;
   requestId?: string | null;
+  /** Tenant that owns the memo. Required: location-photos is tenant-fenced. */
+  companyId: string | null;
 };
 
 /** Uploads a recorded voice memo to the location-photos bucket and records it as an audio row. */
@@ -29,7 +32,15 @@ export async function uploadVoiceMemo(blob: Blob, opts: UploadVoiceMemoOpts) {
   // storage policies still resolve.
   const folder = opts.locationId ?? opts.uploadedBy;
   if (!folder) throw new Error("Sign in required to record a voice memo.");
-  const path = `${folder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${extForMime(mime)}`;
+  // location-photos is tenant-fenced: the first path segment must be the
+  // company id or storage RLS rejects the upload.
+  if (!opts.companyId) throw new Error("Sign in required to record a voice memo.");
+  const path = tenantPath(
+    opts.companyId,
+    "location-photos",
+    folder,
+    `${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${extForMime(mime)}`,
+  );
 
   const { error: upErr } = await supabase.storage
     .from("location-photos")

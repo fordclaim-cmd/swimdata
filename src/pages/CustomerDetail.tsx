@@ -19,6 +19,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useParams, useNavigate, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
+import { tenantPath } from "@/lib/storage-paths";
 import { useToast } from "@/hooks/use-toast";
 import { format, formatDistanceToNow } from "date-fns";
 import {
@@ -164,7 +165,7 @@ export default function CustomerDetail() {
   const isMobile = useIsMobile();
 
 
-  const { isAdmin, isManager, user } = useAuth();
+  const { isAdmin, isManager, user, companyId } = useAuth();
   const canEdit = isAdmin || isManager;
   const { toast } = useToast();
   const [customer, setCustomer] = useState<CustomerData | null>(null);
@@ -2034,8 +2035,10 @@ export default function CustomerDetail() {
                 setReportSaving(true);
                 let filePath: string | null = null;
                 if (reportFile) {
+                  // Storage is tenant-fenced: every object path must start with the company id.
+                  if (!companyId) { setReportSaving(false); toast({ title: "Could not upload the file", variant: "destructive" }); return; }
                   const ext = reportFile.name.split(".").pop() || "dat";
-                  const path = `${id}/${crypto.randomUUID()}.${ext}`;
+                  const path = tenantPath(companyId, "customer-reports", id, `${crypto.randomUUID()}.${ext}`);
                   const { error: upErr } = await supabase.storage.from("customer-reports")
                     .upload(path, reportFile, { contentType: reportFile.type || undefined, upsert: false });
                   if (upErr) { setReportSaving(false); toast({ title: "Could not upload the file", variant: "destructive" }); return; }

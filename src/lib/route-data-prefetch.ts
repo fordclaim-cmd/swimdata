@@ -93,17 +93,6 @@ const dataPrefetchers: Record<string, Prefetcher[]> = {
         },
       }),
   ],
-  "/training": [
-    async () => {
-      const { data: { user } } = await supabase.auth.getUser();
-      const userId = user?.id ?? null;
-      const { fetchTrainingOverview } = await import("@/pages/training/Training");
-      return queryClient.prefetchQuery({
-        queryKey: ["training-overview", userId],
-        queryFn: () => fetchTrainingOverview(userId),
-      });
-    },
-  ],
   "/routes": [
     // RouteBuilder's two stable queries — Dashboard/Assignments share the
     // same underlying locations + profiles tables, so warming these primes

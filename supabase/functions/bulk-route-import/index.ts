@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -17,30 +17,15 @@ type LocUpd = { location_id: string; agent_id: string; day_of_week: number };
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
   try {
-    const admin = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-      { auth: { persistSession: false } },
-    );
+    // Admin-only guard. `admin` is the SERVICE ROLE client — RLS, including the
+    // tenant_fence policy, does not apply to it, so every statement below has
+    // to carry company_id itself.
+    const caller = await requireTenant(req);
+    const admin = caller.supabase;
 
-    // Admin-only guard
-    const authHeader = req.headers.get("Authorization") ?? "";
-    const jwt = authHeader.replace(/^Bearer\s+/i, "");
-    if (!jwt) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-    const { data: userData, error: userErr } = await admin.auth.getUser(jwt);
-    if (userErr || !userData?.user) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-    const { data: isAdmin, error: roleErr } = await admin.rpc("has_role", {
-      _user_id: userData.user.id, _role: "admin",
-    });
-    if (roleErr || !isAdmin) {
+    // has_role(uid, 'admin') is the user_roles compat view over profiles.role,
+    // where 'admin' is company_role 'owner'. Same effective requirement.
+    if (caller.legacyRole !== "admin") {
       return new Response(JSON.stringify({ error: "Forbidden: admin only" }), {
         status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
@@ -50,9 +35,38 @@ Deno.serve(async (req) => {
     const rows = body.rows;
     const locUpd = body.location_updates;
 
+    // Every location_id and agent_id below is caller-supplied. Confirm each one
+    // is in the caller's tenant BEFORE writing: otherwise an owner of company A
+    // can insert route_assignments against company B's pools and overwrite
+    // their locations rows.
+    const locationIds = [...new Set([...rows.map((r) => r.location_id), ...locUpd.map((u) => u.location_id)])];
+    const agentIds = [...new Set([...rows.map((r) => r.agent_id), ...locUpd.map((u) => u.agent_id)])];
+
+    const assertAllInTenant = async (table: string, ids: string[]) => {
+      let found = 0;
+      for (let i = 0; i < ids.length; i += 100) {
+        const chunk = ids.slice(i, i + 100);
+        const { data, error } = await admin
+          .from(table)
+          .select("id")
+          .in("id", chunk)
+          .eq("company_id", caller.companyId);
+        if (error) throw new Error(`verify ${table}: ${error.message}`);
+        found += data?.length ?? 0;
+      }
+      return found === ids.length;
+    };
+
+    if (!(await assertAllInTenant("locations", locationIds)) || !(await assertAllInTenant("profiles", agentIds))) {
+      return new Response(JSON.stringify({ error: "Forbidden: one or more locations or agents are not in your company" }), {
+        status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
     // 1. Insert route_assignments in chunks
     let inserted = 0;
     const payload = rows.map((r) => ({
+      company_id: caller.companyId,
       location_id: r.location_id,
       agent_id: r.agent_id,
       day_of_week: r.day_of_week,
@@ -80,12 +94,17 @@ Deno.serve(async (req) => {
           monthly_service_client: true,
           visit_frequency: "weekly_maintenance",
         })
-        .eq("id", u.location_id);
+        .eq("id", u.location_id)
+        .eq("company_id", caller.companyId);
       if (error) throw new Error(`update loc ${u.location_id}: ${error.message}`);
       updated++;
     }
 
     // 3. Materialize visits
+    // NOTE: materialize_route_visits(days_ahead) takes no tenant argument and
+    // runs over every route_assignment on the platform. It is idempotent
+    // (ON CONFLICT DO NOTHING) and returns only a row count, but scoping it
+    // needs a migration that adds a company parameter — tracked separately.
     const { data: matData, error: matErr } = await admin.rpc("materialize_route_visits", { days_ahead: 60 });
     if (matErr) throw new Error(`materialize: ${matErr.message}`);
 
@@ -95,7 +114,7 @@ Deno.serve(async (req) => {
     );
   } catch (err) {
     return new Response(JSON.stringify({ error: (err as Error).message }), {
-      status: 500,
+      status: err instanceof TenantAuthError ? err.status : 500,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   }

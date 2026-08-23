@@ -49,6 +49,7 @@ import {
 } from "@/components/ui/table";
 import { cacheGet, cacheSet } from "@/lib/offline-cache";
 import { removeStoredPaths, parseStoredPath } from "@/lib/storage-utils";
+import { tenantPath } from "@/lib/storage-paths";
 import { saveBlob } from "@/lib/save-file";
 import { EQUIPMENT_SLOTS, scanImage, blobToDataUrl, upsertScannedEquipment, consolidateEquipment, scanPendingEquipmentPhotos } from "@/lib/equipment-scan";
 import { parseDateOnly, toDateOnlyString } from "@/lib/date-only";
@@ -92,7 +93,7 @@ function GuideMediaCaption({
 export default function LocationDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { user, isAdmin, isManager } = useAuth();
+  const { user, isAdmin, isManager, companyId } = useAuth();
   const isMobile = useIsMobile();
   const canEdit = isAdmin || isManager;
   const { toast } = useToast();
@@ -453,6 +454,13 @@ export default function LocationDetail() {
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0 || !id) return;
+    // Every object path starts with the tenant; storage rejects one without it.
+    // Checked up front so the offline branch can't park a photo that would be
+    // rejected on every future drain.
+    if (!companyId) {
+      toast({ title: "Upload failed", description: "Your account isn't linked to a company yet.", variant: "destructive" });
+      return;
+    }
     setPhotoUploading(true);
 
     // One GPS fix for the whole batch — same as Skimmer/CompanyCam.
@@ -465,6 +473,7 @@ export default function LocationDetail() {
         result = await uploadLocationPhoto(file, {
           locationId: id,
           uploadedBy: user?.id ?? null,
+          companyId,
           category: photoCategory !== "untagged" ? photoCategory : null,
           waterBodyId: bodyIdFor(activeBody),
         }, geoPromise);
@@ -473,6 +482,7 @@ export default function LocationDetail() {
           await queuePhotoForLater(file, {
             locationId: id,
             uploadedBy: user?.id ?? null,
+            companyId,
             category: photoCategory !== "untagged" ? photoCategory : null,
             waterBodyId: bodyIdFor(activeBody),
             geo: await geoPromise,
@@ -596,6 +606,10 @@ export default function LocationDetail() {
   const handleGuideMediaUpload = async (e: React.ChangeEvent<HTMLInputElement>, mediaType: string) => {
     const file = e.target.files?.[0];
     if (!file || !id) return;
+    if (!companyId) {
+      toast({ title: "Upload failed", description: "Your account isn't linked to a company yet.", variant: "destructive" });
+      return;
+    }
     let guideId = poolGuide?.id;
     if (!guideId) {
       const { data, error } = await supabase.from("pool_guides").insert({
@@ -617,7 +631,7 @@ export default function LocationDetail() {
         setGuideMediaUploading(false); return;
       }
     }
-    const path = `${id}/${Date.now()}.${ext}`;
+    const path = tenantPath(companyId, "guide-media", id, `${Date.now()}.${ext}`);
     const { error: upErr } = await supabase.storage.from("guide-media").upload(path, blob, { contentType: blob.type || file.type });
     if (upErr) { toast({ title: "Upload failed", description: upErr.message, variant: "destructive" }); setGuideMediaUploading(false); return; }
     const storedPath = `guide-media/${path}`;

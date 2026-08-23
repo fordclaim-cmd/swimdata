@@ -13,6 +13,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { FileText, Loader2, Pencil, Plus, StickyNote, Trash2, Download } from "lucide-react";
 import { toDateOnlyString } from "@/lib/date-only";
+import { tenantPath } from "@/lib/storage-paths";
 
 export const REPORT_TYPE_LABELS: Record<string, string> = {
   pool_inspection: "Pool Inspection",
@@ -35,7 +36,7 @@ interface Props {
 }
 
 export default function LocationReportsTab({ locationId, customerId, canEdit }: Props) {
-  const { isAdmin, user } = useAuth();
+  const { isAdmin, user, companyId } = useAuth();
   const { toast } = useToast();
 
   const [noteOpen, setNoteOpen] = useState(false);
@@ -290,8 +291,10 @@ export default function LocationReportsTab({ locationId, customerId, canEdit }: 
               setReportSaving(true);
               let filePath: string | null = null;
               if (reportFile) {
+                // Storage is tenant-fenced: every object path must start with the company id.
+                if (!companyId) { setReportSaving(false); toast({ title: "Could not upload the file", variant: "destructive" }); return; }
                 const ext = reportFile.name.split(".").pop() || "dat";
-                const path = `${customerId || locationId}/${crypto.randomUUID()}.${ext}`;
+                const path = tenantPath(companyId, "customer-reports", customerId || locationId, `${crypto.randomUUID()}.${ext}`);
                 const { error: upErr } = await supabase.storage.from("customer-reports")
                   .upload(path, reportFile, { contentType: reportFile.type || undefined, upsert: false });
                 if (upErr) { setReportSaving(false); toast({ title: "Could not upload the file", variant: "destructive" }); return; }

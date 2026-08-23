@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -18,30 +18,12 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
   try {
-    const authHeader = req.headers.get("Authorization") || "";
-    const jwt = authHeader.replace("Bearer ", "");
-    if (!jwt) return json({ error: "Not authenticated" }, 401);
-
-    const anon = createClient(
-      Deno.env.get("SUPABASE_URL") ?? "",
-      Deno.env.get("SUPABASE_ANON_KEY") ?? "",
-    );
-    const { data: userData, error: userErr } = await anon.auth.getUser(jwt);
-    if (userErr || !userData.user) return json({ error: "Not authenticated" }, 401);
-
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL") ?? "",
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
-    );
-
-    const { data: roles } = await supabase
-      .from("user_roles")
-      .select("role")
-      .eq("user_id", userData.user.id);
-    const allowed = (roles || []).some((r: any) =>
-      ["admin", "manager", "office"].includes(r.role)
-    );
-    if (!allowed) return json({ error: "Not authorized to send messages" }, 403);
+    // Resolves the caller's tenant from public.profiles and enforces the same
+    // admin/manager/office gate this function already required. `supabase` is
+    // still a service-role client (RLS off), so every query below carries an
+    // explicit company_id filter.
+    const caller = await requireTenant(req, { roles: ["admin", "manager", "office"] });
+    const supabase = caller.supabase;
 
     const body = await req.json().catch(() => ({}));
     const docType: string = body.doc_type;
@@ -63,13 +45,15 @@ Deno.serve(async (req) => {
     let docStatus: string | null = null;
     if (docType === "quote") {
       const { data } = await supabase
-        .from("quotes").select("id, customer_id, status").eq("id", docId).maybeSingle();
+        .from("quotes").select("id, customer_id, status").eq("id", docId)
+        .eq("company_id", caller.companyId).maybeSingle();
       if (!data) return json({ error: "Quote not found" }, 404);
       customerId = data.customer_id;
       docStatus = data.status;
     } else {
       const { data } = await supabase
-        .from("invoices").select("id, customer_id, status").eq("id", docId).maybeSingle();
+        .from("invoices").select("id, customer_id, status").eq("id", docId)
+        .eq("company_id", caller.companyId).maybeSingle();
       if (!data) return json({ error: "Invoice not found" }, 404);
       customerId = data.customer_id;
       docStatus = data.status;
@@ -77,7 +61,8 @@ Deno.serve(async (req) => {
     if (!customerId) return json({ error: "Document has no customer" }, 400);
 
     const { data: customer } = await supabase
-      .from("customers").select("phone").eq("id", customerId).maybeSingle();
+      .from("customers").select("phone").eq("id", customerId)
+      .eq("company_id", caller.companyId).maybeSingle();
 
     const rawPhone = phoneOverride || customer?.phone || "";
     let digits = rawPhone.replace(/[^\d]/g, "");
@@ -91,6 +76,7 @@ Deno.serve(async (req) => {
       .from("client_portal_tokens")
       .select("token, revoked, expires_at")
       .eq("customer_id", customerId)
+      .eq("company_id", caller.companyId)
       .maybeSingle();
     const stillValid = existing && !existing.revoked &&
       (!existing.expires_at || new Date(existing.expires_at).getTime() > Date.now());
@@ -103,9 +89,10 @@ Deno.serve(async (req) => {
       if (existing) {
         await supabase.from("client_portal_tokens")
           .update({ token, revoked: false, expires_at: new Date(Date.now() + 365 * 86400000).toISOString() })
-          .eq("customer_id", customerId);
+          .eq("customer_id", customerId)
+          .eq("company_id", caller.companyId);
       } else {
-        await supabase.from("client_portal_tokens").insert({ customer_id: customerId, token });
+        await supabase.from("client_portal_tokens").insert({ customer_id: customerId, token, company_id: caller.companyId });
       }
     }
 
@@ -139,11 +126,22 @@ Deno.serve(async (req) => {
     if (docType === "quote" && (docStatus === "draft" || docStatus === "changes_requested")) {
       await supabase.from("quotes")
         .update({ status: "sent", sent_at: new Date().toISOString() })
-        .eq("id", docId);
+        .eq("id", docId)
+        .eq("company_id", caller.companyId);
     }
 
     return json({ success: true, portal_url: portalUrl, to: toNumber });
   } catch (e) {
+    if (e instanceof TenantAuthError) {
+      // Same statuses and strings this function returned before: 401 for an
+      // unusable token, 403 for a caller outside the allowed roles.
+      const authMessage = e.status === 401
+        ? "Not authenticated"
+        : e.status === 403
+        ? "Not authorized to send messages"
+        : e.message;
+      return json({ error: authMessage }, e.status);
+    }
     console.error("[send-document-sms] error", e);
     return json({ error: e instanceof Error ? e.message : "Unexpected error" }, 500);
   }

@@ -1,5 +1,5 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -14,44 +14,13 @@ serve(async (req) => {
   }
 
   try {
-    // Validate auth
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader?.startsWith("Bearer ")) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_ANON_KEY")!,
-      { global: { headers: { Authorization: authHeader } } }
-    );
-
-    const { data: { user }, error: userError } = await supabase.auth.getUser();
-    if (userError || !user) {
-      console.error("Auth error:", userError);
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+    // Validate auth and resolve the caller's tenant.
+    const caller = await requireTenant(req);
 
     // Role gate: only office staff and up may use the company's phone line.
     // Previously ANY authenticated user (e.g. a technician login) could send
     // SMS as the business and read any customer's call/message transcripts.
-    const admin = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
-    const { data: roles } = await admin
-      .from("user_roles")
-      .select("role")
-      .eq("user_id", user.id);
-    const allowedRole = (roles || []).some((r: any) =>
-      ["admin", "manager", "office"].includes(r.role)
-    );
+    const allowedRole = ["admin", "manager", "office"].includes(caller.legacyRole);
     if (!allowedRole) {
       return new Response(JSON.stringify({ error: "Not authorized" }), {
         status: 403,
@@ -59,7 +28,32 @@ serve(async (req) => {
       });
     }
 
-    const quoApiKey = Deno.env.get("QUO_API_KEY");
+    // The credential IS the tenant boundary here. Everything below talks to
+    // OpenPhone, not to Postgres, so a company_id filter buys nothing: with one
+    // platform-wide QUO_API_KEY any office+ user of any tenant can pass an
+    // arbitrary number and read call records, transcripts and SMS bodies for
+    // the whole shared account — and send SMS from any number on it.
+    // Resolve the caller's OWN OpenPhone credential from tenant_integrations.
+    const { data: integration, error: integrationError } = await caller.supabase
+      .from("tenant_integrations")
+      .select("config")
+      .eq("company_id", caller.companyId)
+      .eq("provider", "openphone")
+      .eq("active", true)
+      .limit(1)
+      .maybeSingle();
+    if (integrationError) throw integrationError;
+
+    const tenantApiKey = (integration?.config as Record<string, unknown> | null | undefined)?.api_key;
+    // Transitional: the single shared OpenPhone account keeps working, but only
+    // for the one tenant that actually owns it. Set QUO_SHARED_ACCOUNT_COMPANY_ID
+    // to that company's id; every other tenant must have its own credential row.
+    const sharedAccountCompanyId = Deno.env.get("QUO_SHARED_ACCOUNT_COMPANY_ID");
+    const quoApiKey = typeof tenantApiKey === "string" && tenantApiKey
+      ? tenantApiKey
+      : sharedAccountCompanyId && sharedAccountCompanyId === caller.companyId
+        ? Deno.env.get("QUO_API_KEY")
+        : undefined;
     if (!quoApiKey) {
       return new Response(JSON.stringify({ error: "QUO_API_KEY not configured" }), {
         status: 500,
@@ -251,7 +245,7 @@ serve(async (req) => {
     console.error("Quo comms error:", err);
     const errorMessage = err instanceof Error ? err.message : "Unknown error";
     return new Response(JSON.stringify({ error: errorMessage }), {
-      status: 500,
+      status: err instanceof TenantAuthError ? err.status : 500,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   }

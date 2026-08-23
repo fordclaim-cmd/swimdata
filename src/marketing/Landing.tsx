@@ -11,9 +11,8 @@ import {
   SofiStatBand,
   SofiTestimonials,
   SofiAwards,
-  SofiPressStrip,
 } from "./SofiSections";
-import { TRIAL_DAYS, PRICE_FROM, plans, priceLabel } from "./plans";
+import { TRIAL_DAYS, STARTING_AT, plans, priceLabel } from "./plans";
 
 const CANONICAL = "https://www.onepolerapp.com/";
 
@@ -150,7 +149,7 @@ export default function Landing() {
             </p>
             <SofiCtaRow />
             <p className="mt-4 text-sm text-sofi-slate">
-              Starting at ${PRICE_FROM.starter}/mo · {TRIAL_DAYS} days free · No credit card required
+              Starting at ${STARTING_AT}/mo · {TRIAL_DAYS} days free · No credit card required
             </p>
           </div>
           <ProductMockup />
@@ -220,8 +219,6 @@ export default function Landing() {
       <Faq />
 
       <FinalCta />
-
-      <SofiPressStrip />
     </MarketingLayout>
   );
 }

@@ -1,4 +1,5 @@
 import { supabase } from "@/integrations/supabase/client";
+import { tenantPath } from "@/lib/storage-paths";
 import { compressImage, captureGeotag } from "@/lib/image-compress";
 import { injectExif } from "@/lib/exif";
 import { generateAndUploadDerivatives } from "@/lib/photo-derivatives";
@@ -10,6 +11,15 @@ export type UploadLocationPhotoOpts = {
   /** Null means "unassigned" — the photo isn't tied to a pool yet. */
   locationId: string | null;
   uploadedBy: string | null;
+  /**
+   * Tenant that owns the object. It is the FIRST segment of every storage path
+   * and storage RLS keys on it, so an upload without it is rejected outright.
+   *
+   * Required rather than looked up here on purpose: the offline queues persist
+   * these opts and replay them later (possibly after a reload), so the tenant
+   * must be captured at capture time and travel with the queued item.
+   */
+  companyId: string;
   category?: string | null;
   caption?: string | null;
   visitId?: string | null;
@@ -143,11 +153,15 @@ export async function uploadLocationPhoto(
   // storage policies still resolve (and don't choke on a non-uuid prefix).
   const folder = opts.locationId ?? opts.uploadedBy;
   if (!folder) throw new Error("Sign in required to upload photos.");
+  // Same failure path as a missing uploader: without the tenant the storage
+  // fence rejects the write, so fail here rather than after burning the bytes.
+  // A queued item written before the tenant layout existed lands here too.
+  if (!opts.companyId) throw new Error("Sign in required to upload photos.");
   // One identity per photo, minted once. The outbox passes this back on every
   // retry (opts.photoId), so retries overwrite the same storage object and row
   // instead of creating duplicates.
   const photoId = opts.photoId ?? crypto.randomUUID();
-  const path = `${folder}/${photoId}.${ext}`;
+  const path = tenantPath(opts.companyId, "location-photos", folder, `${photoId}.${ext}`);
   let upErr: any = null;
   try {
     const res = await withTimeout(
@@ -178,7 +192,17 @@ export async function uploadLocationPhoto(
   // on-the-fly transform path until a backfill covers it.
   let derivativesReady = false;
   if (!isVideo) {
-    const deriv = await generateAndUploadDerivatives(compressed, folder, photoId);
+    // The ladder is addressed as `<first path segment>/d320|d1200/<photoId>.jpg`
+    // by every reader (PhotoLightbox, the Photos grid, the backfill), which they
+    // rebuild by splitting the stored path. That first segment is now the
+    // tenant, so the derivatives hang off the company folder: inside the storage
+    // fence, and still exactly where those readers look. photoId is a UUID, so
+    // one folder per tenant cannot collide.
+    const deriv = await generateAndUploadDerivatives(
+      compressed,
+      tenantPath(opts.companyId, "location-photos"),
+      photoId,
+    );
     derivativesReady = deriv.ready;
   }
 

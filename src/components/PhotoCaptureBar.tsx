@@ -56,7 +56,7 @@ type PendingItem =
  * library, then optionally tie the batch to a pool before it uploads.
  */
 export function PhotoCaptureBar({ locations, customerNames = {}, tagOptions = [], onUploaded }: Props) {
-  const { user } = useAuth();
+  const { user, companyId } = useAuth();
   const fileRef = useRef<HTMLInputElement>(null);
   const cameraRef = useRef<HTMLInputElement>(null);
   const cancellingRef = useRef(false);
@@ -136,6 +136,10 @@ export function PhotoCaptureBar({ locations, customerNames = {}, tagOptions = []
 
   async function confirmUpload() {
     if (pending.length === 0) return;
+    // The tenant is the first segment of every object path. Without it the
+    // upload is rejected by storage, so say so before the captures are consumed
+    // — they stay pending and can be retried once the session resolves.
+    if (!companyId) { toast.error("Your account isn't linked to a company yet."); return; }
     setUploading(true);
     const geoP = captureGeotag();
     const geo = await geoP.catch(() => null);
@@ -146,6 +150,7 @@ export function PhotoCaptureBar({ locations, customerNames = {}, tagOptions = []
         const opts = {
           locationId,
           uploadedBy: user?.id ?? null,
+          companyId,
           category: tag === "none" ? null : tag,
           geo,
         };

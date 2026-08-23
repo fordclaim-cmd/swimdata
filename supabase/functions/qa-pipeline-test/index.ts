@@ -4,7 +4,7 @@
 // Invoke: POST /functions/v1/qa-pipeline-test
 //   body: { "keepData": false }  // optional, default false
 
-import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+import { requireTenant, TenantAuthError, type TenantCaller } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -27,30 +27,31 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
   console.log("qa-pipeline-test: received", req.method);
 
-  const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
-  const SERVICE_ROLE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-  const ANON = Deno.env.get("SUPABASE_ANON_KEY")!;
-
-  // ---- Auth: require admin ----
-  const authHeader = req.headers.get("Authorization") ?? "";
-  console.log("auth header present:", !!authHeader);
-  const userClient = createClient(SUPABASE_URL, ANON, {
-    global: { headers: { Authorization: authHeader } },
-  });
-  const { data: userData } = await userClient.auth.getUser();
-  const user = userData?.user;
-  console.log("user resolved:", user?.id ?? "none");
-  if (!user) {
-    return json({ error: "Not authenticated" }, 401);
+  // ---- Auth: require admin, and resolve the caller's tenant ----
+  // requireTenant validates the bearer token and reads company_id/role from
+  // public.profiles. roles:["admin"] is the same requirement the previous
+  // user_roles lookup enforced, because that compat view maps profiles.role
+  // 'owner' -> 'admin'.
+  console.log("auth header present:", !!req.headers.get("Authorization"));
+  let caller: TenantCaller;
+  try {
+    caller = await requireTenant(req, { roles: ["admin"] });
+  } catch (err) {
+    if (err instanceof TenantAuthError) {
+      // Same strings and statuses the hand-rolled guard returned.
+      if (err.status === 401) return json({ error: "Not authenticated" }, 401);
+      if (err.status === 403) return json({ error: "Admin required" }, 403);
+      return json({ error: err.message }, err.status);
+    }
+    throw err;
   }
-  const admin = createClient(SUPABASE_URL, SERVICE_ROLE);
-  const { data: roles } = await admin
-    .from("user_roles")
-    .select("role")
-    .eq("user_id", user.id);
-  const isAdmin = (roles ?? []).some((r) => r.role === "admin");
-  console.log("isAdmin:", isAdmin);
-  if (!isAdmin) return json({ error: "Admin required" }, 403);
+  console.log("user resolved:", caller.userId, "company:", caller.companyId);
+
+  // SERVICE ROLE client: RLS — including the restrictive tenant_fence — does
+  // not apply. Every statement below therefore carries company_id explicitly,
+  // so the TEST_ rows are created in, read from, and deleted from the caller's
+  // tenant only, instead of landing wherever company_id happens to default.
+  const admin = caller.supabase;
 
   let keepData = false;
   try {
@@ -92,6 +93,7 @@ Deno.serve(async (req) => {
     const { data, error } = await admin
       .from("customers")
       .insert({
+        company_id: caller.companyId,
         name: `${TEST_TAG} Customer`,
         first_name: "QA",
         last_name: TEST_TAG,
@@ -111,6 +113,7 @@ Deno.serve(async (req) => {
     const { data, error } = await admin
       .from("locations")
       .insert({
+        company_id: caller.companyId,
         customer_id: ctx.customerId,
         name: `${TEST_TAG} Pool`,
         address: "123 QA Lane",
@@ -132,6 +135,7 @@ Deno.serve(async (req) => {
     const { data, error } = await admin
       .from("partner_companies")
       .insert({
+        company_id: caller.companyId,
         name: `${TEST_TAG} Partner`,
         default_rev_share_type: "percent",
         default_rev_share_value: 10,
@@ -150,12 +154,13 @@ Deno.serve(async (req) => {
     const { data, error } = await admin
       .from("requests")
       .insert({
+        company_id: caller.companyId,
         customer_id: ctx.customerId,
         location_id: ctx.locationId,
         title: `${TEST_TAG} Request`,
         request_type: "quote",
         status: "new",
-        created_by: user.id,
+        created_by: caller.userId,
       })
       .select()
       .single();
@@ -172,6 +177,7 @@ Deno.serve(async (req) => {
     const { data: q, error } = await admin
       .from("quotes")
       .insert({
+        company_id: caller.companyId,
         customer_id: ctx.customerId,
         location_id: ctx.locationId,
         subject: `${TEST_TAG} Quote`,
@@ -182,7 +188,7 @@ Deno.serve(async (req) => {
         deposit_mode: "percent",
         deposit_type: "percent",
         deposit_value: 25,
-        created_by: user.id,
+        created_by: caller.userId,
       })
       .select()
       .single();
@@ -190,9 +196,9 @@ Deno.serve(async (req) => {
     ctx.quoteId = q.id;
 
     const items = [
-      { quote_id: q.id, description: "Weekly Service", quantity: 1, unit_amount: 15000, amount: 15000, sort_order: 0 },
-      { quote_id: q.id, description: "Chemicals", quantity: 2, unit_amount: 2500, amount: 5000, sort_order: 1 },
-      { quote_id: q.id, description: "[OPTIONAL] Acid wash: deep clean", quantity: 1, unit_amount: 30000, amount: 30000, sort_order: 2 },
+      { company_id: caller.companyId, quote_id: q.id, description: "Weekly Service", quantity: 1, unit_amount: 15000, amount: 15000, sort_order: 0 },
+      { company_id: caller.companyId, quote_id: q.id, description: "Chemicals", quantity: 2, unit_amount: 2500, amount: 5000, sort_order: 1 },
+      { company_id: caller.companyId, quote_id: q.id, description: "[OPTIONAL] Acid wash: deep clean", quantity: 1, unit_amount: 30000, amount: 30000, sort_order: 2 },
     ];
     const { error: liErr } = await admin.from("quote_line_items").insert(items);
     if (liErr) throw liErr;
@@ -201,7 +207,8 @@ Deno.serve(async (req) => {
     const { error: updErr } = await admin
       .from("quotes")
       .update({ amount_total: total })
-      .eq("id", q.id);
+      .eq("id", q.id)
+      .eq("company_id", caller.companyId);
     if (updErr) throw updErr;
 
     return { quoteId: q.id, totalCents: total, lineCount: items.length };
@@ -211,7 +218,8 @@ Deno.serve(async (req) => {
     const { error } = await admin
       .from("quotes")
       .update({ status: "sent", sent_at: new Date().toISOString() })
-      .eq("id", ctx.quoteId);
+      .eq("id", ctx.quoteId)
+      .eq("company_id", caller.companyId);
     if (error) throw error;
     return { status: "sent" };
   });
@@ -221,6 +229,7 @@ Deno.serve(async (req) => {
       .from("quotes")
       .update({ status: "approved", approved_at: new Date().toISOString() })
       .eq("id", ctx.quoteId)
+      .eq("company_id", caller.companyId)
       .select()
       .single();
     if (error) throw error;
@@ -233,13 +242,14 @@ Deno.serve(async (req) => {
     const { data, error } = await admin
       .from("quotes")
       .insert({
+        company_id: caller.companyId,
         customer_id: ctx.customerId,
         location_id: ctx.locationId,
         subject: `${TEST_TAG} Rejected Quote`,
         status: "rejected",
         amount_total: 9999,
         rejected_at: new Date().toISOString(),
-        created_by: user.id,
+        created_by: caller.userId,
       })
       .select()
       .single();
@@ -256,10 +266,12 @@ Deno.serve(async (req) => {
       .from("quotes")
       .select("*")
       .eq("id", ctx.quoteId)
+      .eq("company_id", caller.companyId)
       .single();
     const { data: job, error } = await admin
       .from("jobs")
       .insert({
+        company_id: caller.companyId,
         title: quote!.subject || "Job",
         description: "Converted from quote (QA)",
         customer_id: quote!.customer_id,
@@ -269,7 +281,7 @@ Deno.serve(async (req) => {
         status: "pending",
         priority: "normal",
         estimated_cost: quote!.amount_total / 100,
-        created_by: user.id,
+        created_by: caller.userId,
       })
       .select()
       .single();
@@ -279,7 +291,8 @@ Deno.serve(async (req) => {
     await admin
       .from("quotes")
       .update({ status: "converted", converted_at: new Date().toISOString() })
-      .eq("id", ctx.quoteId);
+      .eq("id", ctx.quoteId)
+      .eq("company_id", caller.companyId);
 
     assert(job.quote_id === ctx.quoteId, "job.quote_id links to quote");
     return { jobId: job.id, estimatedCost: job.estimated_cost };
@@ -288,9 +301,9 @@ Deno.serve(async (req) => {
   await run("Assign team member to job", async () => {
     const { error } = await admin
       .from("job_team_members")
-      .insert({ job_id: ctx.jobId, agent_id: user.id });
+      .insert({ company_id: caller.companyId, job_id: ctx.jobId, agent_id: caller.userId });
     if (error) throw error;
-    return { agentId: user.id };
+    return { agentId: caller.userId };
   });
 
   await run("Job status: pending -> scheduled -> in_progress -> completed", async () => {
@@ -298,10 +311,11 @@ Deno.serve(async (req) => {
       const { error } = await admin
         .from("jobs")
         .update({ status: s })
-        .eq("id", ctx.jobId);
+        .eq("id", ctx.jobId)
+        .eq("company_id", caller.companyId);
       if (error) throw new Error(`set ${s}: ${error.message}`);
     }
-    const { data } = await admin.from("jobs").select("status").eq("id", ctx.jobId).single();
+    const { data } = await admin.from("jobs").select("status").eq("id", ctx.jobId).eq("company_id", caller.companyId).single();
     assert(data!.status === "completed", "job completed");
     return { status: data!.status };
   });
@@ -314,12 +328,14 @@ Deno.serve(async (req) => {
       .from("jobs")
       .select("id, customer_id, location_id, quote_id")
       .eq("id", ctx.jobId)
+      .eq("company_id", caller.companyId)
       .single();
 
     const { data: qli } = await admin
       .from("quote_line_items")
       .select("description, quantity, unit_amount, amount, sort_order")
       .eq("quote_id", job!.quote_id)
+      .eq("company_id", caller.companyId)
       .order("sort_order");
 
     // Mirror UI: exclude [OPTIONAL] items unless user picked them; include here for full matrix coverage.
@@ -329,6 +345,7 @@ Deno.serve(async (req) => {
     const { data: inv, error } = await admin
       .from("invoices")
       .insert({
+        company_id: caller.companyId,
         customer_id: job!.customer_id,
         location_id: job!.location_id,
         job_id: job!.id,
@@ -336,7 +353,7 @@ Deno.serve(async (req) => {
         amount_due: amountDue,
         amount_paid: 0,
         partner_company_id: ctx.partnerId,
-        created_by: user.id,
+        created_by: caller.userId,
       })
       .select()
       .single();
@@ -344,6 +361,7 @@ Deno.serve(async (req) => {
     ctx.invoiceId = inv.id;
 
     const liRows = billable.map((i) => ({
+      company_id: caller.companyId,
       invoice_id: inv.id,
       description: i.description,
       quantity: i.quantity,
@@ -356,7 +374,7 @@ Deno.serve(async (req) => {
     // invoice_locations junction
     const { error: jErr } = await admin
       .from("invoice_locations")
-      .insert({ invoice_id: inv.id, location_id: job!.location_id });
+      .insert({ company_id: caller.companyId, invoice_id: inv.id, location_id: job!.location_id });
     if (jErr) throw jErr;
 
     assert(inv.amount_due === amountDue, "amount_due matches sum of line items");
@@ -368,6 +386,7 @@ Deno.serve(async (req) => {
       .from("invoices")
       .update({ status: "sent", issued_at: new Date().toISOString() })
       .eq("id", ctx.invoiceId)
+      .eq("company_id", caller.companyId)
       .select()
       .single();
     if (error) throw error;
@@ -381,12 +400,14 @@ Deno.serve(async (req) => {
       .from("invoices")
       .select("amount_due")
       .eq("id", ctx.invoiceId)
+      .eq("company_id", caller.companyId)
       .single();
     const partial = Math.floor(inv!.amount_due / 2);
     const { error } = await admin
       .from("invoices")
       .update({ status: "partial", amount_paid: partial })
-      .eq("id", ctx.invoiceId);
+      .eq("id", ctx.invoiceId)
+      .eq("company_id", caller.companyId);
     if (error) throw error;
     return { partialPaidCents: partial };
   });
@@ -397,6 +418,7 @@ Deno.serve(async (req) => {
       .from("invoices")
       .select("amount_due")
       .eq("id", ctx.invoiceId)
+      .eq("company_id", caller.companyId)
       .single();
     const { error } = await admin
       .from("invoices")
@@ -405,13 +427,15 @@ Deno.serve(async (req) => {
         amount_paid: inv!.amount_due,
         paid_at: new Date().toISOString(),
       })
-      .eq("id", ctx.invoiceId);
+      .eq("id", ctx.invoiceId)
+      .eq("company_id", caller.companyId);
     if (error) throw error;
 
     const { data: payout, error: pErr } = await admin
       .from("partner_payouts")
       .select("*")
       .eq("invoice_id", ctx.invoiceId)
+      .eq("company_id", caller.companyId)
       .maybeSingle();
     if (pErr) throw pErr;
     assert(payout, "partner_payouts row exists");
@@ -431,16 +455,19 @@ Deno.serve(async (req) => {
       .from("invoices")
       .select("amount_paid")
       .eq("id", ctx.invoiceId)
+      .eq("company_id", caller.companyId)
       .single();
     const { error } = await admin
       .from("invoices")
       .update({ amount_paid: cur!.amount_paid, status: "paid" })
-      .eq("id", ctx.invoiceId);
+      .eq("id", ctx.invoiceId)
+      .eq("company_id", caller.companyId);
     if (error) throw error;
     const { count } = await admin
       .from("partner_payouts")
       .select("*", { count: "exact", head: true })
-      .eq("invoice_id", ctx.invoiceId);
+      .eq("invoice_id", ctx.invoiceId)
+      .eq("company_id", caller.companyId);
     assert(count === 1, `expected 1 payout, got ${count}`);
     return { payoutCount: count };
   });
@@ -452,6 +479,7 @@ Deno.serve(async (req) => {
     const { data, error } = await admin
       .from("recurring_invoice_configs")
       .insert({
+        company_id: caller.companyId,
         customer_id: ctx.customerId,
         location_id: ctx.locationId,
         description: `${TEST_TAG} Monthly Service`,
@@ -473,6 +501,7 @@ Deno.serve(async (req) => {
     const { data, error } = await admin
       .from("customer_payment_methods")
       .insert({
+        company_id: caller.companyId,
         customer_id: ctx.customerId,
         stripe_customer_id: `cus_${TEST_TAG}`,
         stripe_payment_method_id: `pm_${TEST_TAG}`,
@@ -491,6 +520,7 @@ Deno.serve(async (req) => {
     const { data, error } = await admin
       .from("customer_subscriptions")
       .insert({
+        company_id: caller.companyId,
         customer_id: ctx.customerId,
         location_id: ctx.locationId,
         stripe_subscription_id: `sub_${TEST_TAG}`,
@@ -511,9 +541,9 @@ Deno.serve(async (req) => {
   // ============================================================
   await run("Cross-link integrity: job.quote_id, invoice.job_id, invoice line count", async () => {
     const [{ data: job }, { data: inv }, { data: liCount }] = await Promise.all([
-      admin.from("jobs").select("quote_id").eq("id", ctx.jobId).single(),
-      admin.from("invoices").select("job_id, status, amount_paid, amount_due").eq("id", ctx.invoiceId).single(),
-      admin.from("invoice_line_items").select("id", { count: "exact", head: false }).eq("invoice_id", ctx.invoiceId),
+      admin.from("jobs").select("quote_id").eq("id", ctx.jobId).eq("company_id", caller.companyId).single(),
+      admin.from("invoices").select("job_id, status, amount_paid, amount_due").eq("id", ctx.invoiceId).eq("company_id", caller.companyId).single(),
+      admin.from("invoice_line_items").select("id", { count: "exact", head: false }).eq("invoice_id", ctx.invoiceId).eq("company_id", caller.companyId),
     ]);
     assert(job!.quote_id === ctx.quoteId, "job→quote link");
     assert(inv!.job_id === ctx.jobId, "invoice→job link");
@@ -532,9 +562,11 @@ Deno.serve(async (req) => {
   // ============================================================
   if (!keepData) {
     await run("Cleanup test data", async () => {
+      // Every delete is fenced to the caller's tenant as well as to the id, so
+      // a stale/colliding id can never remove another company's row.
       const safeDel = async (table: string, col: string, val: any) => {
         if (!val) return;
-        await admin.from(table).delete().eq(col, val);
+        await admin.from(table).delete().eq(col, val).eq("company_id", caller.companyId);
       };
       // children first
       await safeDel("partner_payouts", "invoice_id", ctx.invoiceId);

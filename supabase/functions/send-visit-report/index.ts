@@ -1,4 +1,5 @@
 import { createClient } from 'npm:@supabase/supabase-js@2'
+import { requireTenant, TenantAuthError, type TenantCaller } from '../_shared/tenant.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -42,36 +43,44 @@ Deno.serve(async (req) => {
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL')!
   const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
-  const anonKey = Deno.env.get('SUPABASE_ANON_KEY')!
 
   // Auth: require a logged-in user
   const authHeader = req.headers.get('Authorization') || ''
   const bearer = authHeader.replace(/^Bearer\s+/i, '').trim()
   const isSystem = !!serviceKey && bearer === serviceKey
   let userId: string | null = null
+  // Tenant the caller is allowed to read. Null only for the system
+  // (service-role) caller, which has no tenant of its own and instead adopts
+  // the visit's company once the visit is loaded.
+  let callerCompanyId: string | null = null
   let bodyOwnsVisitOnly = false
   if (!isSystem) {
-    const userClient = createClient(supabaseUrl, anonKey, {
-      global: { headers: { Authorization: authHeader } },
-    })
-    const {
-      data: { user },
-      error: userErr,
-    } = await userClient.auth.getUser()
-    if (userErr || !user) return json({ error: 'Unauthorized' }, 401)
-    userId = user.id
+    let caller: TenantCaller
+    try {
+      caller = await requireTenant(req)
+    } catch (err) {
+      if (err instanceof TenantAuthError) {
+        return json(
+          {
+            error:
+              err.status === 401
+                ? 'Unauthorized'
+                : err.status === 403
+                ? 'Not authorized for this visit'
+                : err.message,
+          },
+          err.status
+        )
+      }
+      throw err
+    }
+    userId = caller.userId
+    callerCompanyId = caller.companyId
 
     // Role gate: sending company-branded customer emails is an office action.
     // Any-authenticated access turned this into a phishing relay (attacker-
     // chosen recipient) and a cross-visit read via `preview`.
-    const adminEarly = createClient(supabaseUrl, serviceKey)
-    const { data: roles } = await adminEarly
-      .from('user_roles')
-      .select('role')
-      .eq('user_id', user.id)
-    const allowedRole = (roles || []).some((r: any) =>
-      ['admin', 'manager', 'office'].includes(r.role)
-    )
+    const allowedRole = ['admin', 'manager', 'office'].includes(caller.legacyRole)
     if (!allowedRole) {
       // Techs may still send reports for their OWN visits; office+ may send
       // for any visit. Enforced by the ownership pre-check below.
@@ -99,15 +108,24 @@ Deno.serve(async (req) => {
 
   const admin = createClient(supabaseUrl, serviceKey)
 
-  // Load visit + location + customer
-  const { data: visit, error: vErr } = await admin
+  // Load visit + location + customer.
+  // The service role bypasses RLS, so the caller's tenant is the only thing
+  // stopping this from resolving any visit id on the platform.
+  let visitQuery = admin
     .from('visits')
     .select(
-      'id, location_id, agent_id, scheduled_date, completed_at, notes, status'
+      'id, company_id, location_id, agent_id, scheduled_date, completed_at, notes, status'
     )
     .eq('id', visitId)
-    .maybeSingle()
+  if (callerCompanyId) visitQuery = visitQuery.eq('company_id', callerCompanyId)
+  const { data: visit, error: vErr } = await visitQuery.maybeSingle()
   if (vErr || !visit) return json({ error: 'Visit not found' }, 404)
+
+  // Every query below is scoped to this. For a user caller it is their own
+  // tenant (already asserted against the visit); for the system caller it is
+  // the visit's tenant, so settings/photos/customer can never be mixed in from
+  // another company.
+  const companyId: string = callerCompanyId ?? (visit.company_id as string)
 
   // Ownership pre-check for non-privileged callers: a tech may only touch
   // visits assigned to them (mirrors what RLS would allow them to see).
@@ -121,6 +139,7 @@ Deno.serve(async (req) => {
       'id, name, address, customer_id, send_visit_reports'
     )
     .eq('id', visit.location_id)
+    .eq('company_id', companyId)
     .maybeSingle()
   if (!location) return json({ error: 'Location not found' }, 404)
 
@@ -128,6 +147,7 @@ Deno.serve(async (req) => {
     .from('customers')
     .select('id, name, business_name, email')
     .eq('id', location.customer_id)
+    .eq('company_id', companyId)
     .maybeSingle()
 
   const recipientEmail =
@@ -152,6 +172,7 @@ Deno.serve(async (req) => {
   const { data: settings } = await admin
     .from('customer_report_settings')
     .select('*')
+    .eq('company_id', companyId)
     .limit(1)
     .maybeSingle()
   if (settings && settings.enabled === false) {
@@ -165,6 +186,7 @@ Deno.serve(async (req) => {
       .from('profiles')
       .select('full_name')
       .eq('user_id', visit.agent_id)
+      .eq('company_id', companyId)
       .maybeSingle()
     techName = tech?.full_name || ''
   }
@@ -175,6 +197,7 @@ Deno.serve(async (req) => {
     .select('id, photo_url, created_at')
     .eq('location_id', visit.location_id)
     .eq('visit_id', visit.id)
+    .eq('company_id', companyId)
     .order('created_at', { ascending: false })
 
   let photos = visitPhotos || []
@@ -185,6 +208,7 @@ Deno.serve(async (req) => {
       .from('location_photos')
       .select('id, photo_url, created_at')
       .eq('location_id', visit.location_id)
+      .eq('company_id', companyId)
       .gte('created_at', dayStart)
       .lte('created_at', dayEnd)
       .order('created_at', { ascending: false })
@@ -223,7 +247,7 @@ Deno.serve(async (req) => {
   if (!previewOnly) {
     const { error: tokErr } = await admin
       .from('visit_report_tokens')
-      .insert({ token, visit_id: visit.id })
+      .insert({ token, visit_id: visit.id, company_id: companyId })
     if (tokErr) console.error('token insert error', tokErr)
   }
 
@@ -285,6 +309,7 @@ Deno.serve(async (req) => {
     .from('recommended_upgrades')
     .select('title, description')
     .eq('location_id', location.id)
+    .eq('company_id', companyId)
     .order('created_at', { ascending: false })
     .limit(5)
   const recommendationsStr =
@@ -299,6 +324,7 @@ Deno.serve(async (req) => {
     .from('visits')
     .select('scheduled_date')
     .eq('location_id', visit.location_id)
+    .eq('company_id', companyId)
     .gt('scheduled_date', visit.scheduled_date)
     .in('status', ['scheduled', 'in_progress'])
     .order('scheduled_date', { ascending: true })
@@ -387,6 +413,7 @@ Deno.serve(async (req) => {
       sent_by: userId,
       status: 'queued',
       token,
+      company_id: companyId,
     })
     .select('id')
     .maybeSingle()
@@ -424,6 +451,7 @@ Deno.serve(async (req) => {
           .from('customer_report_sends')
           .update({ status: 'failed', error_message: sendErr.message })
           .eq('id', sendRow.id)
+          .eq('company_id', companyId)
       }
       return json({ error: sendErr.message }, 500)
     }
@@ -433,6 +461,7 @@ Deno.serve(async (req) => {
         .from('customer_report_sends')
         .update({ status: 'sent' })
         .eq('id', sendRow.id)
+        .eq('company_id', companyId)
     }
     return json({ ok: true, recipient: recipientEmail, view_url: viewAllUrl })
   } catch (e) {
@@ -442,6 +471,7 @@ Deno.serve(async (req) => {
         .from('customer_report_sends')
         .update({ status: 'failed', error_message: msg })
         .eq('id', sendRow.id)
+        .eq('company_id', companyId)
     }
     return json({ error: msg }, 500)
   }

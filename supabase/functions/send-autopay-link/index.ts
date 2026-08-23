@@ -1,4 +1,4 @@
-import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -37,26 +37,12 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
   try {
-    const authHeader = req.headers.get("Authorization") || "";
-    const jwt = authHeader.replace("Bearer ", "");
-    if (!jwt) return json({ error: "Not authenticated" }, 401);
-
-    const anon = createClient(
-      Deno.env.get("SUPABASE_URL") ?? "",
-      Deno.env.get("SUPABASE_ANON_KEY") ?? "",
-    );
-    const { data: userData, error: userErr } = await anon.auth.getUser(jwt);
-    if (userErr || !userData.user) return json({ error: "Not authenticated" }, 401);
-
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL") ?? "",
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
-    );
-
-    const { data: roles } = await supabase
-      .from("user_roles").select("role").eq("user_id", userData.user.id);
-    const allowed = (roles || []).some((r: any) => ["admin", "manager"].includes(r.role));
-    if (!allowed) return json({ error: "Not authorized to send autopay links" }, 403);
+    // Resolves the caller's tenant from public.profiles and enforces the same
+    // admin/manager gate this function already required. `supabase` is still a
+    // service-role client (RLS off), so every query below carries an explicit
+    // company_id filter.
+    const caller = await requireTenant(req, { roles: ["admin", "manager"] });
+    const supabase = caller.supabase;
 
     const body = await req.json().catch(() => ({}));
     const customerId: string | undefined = body.customer_id;
@@ -78,12 +64,14 @@ Deno.serve(async (req) => {
       .from("customers")
       .select("id, name, first_name, email, phone")
       .eq("id", customerId)
+      .eq("company_id", caller.companyId)
       .maybeSingle();
     if (!customer) return json({ error: "Client not found" }, 404);
 
     const { data: settings } = await supabase
       .from("company_settings")
       .select("company_name, company_email")
+      .eq("company_id", caller.companyId)
       .limit(1)
       .maybeSingle();
     const companyName = settings?.company_name || "Florida's Best Pools";
@@ -161,6 +149,7 @@ Deno.serve(async (req) => {
         const { error: linkErr } = await supabase.from("short_links").insert({
           token,
           target_url: url,
+          company_id: caller.companyId,
           metadata: { customer_id: customerId, type: "autopay", amount: total },
         });
         if (linkErr) throw new Error(String(linkErr.message || linkErr));
@@ -216,7 +205,8 @@ Deno.serve(async (req) => {
     if (results.sms) sentTo.push(String(customer.phone || "text message"));
 
     await supabase.from("activity_log").insert({
-      user_id: userData.user.id,
+      user_id: caller.userId,
+      company_id: caller.companyId,
       action: "autopay_link_sent",
       entity_type: "subscription_link",
       entity_id: customerId,
@@ -235,6 +225,16 @@ Deno.serve(async (req) => {
 
     return json({ success: true, ...results });
   } catch (e) {
+    if (e instanceof TenantAuthError) {
+      // Same statuses and strings this function returned before: 401 for an
+      // unusable token, 403 for a caller outside the allowed roles.
+      const authMessage = e.status === 401
+        ? "Not authenticated"
+        : e.status === 403
+        ? "Not authorized to send autopay links"
+        : e.message;
+      return json({ error: authMessage }, e.status);
+    }
     console.error("[send-autopay-link] error", e);
     return json({ error: e instanceof Error ? e.message : "Unexpected error" }, 500);
   }

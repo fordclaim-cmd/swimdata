@@ -1,4 +1,4 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -9,38 +9,13 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const adminClient = createClient(supabaseUrl, serviceRoleKey);
-
-    // Verify caller is admin
-    const { data: { user: caller } } = await adminClient.auth.getUser(
-      authHeader.replace("Bearer ", "")
-    );
-    if (!caller) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    const { data: roleCheck } = await adminClient
-      .from("user_roles")
-      .select("role")
-      .eq("user_id", caller.id)
-      .eq("role", "admin")
-      .maybeSingle();
-    if (!roleCheck) {
-      return new Response(JSON.stringify({ error: "Admin access required" }), {
-        status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+    // Verify caller is admin, and resolve the company that every statement
+    // below is confined to. adminClient is a SERVICE ROLE client, so RLS — and
+    // with it the tenant_fence policy — does not apply: the tenant boundary has
+    // to be spelled out on each query.
+    const caller = await requireTenant(req, { roles: ["admin"] });
+    const adminClient = caller.supabase;
+    const companyId = caller.companyId;
 
     let body: Record<string, unknown>;
     try {
@@ -70,9 +45,32 @@ Deno.serve(async (req) => {
     }
 
     // Prevent deleting yourself
-    if (user_ids.includes(caller.id)) {
+    if (user_ids.includes(caller.userId)) {
       return new Response(JSON.stringify({ error: "You cannot delete your own account" }), {
         status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // Every id below is caller-supplied and is about to be deleted permanently,
+    // so prove each one is a member of the caller's own company BEFORE touching
+    // anything. "Belongs to another company" and "does not exist" deliberately
+    // get the same answer so this cannot be used to probe for live user ids.
+    const requestedIds = new Set(user_ids as string[]);
+    const { data: memberRows, error: memberErr } = await adminClient
+      .from("profiles")
+      .select("id")
+      .eq("company_id", companyId)
+      .in("id", user_ids as string[]);
+    if (memberErr) {
+      console.error("delete-users tenant check failed:", memberErr);
+      return new Response(JSON.stringify({ error: "Internal server error" }), {
+        status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+    const inTenant = new Set((memberRows ?? []).map((r) => r.id as string));
+    if (inTenant.size !== requestedIds.size) {
+      return new Response(JSON.stringify({ error: "One or more users were not found" }), {
+        status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
 
@@ -81,50 +79,53 @@ Deno.serve(async (req) => {
     await adminClient
       .from("visits")
       .update({ status: "cancelled" })
+      .eq("company_id", companyId)
       .in("agent_id", user_ids)
       .in("status", ["scheduled", "in_progress"]);
 
     // Null FK references across public tables
     await Promise.all([
-      adminClient.from("locations").update({ assigned_agent_id: null }).in("assigned_agent_id", user_ids),
-      adminClient.from("jobs").update({ assigned_agent_id: null }).in("assigned_agent_id", user_ids),
-      adminClient.from("tasks").update({ assigned_to: null }).in("assigned_to", user_ids),
-      adminClient.from("visits").update({ agent_id: null }).in("agent_id", user_ids),
-      adminClient.from("chemical_readings").update({ recorded_by: null }).in("recorded_by", user_ids),
-      adminClient.from("location_photos").update({ uploaded_by: null }).in("uploaded_by", user_ids),
-      adminClient.from("checklist_templates").update({ created_by: null }).in("created_by", user_ids),
-      adminClient.from("expenses").update({ entered_by: null }).in("entered_by", user_ids),
-      adminClient.from("guide_media").update({ uploaded_by: null }).in("uploaded_by", user_ids),
-      adminClient.from("task_attachments").update({ uploaded_by: null }).in("uploaded_by", user_ids),
-      adminClient.from("recommended_upgrades").update({ created_by: null }).in("created_by", user_ids),
-      adminClient.from("requests").update({ assigned_to: null }).in("assigned_to", user_ids),
-      adminClient.from("requests").update({ created_by: null }).in("created_by", user_ids),
-      adminClient.from("jobs").update({ created_by: null }).in("created_by", user_ids),
-      adminClient.from("tasks").update({ created_by: null }).in("created_by", user_ids),
-      adminClient.from("invoices").update({ created_by: null }).in("created_by", user_ids),
-      adminClient.from("quotes").update({ created_by: null }).in("created_by", user_ids),
-      adminClient.from("expenses").update({ entered_by: null }).in("entered_by", user_ids),
-      adminClient.from("pool_guides").update({ updated_by: null }).in("updated_by", user_ids),
-      adminClient.from("partner_lead_submissions").update({ submitted_by: null }).in("submitted_by", user_ids),
-      adminClient.from("partner_payouts").update({ paid_by: null }).in("paid_by", user_ids),
-      adminClient.from("job_team_members").delete().in("agent_id", user_ids),
-      adminClient.from("partner_users").delete().in("user_id", user_ids),
-      adminClient.from("push_tokens").delete().in("user_id", user_ids),
-      adminClient.from("activity_log").delete().in("user_id", user_ids),
-      adminClient.from("lead_seen_at").delete().in("user_id", user_ids),
-      adminClient.from("notification_tracking_prefs").delete().in("observer_id", user_ids),
-      adminClient.from("notification_tracking_prefs").delete().in("tracked_user_id", user_ids),
-      adminClient.from("integrations").delete().in("user_id", user_ids),
+      adminClient.from("locations").update({ assigned_agent_id: null }).eq("company_id", companyId).in("assigned_agent_id", user_ids),
+      adminClient.from("jobs").update({ assigned_agent_id: null }).eq("company_id", companyId).in("assigned_agent_id", user_ids),
+      adminClient.from("tasks").update({ assigned_to: null }).eq("company_id", companyId).in("assigned_to", user_ids),
+      adminClient.from("visits").update({ agent_id: null }).eq("company_id", companyId).in("agent_id", user_ids),
+      adminClient.from("chemical_readings").update({ recorded_by: null }).eq("company_id", companyId).in("recorded_by", user_ids),
+      adminClient.from("location_photos").update({ uploaded_by: null }).eq("company_id", companyId).in("uploaded_by", user_ids),
+      adminClient.from("checklist_templates").update({ created_by: null }).eq("company_id", companyId).in("created_by", user_ids),
+      adminClient.from("expenses").update({ entered_by: null }).eq("company_id", companyId).in("entered_by", user_ids),
+      adminClient.from("guide_media").update({ uploaded_by: null }).eq("company_id", companyId).in("uploaded_by", user_ids),
+      adminClient.from("task_attachments").update({ uploaded_by: null }).eq("company_id", companyId).in("uploaded_by", user_ids),
+      adminClient.from("recommended_upgrades").update({ created_by: null }).eq("company_id", companyId).in("created_by", user_ids),
+      adminClient.from("requests").update({ assigned_to: null }).eq("company_id", companyId).in("assigned_to", user_ids),
+      adminClient.from("requests").update({ created_by: null }).eq("company_id", companyId).in("created_by", user_ids),
+      adminClient.from("jobs").update({ created_by: null }).eq("company_id", companyId).in("created_by", user_ids),
+      adminClient.from("tasks").update({ created_by: null }).eq("company_id", companyId).in("created_by", user_ids),
+      adminClient.from("invoices").update({ created_by: null }).eq("company_id", companyId).in("created_by", user_ids),
+      adminClient.from("quotes").update({ created_by: null }).eq("company_id", companyId).in("created_by", user_ids),
+      adminClient.from("expenses").update({ entered_by: null }).eq("company_id", companyId).in("entered_by", user_ids),
+      adminClient.from("pool_guides").update({ updated_by: null }).eq("company_id", companyId).in("updated_by", user_ids),
+      adminClient.from("partner_lead_submissions").update({ submitted_by: null }).eq("company_id", companyId).in("submitted_by", user_ids),
+      adminClient.from("partner_payouts").update({ paid_by: null }).eq("company_id", companyId).in("paid_by", user_ids),
+      adminClient.from("job_team_members").delete().eq("company_id", companyId).in("agent_id", user_ids),
+      adminClient.from("partner_users").delete().eq("company_id", companyId).in("user_id", user_ids),
+      adminClient.from("push_tokens").delete().eq("company_id", companyId).in("user_id", user_ids),
+      adminClient.from("activity_log").delete().eq("company_id", companyId).in("user_id", user_ids),
+      adminClient.from("lead_seen_at").delete().eq("company_id", companyId).in("user_id", user_ids),
+      adminClient.from("notification_tracking_prefs").delete().eq("company_id", companyId).in("observer_id", user_ids),
+      adminClient.from("notification_tracking_prefs").delete().eq("company_id", companyId).in("tracked_user_id", user_ids),
+      adminClient.from("integrations").delete().eq("company_id", companyId).in("user_id", user_ids),
     ]);
 
     // Delete profile, roles, prefs, then auth user
     const failures: { user_id: string; error: string }[] = [];
     let deletedCount = 0;
     for (const uid of user_ids) {
-      await adminClient.from("user_roles").delete().eq("user_id", uid);
-      await adminClient.from("profiles").delete().eq("user_id", uid);
-      await adminClient.from("notification_preferences").delete().eq("user_id", uid);
+      await adminClient.from("user_roles").delete().eq("company_id", companyId).eq("user_id", uid);
+      await adminClient.from("profiles").delete().eq("company_id", companyId).eq("user_id", uid);
+      await adminClient.from("notification_preferences").delete().eq("company_id", companyId).eq("user_id", uid);
 
+      // Safe only because every uid was proven to be in this company above —
+      // auth.admin.* has no notion of tenants.
       const { error: authErr } = await adminClient.auth.admin.deleteUser(uid);
       if (authErr) {
         console.error(`Failed to delete auth user ${uid}: ${authErr.message}`);
@@ -151,6 +152,13 @@ Deno.serve(async (req) => {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (err) {
+    if (err instanceof TenantAuthError && (err.status === 401 || err.status === 403)) {
+      // Same strings and statuses this endpoint has always returned.
+      return new Response(
+        JSON.stringify({ error: err.status === 401 ? "Unauthorized" : "Admin access required" }),
+        { status: err.status, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
     console.error("delete-users error:", err);
     return new Response(JSON.stringify({ error: "Internal server error" }), {
       status: 500,

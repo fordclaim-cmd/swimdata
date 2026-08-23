@@ -1,4 +1,5 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -18,25 +19,25 @@ Deno.serve(async (req) => {
     const authHeader = req.headers.get("Authorization");
     if (!authHeader) return json({ error: "Unauthorized" }, 401);
 
-    const adminClient = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
-
     const token = authHeader.replace("Bearer ", "").trim();
     const isServiceRole = token === Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
 
-    if (!isServiceRole) {
-      const { data: { user: caller } } = await adminClient.auth.getUser(token);
-      if (!caller) return json({ error: "Unauthorized" }, 401);
+    // A service-role bearer is the platform itself: it holds no profile and so
+    // has no company of its own, and it keeps the pre-existing platform-wide
+    // reach. Every other caller must be an admin and is confined to their own
+    // company — companyId stays null only on the service-role path.
+    let adminClient: SupabaseClient;
+    let companyId: string | null = null;
 
-      const { data: roleCheck } = await adminClient
-        .from("user_roles")
-        .select("role")
-        .eq("user_id", caller.id)
-        .eq("role", "admin")
-        .maybeSingle();
-      if (!roleCheck) return json({ error: "Admin access required" }, 403);
+    if (isServiceRole) {
+      adminClient = createClient(
+        Deno.env.get("SUPABASE_URL")!,
+        Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+      );
+    } else {
+      const caller = await requireTenant(req, { roles: ["admin"] });
+      adminClient = caller.supabase;
+      companyId = caller.companyId;
     }
 
     let body: { password?: string; user_ids?: string[] } = {};
@@ -51,18 +52,39 @@ Deno.serve(async (req) => {
     let targets: string[] = [];
     if (Array.isArray(body.user_ids) && body.user_ids.length > 0) {
       targets = body.user_ids.filter((id) => typeof id === "string");
+
+      // These ids are caller-supplied and are about to have a known password
+      // written onto them, so prove they belong to the caller's own company
+      // first. "Another company's user" and "no such user" get one answer.
+      if (companyId) {
+        const { data: members, error: memberErr } = await adminClient
+          .from("profiles")
+          .select("user_id")
+          .eq("company_id", companyId)
+          .in("user_id", targets);
+        if (memberErr) return json({ error: memberErr.message }, 500);
+
+        const allowed = new Set((members ?? []).map((m) => m.user_id as string));
+        if (targets.some((id) => !allowed.has(id))) {
+          return json({ error: "One or more users were not found" }, 404);
+        }
+      }
     } else {
-      const { data: techs, error: techErr } = await adminClient
+      let techQuery = adminClient
         .from("profiles")
         .select("user_id")
         .eq("agent_type", "technician");
+      if (companyId) techQuery = techQuery.eq("company_id", companyId);
+      const { data: techs, error: techErr } = await techQuery;
       if (techErr) return json({ error: techErr.message }, 500);
 
       const ids = (techs ?? []).map((t) => t.user_id);
-      const { data: roles } = await adminClient
+      let rolesQuery = adminClient
         .from("user_roles")
         .select("user_id, role")
         .in("user_id", ids);
+      if (companyId) rolesQuery = rolesQuery.eq("company_id", companyId);
+      const { data: roles } = await rolesQuery;
 
       const elevated = new Set(
         (roles ?? [])
@@ -74,15 +96,18 @@ Deno.serve(async (req) => {
 
     const results: { user_id: string; ok: boolean; error?: string }[] = [];
     for (const user_id of targets) {
+      // auth.admin.* is not tenant-aware; targets was confined above.
       const { error } = await adminClient.auth.admin.updateUserById(user_id, { password });
       if (error) {
         results.push({ user_id, ok: false, error: error.message });
         continue;
       }
-      const { error: pErr } = await adminClient
+      let profileUpdate = adminClient
         .from("profiles")
         .update({ must_change_password: true })
         .eq("user_id", user_id);
+      if (companyId) profileUpdate = profileUpdate.eq("company_id", companyId);
+      const { error: pErr } = await profileUpdate;
       results.push({ user_id, ok: !pErr, error: pErr?.message });
     }
 
@@ -95,6 +120,10 @@ Deno.serve(async (req) => {
       results,
     });
   } catch (err) {
+    if (err instanceof TenantAuthError && (err.status === 401 || err.status === 403)) {
+      // Same strings and statuses this endpoint has always returned.
+      return json({ error: err.status === 401 ? "Unauthorized" : "Admin access required" }, err.status);
+    }
     console.error("reset-tech-passwords error:", err);
     return json({ error: "Internal server error" }, 500);
   }
