@@ -27,11 +27,11 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
         <div className="mx-auto max-w-6xl px-4 h-16 flex items-center justify-between">
           <Link to="/" className="flex items-center gap-2">
                       <img
-                        src="/4-wordmark-lockup.png"
-                        alt="OnePolerApp"
-                        className="h-7 w-auto object-contain"
-                        loading="eager"
-                      />
+                                              src="/4-wordmark-lockup.png"
+                                              alt="OnePolerApp"
+                                              className="h-12 w-auto object-contain"
+                                              loading="eager"
+                                            />
                     </Link>
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
             <Link to="/pricing" className="text-slate-600 hover:text-slate-900">Pricing</Link>
@@ -61,46 +61,46 @@ export function MarketingLayout({ children }: { children: React.ReactNode }) {
 
       <main className="flex-1">{children}</main>
 
-      <footer className="border-t bg-slate-50">
-        <div className="mx-auto max-w-6xl px-4 py-10 grid gap-8 md:grid-cols-4 text-sm">
-          <div>
-                      <div className="flex items-center gap-2">
-                        <img
-                          src="/4-wordmark-lockup.png"
-                          alt="OnePolerApp"
-                          className="h-6 w-auto object-contain"
-                        />
-                      </div>
-                      <p className="mt-3 text-slate-500">
-                        The operating system for pool service companies.
-                      </p>
-                    </div>
-          <div>
-            <p className="font-semibold mb-2">Product</p>
-            <ul className="space-y-1 text-slate-500">
-              <li><Link to="/pricing" className="hover:text-slate-900">Pricing</Link></li>
-              <li><Link to="/signup" className="hover:text-slate-900">Start free trial</Link></li>
-              <li><Link to="/auth" className="hover:text-slate-900">Sign in</Link></li>
-            </ul>
-          </div>
-          <div>
-            <p className="font-semibold mb-2">Company</p>
-            <ul className="space-y-1 text-slate-500">
-              <li><a href="mailto:support@onepolerapp.com" className="hover:text-slate-900">support@onepolerapp.com</a></li>
-            </ul>
-          </div>
-          <div>
-            <p className="font-semibold mb-2">Legal</p>
-            <ul className="space-y-1 text-slate-500">
-              <li><Link to="/terms" className="hover:text-slate-900">Terms of Service</Link></li>
-              <li><Link to="/privacy" className="hover:text-slate-900">Privacy Policy</Link></li>
-            </ul>
-          </div>
-        </div>
-        <div className="border-t py-4 text-center text-xs text-slate-400">
-          © {new Date().getFullYear()} OnePolerApp. All rights reserved.
-        </div>
-      </footer>
+      <footer className="border-t bg-sofi-tint">
+              <div className="mx-auto max-w-6xl px-4 py-10 grid gap-8 md:grid-cols-4 text-sm">
+                <div>
+                            <div className="flex items-center gap-2">
+                              <img
+                                src="/4-wordmark-lockup.png"
+                                alt="OnePolerApp"
+                                className="h-6 w-auto object-contain"
+                              />
+                            </div>
+                            <p className="mt-3 text-sofi-slate">
+                              The operating system for pool service companies.
+                            </p>
+                          </div>
+                <div>
+                  <p className="font-semibold mb-2 text-sofi-navy">Product</p>
+                  <ul className="space-y-1 text-sofi-slate">
+                    <li><Link to="/pricing" className="hover:text-sofi-navy">Pricing</Link></li>
+                    <li><Link to="/signup" className="hover:text-sofi-navy">Start free trial</Link></li>
+                    <li><Link to="/auth" className="hover:text-sofi-navy">Sign in</Link></li>
+                  </ul>
+                </div>
+                <div>
+                  <p className="font-semibold mb-2 text-sofi-navy">Company</p>
+                  <ul className="space-y-1 text-sofi-slate">
+                    <li><a href="mailto:support@onepolerapp.com" className="hover:text-sofi-navy">support@onepolerapp.com</a></li>
+                  </ul>
+                </div>
+                <div>
+                  <p className="font-semibold mb-2 text-sofi-navy">Legal</p>
+                  <ul className="space-y-1 text-sofi-slate">
+                    <li><Link to="/terms" className="hover:text-sofi-navy">Terms of Service</Link></li>
+                    <li><Link to="/privacy" className="hover:text-sofi-navy">Privacy Policy</Link></li>
+                  </ul>
+                </div>
+              </div>
+              <div className="border-t py-4 text-center text-xs text-sofi-slate/70">
+                © {new Date().getFullYear()} OnePolerApp. All rights reserved.
+              </div>
+            </footer>
     </div>
   );
 }
