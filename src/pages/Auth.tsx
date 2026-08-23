@@ -7,7 +7,7 @@ import { useToast } from "@/hooks/use-toast";
 import { Helmet } from "react-helmet-async";
 import { Preferences } from "@capacitor/preferences";
 import { DEFAULT_COMPANY_NAME as COMPANY_NAME, DEFAULT_COMPANY_DOMAIN } from "@/lib/company";
-import appIcon from "@/assets/logo-lockup.png";
+import appIcon from "@/assets/logo-lockup.png"; // trimmed/compressed copy of assets/4-wordmark-lockup.png
 
 const REMEMBER_ME_KEY = "auth_remember_email";
 
