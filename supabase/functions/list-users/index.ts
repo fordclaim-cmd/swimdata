@@ -1,4 +1,4 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -9,54 +9,46 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
 
   try {
-    const supabaseAdmin = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
-    );
-
     // Verify caller is admin
     const authHeader = req.headers.get("Authorization");
     if (!authHeader?.startsWith("Bearer ")) throw new Error("No authorization header");
 
-    const token = authHeader.replace("Bearer ", "").trim();
-
-    // Validate the JWT using a user-scoped client (works with signing-keys).
-    const userClient = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_ANON_KEY")!,
-      { global: { headers: { Authorization: `Bearer ${token}` } } }
-    );
-    const { data: claimsData, error: claimsError } = await userClient.auth.getClaims(token);
-    if (claimsError || !claimsData?.claims?.sub) {
-      console.error("getClaims failed", claimsError);
-      throw new Error("Unauthorized");
-    }
-    const user = { id: claimsData.claims.sub as string };
-
+    // Validate the JWT and resolve the caller's tenant. The returned client is
+    // still SERVICE ROLE (RLS off), so every query below must carry the
+    // company_id filter itself.
     // Admins manage everything; managers get read-only access so they can send
     // password resets to themselves and technicians.
-    const { data: roleCheck } = await supabaseAdmin
-      .from("user_roles")
-      .select("role")
-      .eq("user_id", user.id)
-      .in("role", ["admin", "manager"]);
+    let caller;
+    try {
+      caller = await requireTenant(req, { roles: ["admin", "manager"] });
+    } catch (authError) {
+      // Keep the exact error strings the frontend already matches on.
+      if (authError instanceof TenantAuthError && (authError.status === 401 || authError.status === 403)) {
+        throw new Error(authError.status === 403 ? "Admin access required" : "Unauthorized");
+      }
+      throw authError;
+    }
+    const supabaseAdmin = caller.supabase;
 
-    if (!roleCheck || roleCheck.length === 0) throw new Error("Admin access required");
-
-    // Get all users with profiles and roles
+    // Get all users with profiles and roles — the caller's tenant only.
     const { data: profiles } = await supabaseAdmin
       .from("profiles")
       .select("user_id, full_name, agent_type, phone, avatar_url, created_at, username")
+      .eq("company_id", caller.companyId)
       .order("full_name");
 
     const { data: roles } = await supabaseAdmin
       .from("user_roles")
-      .select("user_id, role");
+      .select("user_id, role")
+      .eq("company_id", caller.companyId);
 
-    // Get auth users for email & status
+    // Get auth users for email & status. auth.admin.listUsers is NOT
+    // tenant-aware — it returns every user on the platform — so restrict it to
+    // the ids that profiles just confirmed belong to this tenant.
+    const tenantUserIds = new Set((profiles || []).map(p => p.user_id));
     const { data: { users: authUsers } } = await supabaseAdmin.auth.admin.listUsers({ perPage: 1000 });
 
-    const userMap = new Map(authUsers?.map(u => [u.id, u]) || []);
+    const userMap = new Map(authUsers?.filter(u => tenantUserIds.has(u.id)).map(u => [u.id, u]) || []);
     const roleMap = new Map<string, string[]>();
     roles?.forEach(r => {
       const existing = roleMap.get(r.user_id) || [];

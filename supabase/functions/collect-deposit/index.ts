@@ -1,6 +1,6 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
-import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -12,29 +12,15 @@ serve(async (req) => {
     return new Response(null, { headers: corsHeaders });
   }
 
-  const supabaseClient = createClient(
-    Deno.env.get("SUPABASE_URL") ?? "",
-    Deno.env.get("SUPABASE_ANON_KEY") ?? ""
-  );
-
   try {
-    // Authenticate the requesting user (business owner/admin)
-    const authHeader = req.headers.get("Authorization")!;
-    const token = authHeader.replace("Bearer ", "");
-    const { data: userData, error: userError } = await supabaseClient.auth.getUser(token);
-    if (userError || !userData.user) throw new Error("Not authenticated");
-
-    const supabaseAdmin = createClient(
-      Deno.env.get("SUPABASE_URL") ?? "",
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
-    );
+    // Authenticate the requesting user (business owner/admin) and resolve the
+    // tenant they act for. The service-role client below bypasses RLS, so every
+    // query has to carry company_id explicitly.
+    const caller = await requireTenant(req);
+    const supabaseAdmin = caller.supabase;
 
     // Only admins/managers may originate a charge against a quote.
-    const { data: roles } = await supabaseAdmin
-      .from("user_roles")
-      .select("role")
-      .eq("user_id", userData.user.id);
-    const allowed = (roles || []).some((r: any) => r.role === "admin" || r.role === "manager");
+    const allowed = caller.legacyRole === "admin" || caller.legacyRole === "manager";
     if (!allowed) {
       return new Response(JSON.stringify({ error: "Not authorized to collect payments" }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -50,6 +36,7 @@ serve(async (req) => {
       .from("quotes")
       .select("id, amount_total, deposit_mode, deposit_type, deposit_value")
       .eq("id", quote_id)
+      .eq("company_id", caller.companyId)
       .maybeSingle();
     if (!quote) throw new Error("Quote not found");
 
@@ -75,7 +62,7 @@ serve(async (req) => {
     const { data: ccSettings } = await supabaseAdmin
       .from("company_settings")
       .select("cc_surcharge_pct")
-      .eq("id", 1)
+      .eq("company_id", caller.companyId)
       .maybeSingle();
     const CC_SURCHARGE_PCT = Number(ccSettings?.cc_surcharge_pct ?? 3) / 100;
     const surchargePctLabel = (CC_SURCHARGE_PCT * 100).toFixed(2).replace(/\.?0+$/, "");
@@ -157,6 +144,12 @@ serve(async (req) => {
     });
   } catch (error) {
     console.error("Error creating deposit checkout:", error);
+    if (error instanceof TenantAuthError) {
+      return new Response(JSON.stringify({ error: error.message }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        status: error.status,
+      });
+    }
     return new Response(JSON.stringify({ error: error.message }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
       status: 500,

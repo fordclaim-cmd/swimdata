@@ -53,3 +53,17 @@ project_id = "nehptsmfefgekpbjflqg"
   # the gateway or the booking-conversion trigger silently breaks.
   [functions.ga-book-appointment]
     verify_jwt = false
+
+  # --- Platform billing (pool company -> OnePolerApp), added 2026-08-23 ---
+  # Stripe carries no Supabase JWT; the signature check inside the function is
+  # the authentication. Must stay false or Stripe's deliveries 401 at the gateway.
+  [functions.stripe-platform-webhook]
+    verify_jwt = false
+
+  # Caller-authenticated: both resolve the tenant from the caller's JWT via
+  # _shared/tenant.ts and are owner-only.
+  [functions.create-subscription-checkout]
+    verify_jwt = true
+
+  [functions.billing-portal]
+    verify_jwt = true

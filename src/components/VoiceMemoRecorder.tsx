@@ -15,7 +15,7 @@ interface Props {
 }
 
 export function VoiceMemoRecorder({ locationId, requestId, visitId, jobId, onSaved, disabled }: Props) {
-  const { user } = useAuth();
+  const { user, companyId } = useAuth();
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
   const timerRef = useRef<number | null>(null);
@@ -58,6 +58,7 @@ export function VoiceMemoRecorder({ locationId, requestId, visitId, jobId, onSav
           requestId: requestId ?? null,
           visitId: visitId ?? null,
           jobId: jobId ?? null,
+          companyId,
         });
         toast.success("Voice memo saved");
         onSaved?.();

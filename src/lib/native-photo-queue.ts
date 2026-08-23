@@ -17,7 +17,9 @@ import { Filesystem, Directory, Encoding } from "@capacitor/filesystem";
 import { Preferences } from "@capacitor/preferences";
 import { Network } from "@capacitor/network";
 import { Uploader } from "@capgo/capacitor-uploader";
+import type { Session } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
+import { tenantPath } from "@/lib/storage-paths";
 import { canUploadNow, onUploadsResumable, startUploadConditionsWatch } from "@/lib/upload-conditions";
 import { compressImage } from "@/lib/image-compress";
 import { injectExif } from "@/lib/exif";
@@ -42,7 +44,14 @@ export interface NativeQueueItem {
   id: string;
   /** Path inside Directory.Data. */
   localPath: string;
-  /** Path inside the storage bucket: `${folder}/${id}.jpg`. */
+  /**
+   * Path inside the storage bucket: `${companyId}/${folder}/${id}.jpg`.
+   *
+   * Resolved once at enqueue time and persisted, because the background
+   * uploader replays it hours later — after a reload, a force-quit, or a
+   * relaunch — and the tenant prefix the storage fence checks must be the one
+   * that captured the photo, not whoever happens to be signed in at flush.
+   */
   storagePath: string;
   mimeType: string;
   mediaType: "photo" | "video";
@@ -242,11 +251,15 @@ async function enqueueBlob(
 
   const folder = opts.locationId ?? opts.uploadedBy;
   if (!folder) throw new Error("Sign in required to upload photos.");
+  // Same guard as a missing uploader: without the tenant there is no path the
+  // storage fence would accept, so refuse the capture instead of queueing bytes
+  // that could never ship.
+  if (!opts.companyId) throw new Error("Sign in required to upload photos.");
 
   const item: NativeQueueItem = {
     id,
     localPath,
-    storagePath: `${folder}/${id}.${ext}`,
+    storagePath: tenantPath(opts.companyId, BUCKET, folder, `${id}.${ext}`),
     mimeType: isVideo ? (file.type || "video/mp4") : "image/jpeg",
     mediaType: isVideo ? "video" : "photo",
     opts: { ...opts, geo },
@@ -359,6 +372,18 @@ export async function discardStagedCapture(id: string) {
 }
 
 /**
+ * The tenant stamped on the access token by `custom_access_token_hook` — the
+ * same claim `auth_company_id()` reads inside every RLS policy. Read from the
+ * live session (never a module global) because this rescue path runs at launch,
+ * outside React, where there is no `useAuth()` to ask.
+ */
+function companyIdFromSession(session: Session | null | undefined): string | null {
+  const meta = session?.user?.app_metadata as Record<string, unknown> | undefined;
+  const id = meta?.company_id;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
+/**
  * Anything still staged at launch means the app died between the shutter and
  * the assign dialog. Rather than lose the photo, queue it as unassigned — the
  * tech can tag it to a pool later from the Photos feed.
@@ -368,10 +393,14 @@ async function adoptOrphanStaged() {
   if (list.length === 0) return;
   const { data: sess } = await supabase.auth.getSession();
   const uid = sess.session?.user?.id ?? null;
-  if (!uid) return;
+  // The tenant comes off the same session that will authorize the upload — the
+  // value RLS reads. Missing means the token predates provisioning; the
+  // captures stay staged and a later launch adopts them.
+  const companyId = companyIdFromSession(sess.session);
+  if (!uid || !companyId) return;
   for (const staged of list) {
     try {
-      await finalizeStagedCapture(staged, { locationId: null, uploadedBy: uid, geo: null });
+      await finalizeStagedCapture(staged, { locationId: null, uploadedBy: uid, companyId, geo: null });
     } catch (err) {
       console.error("Failed to adopt staged photo:", err);
     }

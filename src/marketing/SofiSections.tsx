@@ -19,6 +19,10 @@ import {
   ArrowRight,
 } from "@phosphor-icons/react";
 import { Counter } from "./Counter";
+// content.ts is the vetted source for every operator claim on this page:
+// real licence numbers, a review count with a re-verify note, and the
+// standing rule "Never invent numbers". Read figures from here, never inline.
+import { FBP_PROOF, OPERATOR_STORIES } from "./content";
 
 /* ================================================================== */
 /* SoFi-inspired fintech bright-blue (#0066FF) + yellow (#FFD400) look */
@@ -288,92 +292,84 @@ export function SofiStatBand() {
   );
 }
 
-/* ----- 07 Testimonial cards ---------------------------------------- */
-
-const TESTIMONIALS = [
-  {
-    quote:
-      "We cut windshield time by a full day every week. The techs actually like it — that never happened with the last two apps we tried.",
-    name: "Marcus Delgado",
-    role: "Owner, Delgado Pool Service",
-    city: "West Palm Beach",
-    avatar: "https://i.pravatar.cc/60?img=12",
-  },
-  {
-    quote:
-      "Autopay changed everything. Deposits clear the second a quote is approved, and I stopped chasing invoices after the first month.",
-    name: "Tanya Rivera",
-    role: "Owner, Blue Wave Pools",
-    city: "Boca Raton",
-    avatar: "https://i.pravatar.cc/60?img=32",
-  },
-  {
-    quote:
-      "Homeowners get a photo report after every stop and they actually talk about it. Renewals went up with zero extra effort from me.",
-    name: "Cole Armstrong",
-    role: "Owner, Palm Coast Pool Care",
-    city: "Delray Beach",
-    avatar: "https://i.pravatar.cc/60?img=12",
-  },
-] as const;
+/* ----- 07 Operator proof -------------------------------------------
+ *
+ * This section previously carried three named customer testimonials — Marcus
+ * Delgado, Tanya Rivera, Cole Armstrong — each badged "Verified", with
+ * i.pravatar.cc placeholder faces (two of them the same image). OnePolerApp
+ * has no customers yet, so those endorsements were invented. Presenting
+ * fabricated reviews as verified is an FTC endorsement-guide problem
+ * (16 CFR Part 255), not a copy choice, so they are gone.
+ *
+ * What replaces them is true and checkable: the operator record of Florida's
+ * Best Pools, the sister company that runs its own route on this software.
+ * Every figure comes from content.ts, which carries the standing instruction
+ * "Never invent numbers" and a note to re-verify the review count before
+ * publishing. Swap this back to real customer quotes once there are real
+ * customers who have given written permission to be named.
+ * ------------------------------------------------------------------- */
 
 export function SofiTestimonials() {
   return (
     <section className="mx-auto max-w-6xl px-4 py-16 sm:py-24">
       <div className="text-center">
-        <p className="text-sm font-semibold uppercase tracking-widest text-sofi-navy">Pool owners who switched</p>
+        <p className="text-sm font-semibold uppercase tracking-widest text-sofi-navy">Built on a working route</p>
         <h2 className="mt-3 text-3xl sm:text-4xl font-extrabold tracking-tight text-sofi-navy">
-          Software that earns its keep in days
+          We bill on this software before you do
         </h2>
+        <p className="mx-auto mt-4 max-w-2xl text-sofi-slate">
+          OnePolerApp is built and run by {FBP_PROOF.hq}-based Florida&rsquo;s Best Pools. These are
+          our own numbers, not a customer roster we don&rsquo;t have yet.
+        </p>
       </div>
       <div className="mt-12 grid gap-6 md:grid-cols-3">
-        {TESTIMONIALS.map((t, i) => (
+        {OPERATOR_STORIES.map((s, i) => (
           <motion.figure
-            key={t.name}
+            key={s.label}
             initial={{ opacity: 0, y: 24 }}
             whileInView={{ opacity: 1, y: 0 }}
             viewport={{ once: true }}
             transition={{ duration: 0.5, ease: "easeOut", delay: i * 0.08 }}
             className="rounded-3xl border border-sofi-hairline bg-white p-8"
           >
-            <div className="flex gap-1">
-              {Array.from({ length: 5 }).map((_, idx) => (
-                <Star key={idx} size={14} weight="fill" color="#FFD400" />
-              ))}
-            </div>
-            <blockquote className="mt-4 text-lg leading-snug text-sofi-navy">
-              “{t.quote}”
-            </blockquote>
-            <figcaption className="mt-6 flex items-center gap-3">
-              <img src={t.avatar} alt="" className="h-12 w-12 rounded-full object-cover" loading="lazy" />
-              <div>
-                <p className="font-semibold text-sofi-navy">{t.name}</p>
-                <p className="text-xs text-sofi-slate">{t.role} · {t.city}</p>
-              </div>
-              <span className="ml-auto inline-flex items-center gap-1 text-[11px] font-medium text-sofi-blue">
-                <CheckCircle size={13} weight="fill" color="#16A34A" /> Verified
-              </span>
-            </figcaption>
+            <p className="text-4xl font-extrabold tracking-tight text-sofi-blue">{s.stat}</p>
+            <p className="mt-1 text-sm font-semibold uppercase tracking-wide text-sofi-slate">
+              {s.label}
+            </p>
+            <p className="mt-4 leading-snug text-sofi-navy">{s.body}</p>
           </motion.figure>
         ))}
       </div>
+      <p className="mt-8 text-center text-xs text-sofi-slate">
+        Figures are Florida&rsquo;s Best Pools&rsquo; own operating record · {FBP_PROOF.cpoLicense} ·{" "}
+        {FBP_PROOF.fppsLicense} · {FBP_PROOF.fspaMember}
+      </p>
     </section>
   );
 }
 
 /* ----- 09 Awards badges strip -------------------------------------- */
 
+/* Credentials of the operating company, sourced from content.ts.
+ * Corrected 2026-08-23: this strip claimed "4.9★ Google (340+ reviews)" and
+ * "CPO Certified · C-2016". Both contradicted content.ts, which records the
+ * verified figures as 222+ reviews at 5.0 and licence CPO C-105377. Three
+ * other places in this same file already used 222. Inflated review counts and
+ * a wrong licence number are exactly the claims a competitor screenshots. */
 const AWARDS = [
-  { icon: ShieldCheck, label: "BBB+ Accredited" },
-  { icon: Trophy, label: "FSPA Member #77999" },
-  { icon: Star, label: "4.9★ Google (340+ reviews)" },
-  { icon: Briefcase, label: "CPO Certified · C-2016" },
+  { icon: Trophy, label: FBP_PROOF.fspaMember },
+  { icon: Star, label: `${FBP_PROOF.googleReviews} Google reviews at ${FBP_PROOF.reviewRating}★` },
+  { icon: Briefcase, label: FBP_PROOF.cpoLicense },
+  { icon: ShieldCheck, label: FBP_PROOF.fppsLicense },
   { icon: Users, label: "4 founders on the routes today" },
 ] as const;
 
 export function SofiAwards() {
   return (
     <section className="mx-auto max-w-6xl px-4 py-12">
+      <p className="mb-8 text-center text-xs font-semibold uppercase tracking-widest text-sofi-slate">
+        Licences &amp; record of Florida&rsquo;s Best Pools, {FBP_PROOF.hq}
+      </p>
       <div className="grid gap-6 md:grid-cols-5">
         {AWARDS.map(({ icon: Icon, label }, i) => (
           <motion.div
@@ -395,25 +391,19 @@ export function SofiAwards() {
   );
 }
 
-/* ----- 09 Press strip ------------------------------------ */
-
-const PRESS = ["NBC Miami", "Sun Sentinel", "WPLG Local 10", "SoFlo Pool & Spa", "BBB Florida", "FL Realtor Magazine"] as const;
-
-export function SofiPressStrip() {
-  return (
-    <section className="bg-sofi-tint py-12">
-      <div className="mx-auto max-w-6xl px-4">
-        <p className="text-center text-xs font-semibold uppercase tracking-widest text-sofi-slate inline-flex items-center gap-2 justify-center">
-          <Sparkle size={12} weight="fill" color="#FFD400" /> As featured in
-        </p>
-        <div className="mt-6 flex flex-wrap items-center justify-center gap-x-12 gap-y-4">
-          {PRESS.map((name) => (
-            <span key={name} className="text-base font-semibold text-sofi-slate transition-colors hover:text-sofi-navy">
-              {name}
-            </span>
-          ))}
-        </div>
-      </div>
-    </section>
-  );
-}
+/* ----- 09 Press strip — REMOVED 2026-08-23 --------------------------
+ *
+ * This rendered an "As featured in" row of NBC Miami, Sun Sentinel, WPLG
+ * Local 10, SoFlo Pool & Spa, BBB Florida and FL Realtor Magazine under the
+ * OnePolerApp brand. Nothing on file substantiates press coverage of this
+ * product, and naming outlets that have not covered you misuses their marks
+ * as well as misleading the reader.
+ *
+ * If any of those placements are real and belong to Florida's Best Pools
+ * rather than OnePolerApp, bring it back explicitly attributed to the sister
+ * company, with a link to each piece. Until there is a link, there is no
+ * claim to make.
+ *
+ * SofiPressStrip is intentionally no longer exported; Landing.tsx no longer
+ * imports or renders it.
+ * ------------------------------------------------------------------- */

@@ -36,6 +36,11 @@ export interface PhotoOp {
   id: string;
   blob: Blob;
   contentType: string;
+  /**
+   * Frozen at enqueue time and replayed verbatim — including `companyId`, the
+   * tenant the object path is built from. A drain after a reload must not go
+   * looking for the tenant again: the photo belongs to whoever captured it.
+   */
   opts: UploadLocationPhotoOpts;
   createdAt: number;
   attempts: number;
@@ -187,6 +192,9 @@ export async function queuePhotoForLater(
   file: File | Blob,
   opts: UploadLocationPhotoOpts,
 ): Promise<void> {
+  // Never park a photo the storage fence would reject on every future drain —
+  // the caller's upload-failure path must own this instead.
+  if (!opts.companyId) throw new Error("Sign in required to upload photos.");
   // On device the queue is filesystem-backed and drained by the native
   // background uploader, so it keeps going with the app closed.
   if (await tryNativeEnqueue(file, opts)) return;
@@ -228,6 +236,11 @@ export async function uploadPhotoWithOutbox(
   opts: UploadLocationPhotoOpts,
   geoPromise?: Promise<{ lat: number; lng: number } | null>,
 ): Promise<QueuePhotoResult> {
+  // No tenant, no path the storage fence accepts — and queueing would only
+  // defer the same rejection. Report it as the rejection it is.
+  if (!opts.companyId) {
+    return { ok: false, queued: false, error: new Error("Sign in required to upload photos.") };
+  }
   const geo = opts.geo !== undefined ? opts.geo : (geoPromise ? await geoPromise : undefined);
   const contentHash = opts.contentHash ?? (await sha256Hex(file));
   const resolvedOpts: UploadLocationPhotoOpts = { ...opts, geo: geo ?? null, contentHash };

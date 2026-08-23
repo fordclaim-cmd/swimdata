@@ -91,7 +91,16 @@ vi.mock("@/lib/exif", () => ({ injectExif: async (b: Blob) => b }));
 
 vi.mock("@/integrations/supabase/client", () => ({
   supabase: {
-    auth: { getSession: async () => ({ data: { session: h.state.token ? { access_token: h.state.token, user: { id: "user-1" } } : null } }) },
+    auth: {
+      getSession: async () => ({
+        data: {
+          session: h.state.token
+            // app_metadata.company_id is the tenant claim the storage fence reads.
+            ? { access_token: h.state.token, user: { id: "user-1", app_metadata: { company_id: "co-1" } } }
+            : null,
+        },
+      }),
+    },
     from: () => ({
       upsert: async (row: any) => {
         h.state.upserts.push(row);
@@ -116,7 +125,7 @@ function photo(name = "a.jpg") {
   return new File([new Uint8Array([1, 2, 3])], name, { type: "image/jpeg", lastModified: 1_700_000_000_000 });
 }
 
-const OPTS = { locationId: "loc-1", uploadedBy: "user-1", geo: { lat: 26.3, lng: -80.1 } } as any;
+const OPTS = { locationId: "loc-1", uploadedBy: "user-1", companyId: "co-1", geo: { lat: 26.3, lng: -80.1 } } as any;
 
 async function tick(n = 4) {
   for (let i = 0; i < n; i++) await new Promise((r) => setTimeout(r, 0));
@@ -175,7 +184,32 @@ describe("enqueue", () => {
 
     const list = await q.listNativeQueue();
     expect(list.map((i) => i.id)).toEqual([item.id]);
-    expect(list[0].storagePath).toBe(`loc-1/${item.id}.jpg`);
+    // Tenant first: storage RLS rejects anything not under the company folder.
+    expect(list[0].storagePath).toBe(`co-1/loc-1/${item.id}.jpg`);
+  });
+
+  it("freezes the tenant onto the queued item so a later replay stays fenced", async () => {
+    const q = await loadQueue();
+    const item = await enqueueQuiet(q);
+
+    // Reload the module — the drain that ships this photo may happen in a
+    // different session entirely, with no auth state in memory.
+    const relaunch = await loadQueue();
+    const [queued] = await relaunch.listNativeQueue();
+    expect(queued.storagePath.startsWith("co-1/")).toBe(true);
+    expect(queued.opts.companyId).toBe("co-1");
+
+    h.state.conditions = { allowed: true, online: true, reason: null };
+    await relaunch.flushNativeQueue();
+    expect(h.state.uploads[0].serverUrl).toContain(`location-photos/co-1/loc-1/${item.id}.jpg`);
+  });
+
+  it("refuses a capture with no tenant rather than queueing bytes that can never ship", async () => {
+    const q = await loadQueue();
+    await expect(
+      q.enqueueNativePhoto(photo(), { locationId: "loc-1", uploadedBy: "user-1" } as any),
+    ).rejects.toThrow(/sign in/i);
+    expect(await q.countNativeQueue()).toBe(0);
   });
 
   it("carries geo + captured time onto the queued item", async () => {
@@ -498,7 +532,7 @@ describe("staging", () => {
     expect(list).toHaveLength(1);
     expect(list[0].id).toBe(staged.id);
     expect(list[0].opts.locationId).toBeNull();
-    expect(list[0].storagePath).toBe(`user-1/${staged.id}.jpg`);
+    expect(list[0].storagePath).toBe(`co-1/user-1/${staged.id}.jpg`);
   });
 });
 

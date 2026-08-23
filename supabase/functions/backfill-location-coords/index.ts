@@ -1,4 +1,4 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { requireTenant, TenantAuthError, type TenantCaller } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -34,46 +34,23 @@ async function geocode(address: string, key: string): Promise<{ lat: number; lng
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
-  const authHeader = req.headers.get("Authorization");
-  if (!authHeader?.startsWith("Bearer ")) {
-    return new Response(JSON.stringify({ error: "Unauthorized" }), {
-      status: 401,
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+  // Admin or manager only. requireTenant validates the bearer token and resolves
+  // the caller's tenant from public.profiles; every query below is filtered by it.
+  let caller: TenantCaller;
+  try {
+    caller = await requireTenant(req, { roles: ["admin", "manager"] });
+  } catch (err) {
+    if (err instanceof TenantAuthError) {
+      return new Response(JSON.stringify({ error: err.message }), {
+        status: err.status,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+    throw err;
   }
 
-  const userClient = createClient(
-    Deno.env.get("SUPABASE_URL")!,
-    Deno.env.get("SUPABASE_ANON_KEY")!,
-    { global: { headers: { Authorization: authHeader } } },
-  );
-  const token = authHeader.replace("Bearer ", "");
-  const { data: claims, error: claimsErr } = await userClient.auth.getClaims(token);
-  if (claimsErr || !claims?.claims) {
-    return new Response(JSON.stringify({ error: "Unauthorized" }), {
-      status: 401,
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
-  }
-  const userId = claims.claims.sub as string;
-
-  const admin = createClient(
-    Deno.env.get("SUPABASE_URL")!,
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-  );
-
-  // Admin or manager only
-  const { data: roles } = await admin
-    .from("user_roles")
-    .select("role")
-    .eq("user_id", userId);
-  const allowed = (roles || []).some((r: any) => r.role === "admin" || r.role === "manager");
-  if (!allowed) {
-    return new Response(JSON.stringify({ error: "Forbidden" }), {
-      status: 403,
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
-  }
+  // SERVICE ROLE client — RLS is off, so every statement carries company_id.
+  const admin = caller.supabase;
 
   // Prefer the unrestricted server key; fall back to the legacy (browser-restricted) key.
   const key = Deno.env.get("GOOGLE_API_KEY") || Deno.env.get("GOOGLE_MAPS_API_KEY");
@@ -91,12 +68,14 @@ Deno.serve(async (req) => {
   const { count: remainingBefore } = await admin
     .from("locations")
     .select("id", { count: "exact", head: true })
+    .eq("company_id", caller.companyId)
     .or("lat.is.null,lng.is.null")
     .eq("active", true);
 
   const { data: rows, error: selErr } = await admin
     .from("locations")
     .select("id, address, city, state, zip")
+    .eq("company_id", caller.companyId)
     .or("lat.is.null,lng.is.null")
     .eq("active", true)
     .not("address", "is", null)
@@ -123,7 +102,8 @@ Deno.serve(async (req) => {
       const { error: updErr } = await admin
         .from("locations")
         .update({ lat: geo.lat, lng: geo.lng })
-        .eq("id", l.id);
+        .eq("id", l.id)
+        .eq("company_id", caller.companyId);
       if (updErr) { failed++; errors.push({ id: l.id, error: updErr.message }); continue; }
       updated++;
     } catch (e: any) {
@@ -135,6 +115,7 @@ Deno.serve(async (req) => {
   const { count: remainingAfter } = await admin
     .from("locations")
     .select("id", { count: "exact", head: true })
+    .eq("company_id", caller.companyId)
     .or("lat.is.null,lng.is.null")
     .eq("active", true);
 

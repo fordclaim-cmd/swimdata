@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { Helmet } from "react-helmet-async";
 import { Check } from "lucide-react";
 import { MarketingLayout } from "./MarketingLayout";
-import { plans, TRIAL_DAYS } from "./plans";
+import { plans, priceLabel, priceLabelAnnual, ANNUAL_SAVING_PCT, TRIAL_DAYS } from "./plans";
 import { Button } from "@/components/ui/button";
 
 const CANONICAL = "https://www.onepolerapp.com/pricing";
@@ -26,7 +26,8 @@ export default function Pricing() {
         <div className="mx-auto max-w-5xl px-4 text-center">
           <h1 className="text-4xl font-extrabold tracking-tight">Simple pricing</h1>
           <p className="mt-4 text-lg text-slate-600">
-            Every plan starts with a {TRIAL_DAYS}-day free trial. No credit card required.
+            Free forever up to 10 pools. Paid plans start with a {TRIAL_DAYS}-day free trial —
+            no credit card required.
           </p>
 
           <div className="mt-8 inline-flex items-center gap-3 rounded-full border bg-slate-50 p-1 text-sm font-medium">
@@ -40,13 +41,14 @@ export default function Pricing() {
               className={`rounded-full px-4 py-1.5 ${annual ? "bg-white shadow" : "text-slate-500"}`}
               onClick={() => setAnnual(true)}
             >
-              Annual <span className="ml-1 rounded-full bg-green-100 px-2 py-0.5 text-xs text-green-700">save ~17%</span>
+              Annual <span className="ml-1 rounded-full bg-green-100 px-2 py-0.5 text-xs text-green-700">save ~{ANNUAL_SAVING_PCT}%</span>
             </button>
           </div>
 
-          <div className="mt-10 grid gap-8 md:grid-cols-2">
+          <div className="mt-10 grid gap-8 md:grid-cols-3">
             {plans.map((plan) => {
-              const price = annual ? plan.annualPrice : plan.price;
+              const price = annual ? priceLabelAnnual(plan) : priceLabel(plan);
+              const isFree = plan.price === 0;
               return (
                 <div
                   key={plan.id}
@@ -62,16 +64,19 @@ export default function Pricing() {
                   <h2 className="text-xl font-bold">{plan.name}</h2>
                   <p className="mt-1 text-sm text-slate-500">{plan.blurb}</p>
                   <p className="mt-6">
-                    <span className="text-4xl font-extrabold">${price}</span>
-                    <span className="text-slate-500">/mo</span>
-                    {annual && <span className="ml-2 text-sm text-slate-400">billed annually</span>}
+                    <span className="text-4xl font-extrabold">{price}</span>
+                    {!isFree && <span className="text-slate-500">/mo</span>}
+                    {annual && !isFree && (
+                      <span className="ml-2 text-sm text-slate-400">billed annually</span>
+                    )}
+                    {isFree && <span className="ml-2 text-sm text-slate-400">forever</span>}
                   </p>
                   <Button
                     className="mt-6 w-full h-11"
                     variant={plan.popular ? "default" : "outline"}
                     asChild
                   >
-                    <Link to="/signup">Start free trial</Link>
+                    <Link to="/signup">{isFree ? "Start free" : "Start free trial"}</Link>
                   </Button>
                   <ul className="mt-8 space-y-3">
                     {plan.features.map((f) => (

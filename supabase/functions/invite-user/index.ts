@@ -1,4 +1,4 @@
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -20,37 +20,11 @@ Deno.serve(async (req) => {
       });
     }
 
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
-
-    // Verify caller is admin using their JWT
-    const callerClient = createClient(supabaseUrl, anonKey, {
-      global: { headers: { Authorization: authHeader } },
-    });
-    const { data: { user: caller } } = await callerClient.auth.getUser();
-    if (!caller) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    // Check admin role
-    const adminClient = createClient(supabaseUrl, serviceRoleKey);
-    const { data: roleData } = await adminClient
-      .from("user_roles")
-      .select("role")
-      .eq("user_id", caller.id)
-      .eq("role", "admin")
-      .maybeSingle();
-
-    if (!roleData) {
-      return new Response(JSON.stringify({ error: "Admin access required" }), {
-        status: 403,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+    // Verify caller is admin using their JWT, and resolve the company this
+    // request is allowed to touch. adminClient is a SERVICE ROLE client, so RLS
+    // — and with it the tenant_fence policy — does not apply to it.
+    const caller = await requireTenant(req, { roles: ["admin"] });
+    const adminClient = caller.supabase;
 
     const { email, role, agent_type, full_name } = await req.json();
 
@@ -105,19 +79,33 @@ Deno.serve(async (req) => {
             );
           }
 
-          {
+          // listUsers() above searched EVERY company on the platform, so the
+          // match may well be someone else's user. The block below nulls their
+          // FK references and then permanently deletes the auth account, so it
+          // may only run for a member of the caller's own company. If the
+          // account is not ours we fall through to the generic "already
+          // registered" error below rather than confirming anything about
+          // another tenant.
+          const { data: existingProfile } = await adminClient
+            .from("profiles")
+            .select("id")
+            .eq("id", existingUser.id)
+            .eq("company_id", caller.companyId)
+            .maybeSingle();
+
+          if (existingProfile) {
             const userId = existingUser.id;
-            await adminClient.from("locations").update({ assigned_agent_id: null }).eq("assigned_agent_id", userId);
-            await adminClient.from("jobs").update({ assigned_agent_id: null }).eq("assigned_agent_id", userId);
-            await adminClient.from("jobs").update({ created_by: null }).eq("created_by", userId);
-            await adminClient.from("tasks").update({ assigned_to: null }).eq("assigned_to", userId);
-            await adminClient.from("tasks").update({ created_by: null }).eq("created_by", userId);
-            await adminClient.from("visits").update({ agent_id: null }).eq("agent_id", userId);
-            await adminClient.from("requests").update({ assigned_to: null }).eq("assigned_to", userId);
-            await adminClient.from("requests").update({ created_by: null }).eq("created_by", userId);
-            await adminClient.from("expenses").update({ entered_by: null }).eq("entered_by", userId);
-            await adminClient.from("invoices").update({ created_by: null }).eq("created_by", userId);
-            await adminClient.from("quotes").update({ created_by: null }).eq("created_by", userId);
+            await adminClient.from("locations").update({ assigned_agent_id: null }).eq("company_id", caller.companyId).eq("assigned_agent_id", userId);
+            await adminClient.from("jobs").update({ assigned_agent_id: null }).eq("company_id", caller.companyId).eq("assigned_agent_id", userId);
+            await adminClient.from("jobs").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
+            await adminClient.from("tasks").update({ assigned_to: null }).eq("company_id", caller.companyId).eq("assigned_to", userId);
+            await adminClient.from("tasks").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
+            await adminClient.from("visits").update({ agent_id: null }).eq("company_id", caller.companyId).eq("agent_id", userId);
+            await adminClient.from("requests").update({ assigned_to: null }).eq("company_id", caller.companyId).eq("assigned_to", userId);
+            await adminClient.from("requests").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
+            await adminClient.from("expenses").update({ entered_by: null }).eq("company_id", caller.companyId).eq("entered_by", userId);
+            await adminClient.from("invoices").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
+            await adminClient.from("quotes").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
 
             const { error: deleteErr } = await adminClient.auth.admin.deleteUser(userId);
             if (deleteErr) {
@@ -143,6 +131,12 @@ Deno.serve(async (req) => {
               );
             }
 
+            // newId was minted by the call above, so it is not caller-supplied
+            // and cannot address another tenant's row. It is deliberately NOT
+            // filtered by company_id: handle_new_user() puts every freshly
+            // created auth user in a brand-new company of its own, so a
+            // company_id filter here would silently match nothing. See the note
+            // on the same writes at the end of this function.
             const newId = reInvite.user.id;
             if (role && role !== "agent") {
               await adminClient.from("user_roles").delete().eq("user_id", newId);
@@ -178,6 +172,17 @@ Deno.serve(async (req) => {
 
     const newUserId = inviteData.user.id;
 
+    // NOTE ON TENANCY: newUserId was minted by inviteUserByEmail() in this
+    // request, so it is not caller-supplied and the writes below cannot reach
+    // another tenant's row. They are deliberately left unfiltered by
+    // company_id because handle_new_user() currently creates a NEW company for
+    // every auth user and makes them its owner — an invitee never lands in the
+    // inviting admin's company, so a company_id filter here would match
+    // nothing and silently drop the role/agent_type. Putting invitees in the
+    // inviter's company needs a database change (handle_new_user, plus
+    // guard_role_escalation which forbids moving a profile between companies)
+    // and is out of scope for this function.
+
     // Set the user role (the handle_new_user trigger creates 'agent' by default)
     if (role && role !== "agent") {
       await adminClient.from("user_roles").delete().eq("user_id", newUserId);
@@ -197,6 +202,13 @@ Deno.serve(async (req) => {
       { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   } catch (err) {
+    if (err instanceof TenantAuthError && (err.status === 401 || err.status === 403)) {
+      // Same strings and statuses this endpoint has always returned.
+      return new Response(
+        JSON.stringify({ error: err.status === 401 ? "Unauthorized" : "Admin access required" }),
+        { status: err.status, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
     return new Response(JSON.stringify({ error: err.message }), {
       status: 500,
       headers: { ...corsHeaders, "Content-Type": "application/json" },

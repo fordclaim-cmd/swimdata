@@ -4,6 +4,7 @@ import { logActivity } from "@/lib/activity-log";
 import { productPrice } from "@/hooks/use-products-services";
 import { supabase } from "@/integrations/supabase/client";
 import { compressImage } from "@/lib/image-compress";
+import { tenantPath } from "@/lib/storage-paths";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import QuoteSmsDialog from "@/components/QuoteSmsDialog";
 import QuoteEmailDialog from "@/components/QuoteEmailDialog";
@@ -65,7 +66,7 @@ interface EditLineItem {
 
 export default function QuoteDetail() {
   const { id } = useParams<{ id: string }>();
-  const { isAdmin, isManager, user } = useAuth();
+  const { isAdmin, isManager, user, companyId } = useAuth();
   const canAccess = isAdmin || isManager;
   const { toast } = useToast();
   const navigate = useNavigate();
@@ -252,6 +253,12 @@ export default function QuoteDetail() {
 
 
   const uploadImage = async (file: File, quoteId: string, idx: number): Promise<string | null> => {
+    // quote-images is tenant-fenced: without a company id the upload would be
+    // rejected by storage RLS, so fail loudly instead of writing a bare path.
+    if (!companyId) {
+      toast({ title: "Error", description: "Image not uploaded — your account is not linked to a company yet.", variant: "destructive" });
+      return null;
+    }
     let body: Blob = file;
     let ext = file.name.split(".").pop() || "jpg";
     if (file.type?.startsWith("image/")) {
@@ -260,7 +267,7 @@ export default function QuoteDetail() {
         ext = "jpg";
       } catch { body = file; }
     }
-    const path = `${quoteId}/${idx}-${Date.now()}.${ext}`;
+    const path = tenantPath(companyId, "quote-images", quoteId, `${idx}-${Date.now()}.${ext}`);
     const { error } = await supabase.storage.from("quote-images").upload(path, body, { contentType: body.type || file.type });
     if (error) return null;
     return `quote-images/${path}`;

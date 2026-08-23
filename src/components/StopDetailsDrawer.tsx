@@ -63,7 +63,7 @@ export default function StopDetailsDrawer({
   onSaved?: () => void;
 }) {
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, companyId } = useAuth();
   const techNames = useTechNames();
   const fileRef = useRef<HTMLInputElement>(null);
   const [notes, setNotes] = useState("");
@@ -102,6 +102,8 @@ export default function StopDetailsDrawer({
       if (!visit?.location_id) toast.error("This stop has no property linked — open the full detail to upload.");
       return;
     }
+    // Every object path starts with the tenant; storage rejects one without it.
+    if (!companyId) { toast.error("Your account isn't linked to a company yet."); return; }
     setUploading(true);
     const geoPromise = captureGeotag();
     let ok = 0, queued = 0, lastErr: string | null = null;
@@ -110,6 +112,7 @@ export default function StopDetailsDrawer({
         const r = await uploadPhotoWithOutbox(file, {
           locationId: visit.location_id,
           uploadedBy: user?.id || null,
+          companyId,
           category: "general",
           visitId: visit.id,
         }, geoPromise);

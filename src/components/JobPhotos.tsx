@@ -19,7 +19,7 @@ interface Props {
 }
 
 export function JobPhotos({ jobId, locationId, location }: Props) {
-  const { user } = useAuth();
+  const { user, companyId } = useAuth();
   const { toast } = useToast();
   const qc = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -66,6 +66,11 @@ export function JobPhotos({ jobId, locationId, location }: Props) {
 
   async function handleFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
+    // Every object path starts with the tenant; storage rejects one without it.
+    if (!companyId) {
+      toast({ title: "Upload failed", description: "Your account isn't linked to a company yet.", variant: "destructive" });
+      return;
+    }
     const list = Array.from(files);
     setUploading(list.length);
     const geoP = captureGeotag();
@@ -78,6 +83,7 @@ export function JobPhotos({ jobId, locationId, location }: Props) {
         const r = await uploadPhotoWithOutbox(f, {
           locationId,
           uploadedBy: user?.id ?? null,
+          companyId,
           jobId,
         }, geoP);
         if (r.duplicate) dupes++;

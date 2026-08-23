@@ -3,15 +3,29 @@ import { Link, useNavigate } from "react-router-dom";
 import { Helmet } from "react-helmet-async";
 import { Mail, MailCheck, Lock, Building, User, CheckCircle, Shield, Sparkles, ArrowLeft } from "lucide-react";
 import { MarketingLayout } from "./MarketingLayout";
-import { plans, TRIAL_DAYS, type Plan } from "./plans";
+import {
+  plans,
+  getPlan,
+  priceLabel,
+  priceLabelAnnual,
+  ANNUAL_SAVING_PCT,
+  TRIAL_DAYS,
+  type PlanId,
+} from "./plans";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { supabase } from "@/integrations/supabase/client";
 
 /* ------------------------------------------------------------------ */
-/* Self-serve signup — now live. The B1 provisioning trigger creates   */
-/* the company + owner profile + trial period on auth.users insert.    */
+/* Self-serve signup. The B1 provisioning trigger creates the company  */
+/* + owner profile + 14-day trial on auth.users insert.                */
+/*                                                                     */
+/* The Billing step hands off to Stripe Checkout via the               */
+/* create-subscription-checkout edge function. It used to invoke a     */
+/* function named "stripe-setup-intent" that was never written, throw  */
+/* away the response, and navigate on regardless — so nobody could     */
+/* actually buy anything. Free-tier signups skip billing entirely.     */
 /* ------------------------------------------------------------------ */
 
 const STEPS = ["Your plan", "Your details", "Billing", "Done"] as const;
@@ -24,7 +38,10 @@ export default function SignupStart() {
   const [error, setError] = useState<string | null>(null);
 
   // form state
-  const [planId, setPlanId] = useState<string>(plans.find((p) => p.id === "starter")?.id ?? "");
+  const [planId, setPlanId] = useState<PlanId>(
+    plans.find((p) => p.defaultChoice)?.id ?? "starter",
+  );
+  const [annual, setAnnual] = useState(false);
   const [companyName, setCompanyName] = useState("");
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
@@ -32,9 +49,9 @@ export default function SignupStart() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [agreed, setAgreed] = useState(false);
   const [done, setDone] = useState(false);
-  const [setupIntentReady, setSetupIntentReady] = useState(false);
 
-  const currentPlan = plans.find((p) => p.id === planId) ?? plans[0]!;
+  const currentPlan = getPlan(planId);
+  const isFree = currentPlan.price === 0;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -71,9 +88,13 @@ export default function SignupStart() {
       if (error) throw error;
 
       if (data.session) {
-        // Email confirmation disabled — straight into billing setup then the app.
+        // Email confirmation disabled — the account is live now.
+        // Free tier has nothing to pay for, so go straight into the app.
+        if (isFree) {
+          navigate("/home", { replace: true });
+          return;
+        }
         setStep("Billing");
-        setSetupIntentReady(true);
         return;
       }
       // Confirmation required — show the "check your email" screen.
@@ -85,27 +106,41 @@ export default function SignupStart() {
     }
   }
 
+  /**
+   * Hand off to Stripe Checkout. The trial is already running (the signup
+   * trigger set trial_ends_at), and create-subscription-checkout carries the
+   * remaining days across as the subscription's trial_end — so adding a card
+   * today never costs the customer days they were promised.
+   *
+   * The account only becomes `active` when stripe-platform-webhook receives
+   * checkout.session.completed. Returning from Stripe is not proof of payment.
+   */
   async function handleBillingSetup() {
-    // The B1 trigger already created the trial company with trial_ends_at = now() + 14d.
-    // Now collect card details for the paid plan the customer picked. We store the
-    // card via a Stripe setup intent scoped to the signed-in user's company.
     setBusy(true);
+    setError(null);
     try {
-      const { data: stripeData, error: stripeError } = await supabase.functions.invoke(
-        "stripe-setup-intent",
-        { body: { plan_id: planId } },
+      const { data, error: fnError } = await supabase.functions.invoke(
+        "create-subscription-checkout",
+        { body: { plan_id: planId, interval: annual ? "year" : "month" } },
       );
-      if (stripeError) throw stripeError;
+      if (fnError) throw fnError;
+      if (!data?.url) throw new Error("Stripe did not return a checkout URL.");
 
-      // Open Stripe.js checkout for card collection on the setup intent.
-      // (The edge fn returns a client_secret; real integration mounts Stripe Elements.)
-      void stripeData;
-      navigate("/app/home", { replace: true });
+      // Full-page navigation, not SPA routing — this leaves our origin.
+      window.location.assign(data.url as string);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Billing setup failed. Try again.");
-    } finally {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "We couldn't open checkout. Your trial is still active — you can add a card any time from Settings → Billing.",
+      );
       setBusy(false);
     }
+  }
+
+  /** Skip payment for now; the trial runs either way. */
+  function handleSkipBilling() {
+    navigate("/home", { replace: true });
   }
 
   const currentStepIdx = STEPS.indexOf(step);
@@ -157,9 +192,38 @@ export default function SignupStart() {
                 <>
                   <h1 className="text-center text-2xl font-bold">Choose your plan</h1>
                   <p className="text-center text-sm text-slate-500">
-                    {TRIAL_DAYS} days free on every plan · No credit card required
+                    {TRIAL_DAYS} days free on paid plans · No credit card required · Free plan is free forever
                   </p>
-                  <div className="mt-6 grid gap-4 sm:grid-cols-2">
+
+                  <div className="mt-5 flex justify-center">
+                    <div
+                      role="group"
+                      aria-label="Billing interval"
+                      className="inline-flex items-center gap-1 rounded-full border bg-slate-50 p-1 text-sm font-medium"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={!annual}
+                        className={`rounded-full px-4 py-1.5 ${!annual ? "bg-white shadow" : "text-slate-500"}`}
+                        onClick={() => setAnnual(false)}
+                      >
+                        Monthly
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={annual}
+                        className={`rounded-full px-4 py-1.5 ${annual ? "bg-white shadow" : "text-slate-500"}`}
+                        onClick={() => setAnnual(true)}
+                      >
+                        Annual
+                        <span className="ml-1 rounded-full bg-green-100 px-2 py-0.5 text-xs text-green-700">
+                          save {ANNUAL_SAVING_PCT}%
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="mt-6 grid gap-4 sm:grid-cols-3">
                     {plans.map((p) => (
                       <label
                         key={p.id}
@@ -176,15 +240,21 @@ export default function SignupStart() {
                           onChange={() => setPlanId(p.id)}
                           className="sr-only"
                         />
-                        <div className="flex items-center justify-between">
+                        <div className="flex items-baseline justify-between gap-2">
                           <h3 className="font-bold">{p.name}</h3>
-                          <span className="text-2xl font-bold text-sky-700">{p.price === 0 ? "Free" : `$${p.price}`}</span>
+                          <span className="text-2xl font-bold text-sky-700">
+                            {annual ? priceLabelAnnual(p) : priceLabel(p)}
+                            {p.price > 0 && <span className="text-sm font-medium text-slate-500">/mo</span>}
+                          </span>
                         </div>
+                        {annual && p.price > 0 && (
+                          <p className="text-xs text-slate-400">billed annually</p>
+                        )}
                         <p className="mt-1 text-sm text-slate-600 flex-1">{p.description}</p>
                         <ul className="mt-3 space-y-1.5 text-sm">
                           {p.features.map((f) => (
-                            <li key={f} className="flex items-center gap-2 text-slate-600">
-                              <CheckCircle className="h-3.5 w-3.5 text-emerald-500" />
+                            <li key={f} className="flex items-start gap-2 text-slate-600">
+                              <CheckCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
                               {f}
                             </li>
                           ))}
@@ -316,15 +386,30 @@ export default function SignupStart() {
                   </div>
                   <p className="text-center text-sm text-slate-600">
                     Your {TRIAL_DAYS}-day free trial of the {currentPlan.name} plan is active.
-                    Add a card to continue past the trial — you won't be charged today.
+                    Add a card now and you won't be charged until{" "}
+                    {new Date(Date.now() + TRIAL_DAYS * 86_400_000).toLocaleDateString(undefined, {
+                      month: "long",
+                      day: "numeric",
+                    })}
+                    .
                   </p>
 
-                  {setupIntentReady && (
-                    <div className="rounded-xl bg-slate-50 p-4 text-sm text-slate-700">
-                      <Sparkles className="mb-1 h-4 w-4 text-sky-600" />
-                      Stripe card setup form (Stripe Elements) would mount here in production.
+                  <div className="rounded-xl bg-slate-50 p-4">
+                    <div className="flex items-baseline justify-between">
+                      <span className="font-semibold">{currentPlan.name}</span>
+                      <span className="text-lg font-bold text-sky-700">
+                        {annual ? priceLabelAnnual(currentPlan) : priceLabel(currentPlan)}
+                        <span className="text-sm font-medium text-slate-500">/mo</span>
+                      </span>
                     </div>
-                  )}
+                    <p className="mt-1 text-xs text-slate-500">
+                      {annual ? "Billed annually" : "Billed monthly"} · {currentPlan.blurb} · Cancel any time
+                    </p>
+                    <p className="mt-3 flex items-center gap-1.5 text-xs text-slate-500">
+                      <Sparkles className="h-3.5 w-3.5 text-sky-600" />
+                      Payment is handled by Stripe. We never see your card details.
+                    </p>
+                  </div>
 
                   {error && (
                     <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
@@ -332,13 +417,14 @@ export default function SignupStart() {
                     </p>
                   )}
 
-                  <div className="flex gap-3 pt-2">
-                    <Link
-                      to="/app/home"
+                  <div className="flex flex-col-reverse gap-3 pt-2 sm:flex-row">
+                    <button
+                      type="button"
+                      onClick={handleSkipBilling}
                       className="flex-1 text-center text-sm font-medium text-sky-700 hover:underline"
                     >
                       Skip for now, go to dashboard
-                    </Link>
+                    </button>
                     <Button
                       type="button"
                       variant="default"
@@ -346,7 +432,7 @@ export default function SignupStart() {
                       onClick={handleBillingSetup}
                       disabled={busy}
                     >
-                      {busy ? "Setting up…" : "Add card & finish"}
+                      {busy ? "Opening Stripe…" : "Continue to payment"}
                     </Button>
                   </div>
                 </div>

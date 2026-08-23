@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
+import { tenantPath } from "@/lib/storage-paths";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
 import { toast } from "@/hooks/use-toast";
@@ -21,7 +22,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 
 export default function TaskCreate() {
   const navigate = useNavigate();
-  const { user } = useAuth();
+  const { user, companyId } = useAuth();
   const queryClient = useQueryClient();
   const isMobile = useIsMobile();
   const [searchParams] = useSearchParams();
@@ -101,6 +102,8 @@ export default function TaskCreate() {
 
       // Upload files
       if (pendingFiles.length > 0 && data) {
+        // Storage is tenant-fenced: every object path must start with the company id.
+        if (!companyId) throw new Error("Your account has no company assigned, so attachments could not be uploaded.");
         for (const file of pendingFiles) {
           let blob: Blob = file;
           let ext = file.name.split(".").pop();
@@ -117,7 +120,7 @@ export default function TaskCreate() {
               ext = "jpg";
             } catch (e) { console.error("Image compress failed:", e); blob = file; }
           }
-          const path = `${(data as any).id}/${crypto.randomUUID()}.${ext}`;
+          const path = tenantPath(companyId, "task-attachments", (data as any).id, `${crypto.randomUUID()}.${ext}`);
           const { error: upErr } = await supabase.storage.from("task-attachments").upload(path, blob, { contentType: blob.type || file.type });
           if (!upErr) {
             await supabase.from("task_attachments").insert({

@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+import { assertRowInTenant, requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -23,20 +24,25 @@ serve(async (req) => {
     // Auth check
     const authHeader = req.headers.get("Authorization");
     if (!authHeader) throw new Error("Unauthorized");
-    const token = authHeader.replace("Bearer ", "");
-    const { data: userData, error: userError } = await supabase.auth.getUser(token);
-    if (userError || !userData.user) throw new Error("Unauthorized");
-    const userId = userData.user.id;
 
-    // Check admin or manager role
-    const { data: roles } = await supabase
-      .from("user_roles")
-      .select("role")
-      .eq("user_id", userId);
-    const userRoles = (roles || []).map((r: any) => r.role);
-    if (!userRoles.includes("admin") && !userRoles.includes("manager")) {
-      throw new Error("Forbidden: admin or manager role required");
+    // Validate the JWT, resolve the caller's tenant, and enforce the same
+    // admin-or-manager requirement as before. `supabase` above is SERVICE ROLE,
+    // so RLS (including the restrictive tenant_fence) does not apply to it —
+    // every statement below has to carry `company_id` itself.
+    let caller;
+    try {
+      caller = await requireTenant(req, { roles: ["admin", "manager"] });
+    } catch (authError) {
+      // Keep the exact error strings/status mapping the frontend relies on.
+      if (authError instanceof TenantAuthError && (authError.status === 401 || authError.status === 403)) {
+        throw new Error(
+          authError.status === 403 ? "Forbidden: admin or manager role required" : "Unauthorized",
+        );
+      }
+      throw authError;
     }
+    const userId = caller.userId;
+    const companyId = caller.companyId;
 
     const body = await req.json();
     const { action } = body;
@@ -130,6 +136,12 @@ serve(async (req) => {
       if (accept_card) paymentMethodTypes.push("card");
       if (accept_ach) paymentMethodTypes.push("us_bank_account");
 
+      // A draft skips the customers lookup below, so check the caller-supplied
+      // customer_id against the tenant here instead.
+      if (draft_only) {
+        await assertRowInTenant(caller, "customers", customer_id);
+      }
+
       // Only touch Stripe when NOT saving as a draft. Drafts live in our DB
       // only — this lets us save invoices for customers without an email,
       // and Stripe is created lazily when the invoice is actually sent.
@@ -138,6 +150,7 @@ serve(async (req) => {
           .from("customers")
           .select("name, email")
           .eq("id", customer_id)
+          .eq("company_id", companyId)
           .single();
         if (!customer) throw new Error("Customer not found");
 
@@ -176,6 +189,7 @@ serve(async (req) => {
       const { data: invoice, error: insertError } = await supabase
         .from("invoices")
         .insert({
+          company_id: companyId,
           customer_id,
           location_id: location_id || null,
           job_id: job_id || null,
@@ -200,6 +214,7 @@ serve(async (req) => {
 
       // Save line items
       const lineItemRows = line_items.map((li: any) => ({
+        company_id: companyId,
         invoice_id: invoice.id,
         description: li.description,
         quantity: li.quantity,
@@ -220,6 +235,7 @@ serve(async (req) => {
         .from("invoices")
         .select("stripe_invoice_id")
         .eq("id", invoice_id)
+        .eq("company_id", companyId)
         .single();
       if (!inv) throw new Error("Invoice not found");
 
@@ -228,7 +244,8 @@ serve(async (req) => {
         await supabase
           .from("invoices")
           .update({ status: "sent", issued_at: new Date().toISOString() })
-          .eq("id", invoice_id);
+          .eq("id", invoice_id)
+          .eq("company_id", companyId);
         return new Response(JSON.stringify({ success: true }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
@@ -277,7 +294,8 @@ serve(async (req) => {
             ? new Date((stripeInv as any).status_transitions.paid_at * 1000).toISOString()
             : null,
         })
-        .eq("id", invoice_id);
+        .eq("id", invoice_id)
+        .eq("company_id", companyId);
 
       return new Response(JSON.stringify({ success: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -295,6 +313,7 @@ serve(async (req) => {
         .from("invoices")
         .select("id, stripe_invoice_id, customer_id, invoice_number, amount_due, amount_paid, due_date")
         .eq("id", invoice_id)
+        .eq("company_id", companyId)
         .single();
       if (!inv) throw new Error("Invoice not found");
 
@@ -328,12 +347,14 @@ serve(async (req) => {
         .from("customers")
         .select("name, email, business_name")
         .eq("id", inv.customer_id)
+        .eq("company_id", companyId)
         .single();
       if (!customer?.email) throw new Error("Customer has no email");
 
       const { data: company } = await supabase
         .from("company_settings")
         .select("company_name, email")
+        .eq("company_id", companyId)
         .limit(1)
         .maybeSingle();
 
@@ -343,6 +364,7 @@ serve(async (req) => {
         .from("client_portal_tokens")
         .select("token, revoked, expires_at")
         .eq("customer_id", inv.customer_id)
+        .eq("company_id", companyId)
         .maybeSingle();
       const stillValid = existing && !existing.revoked &&
         (!existing.expires_at || new Date(existing.expires_at).getTime() > Date.now());
@@ -356,9 +378,11 @@ serve(async (req) => {
           await supabase
             .from("client_portal_tokens")
             .update({ token, revoked: false, expires_at: new Date(Date.now() + 365 * 86400000).toISOString() })
-            .eq("customer_id", inv.customer_id);
+            .eq("customer_id", inv.customer_id)
+            .eq("company_id", companyId);
         } else {
           await supabase.from("client_portal_tokens").insert({
+            company_id: companyId,
             customer_id: inv.customer_id,
             token,
           });
@@ -380,7 +404,8 @@ serve(async (req) => {
       await supabase
         .from("invoices")
         .update({ status: "sent", issued_at: new Date().toISOString() })
-        .eq("id", invoice_id);
+        .eq("id", invoice_id)
+        .eq("company_id", companyId);
 
       // Send via internal transactional pipeline. Use the publishable/anon JWT for
       // the Edge gateway; the email function uses its own service key for DB work.
@@ -442,6 +467,7 @@ serve(async (req) => {
         .from("invoices")
         .select("stripe_invoice_id, status")
         .eq("id", invoice_id)
+        .eq("company_id", companyId)
         .single();
       if (!inv) throw new Error("Invoice not found");
 
@@ -462,7 +488,7 @@ serve(async (req) => {
         updateData.paid_at = new Date((stripeInv as any).status_transitions?.paid_at * 1000 || Date.now()).toISOString();
       }
 
-      await supabase.from("invoices").update(updateData).eq("id", invoice_id);
+      await supabase.from("invoices").update(updateData).eq("id", invoice_id).eq("company_id", companyId);
 
       return new Response(JSON.stringify({ status: stripeInv.status }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -476,6 +502,7 @@ serve(async (req) => {
         .from("invoices")
         .select("stripe_invoice_id")
         .eq("id", invoice_id)
+        .eq("company_id", companyId)
         .single();
       if (!inv) throw new Error("Invoice not found");
 
@@ -484,7 +511,8 @@ serve(async (req) => {
         await supabase
           .from("invoices")
           .update({ status: "void" })
-          .eq("id", invoice_id);
+          .eq("id", invoice_id)
+          .eq("company_id", companyId);
         return new Response(JSON.stringify({ success: true }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
@@ -512,7 +540,8 @@ serve(async (req) => {
       await supabase
         .from("invoices")
         .update({ status: "void" })
-        .eq("id", invoice_id);
+        .eq("id", invoice_id)
+        .eq("company_id", companyId);
 
       return new Response(JSON.stringify({ success: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -527,6 +556,7 @@ serve(async (req) => {
         .from("invoices")
         .select("stripe_invoice_id, status")
         .eq("id", invoice_id)
+        .eq("company_id", companyId)
         .single();
       if (!inv) throw new Error("Invoice not found");
 
@@ -554,9 +584,9 @@ serve(async (req) => {
         }
       }
 
-      await supabase.from("invoice_line_items").delete().eq("invoice_id", invoice_id);
-      await supabase.from("invoice_locations").delete().eq("invoice_id", invoice_id);
-      const { error: delErr } = await supabase.from("invoices").delete().eq("id", invoice_id);
+      await supabase.from("invoice_line_items").delete().eq("invoice_id", invoice_id).eq("company_id", companyId);
+      await supabase.from("invoice_locations").delete().eq("invoice_id", invoice_id).eq("company_id", companyId);
+      const { error: delErr } = await supabase.from("invoices").delete().eq("id", invoice_id).eq("company_id", companyId);
       if (delErr) throw delErr;
 
       return new Response(JSON.stringify({ success: true }), {
@@ -586,6 +616,7 @@ serve(async (req) => {
         .from("invoices")
         .select("stripe_invoice_id, status, accept_card, accept_ach")
         .eq("id", invoice_id)
+        .eq("company_id", companyId)
         .single();
 
       // Update invoice record
@@ -601,7 +632,7 @@ serve(async (req) => {
       if (accept_ach !== undefined) updateData.accept_ach = !!accept_ach;
 
       if (Object.keys(updateData).length > 0) {
-        await supabase.from("invoices").update(updateData).eq("id", invoice_id);
+        await supabase.from("invoices").update(updateData).eq("id", invoice_id).eq("company_id", companyId);
       }
 
       // Replace line items if provided
@@ -617,12 +648,13 @@ serve(async (req) => {
           }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
         }
         // Delete old line items
-        await supabase.from("invoice_line_items").delete().eq("invoice_id", invoice_id);
+        await supabase.from("invoice_line_items").delete().eq("invoice_id", invoice_id).eq("company_id", companyId);
 
         const totalAmount = line_items.reduce((sum: number, li: any) => sum + (li.quantity * li.unit_amount), 0);
 
         // Insert new line items
         const lineItemRows = line_items.map((li: any) => ({
+          company_id: companyId,
           invoice_id,
           description: li.description,
           quantity: li.quantity,
@@ -632,7 +664,7 @@ serve(async (req) => {
         await supabase.from("invoice_line_items").insert(lineItemRows);
 
         // Update total
-        await supabase.from("invoices").update({ amount_due: totalAmount }).eq("id", invoice_id);
+        await supabase.from("invoices").update({ amount_due: totalAmount }).eq("id", invoice_id).eq("company_id", companyId);
 
         // Sync line items to Stripe if invoice is still a draft
         if (existingInv?.stripe_invoice_id && existingInv.status === "draft") {
@@ -698,6 +730,14 @@ serve(async (req) => {
     }
 
     // ── LIST PAYOUTS ──
+    // NOT TENANT-SCOPED, and cannot be from here: STRIPE_SECRET_KEY is the
+    // shared PLATFORM account, so payouts and `balance` are platform-level
+    // aggregates across every tenant, with no company_id to filter on. The
+    // schema already anticipates the fix — companies.stripe_connect_account_id
+    // — but routing these calls through a connected account is a product
+    // change, not a tenant-scoping edit. Same for get_payout_detail,
+    // list_charges, get_charge_detail and refund_charge below: their DB reads
+    // are now company-scoped, the Stripe reads are still account-wide.
     if (action === "list_payouts") {
       const { limit = 25, starting_after, created_gte, created_lte } = body;
       const params: any = { limit };
@@ -862,6 +902,7 @@ serve(async (req) => {
         .from("customers")
         .select("name, email")
         .eq("id", customer_id)
+        .eq("company_id", companyId)
         .single();
       if (!customer) throw new Error("Customer not found");
 
@@ -901,6 +942,8 @@ serve(async (req) => {
       if (!customer_id || !stripe_customer_id || !setup_intent_id) {
         throw new Error("customer_id, stripe_customer_id, and setup_intent_id required");
       }
+      // customer_id is caller-supplied and drives the writes below.
+      await assertRowInTenant(caller, "customers", customer_id);
 
       const setupIntent = await stripe.setupIntents.retrieve(setup_intent_id);
       if (setupIntent.status !== "succeeded") {
@@ -924,7 +967,8 @@ serve(async (req) => {
         await supabase
           .from("customer_payment_methods")
           .update({ is_default: false, autopay_enabled: false })
-          .eq("customer_id", customer_id);
+          .eq("customer_id", customer_id)
+          .eq("company_id", companyId);
       }
 
       // Save to our DB
@@ -935,6 +979,7 @@ serve(async (req) => {
       const { data: saved, error: saveErr } = await supabase
         .from("customer_payment_methods")
         .insert({
+          company_id: companyId,
           customer_id,
           stripe_customer_id,
           stripe_payment_method_id: pmId,
@@ -964,6 +1009,7 @@ serve(async (req) => {
         .from("customer_payment_methods")
         .select("*")
         .eq("customer_id", customer_id)
+        .eq("company_id", companyId)
         .order("created_at", { ascending: false });
       if (listErr) throw listErr;
 
@@ -981,6 +1027,7 @@ serve(async (req) => {
         .from("customer_payment_methods")
         .select("*")
         .eq("id", payment_method_id)
+        .eq("company_id", companyId)
         .single();
       if (!pm) throw new Error("Payment method not found");
 
@@ -989,13 +1036,15 @@ serve(async (req) => {
         await supabase
           .from("customer_payment_methods")
           .update({ autopay_enabled: false })
-          .eq("customer_id", pm.customer_id);
+          .eq("customer_id", pm.customer_id)
+          .eq("company_id", companyId);
       }
 
       await supabase
         .from("customer_payment_methods")
         .update({ autopay_enabled: enabled, is_default: enabled ? true : pm.is_default })
-        .eq("id", payment_method_id);
+        .eq("id", payment_method_id)
+        .eq("company_id", companyId);
 
       return new Response(JSON.stringify({ success: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -1011,6 +1060,7 @@ serve(async (req) => {
         .from("customer_payment_methods")
         .select("stripe_payment_method_id")
         .eq("id", payment_method_id)
+        .eq("company_id", companyId)
         .single();
 
       if (pm?.stripe_payment_method_id) {
@@ -1019,7 +1069,7 @@ serve(async (req) => {
         } catch (_) { /* may already be detached */ }
       }
 
-      await supabase.from("customer_payment_methods").delete().eq("id", payment_method_id);
+      await supabase.from("customer_payment_methods").delete().eq("id", payment_method_id).eq("company_id", companyId);
 
       return new Response(JSON.stringify({ success: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -1035,6 +1085,7 @@ serve(async (req) => {
         .from("invoices")
         .select("*, customers(name, email)")
         .eq("id", invoice_id)
+        .eq("company_id", companyId)
         .single();
       if (!inv) throw new Error("Invoice not found");
       if (inv.status === "paid") throw new Error("Invoice already paid");
@@ -1044,6 +1095,7 @@ serve(async (req) => {
         .from("customer_payment_methods")
         .select("*")
         .eq("customer_id", inv.customer_id)
+        .eq("company_id", companyId)
         .eq("autopay_enabled", true)
         .limit(1);
 
@@ -1059,6 +1111,7 @@ serve(async (req) => {
       const { data: ccSettings } = await supabase
         .from("company_settings")
         .select("cc_surcharge_pct")
+        .eq("company_id", companyId)
         .eq("id", 1)
         .maybeSingle();
       const CC_SURCHARGE_PCT = Number(ccSettings?.cc_surcharge_pct ?? 3) / 100;
@@ -1094,6 +1147,7 @@ serve(async (req) => {
           const { error: feeLineErr } = await supabase
             .from("invoice_line_items")
             .insert({
+              company_id: companyId,
               invoice_id,
               description: `Credit Card Processing Fee (${surchargePctLabel}%)`,
               quantity: 1,
@@ -1109,7 +1163,8 @@ serve(async (req) => {
             amount_paid: inv.amount_due + surchargeCents,
             paid_at: new Date().toISOString(),
           })
-          .eq("id", invoice_id);
+          .eq("id", invoice_id)
+          .eq("company_id", companyId);
       }
 
       return new Response(JSON.stringify({
@@ -1131,6 +1186,7 @@ serve(async (req) => {
         .from("locations")
         .select("service_cost, name, address")
         .eq("id", location_id)
+        .eq("company_id", companyId)
         .single();
       if (!location) throw new Error("Location not found");
 
@@ -1145,13 +1201,14 @@ serve(async (req) => {
 
       // If a price_override was provided, update the location's service_cost (cents).
       if (overrideCents !== null && overrideCents !== location.service_cost) {
-        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id);
+        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id).eq("company_id", companyId);
       }
 
       const { data: customer } = await supabase
         .from("customers")
         .select("name, email")
         .eq("id", customer_id)
+        .eq("company_id", companyId)
         .single();
       if (!customer) throw new Error("Customer not found");
 
@@ -1171,6 +1228,7 @@ serve(async (req) => {
         .from("customer_payment_methods")
         .select("*")
         .eq("customer_id", customer_id)
+        .eq("company_id", companyId)
         .eq("autopay_enabled", true)
         .limit(1);
 
@@ -1205,6 +1263,7 @@ serve(async (req) => {
 
         // Save to our DB
         await supabase.from("customer_subscriptions").insert({
+          company_id: companyId,
           customer_id,
           location_id,
           stripe_subscription_id: subscription.id,
@@ -1246,6 +1305,7 @@ serve(async (req) => {
         .from("locations")
         .select("service_cost, name, address")
         .eq("id", location_id)
+        .eq("company_id", companyId)
         .single();
       if (!location) throw new Error("Location not found");
 
@@ -1260,13 +1320,14 @@ serve(async (req) => {
 
       // If a price_override was provided, update the location's service_cost (cents).
       if (overrideCents !== null && overrideCents !== location.service_cost) {
-        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id);
+        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id).eq("company_id", companyId);
       }
 
       const { data: customer } = await supabase
         .from("customers")
         .select("name, email")
         .eq("id", customer_id)
+        .eq("company_id", companyId)
         .single();
       if (!customer) throw new Error("Customer not found");
 
@@ -1331,6 +1392,7 @@ serve(async (req) => {
         .from("customers")
         .select("id, name, email")
         .eq("id", lead_id)
+        .eq("company_id", companyId)
         .single();
       if (leadErr || !lead) throw new Error("Lead not found");
 
@@ -1463,6 +1525,7 @@ serve(async (req) => {
         .from("customers")
         .select("email")
         .eq("id", customer_id)
+        .eq("company_id", companyId)
         .single();
       if (!customer?.email) throw new Error("Customer email not found");
 
@@ -1487,10 +1550,12 @@ serve(async (req) => {
         .from("customer_subscriptions")
         .select("id")
         .eq("stripe_subscription_id", sub.id)
+        .eq("company_id", companyId)
         .limit(1);
 
       if (!existing || existing.length === 0) {
         await supabase.from("customer_subscriptions").insert({
+          company_id: companyId,
           customer_id,
           location_id,
           stripe_subscription_id: sub.id,
@@ -1511,11 +1576,13 @@ serve(async (req) => {
           .from("customer_payment_methods")
           .select("id")
           .eq("stripe_payment_method_id", pmId)
+          .eq("company_id", companyId)
           .limit(1);
 
         if (!existingPm || existingPm.length === 0) {
           const pm = await stripe.paymentMethods.retrieve(pmId);
           await supabase.from("customer_payment_methods").insert({
+            company_id: companyId,
             customer_id,
             stripe_customer_id: stripeCustomerId,
             stripe_payment_method_id: pmId,
@@ -1540,6 +1607,7 @@ serve(async (req) => {
       const { data: subs, error: listErr } = await supabase
         .from("customer_subscriptions")
         .select("*, customers(name, email), locations(name, address, service_cost)")
+        .eq("company_id", companyId)
         .order("created_at", { ascending: false });
       if (listErr) throw listErr;
 
@@ -1557,6 +1625,7 @@ serve(async (req) => {
         .from("customer_subscriptions")
         .select("stripe_subscription_id")
         .eq("id", subscription_id)
+        .eq("company_id", companyId)
         .single();
       if (!sub) throw new Error("Subscription not found");
 
@@ -1566,7 +1635,7 @@ serve(async (req) => {
         current_period_start: new Date(stripeSub.current_period_start * 1000).toISOString(),
         current_period_end: new Date(stripeSub.current_period_end * 1000).toISOString(),
         canceled_at: stripeSub.canceled_at ? new Date(stripeSub.canceled_at * 1000).toISOString() : null,
-      }).eq("id", subscription_id);
+      }).eq("id", subscription_id).eq("company_id", companyId);
 
       return new Response(JSON.stringify({ status: stripeSub.status }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -1582,6 +1651,7 @@ serve(async (req) => {
         .from("customer_subscriptions")
         .select("stripe_subscription_id")
         .eq("id", subscription_id)
+        .eq("company_id", companyId)
         .single();
       if (!sub) throw new Error("Subscription not found");
 
@@ -1590,7 +1660,7 @@ serve(async (req) => {
       await supabase.from("customer_subscriptions").update({
         status: "canceled",
         canceled_at: new Date().toISOString(),
-      }).eq("id", subscription_id);
+      }).eq("id", subscription_id).eq("company_id", companyId);
 
       return new Response(JSON.stringify({ success: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -1602,6 +1672,7 @@ serve(async (req) => {
       const { data: methods, error: listErr } = await supabase
         .from("customer_payment_methods")
         .select("*, customers(name, email, phone)")
+        .eq("company_id", companyId)
         .eq("autopay_enabled", true)
         .order("created_at", { ascending: false });
       if (listErr) throw listErr;
@@ -1617,6 +1688,8 @@ serve(async (req) => {
       if (!customer_id || !stripe_customer_id) {
         throw new Error("customer_id and stripe_customer_id required");
       }
+      // customer_id is caller-supplied and is echoed into the Stripe session.
+      await assertRowInTenant(caller, "customers", customer_id);
 
       const origin = req.headers.get("origin") || "https://swimdata-crm.vercel.app";
       const paymentMethodTypes = payment_type === "us_bank_account"
@@ -1643,6 +1716,8 @@ serve(async (req) => {
       if (!customer_id || !stripe_customer_id) {
         throw new Error("customer_id and stripe_customer_id required");
       }
+      // customer_id is caller-supplied and drives the writes below.
+      await assertRowInTenant(caller, "customers", customer_id);
 
       // Get the latest payment method from the Stripe customer
       const paymentMethods = await stripe.paymentMethods.list({
@@ -1665,7 +1740,8 @@ serve(async (req) => {
       await supabase
         .from("customer_payment_methods")
         .update({ is_default: false, autopay_enabled: false })
-        .eq("customer_id", customer_id);
+        .eq("customer_id", customer_id)
+        .eq("company_id", companyId);
 
       const paymentType = pm.type;
       const brand = pm.card?.brand || (pm as any).us_bank_account?.bank_name || null;
@@ -1674,6 +1750,7 @@ serve(async (req) => {
       const { data: saved, error: saveErr } = await supabase
         .from("customer_payment_methods")
         .insert({
+          company_id: companyId,
           customer_id,
           stripe_customer_id,
           stripe_payment_method_id: pm.id,
@@ -1718,6 +1795,7 @@ serve(async (req) => {
           .from("invoices")
           .select("invoice_number")
           .eq("stripe_invoice_id", invoice.id)
+          .eq("company_id", companyId)
           .maybeSingle();
         if (inv) invoiceNumber = String(inv.invoice_number);
       }
@@ -1738,6 +1816,7 @@ serve(async (req) => {
           .from("customers")
           .select("address, city, state, zip, phone")
           .eq("email", customer.email)
+          .eq("company_id", companyId)
           .maybeSingle();
         if (cust) {
           const addrParts = [cust.address, cust.city, cust.state, cust.zip].filter(Boolean);
@@ -1811,6 +1890,7 @@ serve(async (req) => {
             .from("invoices")
             .select("id, amount_paid, amount_due")
             .eq("stripe_invoice_id", invoiceId)
+            .eq("company_id", companyId)
             .maybeSingle();
           if (inv) {
             const refunded = refund.amount || 0;
@@ -1822,7 +1902,8 @@ serve(async (req) => {
                 amount_paid: newPaid,
                 status: fullyRefunded ? "refunded" : inv.amount_due && newPaid < inv.amount_due ? "partially_refunded" : "paid",
               })
-              .eq("id", inv.id);
+              .eq("id", inv.id)
+              .eq("company_id", companyId);
           }
         }
       } catch (e) {
@@ -1844,6 +1925,7 @@ serve(async (req) => {
         .from("invoices")
         .select("id, amount_paid, amount_due")
         .eq("id", invoice_id)
+        .eq("company_id", companyId)
         .single();
       if (invErr || !inv) throw new Error("Invoice not found");
 
@@ -1855,12 +1937,14 @@ serve(async (req) => {
           amount_paid: newPaid,
           status: fullyRefunded ? "refunded" : "partially_refunded",
         })
-        .eq("id", invoice_id);
+        .eq("id", invoice_id)
+        .eq("company_id", companyId);
       if (upErr) throw upErr;
 
       // Record a negative payment row if a payments table exists (best-effort).
       try {
         await supabase.from("invoice_payments").insert({
+          company_id: companyId,
           invoice_id,
           amount_cents: -amount_cents,
           note: note || "Manual refund",
@@ -1879,6 +1963,15 @@ serve(async (req) => {
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     console.error("[manage-invoices] Error:", msg);
+    if (error instanceof TenantAuthError) {
+      // Tenant boundary rejections carry their own status (404 for a row that
+      // is not in the caller's company — deliberately indistinguishable from
+      // "does not exist").
+      return new Response(JSON.stringify({ error: msg }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        status: error.status,
+      });
+    }
     return new Response(JSON.stringify({ error: msg }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
       status: error instanceof Error && error.message.includes("Forbidden") ? 403 : 500,

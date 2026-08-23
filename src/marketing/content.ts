@@ -98,12 +98,15 @@ export const FAQ_ITEMS = [
     a: "Those are good products built by software companies. OnePolerApp is built by a pool company that runs its entire operation on it every day. When our route hits a problem — a green pool, a failed pump, a billing dispute — the fix ships to everyone. You get software written by people who answer service calls too.",
   },
   {
+    // Prices live in plans.ts and must match it exactly. Until 2026-08-23 this
+    // answer said $49/$99 while the pricing cards said $79/$149 and the hero
+    // said "from $39" — four different numbers across the same site.
     q: "How much does OnePolerApp cost?",
-    a: "Starter is $49/month (up to 50 customers) and Growth is $99/month flat — unlimited customers and users, every feature included. Both start with a 14-day free trial, no credit card required. Annual billing saves about 17%.",
+    a: "Free for up to 10 pools, forever — 1 login, routes, scheduling, photos and customer reports included. Starter is $39/month for up to 50 pools with unlimited technician logins. Growth is $79/month for unlimited pools. Paid plans start with a 14-day free trial and no credit card. Annual billing saves about 17%.",
   },
   {
     q: "Do I need a credit card to start?",
-    a: "No. The 14-day trial is fully functional with no card required, and you can export your data at any time.",
+    a: "No. The Free plan never asks for one, and the 14-day trial of a paid plan is fully functional without a card. You can export your data at any time.",
   },
   {
     q: "Can I move my customer list over from spreadsheets or another app?",
@@ -123,6 +126,6 @@ export const FAQ_ITEMS = [
   },
   {
     q: "What happens when my trial ends?",
-    a: "You pick a plan or you walk away. We don't auto-charge a card you never gave us, and your data export is always available.",
+    a: "If you added a card, your plan simply starts. If you didn't, nothing is charged — you drop to the Free plan and keep working, up to 10 pools. We don't auto-charge a card you never gave us, and your data export is always available.",
   },
 ] as const;

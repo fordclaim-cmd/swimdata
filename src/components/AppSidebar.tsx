@@ -19,7 +19,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useSignedUrl } from "@/hooks/useSignedUrl";
 import { CREATE_ACTION_COLORS } from "@/lib/create-action-colors";
 
-type SidebarRole = "admin" | "manager" | "agent" | "partner" | "hr";
+type SidebarRole = "admin" | "manager" | "agent";
 
 interface NavItem {
   path: string;
@@ -44,7 +44,6 @@ const navItems: NavItem[] = [
   { path: "/create", label: "Create", icon: PlusCircle, isCreate: true, roles: ["admin", "manager"] },
 
   { path: "/home", label: "Home", icon: Home },
-  { path: "/training", label: "Training", icon: GraduationCap, roles: ["admin"] },
   { path: "/schedule", label: "Schedule", icon: Calendar, separator: true },
   {
     path: "/contacts",
@@ -87,18 +86,7 @@ const navItems: NavItem[] = [
     ],
   },
   { path: "/expenses", label: "Expenses", icon: WalletCards },
-  { path: "/profile", label: "Profile", icon: UserIcon, roles: ["agent", "partner"] },
-  {
-    path: "/admin/partners-hub",
-    label: "Partners",
-    icon: Users,
-    roles: ["admin", "manager"],
-    children: [
-      { path: "/admin/partners", label: "Partners", icon: Users, roles: ["admin"] },
-      { path: "/admin/partner-leads", label: "Partner Leads", icon: Inbox, roles: ["admin", "manager"] },
-    ],
-  },
-  { path: "/hr", label: "HR", icon: Briefcase, roles: ["admin", "hr"] },
+  { path: "/profile", label: "Profile", icon: UserIcon, roles: ["agent"] },
   { path: "/settings", label: "Settings", icon: Settings, roles: ["admin", "manager"] },
 ];
 

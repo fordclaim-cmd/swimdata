@@ -1,5 +1,5 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
-import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 import { z } from "npm:zod@3";
 
 const corsHeaders = {
@@ -62,19 +62,12 @@ serve(async (req) => {
   let lock: { supabase: any; tech_id: string; day_of_week: number } | null = null;
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader) throw new Error("Unauthorized");
-    const token = authHeader.replace("Bearer ", "");
-
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-      { auth: { persistSession: false } },
-    );
-
-    const { data: userData, error: userError } = await supabase.auth.getUser(token);
-    if (userError || !userData.user) throw new Error("Unauthorized");
-    const userId = userData.user.id;
+    // Resolve the caller's tenant. `supabase` below is the SERVICE ROLE client:
+    // RLS (including tenant_fence) does not apply to it, so every statement in
+    // this function has to carry company_id itself.
+    const caller = await requireTenant(req);
+    const supabase = caller.supabase;
+    const userId = caller.userId;
 
     const parsed = BodySchema.safeParse(await req.json().catch(() => ({})));
     if (!parsed.success) {
@@ -83,22 +76,31 @@ serve(async (req) => {
     const { tech_id, day_of_week, boundary_date, stops, default_stop_after } = parsed.data;
 
     // Authorization: admin or manager only
-    const { data: roles, error: rolesError } = await supabase
-      .from("user_roles")
-      .select("role")
-      .eq("user_id", userId)
-      .in("role", ["admin", "manager"]);
-    if (rolesError || !roles?.length) {
+    if (!caller.isAdmin) {
       return new Response(JSON.stringify({ error: "Not authorized" }), { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 
-    // Validate locations exist and are active
+    // tech_id and every stops[].agent_id arrive in the body. Without this check
+    // a manager of company A could name company B's technician and have the
+    // service-role client rewrite that technician's schedule.
+    const agentIds = [...new Set([tech_id, ...stops.map((s) => s.agent_id)])];
+    const { data: agents, error: agentError } = await supabase
+      .from("profiles")
+      .select("id")
+      .in("id", agentIds)
+      .eq("company_id", caller.companyId);
+    if (agentError || !agents || agents.length !== agentIds.length) {
+      return new Response(JSON.stringify({ error: "Not authorized" }), { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+
+    // Validate locations exist, are active, and belong to the caller's tenant
     if (stops.length > 0) {
       const locationIds = [...new Set(stops.map((s) => s.location_id))];
       const { data: locs, error: locError } = await supabase
         .from("locations")
         .select("id")
         .in("id", locationIds)
+        .eq("company_id", caller.companyId)
         .eq("active", true);
       if (locError || !locs || locs.length !== locationIds.length) {
         return new Response(JSON.stringify({ error: "One or more locations are invalid or inactive" }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
@@ -126,6 +128,7 @@ serve(async (req) => {
     const { data: existing, error: existingError } = await supabase
       .from("route_assignments")
       .select("id, location_id, agent_id, day_of_week, visit_frequency, route_order, end_date, anchor_date")
+      .eq("company_id", caller.companyId)
       .eq("agent_id", tech_id)
       .eq("day_of_week", day_of_week)
       .eq("active", true)
@@ -166,6 +169,7 @@ serve(async (req) => {
       const { error: closeError } = await supabase
         .from("route_assignments")
         .update({ end_date: boundary_date, updated_at: new Date().toISOString(), updated_by: userId })
+        .eq("company_id", caller.companyId)
         .in("id", toClose);
       if (closeError) throw closeError;
 
@@ -173,6 +177,7 @@ serve(async (req) => {
       const { error: deleteVisitsError } = await supabase
         .from("visits")
         .delete()
+        .eq("company_id", caller.companyId)
         .in("route_assignment_id", toClose)
         .gt("scheduled_date", boundary_date)
         .eq("status", "scheduled");
@@ -186,12 +191,14 @@ serve(async (req) => {
         const { error: raErr } = await supabase
           .from("route_assignments")
           .update({ route_order: r.route_order, updated_at: new Date().toISOString(), updated_by: userId })
+          .eq("company_id", caller.companyId)
           .eq("id", r.id);
         if (raErr) throw raErr;
 
         const { error: vErr } = await supabase
           .from("visits")
           .update({ route_order: r.route_order, updated_by: userId })
+          .eq("company_id", caller.companyId)
           .eq("route_assignment_id", r.id)
           .eq("status", "scheduled")
           .gt("scheduled_date", boundary_date);
@@ -215,6 +222,7 @@ serve(async (req) => {
       const { data: conflicting, error: conflictError } = await supabase
         .from("route_assignments")
         .select("id")
+        .eq("company_id", caller.companyId)
         .in("location_id", insertLocationIds)
         .eq("day_of_week", day_of_week)
         .eq("active", true)
@@ -227,12 +235,14 @@ serve(async (req) => {
         const { error: closeConflictError } = await supabase
           .from("route_assignments")
           .update({ end_date: boundary_date, updated_at: new Date().toISOString(), updated_by: userId })
+          .eq("company_id", caller.companyId)
           .in("id", conflictIds);
         if (closeConflictError) throw closeConflictError;
 
         const { error: delErr } = await supabase
           .from("visits")
           .delete()
+          .eq("company_id", caller.companyId)
           .in("route_assignment_id", conflictIds)
           .gt("scheduled_date", boundary_date)
           .eq("status", "scheduled");
@@ -252,6 +262,7 @@ serve(async (req) => {
       const { data: inserted, error: insertError } = await supabase
         .from("route_assignments")
         .insert({
+          company_id: caller.companyId,
           location_id: stop.location_id,
           agent_id: stop.agent_id,
           day_of_week: day_of_week,
@@ -274,6 +285,7 @@ serve(async (req) => {
       const iv = intervalDays(stop.visit_frequency);
       const capDate = stopEndDate ? new Date(stopEndDate + "T12:00:00").getTime() : null;
       const inserts = [] as Array<{
+        company_id: string;
         route_assignment_id: string;
         location_id: string;
         agent_id: string;
@@ -289,6 +301,7 @@ serve(async (req) => {
         const d = new Date(start.getTime() + w * iv * 86400000);
         if (capDate !== null && d.getTime() > capDate) break;
         inserts.push({
+          company_id: caller.companyId,
           route_assignment_id: newId,
           location_id: stop.location_id,
           agent_id: stop.agent_id,
@@ -314,6 +327,7 @@ serve(async (req) => {
         const { error: clearErr } = await supabase
           .from("visits")
           .delete()
+          .eq("company_id", caller.companyId)
           .eq("agent_id", stop.agent_id)
           .eq("location_id", stop.location_id)
           .eq("status", "scheduled")
@@ -339,7 +353,10 @@ serve(async (req) => {
     console.error("[apply-route-changes] error:", err);
     return new Response(
       JSON.stringify({ error: (err as Error)?.message || String(err) }),
-      { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 500 },
+      {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+        status: err instanceof TenantAuthError ? err.status : 500,
+      },
     );
   } finally {
     if (lock) {

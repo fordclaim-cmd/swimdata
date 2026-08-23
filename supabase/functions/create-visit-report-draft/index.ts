@@ -1,4 +1,4 @@
-import { createClient } from 'npm:@supabase/supabase-js@2'
+import { requireTenant, TenantAuthError, type TenantCaller } from '../_shared/tenant.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -25,29 +25,31 @@ Deno.serve(async (req) => {
   }
   if (req.method !== 'POST') return json({ error: 'Method not allowed' }, 405)
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL')!
-  const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
-  const anonKey = Deno.env.get('SUPABASE_ANON_KEY')!
-
-  const authHeader = req.headers.get('Authorization') || ''
-  const userClient = createClient(supabaseUrl, anonKey, {
-    global: { headers: { Authorization: authHeader } },
-  })
-  const { data: { user } } = await userClient.auth.getUser()
-  if (!user) return json({ error: 'Unauthorized' }, 401)
+  // Any authenticated member of a tenant may create a draft (unchanged), but the
+  // caller's company_id is now resolved from public.profiles and every statement
+  // below — reads and writes alike — is filtered by it.
+  let caller: TenantCaller
+  try {
+    caller = await requireTenant(req)
+  } catch (err) {
+    if (err instanceof TenantAuthError) return json({ error: err.message }, err.status)
+    throw err
+  }
 
   let body: any
   try { body = await req.json() } catch { return json({ error: 'Invalid JSON' }, 400) }
   const visitId: string | undefined = body?.visit_id
   if (!visitId) return json({ error: 'visit_id is required' }, 400)
 
-  const admin = createClient(supabaseUrl, serviceKey)
+  // SERVICE ROLE client — RLS is off, so every statement carries company_id.
+  const admin = caller.supabase
 
   // Check if draft already exists
   const { data: existing } = await admin
     .from('customer_report_sends')
     .select('id, is_draft, status')
     .eq('visit_id', visitId)
+    .eq('company_id', caller.companyId)
     .order('created_at', { ascending: false })
     .limit(1)
     .maybeSingle()
@@ -55,11 +57,13 @@ Deno.serve(async (req) => {
     return json({ ok: true, draft_id: existing.id, existed: true })
   }
 
-  // Load visit
+  // Load visit — scoped to the caller's tenant, so a foreign visit_id is
+  // indistinguishable from one that does not exist.
   const { data: visit } = await admin
     .from('visits')
     .select('id, location_id, agent_id')
     .eq('id', visitId)
+    .eq('company_id', caller.companyId)
     .maybeSingle()
   if (!visit) return json({ error: 'Visit not found' }, 404)
 
@@ -68,6 +72,7 @@ Deno.serve(async (req) => {
     .from('locations')
     .select('id, customer_id, send_visit_reports')
     .eq('id', visit.location_id)
+    .eq('company_id', caller.companyId)
     .maybeSingle()
   if (!location) return json({ error: 'Location not found' }, 404)
   if (!location.send_visit_reports) {
@@ -79,6 +84,7 @@ Deno.serve(async (req) => {
     .from('customers')
     .select('id, email')
     .eq('id', location.customer_id)
+    .eq('company_id', caller.companyId)
     .maybeSingle()
 
   const recipient = customer?.email?.trim() || ''
@@ -86,11 +92,12 @@ Deno.serve(async (req) => {
   const { data: inserted, error: insErr } = await admin
     .from('customer_report_sends')
     .insert({
+      company_id: caller.companyId,
       visit_id: visit.id,
       location_id: location.id,
       customer_id: customer?.id ?? null,
       recipient_email: recipient || 'unknown@pending.local',
-      sent_by: user.id,
+      sent_by: caller.userId,
       status: 'draft',
       is_draft: true,
     })
@@ -102,7 +109,8 @@ Deno.serve(async (req) => {
   // Best-effort activity log so admins see a notification
   try {
     await admin.from('activity_log').insert({
-      user_id: user.id,
+      company_id: caller.companyId,
+      user_id: caller.userId,
       action: 'draft_pending',
       entity_type: 'visit_report',
       entity_id: visit.id,
