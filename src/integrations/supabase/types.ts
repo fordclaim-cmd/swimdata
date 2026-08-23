@@ -1468,6 +1468,163 @@ export type Database = {
           },
         ]
       }
+      customer_reports: {
+        Row: {
+          ai_error: string | null
+          ai_key_points: Json
+          ai_status: string | null
+          ai_summary: string | null
+          company_id: string
+          created_at: string
+          created_by: string | null
+          customer_id: string
+          file_name: string | null
+          file_path: string | null
+          id: string
+          mime_type: string | null
+          notes: string | null
+          performed_by: string | null
+          property_id: string | null
+          report_date: string
+          report_type: string
+          source: string
+          title: string
+          updated_at: string
+          updated_by: string | null
+        }
+        Insert: {
+          ai_error?: string | null
+          ai_key_points?: Json
+          ai_status?: string | null
+          ai_summary?: string | null
+          company_id?: string
+          created_at?: string
+          created_by?: string | null
+          customer_id: string
+          file_name?: string | null
+          file_path?: string | null
+          id?: string
+          mime_type?: string | null
+          notes?: string | null
+          performed_by?: string | null
+          property_id?: string | null
+          report_date?: string
+          report_type?: string
+          source?: string
+          title: string
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Update: {
+          ai_error?: string | null
+          ai_key_points?: Json
+          ai_status?: string | null
+          ai_summary?: string | null
+          company_id?: string
+          created_at?: string
+          created_by?: string | null
+          customer_id?: string
+          file_name?: string | null
+          file_path?: string | null
+          id?: string
+          mime_type?: string | null
+          notes?: string | null
+          performed_by?: string | null
+          property_id?: string | null
+          report_date?: string
+          report_type?: string
+          source?: string
+          title?: string
+          updated_at?: string
+          updated_by?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "customer_reports_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "customer_reports_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+          {
+            foreignKeyName: "customer_reports_created_by_fkey"
+            columns: ["created_by"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "customer_reports_created_by_fkey"
+            columns: ["created_by"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "customer_reports_created_by_fkey"
+            columns: ["created_by"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["user_id"]
+          },
+          {
+            foreignKeyName: "customer_reports_customer_id_fkey"
+            columns: ["customer_id"]
+            isOneToOne: false
+            referencedRelation: "customers"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "customer_reports_property_id_fkey"
+            columns: ["property_id"]
+            isOneToOne: false
+            referencedRelation: "locations"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "customer_reports_property_id_fkey"
+            columns: ["property_id"]
+            isOneToOne: false
+            referencedRelation: "properties"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "customer_reports_property_id_fkey"
+            columns: ["property_id"]
+            isOneToOne: false
+            referencedRelation: "v_property_water"
+            referencedColumns: ["property_id"]
+          },
+          {
+            foreignKeyName: "customer_reports_updated_by_fkey"
+            columns: ["updated_by"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "customer_reports_updated_by_fkey"
+            columns: ["updated_by"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "customer_reports_updated_by_fkey"
+            columns: ["updated_by"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["user_id"]
+          },
+        ]
+      }
       customer_subscriptions: {
         Row: {
           amount: number
@@ -3777,7 +3934,7 @@ export type Database = {
       profiles: {
         Row: {
           active: boolean
-          agent_type: string | null
+          agent_type: string
           avatar_url: string | null
           company_id: string
           created_at: string
@@ -3794,7 +3951,7 @@ export type Database = {
         }
         Insert: {
           active?: boolean
-          agent_type?: string | null
+          agent_type?: string
           avatar_url?: string | null
           company_id?: string
           created_at?: string
@@ -3811,7 +3968,7 @@ export type Database = {
         }
         Update: {
           active?: boolean
-          agent_type?: string | null
+          agent_type?: string
           avatar_url?: string | null
           company_id?: string
           created_at?: string
@@ -7238,6 +7395,10 @@ export type Database = {
         Returns: boolean
       }
       has_role: { Args: { _role: string; _user_id: string }; Returns: boolean }
+      materialize_my_route_visits: {
+        Args: { _end: string; _start: string }
+        Returns: number
+      }
       materialize_route_visits: {
         Args: { days_ahead?: number }
         Returns: number
@@ -7269,6 +7430,10 @@ export type Database = {
       norm_phone: { Args: { _p: string }; Returns: string }
       plan_pool_limit: { Args: { p_plan: string }; Returns: number }
       plan_property_limit: { Args: { _plan: string }; Returns: number }
+      provision_tenant_defaults: {
+        Args: { _company_id: string }
+        Returns: undefined
+      }
       read_email_batch: {
         Args: { batch_size: number; queue_name: string; vt: number }
         Returns: {

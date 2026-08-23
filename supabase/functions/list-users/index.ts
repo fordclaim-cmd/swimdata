@@ -5,6 +5,13 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
 
+/** Title-cases agent_type for display, tolerating null/empty. */
+function formatAgentType(t: string | null | undefined): string {
+  const v = (t ?? "").trim();
+  if (!v) return "Technician";
+  return v.charAt(0).toUpperCase() + v.slice(1);
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
 
@@ -63,7 +70,10 @@ Deno.serve(async (req) => {
         userRoles.includes("manager") ? "Manager" :
         userRoles.includes("office") ? "Office" :
         userRoles.includes("hr") ? "HR" :
-        p.agent_type.charAt(0).toUpperCase() + p.agent_type.slice(1);
+        // agent_type is nullable. Dereferencing it raised a TypeError that the
+        // catch below turned into a blanket HTTP 400, so ONE profile with a
+        // null agent_type took down the whole Manage Team screen for the tenant.
+        formatAgentType(p.agent_type);
 
       return {
         user_id: p.user_id,

@@ -70,7 +70,7 @@ export default function LocationReportsTab({ locationId, customerId, canEdit }: 
     queryFn: async () => {
       const { data, error } = await (supabase as any).from("customer_comments")
         .select("id, body, user_id, created_at")
-        .eq("location_id", locationId)
+        .eq("property_id", locationId)
         .order("created_at", { ascending: false });
       if (error) throw error;
       return data || [];
@@ -83,7 +83,7 @@ export default function LocationReportsTab({ locationId, customerId, canEdit }: 
     queryFn: async () => {
       const { data, error } = await (supabase as any).from("customer_reports")
         .select("*")
-        .eq("location_id", locationId)
+        .eq("property_id", locationId)
         .order("report_date", { ascending: false });
       if (error) throw error;
       return data || [];
@@ -219,7 +219,7 @@ export default function LocationReportsTab({ locationId, customerId, canEdit }: 
               setNoteSaving(true);
               const { error } = editingNoteId
                 ? await (supabase as any).from("customer_comments").update({ body: noteBody.trim() }).eq("id", editingNoteId)
-                : await (supabase as any).from("customer_comments").insert({ customer_id: customerId, location_id: locationId, user_id: user.id, body: noteBody.trim() });
+                : await (supabase as any).from("customer_comments").insert({ customer_id: customerId, property_id: locationId, user_id: user.id, body: noteBody.trim() });
               setNoteSaving(false);
               if (error) { toast({ title: "Could not save note", variant: "destructive" }); return; }
               setNoteOpen(false); setNoteBody(""); setEditingNoteId(null); refetchNotes();
@@ -301,7 +301,7 @@ export default function LocationReportsTab({ locationId, customerId, canEdit }: 
                 filePath = path;
               }
               const baseFields = {
-                location_id: locationId,
+                property_id: locationId,
                 title: reportForm.title.trim(),
                 report_type: reportForm.report_type,
                 source: reportForm.source,

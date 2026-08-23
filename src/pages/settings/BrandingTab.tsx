@@ -19,8 +19,11 @@ interface BrandingSettings {
 }
 
 const DEFAULT: BrandingSettings = {
-  brand_main_color: "#4CD2E4",
-  brand_accent_color: "#FACC28",
+  // Must match the live theme (src/index.css --primary / --brand-accent).
+  // These previously defaulted to the pre-2026-08-23 teal palette, so opening
+  // this tab and pressing Save wrote stale colours over the company's brand.
+  brand_main_color: "#0066FF",
+  brand_accent_color: "#FFD400",
   logo_path: null,
   email_header_text: "",
   email_footer_text: "",

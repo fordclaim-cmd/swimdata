@@ -4,7 +4,7 @@ import { Link } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { paginateAll } from "@/lib/paginate";
 import { useTechNames } from "@/hooks/useTechNames";
-import { VISIT_TYPE_LABELS } from "@/lib/pool-data";
+import { VISIT_TYPE_LABELS, VISIT_FREQUENCY_LABELS } from "@/lib/pool-data";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -118,7 +118,7 @@ export default function RouteHealthTab() {
         l.customer,
         l.name,
         `${l.address}${l.city ? `, ${l.city}` : ""}`,
-        VISIT_TYPE_LABELS[l.visit_frequency] || l.visit_frequency,
+        VISIT_FREQUENCY_LABELS[l.visit_frequency] || l.visit_frequency,
         String(l.stops.length),
         l.stops.map((s) => DAY_NAMES[s.day_of_week]).join(" | "),
         l.stops.map((s) => (s.agent_id ? techNames[s.agent_id] || "Unknown" : "Unassigned")).join(" | "),
@@ -216,7 +216,7 @@ export default function RouteHealthTab() {
                 )}
               </div>
               <Badge variant="outline" className="shrink-0 whitespace-nowrap">
-                {VISIT_TYPE_LABELS[l.visit_frequency] || l.visit_frequency}
+                {VISIT_FREQUENCY_LABELS[l.visit_frequency] || l.visit_frequency}
               </Badge>
             </Link>
           ))}
