@@ -245,7 +245,7 @@ export default function PoolieAISheet({ open, onOpenChange }: Props) {
 
   /* ---------- Voice input (Web Speech API) ---------- */
   const stopListening = () => {
-    try { recognitionRef.current?.stop(); } catch {}
+    try { recognitionRef.current?.stop(); } catch { /* already stopped */ }
     recognitionRef.current = null;
     setListening(false);
   };

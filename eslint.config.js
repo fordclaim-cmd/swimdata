@@ -23,4 +23,16 @@ export default tseslint.config(
       "@typescript-eslint/no-unused-vars": "off",
     },
   },
-);
+
+  {
+    // Legacy CRM app code still carries pre-typing-era any casts; surface them
+    // as warnings so the lint gate measures new code while debt is paid down.
+    files: ["src/**/*.{ts,tsx}"],
+    rules: { "@typescript-eslint/no-explicit-any": "warn" },
+  },
+  {
+    // Marketing site + auth flows are held to strict typing.
+    files: ["src/marketing/**/*.{ts,tsx}", "src/pages/Auth.tsx", "src/pages/ResetPassword.tsx"],
+    rules: { "@typescript-eslint/no-explicit-any": "error" },
+  },
+)

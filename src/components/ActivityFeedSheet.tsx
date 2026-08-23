@@ -71,7 +71,7 @@ function loadPrefs(): Record<Category, boolean> {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     if (raw) return { ...defaultPrefs(), ...JSON.parse(raw) };
-  } catch {}
+  } catch { /* fall back to defaults */ }
   return defaultPrefs();
 }
 function defaultPrefs(): Record<Category, boolean> {
