@@ -283,6 +283,138 @@ serve(async (req) => {
           });
         }
 
+        // A payment collected on the Collect Payment screen, split across one or
+        // more invoices. The allocation list is chunked across alloc_0…alloc_n
+        // because a single Stripe metadata value caps at 500 characters.
+        if (metadata.type === "invoice_payment_batch") {
+          const chunkCount = Number(metadata.alloc_count) || 0;
+          const allocations = Array.from({ length: chunkCount }, (_, i) => metadata[`alloc_${i}`] || "")
+            .join(",")
+            .split(",")
+            .filter(Boolean)
+            .map((entry) => {
+              const [invoiceId, cents] = entry.split(":");
+              return { invoiceId, cents: Number(cents) };
+            })
+            .filter((a) => a.invoiceId && Number.isFinite(a.cents) && a.cents > 0);
+
+          if (allocations.length === 0) {
+            console.error(`invoice_payment_batch ${session.id} carried no usable allocations`);
+          }
+
+          const surchargeCents = Number(metadata.surcharge_cents) || 0;
+          const surchargeInvoiceId = metadata.surcharge_invoice_id || "";
+
+          for (const [index, alloc] of allocations.entries()) {
+            const { data: inv } = await supabase
+              .from("invoices")
+              .select("id, company_id, invoice_number, customer_id, amount_due, amount_paid")
+              .eq("id", alloc.invoiceId)
+              .maybeSingle();
+            if (!inv) {
+              console.error(`invoice_payment_batch: invoice ${alloc.invoiceId} not found`);
+              continue;
+            }
+
+            // The card surcharge rides on one nominated invoice: it raises that
+            // invoice's total as well as its paid amount, so the invoice does
+            // not end up reading as over-paid by the fee.
+            const fee = inv.id === surchargeInvoiceId ? surchargeCents : 0;
+            if (fee > 0) {
+              const { error: feeErr } = await supabase.from("invoice_line_items").insert({
+                company_id: inv.company_id,
+                invoice_id: inv.id,
+                description: metadata.surcharge_label || "Credit Card Processing Fee",
+                quantity: 1,
+                unit_amount: fee,
+                amount: fee,
+              });
+              if (feeErr) console.error("Error recording surcharge line item:", feeErr);
+            }
+
+            const newDue = (inv.amount_due || 0) + fee;
+            const newPaid = (inv.amount_paid || 0) + alloc.cents + fee;
+            const fullyPaid = newPaid >= newDue;
+
+            const { error: upErr } = await supabase
+              .from("invoices")
+              .update({
+                amount_due: newDue,
+                amount_paid: newPaid,
+                status: fullyPaid ? "paid" : "partial",
+                paid_at: fullyPaid ? new Date().toISOString() : null,
+                stripe_payment_intent_id: (session.payment_intent as string) || null,
+              })
+              .eq("id", inv.id);
+            if (upErr) console.error("Error crediting invoice:", upErr);
+
+            const { error: payErr } = await supabase.from("payments").insert({
+              company_id: inv.company_id,
+              invoice_id: inv.id,
+              customer_id: inv.customer_id,
+              amount_cents: alloc.cents + fee,
+              net_cents: alloc.cents,
+              fee_cents: fee,
+              method: session.payment_method_types?.includes("us_bank_account") ? "ach" : "card",
+              status: "succeeded",
+              notes: "Collected via Stripe Checkout",
+              stripe_payment_intent_id: (session.payment_intent as string) || null,
+              // payments has a UNIQUE (company_id, stripe_event_id) index, so one
+              // event can stamp only one row. Replay safety for the rest of the
+              // batch comes from the processed-events guard at the top of this
+              // handler, which drops duplicate deliveries before we get here.
+              stripe_event_id: index === 0 ? event.id : null,
+            });
+            if (payErr) console.error("Error recording payment row:", payErr);
+          }
+
+          // "Save card for future use" was ticked — retain the method Stripe
+          // just kept for us so it shows up on the next Collect Payment screen.
+          if (metadata.save_pm === "1" && session.payment_intent && metadata.company_id && metadata.customer_id) {
+            try {
+              const pi = await stripe.paymentIntents.retrieve(session.payment_intent as string);
+              const pmId = typeof pi.payment_method === "string" ? pi.payment_method : pi.payment_method?.id;
+              if (pmId) {
+                const pm = await stripe.paymentMethods.retrieve(pmId);
+                const { error: pmErr } = await supabase.from("customer_payment_methods").insert({
+                  company_id: metadata.company_id,
+                  customer_id: metadata.customer_id,
+                  stripe_customer_id: typeof pi.customer === "string" ? pi.customer : pi.customer?.id,
+                  stripe_payment_method_id: pmId,
+                  payment_type: pm.type,
+                  brand: pm.card?.brand || (pm as unknown as { us_bank_account?: { bank_name?: string } }).us_bank_account?.bank_name || null,
+                  last4: pm.card?.last4 || (pm as unknown as { us_bank_account?: { last4?: string } }).us_bank_account?.last4 || null,
+                  exp_month: pm.card?.exp_month || null,
+                  exp_year: pm.card?.exp_year || null,
+                  is_default: false,
+                  autopay_enabled: false,
+                });
+                if (pmErr) console.error("Error saving payment method:", pmErr);
+              }
+            } catch (e) {
+              console.error("Could not save payment method from checkout:", e);
+            }
+          }
+
+          const { data: firstInvoice } = await supabase
+            .from("invoices")
+            .select("invoice_number, customer_id")
+            .eq("id", metadata.invoice_id || allocations[0]?.invoiceId || "")
+            .maybeSingle();
+
+          await dispatchPaymentEmails({
+            amountPaidCents,
+            paymentType: "invoice_payment",
+            reference: allocations.length > 1
+              ? `${allocations.length} invoices`
+              : firstInvoice?.invoice_number
+              ? `Invoice #${firstInvoice.invoice_number}`
+              : null,
+            customerId: firstInvoice?.customer_id ?? metadata.customer_id ?? null,
+            customerEmailFallback: session.customer_details?.email ?? null,
+          });
+        }
+
         // Lead autopay enrollment completed — convert lead to active client
         if (metadata.type === "lead_autopay" && metadata.lead_id) {
           const { error } = await supabase

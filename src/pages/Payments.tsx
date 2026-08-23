@@ -26,6 +26,15 @@ import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
 import { parseDateOnly } from "@/lib/date-only";
 
+/** `payments.method` enum → what the office calls it. */
+const METHOD_LABELS: Record<string, string> = {
+  card: "Card",
+  ach: "Bank (ACH)",
+  cash: "Cash",
+  check: "Check",
+  other: "Other",
+};
+
 type PaymentRow = {
   id: string;
   customer_id: string;
@@ -37,6 +46,10 @@ type PaymentRow = {
   created_at: string;
   due_date: string | null;
   description: string | null;
+  /** Newest `payments.received_at` for this invoice — the date money actually moved. */
+  last_payment_at: string | null;
+  /** Method from the payments ledger (cash / check / card / ach / other). */
+  last_method: string | null;
 };
 
 type PayoutRow = {
@@ -192,11 +205,33 @@ export default function Payments() {
         "disputed",
         "failed",
       ]);
-      return (data || [])
-        .filter((inv: any) =>
-          PAYMENT_STATUSES.has(inv.status) || (inv.amount_paid ?? 0) > 0
-        )
-        .map((inv: any) => ({
+      const rows = (data || []).filter((inv: any) =>
+        PAYMENT_STATUSES.has(inv.status) || (inv.amount_paid ?? 0) > 0
+      );
+
+      // This page is derived from invoices, so it only ever knew the invoice's
+      // dates and totals. The payments ledger is what actually records money
+      // moving — read it so a part-paid invoice shows the DATE and METHOD of
+      // the payment instead of the invoice's creation date and a blank dash.
+      const ledger = new Map<string, { received_at: string; method: string | null }>();
+      // Chunked: `.in()` goes into the query string, and an unbounded id list
+      // on a busy account would blow past the URL length limit.
+      const ids = rows.map((r: any) => r.id);
+      for (let i = 0; i < ids.length; i += 200) {
+        const { data: payRows } = await supabase
+          .from("payments")
+          .select("invoice_id, received_at, method")
+          .in("invoice_id", ids.slice(i, i + 200))
+          .order("received_at", { ascending: false });
+        for (const pay of payRows || []) {
+          // Ordered newest-first, so the first hit per invoice is the latest.
+          if (pay.invoice_id && !ledger.has(pay.invoice_id)) {
+            ledger.set(pay.invoice_id, { received_at: pay.received_at, method: pay.method });
+          }
+        }
+      }
+
+      return rows.map((inv: any) => ({
         id: inv.id,
         customer_id: inv.customer_id,
         customer_name: inv.customers?.name || "Unknown",
@@ -207,6 +242,8 @@ export default function Payments() {
         created_at: inv.created_at,
         due_date: inv.due_date,
         description: inv.description,
+        last_payment_at: ledger.get(inv.id)?.received_at ?? null,
+        last_method: ledger.get(inv.id)?.method ?? null,
       })) as PaymentRow[];
     },
     enabled: canAccess,
@@ -772,11 +809,11 @@ export default function Payments() {
                     <div className="min-w-0">
                       <p className="font-semibold text-sm text-foreground truncate">{p.customer_name}</p>
                       <p className="text-xs text-muted-foreground mt-0.5">
-                        {p.paid_at ? format(new Date(p.paid_at), "MMM d, yyyy") : format(new Date(p.created_at), "MMM d, yyyy")}
+                        {format(new Date(p.last_payment_at || p.paid_at || p.created_at), "MMM d, yyyy")}
                       </p>
                     </div>
                     <div className="flex flex-col items-end gap-1 shrink-0">
-                      <span className="font-bold text-sm text-foreground">{formatCents(p.status === "paid" ? p.amount_paid : p.amount_due)}</span>
+                      <span className="font-bold text-sm text-foreground">{formatCents(p.amount_paid > 0 ? p.amount_paid : p.amount_due)}</span>
                       {statusBadge(p.status)}
                     </div>
                   </div>
@@ -836,17 +873,19 @@ export default function Payments() {
                             </div>
                           </TableCell>
                           <TableCell className="text-sm text-foreground">
-                            {p.paid_at ? format(new Date(p.paid_at), "MMM d, yyyy") : format(new Date(p.created_at), "MMM d, yyyy")}
+                            {format(new Date(p.last_payment_at || p.paid_at || p.created_at), "MMM d, yyyy")}
                           </TableCell>
                           <TableCell className="text-sm text-muted-foreground">
                             {p.status === "paid" ? "Manually deposited" : "Processing"}
                           </TableCell>
                           <TableCell>{statusBadge(p.status)}</TableCell>
                           <TableCell>
-                            <span className="text-sm text-muted-foreground">—</span>
+                            <span className="text-sm text-muted-foreground">
+                              {p.last_method ? METHOD_LABELS[p.last_method] || p.last_method : "—"}
+                            </span>
                           </TableCell>
                           <TableCell className="text-sm font-medium text-foreground text-right">
-                            {formatCents(p.status === "paid" ? p.amount_paid : p.amount_due)}
+                            {formatCents(p.amount_paid > 0 ? p.amount_paid : p.amount_due)}
                           </TableCell>
                         </TableRow>
                       ))

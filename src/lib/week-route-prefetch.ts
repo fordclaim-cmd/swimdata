@@ -103,7 +103,7 @@ export async function prefetchCurrentWeekRoutes(techId: string | null | undefine
         .eq("assigned_to", techId)
         .gte("scheduled_date", from)
         .lte("scheduled_date", to)
-        .not("status", "eq", "archived"),
+        .not("status", "in", "(closed,cancelled)"),
     ]);
 
     if (visitsRes.error) return; // leave any previous cache intact
@@ -281,7 +281,7 @@ export async function prefetchCurrentWeekDashboard(userId: string | null | undef
         .select("id, title, request_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))")
         .gte("scheduled_date", from)
         .lte("scheduled_date", to)
-        .not("status", "eq", "archived")
+        .not("status", "in", "(closed,cancelled)")
         .not("assigned_to", "is", null),
     ]);
 

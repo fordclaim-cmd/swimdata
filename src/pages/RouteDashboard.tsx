@@ -787,7 +787,7 @@ export default function RouteDashboard() {
       .from("requests")
       .select("id, title, request_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
       .eq("scheduled_date", dateStr)
-      .not("status", "eq", "archived")
+      .not("status", "in", "(closed,cancelled)")
       .not("assigned_to", "is", null);
 
     const visitsRaced = await raceTimeout(query, 8000);

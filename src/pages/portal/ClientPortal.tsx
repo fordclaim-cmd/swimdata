@@ -97,6 +97,13 @@ export default function ClientPortal() {
       {/* Sidebar */}
       <aside className="hidden md:flex w-60 shrink-0 flex-col border-r bg-background">
         <div className="p-5 border-b">
+          {company?.logo_url && (
+            <img
+              src={company.logo_url}
+              alt={company?.company_name || "Company logo"}
+              className="mb-3 h-12 w-auto max-w-[10rem] object-contain"
+            />
+          )}
           <div className="text-sm font-bold text-foreground">{company?.company_name || "Client Portal"}</div>
           <div className="text-xs text-muted-foreground mt-0.5">{customer?.business_name || customer?.name}</div>
         </div>
@@ -128,7 +135,7 @@ export default function ClientPortal() {
           </button>
           <button
             onClick={() => switchTab("refer")}
-            className="w-full flex items-center gap-3 px-3 py-2 rounded-md text-sm text-emerald-700 font-semibold hover:bg-emerald-50"
+            className="w-full flex items-center gap-3 px-3 py-2 rounded-md text-sm text-primary font-semibold hover:bg-accent"
           >
             <ThumbsUp className="h-4 w-4" /> Refer a Friend
           </button>
@@ -137,6 +144,14 @@ export default function ClientPortal() {
 
       {/* Mobile top bar */}
       <div className="md:hidden fixed top-0 inset-x-0 z-20 bg-background border-b">
+        <div className="flex items-center gap-2 px-3 pt-2">
+          {company?.logo_url && (
+            <img src={company.logo_url} alt="" className="h-6 w-auto max-w-[6rem] object-contain" />
+          )}
+          <span className="truncate text-sm font-bold text-foreground">
+            {company?.company_name || "Client Portal"}
+          </span>
+        </div>
         <div className="flex items-center gap-2 overflow-x-auto px-2 py-2 text-xs">
           {nav.map((n) => (
             <button
@@ -150,7 +165,8 @@ export default function ClientPortal() {
         </div>
       </div>
 
-      <main className="flex-1 min-w-0 p-4 md:p-8 pt-16 md:pt-8">
+      {/* pt clears the mobile bar, which is now two rows tall (brand + tabs) */}
+      <main className="flex-1 min-w-0 p-4 md:p-8 pt-24 md:pt-8">
         {activeTab === "invoices" && (
           openInvoiceId ? (
             <InvoiceView token={token} invoiceId={openInvoiceId} onBack={() => setOpenInvoiceId(null)} company={company} stripePromise={stripePromise} />
@@ -256,19 +272,19 @@ function InvoicesList({ token, onOpen }: { token: string; onOpen: (id: string) =
 
       {groups.past_due.length > 0 && (
         <section className="mb-8">
-          <h2 className="text-lg font-bold text-red-600 mb-3">Past due</h2>
+          <h2 className="text-lg font-bold text-destructive mb-3">Past due</h2>
           <div className="space-y-3">{groups.past_due.map((inv) => <Card key={inv.id} inv={inv} />)}</div>
         </section>
       )}
       {groups.open.length > 0 && (
         <section className="mb-8">
-          <h2 className="text-lg font-bold text-amber-600 mb-3">Open</h2>
+          <h2 className="text-lg font-bold text-warning-on-surface mb-3">Open</h2>
           <div className="space-y-3">{groups.open.map((inv) => <Card key={inv.id} inv={inv} />)}</div>
         </section>
       )}
       {groups.paid.length > 0 && (
         <section className="mb-8">
-          <h2 className="text-lg font-bold text-emerald-600 mb-3">Paid</h2>
+          <h2 className="text-lg font-bold text-success mb-3">Paid</h2>
           <div className="space-y-3">{groups.paid.map((inv) => <Card key={inv.id} inv={inv} />)}</div>
         </section>
       )}
@@ -320,10 +336,10 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   const pastDue = data.computed?.is_past_due ?? false;
   const statusLabel = paid ? "Paid" : pastDue ? "Past Due" : "Open";
   const statusClass = paid
-    ? "bg-emerald-100 text-emerald-700"
+    ? "bg-success-surface text-success-on-surface"
     : pastDue
-    ? "bg-red-100 text-red-700"
-    : "bg-amber-100 text-amber-700";
+    ? "bg-critical-surface text-critical-on-surface"
+    : "bg-warning-surface text-warning-on-surface";
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[1fr_380px] gap-6 max-w-6xl">
@@ -343,7 +359,7 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
               <h1 className="text-xl font-bold mt-1">For Services Rendered</h1>
             </div>
             <span className={`text-xs px-2 py-0.5 rounded-full font-medium inline-flex items-center gap-1 ${statusClass}`}>
-              {pastDue && !paid && <span className="h-1.5 w-1.5 rounded-full bg-red-500" />}
+              {pastDue && !paid && <span className="h-1.5 w-1.5 rounded-full bg-destructive" />}
               {statusLabel}
             </span>
           </div>
@@ -393,11 +409,11 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
           {money(totalCents || remaining, inv.currency)}
         </div>
         {surchargeCents > 0 && (
-          <div className="text-xs text-amber-700 mb-3">includes {pctLabel(surchargePct)}% card fee</div>
+          <div className="text-xs text-warning-on-surface mb-3">includes {pctLabel(surchargePct)}% card fee</div>
         )}
         {!surchargeCents && <div className="mb-4" />}
         {paid ? (
-          <p className="text-emerald-600 font-semibold">This invoice has been paid. Thank you!</p>
+          <p className="text-success font-semibold">This invoice has been paid. Thank you!</p>
         ) : !stripePromise ? (
           <p className="text-sm text-muted-foreground">Online payments are not configured yet.</p>
         ) : (
@@ -407,26 +423,26 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
               <button
                 type="button"
                 onClick={() => setPayMethod("us_bank_account")}
-                className={`text-left rounded-lg border px-3 py-2 text-xs transition ${payMethod === "us_bank_account" ? "border-emerald-500 bg-emerald-50" : "border-border hover:border-foreground/30"}`}
+                className={`text-left rounded-lg border px-3 py-2 text-xs transition ${payMethod === "us_bank_account" ? "border-primary bg-accent" : "border-border hover:border-foreground/30"}`}
               >
                 <div className="font-semibold">Bank (ACH)</div>
-                <div className="text-emerald-700 font-medium">No fee</div>
+                <div className="text-success font-medium">No fee</div>
               </button>
               <button
                 type="button"
                 onClick={() => setPayMethod("card")}
-                className={`text-left rounded-lg border px-3 py-2 text-xs transition ${payMethod === "card" ? "border-amber-500 bg-amber-50" : "border-border hover:border-foreground/30"}`}
+                className={`text-left rounded-lg border px-3 py-2 text-xs transition ${payMethod === "card" ? "border-warning bg-warning-surface" : "border-border hover:border-foreground/30"}`}
               >
                 <div className="font-semibold">Credit/Debit Card</div>
-                <div className="text-amber-700 font-medium">+{pctLabel(surchargePct)}% fee</div>
+                <div className="text-warning-on-surface font-medium">+{pctLabel(surchargePct)}% fee</div>
               </button>
             </div>
 
             {surchargeCents > 0 && (
-              <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs space-y-0.5">
+              <div className="mb-3 rounded-lg border border-border bg-secondary px-3 py-2 text-xs space-y-0.5">
                 <div className="flex justify-between"><span>Invoice</span><span>{money(remaining, inv.currency)}</span></div>
                 <div className="flex justify-between"><span>{pctLabel(surchargePct)}% Card Fee</span><span>{money(surchargeCents, inv.currency)}</span></div>
-                <div className="flex justify-between font-semibold border-t border-amber-200 pt-0.5 mt-0.5"><span>Total</span><span>{money(totalCents, inv.currency)}</span></div>
+                <div className="flex justify-between font-semibold border-t border-border pt-0.5 mt-0.5"><span>Total</span><span>{money(totalCents, inv.currency)}</span></div>
               </div>
             )}
 
@@ -478,7 +494,7 @@ function PayForm({ clientSecret, amountLabel, token, intentId, savedMethod, onTo
   };
 
   if (done) {
-    return <div className="text-emerald-700 font-semibold">Payment received — thank you!</div>;
+    return <div className="text-success font-semibold">Payment received — thank you!</div>;
   }
 
   return (
@@ -526,9 +542,9 @@ function QuotesList({ token, onOpen }: { token: string; onOpen: (id: string) => 
     new Date(d).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
 
   const sectionTitles: Record<string, { label: string; color: string }> = {
-    approved: { label: "Approved", color: "text-emerald-600" },
-    awaiting: { label: "Awaiting Response", color: "text-amber-600" },
-    converted: { label: "Converted", color: "text-blue-600" },
+    approved: { label: "Approved", color: "text-success" },
+    awaiting: { label: "Awaiting Response", color: "text-warning-on-surface" },
+    converted: { label: "Converted", color: "text-info-on-surface" },
     archived: { label: "Archived", color: "text-muted-foreground" },
   };
 
@@ -670,7 +686,7 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
                 <>
                   <div className="flex justify-between"><span className="text-muted-foreground">Required Deposit</span><span>{money(dep.required_cents)}</span></div>
                   {dep.paid_cents > 0 && (
-                    <div className="flex justify-between text-emerald-700"><span>Deposit Paid</span><span>{money(dep.paid_cents)}</span></div>
+                    <div className="flex justify-between text-success"><span>Deposit Paid</span><span>{money(dep.paid_cents)}</span></div>
                   )}
                 </>
               )}
@@ -692,7 +708,7 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
             <div className="text-xs text-muted-foreground">Deposit due</div>
             <div className="text-3xl font-bold mb-4">{money(dep.remaining_cents)}</div>
             {depositDone ? (
-              <p className="text-emerald-700 font-semibold">Deposit received — thank you!</p>
+              <p className="text-success font-semibold">Deposit received — thank you!</p>
             ) : !clientSecret ? (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin" /> Preparing secure payment…
@@ -1005,10 +1021,10 @@ function Contact({ company }: { company: any }) {
       <h1 className="text-2xl font-bold mb-4">Contact Us</h1>
       <div className="bg-card border rounded-lg p-5 space-y-2 text-sm">
         <div className="font-semibold">{company?.company_name}</div>
-        {company?.phone && <div><a href={phoneHref} className="text-emerald-700">{company.phone}</a></div>}
-        {company?.email && <div><a href={`mailto:${company.email}`} className="text-emerald-700">{company.email}</a></div>}
+        {company?.phone && <div><a href={phoneHref} className="text-primary hover:underline">{company.phone}</a></div>}
+        {company?.email && <div><a href={`mailto:${company.email}`} className="text-primary hover:underline">{company.email}</a></div>}
 
-        {company?.website && <div><a href={company.website} className="text-emerald-700" target="_blank" rel="noreferrer">{company.website}</a></div>}
+        {company?.website && <div><a href={company.website} className="text-primary hover:underline" target="_blank" rel="noreferrer">{company.website}</a></div>}
         {(company?.street1 || company?.city) && (
           <div className="text-muted-foreground">{[company.street1, company.city, company.state, company.zip].filter(Boolean).join(", ")}</div>
         )}
@@ -1052,7 +1068,7 @@ function ReferFriend({ token, company }: { token: string; company: any }) {
           <div className="text-sm font-semibold text-center">Copy or share our link below:</div>
           <div className="flex gap-2">
             <Input readOnly value={shareUrl} className="flex-1" onFocus={(e) => e.currentTarget.select()} />
-            <Button type="button" variant="outline" onClick={copyLink} className="gap-2 border-emerald-600 text-emerald-700 hover:bg-emerald-50">
+            <Button type="button" variant="outline" onClick={copyLink} className="gap-2 border-primary text-primary hover:bg-accent">
               <Copy className="h-4 w-4" /> Copy Link
             </Button>
           </div>
@@ -1062,7 +1078,7 @@ function ReferFriend({ token, company }: { token: string; company: any }) {
           <Button
             type="button"
             variant="outline"
-            className="w-full border-emerald-600 text-emerald-700 hover:bg-emerald-50 font-bold"
+            className="w-full border-primary text-primary hover:bg-accent font-bold"
             onClick={() => openMail(`mailto:?subject=${subject}&body=${body}`)}
           >
             Email
@@ -1070,7 +1086,7 @@ function ReferFriend({ token, company }: { token: string; company: any }) {
           <Button
             type="button"
             variant="outline"
-            className="w-full border-emerald-600 text-emerald-700 hover:bg-emerald-50 font-bold"
+            className="w-full border-primary text-primary hover:bg-accent font-bold"
             onClick={() => openMail(`https://outlook.office.com/mail/deeplink/compose?subject=${subject}&body=${body}`)}
           >
             Outlook
@@ -1078,7 +1094,7 @@ function ReferFriend({ token, company }: { token: string; company: any }) {
           <Button
             type="button"
             variant="outline"
-            className="w-full border-emerald-600 text-emerald-700 hover:bg-emerald-50 font-bold"
+            className="w-full border-primary text-primary hover:bg-accent font-bold"
             onClick={() => openMail(`https://mail.google.com/mail/?view=cm&fs=1&su=${subject}&body=${body}`)}
           >
             Gmail

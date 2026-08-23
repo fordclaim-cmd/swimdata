@@ -8,7 +8,7 @@ import { usePermissions } from "@/hooks/usePermissions";
 import { PERMISSION_KEYS } from "@/lib/permission-keys";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format, subDays, startOfMonth, startOfYear, subMonths, subYears } from "date-fns";
-import { Plus, Loader2, Send, Ban, FileText, Search, ChevronUp, ChevronDown, MoreHorizontal, Check, Calendar, RefreshCw, Trash2, Power, PowerOff, AlertTriangle } from "lucide-react";
+import { Plus, Loader2, Send, Ban, FileText, Search, ChevronUp, ChevronDown, MoreHorizontal, Check, Calendar, RefreshCw, Trash2, Power, PowerOff, AlertTriangle, CreditCard } from "lucide-react";
 import CustomerCombobox from "@/components/CustomerCombobox";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -1006,6 +1006,12 @@ export default function Invoices() {
                               <Button variant="ghost" size="sm" className="h-7 w-7 p-0" aria-label="Invoice actions"><MoreHorizontal className="h-4 w-4" /></Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end">
+                              {!["paid", "void", "bad_debt"].includes(inv.status) && (
+                                <DropdownMenuItem onClick={() => navigate(`/invoices/${inv.id}/collect-payment`)}>
+                                  <CreditCard className="h-3.5 w-3.5 mr-2" />
+                                  Collect Payment
+                                </DropdownMenuItem>
+                              )}
                               {inv.status === "draft" && (
                                 <DropdownMenuItem
                                   disabled={actionPendingId === inv.id}

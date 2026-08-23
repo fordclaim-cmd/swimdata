@@ -12,6 +12,31 @@ export type Database = {
   __InternalSupabase: {
     PostgrestVersion: "14.15"
   }
+  graphql_public: {
+    Tables: {
+      [_ in never]: never
+    }
+    Views: {
+      [_ in never]: never
+    }
+    Functions: {
+      graphql: {
+        Args: {
+          extensions?: Json
+          operationName?: string
+          query?: string
+          variables?: Json
+        }
+        Returns: Json
+      }
+    }
+    Enums: {
+      [_ in never]: never
+    }
+    CompositeTypes: {
+      [_ in never]: never
+    }
+  }
   public: {
     Tables: {
       activity_log: {
@@ -6364,8 +6389,14 @@ export type Database = {
           completed_at: string | null
           created_at: string
           duration_minutes: number | null
+          gps_checked_at: string | null
+          gps_distance_meters: number | null
+          gps_lat: number | null
+          gps_lng: number | null
+          gps_verified: boolean | null
           id: string
           job_id: string | null
+          navigated_at: string | null
           notes: string | null
           office_notes: string | null
           photo_url: string | null
@@ -6388,8 +6419,14 @@ export type Database = {
           completed_at?: string | null
           created_at?: string
           duration_minutes?: number | null
+          gps_checked_at?: string | null
+          gps_distance_meters?: number | null
+          gps_lat?: number | null
+          gps_lng?: number | null
+          gps_verified?: boolean | null
           id?: string
           job_id?: string | null
+          navigated_at?: string | null
           notes?: string | null
           office_notes?: string | null
           photo_url?: string | null
@@ -6412,8 +6449,14 @@ export type Database = {
           completed_at?: string | null
           created_at?: string
           duration_minutes?: number | null
+          gps_checked_at?: string | null
+          gps_distance_meters?: number | null
+          gps_lat?: number | null
+          gps_lng?: number | null
+          gps_verified?: boolean | null
           id?: string
           job_id?: string | null
+          navigated_at?: string | null
           notes?: string | null
           office_notes?: string | null
           photo_url?: string | null
@@ -7757,6 +7800,9 @@ export type CompositeTypes<
     : never
 
 export const Constants = {
+  graphql_public: {
+    Enums: {},
+  },
   public: {
     Enums: {
       agreement_status: ["active", "paused", "cancelled"],

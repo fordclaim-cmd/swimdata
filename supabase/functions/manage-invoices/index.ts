@@ -101,9 +101,27 @@ serve(async (req) => {
       }
     }
 
-    const stripeKey = Deno.env.get("STRIPE_SECRET_KEY");
-    if (!stripeKey) throw new Error("STRIPE_SECRET_KEY not configured");
-    const stripe = new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" });
+    // Stripe is built ON FIRST USE, not up front.
+    //
+    // This used to be an eager `throw` that ran before EVERY action, so a
+    // tenant without a Stripe key could not record a cash payment, void an
+    // invoice, or edit one — none of which touch Stripe. It failed as an
+    // opaque "Edge Function returned a non-2xx status code". Only the actions
+    // that genuinely reach for Stripe should care whether it is configured.
+    //
+    // Every call site is `stripe.<resource>.<method>()`, so returning the real
+    // resource object here keeps `this` bound correctly.
+    let _stripe: Stripe | null = null;
+    const stripe = new Proxy({} as Stripe, {
+      get(_target, prop) {
+        if (!_stripe) {
+          const stripeKey = Deno.env.get("STRIPE_SECRET_KEY");
+          if (!stripeKey) throw new Error("STRIPE_SECRET_KEY not configured");
+          _stripe = new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" });
+        }
+        return Reflect.get(_stripe as object, prop);
+      },
+    });
 
     // ── CREATE INVOICE ──
     if (action === "create") {
@@ -1178,6 +1196,343 @@ serve(async (req) => {
       }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
+    }
+
+    // ── COLLECT PAYMENT (one payment applied across one or more invoices) ──
+    // Powers the Collect Payment screen. The client chooses WHICH invoices and
+    // HOW MUCH, but every balance is re-derived from the invoice rows here — a
+    // tampered payload can never move more money than the invoices actually owe.
+    if (action === "collect_payment") {
+      const { allocations, method, payment_method_id, note, save_payment_method } = body;
+
+      if (!Array.isArray(allocations) || allocations.length === 0) {
+        throw new Error("allocations required");
+      }
+      if (allocations.length > 100) throw new Error("Too many invoices in a single payment");
+
+      // Methods that move money through Stripe vs. ones we only write down.
+      const CHECKOUT_METHODS = ["card", "ach"];
+      const RECORD_METHODS: Record<string, { enum: "card" | "ach" | "cash" | "check" | "other"; label: string }> = {
+        record_card: { enum: "card", label: "Credit/Debit Card" },
+        record_ach: { enum: "ach", label: "Bank Payment (ACH)" },
+        cash: { enum: "cash", label: "Cash" },
+        check: { enum: "check", label: "Check" },
+        cashapp: { enum: "other", label: "Cash App" },
+        paypal: { enum: "other", label: "PayPal" },
+        venmo: { enum: "other", label: "Venmo" },
+        zelle: { enum: "other", label: "Zelle" },
+        other: { enum: "other", label: "Other" },
+      };
+      const isCheckout = CHECKOUT_METHODS.includes(method);
+      const isSaved = method === "saved";
+      if (!isCheckout && !isSaved && !RECORD_METHODS[method]) {
+        throw new Error(`Unsupported payment method: ${method}`);
+      }
+
+      // ── Re-derive every balance from the invoices themselves ──
+      const allocIds = [...new Set(allocations.map((a: { invoice_id: string }) => String(a.invoice_id)))];
+      const { data: invRows, error: invErr } = await supabase
+        .from("invoices")
+        .select("id, invoice_number, customer_id, amount_due, amount_paid, status, currency")
+        .eq("company_id", companyId)
+        .in("id", allocIds);
+      if (invErr) throw invErr;
+      // A short read means at least one id is missing or belongs to another
+      // tenant — deliberately indistinguishable from "does not exist".
+      if (!invRows || invRows.length !== allocIds.length) throw new TenantAuthError(404, "Not found");
+
+      if (new Set(invRows.map((r) => r.customer_id)).size > 1) {
+        throw new Error("All invoices in one payment must belong to the same client");
+      }
+      const payerId = invRows[0].customer_id;
+
+      const priced = allocations.map((a: { invoice_id: string; amount_cents: number }) => {
+        const inv = invRows.find((r) => r.id === a.invoice_id)!;
+        if (inv.status === "void" || inv.status === "paid" || inv.status === "bad_debt") {
+          throw new Error(`Invoice #${inv.invoice_number ?? ""} cannot take a payment (${inv.status})`);
+        }
+        const balance = Math.max(0, (inv.amount_due || 0) - (inv.amount_paid || 0));
+        const requested = Math.round(Number(a.amount_cents));
+        if (!Number.isInteger(requested) || requested <= 0) {
+          throw new Error(`Enter a valid amount for invoice #${inv.invoice_number ?? ""}`);
+        }
+        if (requested > balance) {
+          throw new Error(`Payment exceeds the balance on invoice #${inv.invoice_number ?? ""}`);
+        }
+        return { invoice: inv, amount_cents: requested };
+      });
+
+      const baseCents = priced.reduce((s, p) => s + p.amount_cents, 0);
+      if (baseCents <= 0) throw new Error("Nothing to charge");
+
+      // A saved method decides card-vs-ACH, and therefore the surcharge, so it
+      // has to be resolved before anything is priced.
+      let savedPm:
+        | {
+          id: string;
+          payment_type: string;
+          stripe_customer_id: string;
+          stripe_payment_method_id: string;
+          brand: string | null;
+          last4: string | null;
+        }
+        | null = null;
+      if (isSaved) {
+        if (!payment_method_id) throw new Error("payment_method_id required");
+        const { data: pm } = await supabase
+          .from("customer_payment_methods")
+          .select("id, payment_type, stripe_customer_id, stripe_payment_method_id, brand, last4")
+          .eq("id", payment_method_id)
+          .eq("company_id", companyId)
+          .eq("customer_id", payerId)
+          .maybeSingle();
+        if (!pm) throw new TenantAuthError(404, "Not found");
+        savedPm = pm;
+      }
+
+      // Credit-card surcharge (configurable in Admin → Settings; ACH stays fee-free)
+      const { data: ccSettings } = await supabase
+        .from("company_settings")
+        .select("cc_surcharge_pct")
+        .eq("company_id", companyId)
+        .maybeSingle();
+      const CC_SURCHARGE_PCT = Number(ccSettings?.cc_surcharge_pct ?? 3) / 100;
+      const surchargePctLabel = (CC_SURCHARGE_PCT * 100).toFixed(2).replace(/\.?0+$/, "");
+      const isCard = method === "card" || method === "record_card" ||
+        (isSaved && savedPm?.payment_type === "card");
+      const surchargeCents = isCard ? Math.round(baseCents * CC_SURCHARGE_PCT) : 0;
+      const totalCents = baseCents + surchargeCents;
+      const feeDescription = `Credit Card Processing Fee (${surchargePctLabel}%)`;
+
+      // Credits the invoices and writes the payment ledger rows. Used by the
+      // saved-card and record-only paths; a Checkout redirect settles in the
+      // Stripe webhook instead, once the money has actually landed.
+      const settle = async (opts: {
+        methodEnum: "card" | "ach" | "cash" | "check" | "other";
+        noteText: string;
+        paymentIntentId?: string | null;
+      }) => {
+        for (let i = 0; i < priced.length; i++) {
+          const p = priced[i];
+          // The card fee rides on the first invoice. It raises that invoice's
+          // TOTAL as well as its paid amount — booking only the payment side
+          // would leave the invoice reading as over-paid.
+          const fee = i === 0 ? surchargeCents : 0;
+          const newDue = (p.invoice.amount_due || 0) + fee;
+          const newPaid = (p.invoice.amount_paid || 0) + p.amount_cents + fee;
+          const fullyPaid = newPaid >= newDue;
+
+          if (fee > 0) {
+            const { error: feeErr } = await supabase.from("invoice_line_items").insert({
+              company_id: companyId,
+              invoice_id: p.invoice.id,
+              description: feeDescription,
+              quantity: 1,
+              unit_amount: fee,
+              amount: fee,
+            });
+            if (feeErr) throw feeErr;
+          }
+
+          const { error: upErr } = await supabase
+            .from("invoices")
+            .update({
+              amount_due: newDue,
+              amount_paid: newPaid,
+              status: fullyPaid ? "paid" : "partial",
+              paid_at: fullyPaid ? new Date().toISOString() : null,
+              ...(opts.paymentIntentId ? { stripe_payment_intent_id: opts.paymentIntentId } : {}),
+            })
+            .eq("id", p.invoice.id)
+            .eq("company_id", companyId);
+          if (upErr) throw upErr;
+
+          const { error: payErr } = await supabase.from("payments").insert({
+            company_id: companyId,
+            invoice_id: p.invoice.id,
+            customer_id: payerId,
+            amount_cents: p.amount_cents + fee,
+            net_cents: p.amount_cents,
+            fee_cents: fee,
+            method: opts.methodEnum,
+            status: "succeeded",
+            notes: opts.noteText,
+            stripe_payment_intent_id: opts.paymentIntentId ?? null,
+          });
+          if (payErr) throw payErr;
+        }
+      };
+
+      // ── 1. Charge a payment method already on file ──
+      if (isSaved) {
+        const paymentIntent = await stripe.paymentIntents.create({
+          amount: totalCents,
+          currency: invRows[0].currency || "usd",
+          customer: savedPm!.stripe_customer_id,
+          payment_method: savedPm!.stripe_payment_method_id,
+          off_session: true,
+          confirm: true,
+          description: priced.length === 1
+            ? `Invoice #${priced[0].invoice.invoice_number ?? priced[0].invoice.id.slice(0, 6)}`
+            : `Payment across ${priced.length} invoices`,
+          metadata: {
+            type: "invoice_payment_batch",
+            customer_id: payerId,
+            base_amount_cents: String(baseCents),
+            surcharge_cents: String(surchargeCents),
+          },
+        }, {
+          // A retried request (network timeout, double submit) must not charge
+          // the card twice. Keyed on the exact allocation set, so a genuine
+          // second payment for a different amount still goes through — and a
+          // repeat of the SAME amount would fail the balance check above
+          // anyway, since the first one already reduced it.
+          idempotencyKey:
+            `inv-pay-saved-${savedPm!.id}-${baseCents}-${surchargeCents}-${priced.map((p) => p.invoice.id).sort().join("-").slice(0, 128)}`,
+        });
+
+        if (paymentIntent.status !== "succeeded") {
+          return new Response(
+            JSON.stringify({
+              success: false,
+              status: paymentIntent.status,
+              error: `Payment ${paymentIntent.status.replace(/_/g, " ")}`,
+            }),
+            { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
+        }
+
+        await settle({
+          methodEnum: savedPm!.payment_type === "card" ? "card" : "ach",
+          noteText: note || `${savedPm!.brand || savedPm!.payment_type} •••• ${savedPm!.last4 || "----"}`,
+          paymentIntentId: paymentIntent.id,
+        });
+
+        return new Response(
+          JSON.stringify({
+            success: true,
+            settled: true,
+            amount_cents: totalCents,
+            payment_intent_id: paymentIntent.id,
+          }),
+          { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+
+      // ── 2. Record a payment taken outside Stripe (cash, check, Zelle, …) ──
+      if (!isCheckout) {
+        const record = RECORD_METHODS[method];
+        await settle({
+          methodEnum: record.enum,
+          noteText: note || `Manual payment via ${record.label}`,
+        });
+
+        return new Response(
+          JSON.stringify({ success: true, settled: true, amount_cents: totalCents }),
+          { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+
+      // ── 3. Stripe Checkout — card details are entered on Stripe, never here ──
+      const { data: payer } = await supabase
+        .from("customers")
+        .select("name, email")
+        .eq("id", payerId)
+        .eq("company_id", companyId)
+        .maybeSingle();
+
+      let payerStripeId: string | undefined;
+      if (payer?.email) {
+        const existingCustomers = await stripe.customers.list({ email: payer.email, limit: 1 });
+        payerStripeId = existingCustomers.data.length > 0
+          ? existingCustomers.data[0].id
+          : (await stripe.customers.create({ email: payer.email, name: payer.name || undefined })).id;
+      }
+
+      // Stripe caps a metadata VALUE at 500 characters but allows 50 keys, so
+      // the allocation list is chunked across alloc_0…alloc_n rather than
+      // truncated. The webhook is the only thing that knows how to split the
+      // money back out across invoices, and a dropped entry is a lost payment.
+      const allocParts = priced.map((p) => `${p.invoice.id}:${p.amount_cents}`);
+      const allocChunks: string[] = [];
+      for (const part of allocParts) {
+        const last = allocChunks.length - 1;
+        if (last >= 0 && allocChunks[last].length + 1 + part.length <= 480) {
+          allocChunks[last] += `,${part}`;
+        } else {
+          allocChunks.push(part);
+        }
+      }
+      const allocMeta = Object.fromEntries(allocChunks.map((c, i) => [`alloc_${i}`, c]));
+
+      const origin = body.origin || req.headers.get("origin") || "";
+      const firstInvoice = priced[0].invoice;
+      const returnPath = `/invoices/${firstInvoice.id}`;
+
+      const session = await stripe.checkout.sessions.create({
+        customer: payerStripeId,
+        customer_email: payerStripeId ? undefined : payer?.email || undefined,
+        line_items: [
+          ...priced.map((p) => ({
+            price_data: {
+              currency: "usd",
+              unit_amount: p.amount_cents,
+              product_data: {
+                name: `Invoice #${p.invoice.invoice_number ?? p.invoice.id.slice(0, 6).toUpperCase()}`,
+                description:
+                  p.amount_cents < (p.invoice.amount_due || 0) - (p.invoice.amount_paid || 0)
+                    ? "Partial payment"
+                    : "Payment in full",
+              },
+            },
+            quantity: 1,
+          })),
+          ...(surchargeCents > 0
+            ? [{
+              price_data: {
+                currency: "usd",
+                unit_amount: surchargeCents,
+                product_data: {
+                  name: feeDescription,
+                  description: "Avoid this fee by paying with a bank account (ACH).",
+                },
+              },
+              quantity: 1,
+            }]
+            : []),
+        ],
+        mode: "payment",
+        payment_method_types: method === "ach" ? ["us_bank_account"] : ["card"],
+        // Keeping the method on file is opt-in per charge. `setup_future_usage`
+        // is what makes Stripe retain it; the webhook copies it into
+        // customer_payment_methods once the charge succeeds.
+        ...(save_payment_method && payerStripeId
+          ? { payment_intent_data: { setup_future_usage: "off_session" as const } }
+          : {}),
+        success_url: `${origin}${returnPath}?payment=success`,
+        cancel_url: `${origin}${returnPath}/collect-payment`,
+        metadata: {
+          type: "invoice_payment_batch",
+          company_id: companyId,
+          save_pm: save_payment_method && payerStripeId ? "1" : "",
+          customer_id: payerId,
+          invoice_id: firstInvoice.id,
+          base_amount_cents: String(baseCents),
+          surcharge_cents: String(surchargeCents),
+          surcharge_invoice_id: surchargeCents > 0 ? firstInvoice.id : "",
+          surcharge_label: feeDescription,
+          alloc_count: String(allocChunks.length),
+          ...allocMeta,
+        },
+      }, {
+        idempotencyKey:
+          `inv-pay-${firstInvoice.id}-${baseCents}-${surchargeCents}-${method}-${save_payment_method ? "save" : "nosave"}-${userId}`,
+      });
+
+      return new Response(
+        JSON.stringify({ success: true, settled: false, url: session.url, amount_cents: totalCents }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
     }
 
     // ── CREATE SUBSCRIPTION (admin enrolls client) ──
