@@ -45,6 +45,41 @@ export interface PhotoOp {
   createdAt: number;
   attempts: number;
   lastError?: string;
+  /** Earliest time this may be retried. Absent means "now". */
+  nextAttemptAt?: number;
+}
+
+
+/**
+ * Retry accounting, matching native-photo-queue.
+ *
+ * These two web queues incremented `attempts` and never read it back, and had
+ * no backoff at all. A permanently-rejected op therefore retried on EVERY
+ * `online` and `focus` event, forever: the queue never emptied, the pending-sync
+ * indicator stayed lit for good, and for a photo op the same multi-MB blob was
+ * re-uploaded each time.
+ *
+ * native-photo-queue already solved this and the fix was never brought across.
+ * A dead op is kept, not deleted -- it stays visible and discardable, it just
+ * stops consuming bandwidth.
+ */
+const MAX_ATTEMPTS = 10;
+const BASE_BACKOFF_MS = 5_000;
+const MAX_BACKOFF_MS = 5 * 60_000;
+
+function backoff(attempts: number): number {
+  return Math.min(BASE_BACKOFF_MS * Math.pow(2, Math.max(0, attempts - 1)), MAX_BACKOFF_MS);
+}
+
+/** Ops eligible for another try right now. */
+function isReady(op: { attempts?: number; nextAttemptAt?: number }, now = Date.now()): boolean {
+  if ((op.attempts ?? 0) >= MAX_ATTEMPTS) return false;
+  return (op.nextAttemptAt ?? 0) <= now;
+}
+
+/** True once an op has exhausted its retries and needs a human. */
+export function isDeadOp(op: { attempts?: number }): boolean {
+  return (op.attempts ?? 0) >= MAX_ATTEMPTS;
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -313,7 +348,10 @@ export async function drainPhotoOutbox(): Promise<{ synced: number; failed: numb
   let synced = 0;
   let failed = 0;
   try {
-    const ops = await listPhotoOps();
+    // Automatic drain honours backoff and the attempt cap. retryPhotoOp()
+    // deliberately does NOT: a person tapping "retry" has asked for it, and
+    // making them wait out a five-minute backoff would be baffling.
+    const ops = (await listPhotoOps()).filter((op) => isReady(op));
     for (const op of ops) {
       try {
         const file = new File([op.blob], `queued-${op.id}.${op.contentType.startsWith("video/") ? "mp4" : "jpg"}`, {
@@ -322,10 +360,25 @@ export async function drainPhotoOutbox(): Promise<{ synced: number; failed: numb
         });
         const r = await uploadLocationPhoto(file, { ...op.opts, photoId: op.opts.photoId ?? op.id });
         if (r) { await removeOp(op.id); synced++; }
-        else { await putOp({ ...op, attempts: op.attempts + 1, lastError: "Upload failed" }); failed++; }
+        else {
+          const attempts = op.attempts + 1;
+          await putOp({
+            ...op,
+            attempts,
+            nextAttemptAt: Date.now() + backoff(attempts),
+            lastError: attempts >= MAX_ATTEMPTS ? `Upload failed after ${attempts} attempts` : "Upload failed",
+          });
+          failed++;
+        }
       } catch (err: any) {
         if (isNetworkFailure(err)) break; // still offline — keep the queue intact
-        await putOp({ ...op, attempts: op.attempts + 1, lastError: String(err?.message || err) });
+        const attempts = op.attempts + 1;
+        await putOp({
+          ...op,
+          attempts,
+          nextAttemptAt: Date.now() + backoff(attempts),
+          lastError: String(err?.message || err),
+        });
         failed++;
       }
     }

@@ -8,8 +8,8 @@ import type { CapacitorConfig } from "@capacitor/cli";
 const isRelease = process.env.CAP_ENV === "release";
 
 const config: CapacitorConfig = {
-  appId: "app.swimdata.crm",
-  appName: "Swimdata",
+  appId: "com.onepolerapp.app",
+  appName: "OnePolerApp",
   webDir: "dist",
   ...(isRelease
     ? {}

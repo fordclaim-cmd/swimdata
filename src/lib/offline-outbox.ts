@@ -25,8 +25,43 @@ export interface OutboxOp {
   createdAt: number;
   attempts: number;
   lastError?: string;
+  /** Earliest time this may be retried. Absent means "now". */
+  nextAttemptAt?: number;
   /** Human label used in the UI ("Chemical reading") */
   label: string;
+}
+
+
+/**
+ * Retry accounting, matching native-photo-queue.
+ *
+ * These two web queues incremented `attempts` and never read it back, and had
+ * no backoff at all. A permanently-rejected op therefore retried on EVERY
+ * `online` and `focus` event, forever: the queue never emptied, the pending-sync
+ * indicator stayed lit for good, and for a photo op the same multi-MB blob was
+ * re-uploaded each time.
+ *
+ * native-photo-queue already solved this and the fix was never brought across.
+ * A dead op is kept, not deleted -- it stays visible and discardable, it just
+ * stops consuming bandwidth.
+ */
+const MAX_ATTEMPTS = 10;
+const BASE_BACKOFF_MS = 5_000;
+const MAX_BACKOFF_MS = 5 * 60_000;
+
+function backoff(attempts: number): number {
+  return Math.min(BASE_BACKOFF_MS * Math.pow(2, Math.max(0, attempts - 1)), MAX_BACKOFF_MS);
+}
+
+/** Ops eligible for another try right now. */
+function isReady(op: { attempts?: number; nextAttemptAt?: number }, now = Date.now()): boolean {
+  if ((op.attempts ?? 0) >= MAX_ATTEMPTS) return false;
+  return (op.nextAttemptAt ?? 0) <= now;
+}
+
+/** True once an op has exhausted its retries and needs a human. */
+export function isDeadOp(op: { attempts?: number }): boolean {
+  return (op.attempts ?? 0) >= MAX_ATTEMPTS;
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -207,7 +242,7 @@ export async function drainOutbox(): Promise<{ synced: number; failed: number }>
   let synced = 0;
   let failed = 0;
   try {
-    const ops = await listOps();
+    const ops = (await listOps()).filter((op) => isReady(op));
     for (const op of ops) {
       try {
         const { error } = await execute(op);
@@ -220,12 +255,26 @@ export async function drainOutbox(): Promise<{ synced: number; failed: number }>
         } else {
           // Server rejected it permanently. Keep the record with the reason so
           // it is never silently dropped, but stop retrying in a hot loop.
-          await putOp({ ...op, attempts: op.attempts + 1, lastError: String(error.message || error) });
+          const attempts = op.attempts + 1;
+          await putOp({
+            ...op,
+            attempts,
+            nextAttemptAt: Date.now() + backoff(attempts),
+            lastError: attempts >= MAX_ATTEMPTS
+              ? `Gave up after ${attempts} attempts: ${String(error.message || error)}`
+              : String(error.message || error),
+          });
           failed++;
         }
       } catch (err: any) {
         if (isNetworkFailure(err)) break;
-        await putOp({ ...op, attempts: op.attempts + 1, lastError: String(err?.message || err) });
+        const attempts = op.attempts + 1;
+        await putOp({
+          ...op,
+          attempts,
+          nextAttemptAt: Date.now() + backoff(attempts),
+          lastError: String(err?.message || err),
+        });
         failed++;
       }
     }
