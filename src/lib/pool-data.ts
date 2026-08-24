@@ -1,4 +1,5 @@
 import { supabase } from "@/integrations/supabase/client";
+import { tenantPath } from "@/lib/storage-paths";
 import { cacheGet, cacheSet } from "@/lib/offline-cache";
 import { toDateOnlyString } from "@/lib/date-only";
 
@@ -234,20 +235,38 @@ export async function fetchVisit(visitId: string) {
   return data;
 }
 
-// Complete a visit (upload photo + notes)
-export async function completeVisit(visitId: string, photoFile: File | null, notes: string) {
+/**
+ * Complete a visit (upload photo + notes).
+ *
+ * CURRENTLY UNCALLED. Kept because the flow is obviously intended, but note it
+ * uploaded to a `visit-photos` bucket that does not exist in this project --
+ * the photo bucket is `location-photos` -- so it would have failed the moment
+ * anything used it. Fixed rather than deleted so it is not a trap for whoever
+ * wires it up, but it has never run in production and is unverified.
+ */
+export async function completeVisit(
+  visitId: string,
+  photoFile: File | null,
+  notes: string,
+  companyId?: string,
+) {
   let photoUrl: string | undefined;
 
   if (photoFile) {
-    const ext = photoFile.name.split(".").pop();
-    const path = `${visitId}/${Date.now()}.${ext}`;
+    if (!companyId) {
+      console.error("completeVisit: companyId is required to upload a photo");
+      return null;
+    }
+    const ext = photoFile.name.split(".").pop() || "jpg";
+    // location-photos is fenced on the first path segment being the tenant.
+    const path = tenantPath(companyId, "location-photos", visitId, `${crypto.randomUUID()}.${ext}`);
     const { error: uploadError } = await supabase.storage
-      .from("visit-photos")
+      .from("location-photos")
       .upload(path, photoFile);
-    
+
     if (uploadError) { console.error(uploadError); return null; }
 
-    photoUrl = `visit-photos/${path}`;
+    photoUrl = `location-photos/${path}`;
   }
 
   const { data, error } = await supabase

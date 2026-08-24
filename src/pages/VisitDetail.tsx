@@ -1853,7 +1853,7 @@ export default function VisitDetail() {
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
                       <DropdownMenuItem onClick={async () => {
-                        const path = await takePhoto("camera");
+                        const path = await takePhoto(companyId!, "camera");
                         if (!path) return;
                         const items = [...checklistForm.items];
                         items[idx] = { ...items[idx], photo_path: path, requires_photo: true };
@@ -1862,7 +1862,7 @@ export default function VisitDetail() {
                         <Camera className="h-4 w-4 mr-2" /> Take photo
                       </DropdownMenuItem>
                       <DropdownMenuItem onClick={async () => {
-                        const path = await takePhoto("library");
+                        const path = await takePhoto(companyId!, "library");
                         if (!path) return;
                         const items = [...checklistForm.items];
                         items[idx] = { ...items[idx], photo_path: path, requires_photo: true };
@@ -1878,7 +1878,7 @@ export default function VisitDetail() {
                     title="Attach file"
                     className="p-2 rounded border hover:bg-accent"
                     onClick={async () => {
-                      const path = await takePhoto("library");
+                      const path = await takePhoto(companyId!, "library");
                       if (!path) return;
                       const items = [...checklistForm.items];
                       items[idx] = { ...items[idx], photo_path: path, requires_photo: true };

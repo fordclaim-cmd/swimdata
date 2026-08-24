@@ -236,6 +236,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const loading = sessionLoading || (!!user && role === null && !roleQuery.isError);
 
   const signOut = async () => {
+    // Warn before destroying unsynced work.
+    //
+    // The wipe below is deliberate and correct -- shared tablets must not leak
+    // PII to the next tech -- but it also throws away anything still queued.
+    // A tech who finishes a route out of signal and signs out would lose every
+    // photo and reading they captured that day, with no indication it happened.
+    //
+    // Guarded here rather than at the five sign-out buttons so no future one
+    // can miss it. A blocking confirm is deliberate: it works identically in
+    // the browser and the Capacitor WebView, and this is exactly the kind of
+    // irreversible action that should interrupt.
+    try {
+      const [{ countOps }, { countPhotoOps }, nativeQueue] = await Promise.all([
+        import("@/lib/offline-outbox"),
+        import("@/lib/photo-outbox"),
+        import("@/lib/native-photo-queue"),
+      ]);
+      const [ops, photos, native] = await Promise.all([
+        countOps().catch(() => 0),
+        countPhotoOps().catch(() => 0),
+        nativeQueue.isNativeQueueAvailable()
+          ? nativeQueue.countNativeQueue().catch(() => 0)
+          : Promise.resolve(0),
+      ]);
+      const pending = ops + photos + native;
+      if (pending > 0 && typeof window !== "undefined") {
+        const noun = pending === 1 ? "item" : "items";
+        const ok = window.confirm(
+          `${pending} ${noun} still need to sync (photos or readings taken offline).
+
+` +
+            `Signing out will delete them permanently. Reconnect and let them upload first, ` +
+            `or sign out anyway?`,
+        );
+        if (!ok) return;
+      }
+    } catch { /* counting must never block sign-out */ }
+
     // Wipe every on-device trace of customer data BEFORE killing the session:
     // route caches, per-entity detail caches, IndexedDB outboxes, and the
     // cached role. Shared/tablet devices must not leak PII to the next user.
