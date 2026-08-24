@@ -300,6 +300,49 @@ Deno.serve(async (req) => {
       return json({ quotes: data || [] });
     }
 
+    // Lets a customer say no. `declined` was in the enum with nothing setting
+    // it, so the only outcomes were "approved" or silence -- and silence is
+    // indistinguishable from not having looked, so the office keeps chasing a
+    // job the customer already decided against.
+    if (action === "decline_quote") {
+      const { quote_id, reason } = body as { quote_id?: string; reason?: string };
+      if (!quote_id) return json({ error: "quote_id required" }, 400);
+
+      const { data: quote } = await supabase
+        .from("quotes")
+        .select("id, status, company_id")
+        .eq("id", quote_id)
+        .eq("customer_id", customerId)
+        .maybeSingle();
+      if (!quote) return json({ error: "Quote not found" }, 404);
+
+      // Terminal states stay terminal. Declining an already-converted quote
+      // would orphan the job that was created from it.
+      if (["converted", "approved", "expired"].includes(String(quote.status))) {
+        return json(
+          { error: "This quote can no longer be declined. Please contact us.", code: "not_declinable" },
+          409,
+        );
+      }
+      if (quote.status === "declined") return json({ ok: true, status: "declined" });
+
+      const { error } = await supabase
+        .from("quotes")
+        .update({
+          status: "declined",
+          declined_at: new Date().toISOString(),
+          decline_reason: reason?.slice(0, 500) || null,
+        })
+        .eq("id", quote_id)
+        .eq("customer_id", customerId);
+
+      if (error) {
+        console.error("[client-portal] decline failed", error);
+        return json({ error: "Could not record your response." }, 500);
+      }
+      return json({ ok: true, status: "declined" });
+    }
+
     if (action === "get_quote") {
       const { quote_id } = body as { quote_id?: string };
       if (!quote_id) return json({ error: "quote_id required" }, 400);
@@ -310,6 +353,26 @@ Deno.serve(async (req) => {
         .eq("customer_id", customerId)
         .maybeSingle();
       if (!quote) return json({ error: "Quote not found" }, 404);
+
+      // Record that the customer opened it. `viewed` existed in the quote_status
+      // enum from the start with nothing ever setting it, so the office had no
+      // way to tell an ignored quote from an unopened one -- which is exactly
+      // the signal that decides whether to follow up.
+      //
+      // Only advances from `sent`: a quote already approved, declined or
+      // converted must not slide backwards because someone re-opened the link.
+      if (quote.status === "sent") {
+        const { error: viewErr } = await supabase
+          .from("quotes")
+          .update({ status: "viewed", viewed_at: new Date().toISOString() })
+          .eq("id", quote_id)
+          .eq("customer_id", customerId)
+          .eq("status", "sent");
+        // Non-fatal: failing to record a view must never stop the customer
+        // reading their own quote.
+        if (viewErr) console.warn("[client-portal] could not mark quote viewed", viewErr.message);
+        else quote.status = "viewed";
+      }
       // Compute deposit required + already paid
       let depositRequiredCents = 0;
       if (quote.deposit_mode === "deposit" && quote.deposit_value) {

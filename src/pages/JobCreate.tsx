@@ -78,6 +78,7 @@ export default function JobCreate() {
   const preselectedCustomerId = searchParams.get("customer") || "";
   const preselectedLocationId = searchParams.get("location") || "";
   const requestId = searchParams.get("requestId") || "";
+  const quoteId = searchParams.get("quoteId") || "";
   const [title, setTitle] = useState("");
   const [instructions, setInstructions] = useState("");
   const [customerId, setCustomerId] = useState(preselectedCustomerId);
@@ -300,6 +301,14 @@ export default function JobCreate() {
       estimated_cost: totalPrice || null,
       actual_cost: totalCost || null,
       status: (finalDate ? "scheduled" : "unscheduled") as Database["public"]["Enums"]["job_status"],
+      // Where this job came from. Previously the id was read off the URL, used
+      // to prefill the form and to flip the source to "converted", and then
+      // thrown away -- so a request was marked converted with no record of what
+      // it became. Nothing could navigate either direction and no conversion
+      // reporting was possible, while jobs.request_id sat permanently null.
+      // Only set on create: re-editing a job must not rewrite its origin.
+      ...(!isEditMode && requestId ? { request_id: requestId } : {}),
+      ...(!isEditMode && quoteId ? { quote_id: quoteId } : {}),
     };
 
     let error;
