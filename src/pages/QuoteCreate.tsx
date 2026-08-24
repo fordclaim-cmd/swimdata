@@ -173,7 +173,7 @@ export default function QuoteCreate() {
     queryKey: ["source-request-for-quote", requestId],
     queryFn: async () => {
       const { data } = await supabase
-        .from("requests")
+        .from("work_orders")
         .select("id, title, description, customer_id, property_id")
         .eq("id", requestId)
         .single();
@@ -334,8 +334,8 @@ export default function QuoteCreate() {
         deposit_value: depositMode === "deposit" ? depositValue : 0,
         // The originating request. Was read from the URL and used to mark the
         // request "converted" (below) without ever recording WHAT it converted
-        // into, leaving quotes.request_id permanently null.
-        ...(requestId ? { request_id: requestId } : {}),
+        // into, leaving quotes.work_order_id permanently null.
+        ...(requestId ? { work_order_id: requestId } : {}),
       }).select("id").single();
 
       if (qErr) throw qErr;
@@ -366,7 +366,7 @@ export default function QuoteCreate() {
       queryClient.invalidateQueries({ queryKey: ["quotes"] });
 
       if (requestId) {
-        await supabase.from("requests").update({ status: "converted" as any }).eq("id", requestId);
+        await supabase.from("work_orders").update({ status: "converted" as any }).eq("id", requestId);
         invalidateWorkOrderRelated(queryClient, requestId);
       }
 

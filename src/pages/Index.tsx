@@ -67,7 +67,7 @@ async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, us
   const profilesQuery = supabase.from("profiles").select("user_id, full_name, agent_type").order("full_name");
   const visitQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, property_id").eq("scheduled_date", dateStr);
   const jobQuery = supabase.from("jobs").select("assigned_agent_id, status, completed_at, created_at").eq("scheduled_date", dateStr).not("status", "eq", "cancelled");
-  const requestQuery = supabase.from("requests").select("assigned_to, status, updated_at").eq("scheduled_date", dateStr).not("status", "eq", "closed").not("assigned_to", "is", null);
+  const requestQuery = supabase.from("work_orders").select("assigned_to, status, updated_at").eq("scheduled_date", dateStr).not("status", "eq", "closed").not("assigned_to", "is", null);
   const locsQuery = supabase
     .from("route_assignments")
     .select("id, property_id, agent_id, visit_frequency, route_order, anchor_date, end_date, day_of_week")
@@ -224,9 +224,9 @@ async function fetchWorkflowStats() {
     { count: totalLocations },
     { count: monthlyUnassigned },
   ] = await Promise.all([
-    supabase.from("requests").select("id", { count: "exact", head: true }).eq("status", "new"),
-    supabase.from("requests").select("id", { count: "exact", head: true }).eq("status", "triaged"),
-    supabase.from("requests").select("id", { count: "exact", head: true }).eq("status", "new").lt("scheduled_date", todayStr),
+    supabase.from("work_orders").select("id", { count: "exact", head: true }).eq("status", "new"),
+    supabase.from("work_orders").select("id", { count: "exact", head: true }).eq("status", "triaged"),
+    supabase.from("work_orders").select("id", { count: "exact", head: true }).eq("status", "new").lt("scheduled_date", todayStr),
     supabase.from("quotes").select("id", { count: "exact", head: true }).eq("status", "draft"),
     supabase.from("quotes").select("id", { count: "exact", head: true }).eq("status", "approved"),
     supabase.from("quotes").select("amount_total, status").not("status", "eq", "declined"),

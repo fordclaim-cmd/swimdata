@@ -57,7 +57,7 @@ export async function archiveCustomers(
 
   // Close out open work orders and jobs for these clients.
   await supabase
-    .from("requests")
+    .from("work_orders")
     .update({ status: "archived" as never })
     .in("customer_id", ids)
     .in("status", ["new", "assessment_complete", "overdue", "unscheduled"] as never[]);

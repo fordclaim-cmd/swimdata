@@ -760,7 +760,7 @@ export default function CustomerDetail() {
 
   const { data: requests = [] } = useQuery({
     queryKey: ["customer-requests-sidebar", id],
-    queryFn: async () => { const { data } = await supabase.from("requests").select("id, title, status, requested_date, created_at").eq("customer_id", id!).order("created_at", { ascending: false }).limit(10); return data || []; },
+    queryFn: async () => { const { data } = await supabase.from("work_orders").select("id, title, status, requested_date, created_at").eq("customer_id", id!).order("created_at", { ascending: false }).limit(10); return data || []; },
     enabled: !!id,
     staleTime: 1000 * 60 * 5,
   });

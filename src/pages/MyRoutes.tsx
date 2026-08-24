@@ -193,8 +193,8 @@ export default function MyRoutes() {
           .eq("scheduled_date", todayStr)
           .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]),
         supabase
-          .from("requests")
-          .select("id, title, description, request_type, scheduled_time, status, route_order, location_override, customers(name, address, city, state, zip), locations(name, address, city, state, zip, customers(name))")
+          .from("work_orders")
+          .select("id, title, description, work_order_type, scheduled_time, status, route_order, location_override, customers(name, address, city, state, zip), locations(name, address, city, state, zip, customers(name))")
           .eq("assigned_to", user!.id)
           .eq("scheduled_date", todayStr)
           .not("status", "in", "(closed,cancelled)"),
@@ -225,7 +225,7 @@ export default function MyRoutes() {
           r.locations?.address ||
           r.customers?.address ||
           "",
-        badge: r.request_type || "Work Order",
+        badge: r.work_order_type || "Work Order",
         description: r.description ?? null,
         status: r.status,
         route_order: r.route_order ?? 9998,
@@ -329,7 +329,7 @@ export default function MyRoutes() {
             return supabase.from("jobs").update({ route_order: i }).eq("id", s.recordId).eq("assigned_agent_id", user!.id).eq("scheduled_date", todayStr);
           }
           if (s.kind === "request") {
-            return supabase.from("requests").update({ route_order: i }).eq("id", s.recordId).eq("assigned_to", user!.id).eq("scheduled_date", todayStr);
+            return supabase.from("work_orders").update({ route_order: i }).eq("id", s.recordId).eq("assigned_to", user!.id).eq("scheduled_date", todayStr);
           }
           return supabase.from("visits").update({ route_order: i }).eq("id", s.recordId).eq("agent_id", user!.id).eq("scheduled_date", todayStr);
         }),

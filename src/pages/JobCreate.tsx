@@ -143,7 +143,7 @@ export default function JobCreate() {
     queryKey: ["source-request-for-job", requestId],
     queryFn: async () => {
       const { data } = await supabase
-        .from("requests")
+        .from("work_orders")
         .select("id, title, description, customer_id, property_id")
         .eq("id", requestId)
         .single();
@@ -305,9 +305,9 @@ export default function JobCreate() {
       // to prefill the form and to flip the source to "converted", and then
       // thrown away -- so a request was marked converted with no record of what
       // it became. Nothing could navigate either direction and no conversion
-      // reporting was possible, while jobs.request_id sat permanently null.
+      // reporting was possible, while jobs.work_order_id sat permanently null.
       // Only set on create: re-editing a job must not rewrite its origin.
-      ...(!isEditMode && requestId ? { request_id: requestId } : {}),
+      ...(!isEditMode && requestId ? { work_order_id: requestId } : {}),
       ...(!isEditMode && quoteId ? { quote_id: quoteId } : {}),
     };
 
@@ -336,7 +336,7 @@ export default function JobCreate() {
     if (isEditMode) await queryClient.invalidateQueries({ queryKey: ["job", editId] });
 
     if (!isEditMode && requestId) {
-      await supabase.from("requests").update({ status: "converted" as any }).eq("id", requestId);
+      await supabase.from("work_orders").update({ status: "converted" as any }).eq("id", requestId);
       invalidateWorkOrderRelated(queryClient, requestId);
     }
     if (isEditMode) {

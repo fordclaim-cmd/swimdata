@@ -265,7 +265,7 @@ export default function Reports() {
         ), "Photos"),
         fetchAllRows(() => applyDate(
           supabase
-            .from("requests")
+            .from("work_orders")
             .select("id, title, status, customer_id, requested_date, scheduled_date, created_at, updated_at")
             .order("id"),
           "created_at"

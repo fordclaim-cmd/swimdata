@@ -111,8 +111,8 @@ Deno.serve(async (req) => {
             await adminClient.from("tasks").update({ assigned_to: null }).eq("company_id", caller.companyId).eq("assigned_to", userId);
             await adminClient.from("tasks").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
             await adminClient.from("visits").update({ agent_id: null }).eq("company_id", caller.companyId).eq("agent_id", userId);
-            await adminClient.from("requests").update({ assigned_to: null }).eq("company_id", caller.companyId).eq("assigned_to", userId);
-            await adminClient.from("requests").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
+            await adminClient.from("work_orders").update({ assigned_to: null }).eq("company_id", caller.companyId).eq("assigned_to", userId);
+            await adminClient.from("work_orders").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
             await adminClient.from("expenses").update({ entered_by: null }).eq("company_id", caller.companyId).eq("entered_by", userId);
             await adminClient.from("invoices").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
             await adminClient.from("quotes").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);

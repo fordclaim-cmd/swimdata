@@ -232,12 +232,12 @@ export default function RequestCreate() {
       return;
     }
 
-    const { data: inserted, error } = await supabase.from("requests").insert({
+    const { data: inserted, error } = await supabase.from("work_orders").insert({
       customer_id: customerId || null,
       location_id: locationId || null,
       location_override: overrideSnapshot,
       title: requestType,
-      request_type: requestType,
+      work_order_type: requestType,
       description: notes.trim() || null,
       scheduled_date: scheduledDate ? format(scheduledDate, "yyyy-MM-dd") : null,
       scheduled_time: scheduledTime || null,
