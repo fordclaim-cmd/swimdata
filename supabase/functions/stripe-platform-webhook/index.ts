@@ -140,11 +140,21 @@ async function applySubscription(sub: Stripe.Subscription, companyIdHint?: strin
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { status: 204 });
 
-  const signature = req.headers.get("stripe-signature");
+  // Two distinct failures, reported distinctly. Collapsing them into one
+  // "Webhook secret not configured" message meant a perfectly configured
+  // endpoint answered an unsigned request by blaming its own config -- which
+  // sends whoever is debugging to the secrets page instead of to the caller.
   const webhookSecret = Deno.env.get("STRIPE_PLATFORM_WEBHOOK_SECRET");
-  if (!signature || !webhookSecret) {
-    console.error("Missing stripe-signature header or STRIPE_PLATFORM_WEBHOOK_SECRET");
-    return new Response("Webhook secret not configured", { status: 400 });
+  if (!webhookSecret) {
+    console.error("STRIPE_PLATFORM_WEBHOOK_SECRET is not set");
+    return new Response("Webhook secret not configured", { status: 500 });
+  }
+
+  const signature = req.headers.get("stripe-signature");
+  if (!signature) {
+    // A client error: genuine Stripe deliveries always carry this header.
+    console.warn("Request had no stripe-signature header");
+    return new Response("Missing stripe-signature header", { status: 400 });
   }
 
   const body = await req.text();
@@ -198,6 +208,54 @@ Deno.serve(async (req) => {
         // want authoritative status/price/period rather than what the browser saw.
         const sub = await getStripe().subscriptions.retrieve(subId);
         await applySubscription(sub, companyId);
+        break;
+      }
+
+      // ── CONNECT: a tenant's own Stripe account changed state ──
+      //
+      // Fires when a pool company finishes (or fails) onboarding. These flags
+      // gate whether the app will take card payments at all, so they must
+      // follow Stripe's verdict rather than our optimism -- an account can
+      // exist for days with charges still disabled while identity checks run.
+      //
+      // Requires this endpoint to have "listen to events on connected accounts"
+      // enabled in the Stripe dashboard; without it this case never fires and
+      // tenants stay stuck at "pending" until they reload the Payments page,
+      // which refreshes from Stripe directly.
+      case "account.updated": {
+        const acct = event.data.object as Stripe.Account;
+
+        // metadata.company_id is stamped at creation; the account id lookup is
+        // the fallback for any account created outside this flow.
+        let companyId = (acct.metadata?.company_id as string) || null;
+        if (!companyId) {
+          const { data } = await supabase
+            .from("companies")
+            .select("id")
+            .eq("stripe_connect_account_id", acct.id)
+            .maybeSingle();
+          companyId = (data?.id as string) ?? null;
+        }
+
+        if (!companyId) {
+          console.error(`account.updated for ${acct.id} matched no company`);
+          break;
+        }
+
+        const { error } = await supabase
+          .from("companies")
+          .update({
+            connect_charges_enabled: acct.charges_enabled === true,
+            connect_payouts_enabled: acct.payouts_enabled === true,
+          })
+          .eq("id", companyId);
+
+        if (error) console.error(`failed to update connect flags for ${companyId}`, error);
+        else {
+          console.log(
+            `company ${companyId} connect -> charges=${acct.charges_enabled} payouts=${acct.payouts_enabled}`,
+          );
+        }
         break;
       }
 

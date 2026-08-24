@@ -135,11 +135,45 @@ serve(async (req) => {
 
   console.log(`Processing event: ${event.type} (${event.id})`);
 
+  // ── Which tenant is this event about? ──
+  //
+  // Under Connect, a customer payment happens on the pool company's OWN Stripe
+  // account, and Stripe stamps `event.account` with it. That is the only
+  // trustworthy tenant signal here: everything else in the payload is metadata
+  // WE wrote at checkout time, so using it alone would mean a connected account
+  // could act on another company's rows if that metadata were ever wrong.
+  //
+  // Kept nullable rather than required, because this endpoint still receives
+  // platform-account events (legacy charges taken before Connect). Those are
+  // handled exactly as before via metadata.
+  let eventCompanyId: string | null = null;
+  if (event.account) {
+    const { data: acctCompany } = await supabase
+      .from("companies")
+      .select("id")
+      .eq("stripe_connect_account_id", event.account)
+      .maybeSingle();
+
+    eventCompanyId = (acctCompany?.id as string) ?? null;
+
+    if (!eventCompanyId) {
+      // A signed event from an account we do not recognise. 200, not an error:
+      // retrying will not make the account appear, and a non-2xx would have
+      // Stripe redeliver it indefinitely.
+      console.error(`Event ${event.id} came from unknown connected account ${event.account}`);
+      return new Response(
+        JSON.stringify({ received: true, ignored: "unknown_account" }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    console.log(`Event ${event.id} belongs to company ${eventCompanyId} (${event.account})`);
+  }
+
   // ── Idempotency: record the event first; a duplicate delivery short-circuits ──
   {
     const { error: dedupError } = await supabase
       .from("stripe_webhook_events")
-      .insert({ event_id: event.id, event_type: event.type });
+      .insert({ event_id: event.id, event_type: event.type, company_id: eventCompanyId });
     if (dedupError) {
       if (dedupError.code === "23505") {
         console.log(`Duplicate event ${event.id} ignored`);

@@ -4,6 +4,7 @@
 // write access (submit request, refer friend, pay invoice).
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
 import Stripe from "https://esm.sh/stripe@18.5.0";
+import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -16,14 +17,37 @@ const supabase = createClient(
   { auth: { persistSession: false } },
 );
 
-const stripeKey = Deno.env.get("STRIPE_SECRET_KEY") || "";
-const stripe = stripeKey ? new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" }) : null;
+// No module-level Stripe client any more. This portal is public and serves
+// EVERY tenant's customers, so a single shared client would have charged all of
+// them into the platform account. The client is now resolved per request from
+// the customer's own company -- see getStripe() inside the handler.
 
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
+}
+
+/**
+ * Stripe client for the company that owns this customer.
+ *
+ * The portal authenticates a HOMEOWNER by link token, not a staff JWT, so the
+ * tenant has to come from the customer record. Every charge raised here is the
+ * pool company's revenue and must settle into their connected account.
+ */
+async function getStripe(customerId: string): Promise<Stripe> {
+  const { data } = await supabase
+    .from("customers")
+    .select("company_id")
+    .eq("id", customerId)
+    .maybeSingle();
+
+  const companyId = data?.company_id as string | undefined;
+  if (!companyId) {
+    throw new ConnectNotReadyError("not_connected", "This account cannot take payments yet.");
+  }
+  return await connectedStripe(supabase, companyId);
 }
 
 async function resolveCustomer(token: string) {
@@ -139,7 +163,7 @@ Deno.serve(async (req) => {
 
     // ── CREATE PAYMENT INTENT ──
     if (action === "create_payment_intent") {
-      if (!stripe) return json({ error: "Stripe not configured" }, 500);
+      const stripe = await getStripe(customerId);
       const { invoice_id, save_method, payment_method_type } = body as { invoice_id?: string; save_method?: boolean; payment_method_type?: string };
       if (!invoice_id) return json({ error: "invoice_id required" }, 400);
       const { data: invoice } = await supabase
@@ -202,7 +226,7 @@ Deno.serve(async (req) => {
 
     // ── MARK PAID after successful Stripe Elements confirm ──
     if (action === "confirm_payment") {
-      if (!stripe) return json({ error: "Stripe not configured" }, 500);
+      const stripe = await getStripe(customerId);
       const { payment_intent_id } = body as { payment_intent_id?: string };
       if (!payment_intent_id) return json({ error: "payment_intent_id required" }, 400);
       const intent = await stripe.paymentIntents.retrieve(payment_intent_id);
@@ -318,7 +342,7 @@ Deno.serve(async (req) => {
 
     // ── CREATE DEPOSIT PAYMENT INTENT (for a quote) ──
     if (action === "create_deposit_payment_intent") {
-      if (!stripe) return json({ error: "Stripe not configured" }, 500);
+      const stripe = await getStripe(customerId);
       const { quote_id, save_method, payment_method_type } = body as { quote_id?: string; save_method?: boolean; payment_method_type?: string };
       if (!quote_id) return json({ error: "quote_id required" }, 400);
       const { data: quote } = await supabase
@@ -394,7 +418,7 @@ Deno.serve(async (req) => {
 
     // ── CONFIRM DEPOSIT PAYMENT — record as a paid invoice ──
     if (action === "confirm_deposit_payment") {
-      if (!stripe) return json({ error: "Stripe not configured" }, 500);
+      const stripe = await getStripe(customerId);
       const { payment_intent_id } = body as { payment_intent_id?: string };
       if (!payment_intent_id) return json({ error: "payment_intent_id required" }, 400);
       const intent = await stripe.paymentIntents.retrieve(payment_intent_id);
@@ -508,7 +532,7 @@ Deno.serve(async (req) => {
 
     // ── WALLET — create SetupIntent so the client can add a payment method ──
     if (action === "create_setup_intent") {
-      if (!stripe) return json({ error: "Stripe not configured" }, 500);
+      const stripe = await getStripe(customerId);
       const { data: cust } = await supabase
         .from("customers")
         .select("name, email")
@@ -529,7 +553,7 @@ Deno.serve(async (req) => {
 
     // ── WALLET — detach a saved payment method ──
     if (action === "delete_payment_method") {
-      if (!stripe) return json({ error: "Stripe not configured" }, 500);
+      const stripe = await getStripe(customerId);
       const { payment_method_id } = body as { payment_method_id?: string };
       if (!payment_method_id) return json({ error: "payment_method_id required" }, 400);
       // Verify the PM belongs to this customer's Stripe customer
@@ -576,6 +600,16 @@ Deno.serve(async (req) => {
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     console.error("[client-portal] error", msg);
+    if (e instanceof ConnectNotReadyError) {
+      // A homeowner is looking at this page. Say the company cannot take card
+      // payments yet without exposing why -- their vendor's onboarding status
+      // is not a customer's business, and "try again later" is actionable
+      // enough (they can still pay by check).
+      return json(
+        { error: "This company is not set up to accept online payments yet.", code: e.code },
+        e.status,
+      );
+    }
     return json({ error: msg }, 500);
   }
 });

@@ -2,6 +2,11 @@ import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
 import { assertRowInTenant, requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import {
+  getConnectStatus,
+  bindStripeToAccount,
+  ConnectNotReadyError,
+} from "../_shared/stripe-connect.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -46,6 +51,54 @@ serve(async (req) => {
 
     const body = await req.json();
     const { action } = body;
+
+    // ── PLATFORM-WIDE STRIPE READS: BLOCKED UNTIL CONNECT ──
+    //
+    // list_payouts, get_payout_detail, list_charges and get_charge_detail read
+    // the PLATFORM Stripe account. Every tenant's customer payments land there
+    // today, so these hand back other companies' financial data -- charge
+    // amounts, customer names, payout schedules -- to whoever asks. There is no
+    // company_id to filter on, because Stripe cannot know which tenant a charge
+    // belongs to until payments are routed through a connected account.
+    //
+    // Blocked rather than filtered, deliberately: filtering would mean
+    // reconciling every Stripe object against our own `payments` rows, and a
+    // partial reconciliation that silently drops a charge is worse than an
+    // honest "not available yet" -- it looks like the money is missing.
+    //
+    // Returns 200 with empty collections so the UI shows an empty state and the
+    // reason, rather than an error banner.
+    const PLATFORM_WIDE_ACTIONS = [
+      "list_payouts",
+      "get_payout_detail",
+      "list_charges",
+      "get_charge_detail",
+    ];
+    if (PLATFORM_WIDE_ACTIONS.includes(action)) {
+      const { data: co } = await supabase
+        .from("companies")
+        .select("connect_charges_enabled")
+        .eq("id", companyId)
+        .maybeSingle();
+
+      if (!co?.connect_charges_enabled) {
+        console.warn("[manage-invoices] platform-wide read blocked (Connect not enabled)", {
+          companyId,
+          action,
+        });
+        return new Response(
+          JSON.stringify({
+            error: "connect_required",
+            message:
+              "Charge and payout history becomes available once your Stripe account is connected.",
+            payouts: [],
+            charges: [],
+            balance: null,
+          }),
+          { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+    }
 
     // ── CHECK STRIPE CONNECTION ──
     if (action === "check_stripe") {
@@ -111,13 +164,40 @@ serve(async (req) => {
     //
     // Every call site is `stripe.<resource>.<method>()`, so returning the real
     // resource object here keeps `this` bound correctly.
+    // Which Stripe account this tenant's customer money goes to.
+    //
+    // Resolved up front, unconditionally, so the lazy proxy below can stay
+    // synchronous -- a Proxy `get` trap cannot await. Deliberately NOT gated on
+    // an allow-list of "actions that use Stripe": such a list is a thing to
+    // forget to update, and forgetting means a charge quietly lands in the
+    // PLATFORM account instead of the pool company's. One indexed primary-key
+    // lookup is a cheap price for that not being possible.
+    const connect = await getConnectStatus(supabase, companyId);
+
     let _stripe: Stripe | null = null;
     const stripe = new Proxy({} as Stripe, {
       get(_target, prop) {
         if (!_stripe) {
           const stripeKey = Deno.env.get("STRIPE_SECRET_KEY");
           if (!stripeKey) throw new Error("STRIPE_SECRET_KEY not configured");
-          _stripe = new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" });
+          // Fail closed: no connected account means no client, so there is no
+          // path that charges a card without a destination.
+          if (!connect.accountId) {
+            throw new ConnectNotReadyError(
+              "not_connected",
+              "Connect a Stripe account before taking card payments.",
+            );
+          }
+          if (!connect.chargesEnabled) {
+            throw new ConnectNotReadyError(
+              "charges_disabled",
+              "Your Stripe account is not finished verifying, so it cannot accept payments yet.",
+            );
+          }
+          _stripe = bindStripeToAccount(
+            new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" }),
+            connect.accountId,
+          );
         }
         return Reflect.get(_stripe as object, prop);
       },
@@ -2132,9 +2212,8 @@ serve(async (req) => {
 
     // ── GET CHARGE DETAIL ──
     if (action === "get_charge_detail") {
-      const stripeKey = Deno.env.get("STRIPE_SECRET_KEY");
-      if (!stripeKey) throw new Error("Stripe not configured");
-      const stripe = new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" });
+      // Uses the connected-account client from the outer scope: a charge and
+      // its refund belong to the pool company's Stripe account, not ours.
 
       const { charge_id } = body;
       if (!charge_id) throw new Error("charge_id required");
@@ -2218,12 +2297,68 @@ serve(async (req) => {
 
     // ── REFUND CHARGE ──
     if (action === "refund_charge") {
-      const stripeKey = Deno.env.get("STRIPE_SECRET_KEY");
-      if (!stripeKey) throw new Error("Stripe not configured");
-      const stripe = new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" });
+      // Uses the connected-account client from the outer scope: a charge and
+      // its refund belong to the pool company's Stripe account, not ours.
 
       const { charge_id, amount_cents, reason } = body;
       if (!charge_id) throw new Error("charge_id required");
+
+      // OWNERSHIP CHECK -- MUST run before stripe.refunds.create().
+      //
+      // This previously refunded whatever charge_id the request body named,
+      // with no verification at all; the only company_id filter came AFTER the
+      // money had already moved, on a "best-effort" DB update that silently
+      // no-ops for a charge belonging to someone else.
+      //
+      // Every tenant's charges live in ONE platform Stripe account, and
+      // list_charges is likewise unscoped, so the whole chain was reachable:
+      // enumerate another company's charge ids, then refund their revenue. The
+      // caller saw a success response either way.
+      //
+      // A charge is ours only if we recorded it against this tenant.
+      const { data: ownedByCharge } = await supabase
+        .from("payments")
+        .select("id")
+        .eq("company_id", companyId)
+        .eq("stripe_charge_id", charge_id)
+        .maybeSingle();
+
+      let owned = !!ownedByCharge;
+
+      if (!owned) {
+        // Older rows recorded the payment intent rather than the charge, so
+        // resolve through Stripe and re-check against this tenant.
+        try {
+          const probe = await stripe.charges.retrieve(charge_id);
+          const pi = typeof probe.payment_intent === "string"
+            ? probe.payment_intent
+            : probe.payment_intent?.id;
+          if (pi) {
+            const { data: ownedByIntent } = await supabase
+              .from("payments")
+              .select("id")
+              .eq("company_id", companyId)
+              .eq("stripe_payment_intent_id", pi)
+              .maybeSingle();
+            owned = !!ownedByIntent;
+          }
+        } catch (e) {
+          console.warn("[manage-invoices] refund ownership probe failed:", (e as Error).message);
+        }
+      }
+
+      if (!owned) {
+        // Deliberately indistinguishable from "no such charge": confirming a
+        // charge exists but belongs to someone else is itself a disclosure.
+        console.error("[manage-invoices] refund refused: charge not owned by tenant", {
+          companyId,
+          charge_id,
+        });
+        return new Response(
+          JSON.stringify({ error: "Charge not found for this account" }),
+          { status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
 
       const refundParams: Stripe.RefundCreateParams = { charge: charge_id };
       if (typeof amount_cents === "number" && amount_cents > 0) {
@@ -2322,6 +2457,15 @@ serve(async (req) => {
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     console.error("[manage-invoices] Error:", msg);
+    if (error instanceof ConnectNotReadyError) {
+      // 409, with `code`, so the Payments screen can show "Connect your Stripe
+      // account" rather than an opaque error. Not 500: nothing is broken --
+      // this tenant simply has not finished onboarding.
+      return new Response(
+        JSON.stringify({ error: msg, code: error.code }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: error.status },
+      );
+    }
     if (error instanceof TenantAuthError) {
       // Tenant boundary rejections carry their own status (404 for a row that
       // is not in the caller's company — deliberately indistinguishable from

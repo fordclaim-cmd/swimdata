@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -69,9 +70,14 @@ serve(async (req) => {
     const isCard = payment_method_type !== "us_bank_account";
     const surchargeCents = isCard ? Math.round(chargeCents * CC_SURCHARGE_PCT) : 0;
 
-    const stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") || "", {
-      apiVersion: "2025-08-27.basil",
-    });
+    // The homeowner's deposit belongs to the pool company, so it is charged on
+    // THEIR connected account -- never the platform's. Throws
+    // ConnectNotReadyError (409) if they have not finished onboarding, which is
+    // the correct answer: we cannot take this money on their behalf yet.
+    //
+    // This also replaces `new Stripe(env || "")`, which throws an opaque
+    // "Neither apiKey nor config.authenticator provided" on a missing key.
+    const stripe = await connectedStripe(supabaseAdmin, caller.companyId);
 
     // Find or create Stripe customer
     let customerId: string | undefined;
@@ -144,6 +150,14 @@ serve(async (req) => {
     });
   } catch (error) {
     console.error("Error creating deposit checkout:", error);
+    if (error instanceof ConnectNotReadyError) {
+      // 409 with a code so the quote screen can prompt the owner to connect
+      // Stripe, rather than showing the homeowner a generic failure.
+      return new Response(
+        JSON.stringify({ error: error.message, code: error.code }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: error.status },
+      );
+    }
     if (error instanceof TenantAuthError) {
       return new Response(JSON.stringify({ error: error.message }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },

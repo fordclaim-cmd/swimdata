@@ -31,6 +31,7 @@ const OnlinePaymentsTab = lazy(() => import("@/pages/settings/OnlinePaymentsTab"
 const ClientHubPreviewTab = lazy(() => import("@/pages/settings/ClientHubPreviewTab"));
 const ManageTeamTab = lazy(() => import("@/pages/settings/ManageTeamTab"));
 const BillingTab = lazy(() => import("@/pages/settings/BillingTab"));
+const PaymentsTab = lazy(() => import("@/pages/settings/PaymentsTab"));
 
 type SettingsSection = string;
 
@@ -70,7 +71,12 @@ export default function Settings() {
   // subscription is the owner's to change, and both billing edge functions
   // require the `owner` company_role anyway.
   const businessItems = showAdminSection
-    ? [...businessManagementItems, ...(isAdmin ? [{ id: "billing", label: "Billing", icon: Wallet }] : [])]
+    ? [...businessManagementItems, ...(isAdmin
+        ? [
+            { id: "payments", label: "Payments", icon: CreditCard },
+            { id: "billing", label: "Billing", icon: Wallet },
+          ]
+        : [])]
     : [];
 
   const accountItems = [
@@ -102,6 +108,7 @@ export default function Settings() {
       case "online-payments": return <OnlinePaymentsTab />;
       case "expense-tracking": return <ExpenseTrackingTab />;
       case "client-hub": return <ClientHubPreviewTab />;
+      case "payments": return isAdmin ? <PaymentsTab /> : <ProfileTab />;
       case "billing": return isAdmin ? <BillingTab /> : <ProfileTab />;
       case "profile": return <ProfileTab />;
       case "users": return <ManageTeamTab />;
