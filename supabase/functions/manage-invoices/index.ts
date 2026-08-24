@@ -321,6 +321,31 @@ serve(async (req) => {
       }));
       await supabase.from("invoice_line_items").insert(lineItemRows);
 
+      // Advance the source job to "invoiced".
+      //
+      // Nothing did this before, so a job that had been billed stayed at
+      // "complete" forever -- it kept showing up in the uninvoiced list, and
+      // the obvious way to clear it is to invoice it again. The job_status enum
+      // has had an `invoiced` value the whole time with nothing ever setting it.
+      //
+      // Scoped by company_id as well as id: this client is service-role, so RLS
+      // does not apply and the tenant predicate has to be explicit.
+      // Non-fatal -- the invoice is already created, and failing the whole call
+      // here would leave the caller retrying and duplicating it.
+      if (job_id) {
+        const { error: jobStatusError } = await supabase
+          .from("jobs")
+          .update({ status: "invoiced" })
+          .eq("id", job_id)
+          .eq("company_id", companyId);
+        if (jobStatusError) {
+          console.error("[manage-invoices] invoice created but job not marked invoiced", {
+            job_id,
+            error: jobStatusError,
+          });
+        }
+      }
+
       return new Response(JSON.stringify({ invoice }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });

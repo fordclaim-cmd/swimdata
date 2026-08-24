@@ -332,6 +332,10 @@ export default function QuoteCreate() {
         deposit_mode: depositMode,
         deposit_type: depositMode === "deposit" ? depositType : depositMode === "schedule" ? scheduleType : "percent",
         deposit_value: depositMode === "deposit" ? depositValue : 0,
+        // The originating request. Was read from the URL and used to mark the
+        // request "converted" (below) without ever recording WHAT it converted
+        // into, leaving quotes.request_id permanently null.
+        ...(requestId ? { request_id: requestId } : {}),
       }).select("id").single();
 
       if (qErr) throw qErr;

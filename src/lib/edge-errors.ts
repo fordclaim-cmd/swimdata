@@ -50,6 +50,41 @@ export async function extractEdgeFunctionError(
 }
 
 /**
+ * Like `extractEdgeFunctionError`, but also returns the machine-readable
+ * `code` an edge function may attach alongside the message.
+ *
+ * Some failures are not really errors — a tenant that has not finished Stripe
+ * Connect onboarding gets a 409 with `code: "not_connected"` so the caller can
+ * offer the onboarding link instead of a dead-end toast. The message alone is
+ * not enough to branch on without string-matching prose.
+ */
+export async function extractEdgeFunctionErrorDetails(
+  error: unknown,
+  data?: unknown,
+): Promise<{ message: string; code?: string }> {
+  const message = await extractEdgeFunctionError(error, data);
+
+  const codeFrom = (body: unknown): string | undefined => {
+    if (body && typeof body === "object" && typeof (body as any).code === "string") {
+      return (body as any).code;
+    }
+    return undefined;
+  };
+
+  // 200-with-error-body case.
+  const fromData = codeFrom(data);
+  if (fromData) return { message, code: fromData };
+
+  const ctx = (error as any)?.context;
+  if (ctx && typeof ctx.clone === "function") {
+    try {
+      return { message, code: codeFrom(await ctx.clone().json()) };
+    } catch { /* body already read, or not JSON */ }
+  }
+  return { message };
+}
+
+/**
  * Synchronous variant used by the global `functions.invoke` wrapper.
  * The Response body has already been read into `cached` by then.
  */

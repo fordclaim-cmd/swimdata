@@ -23,6 +23,8 @@ import { MoneyInput } from "@/components/ui/money-input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import PaymentReceiptEmailDialog from "@/components/PaymentReceiptEmailDialog";
+import { ToastAction } from "@/components/ui/toast";
+import { extractEdgeFunctionErrorDetails } from "@/lib/edge-errors";
 
 /** Statuses that still owe money and can therefore take a payment. */
 const PAYABLE_STATUSES: Database["public"]["Enums"]["invoice_status"][] = ["draft", "sent", "partial"];
@@ -266,8 +268,29 @@ export default function CollectPayment() {
           note: nameOnCard ? `${methodLabel} — ${nameOnCard}` : undefined,
         },
       });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
+      if (error || data?.error) {
+        // A tenant that has not finished Stripe Connect onboarding gets a 409
+        // with a `code`, not a breakage. Show the actual reason and a way to
+        // fix it — supabase-js otherwise surfaces only "Edge Function returned
+        // a non-2xx status code", which tells the office nothing.
+        const { message, code } = await extractEdgeFunctionErrorDetails(error, data);
+        if (code === "not_connected" || code === "charges_disabled") {
+          toast({
+            title: code === "not_connected"
+              ? "Connect a Stripe account first"
+              : "Stripe account still verifying",
+            description: message,
+            variant: "destructive",
+            action: (
+              <ToastAction altText="Open payment settings" onClick={() => navigate("/settings?tab=payments")}>
+                Set up
+              </ToastAction>
+            ),
+          });
+          return;
+        }
+        throw new Error(message);
+      }
 
       // A Checkout redirect leaves the money uncollected until Stripe says
       // otherwise, so nothing is marked paid on this side of the trip.
