@@ -48,11 +48,25 @@ const requestTypeConfig: Record<string, { label: string; color: string; dot: str
   "Filter Clean": { label: "Filter Clean", color: "bg-cyan-50 text-cyan-700 border-cyan-200", dot: "bg-cyan-500" },
 };
 
-// Statuses a user can pick manually. overdue/unscheduled are derived; converted is set by the conversion flow.
-const MANUAL_STATUS_KEYS = ["new", "assessment_complete", "archived"] as const;
+// Statuses a user can pick manually.
+//
+// These MUST be values of the request_status enum. Two of the three previous
+// entries -- "assessment_complete" and "archived" -- exist in no enum at all, so
+// picking either raised Postgres 22P02 and the status silently never changed.
+// ("archived" is real, but only for customer_status; "closed" is its equivalent
+// here.) `converted` is omitted deliberately: it is set by the quote/job
+// conversion flow, and letting someone set it by hand would claim a conversion
+// that never happened. overdue/today/upcoming/unscheduled are derived for
+// display and are likewise not selectable.
+const MANUAL_STATUS_KEYS = ["new", "triaged", "scheduled", "closed", "cancelled"] as const;
 
 const statusConfig: Record<string, { label: string; color: string }> = {
   new: { label: "New", color: "bg-blue-500" },
+  triaged: { label: "Triaged", color: "bg-violet-500" },
+  closed: { label: "Closed", color: "bg-muted-foreground" },
+  cancelled: { label: "Cancelled", color: "bg-destructive" },
+  // Not an enum value -- kept only so any historic row carrying it still renders
+  // a label rather than an empty badge.
   assessment_complete: { label: "Assessment Complete", color: "bg-emerald-500" },
   overdue: { label: "Overdue", color: "bg-destructive" },
   today: { label: "Today", color: "bg-amber-500" },
@@ -104,7 +118,7 @@ export default function RequestDetail() {
     queryKey: ["request", id],
     queryFn: async () => {
       const { data, error } = await supabase
-        .from("requests")
+        .from("work_orders")
         .select("*, customers(id, name, email, phone, status, address, city, state, zip, lead_pipeline_status), locations(id, name, address, city, state, zip, gate_code, notes, service_notes)")
         .eq("id", id!)
         .single();
@@ -171,7 +185,17 @@ export default function RequestDetail() {
 
   const updateStatus = useMutation({
     mutationFn: async (newStatus: string) => {
-      const { error } = await supabase.from("requests").update({ status: newStatus as any }).eq("id", id!);
+      // Triage is the step between "a customer asked" and "we committed to
+      // doing it". Recording who reviewed it and when is the entire value of
+      // the state -- without it "triaged" is just a different colour of badge.
+      // Stamped only on the first transition so re-triaging keeps the original
+      // review time.
+      const patch: Record<string, unknown> = { status: newStatus };
+      if (newStatus === "triaged" && !request?.triaged_at) {
+        patch.triaged_at = new Date().toISOString();
+        patch.triaged_by = user?.id ?? null;
+      }
+      const { error } = await supabase.from("work_orders").update(patch as any).eq("id", id!);
       if (error) throw error;
     },
     onSuccess: () => {
@@ -184,7 +208,7 @@ export default function RequestDetail() {
 
   const updateAssignedTo = useMutation({
     mutationFn: async (newUserId: string) => {
-      const { error } = await supabase.from("requests").update({ assigned_to: newUserId || null }).eq("id", id!);
+      const { error } = await supabase.from("work_orders").update({ assigned_to: newUserId || null }).eq("id", id!);
       if (error) throw error;
     },
     onSuccess: () => {
@@ -200,7 +224,7 @@ export default function RequestDetail() {
     // Technicians assigned to the order may only move its schedule.
     if (!canEdit) {
       const { error } = await supabase
-        .from("requests")
+        .from("work_orders")
         .update({
           scheduled_date: editScheduledDate || null,
           scheduled_time: editScheduledTime || null,
@@ -225,9 +249,9 @@ export default function RequestDetail() {
             zip: ovZip.trim() || null,
           }
         : null;
-    const { error } = await supabase.from("requests").update({
+    const { error } = await supabase.from("work_orders").update({
       title: editTitle.trim() || request.title,
-      request_type: editType || null,
+      work_order_type: editType || null,
       description: editDescription.trim() || null,
       assigned_to: editAssignedTo || null,
       scheduled_date: editScheduledDate || null,
@@ -257,7 +281,7 @@ export default function RequestDetail() {
       return;
     }
     if (!confirm("Are you sure you want to delete this work order?")) return;
-    const { error } = await supabase.from("requests").delete().eq("id", id!);
+    const { error } = await supabase.from("work_orders").delete().eq("id", id!);
     if (error) {
       toast.error("Failed to delete");
     } else {
@@ -269,12 +293,14 @@ export default function RequestDetail() {
   };
 
   const handleArchive = async () => {
-    updateStatus.mutate("archived");
+    // Was "archived", which request_status does not define -- this button threw
+    // 22P02 every time it was pressed. "closed" is the enum's equivalent.
+    updateStatus.mutate("closed");
   };
 
   const startEditing = () => {
     setEditTitle(request.title || "");
-    setEditType(request.request_type || "");
+    setEditType(request.work_order_type || "");
     setEditDescription(request.description || "");
     setEditAssignedTo(request.assigned_to || "");
     setEditScheduledDate(request.scheduled_date || "");
@@ -349,10 +375,10 @@ export default function RequestDetail() {
         {/* Action buttons row */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
-            {request.request_type && requestTypeConfig[request.request_type] && (
-              <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${requestTypeConfig[request.request_type].color}`}>
-                <span className={`h-2 w-2 rounded-full ${requestTypeConfig[request.request_type].dot}`} />
-                {requestTypeConfig[request.request_type].label}
+            {request.work_order_type && requestTypeConfig[request.work_order_type] && (
+              <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${requestTypeConfig[request.work_order_type].color}`}>
+                <span className={`h-2 w-2 rounded-full ${requestTypeConfig[request.work_order_type].dot}`} />
+                {requestTypeConfig[request.work_order_type].label}
               </div>
             )}
           </div>
@@ -769,7 +795,7 @@ export default function RequestDetail() {
         {/* Type-specific fields */}
         <div className="md:order-7">
           {!editing && (
-            <WorkOrderCustomFields requestId={request.id} requestType={(request as any).request_type || null} />
+            <WorkOrderCustomFields requestId={request.id} requestType={(request as any).work_order_type || null} />
           )}
         </div>
 

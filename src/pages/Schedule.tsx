@@ -177,8 +177,8 @@ export default function Schedule() {
     if (!isAdmin) jobQuery.eq("assigned_agent_id", user!.id);
 
     const requestQuery = supabase
-      .from("requests")
-      .select("id, assigned_to, title, request_type, scheduled_date, scheduled_time, status, locations(id, name, address, lat, lng, customers(name))")
+      .from("work_orders")
+      .select("id, assigned_to, title, work_order_type, scheduled_date, scheduled_time, status, locations(id, name, address, lat, lng, customers(name))")
       .gte("scheduled_date", startStr)
       .lte("scheduled_date", endStr)
       .not("assigned_to", "is", null)
@@ -252,7 +252,7 @@ export default function Schedule() {
       completed_at: null,
       source: "request" as const,
       jobTitle: r.title,
-      requestType: r.request_type,
+      requestType: r.work_order_type,
       locations: r.locations,
     }));
 
@@ -274,8 +274,8 @@ export default function Schedule() {
           .in("status", ["unscheduled", "scheduled"])
           .order("scheduled_date"),
         supabase
-          .from("requests")
-          .select("id, request_type, property_id, customer_id, scheduled_date, locations(name, address, city, zip:zip, customers(name))")
+          .from("work_orders")
+          .select("id, work_order_type, property_id, customer_id, scheduled_date, locations(name, address, city, zip:zip, customers(name))")
           .is("assigned_to", null)
           .not("status", "in", "(closed,cancelled)")
           .order("created_at"),
@@ -292,7 +292,7 @@ export default function Schedule() {
       }));
       const requestItems: UnscheduledItem[] = (reqData || []).map((r: any) => ({
         id: r.id,
-        visit_type: r.request_type || "request",
+        visit_type: r.work_order_type || "request",
         property_id: r.property_id,
         customer_id: r.customer_id,
         scheduled_date: r.scheduled_date,

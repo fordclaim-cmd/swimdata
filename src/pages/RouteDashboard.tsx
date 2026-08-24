@@ -725,7 +725,7 @@ export default function RouteDashboard() {
           : r.status === "assessment_complete" || r.status === "converted"
             ? "completed"
             : r.status,
-      visit_type: r.request_type || "service_call",
+      visit_type: r.work_order_type || "service_call",
       route_order: r.route_order ?? 9998,
       notes: r.description || null,
       locations: resolvedLocation,
@@ -785,8 +785,8 @@ export default function RouteDashboard() {
       .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]);
 
     const requestsQuery = supabase
-      .from("requests")
-      .select("id, title, request_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
+      .from("work_orders")
+      .select("id, title, work_order_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
       .eq("scheduled_date", dateStr)
       .not("status", "in", "(closed,cancelled)")
       .not("assigned_to", "is", null);
@@ -872,7 +872,7 @@ export default function RouteDashboard() {
               scheduledTime: it.scheduled_time ?? null,
               isJob,
               isRequest,
-              requestType: isRequest ? it.request_type : undefined,
+              requestType: isRequest ? it.work_order_type : undefined,
               description: isRequest ? (it.description ?? null) : undefined,
               visitType: !isJob && !isRequest ? it.visit_type : undefined,
               jobType: isJob ? (VISIT_TYPE_LABELS[it.job_type] || it.job_type) : undefined,
@@ -1001,7 +1001,7 @@ export default function RouteDashboard() {
         return supabase.from("jobs").update({ route_order: i }).eq("id", String(v.id).replace(/^job-/, ""));
       }
       if ((v as any)._isRequest) {
-        return supabase.from("requests").update({ route_order: i }).eq("id", String(v.id).replace(/^request-/, ""));
+        return supabase.from("work_orders").update({ route_order: i }).eq("id", String(v.id).replace(/^request-/, ""));
       }
       return supabase.from("visits").update({ route_order: i }).eq("id", v.id);
     });
@@ -1275,7 +1275,7 @@ export default function RouteDashboard() {
         return supabase.from("jobs").update({ route_order: i }).eq("id", String(v.id).replace(/^job-/, ""));
       }
       if ((v as any)._isRequest) {
-        return supabase.from("requests").update({ route_order: i }).eq("id", String(v.id).replace(/^request-/, ""));
+        return supabase.from("work_orders").update({ route_order: i }).eq("id", String(v.id).replace(/^request-/, ""));
       }
       return supabase.from("visits").update({ route_order: i }).eq("id", v.id).eq("agent_id", selectedTechId).eq("scheduled_date", dateStr);
     });
@@ -1413,13 +1413,13 @@ export default function RouteDashboard() {
             // Work order without a linked property: persist coords on the override
             const reqId = String(v.id).replace("request-", "");
             const { data: reqRow } = await supabase
-              .from("requests")
+              .from("work_orders")
               .select("location_override")
               .eq("id", reqId)
               .maybeSingle();
             const prev = (reqRow?.location_override as any) || {};
             await supabase
-              .from("requests")
+              .from("work_orders")
               .update({
                 location_override: {
                   ...prev,

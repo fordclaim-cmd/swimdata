@@ -24,6 +24,8 @@ import {
   DropdownMenuSeparator, DropdownMenuTrigger, DropdownMenuLabel,
 } from "@/components/ui/dropdown-menu";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import MobileHeader from "@/components/MobileHeader";
 import StatusStripe from "@/components/patterns/StatusStripe";
 import InvoiceEmailDialog from "@/components/InvoiceEmailDialog";
@@ -64,6 +66,10 @@ export default function InvoiceDetail() {
   const [clientPreviewOpen, setClientPreviewOpen] = useState(false);
   // Void is destructive — confirm first.
   const [confirmVoidOpen, setConfirmVoidOpen] = useState(false);
+  // Writing off is not voiding — see the dialog copy below for why the two are
+  // kept separate rather than merged into one "cancel" action.
+  const [writeOffOpen, setWriteOffOpen] = useState(false);
+  const [writeOffReason, setWriteOffReason] = useState("");
   const [searchParams, setSearchParams] = useSearchParams();
 
   // Stripe Checkout sends the user back here after Collect Payment. The invoice
@@ -238,6 +244,34 @@ export default function InvoiceDetail() {
     }
   };
 
+  const handleWriteOff = async () => {
+    const reason = writeOffReason.trim();
+    if (!reason) {
+      toast({ title: "A reason is required", variant: "destructive" });
+      return;
+    }
+    setActionLoading("write_off");
+    try {
+      const { data, error } = await supabase.functions.invoke("manage-invoices", {
+        body: { action: "write_off", invoice_id: id, reason },
+      });
+      if (error) throw error;
+      if (data?.error) throw new Error(data.error);
+      toast({
+        title: "Written off as bad debt",
+        description: `${formatCents(data?.written_off_cents ?? balance)} recorded as uncollectible.`,
+      });
+      setWriteOffOpen(false);
+      setWriteOffReason("");
+      queryClient.invalidateQueries({ queryKey: ["invoice", id] });
+      queryClient.invalidateQueries({ queryKey: ["invoices"] });
+    } catch (err: any) {
+      toast({ title: "Could not write off", description: err.message, variant: "destructive" });
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const formatCents = (cents: number) =>
     `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
 
@@ -379,6 +413,15 @@ export default function InvoiceDetail() {
                     >
                       <Ban className="h-4 w-4 mr-2" /> Void Invoice
                     </DropdownMenuItem>
+                    {balance > 0 && (
+                      <DropdownMenuItem
+                        onClick={() => setWriteOffOpen(true)}
+                        disabled={!!actionLoading}
+                        className="text-destructive focus:text-destructive"
+                      >
+                        <Ban className="h-4 w-4 mr-2" /> Write Off as Bad Debt
+                      </DropdownMenuItem>
+                    )}
                   </>
                 )}
               </DropdownMenuContent>
@@ -700,6 +743,44 @@ export default function InvoiceDetail() {
 
 
       {/* Void confirmation */}
+      <AlertDialog open={writeOffOpen} onOpenChange={setWriteOffOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Write off {formatCents(balance)} as bad debt?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Use this when the invoice was correct but you have given up collecting it. It stays
+              on the books as a loss, which keeps your collection figures honest and the amount
+              deductible. To cancel an invoice that should never have been raised, void it instead.
+              Any payments already received are kept.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="space-y-2">
+            <Label htmlFor="write-off-reason">Reason</Label>
+            <Textarea
+              id="write-off-reason"
+              value={writeOffReason}
+              onChange={(e) => setWriteOffReason(e.target.value)}
+              placeholder="e.g. Customer unreachable after six attempts; account closed"
+              rows={3}
+            />
+            <p className="text-xs text-muted-foreground">
+              Recorded against the invoice. Required — an unexplained write-off is impossible to
+              reconstruct at year end.
+            </p>
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={!!actionLoading}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={!!actionLoading || !writeOffReason.trim()}
+              onClick={(e) => { e.preventDefault(); handleWriteOff(); }}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              Write Off
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       <AlertDialog open={confirmVoidOpen} onOpenChange={setConfirmVoidOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>

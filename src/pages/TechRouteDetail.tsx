@@ -172,8 +172,8 @@ export default function TechRouteDetail() {
           .eq("scheduled_date", date)
           .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]),
         supabase
-          .from("requests")
-          .select("id, title, description, request_type, status, updated_at, scheduled_date, scheduled_time, route_order, property_id, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+          .from("work_orders")
+          .select("id, title, description, work_order_type, status, updated_at, scheduled_date, scheduled_time, route_order, property_id, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
           .eq("assigned_to", techId)
           .eq("scheduled_date", date)
           .not("status", "in", "(closed,cancelled)"),
@@ -271,7 +271,7 @@ export default function TechRouteDetail() {
       scheduledTime: r.scheduled_time,
       isJob: false,
       isRequest: true,
-      requestType: r.request_type,
+      requestType: r.work_order_type,
       description: r.description ?? null,
       lat: r.locations?.lat ?? null,
       lng: r.locations?.lng ?? null,
@@ -381,7 +381,7 @@ export default function TechRouteDetail() {
         return supabase.from("jobs").update({ route_order: i }).eq("id", s.id).eq("assigned_agent_id", techId).eq("scheduled_date", date);
       }
       if (s.isRequest) {
-        return supabase.from("requests").update({ route_order: i }).eq("id", s.id).eq("assigned_to", techId).eq("scheduled_date", date);
+        return supabase.from("work_orders").update({ route_order: i }).eq("id", s.id).eq("assigned_to", techId).eq("scheduled_date", date);
       }
       return supabase.from("visits").update({ route_order: i }).eq("id", s.id).eq("agent_id", techId).eq("scheduled_date", date);
     });
@@ -518,7 +518,7 @@ export default function TechRouteDetail() {
         return supabase.from("jobs").update({ route_order: i }).eq("id", s.id).eq("assigned_agent_id", techId).eq("scheduled_date", date);
       }
       if (s.isRequest) {
-        return supabase.from("requests").update({ route_order: i }).eq("id", s.id).eq("assigned_to", techId).eq("scheduled_date", date);
+        return supabase.from("work_orders").update({ route_order: i }).eq("id", s.id).eq("assigned_to", techId).eq("scheduled_date", date);
       }
       return supabase.from("visits").update({ route_order: i }).eq("id", s.id).eq("agent_id", techId).eq("scheduled_date", date);
     });

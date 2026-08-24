@@ -152,13 +152,13 @@ Deno.serve(async (req) => {
   // ============================================================
   await run("Create request (status=new)", async () => {
     const { data, error } = await admin
-      .from("requests")
+      .from("work_orders")
       .insert({
         company_id: caller.companyId,
         customer_id: ctx.customerId,
         location_id: ctx.locationId,
         title: `${TEST_TAG} Request`,
-        request_type: "quote",
+        work_order_type: "quote",
         status: "new",
         created_by: caller.userId,
       })

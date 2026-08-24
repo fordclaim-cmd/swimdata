@@ -109,7 +109,7 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
         // value outside the enum fails the cast and 400s the WHOLE query, so
         // this panel showed no requests at all rather than hiding dead ones.
         supabase
-          .from("requests")
+          .from("work_orders")
           .select(
             "id, assigned_to, status, scheduled_time, route_order, title, created_at, created_by, updated_at, location_override, customers(name, address), locations(name, address)"
           )

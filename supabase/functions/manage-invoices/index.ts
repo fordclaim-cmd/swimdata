@@ -635,9 +635,16 @@ serve(async (req) => {
 
       if (!inv.stripe_invoice_id) {
         // Preserve amount_paid: zeroing it erased real partial payments.
+        // voided_at / void_reason existed from the start and were never written,
+        // so a voided invoice recorded neither when nor why.
         await supabase
           .from("invoices")
-          .update({ status: "void" })
+          .update({
+            status: "void",
+            voided_at: new Date().toISOString(),
+            void_reason: (body.reason as string)?.slice(0, 500) || null,
+            voided_by: userId,
+          })
           .eq("id", invoice_id)
           .eq("company_id", companyId);
         return new Response(JSON.stringify({ success: true }), {
@@ -666,13 +673,91 @@ serve(async (req) => {
       // rejects voiding paid invoices above, so paid never reaches here.)
       await supabase
         .from("invoices")
-        .update({ status: "void" })
+        .update({
+          status: "void",
+          voided_at: new Date().toISOString(),
+          void_reason: (body.reason as string)?.slice(0, 500) || null,
+          voided_by: userId,
+        })
         .eq("id", invoice_id)
         .eq("company_id", companyId);
 
       return new Response(JSON.stringify({ success: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
+    }
+
+    // ── WRITE OFF AS BAD DEBT ──
+    //
+    // Distinct from void, and the distinction is the whole point. Void says the
+    // invoice should never have existed and removes it from receivables.
+    // Write-off says it was legitimate and will not be collected -- it stays in
+    // the history as a loss, which is what makes it deductible and what keeps
+    // collection-rate reporting honest. `bad_debt` has been in the
+    // invoice_status enum since the beginning with nothing able to set it.
+    if (action === "write_off") {
+      const { invoice_id, reason } = body;
+      if (!invoice_id) throw new Error("invoice_id required");
+      if (!reason || !String(reason).trim()) {
+        // Required, unlike void's optional reason: an unexplained write-off is
+        // a hole in the books that nobody can reconstruct later.
+        throw new Error("A reason is required to write off an invoice");
+      }
+
+      const { data: inv } = await supabase
+        .from("invoices")
+        .select("id, status, amount_due, amount_paid, stripe_invoice_id")
+        .eq("id", invoice_id)
+        .eq("company_id", companyId)
+        .single();
+      if (!inv) throw new Error("Invoice not found");
+
+      const outstanding = (inv.amount_due || 0) - (inv.amount_paid || 0);
+      if (outstanding <= 0) {
+        throw new Error("Nothing to write off — this invoice is fully paid.");
+      }
+      if (inv.status === "void") {
+        throw new Error("This invoice was voided, so there is no debt to write off.");
+      }
+      if (inv.status === "bad_debt") {
+        return new Response(JSON.stringify({ success: true, already: true }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      // Stop Stripe chasing a debt we have given up on. Best-effort: the
+      // write-off is our accounting decision and must not fail because Stripe
+      // is unreachable or the invoice was already voided there.
+      if (inv.stripe_invoice_id) {
+        try {
+          const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+          if (stripeInv.status !== "void" && stripeInv.status !== "paid") {
+            await stripe.invoices.voidInvoice(inv.stripe_invoice_id);
+          }
+        } catch (e) {
+          console.warn("[manage-invoices] write-off: could not void in Stripe", (e as Error).message);
+        }
+      }
+
+      // amount_paid is preserved deliberately: a partly-paid invoice written off
+      // is a loss of the REMAINDER, and zeroing it would erase money actually
+      // collected.
+      const { error: woErr } = await supabase
+        .from("invoices")
+        .update({
+          status: "bad_debt",
+          written_off_at: new Date().toISOString(),
+          write_off_reason: String(reason).slice(0, 500),
+          written_off_by: userId,
+        })
+        .eq("id", invoice_id)
+        .eq("company_id", companyId);
+      if (woErr) throw woErr;
+
+      return new Response(
+        JSON.stringify({ success: true, written_off_cents: outstanding }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
     }
 
     // ── UPDATE INVOICE ──

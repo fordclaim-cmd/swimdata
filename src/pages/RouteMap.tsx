@@ -704,7 +704,7 @@ export default function RouteMap() {
           }
           if (s.kind === "request") {
             let q = (supabase as any)
-              .from("requests")
+              .from("work_orders")
               .update({ route_order: i })
               .eq("id", s.id);
             if (agentFilter) q = q.eq("assigned_to", agentFilter);
@@ -776,7 +776,7 @@ export default function RouteMap() {
               // Store ONLY coords so the address itself keeps resolving live from
               // the linked property / customer record.
               (supabase as any)
-                .from("requests")
+                .from("work_orders")
                 .update({ location_override: { lat: res.lat, lng: res.lng } })
                 .eq("id", stop.id)
                 .is("location_override", null)

@@ -2225,7 +2225,7 @@ export type Database = {
       }
       email_send_log: {
         Row: {
-          company_id: string
+          company_id: string | null
           created_at: string
           entity_id: string | null
           entity_type: string | null
@@ -2239,7 +2239,7 @@ export type Database = {
           template_name: string | null
         }
         Insert: {
-          company_id?: string
+          company_id?: string | null
           created_at?: string
           entity_id?: string | null
           entity_type?: string | null
@@ -2253,7 +2253,7 @@ export type Database = {
           template_name?: string | null
         }
         Update: {
-          company_id?: string
+          company_id?: string | null
           created_at?: string
           entity_id?: string | null
           entity_type?: string | null
@@ -3145,7 +3145,10 @@ export type Database = {
           updated_at: string
           void_reason: string | null
           voided_at: string | null
+          voided_by: string | null
+          write_off_reason: string | null
           written_off_at: string | null
+          written_off_by: string | null
         }
         Insert: {
           accept_ach?: boolean | null
@@ -3177,7 +3180,10 @@ export type Database = {
           updated_at?: string
           void_reason?: string | null
           voided_at?: string | null
+          voided_by?: string | null
+          write_off_reason?: string | null
           written_off_at?: string | null
+          written_off_by?: string | null
         }
         Update: {
           accept_ach?: boolean | null
@@ -3209,7 +3215,10 @@ export type Database = {
           updated_at?: string
           void_reason?: string | null
           voided_at?: string | null
+          voided_by?: string | null
+          write_off_reason?: string | null
           written_off_at?: string | null
+          written_off_by?: string | null
         }
         Relationships: [
           {
@@ -3234,11 +3243,11 @@ export type Database = {
             referencedColumns: ["company_id", "id"]
           },
           {
-            foreignKeyName: "invoices_job_id_fkey"
-            columns: ["job_id"]
+            foreignKeyName: "invoices_job_same_tenant"
+            columns: ["company_id", "job_id"]
             isOneToOne: false
             referencedRelation: "jobs"
-            referencedColumns: ["id"]
+            referencedColumns: ["company_id", "id"]
           },
           {
             foreignKeyName: "invoices_service_agreement_id_fkey"
@@ -3333,13 +3342,13 @@ export type Database = {
           priority: Database["public"]["Enums"]["job_priority"]
           property_id: string | null
           quote_id: string | null
-          request_id: string | null
           route_order: number | null
           scheduled_date: string | null
           scheduled_time: string | null
           status: Database["public"]["Enums"]["job_status"]
           title: string
           updated_at: string
+          work_order_id: string | null
         }
         Insert: {
           actual_cost?: number | null
@@ -3360,13 +3369,13 @@ export type Database = {
           priority?: Database["public"]["Enums"]["job_priority"]
           property_id?: string | null
           quote_id?: string | null
-          request_id?: string | null
           route_order?: number | null
           scheduled_date?: string | null
           scheduled_time?: string | null
           status?: Database["public"]["Enums"]["job_status"]
           title: string
           updated_at?: string
+          work_order_id?: string | null
         }
         Update: {
           actual_cost?: number | null
@@ -3387,13 +3396,13 @@ export type Database = {
           priority?: Database["public"]["Enums"]["job_priority"]
           property_id?: string | null
           quote_id?: string | null
-          request_id?: string | null
           route_order?: number | null
           scheduled_date?: string | null
           scheduled_time?: string | null
           status?: Database["public"]["Enums"]["job_status"]
           title?: string
           updated_at?: string
+          work_order_id?: string | null
         }
         Relationships: [
           {
@@ -3418,39 +3427,46 @@ export type Database = {
             referencedColumns: ["company_id", "id"]
           },
           {
-            foreignKeyName: "jobs_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "jobs_property_same_tenant"
+            columns: ["company_id", "property_id"]
             isOneToOne: false
             referencedRelation: "locations"
-            referencedColumns: ["id"]
+            referencedColumns: ["company_id", "id"]
           },
           {
-            foreignKeyName: "jobs_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "jobs_property_same_tenant"
+            columns: ["company_id", "property_id"]
             isOneToOne: false
             referencedRelation: "properties"
-            referencedColumns: ["id"]
+            referencedColumns: ["company_id", "id"]
           },
           {
-            foreignKeyName: "jobs_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "jobs_property_same_tenant"
+            columns: ["company_id", "property_id"]
             isOneToOne: false
             referencedRelation: "v_property_water"
-            referencedColumns: ["property_id"]
+            referencedColumns: ["company_id", "property_id"]
           },
           {
-            foreignKeyName: "jobs_quote_id_fkey"
-            columns: ["quote_id"]
+            foreignKeyName: "jobs_quote_same_tenant"
+            columns: ["company_id", "quote_id"]
             isOneToOne: false
             referencedRelation: "quotes"
-            referencedColumns: ["id"]
+            referencedColumns: ["company_id", "id"]
           },
           {
-            foreignKeyName: "jobs_request_id_fkey"
-            columns: ["request_id"]
+            foreignKeyName: "jobs_work_order_same_tenant"
+            columns: ["company_id", "work_order_id"]
             isOneToOne: false
             referencedRelation: "requests"
-            referencedColumns: ["id"]
+            referencedColumns: ["company_id", "id"]
+          },
+          {
+            foreignKeyName: "jobs_work_order_same_tenant"
+            columns: ["company_id", "work_order_id"]
+            isOneToOne: false
+            referencedRelation: "work_orders"
+            referencedColumns: ["company_id", "id"]
           },
         ]
       }
@@ -4281,6 +4297,8 @@ export type Database = {
           created_at: string
           created_by: string | null
           customer_id: string
+          decline_reason: string | null
+          declined_at: string | null
           deposit_mode: string | null
           deposit_paid_cents: number
           deposit_required_cents: number
@@ -4293,7 +4311,6 @@ export type Database = {
           property_id: string | null
           quote_number: number | null
           rejected_at: string | null
-          request_id: string | null
           sent_at: string | null
           status: Database["public"]["Enums"]["quote_status"]
           subject: string | null
@@ -4302,6 +4319,8 @@ export type Database = {
           tax_rate: number | null
           updated_at: string
           valid_until: string | null
+          viewed_at: string | null
+          work_order_id: string | null
         }
         Insert: {
           amount_total?: number
@@ -4312,6 +4331,8 @@ export type Database = {
           created_at?: string
           created_by?: string | null
           customer_id: string
+          decline_reason?: string | null
+          declined_at?: string | null
           deposit_mode?: string | null
           deposit_paid_cents?: number
           deposit_required_cents?: number
@@ -4324,7 +4345,6 @@ export type Database = {
           property_id?: string | null
           quote_number?: number | null
           rejected_at?: string | null
-          request_id?: string | null
           sent_at?: string | null
           status?: Database["public"]["Enums"]["quote_status"]
           subject?: string | null
@@ -4333,6 +4353,8 @@ export type Database = {
           tax_rate?: number | null
           updated_at?: string
           valid_until?: string | null
+          viewed_at?: string | null
+          work_order_id?: string | null
         }
         Update: {
           amount_total?: number
@@ -4343,6 +4365,8 @@ export type Database = {
           created_at?: string
           created_by?: string | null
           customer_id?: string
+          decline_reason?: string | null
+          declined_at?: string | null
           deposit_mode?: string | null
           deposit_paid_cents?: number
           deposit_required_cents?: number
@@ -4355,7 +4379,6 @@ export type Database = {
           property_id?: string | null
           quote_number?: number | null
           rejected_at?: string | null
-          request_id?: string | null
           sent_at?: string | null
           status?: Database["public"]["Enums"]["quote_status"]
           subject?: string | null
@@ -4364,6 +4387,8 @@ export type Database = {
           tax_rate?: number | null
           updated_at?: string
           valid_until?: string | null
+          viewed_at?: string | null
+          work_order_id?: string | null
         }
         Relationships: [
           {
@@ -4388,32 +4413,39 @@ export type Database = {
             referencedColumns: ["company_id", "id"]
           },
           {
-            foreignKeyName: "quotes_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "quotes_property_same_tenant"
+            columns: ["company_id", "property_id"]
             isOneToOne: false
             referencedRelation: "locations"
-            referencedColumns: ["id"]
+            referencedColumns: ["company_id", "id"]
           },
           {
-            foreignKeyName: "quotes_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "quotes_property_same_tenant"
+            columns: ["company_id", "property_id"]
             isOneToOne: false
             referencedRelation: "properties"
-            referencedColumns: ["id"]
+            referencedColumns: ["company_id", "id"]
           },
           {
-            foreignKeyName: "quotes_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "quotes_property_same_tenant"
+            columns: ["company_id", "property_id"]
             isOneToOne: false
             referencedRelation: "v_property_water"
-            referencedColumns: ["property_id"]
+            referencedColumns: ["company_id", "property_id"]
           },
           {
-            foreignKeyName: "quotes_request_id_fkey"
-            columns: ["request_id"]
+            foreignKeyName: "quotes_work_order_same_tenant"
+            columns: ["company_id", "work_order_id"]
             isOneToOne: false
             referencedRelation: "requests"
-            referencedColumns: ["id"]
+            referencedColumns: ["company_id", "id"]
+          },
+          {
+            foreignKeyName: "quotes_work_order_same_tenant"
+            columns: ["company_id", "work_order_id"]
+            isOneToOne: false
+            referencedRelation: "work_orders"
+            referencedColumns: ["company_id", "id"]
           },
         ]
       }
@@ -4731,188 +4763,6 @@ export type Database = {
             isOneToOne: false
             referencedRelation: "v_property_water"
             referencedColumns: ["company_id", "property_id"]
-          },
-        ]
-      }
-      request_comments: {
-        Row: {
-          body: string
-          company_id: string
-          created_at: string
-          id: string
-          request_id: string
-          user_id: string | null
-        }
-        Insert: {
-          body: string
-          company_id?: string
-          created_at?: string
-          id?: string
-          request_id: string
-          user_id?: string | null
-        }
-        Update: {
-          body?: string
-          company_id?: string
-          created_at?: string
-          id?: string
-          request_id?: string
-          user_id?: string | null
-        }
-        Relationships: [
-          {
-            foreignKeyName: "request_comments_company_id_fkey"
-            columns: ["company_id"]
-            isOneToOne: false
-            referencedRelation: "companies"
-            referencedColumns: ["id"]
-          },
-          {
-            foreignKeyName: "request_comments_company_id_fkey"
-            columns: ["company_id"]
-            isOneToOne: false
-            referencedRelation: "v_company_usage"
-            referencedColumns: ["company_id"]
-          },
-          {
-            foreignKeyName: "request_comments_request_id_fkey"
-            columns: ["request_id"]
-            isOneToOne: false
-            referencedRelation: "requests"
-            referencedColumns: ["id"]
-          },
-          {
-            foreignKeyName: "request_comments_user_id_fkey"
-            columns: ["user_id"]
-            isOneToOne: false
-            referencedRelation: "profiles"
-            referencedColumns: ["id"]
-          },
-          {
-            foreignKeyName: "request_comments_user_id_fkey"
-            columns: ["user_id"]
-            isOneToOne: false
-            referencedRelation: "user_roles"
-            referencedColumns: ["id"]
-          },
-          {
-            foreignKeyName: "request_comments_user_id_fkey"
-            columns: ["user_id"]
-            isOneToOne: false
-            referencedRelation: "user_roles"
-            referencedColumns: ["user_id"]
-          },
-        ]
-      }
-      requests: {
-        Row: {
-          assigned_to: string | null
-          company_id: string
-          created_at: string
-          created_by: string | null
-          customer_id: string | null
-          description: string | null
-          due_date: string | null
-          id: string
-          location_override: string | null
-          priority: Database["public"]["Enums"]["job_priority"]
-          property_id: string | null
-          request_type: string | null
-          requested_date: string
-          route_order: number | null
-          scheduled_date: string | null
-          scheduled_time: string | null
-          source: string | null
-          status: Database["public"]["Enums"]["request_status"]
-          title: string
-          updated_at: string
-        }
-        Insert: {
-          assigned_to?: string | null
-          company_id?: string
-          created_at?: string
-          created_by?: string | null
-          customer_id?: string | null
-          description?: string | null
-          due_date?: string | null
-          id?: string
-          location_override?: string | null
-          priority?: Database["public"]["Enums"]["job_priority"]
-          property_id?: string | null
-          request_type?: string | null
-          requested_date?: string
-          route_order?: number | null
-          scheduled_date?: string | null
-          scheduled_time?: string | null
-          source?: string | null
-          status?: Database["public"]["Enums"]["request_status"]
-          title: string
-          updated_at?: string
-        }
-        Update: {
-          assigned_to?: string | null
-          company_id?: string
-          created_at?: string
-          created_by?: string | null
-          customer_id?: string | null
-          description?: string | null
-          due_date?: string | null
-          id?: string
-          location_override?: string | null
-          priority?: Database["public"]["Enums"]["job_priority"]
-          property_id?: string | null
-          request_type?: string | null
-          requested_date?: string
-          route_order?: number | null
-          scheduled_date?: string | null
-          scheduled_time?: string | null
-          source?: string | null
-          status?: Database["public"]["Enums"]["request_status"]
-          title?: string
-          updated_at?: string
-        }
-        Relationships: [
-          {
-            foreignKeyName: "requests_company_id_fkey"
-            columns: ["company_id"]
-            isOneToOne: false
-            referencedRelation: "companies"
-            referencedColumns: ["id"]
-          },
-          {
-            foreignKeyName: "requests_company_id_fkey"
-            columns: ["company_id"]
-            isOneToOne: false
-            referencedRelation: "v_company_usage"
-            referencedColumns: ["company_id"]
-          },
-          {
-            foreignKeyName: "requests_customer_id_fkey"
-            columns: ["customer_id"]
-            isOneToOne: false
-            referencedRelation: "customers"
-            referencedColumns: ["id"]
-          },
-          {
-            foreignKeyName: "requests_property_id_fkey"
-            columns: ["property_id"]
-            isOneToOne: false
-            referencedRelation: "locations"
-            referencedColumns: ["id"]
-          },
-          {
-            foreignKeyName: "requests_property_id_fkey"
-            columns: ["property_id"]
-            isOneToOne: false
-            referencedRelation: "properties"
-            referencedColumns: ["id"]
-          },
-          {
-            foreignKeyName: "requests_property_id_fkey"
-            columns: ["property_id"]
-            isOneToOne: false
-            referencedRelation: "v_property_water"
-            referencedColumns: ["property_id"]
           },
         ]
       }
@@ -5775,25 +5625,25 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "tasks_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "tasks_property_same_tenant"
+            columns: ["company_id", "property_id"]
             isOneToOne: false
             referencedRelation: "locations"
-            referencedColumns: ["id"]
+            referencedColumns: ["company_id", "id"]
           },
           {
-            foreignKeyName: "tasks_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "tasks_property_same_tenant"
+            columns: ["company_id", "property_id"]
             isOneToOne: false
             referencedRelation: "properties"
-            referencedColumns: ["id"]
+            referencedColumns: ["company_id", "id"]
           },
           {
-            foreignKeyName: "tasks_property_id_fkey"
-            columns: ["property_id"]
+            foreignKeyName: "tasks_property_same_tenant"
+            columns: ["company_id", "property_id"]
             isOneToOne: false
             referencedRelation: "v_property_water"
-            referencedColumns: ["property_id"]
+            referencedColumns: ["company_id", "property_id"]
           },
         ]
       }
@@ -6046,11 +5896,11 @@ export type Database = {
           media_type: string | null
           phase: string | null
           property_id: string | null
-          request_id: string | null
           storage_path: string
           taken_at: string
           taken_by: string | null
           visit_id: string | null
+          work_order_id: string | null
         }
         Insert: {
           body_of_water_id?: string | null
@@ -6070,11 +5920,11 @@ export type Database = {
           media_type?: string | null
           phase?: string | null
           property_id?: string | null
-          request_id?: string | null
           storage_path: string
           taken_at?: string
           taken_by?: string | null
           visit_id?: string | null
+          work_order_id?: string | null
         }
         Update: {
           body_of_water_id?: string | null
@@ -6094,11 +5944,11 @@ export type Database = {
           media_type?: string | null
           phase?: string | null
           property_id?: string | null
-          request_id?: string | null
           storage_path?: string
           taken_at?: string
           taken_by?: string | null
           visit_id?: string | null
+          work_order_id?: string | null
         }
         Relationships: [
           {
@@ -6172,13 +6022,6 @@ export type Database = {
             referencedColumns: ["property_id"]
           },
           {
-            foreignKeyName: "visit_photos_request_id_fkey"
-            columns: ["request_id"]
-            isOneToOne: false
-            referencedRelation: "requests"
-            referencedColumns: ["id"]
-          },
-          {
             foreignKeyName: "visit_photos_taken_by_fkey"
             columns: ["taken_by"]
             isOneToOne: false
@@ -6204,6 +6047,20 @@ export type Database = {
             columns: ["visit_id"]
             isOneToOne: false
             referencedRelation: "visits"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "visit_photos_work_order_id_fkey"
+            columns: ["work_order_id"]
+            isOneToOne: false
+            referencedRelation: "requests"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "visit_photos_work_order_id_fkey"
+            columns: ["work_order_id"]
+            isOneToOne: false
+            referencedRelation: "work_orders"
             referencedColumns: ["id"]
           },
         ]
@@ -6542,6 +6399,201 @@ export type Database = {
             isOneToOne: false
             referencedRelation: "service_agreements"
             referencedColumns: ["id"]
+          },
+        ]
+      }
+      work_order_comments: {
+        Row: {
+          body: string
+          company_id: string
+          created_at: string
+          id: string
+          user_id: string | null
+          work_order_id: string
+        }
+        Insert: {
+          body: string
+          company_id?: string
+          created_at?: string
+          id?: string
+          user_id?: string | null
+          work_order_id: string
+        }
+        Update: {
+          body?: string
+          company_id?: string
+          created_at?: string
+          id?: string
+          user_id?: string | null
+          work_order_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "work_order_comments_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_order_comments_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+          {
+            foreignKeyName: "work_order_comments_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_order_comments_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_order_comments_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["user_id"]
+          },
+          {
+            foreignKeyName: "work_order_comments_work_order_id_fkey"
+            columns: ["work_order_id"]
+            isOneToOne: false
+            referencedRelation: "requests"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_order_comments_work_order_id_fkey"
+            columns: ["work_order_id"]
+            isOneToOne: false
+            referencedRelation: "work_orders"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      work_orders: {
+        Row: {
+          assigned_to: string | null
+          company_id: string
+          created_at: string
+          created_by: string | null
+          customer_id: string | null
+          description: string | null
+          due_date: string | null
+          id: string
+          location_override: string | null
+          priority: Database["public"]["Enums"]["job_priority"]
+          property_id: string | null
+          requested_date: string
+          route_order: number | null
+          scheduled_date: string | null
+          scheduled_time: string | null
+          source: string | null
+          status: Database["public"]["Enums"]["work_order_status"]
+          title: string
+          triaged_at: string | null
+          triaged_by: string | null
+          updated_at: string
+          work_order_type: string | null
+        }
+        Insert: {
+          assigned_to?: string | null
+          company_id?: string
+          created_at?: string
+          created_by?: string | null
+          customer_id?: string | null
+          description?: string | null
+          due_date?: string | null
+          id?: string
+          location_override?: string | null
+          priority?: Database["public"]["Enums"]["job_priority"]
+          property_id?: string | null
+          requested_date?: string
+          route_order?: number | null
+          scheduled_date?: string | null
+          scheduled_time?: string | null
+          source?: string | null
+          status?: Database["public"]["Enums"]["work_order_status"]
+          title: string
+          triaged_at?: string | null
+          triaged_by?: string | null
+          updated_at?: string
+          work_order_type?: string | null
+        }
+        Update: {
+          assigned_to?: string | null
+          company_id?: string
+          created_at?: string
+          created_by?: string | null
+          customer_id?: string | null
+          description?: string | null
+          due_date?: string | null
+          id?: string
+          location_override?: string | null
+          priority?: Database["public"]["Enums"]["job_priority"]
+          property_id?: string | null
+          requested_date?: string
+          route_order?: number | null
+          scheduled_date?: string | null
+          scheduled_time?: string | null
+          source?: string | null
+          status?: Database["public"]["Enums"]["work_order_status"]
+          title?: string
+          triaged_at?: string | null
+          triaged_by?: string | null
+          updated_at?: string
+          work_order_type?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "work_orders_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_orders_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+          {
+            foreignKeyName: "work_orders_customer_id_fkey"
+            columns: ["customer_id"]
+            isOneToOne: false
+            referencedRelation: "customers"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_orders_property_id_fkey"
+            columns: ["property_id"]
+            isOneToOne: false
+            referencedRelation: "locations"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_orders_property_id_fkey"
+            columns: ["property_id"]
+            isOneToOne: false
+            referencedRelation: "properties"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_orders_property_id_fkey"
+            columns: ["property_id"]
+            isOneToOne: false
+            referencedRelation: "v_property_water"
+            referencedColumns: ["property_id"]
           },
         ]
       }
@@ -6987,13 +7039,6 @@ export type Database = {
             referencedColumns: ["property_id"]
           },
           {
-            foreignKeyName: "visit_photos_request_id_fkey"
-            columns: ["request_id"]
-            isOneToOne: false
-            referencedRelation: "requests"
-            referencedColumns: ["id"]
-          },
-          {
             foreignKeyName: "visit_photos_taken_by_fkey"
             columns: ["uploaded_by"]
             isOneToOne: false
@@ -7019,6 +7064,20 @@ export type Database = {
             columns: ["visit_id"]
             isOneToOne: false
             referencedRelation: "visits"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "visit_photos_work_order_id_fkey"
+            columns: ["request_id"]
+            isOneToOne: false
+            referencedRelation: "requests"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "visit_photos_work_order_id_fkey"
+            columns: ["request_id"]
+            isOneToOne: false
+            referencedRelation: "work_orders"
             referencedColumns: ["id"]
           },
         ]
@@ -7100,6 +7159,201 @@ export type Database = {
             isOneToOne: false
             referencedRelation: "user_roles"
             referencedColumns: ["user_id"]
+          },
+        ]
+      }
+      request_comments: {
+        Row: {
+          body: string | null
+          company_id: string | null
+          created_at: string | null
+          id: string | null
+          request_id: string | null
+          user_id: string | null
+        }
+        Insert: {
+          body?: string | null
+          company_id?: string | null
+          created_at?: string | null
+          id?: string | null
+          request_id?: string | null
+          user_id?: string | null
+        }
+        Update: {
+          body?: string | null
+          company_id?: string | null
+          created_at?: string | null
+          id?: string | null
+          request_id?: string | null
+          user_id?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "work_order_comments_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_order_comments_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+          {
+            foreignKeyName: "work_order_comments_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_order_comments_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_order_comments_user_id_fkey"
+            columns: ["user_id"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["user_id"]
+          },
+          {
+            foreignKeyName: "work_order_comments_work_order_id_fkey"
+            columns: ["request_id"]
+            isOneToOne: false
+            referencedRelation: "requests"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_order_comments_work_order_id_fkey"
+            columns: ["request_id"]
+            isOneToOne: false
+            referencedRelation: "work_orders"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      requests: {
+        Row: {
+          assigned_to: string | null
+          company_id: string | null
+          created_at: string | null
+          created_by: string | null
+          customer_id: string | null
+          description: string | null
+          due_date: string | null
+          id: string | null
+          location_override: string | null
+          priority: Database["public"]["Enums"]["job_priority"] | null
+          property_id: string | null
+          request_type: string | null
+          requested_date: string | null
+          route_order: number | null
+          scheduled_date: string | null
+          scheduled_time: string | null
+          source: string | null
+          status: Database["public"]["Enums"]["work_order_status"] | null
+          title: string | null
+          triaged_at: string | null
+          triaged_by: string | null
+          updated_at: string | null
+        }
+        Insert: {
+          assigned_to?: string | null
+          company_id?: string | null
+          created_at?: string | null
+          created_by?: string | null
+          customer_id?: string | null
+          description?: string | null
+          due_date?: string | null
+          id?: string | null
+          location_override?: string | null
+          priority?: Database["public"]["Enums"]["job_priority"] | null
+          property_id?: string | null
+          request_type?: string | null
+          requested_date?: string | null
+          route_order?: number | null
+          scheduled_date?: string | null
+          scheduled_time?: string | null
+          source?: string | null
+          status?: Database["public"]["Enums"]["work_order_status"] | null
+          title?: string | null
+          triaged_at?: string | null
+          triaged_by?: string | null
+          updated_at?: string | null
+        }
+        Update: {
+          assigned_to?: string | null
+          company_id?: string | null
+          created_at?: string | null
+          created_by?: string | null
+          customer_id?: string | null
+          description?: string | null
+          due_date?: string | null
+          id?: string | null
+          location_override?: string | null
+          priority?: Database["public"]["Enums"]["job_priority"] | null
+          property_id?: string | null
+          request_type?: string | null
+          requested_date?: string | null
+          route_order?: number | null
+          scheduled_date?: string | null
+          scheduled_time?: string | null
+          source?: string | null
+          status?: Database["public"]["Enums"]["work_order_status"] | null
+          title?: string | null
+          triaged_at?: string | null
+          triaged_by?: string | null
+          updated_at?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "work_orders_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_orders_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+          {
+            foreignKeyName: "work_orders_customer_id_fkey"
+            columns: ["customer_id"]
+            isOneToOne: false
+            referencedRelation: "customers"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_orders_property_id_fkey"
+            columns: ["property_id"]
+            isOneToOne: false
+            referencedRelation: "locations"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_orders_property_id_fkey"
+            columns: ["property_id"]
+            isOneToOne: false
+            referencedRelation: "properties"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "work_orders_property_id_fkey"
+            columns: ["property_id"]
+            isOneToOne: false
+            referencedRelation: "v_property_water"
+            referencedColumns: ["property_id"]
           },
         ]
       }
@@ -7387,6 +7641,7 @@ export type Database = {
         Args: { _agent: string; _day: number; _ids: string[] }
         Returns: number
       }
+      company_pool_count: { Args: { p_company: string }; Returns: number }
       create_company: {
         Args: {
           _name: string
@@ -7653,13 +7908,6 @@ export type Database = {
         | "chems_included"
       reading_kind: "numeric" | "picklist" | "boolean" | "text"
       record_scope: "all" | "assigned"
-      request_status:
-        | "new"
-        | "triaged"
-        | "scheduled"
-        | "converted"
-        | "closed"
-        | "cancelled"
       sub_status: "active" | "past_due" | "paused" | "cancelled"
       task_status: "open" | "in_progress" | "done" | "cancelled"
       visit_frequency:
@@ -7675,6 +7923,13 @@ export type Database = {
         | "skipped"
         | "cancelled"
       visit_type: "recurring" | "one_off" | "callback"
+      work_order_status:
+        | "new"
+        | "triaged"
+        | "scheduled"
+        | "converted"
+        | "closed"
+        | "cancelled"
     }
     CompositeTypes: {
       [_ in never]: never
@@ -7865,14 +8120,6 @@ export const Constants = {
       ],
       reading_kind: ["numeric", "picklist", "boolean", "text"],
       record_scope: ["all", "assigned"],
-      request_status: [
-        "new",
-        "triaged",
-        "scheduled",
-        "converted",
-        "closed",
-        "cancelled",
-      ],
       sub_status: ["active", "past_due", "paused", "cancelled"],
       task_status: ["open", "in_progress", "done", "cancelled"],
       visit_frequency: [
@@ -7890,6 +8137,14 @@ export const Constants = {
         "cancelled",
       ],
       visit_type: ["recurring", "one_off", "callback"],
+      work_order_status: [
+        "new",
+        "triaged",
+        "scheduled",
+        "converted",
+        "closed",
+        "cancelled",
+      ],
     },
   },
 } as const

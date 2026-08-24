@@ -33,11 +33,19 @@ export function RequestPhotos({ requestId, locationId, location }: Props) {
 
   
 
-  // Photos are scoped to the request's PROPERTY, not the request itself: there
-  // is no request_id column on visit_photos (or its location_photos view), so
-  // the property is the only association the schema can express. `location_id`
-  // is a select alias over property_id purely to satisfy LightboxPhoto, which
-  // is shared with call sites outside this file.
+  // Photos are scoped to the work order's PROPERTY, not the work order itself.
+  //
+  // The previous comment here claimed no such column existed. It did, and still
+  // does -- visit_photos.work_order_id, surfaced as location_photos.request_id
+  // (the compat view keeps the old name). So this is a deliberate-looking choice
+  // resting on a false premise: every photo ever taken at the property is shown,
+  // not the ones belonging to this job, which on a long-standing account means
+  // hundreds of unrelated images.
+  //
+  // Left as-is rather than changed here: narrowing it alters what techs see on
+  // a screen they use daily, which is a product call, not a rename cleanup.
+  // `location_id` is a select alias over property_id purely to satisfy
+  // LightboxPhoto, which is shared with call sites outside this file.
   const { data: allMedia = [] } = useQuery({
     queryKey: ["request-photos", requestId, locationId],
     queryFn: async () => {

@@ -78,7 +78,7 @@ export default function Requests() {
     queryKey: ["requests"],
     queryFn: async () => {
       const { data, error } = await supabase
-        .from("requests")
+        .from("work_orders")
         .select("*, customers(name, email, phone, address, city, state, zip), locations(name, address, city, state, zip)")
         .order("created_at", { ascending: false })
         .limit(500);
@@ -158,14 +158,14 @@ export default function Requests() {
     // "All" means all *active* work orders — archived ones stay out of the
     // working list and are only reachable via Status → Archived.
     else list = list.filter((r) => r._effectiveStatus !== "closed");
-    if (typeFilter !== "all") list = list.filter((r) => r.request_type === typeFilter);
+    if (typeFilter !== "all") list = list.filter((r) => r.work_order_type === typeFilter);
     if (search.trim()) {
       const q = search.toLowerCase();
       list = list.filter(
         (r) =>
           r.customers?.name?.toLowerCase().includes(q) ||
           r.title?.toLowerCase().includes(q) ||
-          r.request_type?.toLowerCase().includes(q) ||
+          r.work_order_type?.toLowerCase().includes(q) ||
           r.locations?.address?.toLowerCase().includes(q)
       );
     }
@@ -174,7 +174,7 @@ export default function Requests() {
       switch (sortKey) {
         case "client": cmp = (a.customers?.name || "").localeCompare(b.customers?.name || ""); break;
         case "title": cmp = (a.title || "").localeCompare(b.title || ""); break;
-        case "type": cmp = (a.request_type || "").localeCompare(b.request_type || ""); break;
+        case "type": cmp = (a.work_order_type || "").localeCompare(b.work_order_type || ""); break;
         case "scheduled": cmp = (a.scheduled_date ? parseDateOnly(a.scheduled_date).getTime() : 0) - (b.scheduled_date ? parseDateOnly(b.scheduled_date).getTime() : 0); break;
         case "status": cmp = (a._effectiveStatus || "").localeCompare(b._effectiveStatus || ""); break;
       }
@@ -200,7 +200,7 @@ export default function Requests() {
     setBulkArchiving(true);
     const ids = Array.from(selectedIds);
     const { error } = await supabase
-      .from("requests")
+      .from("work_orders")
       .update({ status: "closed" })
       .in("id", ids);
     setBulkArchiving(false);
@@ -224,7 +224,7 @@ export default function Requests() {
     setBulkArchiving(true);
     const ids = Array.from(selectedIds);
     const { error } = await supabase
-      .from("requests")
+      .from("work_orders")
       .update({ status: "new" })
       .in("id", ids);
     setBulkArchiving(false);
@@ -240,7 +240,7 @@ export default function Requests() {
   const handleBulkDelete = async () => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
-    const { error } = await supabase.from("requests").delete().in("id", ids);
+    const { error } = await supabase.from("work_orders").delete().in("id", ids);
     invalidateWorkOrderRelated(queryClient);
     if (error) {
       toast.error("Failed to delete work orders", { description: error.message });
@@ -305,22 +305,22 @@ export default function Requests() {
                 let commentsByRequest = new Map<string, string>();
                 if (ids.length) {
                   const { data: comments } = await supabase
-                    .from("request_comments")
-                    .select("request_id, body, created_at, user_id")
-                    .in("request_id", ids)
+                    .from("work_order_comments")
+                    .select("work_order_id, body, created_at, user_id")
+                    .in("work_order_id", ids)
                     .order("created_at", { ascending: true });
                   for (const c of comments || []) {
                     const author = profileMap.get((c as any).user_id) || "Unknown";
                     const when = (c as any).created_at ? format(new Date((c as any).created_at), "yyyy-MM-dd HH:mm") : "";
                     const line = `[${when}] ${author}: ${(c as any).body || ""}`;
-                    const prev = commentsByRequest.get((c as any).request_id);
-                    commentsByRequest.set((c as any).request_id, prev ? `${prev}\n${line}` : line);
+                    const prev = commentsByRequest.get((c as any).work_order_id);
+                    commentsByRequest.set((c as any).work_order_id, prev ? `${prev}\n${line}` : line);
                   }
                 }
                 const rows = filtered.map((r) => ({
                   customer: r.customers?.name || "",
                   title: r.title || "",
-                  type: r.request_type || "",
+                  type: r.work_order_type || "",
                   status: r._effectiveStatus || r.status || "",
                   requested_date: r.requested_date || "",
                   scheduled_date: r.scheduled_date || "",
@@ -336,7 +336,7 @@ export default function Requests() {
                   created_at: r.created_at ? format(new Date(r.created_at), "yyyy-MM-dd HH:mm") : "",
                   updated_at: r.updated_at ? format(new Date(r.updated_at), "yyyy-MM-dd HH:mm") : "",
                   created_by: profileMap.get(r.created_by) || "",
-                  request_id: r.id,
+                  work_order_id: r.id,
                 }));
                 if (!rows.length) {
                   toast.error("No work orders to export");
@@ -475,7 +475,7 @@ export default function Requests() {
         ) : (
           visibleRequests.map((req) => {
               const cfg = statusConfig[req._effectiveStatus] || statusConfig[req.status] || statusConfig.new;
-            const typeCfg = requestTypeConfig[req.request_type] || null;
+            const typeCfg = requestTypeConfig[req.work_order_type] || null;
             return (
               <div
                 key={req.id}
@@ -612,7 +612,7 @@ export default function Requests() {
 
               visibleRequests.map((req) => {
                 const cfg = statusConfig[req._effectiveStatus] || statusConfig[req.status] || statusConfig.new;
-                const typeCfg = requestTypeConfig[req.request_type] || null;
+                const typeCfg = requestTypeConfig[req.work_order_type] || null;
                 return (
                   <TableRow
                     key={req.id}
@@ -636,7 +636,7 @@ export default function Requests() {
                           {typeCfg.label}
                         </span>
                       ) : (
-                        <p className="text-sm text-muted-foreground">{req.request_type || "—"}</p>
+                        <p className="text-sm text-muted-foreground">{req.work_order_type || "—"}</p>
                       )}
                     </TableCell>
                     <TableCell className="text-sm text-muted-foreground max-w-[250px] truncate">

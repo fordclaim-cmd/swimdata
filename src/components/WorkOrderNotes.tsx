@@ -35,9 +35,9 @@ export default function WorkOrderNotes({
     queryKey: ["request-comments", requestId],
     queryFn: async () => {
       const { data, error } = await supabase
-        .from("request_comments")
+        .from("work_order_comments")
         .select("id, body, user_id, created_at")
-        .eq("request_id", requestId)
+        .eq("work_order_id", requestId)
         .order("created_at", { ascending: true });
       if (error) throw error;
       return data || [];
@@ -51,8 +51,8 @@ export default function WorkOrderNotes({
     const body = draft.trim();
     if (!body || !user) return;
     setSaving(true);
-    const { error } = await supabase.from("request_comments").insert({
-      request_id: requestId,
+    const { error } = await supabase.from("work_order_comments").insert({
+      work_order_id: requestId,
       user_id: user.id,
       body,
     });
@@ -64,7 +64,7 @@ export default function WorkOrderNotes({
   }
 
   async function remove(id: string) {
-    const { error } = await supabase.from("request_comments").delete().eq("id", id);
+    const { error } = await supabase.from("work_order_comments").delete().eq("id", id);
     if (error) { toast.error("You can only delete your own notes"); return; }
     queryClient.invalidateQueries({ queryKey: ["request-comments", requestId] });
   }

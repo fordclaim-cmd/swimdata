@@ -535,8 +535,8 @@ Deno.serve(async (req) => {
     // ── REQUESTS ──
     if (action === "list_requests") {
       const { data } = await supabase
-        .from("requests")
-        .select("id, title, status, created_at, request_type, description, location:locations(name, address, city, state, zip)")
+        .from("work_orders")
+        .select("id, title, status, created_at, work_order_type, description, location:locations(name, address, city, state, zip)")
         .eq("customer_id", customerId)
         .order("created_at", { ascending: false })
         .limit(100);
@@ -544,15 +544,15 @@ Deno.serve(async (req) => {
     }
 
     if (action === "create_request") {
-      const { title, description, request_type } = body as { title?: string; description?: string; request_type?: string };
+      const { title, description, work_order_type } = body as { title?: string; description?: string; work_order_type?: string };
       if (!title) return json({ error: "title required" }, 400);
       const { data, error } = await supabase
-        .from("requests")
+        .from("work_orders")
         .insert({
           customer_id: customerId,
           title,
           description: description || null,
-          request_type: request_type || "service",
+          work_order_type: work_order_type || "service",
           status: "new",
         })
         .select()

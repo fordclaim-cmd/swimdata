@@ -36,7 +36,7 @@ const dataPrefetchers: Record<string, Prefetcher[]> = {
         queryKey: ["requests"],
         queryFn: async () => {
           const { data } = await supabase
-            .from("requests")
+            .from("work_orders")
             .select(
               "*, customers(name, email, phone), locations(name, address, city, state, zip)"
             )

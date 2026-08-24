@@ -143,8 +143,8 @@ export default function Photos() {
         supabase.from("customers").select("id, name"),
         supabase.from("jobs").select("id, title, job_number").is("deleted_at", null).order("job_number", { ascending: false }),
         supabase
-          .from("requests")
-          .select("id, title, request_type")
+          .from("work_orders")
+          .select("id, title, work_order_type")
           .not("status", "in", "(converted,archived)")
           .order("created_at", { ascending: false })
           .limit(200),
@@ -154,7 +154,7 @@ export default function Photos() {
         locations: (locationsRes.data || []) as Location[],
         customers: (customersRes.data || []) as Customer[],
         jobs: (jobsRes.data || []) as Job[],
-        requests: (requestsRes.data || []) as { id: string; title: string | null; request_type: string | null }[],
+        requests: (requestsRes.data || []) as { id: string; title: string | null; work_order_type: string | null }[],
       };
     },
     staleTime: 10 * 60 * 1000,

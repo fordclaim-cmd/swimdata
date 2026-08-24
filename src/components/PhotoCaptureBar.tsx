@@ -32,7 +32,7 @@ export interface CaptureBarLocation {
 export interface CaptureBarRequest {
   id: string;
   title: string | null;
-  request_type?: string | null;
+  work_order_type?: string | null;
 }
 
 interface Props {

@@ -98,8 +98,8 @@ export async function prefetchCurrentWeekRoutes(techId: string | null | undefine
         .lte("scheduled_date", to)
         .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]),
       supabase
-        .from("requests")
-        .select("id, title, description, request_type, status, updated_at, scheduled_date, scheduled_time, route_order, property_id, customers(name), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+        .from("work_orders")
+        .select("id, title, description, work_order_type, status, updated_at, scheduled_date, scheduled_time, route_order, property_id, customers(name), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
         .eq("assigned_to", techId)
         .gte("scheduled_date", from)
         .lte("scheduled_date", to)
@@ -180,7 +180,7 @@ export async function prefetchCurrentWeekRoutes(techId: string | null | undefine
         scheduledTime: r.scheduled_time,
         isJob: false,
         isRequest: true,
-        requestType: r.request_type,
+        requestType: r.work_order_type,
         description: r.description ?? null,
         lat: r.locations?.lat ?? null,
         lng: r.locations?.lng ?? null,
@@ -228,7 +228,7 @@ export async function prefetchCurrentWeekRoutes(techId: string | null | undefine
         scheduled_time: r.scheduled_time ?? null,
         locationName: r.customers?.name || r.locations?.customers?.name || r.locations?.name || r.title || "Work Order",
         address: r.locations?.address || "",
-        badge: r.request_type || "Work Order",
+        badge: r.work_order_type || "Work Order",
         description: r.description ?? null,
         status: r.status,
         route_order: r.route_order ?? 9998,
@@ -277,8 +277,8 @@ export async function prefetchCurrentWeekDashboard(userId: string | null | undef
         .lte("scheduled_date", to)
         .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]),
       supabase
-        .from("requests")
-        .select("id, title, request_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))")
+        .from("work_orders")
+        .select("id, title, work_order_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))")
         .gte("scheduled_date", from)
         .lte("scheduled_date", to)
         .not("status", "in", "(closed,cancelled)")
@@ -316,7 +316,7 @@ export async function prefetchCurrentWeekDashboard(userId: string | null | undef
           scheduled_date: r.scheduled_date,
           scheduled_time: r.scheduled_time,
           status: r.status === "new" ? "scheduled" : r.status === "assessment_complete" || r.status === "converted" ? "completed" : r.status,
-          visit_type: r.request_type || "service_call",
+          visit_type: r.work_order_type || "service_call",
           route_order: r.route_order ?? 9998,
           notes: r.description || null,
           locations: r.locations,

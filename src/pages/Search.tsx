@@ -200,10 +200,10 @@ export default function Search() {
     queryFn: async () => {
       if (isTech) {
         if (!assignedPropertyIds || assignedPropertyIds.length === 0) return [];
-        const data = await sbData<any[]>(supabase.from("requests").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").in("property_id", assignedPropertyIds).order("updated_at", { ascending: false }));
+        const data = await sbData<any[]>(supabase.from("work_orders").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").in("property_id", assignedPropertyIds).order("updated_at", { ascending: false }));
         return data || [];
       }
-      const data = await sbData<any[]>(supabase.from("requests").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").order("updated_at", { ascending: false }));
+      const data = await sbData<any[]>(supabase.from("work_orders").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").order("updated_at", { ascending: false }));
       return data || [];
     },
   });
