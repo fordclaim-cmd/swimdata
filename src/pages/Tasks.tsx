@@ -232,7 +232,7 @@ export default function Tasks() {
         file_url: storedPath,
         file_type: fileType,
         uploaded_by: user?.id,
-      } as any);
+      });
     }
   };
 

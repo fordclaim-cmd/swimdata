@@ -245,7 +245,7 @@ export default function AddCustomer() {
 
     if (assignedTechId) {
       // Active route assignment exists → this record is a real client.
-      await supabase.from("customers").update({ status: "active" } as any).eq("id", customerId);
+      await supabase.from("customers").update({ status: "active" }).eq("id", customerId);
       setSaving(false);
       toast.success("Client activated with a route assignment");
       navigate(`/customer/${customerId}`);

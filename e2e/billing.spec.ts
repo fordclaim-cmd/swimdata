@@ -12,6 +12,10 @@ import { NetworkWatcher, settle } from "./fixtures/network";
  * tenant's customer payments would have landed in the platform account.
  */
 
+// Headings are matched with .first(): on mobile the section name appears twice,
+// as the MobileHeader <h1> and again as the panel's own <h2>. Both are correct
+// chrome, so the assertion is "the panel is on screen", not "exactly one node
+// says Billing".
 test.describe("settings → billing", () => {
   test("opens via ?tab=billing, which is where Stripe redirects back to", async ({ signedIn }) => {
     const net = NetworkWatcher.attach(signedIn);
@@ -21,7 +25,7 @@ test.describe("settings → billing", () => {
     // Checkout and the billing portal both return to /settings?tab=billing.
     // Before Settings honoured `?tab`, a customer who had just paid landed on
     // Company Settings with no sign anything had happened.
-    await expect(signedIn.getByRole("heading", { name: /^billing$/i })).toBeVisible({ timeout: 15_000 });
+    await expect(signedIn.getByRole("heading", { name: /^billing$/i }).first()).toBeVisible({ timeout: 15_000 });
     expect(net.schemaFailures(), net.schemaFailures().join("\n")).toEqual([]);
   });
 
@@ -43,7 +47,18 @@ test.describe("settings → billing", () => {
 
     // Pools is the metered unit — it decides both the bill and the cap, so it
     // has to be on screen. Deactivated pools are excluded from that count.
-    await expect(signedIn.getByText(/^pools$/i).first()).toBeVisible({ timeout: 15_000 });
+    //
+    // Scoped to <main> and filtered to what is actually visible: on mobile the
+    // bottom nav also has a "Pools" label, and it sorts first in the DOM, so a
+    // bare .first() asserted on a hidden nav item and never looked at billing.
+    const poolsLabel = signedIn.locator("main").getByText(/^pools$/i).filter({ visible: true });
+    await expect(poolsLabel.first()).toBeVisible({ timeout: 15_000 });
+
+    // And the number beside it, which is the part that decides the bill.
+    await expect(
+      signedIn.locator("main").getByText(/^\s*\d+\s*\/\s*\d+\s*$/).filter({ visible: true }).first(),
+      "pool usage should read as used / limit",
+    ).toBeVisible({ timeout: 15_000 });
   });
 
   test("checkout stays unavailable rather than erroring when unconfigured", async ({ signedIn }) => {
@@ -55,7 +70,7 @@ test.describe("settings → billing", () => {
     // not configured yet", which the tab surfaces as a notice. An unconfigured
     // install is the normal state of a fresh deployment, not a crash — so the
     // page itself must still render.
-    await expect(signedIn.getByRole("heading", { name: /^billing$/i })).toBeVisible();
+    await expect(signedIn.getByRole("heading", { name: /^billing$/i }).first()).toBeVisible();
   });
 });
 
@@ -65,7 +80,7 @@ test.describe("settings → payments (Stripe Connect)", () => {
     await signedIn.goto("/settings?tab=payments");
     await settle(signedIn);
 
-    await expect(signedIn.getByRole("heading", { name: /^payments$/i })).toBeVisible({ timeout: 15_000 });
+    await expect(signedIn.getByRole("heading", { name: /^payments$/i }).first()).toBeVisible({ timeout: 15_000 });
 
     // Either the connect prompt (not yet onboarded) or an active state. Both are
     // valid; a blank panel is not.
@@ -89,15 +104,15 @@ test.describe("settings → payments (Stripe Connect)", () => {
   test("billing and payments are distinct screens", async ({ signedIn }) => {
     await signedIn.goto("/settings?tab=billing");
     await settle(signedIn);
-    await expect(signedIn.getByRole("heading", { name: /^billing$/i })).toBeVisible({ timeout: 15_000 });
+    await expect(signedIn.getByRole("heading", { name: /^billing$/i }).first()).toBeVisible({ timeout: 15_000 });
 
     await signedIn.goto("/settings?tab=payments");
     await settle(signedIn);
-    await expect(signedIn.getByRole("heading", { name: /^payments$/i })).toBeVisible({ timeout: 15_000 });
+    await expect(signedIn.getByRole("heading", { name: /^payments$/i }).first()).toBeVisible({ timeout: 15_000 });
 
     // Guards against a future refactor merging them: one is money going out to
     // us, the other is money coming in to the customer, and they settle into
     // different Stripe accounts.
-    await expect(signedIn.getByRole("heading", { name: /^billing$/i })).toBeHidden();
+    await expect(signedIn.getByRole("heading", { name: /^billing$/i }).first()).toBeHidden();
   });
 });

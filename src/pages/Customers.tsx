@@ -446,7 +446,7 @@ export default function Customers() {
       phone: addForm.phone || null,
       notes: addForm.notes || null,
       status,
-    } as any).select("id").single();
+    }).select("id").single();
     if (error || !created) {
       setAddSaving(false);
       toast({ title: "Error", description: error?.message, variant: "destructive" });
@@ -464,7 +464,7 @@ export default function Customers() {
         zip: addRoute.zip.trim(),
         day_of_week: addRoute.day_of_week,
         ...(await coordsFor({ address: addRoute.address, city: addRoute.city, state: st, zip: addRoute.zip })),
-      } as any);
+      });
       if (locErr) {
         setAddSaving(false);
         toast({ title: "Client saved, but the property failed", description: locErr.message, variant: "destructive" });

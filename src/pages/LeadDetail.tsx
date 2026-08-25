@@ -197,7 +197,7 @@ export default function LeadDetail({ leadId, embedded = false }: { leadId?: stri
         state: normalizeState(form.state) || null,
         zip: form.zip.trim() || null,
         lead_pipeline_status: form.lead_pipeline_status,
-      } as any)
+      })
       .eq("id", id!);
     setSaving(false);
     if (error) { toast.error(isDuplicateEmailError(error) ? DUPLICATE_EMAIL_MESSAGE : "Failed to update lead"); return; }
@@ -218,7 +218,7 @@ export default function LeadDetail({ leadId, embedded = false }: { leadId?: stri
       // Use the shared archive flow so properties, routes, visits, work orders
       // and jobs are cleaned up instead of being orphaned.
       await archiveCustomers([id], "Other", "Archived from lead detail", user?.id);
-      await supabase.from("customers").update({ lead_pipeline_status: "archived" } as any).eq("id", id);
+      await supabase.from("customers").update({ lead_pipeline_status: "archived" }).eq("id", id);
     } catch (e: any) {
       toast.error("Failed to archive lead", { description: e?.message });
       return;
@@ -234,7 +234,7 @@ export default function LeadDetail({ leadId, embedded = false }: { leadId?: stri
     if (!id) return;
     const { error } = await supabase
       .from("customers")
-      .update({ lead_pipeline_status: "lead", status: "lead" } as any)
+      .update({ lead_pipeline_status: "lead", status: "lead" })
       .eq("id", id);
     if (error) { toast.error("Failed to activate lead"); return; }
     toast.success("Lead activated");
@@ -274,7 +274,7 @@ export default function LeadDetail({ leadId, embedded = false }: { leadId?: stri
     setConverting(true);
     const { error: updateErr } = await supabase
       .from("customers")
-      .update({ status: "active" } as any)
+      .update({ status: "active" })
       .eq("id", id!);
     if (updateErr) {
       toast.error("Failed to convert lead");

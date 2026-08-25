@@ -19,7 +19,6 @@ const hiddenRoutes = [
 
 const hiddenPrefixes = [
   "/portal/",
-  "/partner/",
   "/public/",
   "/request/",
   "/visit/",

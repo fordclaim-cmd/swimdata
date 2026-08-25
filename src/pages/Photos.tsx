@@ -145,7 +145,10 @@ export default function Photos() {
         supabase
           .from("work_orders")
           .select("id, title, work_order_type")
-          .not("status", "in", "(converted,archived)")
+          // "archived" is not a work_order_status value, so this filter made the
+          // whole query 400 and the page listed no work orders at all. "closed"
+          // is the enum's terminal state.
+          .not("status", "in", "(converted,closed)")
           .order("created_at", { ascending: false })
           .limit(200),
       ]);

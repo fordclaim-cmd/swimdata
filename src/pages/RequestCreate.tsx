@@ -243,7 +243,7 @@ export default function RequestCreate() {
       scheduled_time: scheduledTime || null,
       assigned_to: assignedTo || null,
       created_by: user?.id,
-    } as any).select("id").single();
+    }).select("id").single();
 
     setSaving(false);
     if (error) {
@@ -263,7 +263,7 @@ export default function RequestCreate() {
     if (sourceLeadId) {
       await supabase
         .from("customers")
-        .update({ lead_pipeline_status: "scheduled" } as any)
+        .update({ lead_pipeline_status: "scheduled" })
         .eq("id", sourceLeadId)
         .in("lead_pipeline_status", ["lead", "contacted"]);
     await queryClient.invalidateQueries({ queryKey: ["leads-pipeline"] });

@@ -86,9 +86,13 @@ Deno.serve(async (req) => {
       if (companyId) rolesQuery = rolesQuery.eq("company_id", companyId);
       const { data: roles } = await rolesQuery;
 
+      // Roles excluded from a bulk reset, matched against user_roles.role.
+      // 'partner' came off this list with the partner product area -- that
+      // compat view only ever emits admin|manager|office|agent|reporter, so it
+      // could never match anyway.
       const elevated = new Set(
         (roles ?? [])
-          .filter((r) => ["admin", "manager", "hr", "office", "reporter", "partner"].includes(r.role))
+          .filter((r) => ["admin", "manager", "hr", "office", "reporter"].includes(r.role))
           .map((r) => r.user_id),
       );
       targets = ids.filter((id) => !elevated.has(id));

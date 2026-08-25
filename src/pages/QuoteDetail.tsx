@@ -199,7 +199,7 @@ export default function QuoteDetail() {
   const updateStatus = async (newStatus: string, extraFields: Record<string, any> = {}) => {
     setActing(true);
     try {
-      const { error } = await supabase.from("quotes").update({ status: newStatus, ...extraFields } as any).eq("id", id!);
+      const { error } = await supabase.from("quotes").update({ status: newStatus, ...extraFields }).eq("id", id!);
       if (error) throw error;
       toast({ title: `Quote ${newStatus}` });
       logActivity({ action: newStatus === "sent" ? "created" : "updated", entityType: "quote", entityId: id!, entityLabel: quote?.subject || "Quote", metadata: { status: newStatus } });
@@ -396,7 +396,7 @@ export default function QuoteDetail() {
       if (jobErr) throw jobErr;
       // Check the status flip — if it fails the quote stays convertible and a
       // retry would insert a duplicate job.
-      const { error: convErr } = await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() } as any).eq("id", id!);
+      const { error: convErr } = await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() }).eq("id", id!);
       if (convErr) {
         toast({
           title: "Job created, but quote not marked converted",

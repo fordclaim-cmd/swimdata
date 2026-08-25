@@ -86,7 +86,7 @@ export default function PhotoDerivativesBackfill() {
 
         await supabase
           .from("location_photos")
-          .update({ derivatives_ready: true } as never)
+          .update({ derivatives_ready: true })
           .eq("id", row.id);
         okCount++;
       } catch (e) {

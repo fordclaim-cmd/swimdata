@@ -1,5 +1,6 @@
 import { test, expect } from "./fixtures/auth";
 import { NetworkWatcher, settle } from "./fixtures/network";
+import { openFirstRow, detailUrl } from "./fixtures/nav";
 
 /**
  * The rest of the CRM: customers, pools, photos, scheduling.
@@ -48,15 +49,11 @@ test("route map asks for the unified stop view", async ({ signedIn }) => {
 });
 
 test("customer detail opens without a schema mismatch", async ({ signedIn }) => {
-  await signedIn.goto("/customers");
-  await settle(signedIn);
-
-  const link = signedIn.locator('a[href^="/customer/"]').first();
-  if ((await link.count()) === 0) test.skip(true, "No customers on this account");
-
+  // Customer rows are clickable table cells, not anchors, so this drives the
+  // row the way a person does.
   const net = NetworkWatcher.attach(signedIn);
-  await link.click();
-  await settle(signedIn);
+  const id = await openFirstRow(signedIn, "/customers", detailUrl("customer"));
+  if (!id) test.skip(true, "No customers on this account");
 
   // The detail page fans out across properties, invoices, quotes, jobs, visits
   // and photos, so it exercises more renamed-column surface than any other screen.
@@ -82,9 +79,16 @@ test("no page leaves a hanging 5xx", async ({ signedIn }) => {
     await signedIn.goto(s.path);
     await settle(signedIn, 10_000);
   }
-  const serverErrors = net.calls.filter((c) => c.status >= 500);
+  // serverErrors() excludes the deliberate 503 "not configured" answer, so a
+  // fresh install without a Maps key stays green while a genuine 5xx still fails.
   expect(
-    serverErrors.map((c) => `${c.status} ${c.resource}`),
+    net.serverErrors().map((c) => `${c.status} ${c.resource}`),
     "server errors while walking the CRM",
   ).toEqual([]);
+  // Not a failure, but not silent either: an integration nobody configured and
+  // a broken integration look identical from the user's side of the screen.
+  const pending = net.unconfigured();
+  if (pending.length > 0) {
+    console.log(`  note — integrations not configured: ${pending.join("; ")}`);
+  }
 });

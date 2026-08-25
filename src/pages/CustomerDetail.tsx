@@ -403,7 +403,7 @@ export default function CustomerDetail() {
       city: editForm.city || null,
       state: normalizeState(editForm.state) || null,
       zip: editForm.zip || null,
-    } as any).eq("id", customer.id);
+    }).eq("id", customer.id);
     if (error) {
       toast({ title: isDuplicateEmailError(error) ? "Duplicate email" : "Error", description: isDuplicateEmailError(error) ? DUPLICATE_EMAIL_MESSAGE : error.message, variant: "destructive" });
       return;
@@ -426,7 +426,7 @@ export default function CustomerDetail() {
       if (c.id) {
         await supabase.from("customer_contacts").update(payload as any).eq("id", c.id);
       } else {
-        await supabase.from("customer_contacts").insert({ customer_id: customer.id, ...payload } as any);
+        await supabase.from("customer_contacts").insert({ customer_id: customer.id, ...payload });
       }
     }
     toast({ title: "Customer updated" });
@@ -876,7 +876,7 @@ export default function CustomerDetail() {
 
   const activateCustomer = async () => {
     if (!customer) return;
-    const { error } = await supabase.from("customers").update({ status: "active" } as any).eq("id", customer.id);
+    const { error } = await supabase.from("customers").update({ status: "active" }).eq("id", customer.id);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     toast({ title: "Client activated" });
     loadData();

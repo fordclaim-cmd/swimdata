@@ -136,8 +136,6 @@ export default function InvoiceCreate() {
   const [subLinkData, setSubLinkData] = useState<{ url: string; locationName: string } | null>(null);
   const [generatingSubLink, setGeneratingSubLink] = useState(false);
 
-  // Partner referral
-
   // Pre-populate from job
   const { data: jobData } = useQuery({
     queryKey: ["job-for-invoice", jobId],

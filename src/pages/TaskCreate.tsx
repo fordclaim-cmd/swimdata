@@ -97,7 +97,7 @@ export default function TaskCreate() {
         priority,
         status: "open",
         created_by: user?.id,
-      } as any).select().single();
+      }).select().single();
       if (error) throw error;
 
       // Upload files
@@ -128,7 +128,7 @@ export default function TaskCreate() {
               file_url: `task-attachments/${path}`,
               file_type: file.type.startsWith("video") ? "video" : "photo",
               uploaded_by: user?.id,
-            } as any);
+            });
           }
         }
       }

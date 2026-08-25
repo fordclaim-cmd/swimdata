@@ -9,6 +9,30 @@ const corsHeaders = {
     "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
 };
 
+/**
+ * Turn anything throwable into a sentence worth reading.
+ *
+ * Supabase rejects with a plain `{ message, code, details, hint }` object, and
+ * `throw insertError` sends exactly that here. `String(err)` on it produces the
+ * literal text "[object Object]" -- which, in a cron that bills customers on a
+ * schedule and reports only to logs, is a failure nobody can diagnose.
+ */
+function describeError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === "object") {
+    const e = err as { message?: unknown; code?: unknown; details?: unknown; hint?: unknown };
+    const parts = [
+      typeof e.code === "string" && e.code ? e.code : null,
+      typeof e.message === "string" && e.message ? e.message : null,
+      typeof e.details === "string" && e.details ? e.details : null,
+      typeof e.hint === "string" && e.hint ? `hint: ${e.hint}` : null,
+    ].filter(Boolean);
+    if (parts.length) return parts.join(" - ");
+    try { return JSON.stringify(err); } catch { /* unserialisable */ }
+  }
+  return String(err);
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
@@ -202,7 +226,7 @@ serve(async (req) => {
         console.log(`[RECURRING] Generated invoice for ${customer.name} - $${(amount / 100).toFixed(2)}`);
         generated++;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = describeError(err);
         console.error(`[RECURRING] Error processing config ${cfg.id}: ${msg}`);
         errors.push(`${cfg.id}: ${msg}`);
       }
@@ -215,7 +239,7 @@ serve(async (req) => {
       { headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
+    const msg = describeError(error);
     console.error(`[RECURRING] Fatal error: ${msg}`);
     return new Response(JSON.stringify({ error: msg }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },

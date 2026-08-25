@@ -57,7 +57,7 @@ async function capture(
 describe("PhotoCaptureBar", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    uploadPhotoWithOutbox.mockResolvedValue({ ok: true, queued: false } as any);
+    uploadPhotoWithOutbox.mockResolvedValue({ ok: true, queued: false });
     auth.state = { user: { id: "user-1" }, companyId: "co-1" };
     document.body.style.pointerEvents = "";
   });
@@ -135,7 +135,7 @@ describe("PhotoCaptureBar", () => {
     await user.click(screen.getByRole("button", { name: /^Upload$/ }));
 
     await waitFor(() => expect(uploadPhotoWithOutbox).toHaveBeenCalledTimes(1));
-    const opts = (uploadPhotoWithOutbox.mock.calls[0] as any[])[1];
+    const opts = (uploadPhotoWithOutbox.mock.calls[0])[1];
     expect(opts.locationId).toBe("loc-2");
     expect(toastSuccess).toHaveBeenCalledWith(expect.stringContaining("Palm Villa Spa"));
   });
@@ -153,12 +153,12 @@ describe("PhotoCaptureBar", () => {
     await user.click(screen.getByRole("button", { name: /^Upload$/ }));
 
     await waitFor(() => expect(uploadPhotoWithOutbox).toHaveBeenCalledTimes(1));
-    const opts = (uploadPhotoWithOutbox.mock.calls[0] as any[])[1];
+    const opts = (uploadPhotoWithOutbox.mock.calls[0])[1];
     expect(opts.locationId).toBe("loc-2");
   });
 
   it("surfaces an error toast when the upload fails", async () => {
-    uploadPhotoWithOutbox.mockResolvedValue({ ok: false, queued: false, error: { message: "Network down" } } as any);
+    uploadPhotoWithOutbox.mockResolvedValue({ ok: false, queued: false, error: { message: "Network down" } });
     const user = userEvent.setup();
     render(<PhotoCaptureBar locations={locations} />);
     await capture(user, "library");
