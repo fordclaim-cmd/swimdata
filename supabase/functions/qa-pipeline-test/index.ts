@@ -109,22 +109,30 @@ Deno.serve(async (req) => {
     return { id: data.id };
   });
 
-  await run("Create location", async () => {
+  // `properties`, not the `locations` compat view: locations_compat_insert
+  // forwards to properties WITHOUT company_id and lets the set_company_id
+  // trigger fill it from auth_company_id(), which is NULL under the service
+  // role. Through the view this step failed with "company_id is required: no
+  // tenant session present and none supplied (table properties)", leaving
+  // ctx.propertyId undefined — which is why every later insert of the
+  // (also wrong) location_id column looked harmless: supabase-js drops
+  // undefined values, so the bad column name was never sent.
+  await run("Create property", async () => {
     const { data, error } = await admin
-      .from("locations")
+      .from("properties")
       .insert({
         company_id: caller.companyId,
         customer_id: ctx.customerId,
-        name: `${TEST_TAG} Pool`,
-        address: "123 QA Lane",
+        nickname: `${TEST_TAG} Pool`,
+        line1: "123 QA Lane",
         city: "Testville",
         state: "FL",
-        zip: "33000",
+        postal_code: "33000",
       })
       .select()
       .single();
     if (error) throw error;
-    ctx.locationId = data.id;
+    ctx.propertyId = data.id;
     return { id: data.id };
   });
 
@@ -137,7 +145,7 @@ Deno.serve(async (req) => {
       .insert({
         company_id: caller.companyId,
         customer_id: ctx.customerId,
-        location_id: ctx.locationId,
+        property_id: ctx.propertyId,
         title: `${TEST_TAG} Request`,
         work_order_type: "quote",
         status: "new",
@@ -160,7 +168,7 @@ Deno.serve(async (req) => {
       .insert({
         company_id: caller.companyId,
         customer_id: ctx.customerId,
-        location_id: ctx.locationId,
+        property_id: ctx.propertyId,
         subject: `${TEST_TAG} Quote`,
         status: "draft",
         tax_rate: 0,
@@ -218,24 +226,27 @@ Deno.serve(async (req) => {
     return { status: data.status };
   });
 
-  // Rejected sibling (full matrix)
-  await run("Quote (rejected branch)", async () => {
+  // Declined sibling (full matrix). The enum value is `declined`; `rejected`
+  // 22P02'd. quotes still has a legacy rejected_at column alongside
+  // declined_at, so both timestamps are set to match what the app writes.
+  await run("Quote (declined branch)", async () => {
     const { data, error } = await admin
       .from("quotes")
       .insert({
         company_id: caller.companyId,
         customer_id: ctx.customerId,
-        location_id: ctx.locationId,
-        subject: `${TEST_TAG} Rejected Quote`,
-        status: "rejected",
+        property_id: ctx.propertyId,
+        subject: `${TEST_TAG} Declined Quote`,
+        status: "declined",
         amount_total: 9999,
+        declined_at: new Date().toISOString(),
         rejected_at: new Date().toISOString(),
         created_by: caller.userId,
       })
       .select()
       .single();
     if (error) throw error;
-    ctx.rejectedQuoteId = data.id;
+    ctx.declinedQuoteId = data.id;
     return { id: data.id, status: data.status };
   });
 
@@ -256,10 +267,10 @@ Deno.serve(async (req) => {
         title: quote!.subject || "Job",
         description: "Converted from quote (QA)",
         customer_id: quote!.customer_id,
-        location_id: quote!.location_id,
+        property_id: quote!.property_id,
         quote_id: quote!.id,
         job_type: "service_call",
-        status: "pending",
+        status: "unscheduled",
         priority: "normal",
         estimated_cost: quote!.amount_total / 100,
         created_by: caller.userId,
@@ -287,8 +298,10 @@ Deno.serve(async (req) => {
     return { agentId: caller.userId };
   });
 
-  await run("Job status: pending -> scheduled -> in_progress -> completed", async () => {
-    for (const s of ["scheduled", "in_progress", "completed"] as const) {
+  // job_status has no `pending`/`completed`: the enum is unscheduled ->
+  // scheduled -> in_progress -> complete. Both invented values 22P02'd.
+  await run("Job status: unscheduled -> scheduled -> in_progress -> complete", async () => {
+    for (const s of ["scheduled", "in_progress", "complete"] as const) {
       const { error } = await admin
         .from("jobs")
         .update({ status: s })
@@ -297,7 +310,7 @@ Deno.serve(async (req) => {
       if (error) throw new Error(`set ${s}: ${error.message}`);
     }
     const { data } = await admin.from("jobs").select("status").eq("id", ctx.jobId).eq("company_id", caller.companyId).single();
-    assert(data!.status === "completed", "job completed");
+    assert(data!.status === "complete", "job complete");
     return { status: data!.status };
   });
 
@@ -307,7 +320,7 @@ Deno.serve(async (req) => {
   await run("Create invoice from job (line items copied from quote)", async () => {
     const { data: job } = await admin
       .from("jobs")
-      .select("id, customer_id, location_id, quote_id")
+      .select("id, customer_id, property_id, quote_id")
       .eq("id", ctx.jobId)
       .eq("company_id", caller.companyId)
       .single();
@@ -328,7 +341,7 @@ Deno.serve(async (req) => {
       .insert({
         company_id: caller.companyId,
         customer_id: job!.customer_id,
-        location_id: job!.location_id,
+        property_id: job!.property_id,
         job_id: job!.id,
         status: "draft",
         amount_due: amountDue,
@@ -351,10 +364,12 @@ Deno.serve(async (req) => {
     const { error: liErr } = await admin.from("invoice_line_items").insert(liRows);
     if (liErr) throw liErr;
 
-    // invoice_locations junction
+    // invoice_properties junction. Not the invoice_locations compat view:
+    // invoice_locations_ins forwards to invoice_properties without company_id,
+    // which the service role cannot supply implicitly.
     const { error: jErr } = await admin
-      .from("invoice_locations")
-      .insert({ company_id: caller.companyId, invoice_id: inv.id, location_id: job!.location_id });
+      .from("invoice_properties")
+      .insert({ company_id: caller.companyId, invoice_id: inv.id, property_id: job!.property_id });
     if (jErr) throw jErr;
 
     assert(inv.amount_due === amountDue, "amount_due matches sum of line items");
@@ -425,7 +440,7 @@ Deno.serve(async (req) => {
       .insert({
         company_id: caller.companyId,
         customer_id: ctx.customerId,
-        location_id: ctx.locationId,
+        property_id: ctx.propertyId,
         description: `${TEST_TAG} Monthly Service`,
         amount: 15000,
         day_of_month: 1,
@@ -466,7 +481,7 @@ Deno.serve(async (req) => {
       .insert({
         company_id: caller.companyId,
         customer_id: ctx.customerId,
-        location_id: ctx.locationId,
+        property_id: ctx.propertyId,
         stripe_subscription_id: `sub_${TEST_TAG}`,
         stripe_customer_id: `cus_${TEST_TAG}`,
         stripe_price_id: `price_${TEST_TAG}`,
@@ -508,12 +523,21 @@ Deno.serve(async (req) => {
     await run("Cleanup test data", async () => {
       // Every delete is fenced to the caller's tenant as well as to the id, so
       // a stale/colliding id can never remove another company's row.
+      //
+      // Throws on error now. The previous version discarded whatever PostgREST
+      // returned, so a delete aimed at a relation that no longer exists still
+      // reported success and the leak was invisible.
       const safeDel = async (table: string, col: string, val: any) => {
         if (!val) return;
-        await admin.from(table).delete().eq(col, val).eq("company_id", caller.companyId);
+        const { error } = await admin
+          .from(table)
+          .delete()
+          .eq(col, val)
+          .eq("company_id", caller.companyId);
+        if (error) throw new Error(`cleanup ${table}.${col}: ${error.message}`);
       };
       // children first
-      await safeDel("invoice_locations", "invoice_id", ctx.invoiceId);
+      await safeDel("invoice_properties", "invoice_id", ctx.invoiceId);
       await safeDel("invoice_line_items", "invoice_id", ctx.invoiceId);
       await safeDel("invoices", "id", ctx.invoiceId);
 
@@ -526,10 +550,14 @@ Deno.serve(async (req) => {
 
       await safeDel("quote_line_items", "quote_id", ctx.quoteId);
       await safeDel("quotes", "id", ctx.quoteId);
-      await safeDel("quotes", "id", ctx.rejectedQuoteId);
+      await safeDel("quotes", "id", ctx.declinedQuoteId);
 
-      await safeDel("requests", "id", ctx.requestId);
-      await safeDel("locations", "id", ctx.locationId);
+      // `requests` was a retired compat view over work_orders and has since
+      // been DROPPED, so this delete hit a relation that does not exist. safeDel
+      // discarded the error, cleanup reported success, and every run left its
+      // TEST_ work order behind for good.
+      await safeDel("work_orders", "id", ctx.requestId);
+      await safeDel("properties", "id", ctx.propertyId);
       await safeDel("customers", "id", ctx.customerId);
       return { cleaned: true };
     });

@@ -128,8 +128,25 @@ export default function PaymentDetail() {
       const { data: res, error } = await supabase.functions.invoke("manage-invoices", {
         body: { action: "refund_charge", charge_id: charge.id, amount_cents: cents },
       });
+      // requires_reconciliation means the money DID go back at Stripe but the
+      // invoice could not be written down. Reporting that as "Refund failed"
+      // invites the obvious response — issue it again — and refund the customer
+      // twice. Say plainly that it succeeded and needs a human.
+      const detail = (res ?? {}) as { error?: string; requires_reconciliation?: boolean };
+      if (detail.requires_reconciliation) {
+        toast({
+          title: "Refund sent — but not recorded",
+          description:
+            `$${(cents / 100).toFixed(2)} was refunded at Stripe, but the invoice could not be updated. ` +
+            `Do NOT refund again; correct the invoice by hand.`,
+          variant: "destructive",
+        });
+        setRefundOpen(false);
+        refetch();
+        return;
+      }
       if (error) throw error;
-      if (res?.error) throw new Error(res.error);
+      if (detail.error) throw new Error(detail.error);
       toast({ title: "Refund issued", description: `$${(cents / 100).toFixed(2)} refunded.` });
       setRefundOpen(false);
       refetch();

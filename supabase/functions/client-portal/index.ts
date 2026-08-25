@@ -173,7 +173,12 @@ Deno.serve(async (req) => {
         // office still working on it; a void is one that should never have
         // existed. Both were being listed, so a homeowner could see — and open —
         // an invoice nobody had decided to send them.
-        .in("status", ["sent", "partial", "paid", "bad_debt"])
+        // refunded / partially_refunded included. These were added to
+        // invoice_status for the refund paths, and leaving them out dropped the
+        // invoice out of the homeowner's portal entirely — including a
+        // partially refunded one that still carries a genuine balance they are
+        // expected to pay. A customer cannot pay an invoice they cannot see.
+        .in("status", ["sent", "partial", "paid", "bad_debt", "refunded", "partially_refunded"])
         .order("created_at", { ascending: false })
         .limit(100);
       return json({ invoices: data || [] });

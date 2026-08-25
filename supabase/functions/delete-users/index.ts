@@ -55,6 +55,16 @@ Deno.serve(async (req) => {
     // so prove each one is a member of the caller's own company BEFORE touching
     // anything. "Belongs to another company" and "does not exist" deliberately
     // get the same answer so this cannot be used to probe for live user ids.
+    //
+    // profiles.id is the key throughout: it is the primary key AND the FK to
+    // auth.users, so it is the same value auth.admin.deleteUser is handed below.
+    // profiles.user_id is a nullable mirror column kept for compat (the
+    // user_roles view is literally `select id, id as user_id, ... from
+    // profiles`). This guard already selected on id while the deletes below
+    // matched user_id; every row happens to have user_id = id today, so the
+    // mismatch was invisible, but a profile with a null or divergent user_id
+    // would pass the guard, survive both deletes, and be left orphaned after
+    // its auth user was destroyed.
     const requestedIds = new Set(user_ids as string[]);
     const { data: memberRows, error: memberErr } = await adminClient
       .from("profiles")
@@ -117,8 +127,16 @@ Deno.serve(async (req) => {
     const failures: { user_id: string; error: string }[] = [];
     let deletedCount = 0;
     for (const uid of user_ids) {
-      await adminClient.from("user_roles").delete().eq("company_id", companyId).eq("user_id", uid);
-      await adminClient.from("profiles").delete().eq("company_id", companyId).eq("user_id", uid);
+      // Keyed on id, the same column the membership guard proved. user_roles is
+      // a view over profiles that exposes both id and user_id, so this delete
+      // and the next one target the one underlying row either way — belt and
+      // braces if user_roles ever becomes a table again.
+      await adminClient.from("user_roles").delete().eq("company_id", companyId).eq("id", uid);
+      await adminClient.from("profiles").delete().eq("company_id", companyId).eq("id", uid);
+      // notification_preferences has no id-of-its-own overlap to confuse: its
+      // user_id column is the FK to profiles(id), so uid is the right value and
+      // user_id is the right column. (That FK cascades, so by this point the
+      // row is usually already gone — this is just explicit.)
       await adminClient.from("notification_preferences").delete().eq("company_id", companyId).eq("user_id", uid);
 
       // Safe only because every uid was proven to be in this company above —

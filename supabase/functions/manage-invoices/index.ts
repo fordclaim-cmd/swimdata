@@ -2441,6 +2441,32 @@ serve(async (req) => {
       });
     }
 
+    // Both refund paths converge here.
+    //
+    // Invoice-level truth is amount_paid, not any one charge: an invoice can be
+    // settled by several payments, so "is this fully refunded" means "is any
+    // cash still applied to it", not "is this particular Stripe charge fully
+    // refunded". The old refund_charge decided it the second way, and could
+    // call an invoice fully refunded while another charge still covered it.
+    //
+    // This write is never best-effort. Callers must let its error escape.
+    const applyRefundToInvoice = async (
+      invoice: { id: string; amount_paid: number | null },
+      refundCents: number,
+    ): Promise<{ amount_paid: number; status: "refunded" | "partially_refunded" }> => {
+      const newPaid = Math.max(0, (invoice.amount_paid || 0) - refundCents);
+      const status = newPaid === 0 ? "refunded" : "partially_refunded";
+      const { error } = await supabase
+        .from("invoices")
+        .update({ amount_paid: newPaid, status })
+        .eq("id", invoice.id)
+        .eq("company_id", companyId);
+      if (error) throw error;
+      // paid_at is deliberately left alone: it records when the money came in,
+      // which stayed true even after some of it went back out.
+      return { amount_paid: newPaid, status };
+    };
+
     // ── REFUND CHARGE ──
     if (action === "refund_charge") {
       // Uses the connected-account client from the outer scope: a charge and
@@ -2462,14 +2488,21 @@ serve(async (req) => {
       // caller saw a success response either way.
       //
       // A charge is ours only if we recorded it against this tenant.
+      // The matched row is kept, not just counted: it is the ledger entry this
+      // refund has to be written against, and it carries invoice_id, so the
+      // invoice is reachable without a second round trip to Stripe.
+      const LEDGER_COLS = "id, invoice_id, amount_cents, refunded_cents";
+      type LedgerRow = { id: string; invoice_id: string | null; amount_cents: number; refunded_cents: number };
+
       const { data: ownedByCharge } = await supabase
         .from("payments")
-        .select("id")
+        .select(LEDGER_COLS)
         .eq("company_id", companyId)
         .eq("stripe_charge_id", charge_id)
         .maybeSingle();
 
-      let owned = !!ownedByCharge;
+      let ledgerRow = (ownedByCharge as LedgerRow | null) ?? null;
+      let owned = !!ledgerRow;
 
       if (!owned) {
         // Older rows recorded the payment intent rather than the charge, so
@@ -2482,11 +2515,12 @@ serve(async (req) => {
           if (pi) {
             const { data: ownedByIntent } = await supabase
               .from("payments")
-              .select("id")
+              .select(LEDGER_COLS)
               .eq("company_id", companyId)
               .eq("stripe_payment_intent_id", pi)
               .maybeSingle();
-            owned = !!ownedByIntent;
+            ledgerRow = (ownedByIntent as LedgerRow | null) ?? null;
+            owned = !!ledgerRow;
           }
         } catch (e) {
           console.warn("[manage-invoices] refund ownership probe failed:", (e as Error).message);
@@ -2521,38 +2555,103 @@ serve(async (req) => {
         throw new Error(`Stripe refund failed: ${e?.message || "unknown error"}`);
       }
 
-      // Best-effort: update our own invoice record if we can find it via the charge's invoice.
+      // Everything below records a refund that has ALREADY settled at Stripe.
+      //
+      // It used to be "best-effort": a try/catch that logged a warning, writing
+      // a status of 'refunded' / 'partially_refunded' -- two labels that
+      // invoice_status did not have. So the write died with 22P02 every time,
+      // the catch ate it, and the endpoint still answered 200. The money left
+      // the business and the invoice went on reading 'paid'.
+      //
+      // Nothing here may fail quietly again. Stripe cannot be un-refunded from
+      // this side, so if the books cannot be made to match it, the only repair
+      // is a human with both windows open -- and they have to be told.
+      const refundedCents = refund.amount || 0;
+      let invoiceStatus: string | null = null;
       try {
-        const charge = await stripe.charges.retrieve(charge_id);
-        const invoiceId = typeof charge.invoice === "string" ? charge.invoice : charge.invoice?.id;
-        if (invoiceId) {
-          const { data: inv } = await supabase
+        if (ledgerRow) {
+          const ledgerRefunded = (ledgerRow.refunded_cents || 0) + refundedCents;
+          const { error: ledgerErr } = await supabase
+            .from("payments")
+            .update({
+              refunded_cents: ledgerRefunded,
+              status: ledgerRefunded >= (ledgerRow.amount_cents || 0) ? "refunded" : "partially_refunded",
+            })
+            .eq("id", ledgerRow.id)
+            .eq("company_id", companyId);
+          if (ledgerErr) throw ledgerErr;
+        }
+
+        let inv: { id: string; amount_paid: number } | null = null;
+        if (ledgerRow?.invoice_id) {
+          const { data, error } = await supabase
             .from("invoices")
-            .select("id, amount_paid, amount_due")
-            .eq("stripe_invoice_id", invoiceId)
+            .select("id, amount_paid")
+            .eq("id", ledgerRow.invoice_id)
             .eq("company_id", companyId)
             .maybeSingle();
-          if (inv) {
-            const refunded = refund.amount || 0;
-            const newPaid = Math.max(0, (inv.amount_paid || 0) - refunded);
-            const fullyRefunded = charge.amount_refunded + refunded >= charge.amount;
-            await supabase
+          if (error) throw error;
+          inv = data;
+        }
+        if (!inv) {
+          // Rows written before payments.invoice_id was populated only know the
+          // Stripe invoice, so fall back to matching on that.
+          const charge = await stripe.charges.retrieve(charge_id);
+          const stripeInvoiceId = typeof charge.invoice === "string" ? charge.invoice : charge.invoice?.id;
+          if (stripeInvoiceId) {
+            const { data, error } = await supabase
               .from("invoices")
-              .update({
-                amount_paid: newPaid,
-                status: fullyRefunded ? "refunded" : inv.amount_due && newPaid < inv.amount_due ? "partially_refunded" : "paid",
-              })
-              .eq("id", inv.id)
-              .eq("company_id", companyId);
+              .select("id, amount_paid")
+              .eq("stripe_invoice_id", stripeInvoiceId)
+              .eq("company_id", companyId)
+              .maybeSingle();
+            if (error) throw error;
+            inv = data;
           }
         }
+
+        if (inv) {
+          invoiceStatus = (await applyRefundToInvoice(inv, refundedCents)).status;
+        } else {
+          // A charge need not belong to an invoice -- a deposit taken at the
+          // door does not -- so this is not a failure. It is still worth
+          // seeing, because it means the refund has no invoice trail.
+          console.warn("[manage-invoices] refund has no linked invoice", {
+            companyId,
+            charge_id,
+            refund_id: refund.id,
+          });
+        }
       } catch (e) {
-        console.warn("[manage-invoices] refund DB update failed (non-fatal):", (e as Error).message);
+        console.error(
+          "[manage-invoices] REFUND SETTLED AT STRIPE BUT WAS NOT RECORDED -- reconcile by hand",
+          {
+            companyId,
+            charge_id,
+            refund_id: refund.id,
+            amount_cents: refundedCents,
+            reason: describeError(e),
+          },
+        );
+        return new Response(
+          JSON.stringify({
+            error:
+              `Stripe refunded $${(refundedCents / 100).toFixed(2)} (refund ${refund.id}), but it could not be ` +
+              `written to the books. The money HAS left the account -- reconcile this invoice against Stripe by hand.`,
+            refund: { id: refund.id, amount: refund.amount, status: refund.status },
+            requires_reconciliation: true,
+          }),
+          { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
       }
 
-      return new Response(JSON.stringify({ refund: { id: refund.id, amount: refund.amount, status: refund.status } }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({
+          refund: { id: refund.id, amount: refund.amount, status: refund.status },
+          invoice_status: invoiceStatus,
+        }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
     }
 
     // ── RECORD MANUAL REFUND (offline / non-Stripe) ──
@@ -2569,34 +2668,82 @@ serve(async (req) => {
         .single();
       if (invErr || !inv) throw new Error("Invoice not found");
 
-      const newPaid = Math.max(0, (inv.amount_paid || 0) - amount_cents);
-      const fullyRefunded = newPaid === 0;
-      const { error: upErr } = await supabase
-        .from("invoices")
-        .update({
-          amount_paid: newPaid,
-          status: fullyRefunded ? "refunded" : "partially_refunded",
-        })
-        .eq("id", invoice_id)
-        .eq("company_id", companyId);
-      if (upErr) throw upErr;
+      const refundCents = Math.round(amount_cents);
 
-      // Record a negative payment row if a payments table exists (best-effort).
-      try {
-        await supabase.from("invoice_payments").insert({
-          company_id: companyId,
-          invoice_id,
-          amount_cents: -amount_cents,
-          note: note || "Manual refund",
-          recorded_by: userId,
-        } as any);
-      } catch (e) {
-        console.warn("[manage-invoices] manual refund payment row insert skipped:", (e as Error).message);
+      // Refunding more than was ever collected is a typo, not an intention. The
+      // old code clamped it with Math.max(0, ...), so a mistyped amount quietly
+      // became "fully refunded" and left no trace of the difference.
+      if (refundCents > (inv.amount_paid || 0)) {
+        throw new Error(
+          `Refund of $${(refundCents / 100).toFixed(2)} exceeds the $${((inv.amount_paid || 0) / 100).toFixed(2)} collected on this invoice`,
+        );
       }
 
-      return new Response(JSON.stringify({ ok: true, amount_refunded: amount_cents, status: fullyRefunded ? "refunded" : "partially_refunded" }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      const applied = await applyRefundToInvoice(inv, refundCents);
+
+      // Ledger: book the money back out against the payments that brought it
+      // in, newest first, through payments.refunded_cents -- which is what that
+      // column and the refunded / partially_refunded payment_status labels are
+      // for. (A negative payments row is not an option: amount_cents carries a
+      // CHECK (amount_cents > 0).)
+      //
+      // What was here before inserted into `invoice_payments`, which is a VIEW
+      // over payments, naming three columns -- amount_cents, note, recorded_by
+      // -- that exist on neither. PostgREST rejected it every single time, and
+      // because supabase-js RETURNS errors rather than throwing them, the
+      // try/catch around it never fired: no row, no warning, no trace.
+      let unallocated = refundCents;
+      const { data: ledgerRows, error: ledgerReadErr } = await supabase
+        .from("payments")
+        .select("id, amount_cents, refunded_cents")
+        .eq("company_id", companyId)
+        .eq("invoice_id", invoice_id)
+        .order("received_at", { ascending: false });
+      if (ledgerReadErr) throw ledgerReadErr;
+
+      for (const row of ledgerRows || []) {
+        if (unallocated <= 0) break;
+        const refundable = Math.max(0, (row.amount_cents || 0) - (row.refunded_cents || 0));
+        if (refundable <= 0) continue;
+        const take = Math.min(refundable, unallocated);
+        const nowRefunded = (row.refunded_cents || 0) + take;
+        const { error: rowErr } = await supabase
+          .from("payments")
+          .update({
+            refunded_cents: nowRefunded,
+            status: nowRefunded >= (row.amount_cents || 0) ? "refunded" : "partially_refunded",
+          })
+          .eq("id", row.id)
+          .eq("company_id", companyId);
+        if (rowErr) throw rowErr;
+        unallocated -= take;
+      }
+
+      if (unallocated > 0) {
+        // An offline refund can outrun the ledger: cash and cheque payments
+        // predating the payments table were only ever recorded on the invoice.
+        // The invoice is the authority for amount_paid, so this is not fatal --
+        // but the two now disagree by this much, and the note the operator
+        // typed has nowhere in the schema to live, so log both.
+        console.warn("[manage-invoices] manual refund not fully allocated to payment rows", {
+          companyId,
+          invoice_id,
+          unallocated_cents: unallocated,
+          note: note || null,
+          recorded_by: userId,
+        });
+      }
+
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          amount_refunded: refundCents,
+          amount_paid: applied.amount_paid,
+          status: applied.status,
+          unallocated_cents: unallocated,
+        }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
     }
 
     throw new Error(`Unknown action: ${action}`);

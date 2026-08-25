@@ -47,6 +47,11 @@ const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: 
   paid: { label: "Paid", dotColor: "bg-success", bgColor: "bg-success-surface text-success-on-surface" },
   void: { label: "Void", dotColor: "bg-destructive", bgColor: "bg-critical-surface text-critical-on-surface" },
   uncollectible: { label: "Uncollectible", dotColor: "bg-destructive", bgColor: "bg-critical-surface text-critical-on-surface" },
+  // Added with the refund paths. Line ~311 falls back to STATUS_CONFIG.draft for
+  // anything unmapped, so without these a refunded invoice was titled "Draft" —
+  // the same trap the `partial` comment above was written about.
+  refunded: { label: "Refunded", dotColor: "bg-muted-foreground", bgColor: "bg-muted" },
+  partially_refunded: { label: "Partially Refunded", dotColor: "bg-warning", bgColor: "bg-warning-surface" },
 };
 
 export default function InvoiceDetail() {
