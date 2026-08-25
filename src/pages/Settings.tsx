@@ -33,6 +33,43 @@ const ManageTeamTab = lazy(() => import("@/pages/settings/ManageTeamTab"));
 const BillingTab = lazy(() => import("@/pages/settings/BillingTab"));
 const PaymentsTab = lazy(() => import("@/pages/settings/PaymentsTab"));
 
+/**
+ * Warm a tab's chunk before it is needed.
+ *
+ * All 13 panels are code-split, and nothing prefetched them — so the first click
+ * on any tab paid a full chunk download before rendering anything. Hovering (or
+ * touching) a nav item is a reliable signal that the click is coming, and the
+ * module registry dedupes, so by the time lazy() runs the chunk is already
+ * resolved and the panel appears immediately.
+ *
+ * Deliberately not a preload of all 13 at mount: that would trade one slow tab
+ * for a slower Settings page and pull down panels most people never open.
+ */
+const TAB_IMPORTS: Partial<Record<SettingsSection, () => Promise<unknown>>> = {
+  branding: () => import("@/pages/settings/BrandingTab"),
+  "expense-tracking": () => import("@/pages/settings/ExpenseTrackingTab"),
+  "company-settings": () => import("@/pages/settings/CompanyTab"),
+  profile: () => import("@/pages/settings/ProfileTab"),
+  notifications: () => import("@/pages/settings/NotificationsTab"),
+  integrations: () => import("@/pages/settings/IntegrationsTab"),
+  "business-profiles": () => import("@/pages/settings/BusinessProfilesTab"),
+  "products-services": () => import("@/pages/settings/ProductsServicesTab"),
+  "online-payments": () => import("@/pages/settings/OnlinePaymentsTab"),
+  "client-hub": () => import("@/pages/settings/ClientHubPreviewTab"),
+  users: () => import("@/pages/settings/ManageTeamTab"),
+  billing: () => import("@/pages/settings/BillingTab"),
+  payments: () => import("@/pages/settings/PaymentsTab"),
+};
+
+const warmed = new Set<string>();
+function prefetchTab(id: SettingsSection) {
+  if (warmed.has(id)) return;
+  warmed.add(id);
+  // Failure is not worth surfacing: the click path imports it again and will
+  // report a genuine problem there.
+  TAB_IMPORTS[id]?.().catch(() => warmed.delete(id));
+}
+
 type SettingsSection = string;
 
 const businessManagementItems = [
@@ -193,6 +230,9 @@ export default function Settings() {
                   {businessItems.map((item) => (
                     <button
                       key={item.id}
+                      onMouseEnter={() => prefetchTab(item.id)}
+                      onFocus={() => prefetchTab(item.id)}
+                      onTouchStart={() => prefetchTab(item.id)}
                       onClick={() => setActiveSection(item.id)}
                       className={`w-full text-left px-2 py-1.5 rounded text-sm transition-colors ${effectiveSection === item.id ? "bg-primary/10 text-primary font-medium" : "text-muted-foreground hover:text-foreground hover:bg-muted/50"}`}
                     >
@@ -208,6 +248,9 @@ export default function Settings() {
                   {accountItems.map((item) => (
                     <button
                       key={item.id}
+                      onMouseEnter={() => prefetchTab(item.id)}
+                      onFocus={() => prefetchTab(item.id)}
+                      onTouchStart={() => prefetchTab(item.id)}
                       onClick={() => setActiveSection(item.id)}
                       className={`w-full text-left px-2 py-1.5 rounded text-sm transition-colors ${effectiveSection === item.id ? "bg-primary/10 text-primary font-medium" : "text-muted-foreground hover:text-foreground hover:bg-muted/50"}`}
                     >
@@ -241,7 +284,10 @@ export default function Settings() {
                     return (
                       <button
                         key={item.id}
-                        onClick={() => setActiveSection(item.id)}
+                        onMouseEnter={() => prefetchTab(item.id)}
+                      onFocus={() => prefetchTab(item.id)}
+                      onTouchStart={() => prefetchTab(item.id)}
+                      onClick={() => setActiveSection(item.id)}
                         className="w-full flex items-center gap-3 px-4 py-3 text-left text-sm font-medium text-foreground active:bg-muted/60 transition-colors"
                       >
                         <Icon className="h-5 w-5 text-muted-foreground shrink-0" strokeWidth={2.5} />
@@ -260,7 +306,10 @@ export default function Settings() {
                     return (
                       <button
                         key={item.id}
-                        onClick={() => setActiveSection(item.id)}
+                        onMouseEnter={() => prefetchTab(item.id)}
+                      onFocus={() => prefetchTab(item.id)}
+                      onTouchStart={() => prefetchTab(item.id)}
+                      onClick={() => setActiveSection(item.id)}
                         className="w-full flex items-center gap-3 px-4 py-3 text-left text-sm font-medium text-foreground active:bg-muted/60 transition-colors"
                       >
                         <Icon className="h-5 w-5 text-muted-foreground shrink-0" strokeWidth={2.5} />

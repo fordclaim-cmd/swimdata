@@ -40,10 +40,18 @@ export default function ShortLinkRedirect() {
 
     const lookup = async () => {
       try {
-        const { data, error } = await (supabase.from("short_links" as any) as any)
-          .select("target_url")
-          .eq("token", token)
-          .maybeSingle();
+        // Goes through resolve_short_link(), not the table.
+        //
+        // short_links holds live Stripe payment URLs tied to named customers.
+        // The old anon SELECT policy was USING (true), which let any
+        // unauthenticated caller enumerate every tenant's links without even
+        // guessing a token — so the policy was removed and this exact-token
+        // SECURITY DEFINER lookup put in its place. Reading the table directly
+        // as anon now correctly returns nothing, which would have left the
+        // public /go/:token redirect dead.
+        const { data: targetUrl, error } = await (supabase as any)
+          .rpc("resolve_short_link", { p_token: token });
+        const data = targetUrl ? { target_url: targetUrl as string } : null;
 
         if (cancelled) return;
 

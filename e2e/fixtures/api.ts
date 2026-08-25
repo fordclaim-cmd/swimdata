@@ -159,3 +159,48 @@ export async function invokeFunction(
   }
   return { status: res.status(), body: text, json };
 }
+
+/**
+ * Write to PostgREST with the signed-in session — insert, patch or delete.
+ *
+ * Route bug-hunting needs a board that does not exist in the fixture tenant
+ * (which has zero route_assignments), and it needs that board torn down again.
+ * Doing it through the UI is impossible: the add-a-stop path is one of the
+ * things under test. Going through the user's own JWT keeps every seeded row
+ * inside the tenant fence — `set_company_id` stamps company_id from the
+ * session, so a seed cannot land in another company even by mistake.
+ *
+ * Returns the status and parsed body rather than throwing, because a seed that
+ * is REJECTED is sometimes the finding.
+ */
+export async function restWrite(
+  page: Page,
+  method: "POST" | "PATCH" | "DELETE",
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; json: unknown; text: string }> {
+  const { url, anonKey } = await connection(page);
+  const token = await accessToken(page);
+
+  const res = await page.request.fetch(`${url}/rest/v1/${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      apikey: anonKey,
+      "Content-Type": "application/json",
+      Prefer: "return=representation",
+    },
+    data: body === undefined ? undefined : (body as any),
+    failOnStatusCode: false,
+    timeout: 30_000,
+  });
+
+  const text = await res.text();
+  let json: unknown = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    // DELETE with no representation returns an empty body.
+  }
+  return { status: res.status(), json, text: scrubSecrets(text) };
+}

@@ -232,6 +232,262 @@ export type Database = {
           },
         ]
       }
+      app_versions: {
+        Row: {
+          company_id: string
+          created_at: string
+          enabled: boolean
+          id: string
+          is_blocking: boolean
+          latest_version: string
+          minimum_version: string
+          platform: string
+          release_notes: string | null
+          store_url: string | null
+          updated_at: string
+        }
+        Insert: {
+          company_id?: string
+          created_at?: string
+          enabled?: boolean
+          id?: string
+          is_blocking?: boolean
+          latest_version?: string
+          minimum_version?: string
+          platform: string
+          release_notes?: string | null
+          store_url?: string | null
+          updated_at?: string
+        }
+        Update: {
+          company_id?: string
+          created_at?: string
+          enabled?: boolean
+          id?: string
+          is_blocking?: boolean
+          latest_version?: string
+          minimum_version?: string
+          platform?: string
+          release_notes?: string | null
+          store_url?: string | null
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "app_versions_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "app_versions_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+        ]
+      }
+      automation_enrollments: {
+        Row: {
+          cancelled_at: string | null
+          company_id: string
+          completed_at: string | null
+          created_at: string
+          current_step_order: number
+          customer_id: string
+          enrolled_at: string
+          id: string
+          invoice_id: string | null
+          last_step_sent_at: string | null
+          sequence_id: string
+          status: string
+          updated_at: string
+        }
+        Insert: {
+          cancelled_at?: string | null
+          company_id?: string
+          completed_at?: string | null
+          created_at?: string
+          current_step_order?: number
+          customer_id: string
+          enrolled_at?: string
+          id?: string
+          invoice_id?: string | null
+          last_step_sent_at?: string | null
+          sequence_id: string
+          status?: string
+          updated_at?: string
+        }
+        Update: {
+          cancelled_at?: string | null
+          company_id?: string
+          completed_at?: string | null
+          created_at?: string
+          current_step_order?: number
+          customer_id?: string
+          enrolled_at?: string
+          id?: string
+          invoice_id?: string | null
+          last_step_sent_at?: string | null
+          sequence_id?: string
+          status?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "automation_enrollments_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "automation_enrollments_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+          {
+            foreignKeyName: "automation_enrollments_customer_same_tenant"
+            columns: ["company_id", "customer_id"]
+            isOneToOne: false
+            referencedRelation: "customers"
+            referencedColumns: ["company_id", "id"]
+          },
+          {
+            foreignKeyName: "automation_enrollments_invoice_same_tenant"
+            columns: ["company_id", "invoice_id"]
+            isOneToOne: false
+            referencedRelation: "invoices"
+            referencedColumns: ["company_id", "id"]
+          },
+          {
+            foreignKeyName: "automation_enrollments_sequence_same_tenant"
+            columns: ["company_id", "sequence_id"]
+            isOneToOne: false
+            referencedRelation: "automation_sequences"
+            referencedColumns: ["company_id", "id"]
+          },
+        ]
+      }
+      automation_sequences: {
+        Row: {
+          company_id: string
+          created_at: string
+          id: string
+          is_active: boolean
+          name: string
+          trigger_type: string
+          updated_at: string
+        }
+        Insert: {
+          company_id?: string
+          created_at?: string
+          id?: string
+          is_active?: boolean
+          name: string
+          trigger_type?: string
+          updated_at?: string
+        }
+        Update: {
+          company_id?: string
+          created_at?: string
+          id?: string
+          is_active?: boolean
+          name?: string
+          trigger_type?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "automation_sequences_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "automation_sequences_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+        ]
+      }
+      automation_steps: {
+        Row: {
+          body_template: string
+          channel: string
+          company_id: string
+          created_at: string
+          delay_days: number
+          delay_reference: string
+          id: string
+          image_url: string | null
+          is_active: boolean
+          sequence_id: string
+          step_order: number
+          subject: string | null
+          updated_at: string
+        }
+        Insert: {
+          body_template?: string
+          channel?: string
+          company_id?: string
+          created_at?: string
+          delay_days?: number
+          delay_reference?: string
+          id?: string
+          image_url?: string | null
+          is_active?: boolean
+          sequence_id: string
+          step_order?: number
+          subject?: string | null
+          updated_at?: string
+        }
+        Update: {
+          body_template?: string
+          channel?: string
+          company_id?: string
+          created_at?: string
+          delay_days?: number
+          delay_reference?: string
+          id?: string
+          image_url?: string | null
+          is_active?: boolean
+          sequence_id?: string
+          step_order?: number
+          subject?: string | null
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "automation_steps_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "automation_steps_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+          {
+            foreignKeyName: "automation_steps_sequence_same_tenant"
+            columns: ["company_id", "sequence_id"]
+            isOneToOne: false
+            referencedRelation: "automation_sequences"
+            referencedColumns: ["company_id", "id"]
+          },
+        ]
+      }
       billable_property_months: {
         Row: {
           company_id: string
@@ -427,7 +683,9 @@ export type Database = {
           company_id: string
           id: string
           label: string
+          photo_path: string | null
           required: boolean
+          requires_photo: boolean
           sort_order: number
           template_id: string
         }
@@ -436,7 +694,9 @@ export type Database = {
           company_id?: string
           id?: string
           label: string
+          photo_path?: string | null
           required?: boolean
+          requires_photo?: boolean
           sort_order?: number
           template_id: string
         }
@@ -445,7 +705,9 @@ export type Database = {
           company_id?: string
           id?: string
           label?: string
+          photo_path?: string | null
           required?: boolean
+          requires_photo?: boolean
           sort_order?: number
           template_id?: string
         }
@@ -1438,6 +1700,8 @@ export type Database = {
       }
       customer_report_settings: {
         Row: {
+          auto_send_enabled: boolean
+          auto_send_hour: number
           company_id: string
           created_at: string
           email_subject: string | null
@@ -1451,6 +1715,8 @@ export type Database = {
           updated_at: string
         }
         Insert: {
+          auto_send_enabled?: boolean
+          auto_send_hour?: number
           company_id?: string
           created_at?: string
           email_subject?: string | null
@@ -1464,6 +1730,8 @@ export type Database = {
           updated_at?: string
         }
         Update: {
+          auto_send_enabled?: boolean
+          auto_send_hour?: number
           company_id?: string
           created_at?: string
           email_subject?: string | null
@@ -5376,6 +5644,51 @@ export type Database = {
           },
         ]
       }
+      short_links: {
+        Row: {
+          company_id: string
+          created_at: string
+          id: string
+          metadata: Json
+          target_url: string
+          token: string
+          updated_at: string
+        }
+        Insert: {
+          company_id?: string
+          created_at?: string
+          id?: string
+          metadata?: Json
+          target_url: string
+          token: string
+          updated_at?: string
+        }
+        Update: {
+          company_id?: string
+          created_at?: string
+          id?: string
+          metadata?: Json
+          target_url?: string
+          token?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "short_links_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "short_links_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+        ]
+      }
       stripe_webhook_events: {
         Row: {
           company_id: string | null
@@ -6494,7 +6807,7 @@ export type Database = {
           description: string | null
           due_date: string | null
           id: string
-          location_override: string | null
+          location_override: Json | null
           priority: Database["public"]["Enums"]["job_priority"]
           property_id: string | null
           requested_date: string
@@ -6518,7 +6831,7 @@ export type Database = {
           description?: string | null
           due_date?: string | null
           id?: string
-          location_override?: string | null
+          location_override?: Json | null
           priority?: Database["public"]["Enums"]["job_priority"]
           property_id?: string | null
           requested_date?: string
@@ -6542,7 +6855,7 @@ export type Database = {
           description?: string | null
           due_date?: string | null
           id?: string
-          location_override?: string | null
+          location_override?: Json | null
           priority?: Database["public"]["Enums"]["job_priority"]
           property_id?: string | null
           requested_date?: string
@@ -7609,6 +7922,7 @@ export type Database = {
         }
         Returns: undefined
       }
+      resolve_short_link: { Args: { p_token: string }; Returns: string }
       route_board_week: {
         Args: { _end: string; _start: string }
         Returns: {
@@ -7704,6 +8018,8 @@ export type Database = {
         | "paid"
         | "void"
         | "bad_debt"
+        | "refunded"
+        | "partially_refunded"
       job_priority: "low" | "normal" | "high" | "urgent"
       job_status:
         | "unscheduled"
@@ -7911,7 +8227,16 @@ export const Constants = {
       ],
       inspection_overall: ["good", "fair", "poor"],
       inspection_rating: ["ok", "watch", "repair", "na"],
-      invoice_status: ["draft", "sent", "partial", "paid", "void", "bad_debt"],
+      invoice_status: [
+        "draft",
+        "sent",
+        "partial",
+        "paid",
+        "void",
+        "bad_debt",
+        "refunded",
+        "partially_refunded",
+      ],
       job_priority: ["low", "normal", "high", "urgent"],
       job_status: [
         "unscheduled",

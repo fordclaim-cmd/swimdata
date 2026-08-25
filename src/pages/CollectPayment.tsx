@@ -26,8 +26,17 @@ import PaymentReceiptEmailDialog from "@/components/PaymentReceiptEmailDialog";
 import { ToastAction } from "@/components/ui/toast";
 import { extractEdgeFunctionErrorDetails } from "@/lib/edge-errors";
 
-/** Statuses that still owe money and can therefore take a payment. */
-const PAYABLE_STATUSES: Database["public"]["Enums"]["invoice_status"][] = ["draft", "sent", "partial"];
+/**
+ * Statuses that still owe money and can therefore take a payment.
+ *
+ * partially_refunded belongs here. Refunding part of a paid invoice leaves a
+ * real balance outstanding, and omitting it made that balance UNCOLLECTABLE:
+ * the invoice vanished from Collect Payment with no way to charge the remainder.
+ * `refunded` is excluded deliberately — every cent has gone back, so there is
+ * nothing to collect until someone issues a new invoice.
+ */
+const PAYABLE_STATUSES: Database["public"]["Enums"]["invoice_status"][] =
+  ["draft", "sent", "partial", "partially_refunded"];
 
 type SortField = "invoice_number" | "due_date" | "amount_due" | "balance";
 
