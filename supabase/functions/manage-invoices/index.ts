@@ -607,6 +607,10 @@ serve(async (req) => {
               company_name: company?.company_name || "",
               company_email: company?.email || "",
               message: body.custom_message || null,
+              // The send dialog composes both. Neither reached the email before:
+              // the office typed a subject and a note, saw "Invoice sent", and
+              // the customer received the stock template.
+              custom_subject: body.custom_subject || null,
             },
           },
         },

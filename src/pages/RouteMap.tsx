@@ -364,32 +364,48 @@ function NativeMap({
     if (!el || map) return;
     const maps = (window as any).google?.maps;
     if (!maps) return;
-    const m = new maps.Map(el, {
-      center,
-      zoom: 12,
-      mapTypeId: mapType,
-      mapTypeControl: false,
-      streetViewControl: false,
-      fullscreenControl: false,
-      zoomControl: false,
-      gestureHandling: "greedy",
-      minZoom: 9,
-      restriction: {
-        // Cap the viewable region to South Florida, centered on Boca Raton
-        // (26.3683, -80.1289) so zooming out settles on Boca, not the Everglades.
-        latLngBounds: { north: 27.27, south: 25.47, west: -80.63, east: -79.63 },
-        strictBounds: false,
-      },
-    });
-    setMap(m);
-    // When the user zooms far out, snap the view back to Boca Raton.
-    maps.event.addListener(m, "zoom_changed", () => {
-      if ((m.getZoom() ?? 12) <= 10) m.setCenter({ lat: 26.3683, lng: -80.1289 });
-    });
-    const fix = () => { try { maps.event.trigger(m, "resize"); m.setCenter(center); } catch { /* noop */ } };
-    setTimeout(fix, 50);
-    setTimeout(fix, 300);
-    setTimeout(fix, 1000);
+    // Constructing the map can throw when Google has rejected the key for this
+    // origin. The SDK still reports itself loaded, and gm_authFailure fires on
+    // its own schedule, so this effect can run first and throw straight through
+    // React -- taking down the whole page with an error boundary.
+    //
+    // The parent already renders a genuinely useful panel for that case, naming
+    // the origin and saying to allowlist it. Letting the constructor escape meant
+    // that panel could never appear on the one failure it was written for.
+    try {
+      const m = new maps.Map(el, {
+        center,
+        zoom: 12,
+        mapTypeId: mapType,
+        mapTypeControl: false,
+        streetViewControl: false,
+        fullscreenControl: false,
+        zoomControl: false,
+        gestureHandling: "greedy",
+        minZoom: 9,
+        restriction: {
+          // Cap the viewable region to South Florida, centered on Boca Raton
+          // (26.3683, -80.1289) so zooming out settles on Boca, not the Everglades.
+          latLngBounds: { north: 27.27, south: 25.47, west: -80.63, east: -79.63 },
+          strictBounds: false,
+        },
+      });
+      setMap(m);
+      // When the user zooms far out, snap the view back to Boca Raton.
+      maps.event.addListener(m, "zoom_changed", () => {
+        if ((m.getZoom() ?? 12) <= 10) m.setCenter({ lat: 26.3683, lng: -80.1289 });
+      });
+      const fix = () => { try { maps.event.trigger(m, "resize"); m.setCenter(center); } catch { /* noop */ } };
+      setTimeout(fix, 50);
+      setTimeout(fix, 300);
+      setTimeout(fix, 1000);
+    } catch (e) {
+      // Hand this to the same handler Google calls for an auth failure, so a
+      // rejected key takes the existing recovery route -- retry with the
+      // unrestricted key, and only then show the "Map couldn't load" panel.
+      console.error("Google Maps failed to initialise:", e);
+      (window as any).gm_authFailure?.();
+    }
   }, [el, map, center, mapType]);
 
   useEffect(() => { if (map) map.setMapTypeId(mapType); }, [map, mapType]);

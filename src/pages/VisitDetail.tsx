@@ -848,9 +848,26 @@ export default function VisitDetail() {
       name: checklistForm.name.trim(), property_id: visit!.property_id, created_by: user?.id,
     }).select().single();
     if (error || !tmpl) { toast({ title: "Error", variant: "destructive" }); return; }
-    await supabase.from("checklist_items").insert(validItems.map((item, i) => ({
-      template_id: tmpl.id, label: item.label.trim(), requires_photo: item.requires_photo, photo_path: item.photo_path || null, sort_order: i,
-    })) as any);
+    // The result is checked. It was not, and the `as any` hid that the insert
+    // was rejected outright (PGRST204 — requires_photo and photo_path were
+    // missing from checklist_items), leaving the template with zero items while
+    // the technician was told "Opportunity created". Telling someone their work
+    // saved when it did not is worse than any error message.
+    const { error: itemsError } = await supabase.from("checklist_items").insert(
+      validItems.map((item, i) => ({
+        template_id: tmpl.id,
+        label: item.label.trim(),
+        requires_photo: item.requires_photo,
+        photo_path: item.photo_path || null,
+        sort_order: i,
+      })),
+    );
+    if (itemsError) {
+      // Do not leave a headless template behind claiming to be an opportunity.
+      await supabase.from("checklist_templates").delete().eq("id", tmpl.id);
+      toast({ title: "Couldn't save the opportunity", description: itemsError.message, variant: "destructive" });
+      return;
+    }
     toast({ title: "Opportunity created" });
     setChecklistDialog(false);
     setChecklistForm({ name: "", items: [{ label: "", requires_photo: false, photo_path: null }] });

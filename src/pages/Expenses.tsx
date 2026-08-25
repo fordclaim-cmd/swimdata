@@ -343,7 +343,7 @@ export default function Expenses() {
           </button>
         }
       />
-    <div className="p-4 md:p-8 w-full pb-24 md:pb-8">
+    <div className="p-4 md:p-8 w-full pb-[calc(9rem+env(safe-area-inset-bottom))] md:pb-24 md:pb-8">
       <PageHeader
         title={canManageEverything ? "Expenses" : "My Reimbursements"}
         subtitle={canManageEverything ? "Track and approve team spending" : "Submit and track your reimbursements"}
@@ -563,7 +563,7 @@ export default function Expenses() {
               <Input type="file" accept="image/*,.pdf" onChange={(e) => setReceiptFile(e.target.files?.[0] || null)} />
             </div>
           </div>
-          <div className="fixed bottom-0 left-0 right-0 bg-card border-t border-border px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] z-20">
+          <div className="fixed bottom-[calc(4.25rem+env(safe-area-inset-bottom))] md:bottom-0 left-0 right-0 bg-card border-t border-border px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] z-20">
             <Button onClick={handleSave} disabled={saving} className="w-full h-12 text-[15px] font-bold bg-[hsl(120,50%,30%)] hover:bg-[hsl(120,50%,25%)] text-white">
               {saving ? "Saving..." : "Submit"}
             </Button>

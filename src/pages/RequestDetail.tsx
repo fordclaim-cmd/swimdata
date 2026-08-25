@@ -256,7 +256,10 @@ export default function RequestDetail() {
       assigned_to: editAssignedTo || null,
       scheduled_date: editScheduledDate || null,
       scheduled_time: editScheduledTime || null,
-      location_id: locMode === "existing" ? (editLocationId || null) : null,
+      // property_id, not location_id -- work_orders has no location_id column,
+      // so saving an edit here returned PGRST204 and silently did nothing but
+      // show "Failed to save changes". Same defect as the create form.
+      property_id: locMode === "existing" ? (editLocationId || null) : null,
       location_override: override,
     }).eq("id", id!);
     if (error) {

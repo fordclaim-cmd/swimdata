@@ -50,22 +50,47 @@ async function getStripe(customerId: string): Promise<Stripe> {
   return await connectedStripe(supabase, companyId);
 }
 
-async function resolveCustomer(token: string) {
+/**
+ * Resolve a portal token to the customer AND the tenant it belongs to.
+ *
+ * The tenant is not incidental. This function runs with verify_jwt=false and a
+ * SERVICE-ROLE client, so RLS is off entirely and every query is only as scoped
+ * as the filters written on it. Anything reached from here must be constrained
+ * by this company_id explicitly.
+ */
+async function resolveCustomer(
+  token: string,
+): Promise<{ customerId: string; companyId: string } | null> {
   const { data, error } = await supabase
     .from("client_portal_tokens")
-    .select("customer_id, expires_at, revoked")
+    .select("customer_id, company_id, expires_at, revoked")
     .eq("token", token)
     .maybeSingle();
   if (error || !data) return null;
   if (data.revoked) return null;
   if (data.expires_at && new Date(data.expires_at).getTime() < Date.now()) return null;
+
+  // The customer is the authority on which tenant this is; the token carries a
+  // company_id too, and the two disagreeing means the row is malformed. Refuse
+  // rather than pick one — under the service role a wrong guess reads across a
+  // tenant boundary with nothing left to stop it.
+  const { data: cust } = await supabase
+    .from("customers")
+    .select("company_id")
+    .eq("id", data.customer_id)
+    .maybeSingle();
+  const companyId = cust?.company_id as string | undefined;
+  if (!companyId) return null;
+  if (data.company_id && data.company_id !== companyId) return null;
+
   // touch last_used
   supabase
     .from("client_portal_tokens")
     .update({ last_used_at: new Date().toISOString() })
     .eq("token", token)
     .then(() => {});
-  return data.customer_id as string;
+
+  return { customerId: data.customer_id as string, companyId };
 }
 
 Deno.serve(async (req) => {
@@ -76,8 +101,9 @@ Deno.serve(async (req) => {
     const { token, action } = body as { token?: string; action?: string };
     if (!token || !action) return json({ error: "token and action required" }, 400);
 
-    const customerId = await resolveCustomer(token);
-    if (!customerId) return json({ error: "Invalid or expired link" }, 401);
+    const resolved = await resolveCustomer(token);
+    if (!resolved) return json({ error: "Invalid or expired link" }, 401);
+    const { customerId, companyId: portalCompanyId } = resolved;
 
     // ── BOOTSTRAP — sidebar + company info ──
     if (action === "bootstrap") {
@@ -87,10 +113,18 @@ Deno.serve(async (req) => {
           .select("id, name, business_name, email, phone, customer_type, address, city, state, zip")
           .eq("id", customerId)
           .single(),
+        // Scoped to the token's own tenant. This had NO company filter — just
+        // `.limit(1)` — under the service role, so it returned whichever
+        // company_settings row came back first. With three companies in the
+        // database a homeowner had a two-in-three chance of being shown another
+        // pool company's name, phone, email and postal address, and the logo
+        // below was then signed out of THAT tenant's storage bucket. An
+        // unauthenticated link handing back a working signed URL into someone
+        // else's storage is the worst shape this bug could take.
         supabase
           .from("company_settings")
           .select("company_name, phone, email, website, street1, street2, city, state, zip, logo_path")
-          .limit(1)
+          .eq("company_id", portalCompanyId)
           .maybeSingle(),
       ]);
 
@@ -109,10 +143,23 @@ Deno.serve(async (req) => {
         }
       }
 
+      // The connected account id goes to the browser too. Every client secret
+      // this function mints is created ON the tenant's connected account
+      // (bindStripeToAccount), and Stripe.js can only confirm such an intent if
+      // it was loaded with the matching { stripeAccount }. Without it the
+      // customer-pays leg fails with "No such payment_intent" even after Connect
+      // onboarding is complete — a second, independent break behind the first.
+      const { data: acct } = await supabase
+        .from("companies")
+        .select("stripe_connect_account_id")
+        .eq("id", portalCompanyId)
+        .maybeSingle();
+
       return json({
         customer,
         company: company ? { ...company, logo_url: logoUrl } : company,
         stripe_publishable_key: Deno.env.get("STRIPE_PUBLISHABLE_KEY") || null,
+        stripe_account: acct?.stripe_connect_account_id ?? null,
       });
     }
 
@@ -122,6 +169,11 @@ Deno.serve(async (req) => {
         .from("invoices")
         .select("id, status, amount_due, amount_paid, currency, due_date, issued_at, created_at, description")
         .eq("customer_id", customerId)
+        // Drafts and voids are not the customer's business. A draft is the
+        // office still working on it; a void is one that should never have
+        // existed. Both were being listed, so a homeowner could see — and open —
+        // an invoice nobody had decided to send them.
+        .in("status", ["sent", "partial", "paid", "bad_debt"])
         .order("created_at", { ascending: false })
         .limit(100);
       return json({ invoices: data || [] });
@@ -190,12 +242,23 @@ Deno.serve(async (req) => {
       }
 
       // Credit-card surcharge (configurable in Admin → Settings; ACH stays fee-free)
-      const { data: ccSettings1 } = await supabase
+      // Scoped by company_id, and the default is 0.
+      //
+      // This filtered `.eq("id", 1)`. company_settings.id is a uuid generated
+      // from company_id, so Postgres answered 22P02 "invalid input syntax for
+      // type uuid" — and the error was destructured away and never checked, so
+      // `data` came back null and the `?? 3` fallback took over. The result: a
+      // 3% card surcharge applied to every customer of every tenant, including
+      // tenants who had deliberately configured none. Charging people money
+      // because a query silently failed is the worst kind of default, so the
+      // fallback is 0 now: no configured surcharge means no surcharge.
+      const { data: ccSettings1, error: ccSettings1Err } = await supabase
         .from("company_settings")
         .select("cc_surcharge_pct")
-        .eq("id", 1)
+        .eq("company_id", portalCompanyId)
         .maybeSingle();
-      const CC_SURCHARGE_PCT = Number(ccSettings1?.cc_surcharge_pct ?? 3) / 100;
+      if (ccSettings1Err) console.error("[client-portal] surcharge lookup failed:", ccSettings1Err);
+      const CC_SURCHARGE_PCT = Number(ccSettings1?.cc_surcharge_pct ?? 0) / 100;
       const method = payment_method_type === "us_bank_account" ? "us_bank_account" : "card";
       const surchargeCents = method === "card" ? Math.round(remaining * CC_SURCHARGE_PCT) : 0;
       const chargeAmount = remaining + surchargeCents;
@@ -449,12 +512,23 @@ Deno.serve(async (req) => {
         || (await stripe.customers.create({ name: cust?.name, email: cust?.email || undefined })).id;
 
       // Credit-card surcharge (configurable in Admin → Settings; ACH stays fee-free)
-      const { data: ccSettings2 } = await supabase
+      // Scoped by company_id, and the default is 0.
+      //
+      // This filtered `.eq("id", 1)`. company_settings.id is a uuid generated
+      // from company_id, so Postgres answered 22P02 "invalid input syntax for
+      // type uuid" — and the error was destructured away and never checked, so
+      // `data` came back null and the `?? 3` fallback took over. The result: a
+      // 3% card surcharge applied to every customer of every tenant, including
+      // tenants who had deliberately configured none. Charging people money
+      // because a query silently failed is the worst kind of default, so the
+      // fallback is 0 now: no configured surcharge means no surcharge.
+      const { data: ccSettings2, error: ccSettings2Err } = await supabase
         .from("company_settings")
         .select("cc_surcharge_pct")
-        .eq("id", 1)
+        .eq("company_id", portalCompanyId)
         .maybeSingle();
-      const CC_SURCHARGE_PCT = Number(ccSettings2?.cc_surcharge_pct ?? 3) / 100;
+      if (ccSettings2Err) console.error("[client-portal] surcharge lookup failed:", ccSettings2Err);
+      const CC_SURCHARGE_PCT = Number(ccSettings2?.cc_surcharge_pct ?? 0) / 100;
       const method = payment_method_type === "us_bank_account" ? "us_bank_account" : "card";
       const surchargeCents = method === "card" ? Math.round(remaining * CC_SURCHARGE_PCT) : 0;
       const chargeAmount = remaining + surchargeCents;
@@ -498,7 +572,15 @@ Deno.serve(async (req) => {
       const idPrefix = (quoteId || "").slice(0, 8).toUpperCase();
       // Record as a paid invoice so existing dashboards pick it up
       const baseAmount = Number(intent.metadata?.base_amount_cents) || intent.amount_received;
-      await supabase.from("invoices").insert({
+      // company_id is explicit and the result is CHECKED. Neither was true:
+      // invoices.company_id is NOT NULL and the set_company_id trigger derives
+      // it from auth_company_id(), which is null under the service role — so
+      // this insert always raised, and because nothing looked at the result the
+      // function still answered {status:"succeeded"}. Once Connect is onboarded
+      // that means a deposit genuinely charged in Stripe and no invoice in the
+      // books: money taken, nothing recorded.
+      const { error: depErr } = await supabase.from("invoices").insert({
+        company_id: portalCompanyId,
         customer_id: customerId,
         status: "paid",
         amount_due: baseAmount,
@@ -509,7 +591,16 @@ Deno.serve(async (req) => {
         issued_at: new Date().toISOString(),
         stripe_customer_id: typeof intent.customer === "string" ? intent.customer : null,
       });
-      return json({ status: "succeeded" });
+      if (depErr) {
+        // The charge already succeeded at Stripe, so never report failure to the
+        // customer — but this MUST be loud, because the money and the books have
+        // diverged and only a human can reconcile it.
+        console.error("[client-portal] DEPOSIT TAKEN BUT NOT RECORDED", {
+          companyId: portalCompanyId, customerId, intent: intent.id, error: depErr,
+        });
+        return json({ status: "succeeded", recorded: false });
+      }
+      return json({ status: "succeeded", recorded: true });
     }
 
     // ── APPOINTMENTS / VISITS ──
@@ -556,6 +647,10 @@ Deno.serve(async (req) => {
       const { data, error } = await supabase
         .from("work_orders")
         .insert({
+          // Explicit: the set_company_id trigger reads auth_company_id(), which
+          // is null under the service role, so this insert failed outright and
+          // showed the homeowner the raw trigger error.
+          company_id: portalCompanyId,
           customer_id: customerId,
           title,
           description: description || null,
@@ -570,7 +665,15 @@ Deno.serve(async (req) => {
 
     // ── WALLET — saved Stripe payment methods ──
     if (action === "wallet") {
-      if (!stripe) return json({ methods: [] });
+      // This referenced a module-level `stripe` binding that was deliberately
+      // removed when Connect landed (see the note at the top of this file), so
+      // the line threw ReferenceError and the action answered 500
+      // "stripe is not defined". The portal's WalletView swallows it with
+      // `.catch(() => setItems([]))`, so a customer with saved cards just saw an
+      // empty wallet and no explanation. Resolve the tenant's client properly;
+      // without Connect it raises ConnectNotReadyError and the outer catch turns
+      // that into the honest 409.
+      const stripe = await getStripe(customerId);
       const { data: cust } = await supabase
         .from("customers")
         .select("email")
@@ -655,12 +758,21 @@ Deno.serve(async (req) => {
         .single();
       const refName = refCust?.business_name || refCust?.name || "client portal";
       const { error } = await supabase.from("customers").insert({
+        // Explicit company_id — same reason as the two inserts above: under the
+        // service role the set_company_id trigger has no auth_company_id() to
+        // read, so this failed and returned the trigger's internal text to the
+        // homeowner.
+        company_id: portalCompanyId,
         name: friend_name,
         phone: friend_phone || null,
         email: friend_email || null,
         notes: `Referral from ${refName}. ${notes || ""}`.trim(),
         lead_source: "referral",
-        lead_pipeline_status: "new",
+        // A referral is a lead, and `status` is the customer_status enum:
+        // lead, active, archived. Nothing sets it here, so the column default
+        // applied; naming it keeps a referral out of the active-client list.
+        status: "lead",
+        lead_pipeline_status: "lead",
       });
       if (error) return json({ error: error.message }, 400);
       return json({ success: true });

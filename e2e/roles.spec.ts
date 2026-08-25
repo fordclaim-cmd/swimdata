@@ -140,14 +140,25 @@ test.describe("manager", () => {
     // canViewAllRoutes is isAdmin || isManager, so a manager gets the same
     // crew-wide board an owner does. This is the manager half of the bug where
     // an admin could only ever see a single technician.
+    // Non-zero tech count, for the same reason as routes.spec.ts: the badge
+    // renders at "0 techs" before the crew list lands, and waiting on it alone
+    // makes this test skip itself on a slow run.
     const board = signedInAsManager
-      .getByText(/\d+\s*techs?\s*-\s*\d+\s*stops?|no active routes for this day|\d+\s*\/\s*\d+\s*done/i)
+      .getByText(/[1-9]\d*\s*techs?\s*-\s*\d+\s*stops?|no active routes for this day|\d+\s*\/\s*\d+\s*done/i)
       .filter({ visible: true });
     await expect(board.first()).toBeVisible({ timeout: 20_000 });
 
     const allTechs = signedInAsManager.getByRole("button", { name: /all technicians/i });
     if ((await allTechs.count()) === 0) {
-      test.skip(true, "Fewer than two technicians have stops today — run e2e/provision-test-staff.sql");
+      // Two distinct reasons this control can be absent, and they need telling
+      // apart — one is a data state to fix, the other is the layout.
+      const narrow = (signedInAsManager.viewportSize()?.width ?? 1280) < 768;
+      test.skip(
+        true,
+        narrow
+          ? "The technicians panel is desktop-only (hidden md:block) — no tech picker on mobile"
+          : "Fewer than two technicians have stops today — run e2e/provision-test-staff.sql",
+      );
     }
     await expect(allTechs).toHaveAttribute("aria-pressed", "true");
   });

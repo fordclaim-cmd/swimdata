@@ -91,7 +91,9 @@ export default function TaskCreate() {
         subject: subject.trim(),
         instructions: instructions || null,
         customer_id: customerId || null,
-        location_id: locationId || null,
+        // property_id, not location_id -- see RequestCreate. tasks has no
+        // location_id column, so creating a task failed outright with PGRST204.
+        property_id: locationId || null,
         assigned_to: assignedTo || null,
         due_date: dueDate ? format(dueDate, "yyyy-MM-dd") : null,
         priority,
@@ -159,7 +161,7 @@ export default function TaskCreate() {
           <button onClick={() => setShowClientPicker(false)} className="p-1"><X className="h-5 w-5 text-foreground" /></button>
           <span className="text-lg font-bold text-foreground">Select Client</span>
         </div>
-        <div className="px-4 pt-4 pb-20">
+        <div className="px-4 pt-4 pb-[calc(8rem+env(safe-area-inset-bottom))] md:pb-20">
           <div className="relative mb-4">
             <Input
               placeholder="Search clients..."
@@ -359,7 +361,7 @@ export default function TaskCreate() {
       </div>
 
       {/* Sticky save button */}
-      <div className="fixed bottom-0 left-0 right-0 bg-card border-t border-border z-20 pb-[env(safe-area-inset-bottom)]">
+      <div className="fixed bottom-[calc(4.25rem+env(safe-area-inset-bottom))] md:bottom-0 left-0 right-0 bg-card border-t border-border z-20 pb-[env(safe-area-inset-bottom)]">
         <div className="px-4 py-3">
           <Button
             onClick={handleSave}
