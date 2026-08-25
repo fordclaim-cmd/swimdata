@@ -84,7 +84,12 @@ const InvoicePortalLinkEmail = ({
 
 export const template = {
   component: InvoicePortalLinkEmail,
+  // A subject composed in the send dialog wins. The dialog let the office edit
+  // the subject and then threw it away; honouring it here is a smaller change
+  // than teaching the pipeline about overrides, and the fallback keeps every
+  // other caller identical.
   subject: (d: Record<string, any>) =>
+    (typeof d?.custom_subject === 'string' && d.custom_subject.trim()) ||
     `Invoice${d?.invoice_number ? ` #${d.invoice_number}` : ''} from ${d?.company_name || ''}`,
   displayName: 'Invoice with portal link',
   previewData: {

@@ -1,7 +1,7 @@
 import { test, expect } from "./fixtures/auth";
 import { NetworkWatcher, settle } from "./fixtures/network";
 import { openFirstRow, detailUrl } from "./fixtures/nav";
-import { invokeFunction } from "./fixtures/api";
+import { invokeFunction, restSelect } from "./fixtures/api";
 
 /**
  * Invoices and money.
@@ -108,8 +108,12 @@ test.describe("creating an invoice", () => {
     //
     // draft_only skips Stripe, so this stays inside the database and does not
     // touch the sandbox account.
-    // Resolve a real customer through the UI rather than guessing an id.
-    const id = await openFirstRow(signedIn, "/customers", detailUrl("customer"));
+    // Read a customer id straight from the API. This test is about the create
+    // contract, so it should not also depend on the customers list rendering and
+    // a row click landing correctly — that coupling is what made it flake.
+    await signedIn.goto("/home");
+    const rows = (await restSelect(signedIn, "customers?select=id&limit=1")) as Array<{ id: string }>;
+    const id = rows[0]?.id;
     if (!id) test.skip(true, "No customers on this account");
 
     const res = await invokeFunction(signedIn, "manage-invoices", {

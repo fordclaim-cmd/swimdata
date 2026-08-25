@@ -370,7 +370,7 @@ export default function CollectPayment() {
   );
 
   return (
-    <div className="min-h-screen bg-background pb-28">
+    <div className="min-h-screen bg-background pb-[calc(8rem+env(safe-area-inset-bottom))] md:pb-28">
       {/* Brand rule across the top of the payment flow */}
       <div className="h-1 bg-primary" />
 
@@ -678,7 +678,7 @@ export default function CollectPayment() {
       </div>
 
       {/* ── Action bar ── */}
-      <div className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-card/95 backdrop-blur supports-[backdrop-filter]:bg-card/80">
+      <div className="fixed inset-x-0 bottom-[calc(4.25rem+env(safe-area-inset-bottom))] md:bottom-0 z-30 border-t border-border bg-card/95 backdrop-blur supports-[backdrop-filter]:bg-card/80">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3 md:px-6">
           <Button variant="outline" onClick={() => navigate(`/invoices/${id}`)}>Cancel</Button>
           <div className="flex gap-2">

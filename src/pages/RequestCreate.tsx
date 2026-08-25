@@ -234,7 +234,12 @@ export default function RequestCreate() {
 
     const { data: inserted, error } = await supabase.from("work_orders").insert({
       customer_id: customerId || null,
-      location_id: locationId || null,
+      // property_id, not location_id. work_orders has no location_id column, so
+      // this insert returned PGRST204 every time and NO work order could be
+      // created at all -- the form just failed. Same defect as the invoice
+      // create path: `locations` is a compat view over `properties`, and the
+      // id being passed is a property id.
+      property_id: locationId || null,
       location_override: overrideSnapshot,
       title: requestType,
       work_order_type: requestType,

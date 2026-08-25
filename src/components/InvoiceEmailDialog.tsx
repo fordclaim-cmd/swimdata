@@ -14,7 +14,15 @@ import { Separator } from "@/components/ui/separator";
 interface InvoiceEmailDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onSend: () => Promise<void>;
+  /**
+   * Receives what the office actually composed.
+   *
+   * This used to be `() => Promise<void>` — the dialog gathered a subject, a
+   * body and an attachment choice, and handed the caller nothing. Every send
+   * delivered the stock template while the UI reported the composed message had
+   * gone out.
+   */
+  onSend: (composed: { subject: string; body: string }) => Promise<void>;
   customerName: string;
   customerEmail: string | null;
   invoiceNumber: string;
@@ -69,7 +77,7 @@ ${companyName}`;
   const handleSend = async () => {
     setSending(true);
     try {
-      await onSend();
+      await onSend({ subject: subject.trim(), body: body.trim() });
       onOpenChange(false);
     } catch {
       // error handled by parent
@@ -127,16 +135,17 @@ ${companyName}`;
               className="text-sm resize-y"
             />
 
-            {/* Send me a copy */}
+            {/* Send me a copy — not wired up yet.
+                The transactional pipeline has no cc/bcc: send-transactional-email
+                takes a single recipientEmail. This checkbox did nothing at all,
+                so it is disabled and labelled rather than left looking functional.
+                Enabling it means adding cc support to the send path. */}
             <div className="flex items-center gap-2">
-              <Checkbox
-                id="send-copy"
-                checked={sendCopy}
-                onCheckedChange={(v) => setSendCopy(!!v)}
-              />
-              <Label htmlFor="send-copy" className="text-sm font-normal cursor-pointer">
+              <Checkbox id="send-copy" checked={sendCopy} disabled aria-describedby="send-copy-note" />
+              <Label htmlFor="send-copy" className="text-sm font-normal text-muted-foreground">
                 Send me a copy
               </Label>
+              <span id="send-copy-note" className="text-xs text-muted-foreground">(not available yet)</span>
             </div>
           </div>
 

@@ -233,7 +233,14 @@ export default function InvoiceDetail() {
       if (error) throw error;
       if (data?.error) throw new Error(data.error);
       toast({
-        title: action === "finalize" ? "Invoice sent" : action === "sync" ? "Status synced" : "Invoice voided",
+        // "Marked as sent", not "Invoice sent". finalize does NOT email anyone —
+        // it records that the invoice went out. Saying "sent" here is how the
+        // office ends up believing a customer was contacted when they were not.
+        title:
+          action === "finalize" ? "Marked as sent"
+          : action === "sync" ? "Status synced"
+          : "Invoice voided",
+        description: action === "finalize" ? "No email was sent — use Send to email the customer." : undefined,
       });
       queryClient.invalidateQueries({ queryKey: ["invoice", id] });
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
@@ -386,8 +393,16 @@ export default function InvoiceDetail() {
 
                 <DropdownMenuSeparator />
                 <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">Mark as...</DropdownMenuLabel>
-                {isSentOrOpen && (
-                  <DropdownMenuItem onClick={() => handleAction("sync")} disabled={!!actionLoading}>
+                {/* Shown for a DRAFT, and it calls finalize.
+                    It was gated on isSentOrOpen — offering "mark as sent" only
+                    for invoices already sent — and called `sync`, which for an
+                    invoice with no Stripe counterpart reads nothing and changes
+                    nothing, then toasted "Status synced". So the one control for
+                    "I gave this to the customer myself, record it" did nothing,
+                    and a draft could only ever leave draft by emailing.
+                    finalize is the no-send path: status='sent' + issued_at. */}
+                {status === "draft" && (
+                  <DropdownMenuItem onClick={() => handleAction("finalize")} disabled={!!actionLoading}>
                     <CheckCircle className="h-4 w-4 mr-2" /> Sent
                   </DropdownMenuItem>
                 )}
@@ -809,9 +824,17 @@ export default function InvoiceDetail() {
       <InvoiceEmailDialog
         open={emailDialogOpen}
         onOpenChange={setEmailDialogOpen}
-        onSend={async () => {
+        onSend={async ({ subject, body }) => {
+          // The composed subject and message travel with the send. This called
+          // the right action already, but passed neither — so whatever the
+          // office wrote in the dialog was replaced by the stock template.
           const { data, error } = await supabase.functions.invoke("manage-invoices", {
-            body: { action: "send_portal_email", invoice_id: id },
+            body: {
+              action: "send_portal_email",
+              invoice_id: id,
+              custom_subject: subject || undefined,
+              custom_message: body || undefined,
+            },
           });
           if (error) {
             toast({ title: "Error", description: error.message, variant: "destructive" });

@@ -123,11 +123,30 @@ Deno.serve(async (req) => {
       return json({ error: "Text message could not be sent", details: errText }, sendRes.status);
     }
 
+    // Advance the document to "sent". Only quotes were handled, so texting an
+    // INVOICE — which is the primary mobile send action — delivered a real,
+    // payable portal link to the customer while the invoice stayed 'draft' in
+    // the CRM forever: absent from receivables, never ageing, and excluded from
+    // the account-balance rollup, which counts only 'sent' and 'partial'. The
+    // office had billed someone and the books did not know.
     if (docType === "quote" && (docStatus === "draft" || docStatus === "changes_requested")) {
-      await supabase.from("quotes")
+      const { error: qErr } = await supabase.from("quotes")
         .update({ status: "sent", sent_at: new Date().toISOString() })
         .eq("id", docId)
         .eq("company_id", caller.companyId);
+      if (qErr) console.error("[send-document-sms] quote not marked sent:", qErr);
+    }
+
+    // Only from 'draft' — never walk a partial or paid invoice backwards.
+    // status + issued_at, matching manage-invoices' send_portal_email exactly so
+    // both send paths leave the same state; issued_at is the field the invoice
+    // screen reads for "sent on", and it renders "Not sent yet" while null.
+    if (docType === "invoice" && docStatus === "draft") {
+      const { error: iErr } = await supabase.from("invoices")
+        .update({ status: "sent", issued_at: new Date().toISOString() })
+        .eq("id", docId)
+        .eq("company_id", caller.companyId);
+      if (iErr) console.error("[send-document-sms] invoice not marked sent:", iErr);
     }
 
     return json({ success: true, portal_url: portalUrl, to: toNumber });

@@ -60,6 +60,68 @@ async function accessToken(page: Page): Promise<string> {
   return token;
 }
 
+/**
+ * The project's API origin, observed from a request the app itself made.
+ *
+ * Exported because specs were reconstructing it as `https://${ref}.supabase.co`
+ * from the localStorage key. That is right today and silently wrong the moment
+ * the project sits behind a custom domain or a self-hosted gateway — the tests
+ * would quietly talk to a host the app never uses.
+ */
+export async function projectUrl(page: Page): Promise<string> {
+  return (await connection(page)).url;
+}
+
+/**
+ * Read rows straight from PostgREST with the signed-in session.
+ *
+ * For tests whose subject is a server contract, not a screen. Fetching a
+ * customer id by clicking through the customers list made an API test depend on
+ * list rendering, row markup and navigation timing — three things that have
+ * nothing to do with the endpoint under test, and one of which made it flake.
+ *
+ * Still goes through the user's own session, so RLS and the tenant fence apply
+ * exactly as they would in the app.
+ */
+export async function restSelect(
+  page: Page,
+  path: string,
+): Promise<unknown[]> {
+  const { url, anonKey } = await connection(page);
+  const token = await accessToken(page);
+
+  let res;
+  try {
+    res = await page.request.get(`${url}/rest/v1/${path}`, {
+      headers: { Authorization: `Bearer ${token}`, apikey: anonKey },
+      failOnStatusCode: false,
+      timeout: 30_000,
+    });
+  } catch (e) {
+    throw new Error(scrubSecrets(`restSelect(${path}) failed: ${(e as Error).message}`));
+  }
+  if (!res.ok()) {
+    throw new Error(scrubSecrets(`REST ${path} failed: ${res.status()} ${(await res.text()).slice(0, 200)}`));
+  }
+  return (await res.json()) as unknown[];
+}
+
+/**
+ * Strip bearer tokens and api keys out of anything about to be printed.
+ *
+ * Playwright puts the full request -- headers included -- into the message of a
+ * timeout or network error, and that message reaches the line reporter, the JSON
+ * report and the trace zip. A timeout here published a live `Authorization:
+ * Bearer <JWT>` for the test account, which decodes to the tenant id, the role
+ * and the email. Any CI run that hit the flake would have leaked it.
+ */
+function scrubSecrets(text: string): string {
+  return text
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/g, "Bearer ********")
+    .replace(/(apikey"?\s*[:=]\s*"?)[A-Za-z0-9._-]{20,}/gi, "$1********")
+    .replace(/eyJ[A-Za-z0-9._-]{20,}/g, "<jwt redacted>");
+}
+
 /** POST a body to an edge function and return the raw response. */
 export async function invokeFunction(
   page: Page,
@@ -69,15 +131,24 @@ export async function invokeFunction(
   const { url, anonKey } = await connection(page);
   const token = await accessToken(page);
 
-  const res: APIResponse = await page.request.post(`${url}/functions/v1/${name}`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      apikey: anonKey,
-      "Content-Type": "application/json",
-    },
-    data: body,
-    failOnStatusCode: false,
-  });
+  let res: APIResponse;
+  try {
+    res = await page.request.post(`${url}/functions/v1/${name}`, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        apikey: anonKey,
+        "Content-Type": "application/json",
+      },
+      data: body,
+      failOnStatusCode: false,
+      // Edge functions cold-start. Without this the call inherits the 10s
+      // actionTimeout and flakes on the first invocation of a function that has
+      // been idle -- which is most of them, most runs.
+      timeout: 45_000,
+    });
+  } catch (e) {
+    throw new Error(scrubSecrets(`invokeFunction(${name}) failed: ${(e as Error).message}`));
+  }
 
   const text = await res.text();
   let json: unknown = null;

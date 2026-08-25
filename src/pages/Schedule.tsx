@@ -691,7 +691,14 @@ export default function Schedule() {
       {isAdmin && (
         <button
           onClick={openAdd}
-          className="fixed bottom-6 right-5 z-40 h-14 w-14 rounded-2xl bg-yellow-500 shadow-lg flex items-center justify-center hover:bg-yellow-400 active:scale-95 transition-all"
+          // Desktop only. This FAB is the desktop layout's add control; the
+          // md:hidden mobile layout above has its own "Add Visit" button. It was
+          // rendering on mobile too, where bottom-6 put it inside the tab bar's
+          // 4.25rem and the nav painted over it — invisible and untappable, but
+          // harmless because the mobile button exists. Hidden explicitly so it
+          // stops being a phantom control that a future layout change could
+          // surface on top of the real one.
+          className="hidden md:flex fixed bottom-6 right-5 z-40 h-14 w-14 rounded-2xl bg-yellow-500 shadow-lg items-center justify-center hover:bg-yellow-400 active:scale-95 transition-all"
           aria-label="Add Visit"
         >
           <Plus className="h-6 w-6 text-white" strokeWidth={2.5} />

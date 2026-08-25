@@ -43,8 +43,17 @@ export default function ClientPortal() {
   const [openQuoteId, setOpenQuoteId] = useState<string | null>(initialQuote);
   const stripePromise = useMemo(() => {
     if (!bootstrap?.stripe_publishable_key) return null;
-    return loadStripe(bootstrap.stripe_publishable_key);
-  }, [bootstrap?.stripe_publishable_key]);
+    // { stripeAccount } is required, not optional. The payment intents this
+    // portal confirms are minted on the pool company's CONNECTED account, and
+    // Stripe.js loaded against the bare platform key cannot see them — it fails
+    // with "No such payment_intent". This was missing, so the customer-pays leg
+    // would have stayed broken even once Connect onboarding was finished.
+    const acct = bootstrap.stripe_account;
+    return loadStripe(
+      bootstrap.stripe_publishable_key,
+      acct ? { stripeAccount: acct } : undefined,
+    );
+  }, [bootstrap?.stripe_publishable_key, bootstrap?.stripe_account]);
 
   useEffect(() => {
     if (!token) return;

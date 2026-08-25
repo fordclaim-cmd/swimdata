@@ -1106,15 +1106,35 @@ export default function InvoiceCreate() {
           <InvoiceEmailDialog
             open={emailDialogOpen}
             onOpenChange={setEmailDialogOpen}
-            onSend={async () => {
+            onSend={async ({ subject, body }) => {
               try {
+                // send_portal_email, NOT finalize.
+                //
+                // `finalize` never sent anything. On a draft with no Stripe
+                // invoice it just wrote status='sent' and returned — so the
+                // office saw "Invoice sent", the invoice went to Sent, and the
+                // customer was never contacted. Being told you have billed
+                // someone when you have not is the worst failure this screen can
+                // produce, because nobody goes looking for it.
+                //
+                // send_portal_email mints the portal link, marks the invoice
+                // sent, and actually dispatches the email — and now carries the
+                // subject and message the office composed instead of discarding
+                // them.
+                const { data, error } = await supabase.functions.invoke("manage-invoices", {
+                  body: {
+                    action: "send_portal_email",
+                    invoice_id: editId,
+                    custom_subject: subject || undefined,
+                    custom_message: body || undefined,
+                  },
+                });
                 // invoke throws on function/HTTP errors, but a 200 body with
                 // {error} still means the send failed — check both.
-                const { data: finData, error: finError } = await supabase.functions.invoke("manage-invoices", { body: { action: "finalize", invoice_id: editId } });
-                if (finError || (finData as any)?.error) {
-                  throw new Error((finError as any)?.message || (finData as any)?.error || "Send failed");
+                if (error || (data as any)?.error) {
+                  throw new Error(await extractEdgeFunctionError(error, data));
                 }
-                toast({ title: "Invoice sent" });
+                toast({ title: "Invoice sent", description: `Emailed to ${selectedCustomer.email}` });
                 queryClient.invalidateQueries({ queryKey: ["invoice", editId] });
                 navigate(`/invoices/${editId}`);
               } catch (err: any) {
@@ -1616,7 +1636,7 @@ export default function InvoiceCreate() {
 
       {/* Sticky bottom action bar */}
       <div className={cn(
-        "fixed bottom-0 left-0 right-0 bg-card border-t border-border z-30 shadow-[0_-4px_12px_-4px_hsl(var(--foreground)/0.06)]",
+        "fixed bottom-[calc(4.25rem+env(safe-area-inset-bottom))] md:bottom-0 left-0 right-0 bg-card border-t border-border z-30 shadow-[0_-4px_12px_-4px_hsl(var(--foreground)/0.06)]",
         keyboardVisible && "hidden"
       )}>
         <div className="w-full px-8 py-3 flex items-center justify-between gap-3">
@@ -1690,15 +1710,35 @@ export default function InvoiceCreate() {
           <InvoiceEmailDialog
             open={emailDialogOpen}
             onOpenChange={setEmailDialogOpen}
-            onSend={async () => {
+            onSend={async ({ subject, body }) => {
               try {
+                // send_portal_email, NOT finalize.
+                //
+                // `finalize` never sent anything. On a draft with no Stripe
+                // invoice it just wrote status='sent' and returned — so the
+                // office saw "Invoice sent", the invoice went to Sent, and the
+                // customer was never contacted. Being told you have billed
+                // someone when you have not is the worst failure this screen can
+                // produce, because nobody goes looking for it.
+                //
+                // send_portal_email mints the portal link, marks the invoice
+                // sent, and actually dispatches the email — and now carries the
+                // subject and message the office composed instead of discarding
+                // them.
+                const { data, error } = await supabase.functions.invoke("manage-invoices", {
+                  body: {
+                    action: "send_portal_email",
+                    invoice_id: editId,
+                    custom_subject: subject || undefined,
+                    custom_message: body || undefined,
+                  },
+                });
                 // invoke throws on function/HTTP errors, but a 200 body with
                 // {error} still means the send failed — check both.
-                const { data: finData, error: finError } = await supabase.functions.invoke("manage-invoices", { body: { action: "finalize", invoice_id: editId } });
-                if (finError || (finData as any)?.error) {
-                  throw new Error((finError as any)?.message || (finData as any)?.error || "Send failed");
+                if (error || (data as any)?.error) {
+                  throw new Error(await extractEdgeFunctionError(error, data));
                 }
-                toast({ title: "Invoice sent" });
+                toast({ title: "Invoice sent", description: `Emailed to ${selectedCustomer.email}` });
                 queryClient.invalidateQueries({ queryKey: ["invoice", editId] });
                 navigate(`/invoices/${editId}`);
               } catch (err: any) {

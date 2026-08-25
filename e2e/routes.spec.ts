@@ -15,28 +15,39 @@ import { test, expect } from "./fixtures/auth";
  */
 
 test.describe("route dashboard", () => {
+  // The technicians panel exists ONLY in the `hidden md:block` desktop branch of
+  // RouteDashboard; the mobile layout is a day board with no tech picker at all.
+  // These tests were reporting "Fewer than two technicians have stops on this
+  // date" on mobile, which was untrue -- the desktop copies passed against the
+  // same database in the same run. A skip reason that misdescribes why is worse
+  // than no skip: it sends whoever reads it to go fix the data.
+  //
+  // Worth knowing on its own: an admin on a phone sees every technician's stops
+  // merged, with no way to filter to one.
+  test.skip(
+    ({ viewport }) => (viewport?.width ?? 1280) < 768,
+    "The technicians panel is desktop-only (hidden md:block) — there is no tech picker on mobile",
+  );
+
   test.beforeEach(async ({ signedIn }) => {
     await signedIn.goto("/routes/dashboard");
     // The board hydrates from cache then refetches, so wait on a rendered
     // signal rather than a fixed sleep.
     //
-    // Waiting on "all technicians" was wrong: that control only appears when
-    // two or more techs have stops, so a legitimate one-tech day failed here
-    // before any test could decide to skip.
+    // The tech count must be NON-ZERO. The badge renders the instant the page
+    // knows the viewer is an admin — reading "0 techs - 0 stops" while the crew
+    // list is still in flight — so waiting on the badge alone let these tests
+    // look for the All-technicians control before it could exist, find nothing,
+    // and SKIP. That is the worst outcome available: coverage silently dropped,
+    // suite still green. It showed up as routes passing alone and skipping in
+    // the full run, purely on timing.
     //
-    // Three shapes count as "settled", because the page has two entirely
-    // separate layouts:
-    //   desktop — the crew summary badge, "2 techs - 7 stops"
-    //   desktop — the explicit empty state
-    //   mobile  — the day board's progress line, "0 / 4 done"
-    // The technicians panel lives only in the `hidden md:block` desktop branch,
-    // so on a phone there is no tech picker at all and the tests below skip
-    // themselves. Worth knowing: that also means an admin on mobile sees every
-    // technician's stops merged with no way to filter to one.
+    // The alternative is a genuine terminal state: the explicit empty state,
+    // which renders only once loading has finished.
     await expect(
       signedIn
         .getByText(
-          /\d+\s*techs?\s*-\s*\d+\s*stops?|no active routes for this day|\d+\s*\/\s*\d+\s*done/i,
+          /[1-9]\d*\s*techs?\s*-\s*\d+\s*stops?|no active routes for this day|\d+\s*\/\s*\d+\s*done/i,
         )
         .filter({ visible: true })
         .first(),
@@ -63,8 +74,13 @@ test.describe("route dashboard", () => {
       test.skip(true, "Fewer than two technicians have stops on this date");
     }
 
-    // Pick a specific tech...
-    const techButtons = signedIn.locator("button").filter({ hasText: /stops?$/i });
+    // Pick a specific tech. The All-technicians row also ends in "… 4 stops",
+    // so it matches /stops?$/ too and sorts first — without excluding it this
+    // clicked "all technicians" and then asserted it had become deselected.
+    const techButtons = signedIn
+      .locator("button")
+      .filter({ hasText: /stops?$/i })
+      .filter({ hasNotText: /all technicians/i });
     if ((await techButtons.count()) > 0) {
       await techButtons.first().click();
       await expect(allTechs).toHaveAttribute("aria-pressed", "false");
