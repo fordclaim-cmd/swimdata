@@ -52,11 +52,35 @@ export class NetworkWatcher {
     return this.calls.filter((c) => c.resource === name);
   }
 
+  /**
+   * A deliberate "this integration is not set up" answer: 503 with
+   * `configured: false`. Distinct from a fault. An install with no Google Maps
+   * key is a normal, shippable state, so this must not fail the suite — but it
+   * is surfaced by `unconfigured()` rather than swallowed, because "nobody ever
+   * pasted the key" and "the page is broken" look identical to a user.
+   */
+  private static isUnconfigured(c: CapturedCall): boolean {
+    return c.status === 503 && /"configured"\s*:\s*false/.test(c.body ?? "");
+  }
+
+  /** Integrations that answered "not configured yet". Reported, not failed. */
+  unconfigured(): string[] {
+    return this.calls
+      .filter(NetworkWatcher.isUnconfigured)
+      .map((c) => `${c.resource}: ${(c.body ?? "").slice(0, 120)}`);
+  }
+
   /** Anything that came back 4xx/5xx, formatted for an assertion message. */
   failures(): string[] {
     return this.calls
       .filter((c) => c.status >= 400)
+      .filter((c) => !NetworkWatcher.isUnconfigured(c))
       .map((c) => `${c.status} ${c.method} ${c.resource} — ${(c.body ?? "").slice(0, 200)}`);
+  }
+
+  /** 5xx responses, excluding the deliberate not-configured signal. */
+  serverErrors(): CapturedCall[] {
+    return this.calls.filter((c) => c.status >= 500 && !NetworkWatcher.isUnconfigured(c));
   }
 
   /**

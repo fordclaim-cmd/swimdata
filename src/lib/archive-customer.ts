@@ -56,17 +56,26 @@ export async function archiveCustomers(
   }
 
   // Close out open work orders and jobs for these clients.
+  //
+  // Almost every status here was invented. work_order_status has no "archived",
+  // "assessment_complete", "overdue" or "unscheduled"; job_status has no
+  // "pending" or "on_hold". So the work-order update raised 22P02 and changed
+  // nothing, and the job update matched only "scheduled" — archiving a customer
+  // left their open work behind.
+  //
+  // The `as never` casts are what let this compile: they silenced precisely the
+  // type error that would have caught it. Removed along with the bad values.
   await supabase
     .from("work_orders")
-    .update({ status: "archived" as never })
+    .update({ status: "closed" })
     .in("customer_id", ids)
-    .in("status", ["new", "assessment_complete", "overdue", "unscheduled"] as never[]);
+    .in("status", ["new", "triaged", "scheduled"]);
 
   await supabase
     .from("jobs")
-    .update({ status: "cancelled" as never })
+    .update({ status: "cancelled" })
     .in("customer_id", ids)
-    .in("status", ["pending", "scheduled", "on_hold"] as never[]);
+    .in("status", ["unscheduled", "scheduled", "in_progress"]);
 
   const { error } = await supabase
     .from("customers")
@@ -76,7 +85,7 @@ export async function archiveCustomers(
       archive_notes: notes || null,
       archived_at: new Date().toISOString(),
       archived_by: archivedBy || null,
-    } as never)
+    })
     .in("id", ids);
   if (error) throw error;
 }

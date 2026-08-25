@@ -107,8 +107,6 @@ export default function JobCreate() {
   ]);
   const [addLineItemOpen, setAddLineItemOpen] = useState(false);
 
-  // Partner referral
-
   const queryClient = useQueryClient();
 
   // Products/services for line item search
@@ -970,10 +968,6 @@ export default function JobCreate() {
               <span className="font-bold text-foreground w-24">${totalPrice.toFixed(2)}</span>
             </div>
           </div>
-        </div>
-
-        {/* Partner Referral */}
-        <div className="mb-6">
         </div>
 
         {/* Spacer for mobile sticky footer */}

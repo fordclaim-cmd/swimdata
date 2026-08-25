@@ -92,13 +92,22 @@ interface UnifiedStop {
   route_order: number;
 }
 
+// Stable empty-array singletons. A fresh `[]` written inline as a fallback gets
+// a new identity on every render, which propagates through the useMemo below
+// into a setState effect and spins forever -- React gives up at 50 nested
+// updates with "Maximum update depth exceeded". These are shared and frozen so
+// the identity never changes while a query is still undefined.
+const NO_LOCATIONS: Loc[] = [];
+const NO_VISITS: VisitRow[] = [];
+const NO_EXTRAS: ExtraStop[] = [];
+
 export default function MyRoutes() {
   const { user } = useAuth();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
   // Tech's assigned active locations
-  const { data: locations = [], isLoading: locsLoading } = useQuery({
+  const { data: locations = NO_LOCATIONS, isLoading: locsLoading } = useQuery({
     queryKey: ["my-routes-locations", user?.id],
     enabled: !!user,
     queryFn: async () => {
@@ -164,7 +173,7 @@ export default function MyRoutes() {
     refetchOnMount: "always",
     refetchOnWindowFocus: true,
   });
-  const todayVisits = todayVisitsResult?.rows ?? [];
+  const todayVisits = todayVisitsResult?.rows ?? NO_VISITS;
   const fromCache = todayVisitsResult?.fromCache ?? false;
   const cachedAt = todayVisitsResult?.savedAt;
 
@@ -175,7 +184,7 @@ export default function MyRoutes() {
   );
 
   // Today's assigned jobs + requests (work orders) for this tech
-  const { data: extras = [] } = useQuery({
+  const { data: extras = NO_EXTRAS } = useQuery({
     queryKey: ["my-routes-today-extras", user?.id, todayStr],
     enabled: !!user,
     queryFn: async () => {

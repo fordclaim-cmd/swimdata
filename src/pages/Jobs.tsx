@@ -361,7 +361,7 @@ export default function Jobs() {
       }
       toast({ title: `${ids.length} job(s) permanently deleted` });
     } else {
-      const { error } = await supabase.from("jobs").update({ deleted_at: new Date().toISOString() } as any).in("id", ids);
+      const { error } = await supabase.from("jobs").update({ deleted_at: new Date().toISOString() }).in("id", ids);
       setBulkDeleting(false);
       if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
       toast({ title: `${ids.length} job(s) moved to trash` });
@@ -376,7 +376,7 @@ export default function Jobs() {
     if (restoring) return;
     const ids = Array.from(selectedIds);
     setRestoring(true);
-    const { error } = await supabase.from("jobs").update({ deleted_at: null } as any).in("id", ids);
+    const { error } = await supabase.from("jobs").update({ deleted_at: null }).in("id", ids);
     setRestoring(false);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     toast({ title: `${ids.length} job(s) restored` });

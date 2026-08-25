@@ -50,7 +50,7 @@ export default function InlineProductPicker({
     mutationFn: async (name: string) => {
       const { data, error } = await supabase
         .from("products_services")
-        .insert({ name, type: "service" } as any)
+        .insert({ name, type: "service" })
         .select()
         .single();
       if (error) throw error;

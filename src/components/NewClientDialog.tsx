@@ -105,7 +105,7 @@ export default function NewClientDialog({ open, onOpenChange, onCreated }: Props
         city: city.trim() || null,
         state: normalizeState(stateVal) || null,
         zip: zip.trim() || null,
-      } as any)
+      })
       .select("id, name, email, phone")
       .single();
 
@@ -130,7 +130,7 @@ export default function NewClientDialog({ open, onOpenChange, onCreated }: Props
         city: city.trim(),
         state: normalizeState(stateVal) || stateVal.trim(),
         zip: zip.trim(),
-      } as any);
+      });
     }
 
     logActivity({ action: "created", entityType: "customer", entityId: data.id, entityLabel: data.name });

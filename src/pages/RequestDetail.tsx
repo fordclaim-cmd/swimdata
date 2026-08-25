@@ -228,7 +228,7 @@ export default function RequestDetail() {
         .update({
           scheduled_date: editScheduledDate || null,
           scheduled_time: editScheduledTime || null,
-        } as any)
+        })
         .eq("id", id!);
       if (error) {
         toast.error("Couldn't reschedule", { description: error.message });
@@ -258,7 +258,7 @@ export default function RequestDetail() {
       scheduled_time: editScheduledTime || null,
       location_id: locMode === "existing" ? (editLocationId || null) : null,
       location_override: override,
-    } as any).eq("id", id!);
+    }).eq("id", id!);
     if (error) {
       toast.error("Failed to save changes");
     } else {

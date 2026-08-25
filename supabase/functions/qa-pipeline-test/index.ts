@@ -129,26 +129,7 @@ Deno.serve(async (req) => {
   });
 
   // ============================================================
-  // 2. PARTNER COMPANY (to exercise rev-share trigger)
-  // ============================================================
-  await run("Create partner company w/ default rev-share", async () => {
-    const { data, error } = await admin
-      .from("partner_companies")
-      .insert({
-        company_id: caller.companyId,
-        name: `${TEST_TAG} Partner`,
-        default_rev_share_type: "percent",
-        default_rev_share_value: 10,
-      })
-      .select()
-      .single();
-    if (error) throw error;
-    ctx.partnerId = data.id;
-    return { id: data.id };
-  });
-
-  // ============================================================
-  // 3. REQUEST (happy path: new -> converted)
+  // 2. REQUEST (happy path: new -> converted)
   // ============================================================
   await run("Create request (status=new)", async () => {
     const { data, error } = await admin
@@ -171,7 +152,7 @@ Deno.serve(async (req) => {
   });
 
   // ============================================================
-  // 4. QUOTE matrix: draft -> sent -> approved (+ rejected sibling)
+  // 3. QUOTE matrix: draft -> sent -> approved (+ rejected sibling)
   // ============================================================
   await run("Create quote (draft) with line items", async () => {
     const { data: q, error } = await admin
@@ -259,7 +240,7 @@ Deno.serve(async (req) => {
   });
 
   // ============================================================
-  // 5. JOB linked to quote, status transitions
+  // 4. JOB linked to quote, status transitions
   // ============================================================
   await run("Convert quote -> job (mirrors handleConvertToJob)", async () => {
     const { data: quote } = await admin
@@ -321,7 +302,7 @@ Deno.serve(async (req) => {
   });
 
   // ============================================================
-  // 6. INVOICE — copy line items from quote (mirrors InvoiceCreate)
+  // 5. INVOICE — copy line items from quote (mirrors InvoiceCreate)
   // ============================================================
   await run("Create invoice from job (line items copied from quote)", async () => {
     const { data: job } = await admin
@@ -352,7 +333,6 @@ Deno.serve(async (req) => {
         status: "draft",
         amount_due: amountDue,
         amount_paid: 0,
-        partner_company_id: ctx.partnerId,
         created_by: caller.userId,
       })
       .select()
@@ -412,8 +392,11 @@ Deno.serve(async (req) => {
     return { partialPaidCents: partial };
   });
 
-  // Full payment — should fire trg_partner_invoice_payment
-  await run("Invoice: paid -> partner_payouts row created by trigger", async () => {
+  // Full payment. This used to also assert that trg_partner_invoice_payment
+  // wrote a partner_payouts row; that trigger and table went with the partner
+  // revenue-share subsystem, so only the invoice transition is checked now.
+  // The cross-link step below still depends on this leaving the invoice paid.
+  await run("Invoice: partial -> paid", async () => {
     const { data: inv } = await admin
       .from("invoices")
       .select("amount_due")
@@ -430,50 +413,11 @@ Deno.serve(async (req) => {
       .eq("id", ctx.invoiceId)
       .eq("company_id", caller.companyId);
     if (error) throw error;
-
-    const { data: payout, error: pErr } = await admin
-      .from("partner_payouts")
-      .select("*")
-      .eq("invoice_id", ctx.invoiceId)
-      .eq("company_id", caller.companyId)
-      .maybeSingle();
-    if (pErr) throw pErr;
-    assert(payout, "partner_payouts row exists");
-    const expected = Math.round((inv!.amount_due * 10) / 100); // 10% default
-    assert(
-      payout!.amount_owed === expected,
-      `amount_owed=${payout!.amount_owed} expected ${expected}`
-    );
-    assert(payout!.status === "owed", "payout status owed");
-    return { payoutId: payout!.id, amountOwedCents: payout!.amount_owed };
-  });
-
-  // Idempotency: re-update paid invoice should NOT create another payout
-  await run("Trigger idempotency (re-save paid invoice)", async () => {
-    // Touch the row without changing amount_paid. Trigger should skip because OLD.status='paid'.
-    const { data: cur } = await admin
-      .from("invoices")
-      .select("amount_paid")
-      .eq("id", ctx.invoiceId)
-      .eq("company_id", caller.companyId)
-      .single();
-    const { error } = await admin
-      .from("invoices")
-      .update({ amount_paid: cur!.amount_paid, status: "paid" })
-      .eq("id", ctx.invoiceId)
-      .eq("company_id", caller.companyId);
-    if (error) throw error;
-    const { count } = await admin
-      .from("partner_payouts")
-      .select("*", { count: "exact", head: true })
-      .eq("invoice_id", ctx.invoiceId)
-      .eq("company_id", caller.companyId);
-    assert(count === 1, `expected 1 payout, got ${count}`);
-    return { payoutCount: count };
+    return { paidCents: inv!.amount_due };
   });
 
   // ============================================================
-  // 7. RECURRING INVOICE CONFIG
+  // 6. RECURRING INVOICE CONFIG
   // ============================================================
   await run("Create recurring invoice config", async () => {
     const { data, error } = await admin
@@ -495,7 +439,7 @@ Deno.serve(async (req) => {
   });
 
   // ============================================================
-  // 8. AUTOPAY / SUBSCRIPTION RECORDS (mocked stripe ids)
+  // 7. AUTOPAY / SUBSCRIPTION RECORDS (mocked stripe ids)
   // ============================================================
   await run("Create customer payment method (autopay enabled)", async () => {
     const { data, error } = await admin
@@ -537,7 +481,7 @@ Deno.serve(async (req) => {
   });
 
   // ============================================================
-  // 9. CROSS-LINK ASSERTIONS
+  // 8. CROSS-LINK ASSERTIONS
   // ============================================================
   await run("Cross-link integrity: job.quote_id, invoice.job_id, invoice line count", async () => {
     const [{ data: job }, { data: inv }, { data: liCount }] = await Promise.all([
@@ -558,7 +502,7 @@ Deno.serve(async (req) => {
   });
 
   // ============================================================
-  // 10. CLEANUP
+  // 9. CLEANUP
   // ============================================================
   if (!keepData) {
     await run("Cleanup test data", async () => {
@@ -569,7 +513,6 @@ Deno.serve(async (req) => {
         await admin.from(table).delete().eq(col, val).eq("company_id", caller.companyId);
       };
       // children first
-      await safeDel("partner_payouts", "invoice_id", ctx.invoiceId);
       await safeDel("invoice_locations", "invoice_id", ctx.invoiceId);
       await safeDel("invoice_line_items", "invoice_id", ctx.invoiceId);
       await safeDel("invoices", "id", ctx.invoiceId);
@@ -586,7 +529,6 @@ Deno.serve(async (req) => {
       await safeDel("quotes", "id", ctx.rejectedQuoteId);
 
       await safeDel("requests", "id", ctx.requestId);
-      await safeDel("partner_companies", "id", ctx.partnerId);
       await safeDel("locations", "id", ctx.locationId);
       await safeDel("customers", "id", ctx.customerId);
       return { cleaned: true };

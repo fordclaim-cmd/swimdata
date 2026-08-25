@@ -60,6 +60,6 @@ export async function uploadVoiceMemo(blob: Blob, opts: UploadVoiceMemoOpts) {
     request_id: opts.requestId ?? null,
     taken_at: new Date().toISOString(),
     media_type: "audio",
-  } as any);
+  });
   if (insErr) throw new Error(insErr.message || "Couldn't save the voice memo.");
 }

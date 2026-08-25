@@ -956,7 +956,7 @@ export default function VisitDetail() {
             {visit.status === "skipped" ? (
               <button
                 onClick={async () => {
-                  const { error } = await supabase.from("visits").update({ status: "scheduled", skip_reason: null } as any).eq("id", id!);
+                  const { error } = await supabase.from("visits").update({ status: "scheduled", skip_reason: null }).eq("id", id!);
                   if (error) { toast({ title: "Error", variant: "destructive" }); return; }
                   setVisit((v: any) => ({ ...v, status: "scheduled", skip_reason: null }));
                   toast({ title: "Stop restored" });
@@ -1718,7 +1718,7 @@ export default function VisitDetail() {
                 const reason = missedReason.trim();
                 if (reason.length < 3) { e.preventDefault(); toast({ title: "Please enter a reason", variant: "destructive" }); return; }
                 setMissedSaving(true);
-                const { error } = await supabase.from("visits").update({ missed_reason: reason } as any).eq("id", id!);
+                const { error } = await supabase.from("visits").update({ missed_reason: reason }).eq("id", id!);
                 setMissedSaving(false);
                 if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
                 setVisit((v: any) => ({ ...v, missed_reason: reason }));
@@ -1756,7 +1756,7 @@ export default function VisitDetail() {
                 const reason = skipReason.trim();
                 if (reason.length < 3) { e.preventDefault(); toast({ title: "Please enter a reason", variant: "destructive" }); return; }
                 setSkipSaving(true);
-                const { error } = await supabase.from("visits").update({ status: "skipped", skip_reason: reason } as any).eq("id", id!);
+                const { error } = await supabase.from("visits").update({ status: "skipped", skip_reason: reason }).eq("id", id!);
                 setSkipSaving(false);
                 if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
                 setVisit((v: any) => ({ ...v, status: "skipped", skip_reason: reason }));
@@ -1937,7 +1937,7 @@ export default function VisitDetail() {
         ) : visit.status === "skipped" ? (
           <button
             onClick={async () => {
-              const { error } = await supabase.from("visits").update({ status: "scheduled", skip_reason: null } as any).eq("id", id!);
+              const { error } = await supabase.from("visits").update({ status: "scheduled", skip_reason: null }).eq("id", id!);
               if (error) { toast({ title: "Error", variant: "destructive" }); return; }
               setVisit((v: any) => ({ ...v, status: "scheduled", skip_reason: null }));
               toast({ title: "Stop restored" });

@@ -1,5 +1,6 @@
 import { test, expect } from "./fixtures/auth";
 import { NetworkWatcher, settle } from "./fixtures/network";
+import { openFirstRow, detailUrl } from "./fixtures/nav";
 
 /**
  * Work order → quote → job → invoice.
@@ -31,16 +32,8 @@ test.describe("conversion chain", () => {
   });
 
   test("quote-from-work-order carries the source id in the URL", async ({ signedIn }) => {
-    await signedIn.goto("/requests");
-    await settle(signedIn);
-
-    const link = signedIn.locator('a[href^="/requests/"]').first();
-    if ((await link.count()) === 0) test.skip(true, "No work orders on this account");
-    await link.click();
-    await settle(signedIn);
-
-    const wo = signedIn.url().match(/\/requests\/([0-9a-f-]{36})/)?.[1];
-    expect(wo, "could not read the work order id from the URL").toBeTruthy();
+    const wo = await openFirstRow(signedIn, "/requests", detailUrl("requests"));
+    if (!wo) test.skip(true, "No work orders on this account");
 
     // Navigate the documented conversion route directly. The important part is
     // that QuoteCreate accepts and PERSISTS requestId — the URL contract is what
@@ -54,16 +47,8 @@ test.describe("conversion chain", () => {
   });
 
   test("job-from-quote carries the quote id", async ({ signedIn }) => {
-    await signedIn.goto("/quotes");
-    await settle(signedIn);
-
-    const link = signedIn.locator('a[href^="/quotes/"]').first();
-    if ((await link.count()) === 0) test.skip(true, "No quotes on this account");
-    await link.click();
-    await settle(signedIn);
-
-    const quote = signedIn.url().match(/\/quotes\/([0-9a-f-]{36})/)?.[1];
-    if (!quote) test.skip(true, "Could not resolve a quote id");
+    const quote = await openFirstRow(signedIn, "/quotes", detailUrl("quotes"));
+    if (!quote) test.skip(true, "No quotes on this account");
 
     const net = NetworkWatcher.attach(signedIn);
     await signedIn.goto(`/jobs/new?quoteId=${quote}`);
@@ -74,16 +59,8 @@ test.describe("conversion chain", () => {
   });
 
   test("invoice-from-job carries the job id", async ({ signedIn }) => {
-    await signedIn.goto("/jobs");
-    await settle(signedIn);
-
-    const link = signedIn.locator('a[href^="/jobs/"]').first();
-    if ((await link.count()) === 0) test.skip(true, "No jobs on this account");
-    await link.click();
-    await settle(signedIn);
-
-    const job = signedIn.url().match(/\/jobs\/([0-9a-f-]{36})/)?.[1];
-    if (!job) test.skip(true, "Could not resolve a job id");
+    const job = await openFirstRow(signedIn, "/jobs", detailUrl("jobs"));
+    if (!job) test.skip(true, "No jobs on this account");
 
     const net = NetworkWatcher.attach(signedIn);
     await signedIn.goto(`/invoices/new?jobId=${job}`);

@@ -1,5 +1,7 @@
 import { test, expect } from "./fixtures/auth";
 import { NetworkWatcher, settle } from "./fixtures/network";
+import { openFirstRow, detailUrl } from "./fixtures/nav";
+import { invokeFunction } from "./fixtures/api";
 
 /**
  * Invoices and money.
@@ -24,31 +26,21 @@ test.describe("invoices", () => {
   });
 
   test("opening an invoice loads its line items", async ({ signedIn }) => {
-    await signedIn.goto("/invoices");
-    await settle(signedIn);
-
-    // Follow the first invoice link if there is one; skip on an empty account
-    // rather than failing, since "no invoices yet" is a legitimate state.
-    const link = signedIn.locator('a[href^="/invoices/"]').first();
-    if ((await link.count()) === 0) test.skip(true, "No invoices on this account");
-
+    // Rows navigate on click, not through an <a href>, so this opens the first
+    // one properly. Skips on an empty account rather than failing, since "no
+    // invoices yet" is a legitimate state.
     const net = NetworkWatcher.attach(signedIn);
-    await link.click();
-    await settle(signedIn);
+    const id = await openFirstRow(signedIn, "/invoices", detailUrl("invoices"));
+    if (!id) test.skip(true, "No invoices on this account");
 
-    await expect(signedIn).toHaveURL(/\/invoices\/[0-9a-f-]{36}/);
+    await expect(signedIn).toHaveURL(detailUrl("invoices"));
     expect(net.schemaFailures()).toEqual([]);
     expect(net.failures()).toEqual([]);
   });
 
   test("write-off is offered separately from void, and demands a reason", async ({ signedIn }) => {
-    await signedIn.goto("/invoices");
-    await settle(signedIn);
-
-    const link = signedIn.locator('a[href^="/invoices/"]').first();
-    if ((await link.count()) === 0) test.skip(true, "No invoices on this account");
-    await link.click();
-    await settle(signedIn);
+    const id = await openFirstRow(signedIn, "/invoices", detailUrl("invoices"));
+    if (!id) test.skip(true, "No invoices on this account");
 
     // Both actions live behind the same menu. Their separation is the point:
     // void says the invoice should never have existed; write-off says it was
@@ -106,5 +98,49 @@ test.describe("payments", () => {
     // other way.
     expect(net.failures(), `payments failed:\n${net.failures().join("\n")}`).toEqual([]);
     expect(net.schemaFailures()).toEqual([]);
+  });
+});
+
+test.describe("creating an invoice", () => {
+  test("the create endpoint accepts a draft invoice", async ({ signedIn }) => {
+    // The suite could read invoices but had never created one, so the whole
+    // write path was uncovered. InvoiceCreate posts exactly this shape.
+    //
+    // draft_only skips Stripe, so this stays inside the database and does not
+    // touch the sandbox account.
+    // Resolve a real customer through the UI rather than guessing an id.
+    const id = await openFirstRow(signedIn, "/customers", detailUrl("customer"));
+    if (!id) test.skip(true, "No customers on this account");
+
+    const res = await invokeFunction(signedIn, "manage-invoices", {
+      action: "create",
+      customer_id: id,
+      draft_only: true,
+      line_items: [{ description: "E2E smoke line", quantity: 1, unit_amount: 1 }],
+      description: "E2E create-path check",
+    });
+
+    // A column that does not exist comes back as 42703 and is the exact failure
+    // this test exists to catch -- it means the function writes a column the
+    // invoices table does not have, and no invoice can be created at all.
+    expect(
+      /42703|does not exist|Could not find/i.test(res.body),
+      `invoice create hit a schema error:\n  ${res.body.slice(0, 400)}`,
+    ).toBe(false);
+
+    expect(res.status, `invoice create failed:\n  ${res.body.slice(0, 400)}`).toBeLessThan(400);
+
+    // Clean up. This writes to a real tenant, so the draft goes away again
+    // rather than accumulating one row per CI run.
+    const created = (res.json as { invoice?: { id?: string }; id?: string } | null);
+    const invoiceId = created?.invoice?.id ?? created?.id;
+    if (invoiceId) {
+      const del = await invokeFunction(signedIn, "manage-invoices", {
+        action: "delete",
+        invoice_id: invoiceId,
+      });
+      expect(del.status, `could not clean up invoice ${invoiceId}: ${del.body.slice(0, 200)}`)
+        .toBeLessThan(400);
+    }
   });
 });

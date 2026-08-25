@@ -9,7 +9,7 @@ export async function softDeletePhotos(ids: string[], userId?: string | null) {
   if (!ids.length) return { error: null };
   const { error } = await supabase
     .from("location_photos")
-    .update({ deleted_at: new Date().toISOString(), deleted_by: userId ?? null } as any)
+    .update({ deleted_at: new Date().toISOString(), deleted_by: userId ?? null })
     .in("id", ids);
   return { error };
 }
@@ -18,7 +18,7 @@ export async function restorePhotos(ids: string[]) {
   if (!ids.length) return { error: null };
   const { error } = await supabase
     .from("location_photos")
-    .update({ deleted_at: null, deleted_by: null } as any)
+    .update({ deleted_at: null, deleted_by: null })
     .in("id", ids);
   return { error };
 }

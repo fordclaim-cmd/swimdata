@@ -56,7 +56,14 @@ Deno.serve(async (req) => {
   // Prefer the unrestricted server key; fall back to the legacy (browser-restricted) key.
   const key = Deno.env.get('GOOGLE_API_KEY') || Deno.env.get('GOOGLE_MAPS_API_KEY');
   if (!key) {
-    return new Response(JSON.stringify({ error: 'Maps key not configured' }), { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+    // 503, not 500. A missing key is the normal state of a fresh install, not a
+    // fault -- 500 says "this broke" and buries a real crash in the same bucket
+    // as "the owner has not pasted a key yet". `configured: false` lets the
+    // client show a "Maps not set up" notice instead of an error toast.
+    return new Response(
+      JSON.stringify({ error: 'Maps key not configured', configured: false }),
+      { status: 503, headers: { ...corsHeaders, 'Content-Type': 'application/json', 'Retry-After': '3600' } },
+    );
   }
 
   const url = new URL(req.url);

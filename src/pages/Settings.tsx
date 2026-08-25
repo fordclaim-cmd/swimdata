@@ -61,10 +61,8 @@ export default function Settings() {
   // Without honouring that param the customer lands back on Company Settings
   // after paying, with no sign anything happened. A click still wins over the
   // URL, so this only decides the *initial* section.
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const sectionFromUrl = searchParams.get("tab");
-  const effectiveSection: SettingsSection =
-    activeSection ?? sectionFromUrl ?? (showAdminSection ? "company-settings" : "profile");
 
   // Business Management settings are for owners/managers only.
   // Billing is admin-only: managers get the rest of Business Management but a
@@ -92,7 +90,37 @@ export default function Settings() {
   ];
 
   const allItems = [...businessItems, ...accountItems];
-  const currentItem = allItems.find((i) => i.id === activeSection);
+
+  // Only honour ?tab= when it names a section this user is actually allowed to
+  // see, so a stale or hand-edited link falls back to the default rather than
+  // rendering a blank pane.
+  const urlSection = allItems.some((i) => i.id === sectionFromUrl)
+    ? (sectionFromUrl as SettingsSection)
+    : null;
+
+  // Mobile is a drill-down: the menu is the landing screen and a section opens
+  // on tap. A ?tab= deep link has to count as that tap. It did not, because this
+  // branch tested the raw `activeSection` state (null on first render) while
+  // only the desktop pane read the resolved value -- so Stripe Checkout and the
+  // billing portal, which both redirect to /settings?tab=billing, dropped a
+  // customer who had just paid on their phone back onto the settings menu with
+  // no sign the payment had gone through.
+  const mobileSection = activeSection ?? urlSection;
+
+  const effectiveSection: SettingsSection =
+    activeSection ?? urlSection ?? (showAdminSection ? "company-settings" : "profile");
+
+  const currentItem = allItems.find((i) => i.id === mobileSection);
+
+  // Back has to clear the URL too, or ?tab= immediately reopens the section.
+  const closeSection = () => {
+    setActiveSection(null);
+    if (searchParams.has("tab")) {
+      const next = new URLSearchParams(searchParams);
+      next.delete("tab");
+      setSearchParams(next, { replace: true });
+    }
+  };
 
   const renderContent = () => {
     // Hard guard: never render business settings for non-admin/manager roles.
@@ -141,8 +169,8 @@ export default function Settings() {
     <div className="min-h-screen bg-background">
       <MobileHeader
         title={isMobile && currentItem ? currentItem.label : "Settings"}
-        showBack={isMobile && !!activeSection}
-        onBack={() => setActiveSection(null)}
+        showBack={isMobile && !!mobileSection}
+        onBack={closeSection}
         rightActions={
           <button onClick={signOut} className="text-primary-foreground/90 text-sm font-semibold flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-white/10 transition-colors">
             <LogOut className="h-4 w-4" />
@@ -203,7 +231,7 @@ export default function Settings() {
         </aside>
 
         <div className="md:hidden w-full">
-          {!activeSection ? (
+          {!mobileSection ? (
             <div className="p-4 space-y-6">
               {businessItems.length > 0 && <div>
                 <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mb-2 px-1">Business Management</p>
@@ -252,7 +280,15 @@ export default function Settings() {
               </button>
             </div>
           ) : (
-            <div className="p-4"><Suspense fallback={<TabFallback />}>{renderContent()}</Suspense></div>
+            // Gated on isMobile as well as the CSS container. Both this block
+            // and the desktop <main> below are always in the DOM -- only their
+            // visibility differs -- so rendering the tab in both mounted every
+            // settings panel twice and fired its queries twice, on every screen
+            // size. Billing asked v_company_usage twice, Payments hit the
+            // Connect status endpoint twice, and so on.
+            <div className="p-4">
+              {isMobile && <Suspense fallback={<TabFallback />}>{renderContent()}</Suspense>}
+            </div>
           )}
         </div>
 
@@ -264,7 +300,7 @@ export default function Settings() {
               </div>
             </div>
             <div className="p-6">
-              <Suspense fallback={<TabFallback />}>{renderContent()}</Suspense>
+              {!isMobile && <Suspense fallback={<TabFallback />}>{renderContent()}</Suspense>}
             </div>
           </div>
         </main>

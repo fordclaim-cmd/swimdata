@@ -773,7 +773,7 @@ export default function QuoteCreate() {
                       if (jobErr) throw jobErr;
                       // Check the status flip — if it fails, the quote stays
                       // convertible and a retry inserts a duplicate job.
-                      const { error: convErr } = await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() } as any).eq("id", id);
+                      const { error: convErr } = await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() }).eq("id", id);
                       queryClient.invalidateQueries({ queryKey: ["quotes"] });
                       queryClient.invalidateQueries({ queryKey: ["jobs"] });
                       if (convErr) {

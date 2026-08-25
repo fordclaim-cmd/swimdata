@@ -17,10 +17,29 @@ import { test, expect } from "./fixtures/auth";
 test.describe("route dashboard", () => {
   test.beforeEach(async ({ signedIn }) => {
     await signedIn.goto("/routes/dashboard");
-    // The board hydrates from cache then refetches; wait for either the tech
-    // list or the explicit empty state rather than a fixed sleep.
+    // The board hydrates from cache then refetches, so wait on a rendered
+    // signal rather than a fixed sleep.
+    //
+    // Waiting on "all technicians" was wrong: that control only appears when
+    // two or more techs have stops, so a legitimate one-tech day failed here
+    // before any test could decide to skip.
+    //
+    // Three shapes count as "settled", because the page has two entirely
+    // separate layouts:
+    //   desktop — the crew summary badge, "2 techs - 7 stops"
+    //   desktop — the explicit empty state
+    //   mobile  — the day board's progress line, "0 / 4 done"
+    // The technicians panel lives only in the `hidden md:block` desktop branch,
+    // so on a phone there is no tech picker at all and the tests below skip
+    // themselves. Worth knowing: that also means an admin on mobile sees every
+    // technician's stops merged with no way to filter to one.
     await expect(
-      signedIn.getByText(/all technicians|no active routes for this day/i).first(),
+      signedIn
+        .getByText(
+          /\d+\s*techs?\s*-\s*\d+\s*stops?|no active routes for this day|\d+\s*\/\s*\d+\s*done/i,
+        )
+        .filter({ visible: true })
+        .first(),
     ).toBeVisible({ timeout: 20_000 });
   });
 

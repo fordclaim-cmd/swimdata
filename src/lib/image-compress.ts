@@ -63,7 +63,7 @@ async function createImageBitmapSafe(
     if (typeof createImageBitmap === "function") {
       if (autoOrient) {
         // Ask the browser to auto-orient via EXIF.
-        return await createImageBitmap(blob, { imageOrientation: "from-image" } as any);
+        return await createImageBitmap(blob, { imageOrientation: "from-image" });
       }
       return await createImageBitmap(blob);
     }
@@ -92,7 +92,7 @@ async function hasCreateImageBitmapOrientation(): Promise<boolean> {
     // 2x1 JPEG with EXIF orientation=6 (rotate 90 CW → should appear 1x2)
     const bytes = Uint8Array.from(atob(ORIENTATION_PROBE_B64), (c) => c.charCodeAt(0));
     const probe = new Blob([bytes], { type: "image/jpeg" });
-    const bmp = await createImageBitmap(probe, { imageOrientation: "from-image" } as any);
+    const bmp = await createImageBitmap(probe, { imageOrientation: "from-image" });
     const oriented = bmp.width === 1 && bmp.height === 2;
     if ("close" in bmp) bmp.close();
     return (_autoOrientCache = oriented);

@@ -61,7 +61,7 @@ export function useAuditWriteBack() {
         } else if (op.kind === "verify") {
           const { error } = await supabase
             .from("equipment")
-            .update({ ...op.patch } as never)
+            .update({ ...op.patch })
             .eq("id", op.equipmentId);
           if (error) throw error;
         } else {
@@ -74,7 +74,7 @@ export function useAuditWriteBack() {
               category: op.component,
               name: op.values.name ?? op.component,
               status: "active",
-            } as never)
+            })
             .select("id")
             .single();
           if (error) throw error;

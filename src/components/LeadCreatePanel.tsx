@@ -123,7 +123,7 @@ export default function LeadCreatePanel({ onClose, onCreated, allowTypeSelect = 
         city: form.city.trim() || null,
         state: form.state.trim() || null,
         zip: form.zip.trim() || null,
-      } as any)
+      })
       .select("id, name, email, phone")
       .single();
 
@@ -148,7 +148,7 @@ export default function LeadCreatePanel({ onClose, onCreated, allowTypeSelect = 
         city: form.city.trim(),
         state: form.state.trim(),
         zip: form.zip.trim(),
-      } as any);
+      });
       if (locError) {
         toast.error("Client created, but the property couldn't be added", {
           description: humanizeError(locError),

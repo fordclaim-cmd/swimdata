@@ -39,18 +39,38 @@ for (const p of PAGES) {
   test(`${p.name} loads cleanly`, async ({ signedIn }) => {
     const consoleErrors: string[] = [];
     const failedRequests: string[] = [];
+    // Endpoints that answered "I am not set up yet" (503 + configured:false).
+    // Not defects: an install with no Google Maps key is a shippable state. They
+    // are collected so the run still says so out loud, because "never
+    // configured" and "broken" look identical from the user's side of the screen.
+    const unconfigured = new Set<string>();
+
+    // Captured with their source URL and filtered at assertion time, not here.
+    // The response handler has to await res.text() to classify a 503, so the
+    // console event for the same request always arrives first -- deciding at
+    // capture time would race and let the line through.
+    const rawConsole: Array<{ text: string; url: string }> = [];
 
     signedIn.on("console", (msg) => {
       if (msg.type() !== "error") return;
       const text = msg.text();
       if (IGNORED.some((re) => re.test(text))) return;
-      consoleErrors.push(text);
+      // Chrome logs a bare "Failed to load resource" for every non-2xx, with no
+      // URL in the text; the URL is on the location.
+      rawConsole.push({ text, url: msg.location()?.url ?? "" });
     });
 
     signedIn.on("response", async (res) => {
       if (res.status() < 400) return;
       const url = res.url();
       if (IGNORED.some((re) => re.test(url))) return;
+      if (res.status() === 503) {
+        const body = await res.text().catch(() => "");
+        if (/"configured"\s*:\s*false/.test(body)) {
+          unconfigured.add(url);
+          return;
+        }
+      }
       // 401/403 on a page this account cannot see is the guard working, not a
       // bug — those are asserted separately below via the redirect.
       failedRequests.push(`${res.status()} ${url.replace(/\?.*$/, "")}`);
@@ -60,8 +80,17 @@ for (const p of PAGES) {
     // Let queries settle; these pages fire several in parallel on mount.
     await signedIn.waitForLoadState("networkidle", { timeout: 20_000 }).catch(() => {});
 
+    // Now that every response has been classified, drop the console lines that
+    // are just the browser narrating an endpoint we already know is unconfigured.
+    consoleErrors.push(...rawConsole.filter((c) => !c.url || !unconfigured.has(c.url)).map((c) => c.text));
+
     expect(consoleErrors, `console errors on ${p.path}:\n${consoleErrors.join("\n")}`).toEqual([]);
     expect(failedRequests, `failed requests on ${p.path}:\n${failedRequests.join("\n")}`).toEqual([]);
+
+    if (unconfigured.size > 0) {
+      const names = [...unconfigured].map((u) => u.replace(/\?.*$/, "").split("/").pop());
+      console.log(`  note - ${p.path}: integration not configured (${[...new Set(names)].join(", ")})`);
+    }
   });
 }
 

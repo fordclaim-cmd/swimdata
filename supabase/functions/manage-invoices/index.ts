@@ -14,6 +14,35 @@ const corsHeaders = {
     "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
 };
 
+/**
+ * Turn anything throwable into a sentence worth reading.
+ *
+ * Supabase rejects with a plain `{ message, code, details, hint }` object, so
+ * `String(err)` on it yields "[object Object]" -- which is what every database
+ * failure in this function used to report. The Postgres code and detail are the
+ * useful part: "42703 column invoices.location_id does not exist" says exactly
+ * what to fix, where "[object Object]" says nothing at all.
+ */
+function describeError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === "object") {
+    const e = err as { message?: unknown; code?: unknown; details?: unknown; hint?: unknown };
+    const parts = [
+      typeof e.code === "string" && e.code ? `${e.code}` : null,
+      typeof e.message === "string" && e.message ? e.message : null,
+      typeof e.details === "string" && e.details ? e.details : null,
+      typeof e.hint === "string" && e.hint ? `hint: ${e.hint}` : null,
+    ].filter(Boolean);
+    if (parts.length) return parts.join(" - ");
+    try {
+      return JSON.stringify(err);
+    } catch {
+      // Circular or otherwise unserialisable; fall through.
+    }
+  }
+  return String(err);
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
@@ -213,9 +242,6 @@ serve(async (req) => {
         due_date,
         description,
         notes,
-        partner_company_id,
-        rev_share_type,
-        rev_share_value,
         draft_only,
         accept_card = true,
         accept_ach = true,
@@ -289,7 +315,12 @@ serve(async (req) => {
         .insert({
           company_id: companyId,
           customer_id,
-          location_id: location_id || null,
+          // property_id, not location_id. The invoices table has never had a
+          // location_id column in this project, so every create through this
+          // endpoint failed with 42703 -- and the error handler flattened it to
+          // "[object Object]", which is why it read as a mystery 500 rather
+          // than a missing column.
+          property_id: location_id || null,
           job_id: job_id || null,
           stripe_invoice_id: stripeInvoiceId,
           stripe_customer_id: stripeCustomerId,
@@ -300,9 +331,12 @@ serve(async (req) => {
           description: description || null,
           notes: notes || null,
           created_by: userId,
-          partner_company_id: partner_company_id || null,
-          rev_share_type: rev_share_type || null,
-          rev_share_value: rev_share_value ?? null,
+          // partner_company_id / rev_share_* are not written. Those columns do
+          // not exist here, and neither does the partner_companies table they
+          // reference -- the whole partner revenue-share subsystem came across
+          // from the copied app as code without schema. Sending them made every
+          // invoice insert fail. Restoring the feature means creating those
+          // tables first; until then this must not reference them.
           accept_card,
           accept_ach,
         })
@@ -815,9 +849,6 @@ serve(async (req) => {
         description,
         notes,
         location_id,
-        partner_company_id,
-        rev_share_type,
-        rev_share_value,
         accept_card,
         accept_ach,
       } = body;
@@ -836,10 +867,9 @@ serve(async (req) => {
       if (description !== undefined) updateData.description = description || null;
       if (notes !== undefined) updateData.notes = notes || null;
       if (due_date !== undefined) updateData.due_date = due_date || null;
-      if (location_id !== undefined) updateData.location_id = location_id || null;
-      if (partner_company_id !== undefined) updateData.partner_company_id = partner_company_id || null;
-      if (rev_share_type !== undefined) updateData.rev_share_type = rev_share_type || null;
-      if (rev_share_value !== undefined) updateData.rev_share_value = rev_share_value ?? null;
+      if (location_id !== undefined) updateData.property_id = location_id || null;
+      // partner_company_id / rev_share_* deliberately omitted -- see the create
+      // branch above. The columns and their backing tables do not exist here.
       if (accept_card !== undefined) updateData.accept_card = !!accept_card;
       if (accept_ach !== undefined) updateData.accept_ach = !!accept_ach;
 
@@ -1814,7 +1844,8 @@ serve(async (req) => {
         await supabase.from("customer_subscriptions").insert({
           company_id: companyId,
           customer_id,
-          location_id,
+          // customer_subscriptions stores property_id too.
+          property_id: location_id,
           stripe_subscription_id: subscription.id,
           stripe_customer_id: stripeCustomerId,
           stripe_price_id: price.id,
@@ -2106,7 +2137,8 @@ serve(async (req) => {
         await supabase.from("customer_subscriptions").insert({
           company_id: companyId,
           customer_id,
-          location_id,
+          // property_id, as above -- there is no location_id column here.
+          property_id: location_id,
           stripe_subscription_id: sub.id,
           stripe_customer_id: stripeCustomerId,
           stripe_price_id: sub.items.data[0]?.price?.id || null,
@@ -2565,8 +2597,14 @@ serve(async (req) => {
 
     throw new Error(`Unknown action: ${action}`);
   } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    console.error("[manage-invoices] Error:", msg);
+    // Supabase rejects with a PLAIN OBJECT ({ message, code, details, hint }),
+    // not an Error, and `throw insertError` sends it straight here. The old
+    // `String(error)` turned every one of those into the literal text
+    // "[object Object]" -- so a 42703 "column does not exist" reached the user,
+    // the logs and the network tab as an empty complaint, and a create path
+    // that could never succeed looked like a mystery 500.
+    const msg = describeError(error);
+    console.error("[manage-invoices] Error:", msg, error);
     if (error instanceof ConnectNotReadyError) {
       // 409, with `code`, so the Payments screen can show "Connect your Stripe
       // account" rather than an opaque error. Not 500: nothing is broken --

@@ -555,7 +555,7 @@ export default function LocationDetail() {
           if (result?.rowId) {
             await supabase
               .from("location_photos")
-              .update({ equipment_scanned_at: new Date().toISOString() } as never)
+              .update({ equipment_scanned_at: new Date().toISOString() })
               .eq("id", result.rowId);
           }
           setScanning(false);
