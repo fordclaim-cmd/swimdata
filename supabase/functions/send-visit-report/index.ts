@@ -114,7 +114,7 @@ Deno.serve(async (req) => {
   let visitQuery = admin
     .from('visits')
     .select(
-      'id, company_id, location_id, agent_id, scheduled_date, completed_at, notes, status'
+      'id, company_id, property_id, agent_id, scheduled_date, completed_at, notes, status'
     )
     .eq('id', visitId)
   if (callerCompanyId) visitQuery = visitQuery.eq('company_id', callerCompanyId)
@@ -138,7 +138,7 @@ Deno.serve(async (req) => {
     .select(
       'id, name, address, customer_id, send_visit_reports'
     )
-    .eq('id', visit.location_id)
+    .eq('id', visit.property_id)
     .eq('company_id', companyId)
     .maybeSingle()
   if (!location) return json({ error: 'Location not found' }, 404)
@@ -195,7 +195,7 @@ Deno.serve(async (req) => {
   const { data: visitPhotos } = await admin
     .from('location_photos')
     .select('id, photo_url, created_at')
-    .eq('location_id', visit.location_id)
+    .eq('property_id', visit.property_id)
     .eq('visit_id', visit.id)
     .eq('company_id', companyId)
     .order('created_at', { ascending: false })
@@ -207,7 +207,7 @@ Deno.serve(async (req) => {
     const { data: dayPhotos } = await admin
       .from('location_photos')
       .select('id, photo_url, created_at')
-      .eq('location_id', visit.location_id)
+      .eq('property_id', visit.property_id)
       .eq('company_id', companyId)
       .gte('created_at', dayStart)
       .lte('created_at', dayEnd)
@@ -308,7 +308,7 @@ Deno.serve(async (req) => {
   const { data: upgrades } = await admin
     .from('recommended_upgrades')
     .select('title, description')
-    .eq('location_id', location.id)
+    .eq('property_id', location.id)
     .eq('company_id', companyId)
     .order('created_at', { ascending: false })
     .limit(5)
@@ -323,7 +323,7 @@ Deno.serve(async (req) => {
   const { data: nextVisit } = await admin
     .from('visits')
     .select('scheduled_date')
-    .eq('location_id', visit.location_id)
+    .eq('property_id', visit.property_id)
     .eq('company_id', companyId)
     .gt('scheduled_date', visit.scheduled_date)
     .in('status', ['scheduled', 'in_progress'])
@@ -407,7 +407,7 @@ Deno.serve(async (req) => {
     .from('customer_report_sends')
     .insert({
       visit_id: visit.id,
-      location_id: location.id,
+      property_id: location.id,
       customer_id: customer?.id ?? null,
       recipient_email: recipientEmail,
       sent_by: userId,

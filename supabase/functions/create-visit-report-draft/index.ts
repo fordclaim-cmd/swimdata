@@ -61,7 +61,7 @@ Deno.serve(async (req) => {
   // indistinguishable from one that does not exist.
   const { data: visit } = await admin
     .from('visits')
-    .select('id, location_id, agent_id')
+    .select('id, property_id, agent_id')
     .eq('id', visitId)
     .eq('company_id', caller.companyId)
     .maybeSingle()
@@ -71,7 +71,7 @@ Deno.serve(async (req) => {
   const { data: location } = await admin
     .from('locations')
     .select('id, customer_id, send_visit_reports')
-    .eq('id', visit.location_id)
+    .eq('id', visit.property_id)
     .eq('company_id', caller.companyId)
     .maybeSingle()
   if (!location) return json({ error: 'Location not found' }, 404)
@@ -94,7 +94,7 @@ Deno.serve(async (req) => {
     .insert({
       company_id: caller.companyId,
       visit_id: visit.id,
-      location_id: location.id,
+      property_id: location.id,
       customer_id: customer?.id ?? null,
       recipient_email: recipient || 'unknown@pending.local',
       sent_by: caller.userId,

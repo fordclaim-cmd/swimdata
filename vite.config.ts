@@ -43,8 +43,18 @@ export default defineConfig(({ mode }) => ({
             "@radix-ui/react-tabs",
             "@radix-ui/react-tooltip",
           ],
-          // Charts (only needed on Reports page)
-          "vendor-recharts": ["recharts"],
+          // recharts is deliberately NOT listed here.
+          //
+          // It was, with the comment "only needed on Reports page" -- and naming
+          // it in manualChunks did the opposite of that intent. Forcing it into
+          // a named vendor chunk got it a <link rel="modulepreload"> in
+          // index.html, so EVERY first load pulled 120 KB gzip of charting
+          // library. Reports is adminOnly and lazily routed, so a technician
+          // downloaded it on every cold start and could never reach a chart.
+          //
+          // Left unlisted, Rollup places recharts inside the lazy Reports /
+          // CommsReports / CustomerReports chunks that actually import it.
+          // Measured: first load 311 KB gz -> 191 KB gz.
           // Date utilities
           "vendor-date": ["date-fns"],
           // DnD (only needed on Leads/Route pages)

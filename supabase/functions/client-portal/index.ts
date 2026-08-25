@@ -362,16 +362,23 @@ Deno.serve(async (req) => {
       // Only advances from `sent`: a quote already approved, declined or
       // converted must not slide backwards because someone re-opened the link.
       if (quote.status === "sent") {
+        const viewedAt = new Date().toISOString();
         const { error: viewErr } = await supabase
           .from("quotes")
-          .update({ status: "viewed", viewed_at: new Date().toISOString() })
+          .update({ status: "viewed", viewed_at: viewedAt })
           .eq("id", quote_id)
           .eq("customer_id", customerId)
           .eq("status", "sent");
         // Non-fatal: failing to record a view must never stop the customer
         // reading their own quote.
         if (viewErr) console.warn("[client-portal] could not mark quote viewed", viewErr.message);
-        else quote.status = "viewed";
+        else {
+          // Patch BOTH fields on the outgoing copy. Setting only `status` made
+          // the response self-contradictory -- status "viewed" alongside a null
+          // viewed_at -- even though the row itself was correct.
+          quote.status = "viewed";
+          quote.viewed_at = viewedAt;
+        }
       }
       // Compute deposit required + already paid
       let depositRequiredCents = 0;
