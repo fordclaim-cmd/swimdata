@@ -8,7 +8,11 @@ export default defineConfig({
     environment: "jsdom",
     globals: true,
     setupFiles: ["./src/test/setup.ts"],
+    // Scoped to src/ on purpose: e2e/ holds Playwright specs, which use a
+    // different runner and would fail instantly under jsdom. Widening this glob
+    // without adding an exclude would break `npm test`.
     include: ["src/**/*.{test,spec}.{ts,tsx}"],
+    exclude: ["e2e/**", "node_modules/**", "dist/**"],
   },
   resolve: {
     alias: { "@": path.resolve(__dirname, "./src") },
