@@ -26,7 +26,10 @@ const config: CapacitorConfig = {
     contentInset: "automatic",
     allowsLinkPreview: false,
     scrollEnabled: false,
-    backgroundColor: "#ffffff",
+    // Was #ffffff, which produced a visible WHITE FLASH between the navy
+    // splash and the app's first paint on every cold start. This is the colour
+    // behind the web view before anything renders, so it must match the splash.
+    backgroundColor: "#0B346C",
   },
   android: {
     overScrollMode: "never",
@@ -35,7 +38,10 @@ const config: CapacitorConfig = {
     Camera: { presentationStyle: "fullScreen" },
     // Light style = white icons (matches the blue pool-gradient header bg
     // applied at runtime in src/main.tsx). Keep both in sync.
-    StatusBar: { style: "LIGHT", backgroundColor: "#1a7cc1", overlaysWebView: false },
+    // LAUNCH value only: navy, matching the splash and app icon, so the status
+    // bar does not sit in a different blue while the splash is up. main.tsx
+    // switches it to the in-app header colour once the app has painted.
+    StatusBar: { style: "LIGHT", backgroundColor: "#0B346C", overlaysWebView: false },
     SplashScreen: {
       launchShowDuration: 1500,
       launchAutoHide: true,

@@ -630,18 +630,24 @@ export default function RouteDashboard() {
       const cached = cacheGet<TechProfile[]>(cacheKey);
       if (cached) {
         setTechs(cached.data);
-        setSelectedTechId((current) =>
-          current && cached.data.some((tech) => tech.user_id === current) ? current : cached.data[0]?.user_id ?? null
-        );
+        // Admins and managers default to ALL technicians; only a technician gets
+        // snapped to a single route. Previously everyone was forced onto
+        // cached.data[0], so an owner opening this page saw one alphabetically
+        // -first technician with no way to view the whole crew.
+        setSelectedTechId((current) => {
+          if (current && cached.data.some((tech) => tech.user_id === current)) return current;
+          return canViewAllRoutes ? null : cached.data[0]?.user_id ?? null;
+        });
       }
       if (isOffline()) return;
       const raced = await raceTimeout(fetchRouteTechs(true));
       if ((raced as any).__timeout) return;
       const rows = (raced as any) as TechProfile[];
       setTechs(rows);
-      setSelectedTechId((current) =>
-        current && rows.some((tech) => tech.user_id === current) ? current : rows[0]?.user_id ?? null
-      );
+      setSelectedTechId((current) => {
+        if (current && rows.some((tech) => tech.user_id === current)) return current;
+        return canViewAllRoutes ? null : rows[0]?.user_id ?? null;
+      });
       cacheSet(cacheKey, rows);
     }
     loadTechs();
@@ -895,11 +901,18 @@ export default function RouteDashboard() {
 
   useEffect(() => { if (user && !authLoading && !routeAccessLoading) loadVisits(); }, [loadVisits, user, authLoading, routeAccessLoading]);
 
-  // Filter visits for the selected tech
+  // Filter visits for the selected tech -- or show everyone when none is picked.
+  //
+  // This used to be `if (selectedTechId) { ... }` with no else, so a null
+  // selection never called setVisits at all and the board sat empty. Combined
+  // with the auto-select in loadTechs, "all technicians" was both unreachable
+  // AND would have rendered nothing had it been reached.
   useEffect(() => {
-    if (selectedTechId) {
-      setVisits(allDayVisits.filter((v) => v.agent_id === selectedTechId));
-    }
+    setVisits(
+      selectedTechId
+        ? allDayVisits.filter((v) => v.agent_id === selectedTechId)
+        : allDayVisits,
+    );
   }, [selectedTechId, allDayVisits]);
 
   // Unscheduled locations — keyed by week, not by every visit mutation.
@@ -1332,7 +1345,9 @@ export default function RouteDashboard() {
     // follow the day: otherwise changing the date shows an empty route while
     // other techs clearly have work.
     setSelectedTechId((current) => {
-      if (!current) return activeTechs[0].user_id;
+      // null now means "all technicians" for anyone allowed to see them, so it
+      // must be preserved rather than read as "nothing picked yet".
+      if (!current) return canViewAllRoutes ? null : activeTechs[0].user_id;
       if (techSelectedByUserRef.current) return current;
       return activeTechs.some((tech) => tech.user_id === current) ? current : activeTechs[0].user_id;
     });
@@ -1726,6 +1741,36 @@ export default function RouteDashboard() {
             {activeTechs.length === 0 && !loading && (
               <p className="text-xs text-muted-foreground text-center py-4">No active routes for this day</p>
             )}
+
+            {/* Everyone at once. Without this, picking a technician was a
+                one-way door: null means "all", but nothing in the UI could set
+                it back to null, so an owner was stuck on a single route for the
+                rest of the session. Only shown to people allowed to see the
+                whole crew -- a technician has exactly one route and does not
+                need the option. */}
+            {canViewAllRoutes && activeTechs.length > 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  techSelectedByUserRef.current = true;
+                  setSelectedTechId(null);
+                }}
+                aria-pressed={selectedTechId === null}
+                className={`w-full rounded-lg border p-3 text-left transition-colors ${
+                  selectedTechId === null
+                    ? "border-primary bg-primary/5"
+                    : "border-transparent glass-panel hover:border-primary/30"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-sm font-semibold text-foreground">All technicians</span>
+                  <span className="text-xs tabular-nums text-muted-foreground">
+                    {activeTechs.length} techs · {allDayVisits.length} stops
+                  </span>
+                </div>
+              </button>
+            )}
+
             {activeTechs.map((tech) => {
               const techVisits = allDayVisits.filter((v) => v.agent_id === tech.user_id);
               const techCompleted = techVisits.filter((v) => v.status === "completed").length;
