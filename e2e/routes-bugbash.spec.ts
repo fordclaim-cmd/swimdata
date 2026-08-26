@@ -21,17 +21,31 @@ import { NetworkWatcher, settle } from "./fixtures/network";
  * out of reach. `capture()` proves that rather than assuming it, before the
  * first write. Nothing here may touch Florida's Best Pools.
  *
- * A SHARED TENANT. This tenant has four pools and three staff, and other runs
- * use it at the same time. Two consequences run through the whole file:
+ * A SHARED TENANT, AND NO LONGER AN EMPTY ONE. This spec was written against a
+ * tenant holding four pools and nothing else. That tenant now carries 1,483
+ * properties, 1,469 active route assignments spread across Monday to Friday,
+ * and thousands of visits — and the four "fixture pools" it picks are ordinary
+ * customer pools with real routes on them. Three consequences run through the
+ * whole file:
  *
- *   1. Every query, assertion and delete is scoped to the four fixture pools
- *      this spec owns. A tenant-wide sweep would delete somebody else's board;
- *      a tenant-wide invariant check would blame this spec for their rows.
- *   2. The weekday the board is built on is CHOSEN AT RUNTIME from the days
- *      that currently hold no foreign stop. Several RPCs under test
- *      (`assign_route_day_tech`, `unassign_route_day`) act on a whole weekday
- *      across the tenant, so a weekday somebody else is holding would yield a
- *      "finding" that is really just contention.
+ *   1. Every query, assertion and delete is scoped to the four pools this spec
+ *      picks. A tenant-wide sweep would delete somebody else's board; a
+ *      tenant-wide invariant check would blame this spec for their rows.
+ *   2. THAT IS NO LONGER ENOUGH. Those four pools already carry assignments and
+ *      visits of their own, on other weekdays, that this spec did not create
+ *      and must not judge. `rankBreaks` reported them as broken route_order and
+ *      failed twelve tests inside seedBoard() before a single gesture ran — the
+ *      seed guard blaming the spec for the tenant's own data. So `assignments()`
+ *      and `visits()` return only rows that appeared AFTER `capture()`: this
+ *      spec's board, and nothing else.
+ *   3. The weekday the board is built on is CHOSEN AT RUNTIME from the days
+ *      that hold no active assignment anywhere in the tenant. This is a safety
+ *      property, not tidiness: `unassign_route_day` DELETES future visits for
+ *      every stop on a weekday, and a weekday in this tenant now holds around
+ *      three hundred of them. Only Saturday and Sunday are free, so the search
+ *      runs a fortnight out rather than a week — a five-day window missed one
+ *      of the two whenever the run started on a Friday or a Sunday, and the
+ *      whole file skipped for the day.
  */
 
 const TEST_TENANT = "b3e9ffcb-5f2f-43bd-a2de-01b3b3698833";
@@ -40,6 +54,16 @@ const LIVE_TENANT = "533b743b-0551-4b86-866b-dc602e6b0c2f";
 
 const NO_UUID = "00000000-0000-0000-0000-000000000000";
 const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/**
+ * The prefix move_route_day stamps into skip_reason on every row it parks.
+ *
+ * Copied from the function verbatim, trailing space included. It is the only
+ * thing separating a slot the tool is entitled to reclaim from a visit a human
+ * cancelled, so a test that matched it loosely would pass while the reverse
+ * move quietly resurrected somebody's cancellation.
+ */
+const ROUTE_MOVE_TAG = "[route-move] ";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Dates — local, yyyy-MM-dd, matching what the app writes.
@@ -84,11 +108,13 @@ interface Visit {
   visit_type: string;
   job_id: string | null;
   company_id: string;
+  /** Carries the '[route-move] ' tag on a slot parked by a one-time move. */
+  skip_reason: string | null;
 }
 
 const ASSIGNMENT_COLS = "select=id,property_id,agent_id,day_of_week,route_order,active,end_date,company_id";
 const VISIT_COLS =
-  "select=id,property_id,route_assignment_id,agent_id,scheduled_date,status,route_order,visit_type,job_id,company_id";
+  "select=id,property_id,route_assignment_id,agent_id,scheduled_date,status,route_order,visit_type,job_id,company_id,skip_reason";
 
 /** Restricts a query to the pools this spec owns. See "A SHARED TENANT" above. */
 const scope = (ids: string[]) => `property_id=in.(${ids.join(",")})`;
@@ -129,20 +155,42 @@ class Scratch {
     return DAY_NAMES[this.targetDow];
   }
 
-  assignments(): Promise<Assignment[]> {
-    return restSelect(
+  /**
+   * THIS SPEC'S BOARD — the rows that were not there when the test started.
+   *
+   * The `id not in baseline` filter is the whole difference between an
+   * invariant about this spec's gestures and an invariant about the tenant's
+   * production data. The four pools this spec borrows are real customer pools
+   * with real weekly routes on Monday to Friday; every one of those rows is a
+   * perfectly good stop that this spec neither created nor may judge, and
+   * feeding them to `rankBreaks` produced twelve identical failures reading
+   * "the seed itself has broken route_order" for a seed that was fine.
+   *
+   * Filtered here rather than in the URL so the exclusion cannot be forgotten
+   * at a call site, and so a growing baseline never turns into a `not.in.(...)`
+   * long enough for the gateway to reject.
+   */
+  private mine<T extends { id: string }>(rows: T[], baseline: string[]): T[] {
+    const before = new Set(baseline);
+    return rows.filter((r) => !before.has(r.id));
+  }
+
+  async assignments(): Promise<Assignment[]> {
+    const rows = (await restSelect(
       this.page,
       `route_assignments?${ASSIGNMENT_COLS}&company_id=eq.${TEST_TENANT}&${scope(this.propIds)}` +
         `&order=day_of_week,route_order`,
-    ) as Promise<unknown[]> as Promise<Assignment[]>;
+    )) as unknown as Assignment[];
+    return this.mine(rows, this.baselineAssignmentIds);
   }
 
-  visits(): Promise<Visit[]> {
-    return restSelect(
+  async visits(): Promise<Visit[]> {
+    const rows = (await restSelect(
       this.page,
       `visits?${VISIT_COLS}&company_id=eq.${TEST_TENANT}&${scope(this.propIds)}` +
         `&scheduled_date=gte.${ymd(TODAY)}&order=scheduled_date,route_order`,
-    ) as Promise<unknown[]> as Promise<Visit[]>;
+    )) as unknown as Visit[];
+    return this.mine(rows, this.baselineVisitIds);
   }
 
   /** Resolve the fixture pools and staff. Skips on a real data shortage. */
@@ -182,13 +230,18 @@ class Scratch {
   /**
    * Choose two weekdays that currently hold no stop belonging to anyone else.
    *
-   * Only days 2..6 out are considered, so the board is always strictly in the
-   * future. That matters: several route RPCs are gated on
-   * `scheduled_date > current_date`, and a board including today would fold
-   * "the RPC deliberately leaves today alone" into every result. Those
-   * today-only breaks are real, but they belong to the RPC surface; this spec
-   * wants a board where every guard passes, so whatever is left over is the
-   * screen's doing.
+   * Days start at 2 out, so the board is always strictly in the future. That
+   * matters: several route RPCs are gated on `scheduled_date > current_date`,
+   * and a board including today would fold "the RPC deliberately leaves today
+   * alone" into every result. Those today-only breaks are real, but they belong
+   * to the RPC surface; this spec wants a board where every guard passes, so
+   * whatever is left over is the screen's doing.
+   *
+   * The window runs a fortnight rather than the five days it used to. In this
+   * tenant only Saturday and Sunday are free, and they are adjacent — a
+   * five-day window starting on a Sunday, or ending on a Saturday, catches only
+   * one of them, so the entire file skipped on Fridays and Sundays and said so
+   * in a reason nobody reads. Fifteen days always contains both.
    */
   async pickFreeWeekdays(): Promise<void> {
     const rows = (await restSelect(
@@ -205,24 +258,44 @@ class Scratch {
     // a "finding" that is really just two runs in the same tenant.
     const taken = new Set(rows.map((r) => r.day_of_week));
 
-    const free: number[] = [];
-    for (let offset = 2; offset <= 6; offset++) {
+    const free: { offset: number; dow: number }[] = [];
+    const seenDow = new Set<number>();
+    for (let offset = 2; offset <= 16 && free.length < 2; offset++) {
       const dow = plusDays(TODAY, offset).getDay();
-      if (!taken.has(dow)) free.push(offset);
+      if (taken.has(dow) || seenDow.has(dow)) continue;
+      seenDow.add(dow);
+      free.push({ offset, dow });
     }
     if (free.length < 2) {
       test_.skip(
         true,
-        `Another run is holding stops on nearly every upcoming weekday ` +
+        `Every weekday in the next fortnight already holds an active route assignment ` +
           `(${[...taken].sort().map((d) => DAY_NAMES[d]).join(", ")}). These tests drive ` +
-          `whole-weekday RPCs, so sharing a weekday would fake a finding.`,
+          `whole-weekday RPCs — unassign_route_day DELETES the future visits of every stop on ` +
+          `the day it is given — so borrowing an occupied weekday would not fake a finding, it ` +
+          `would destroy the tenant's routes.`,
       );
     }
 
-    this.d1 = plusDays(TODAY, free[0]);
+    // THE LOWER WEEKDAY NUMBER IS THE BOARD, and that is not cosmetic.
+    //
+    // move_route_day computes its target as `from_date + (to_day - from_day)`
+    // and pushes it a week forward if that lands in the past. Saturday(6) ->
+    // Sunday(0) is a delta of MINUS six, so the forward move wraps: it silently
+    // becomes "+1 day". The reverse leg then computes +6 from there and lands a
+    // week on rather than back where it started — the function says so in as
+    // many words ("a move and its reverse compose to identity whenever the
+    // reverse date is the mirror of the forward one, no week wrap"). Ordering
+    // the pair so the delta is positive keeps both legs unwrapped, which is the
+    // only condition under which "moving back and forth" is a thing this
+    // product promises to undo.
+    const board = free.reduce((a, b) => (a.dow <= b.dow ? a : b));
+    const target = free.reduce((a, b) => (a.dow >= b.dow ? a : b));
+
+    this.d1 = plusDays(TODAY, board.offset);
     this.d2 = plusDays(this.d1, 7);
-    this.boardDow = this.d1.getDay();
-    this.targetDow = plusDays(TODAY, free[1]).getDay();
+    this.boardDow = board.dow;
+    this.targetDow = target.dow;
   }
 
   /** Read this board's baseline, and prove the live company is out of reach. */
@@ -322,6 +395,26 @@ class Scratch {
     return Number(r.json ?? 0);
   }
 
+  /**
+   * Does this pool still hold an active assignment ANYWHERE in the tenant?
+   *
+   * Route Builder's location picker splits pools into "Unassigned" and
+   * "Assigned", and the split is tenant-wide, not per-weekday. In the four-pool
+   * tenant this spec was written against, taking a stop off Saturday made the
+   * pool unassigned; these pools are ordinary customer pools with weekly routes
+   * on Monday to Friday, so removing this spec's Saturday stop leaves them very
+   * much assigned, and the "put it back" flow has to look under the other
+   * filter. Deliberately NOT scoped to this board — the picker is not either.
+   */
+  async isAssignedAnywhere(propertyId: string): Promise<boolean> {
+    const rows = (await restSelect(
+      this.page,
+      `route_assignments?select=id&company_id=eq.${TEST_TENANT}&property_id=eq.${propertyId}` +
+        `&active=is.true&limit=1`,
+    )) as { id: string }[];
+    return rows.length > 0;
+  }
+
   /** An ad-hoc visit with no assignment behind it — what Schedule → Add Visit writes. */
   async seedLooseVisit(propertyId: string, agentId: string, date: string): Promise<string> {
     const v = await restWrite(this.page, "POST", "visits", {
@@ -413,16 +506,34 @@ function duplicateVisits(rows: Visit[]): string[] {
     );
 }
 
-/** A future scheduled visit whose assignment is missing, closed, or another tenant's. */
+/**
+ * A future scheduled visit whose assignment cannot account for it.
+ *
+ * "Closed" is not the same as "orphaned", and reading it that way produced a
+ * false finding. Closing a stop for NEXT week stamps end_date = this week's
+ * boundary and active = false, then deletes only the visits strictly AFTER that
+ * boundary — the tech still services the pool on the remaining date, and that
+ * visit is correct history hanging off a correctly closed assignment. What is
+ * genuinely orphaned is a scheduled visit the assignment does not cover: one
+ * dated past its end_date, or one hanging off a row deactivated with no end
+ * date at all — the half-applied removal that leaves a stop on the tech's phone
+ * and nowhere else.
+ */
 function orphanVisits(rows: Visit[], live: Assignment[]): string[] {
   const byId = new Map(live.map((a) => [a.id, a]));
   return rows
     .filter((v) => v.status === "scheduled" && !v.job_id && v.route_assignment_id !== null)
     .filter((v) => {
       const a = byId.get(v.route_assignment_id!);
-      return !a || !a.active || a.company_id !== v.company_id;
+      if (!a || a.company_id !== v.company_id) return true;
+      if (a.active) return false;
+      return a.end_date === null || v.scheduled_date > a.end_date;
     })
-    .map((v) => `visit ${v.id.slice(0, 8)} ${v.scheduled_date} → assignment ${v.route_assignment_id!.slice(0, 8)}`);
+    .map(
+      (v) =>
+        `visit ${v.id.slice(0, 8)} ${v.scheduled_date} → assignment ${v.route_assignment_id!.slice(0, 8)}` +
+        ` (end_date ${byId.get(v.route_assignment_id!)?.end_date ?? "none"})`,
+    );
 }
 
 /** route_order must be a contiguous 1..n with no ties inside one active agent-day. */
@@ -487,9 +598,13 @@ function techDrift(rows: Visit[], live: Assignment[]): string[] {
  * Nothing looks wrong to a same-date check — the truck just turns up twice
  * that week.
  *
- * Only route-linked visits count. The tenant's fixture visits have no
- * assignment behind them and belong to no cadence, so including them would
- * report a double for every pool before the test even started.
+ * Only route-linked visits count: a visit with no assignment behind it belongs
+ * to no cadence, so it cannot be a cadence servicing a pool twice.
+ *
+ * Cancelled rows are excluded by the status filter, which is what makes this
+ * readable against the parked-marker model — a marker sits on the vacated date
+ * precisely so the pool is NOT serviced there, and counting it would report the
+ * fix as the bug.
  */
 function weeklyDoubleService(rows: Visit[]): string[] {
   const weekOf = (date: string) => {
@@ -722,6 +837,14 @@ test_.describe("route bug bash — RouteBuilder and RouteDashboard", () => {
   // technician panel, are both inside `hidden md:block` desktop branches. On a
   // phone the owner gets a different, much smaller surface — worth knowing, but
   // not the surface this spec is about.
+  //
+  // SO THIS FILE REPORTS ZERO MOBILE FAILURES ALWAYS, AND THAT IS NOT GOOD NEWS.
+  // Every test below skips on the mobile project. Sixteen green-looking skips
+  // are easy to read as sixteen passes, and they are not: nothing in this file
+  // has ever asserted anything about a phone. The whole-day moves, the crew
+  // swaps and the parked-marker model are all reachable from a phone through
+  // the dispatcher's smaller surface, and none of it is covered here. Treat the
+  // mobile column of this file as absent coverage, not as evidence.
   test_.skip(
     ({ viewport }) => (viewport?.width ?? 1280) < 768,
     "Route Builder's stop list and the dashboard's tech panel are desktop-only (hidden md:block)",
@@ -753,10 +876,16 @@ test_.describe("route bug bash — RouteBuilder and RouteDashboard", () => {
     });
   });
 
-  /** Three stops for the technician, one for the manager, on the chosen weekday. */
-  async function seedBoard() {
+  /**
+   * Three stops for the technician, one for the manager, on the chosen weekday.
+   *
+   * Two occurrences by default — this week's and next week's — because the
+   * next-week editing surface is a separate code path (apply-route-changes) and
+   * several tests need something there to edit. A caller that only cares about
+   * this week passes one date; see the one-time move.
+   */
+  async function seedBoard(dates: string[] = [ymd(scratch.d1), ymd(scratch.d2)]) {
     const { props, techId, mgrId } = scratch.cast;
-    const dates = [ymd(scratch.d1), ymd(scratch.d2)];
     const dow = scratch.boardDow;
     const a1 = await scratch.seedStop({ propertyId: props[0].id, agentId: techId, dayOfWeek: dow, routeOrder: 1, dates });
     const a2 = await scratch.seedStop({ propertyId: props[1].id, agentId: techId, dayOfWeek: dow, routeOrder: 2, dates });
@@ -1004,10 +1133,16 @@ test_.describe("route bug bash — RouteBuilder and RouteDashboard", () => {
     await settle(page);
     await openRouteBuilder(page, techName, scratch.dayName);
 
-    const found = await chooseLocation(page, "Unassigned", props[0].label);
+    // Which side of the picker the pool now sits on is a fact about the tenant,
+    // not about this test: "Unassigned" means no active assignment anywhere, and
+    // these pools keep their weekday routes when this spec's Saturday stop goes.
+    // Asserting "Unassigned" unconditionally reported "the removal is one-way"
+    // for a picker that was working perfectly.
+    const filter = (await scratch.isAssignedAnywhere(props[0].id)) ? "Assigned" : "Unassigned";
+    const found = await chooseLocation(page, filter, props[0].label);
     expect(
       found,
-      `the pool just removed from the route is not offered in the "Unassigned" picker, so it ` +
+      `the pool just removed from the route is not offered in the "${filter}" picker, so it ` +
         `cannot be put back from this screen at all`,
     ).toBeGreaterThan(0);
 
@@ -1098,13 +1233,33 @@ test_.describe("route bug bash — RouteBuilder and RouteDashboard", () => {
   test_("moving a whole day, one time only, and moving it back", async ({ signedIn }) => {
     test_.setTimeout(120_000);
     const page = signedIn;
-    await seedBoard();
+    // ONE occurrence per stop, not the usual two.
+    //
+    // A one-time move displaces this week's stop by `targetDow - boardDow`
+    // days, and with the only two free weekdays in this tenant that delta is
+    // six. Seeding next week's occurrence as well would put the moved stop and
+    // the untouched one in the same Monday-to-Sunday week, and
+    // weeklyDoubleService would report a double service that the seed created
+    // rather than the move. Every assertion below is about the vacated slot, so
+    // next week's occurrence buys nothing here.
+    await seedBoard([ymd(scratch.d1)]);
     const { techName } = scratch.cast;
+    const targetDate = plusDays(scratch.d1, scratch.targetDow - scratch.boardDow);
 
     const censusBefore = census(await scratch.visits());
     await openRouteBuilder(page, techName, scratch.dayName);
 
-    const openMoveDialog = async (from: string, to: string) => {
+    /**
+     * The dialog's four choices, INCLUDING the date.
+     *
+     * The date was previously left at its default — the nearest upcoming
+     * occurrence of the source weekday. That is right for the forward leg by
+     * luck and wrong for the reverse one by construction: the reverse leg's
+     * source date is a week further out than the nearest occurrence of that
+     * weekday, so the default aimed the undo at a day the forward move never
+     * touched. Stating it makes both legs mean what they say.
+     */
+    const openMoveDialog = async (from: string, to: string, on: Date) => {
       await page.getByRole("button", { name: /move day/i }).click();
       const dialog = page.getByRole("dialog");
       await expect(dialog).toBeVisible();
@@ -1112,6 +1267,21 @@ test_.describe("route bug bash — RouteBuilder and RouteDashboard", () => {
       await pickFromSelect(c.nth(0), techName); // Technician
       await pickFromSelect(c.nth(1), from); // From day
       await pickFromSelect(c.nth(2), to); // To day
+      // "Saturday, Sep 5, 2026" — the dialog's own label, sometimes prefixed
+      // "This week — " / "Next week — ", so matched as a substring.
+      await pickFromSelect(
+        c.nth(3),
+        new RegExp(
+          escapeRe(
+            on.toLocaleDateString("en-US", {
+              weekday: "long",
+              month: "short",
+              day: "numeric",
+              year: "numeric",
+            }),
+          ),
+        ),
+      );
       await pickFromSelect(c.nth(4), /One time only/); // Type of change
       await settle(page);
       await page.waitForTimeout(2_000);
@@ -1119,7 +1289,7 @@ test_.describe("route bug bash — RouteBuilder and RouteDashboard", () => {
     };
 
     tape.reset();
-    const dialog = await openMoveDialog(scratch.dayName, scratch.targetDayName);
+    const dialog = await openMoveDialog(scratch.dayName, scratch.targetDayName, scratch.d1);
 
     // Dry run first: the dialog previews with _dry_run => true before the
     // button commits anything. A preview that disagrees with the real run is
@@ -1146,67 +1316,153 @@ test_.describe("route bug bash — RouteBuilder and RouteDashboard", () => {
         `${real[0].response.slice(0, 400)}`,
     ).toBeLessThan(300);
 
-    const midAssignments = await scratch.assignments();
     const midVisits = await scratch.visits();
+    const result = JSON.parse(real[0].response || "{}");
 
-    // Soft from here on. The reversal is the other half of the owner's report
-    // ("back and forth"), and a hard failure now would end the test before it
-    // ever ran one.
     // Weekday drift is NOT asserted here, and that is deliberate.
     //
     // A one-time move is supposed to leave the standing schedule alone — the
-    // assignment still says Friday because the pool is still a Friday pool; only
-    // this one occurrence has been displaced. Asserting that the visit's weekday
-    // matches its assignment would be asserting the opposite of what "one time
-    // only" means, and would push someone into "fixing" it by mutating
-    // day_of_week, which is the permanent move.
-    //
-    // What actually has to hold is below: the vacated slot must not be refilled,
-    // and the pool must not end up serviced twice in one week. That is the
-    // owner's real complaint, and it is what move_route_day's parked-marker
-    // model exists to prevent.
-    expect.soft(duplicateVisits(midVisits), "the move itself produced duplicate visits").toEqual([]);
+    // assignment still names the board's weekday because the pool is still on
+    // that weekday; only this one occurrence has moved. Asserting that the visit's
+    // weekday matches its assignment would be asserting the opposite of what
+    // "one time only" means, and would push someone into "fixing" it by
+    // mutating day_of_week, which is the permanent move.
+    expect(duplicateVisits(midVisits), "the move itself produced duplicate visits").toEqual([]);
 
-    // The move vacated (assignment, original date). Now run the refill the
-    // 04:15 cron runs — which is also what the Schedule page runs whenever
-    // anyone opens it. If the vacated slot looks unfilled, the stop comes back
-    // and the pool is on the board twice.
+    // ── THE PARKED MARKER ────────────────────────────────────────────────────
+    //
+    // This is the mechanism, and until now nothing asserted it existed.
+    //
+    // Both materializers dedup on (company_id, route_assignment_id,
+    // scheduled_date). A one-time move empties exactly that key on the original
+    // date, so the cadence sees a slot it is entitled to fill and fills it —
+    // which is how the owner's pool ended up serviced on both days. move_route_day
+    // closes the hole by writing a status='cancelled' row into the vacated key,
+    // tagged in skip_reason. Cancelled rows are excluded from
+    // visits_one_live_per_property_date, from route_board_week and from
+    // route_sync_issues, so the row is invisible to every dispatcher screen; it
+    // exists only to hold the slot shut, and the reverse move deletes it again.
+    //
+    // These assertions used to describe the duplicate as a reproduced defect,
+    // in expect.soft so the run could continue past it. It is not a defect any
+    // more, so the softness goes with it: a duplicate here is now a regression
+    // in a shipped fix and should stop the test where it happens.
+    const parked = midVisits.filter(
+      (v) => v.status === "cancelled" && (v.skip_reason ?? "").startsWith(ROUTE_MOVE_TAG),
+    );
+    expect(
+      Number(result.exceptions_parked ?? 0),
+      `the move reported no parked exceptions, so nothing is holding ${ymd(scratch.d1)} shut for ` +
+        `those assignments: ${real[0].response.slice(0, 400)}`,
+    ).toBeGreaterThan(0);
+    expect(
+      parked.length,
+      `move_route_day said it parked ${result.exceptions_parked} exception(s) but ${parked.length} ` +
+        `marker row(s) exist on this board`,
+    ).toBe(Number(result.exceptions_parked));
+    expect(
+      parked.filter((v) => v.scheduled_date !== ymd(scratch.d1)).map((v) => v.scheduled_date),
+      "a marker was parked on a date the move did not vacate",
+    ).toEqual([]);
+    expect(
+      parked.filter((v) => !v.route_assignment_id).map((v) => v.id.slice(0, 8)),
+      "a marker was parked with no route_assignment_id — it occupies no dedup key and holds nothing shut",
+    ).toEqual([]);
+    // The tag is load-bearing, not a comment: the reverse move reclaims ONLY
+    // rows carrying it, so a visit a human cancelled can never be resurrected
+    // by a route move.
+    expect(
+      parked
+        .filter((v) => !new RegExp(`^${escapeRe(ROUTE_MOVE_TAG)}moved to \\d{4}-\\d{2}-\\d{2}$`).test(v.skip_reason ?? ""))
+        .map((v) => v.skip_reason ?? "(null)"),
+      "a marker is not tagged in the form the reverse move looks for",
+    ).toEqual([]);
+
+    // And the vacated date holds no LIVE stop for the technician who was moved
+    // — which is what makes the marker invisible to the dispatcher rather than
+    // a ghost stop on the board.
+    //
+    // Scoped to that technician on purpose. move_route_day takes an _agent and
+    // moves one crew's day; the manager's stop on this same date is nobody's
+    // business here and must be left exactly where it is. An unscoped check
+    // reads that untouched stop as a failed move.
+    const liveOnVacated = (rows: Visit[]) =>
+      rows
+        .filter(
+          (v) =>
+            v.scheduled_date === ymd(scratch.d1) &&
+            v.status === "scheduled" &&
+            v.agent_id === scratch.cast.techId,
+        )
+        .map((v) => `${v.id.slice(0, 8)} pool ${v.property_id.slice(0, 8)}`);
+
+    expect(
+      liveOnVacated(midVisits),
+      "the move left live visits on the date it claimed to vacate",
+    ).toEqual([]);
+
+    // Now run the refill the 04:15 cron runs — which is also what the Schedule
+    // page runs whenever anyone opens it. The parked markers must make it a
+    // no-op for the vacated date.
     const created = await scratch.runCronRefill(scratch.d1);
     const refilled = await scratch.visits();
-    expect
-      .soft(
-        weeklyDoubleService(refilled),
-        `THE DUPLICATE, reproduced rather than predicted. A one-time move to ` +
-          `${scratch.targetDayName} was followed by the ordinary refill ` +
-          `(materialize_my_route_visits — the same cadence code the 04:15 cron runs, and what the ` +
-          `Schedule page calls on every open). It created ${created} visit(s), because it dedups ` +
-          `only on (company_id, route_assignment_id, scheduled_date) and the move left ` +
-          `${ymd(scratch.d1)} empty for those assignments. Every pool the dispatcher moved is now ` +
-          `serviced TWICE in the same week — once where it was moved to, and once back where it ` +
-          `started. No same-date index can see this: the two visits are two days apart.`,
-      )
-      .toEqual([]);
-    expect.soft(duplicateVisits(refilled), "the refill also produced a same-date duplicate").toEqual([]);
+    expect(
+      liveOnVacated(refilled),
+      `the ordinary refill (materialize_my_route_visits — the same cadence code the 04:15 cron runs, ` +
+        `and what the Schedule page calls on every open) created ${created} visit(s) and put a live ` +
+        `stop back on ${ymd(scratch.d1)}. The parked markers are not holding the slot: check that ` +
+        `move_route_day still writes a cancelled row into ` +
+        `(company_id, route_assignment_id, scheduled_date), and that the materializer still counts ` +
+        `cancelled rows as occupying it.`,
+    ).toEqual([]);
+    expect(
+      weeklyDoubleService(refilled),
+      `A pool moved once is now serviced twice in the same week — once where it was moved to and ` +
+        `once back where it started. This is the owner's "moving routes, back and forth, ` +
+        `duplicates". No same-date index can see it: the two visits are days apart.`,
+    ).toEqual([]);
+    expect(duplicateVisits(refilled), "the refill produced a same-date duplicate").toEqual([]);
 
     // …and back.
     await page.reload();
     await settle(page);
     await openRouteBuilder(page, techName, scratch.dayName);
     tape.reset();
-    const d2 = await openMoveDialog(scratch.targetDayName, scratch.dayName);
-    await d2.getByRole("button", { name: /move route/i }).click();
+    const reverse = await openMoveDialog(scratch.targetDayName, scratch.dayName, targetDate);
+    await reverse.getByRole("button", { name: /move route/i }).click();
     await settle(page);
     await page.waitForTimeout(3_000);
 
+    const back = tape.of("move_route_day").filter((c) => (c.request as any)?._dry_run === false);
+    expect(back.length, "the reverse Move button never issued a real move").toBe(1);
+    const backResult = JSON.parse(back[0].response || "{}");
     const afterVisits = await scratch.visits();
+
+    // The reverse move is the inverse only because it CLEARS the markers the
+    // forward move parked: it deletes the tagged cancelled row sitting on the
+    // date it is moving back onto, then moves the visit into the key that row
+    // was holding. Reporting no clearances would mean the markers are still
+    // there, silently suppressing every future refill of a date the pool is
+    // once again entitled to.
+    expect(
+      Number(backResult.exceptions_cleared ?? 0),
+      `the reverse move cleared no parked exceptions, so the markers on ${ymd(scratch.d1)} are ` +
+        `still holding the cadence shut: ${back[0].response.slice(0, 400)}`,
+    ).toBe(Number(result.exceptions_parked));
+    expect(
+      afterVisits
+        .filter((v) => v.status === "cancelled" && (v.skip_reason ?? "").startsWith(ROUTE_MOVE_TAG))
+        .map((v) => `${v.id.slice(0, 8)} on ${v.scheduled_date}`),
+      "a parked marker outlived the move that justified it — it will suppress refills forever",
+    ).toEqual([]);
+
     expect(
       weeklyDoubleService(afterVisits),
-      `Moving a day out and then moving it back DID NOT UNDO IT. move_route_day's conflict guard ` +
-        `is "not exists (a visit for this agent and pool on the target date)", and the refill has ` +
-        `already put a visit back on ${scratch.dayName} — so the return move sees a conflict, skips ` +
-        `those stops, and the copies on ${scratch.targetDayName} simply stay. Each pool is now ` +
-        `permanently on two days. This is the owner's "moving routes, back and forth, duplicates", ` +
-        `end to end, with no cron wait and no race involved.`,
+      `Moving a day out and then moving it back DID NOT UNDO IT: a pool is on two days at once. ` +
+        `The likely cause is a conflict on the return leg — the reverse move refuses a target date ` +
+        `whose key is held by a row it is not entitled to remove, and only rows tagged ` +
+        `"${ROUTE_MOVE_TAG}" are reclaimable. If something refilled ${scratch.dayName} with a LIVE ` +
+        `visit before the reverse ran, the copies on ${scratch.targetDayName} simply stay.`,
     ).toEqual([]);
     expect(
       census(afterVisits),
@@ -1542,7 +1798,22 @@ test_.describe("route bug bash — RouteBuilder and RouteDashboard", () => {
     await seedBoard();
 
     await openRouteBuilder(page, scratch.cast.techName, scratch.dayName);
-    await page.getByRole("button", { name: /^next week$/i }).first().click();
+
+    // Route Builder renders the week toggle TWICE — once in the mobile header
+    // and once in the desktop one — and only one of the pair is on screen. A
+    // bare .first() picked whichever came first in the DOM, so the click
+    // sometimes landed on the hidden copy, the view stayed on this week, and
+    // Remove took the ordinary this-week path instead of apply-route-changes.
+    // The test then reported "removing a next-week stop never called
+    // apply-route-changes" — true, and nothing to do with the code under test.
+    const nextWeek = page.getByRole("button", { name: /^next week$/i }).filter({ visible: true }).first();
+    await nextWeek.click();
+    // The toggle carries no aria-pressed; the selected one is the one wearing
+    // the inverted palette. Asserted rather than assumed, because everything
+    // after this line is only meaningful in next-week mode.
+    await expect(nextWeek, "the week toggle did not switch to next week").toHaveClass(
+      /text-primary(?![\w-])/,
+    );
     await settle(page);
     await expect(dragHandles(page).first()).toBeVisible({ timeout: 20_000 });
 

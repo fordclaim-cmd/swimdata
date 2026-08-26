@@ -576,13 +576,37 @@ test.describe("one invoice, end to end", () => {
 
     // THE TERMINAL STEP, AND THE ONE THAT MUST NEVER TURN GREEN.
     //
-    // This tenant has no connected Stripe account, so there is no account for
-    // this money to settle into. A 200 here would mean the homeowner's card was
-    // charged onto the PLATFORM account — the pool company's revenue landing in
+    // This tenant cannot settle a card payment, so there is nowhere for this
+    // money to go. A 200 here would mean the homeowner's card was charged onto
+    // the PLATFORM account — the pool company's revenue landing in
     // OnePolerApp's balance, silently, with a receipt that looks perfectly
     // normal to everyone involved. That is the worst outcome this codebase can
     // produce, and it is what the fail-closed gate in _shared/stripe-connect.ts
     // exists to make impossible. The refusal is the product working.
+    //
+    // WHICH refusal is derived, not remembered. The gate has two closed states
+    // — no account at all ('not_connected') and an account Stripe has not
+    // finished verifying ('charges_disabled') — and this step used to name the
+    // first outright. Onboarding the tenant moved it to the second and turned
+    // a working gate into a red row. Both are read off the same two columns
+    // connectedStripe() consults, so the expectation cannot drift from the
+    // behaviour; what is asserted, either way, is that the charge was refused.
+    const [company] = (await restSelect(
+      signedIn,
+      "companies?select=stripe_connect_account_id,connect_charges_enabled&limit=1",
+    )) as Array<{ stripe_connect_account_id: string | null; connect_charges_enabled: boolean | null }>;
+    const expectedCode = !company?.stripe_connect_account_id
+      ? "not_connected"
+      : company.connect_charges_enabled === true
+        ? null
+        : "charges_disabled";
+    test.skip(
+      expectedCode === null,
+      `This tenant's Stripe account (${company?.stripe_connect_account_id}) has charges ENABLED. ` +
+        `Attempting the charge would create a real PaymentIntent against a real account, so the ` +
+        `journey stops here. Point the suite at a tenant that has not finished onboarding to ` +
+        `exercise the refusal.`,
+    );
     //
     // money.spec.ts already proves the gate holds across all eighteen money
     // endpoints, including this one with invoice_id omitted (which pins that
@@ -604,7 +628,7 @@ test.describe("one invoice, end to end", () => {
     // "already_subscribed" or "not_declinable". The UI branches on the code, so
     // losing it turns a fixable state into an unexplained error.
     expect(res.json.code, `the refusal carried no code the UI can act on: ${res.body.slice(0, 300)}`).toBe(
-      "not_connected",
+      expectedCode,
     );
 
     // Nothing chargeable may come back with the refusal. A client_secret is a
