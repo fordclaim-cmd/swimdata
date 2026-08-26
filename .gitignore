@@ -67,3 +67,12 @@ pnpm-lock.yaml
 yarn.lock
 test-results/
 playwright-report/
+
+# Scratch from measurement and provisioning runs. These were committed by
+# accident in 31427ae: uuid lists generated to find the gateway's .in() URL
+# ceiling, one-off provisioning scripts, and tmp/portfns/*.sql — which are
+# unreferenced copies of functions that already live in supabase/migrations/,
+# not a second source of truth.
+tmp/
+f_*.txt
+ids_*.txt
