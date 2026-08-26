@@ -16,6 +16,7 @@ import PullToRefresh from "@/components/PullToRefresh";
 import { cn } from "@/lib/utils";
 import { cacheGet, cacheSet, formatCachedAt } from "@/lib/offline-cache";
 import { cacheVisitDetail } from "@/lib/offline-route-cache";
+import { LOCATION_EMBED_NOTES, resolveLocationNames } from "@/lib/location-embed";
 import {
   DndContext,
   closestCenter,
@@ -161,19 +162,22 @@ export default function TechRouteDetail() {
         supabase.from("profiles").select("full_name").eq("user_id", techId).maybeSingle(),
         supabase
           .from("visits")
+          // Keeps the `locations` view on purpose: these rows feed
+          // cacheVisitDetail, and the visit page reads pool_size and
+          // assigned_agent_id, which only the view's laterals produce.
           .select("*, locations(*, customers(*))")
           .eq("agent_id", techId)
           .eq("scheduled_date", date)
           .order("route_order", { ascending: true }),
         supabase
           .from("jobs")
-          .select("*, customers(name), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+          .select("*, customers(name), " + LOCATION_EMBED_NOTES)
           .eq("assigned_agent_id", techId)
           .eq("scheduled_date", date)
           .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]),
         supabase
           .from("work_orders")
-          .select("id, title, description, work_order_type, status, updated_at, scheduled_date, scheduled_time, route_order, property_id, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+          .select("id, title, description, work_order_type, status, updated_at, scheduled_date, scheduled_time, route_order, property_id, location_override, customers(name, address, city, state, zip), " + LOCATION_EMBED_NOTES)
           .eq("assigned_to", techId)
           .eq("scheduled_date", date)
           .not("status", "in", "(closed,cancelled)"),
@@ -200,6 +204,11 @@ export default function TechRouteDetail() {
     if (profileRes?.error) console.warn("Route technician name failed to load", profileRes.error);
     if (jobsRes?.error) console.warn("Route work orders failed to load", jobsRes.error);
     if (requestsRes?.error) console.warn("Route requests failed to load", requestsRes.error);
+
+    // The job/work-order embeds return the raw nickname; the stop card wants the
+    // one `name` the view used to build from it and the street line.
+    if (!jobsRes?.error) resolveLocationNames(jobsRes?.data || []);
+    if (!requestsRes?.error) resolveLocationNames(requestsRes?.data || []);
 
     const resolvedTechName = profileRes?.data?.full_name || cached?.data.techName || "Technician";
     setTechName(resolvedTechName);
@@ -298,7 +307,7 @@ export default function TechRouteDetail() {
       .channel("tech-route-visits")
       .on("postgres_changes", { event: "*", schema: "public", table: "visits", filter: `scheduled_date=eq.${date}` }, () => { if (!isReorderingRef.current) loadStops(); })
       .on("postgres_changes", { event: "*", schema: "public", table: "jobs" }, () => { if (!isReorderingRef.current) loadStops(); })
-      .on("postgres_changes", { event: "*", schema: "public", table: "requests" }, () => { if (!isReorderingRef.current) loadStops(); })
+      .on("postgres_changes", { event: "*", schema: "public", table: "work_orders" }, () => { if (!isReorderingRef.current) loadStops(); })
       .subscribe();
     return () => { supabase.removeChannel(channel); };
   }, [date, loadStops]);

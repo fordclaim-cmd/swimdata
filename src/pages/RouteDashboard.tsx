@@ -12,6 +12,7 @@ import { cacheVisitDetail } from "@/lib/offline-route-cache";
 import { haversineDistance } from "@/lib/geo-utils";
 import { visitFrequencyIntervalDays, isDuplicateAssignmentError } from "@/lib/visit-cadence";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import { LOCATION_EMBED, resolveLocationNames } from "@/lib/location-embed";
 import PullToRefresh from "@/components/PullToRefresh";
 import StopDetailsDrawer from "@/components/StopDetailsDrawer";
 import BulkMoveStopsDialog from "@/components/BulkMoveStopsDialog";
@@ -223,7 +224,10 @@ interface TechProfile {
   agent_type: string;
 }
 
-const ROUTE_VISIT_SELECT = "id,agent_id,property_id,route_assignment_id,scheduled_date,scheduled_time,status,visit_type,notes,skip_reason,missed_reason,route_order,started_at,completed_at,no_photo_confirmed,created_at,created_by,locations(id,name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))";
+// Reads `properties`, aliased back to the `locations` shape the board renders.
+// None of these eleven columns comes from the view's three laterals, and
+// dropping them took this week-wide read from 18,535 shared buffers to 247.
+const ROUTE_VISIT_SELECT = "id,agent_id,property_id,route_assignment_id,scheduled_date,scheduled_time,status,visit_type,notes,skip_reason,missed_reason,route_order,started_at,completed_at,no_photo_confirmed,created_at,created_by," + LOCATION_EMBED;
 // Route Map View - isolated component to avoid Google Maps Loader conflicts
 function RouteMapView({ apiKey, visits, mapCenter, selectedMapPin, setSelectedMapPin }: {
   apiKey: string;
@@ -838,7 +842,7 @@ export default function RouteDashboard() {
     const readJobs = pagedRead<any>((from, to) =>
       supabase
         .from("jobs")
-        .select("*, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
+        .select("*, customers(name, address, city, state, zip), " + LOCATION_EMBED)
         .eq("scheduled_date", dateStr)
         .in("status", ["unscheduled", "scheduled", "in_progress", "complete"])
         .order("id", { ascending: true })
@@ -847,7 +851,7 @@ export default function RouteDashboard() {
     const readRequests = pagedRead<any>((from, to) =>
       supabase
         .from("work_orders")
-        .select("id, title, work_order_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
+        .select("id, title, work_order_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), " + LOCATION_EMBED)
         .eq("scheduled_date", dateStr)
         .not("status", "in", "(closed,cancelled)")
         .not("assigned_to", "is", null)
@@ -860,7 +864,9 @@ export default function RouteDashboard() {
     const { data, error } = visitsRaced as any;
     if (error) { console.error(error); setLoading(false); return; }
 
-    const visitsForRender = (data || []) as any[];
+    // The embed returns the raw nickname; the view used to fold in the street
+    // line, and the stop card still expects one `name` either way.
+    const visitsForRender = resolveLocationNames((data || []) as any[]);
     const initialCombined = sortStops(visitsForRender as unknown as VisitWithLocation[]);
     visitsForRender.forEach(cacheVisitDetail);
     setAllDayVisits(initialCombined);
@@ -880,8 +886,8 @@ export default function RouteDashboard() {
     // secondary request times out, retain that record type from the cache.
     const cachedJobs = (cached?.data || []).filter((v) => (v as any)._isJob);
     const cachedRequests = (cached?.data || []).filter((v) => (v as any)._isRequest);
-    const jobsData = jobsRes?.error || !jobsRes ? null : jobsRes.data || [];
-    const requestsData = reqRes?.error || !reqRes ? null : reqRes.data || [];
+    const jobsData = jobsRes?.error || !jobsRes ? null : resolveLocationNames(jobsRes.data || []);
+    const requestsData = reqRes?.error || !reqRes ? null : resolveLocationNames(reqRes.data || []);
 
     // Visits are materialized server-side (materialize_route_visits). The dashboard
     // is read-only and must never create visits, or cancelled stops reappear.
@@ -1011,6 +1017,9 @@ export default function RouteDashboard() {
       const [allLocs, weekVisits, customerNames] = await Promise.all([
         paginateAll<any>((from, to) =>
           supabase
+            // Stays on the view rather than `properties`: the regular-day and
+            // frequency badges are day_of_week and visit_frequency, which the
+            // view's route_assignment and service_agreement laterals produce.
             .from("locations")
             .select("id, name, address, city, state, zip, day_of_week, visit_frequency, customer_id")
             .eq("active", true)
@@ -1068,7 +1077,7 @@ export default function RouteDashboard() {
       .on("postgres_changes", { event: "*", schema: "public", table: "jobs", filter: `scheduled_date=eq.${dateStr}` }, () => {
         if (!isReorderingRef.current) loadVisits();
       })
-      .on("postgres_changes", { event: "*", schema: "public", table: "requests", filter: `scheduled_date=eq.${dateStr}` }, () => {
+      .on("postgres_changes", { event: "*", schema: "public", table: "work_orders", filter: `scheduled_date=eq.${dateStr}` }, () => {
         if (!isReorderingRef.current) loadVisits();
       })
       .subscribe();
@@ -1152,10 +1161,29 @@ export default function RouteDashboard() {
     const prev = allDayVisits;
     setAllDayVisits((curr) => curr.filter((v) => v.id !== visitId));
     // Collect linked location_photos BEFORE delete (visit_id is SET NULL on cascade).
-    const { data: linkedPhotos } = await supabase
+    //
+    // DANGEROUS shape, and the reason this one aborts rather than logging: this
+    // read is the ONLY chance to learn which photos belong to the visit. Once
+    // the delete below runs, visit_id is SET NULL and the link is gone forever.
+    // Unbound, a failed read gave linkedPhotos:null -> photoIds:[] -> the
+    // soft-delete below was skipped, and the photo rows survived with no visit
+    // and no tombstone: precisely the orphaned rows rendering broken images
+    // that the comment further down says were fixed. An empty list here is
+    // indistinguishable from "this stop had no photos", so the delete does not
+    // proceed on one we are not sure about.
+    const { data: linkedPhotos, error: linkedPhotosErr } = await supabase
       .from("location_photos")
       .select("id")
       .eq("visit_id", visitId);
+    if (linkedPhotosErr) {
+      setAllDayVisits(prev);
+      toast({
+        title: "Could not remove stop",
+        description: "Its photos could not be read, and removing it would orphan them.",
+        variant: "destructive",
+      });
+      return;
+    }
     const { error } = await supabase.from("visits").delete().eq("id", visitId);
     if (error) {
       setAllDayVisits(prev);
@@ -1583,20 +1611,38 @@ export default function RouteDashboard() {
             continue;
           }
           if (loc.id) {
-            await supabase
+            const { error: coordErr } = await supabase
               .from("properties")
               .update({ latitude: result.lat, longitude: result.lng })
               .eq("id", loc.id);
+            if (coordErr) {
+              // Let the next render retry this stop instead of leaving the key
+              // in the in-flight set with nothing written.
+              console.error("RouteDashboard: could not persist geocoded coords", coordErr);
+              geocodingRef.current.delete(key);
+              continue;
+            }
           } else if (String(v.id).startsWith("request-")) {
             // Work order without a linked property: persist coords on the override
             const reqId = String(v.id).replace("request-", "");
-            const { data: reqRow } = await supabase
+            // DANGEROUS shape. `prev` is READ-MODIFY-WRITTEN into the same
+            // jsonb column below. Unbound, a failed read gave reqRow:null,
+            // `|| {}` turned that into an empty object, and the update then
+            // wrote an override built from nothing but this render's `loc` --
+            // silently DISCARDING every other key the column held. A value
+            // derived from a read that failed must never reach a write.
+            const { data: reqRow, error: reqRowErr } = await supabase
               .from("work_orders")
               .select("location_override")
               .eq("id", reqId)
               .maybeSingle();
+            if (reqRowErr) {
+              console.error("RouteDashboard: could not read work order override", reqRowErr);
+              geocodingRef.current.delete(key);
+              continue;
+            }
             const prev = (reqRow?.location_override as any) || {};
-            await supabase
+            const { error: overrideErr } = await supabase
               .from("work_orders")
               .update({
                 location_override: {
@@ -1611,6 +1657,11 @@ export default function RouteDashboard() {
                 },
               })
               .eq("id", reqId);
+            if (overrideErr) {
+              console.error("RouteDashboard: could not persist work order coords", overrideErr);
+              geocodingRef.current.delete(key);
+              continue;
+            }
           }
           if (cancelled) {
             geocodingRef.current.delete(key);

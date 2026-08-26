@@ -49,11 +49,12 @@ function ClientHubPreviewContent() {
   const { data: customers = [] } = useQuery({
     queryKey: ["customers-portal-preview"],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: customersError } = await supabase
         .from("customers")
         .select("id, name, email, phone")
         .order("name", { ascending: true })
         .limit(1000);
+      if (customersError) throw customersError;
       return data || [];
     },
   });
@@ -63,12 +64,15 @@ function ClientHubPreviewContent() {
     setLoading(true);
     setPortalUrl("");
     try {
-      // Reuse existing token or mint a new one
-      const { data: existing } = await supabase
+      // Reuse existing token or mint a new one. A discarded error here looked
+      // exactly like "no token yet", so the upsert below replaced a token that
+      // was already live — breaking every hub link the customer had been sent.
+      const { data: existing, error: existingError } = await supabase
         .from("client_portal_tokens")
         .select("token, expires_at, revoked")
         .eq("customer_id", customerId)
         .maybeSingle();
+      if (existingError) throw existingError;
 
       let token = existing?.token as string | undefined;
       const stillValid =

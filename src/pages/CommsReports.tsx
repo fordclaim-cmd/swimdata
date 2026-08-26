@@ -32,17 +32,19 @@ function MessagesTab() {
     setLoading(true);
     const from = p * PAGE_SIZE;
     const to = from + PAGE_SIZE - 1;
-    const { data } = await supabase
+    const { data, error: commMessagesError } = await supabase
       .from("comm_messages")
       .select("id,direction,body,from_number,to_numbers,created_at,customer_id,customer_phone_normalized")
       .order("created_at", { ascending: false })
       .range(from, to);
+    if (commMessagesError) console.error("Couldn't read comm_messages", commMessagesError);
     const rows = (data || []) as MessageRow[];
     setMessages(rows);
     setHasMore(rows.length === PAGE_SIZE);
     const ids = Array.from(new Set(rows.map(r => r.customer_id).filter(Boolean))) as string[];
     if (ids.length) {
-      const { data: cs } = await supabase.from("customers").select("id,name").in("id", ids);
+      const { data: cs, error: csError } = await supabase.from("customers").select("id,name").in("id", ids);
+      if (csError) console.error("Couldn't read customers", csError);
       const map: Record<string, string> = {};
       (cs || []).forEach((c: any) => { map[c.id] = c.name; });
       setCustomers(map);

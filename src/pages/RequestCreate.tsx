@@ -66,7 +66,8 @@ export default function RequestCreate() {
     staleTime: 0,
     refetchOnMount: "always",
     queryFn: async () => {
-      const { data } = await supabase.from("customers").select("*").eq("id", leadId).single();
+      const { data, error: customersError } = await supabase.from("customers").select("*").eq("id", leadId).single();
+      if (customersError) throw customersError;
       return data;
     },
   });

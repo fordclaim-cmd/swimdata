@@ -2,14 +2,21 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
-const uploadPhotoWithOutbox = vi.fn(async () => ({ ok: true, queued: false }));
+// Typed to the REAL export, not left to inference. `vi.fn(async () => ({ ok, queued }))`
+// infers an argument tuple of `[]` and a return type with no `error` member, so the
+// assertions below could not read `.mock.calls[0][1]` and could not stage a failure
+// result -- and, worse, the mock was free to drift from the function it stands in
+// for. Bound to `typeof uploadPhotoWithOutbox`, a signature change in photo-outbox.ts
+// now breaks this file instead of leaving it quietly asserting the wrong contract.
+type UploadPhotoWithOutbox = typeof import("@/lib/photo-outbox").uploadPhotoWithOutbox;
+const uploadPhotoWithOutbox = vi.fn<UploadPhotoWithOutbox>(async () => ({ ok: true, queued: false }));
 const discardStagedCapture = vi.fn(async () => {});
 const finalizeStagedCapture = vi.fn(async () => {});
 const toastSuccess = vi.fn();
 const toastError = vi.fn();
 
 vi.mock("@/lib/photo-outbox", () => ({
-  uploadPhotoWithOutbox: (...args: any[]) => uploadPhotoWithOutbox(...(args as [])),
+  uploadPhotoWithOutbox: (...args: Parameters<UploadPhotoWithOutbox>) => uploadPhotoWithOutbox(...args),
 }));
 vi.mock("@/lib/image-compress", () => ({ captureGeotag: async () => null }));
 vi.mock("@/lib/native-photo-queue", () => ({

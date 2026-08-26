@@ -3,6 +3,9 @@ import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
 import { ScrollSentinel } from "@/components/ScrollSentinel";
 import PhoneInput from "@/components/PhoneInput";
 import { supabase } from "@/integrations/supabase/client";
+// `locations` is a compat view writable only via an INSTEAD OF trigger, which the
+// type generator does not model. See writable-views.ts for the proof.
+import { supabaseWritableViews } from "@/integrations/supabase/writable-views";
 import { paginateAll } from "@/lib/paginate";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { useAuth } from "@/hooks/useAuth";
@@ -563,7 +566,7 @@ export default function Customers() {
     }
     if (wantsActive) {
       const st = normalizeState(addRoute.state) || addRoute.state.trim();
-      const { error: locErr } = await supabase.from("locations").insert({
+      const { error: locErr } = await supabaseWritableViews.from("locations").insert({
         customer_id: created.id,
         assigned_agent_id: addRoute.tech_id,
         name: addRoute.address.trim(),

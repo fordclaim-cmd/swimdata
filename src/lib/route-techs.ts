@@ -24,7 +24,8 @@ export async function fetchRouteTechs(withAgentType = false): Promise<RouteTech[
   // EXECUTE is granted to `authenticated` only, so skip it entirely when the
   // session is missing/expired — otherwise PostgREST calls it as `anon` and
   // Postgres logs a "permission denied for function" error.
-  const { data: sess } = await supabase.auth.getSession();
+  const { data: sess, error: sessError } = await supabase.auth.getSession();
+  if (sessError) console.error("Couldn't read session", sessError);
   if (sess?.session) {
     const rpc = await (supabase as any).rpc("get_assignable_staff");
     if (!rpc.error && Array.isArray(rpc.data)) {
@@ -68,10 +69,11 @@ export async function fetchRouteTechs(withAgentType = false): Promise<RouteTech[
   );
 
   if (extraIds.length > 0) {
-    const { data: extras } = await supabase
+    const { data: extras, error: extrasError } = await supabase
       .from("profiles")
       .select(cols)
       .in("user_id", extraIds);
+    if (extrasError) console.error("Couldn't read profiles", extrasError);
     for (const p of (extras as any[]) || []) {
       if (p?.user_id) map.set(p.user_id, p as RouteTech);
     }

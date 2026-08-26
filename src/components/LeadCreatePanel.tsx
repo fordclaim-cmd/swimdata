@@ -1,5 +1,8 @@
 import { useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
+// `locations` is a compat view writable only via an INSTEAD OF trigger, which the
+// type generator does not model. See writable-views.ts for the proof.
+import { supabaseWritableViews } from "@/integrations/supabase/writable-views";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { logActivity } from "@/lib/activity-log";
@@ -141,7 +144,7 @@ export default function LeadCreatePanel({ onClose, onCreated, allowTypeSelect = 
     }
 
     if (recordType === "client" && form.address.trim() && form.city.trim() && form.state.trim() && form.zip.trim()) {
-      const { error: locError } = await supabase.from("locations").insert({
+      const { error: locError } = await supabaseWritableViews.from("locations").insert({
         customer_id: data.id,
         name: form.address.trim(),
         address: form.address.trim(),

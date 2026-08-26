@@ -39,11 +39,12 @@ export function DocumentCompanyHeader() {
   const { data: company, isLoading: companyLoading } = useQuery({
     queryKey: ["company-settings"],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: companySettingsError } = await supabase
         .from("company_settings")
         .select("company_name, phone, email, website, logo_path")
         .limit(1)
         .maybeSingle();
+      if (companySettingsError) throw companySettingsError;
       return data;
     },
     staleTime: 5 * 60 * 1000,
@@ -52,13 +53,14 @@ export function DocumentCompanyHeader() {
   const { data: styleSettings } = useQuery({
     queryKey: ["document-style-settings"],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: documentSettingsError } = await supabase
         .from("document_settings")
         .select(
           "style_show_company_name, style_show_company_phone, style_show_company_email, style_show_company_website, style_header_layout, style_logo_size",
         )
         .limit(1)
         .maybeSingle();
+      if (documentSettingsError) throw documentSettingsError;
       return data;
     },
     staleTime: 5 * 60 * 1000,

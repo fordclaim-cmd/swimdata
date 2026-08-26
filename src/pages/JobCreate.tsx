@@ -149,11 +149,12 @@ export default function JobCreate() {
   const { data: sourceRequest } = useQuery({
     queryKey: ["source-request-for-job", requestId],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: workOrdersError } = await supabase
         .from("work_orders")
         .select("id, title, description, customer_id, property_id")
         .eq("id", requestId)
         .single();
+      if (workOrdersError) throw workOrdersError;
       return data;
     },
     enabled: !!requestId,

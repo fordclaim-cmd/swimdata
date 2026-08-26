@@ -160,16 +160,46 @@ export const AGENT_TYPE_LABELS: Record<string, string> = {
   manager: "Manager",
 };
 
+/**
+ * The signed-in user's id, or null.
+ *
+ * WHY THIS EXISTS. Four functions below opened with
+ *
+ *     const { data: { user } } = await supabase.auth.getUser();
+ *     if (!user) return [];
+ *
+ * `auth.getUser()` returns `{ data: { user, session }, error }` and on FAILURE
+ * it still returns a well-formed `data` with `user: null` -- so the destructure
+ * never throws and the error was simply dropped. A refresh token that has
+ * expired, or a network blip against /auth/v1/user, produced exactly the same
+ * `user: null` as "nobody is signed in", and every one of those four functions
+ * then returned an EMPTY LIST. On the tech app that renders as "no pools
+ * today", which is the same defect class as an empty query result being
+ * subtracted from: the failure is invisible and the wrong answer is actionable.
+ *
+ * The empty-list contract of the callers is unchanged on purpose -- they are
+ * spread across the field app and changing their return shape is a separate
+ * decision -- but the failure now has a name in the console instead of none.
+ */
+async function currentUserId(): Promise<string | null> {
+  const { data, error } = await supabase.auth.getUser();
+  if (error) {
+    console.error("pool-data: auth.getUser() failed; treating as signed out", error);
+    return null;
+  }
+  return data.user?.id ?? null;
+}
+
 // Fetch today's visits for the logged-in agent
 export async function fetchTodayVisits() {
   const today = toDateOnlyString(new Date());
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return [];
+  const userId = await currentUserId();
+  if (!userId) return [];
 
   const { data, error } = await supabase
     .from("visits")
     .select("*, locations(*, customers(*))")
-    .eq("agent_id", user.id)
+    .eq("agent_id", userId)
     .eq("scheduled_date", today)
     // Route position comes from route_order only; scheduled_time is a suggestion.
     .order("route_order", { ascending: true, nullsFirst: false })
@@ -181,13 +211,13 @@ export async function fetchTodayVisits() {
 
 // Fetch all visits for the logged-in agent on a given date
 export async function fetchVisitsByDate(date: string) {
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return [];
+  const userId = await currentUserId();
+  if (!userId) return [];
 
   const { data, error } = await supabase
     .from("visits")
     .select("*, locations(*, customers(*))")
-    .eq("agent_id", user.id)
+    .eq("agent_id", userId)
     .eq("scheduled_date", date)
     .order("route_order", { ascending: true, nullsFirst: false })
     .order("id", { ascending: true });
@@ -205,15 +235,18 @@ export async function fetchVisitsByDate(date: string) {
 // day_of_week is far from unique (seven values over hundreds of rows), so it
 // cannot be the sort key on its own — the primary key breaks the ties.
 export async function fetchMyLocations() {
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return [];
+  const userId = await currentUserId();
+  if (!userId) return [];
 
   try {
     return await paginateAll<any>((from, to) =>
       supabase
+        // The view, not `properties`: assigned_agent_id filters this and
+        // day_of_week orders it, and both are produced by the view's
+        // route_assignment lateral rather than stored on the property.
         .from("locations")
         .select("*, customers(*)")
-        .eq("assigned_agent_id", user.id)
+        .eq("assigned_agent_id", userId)
         .eq("active", true)
         .order("day_of_week")
         .order("id")
@@ -236,6 +269,9 @@ export async function fetchVisit(visitId: string) {
     raced = await raceTimeout(
       supabase
         .from("visits")
+        // Keeps the view: the visit page reads pool_size off this row, and
+        // gates the equipment editor on assigned_agent_id. Neither exists on
+        // `properties` — they come from the view's laterals.
         .select("*, locations(*, customers(*))")
         .eq("id", visitId)
         .single()
@@ -324,13 +360,13 @@ export async function fetchLocationVisits(propertyId: string) {
 
 // Fetch user profile
 export async function fetchProfile() {
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return null;
+  const userId = await currentUserId();
+  if (!userId) return null;
 
   const { data, error } = await supabase
     .from("profiles")
     .select("*")
-    .eq("user_id", user.id)
+    .eq("user_id", userId)
     .single();
 
   if (error) { console.error(error); return null; }

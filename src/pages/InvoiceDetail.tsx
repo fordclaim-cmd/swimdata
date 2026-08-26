@@ -122,10 +122,11 @@ export default function InvoiceDetail() {
   const { data: companyRemit } = useQuery({
     queryKey: ["company-settings-remit"],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: companySettingsError } = await supabase
         .from("company_settings")
         .select("company_name, street1, street2, city, state, zip")
         .maybeSingle();
+      if (companySettingsError) throw companySettingsError;
       return data;
     },
     enabled: !!docSettings?.invoice_return_stub,

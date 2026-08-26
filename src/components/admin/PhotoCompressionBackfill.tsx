@@ -38,11 +38,12 @@ export default function PhotoCompressionBackfill() {
   useEffect(() => { stopRequestedRef.current = stopRequested; }, [stopRequested]);
 
   async function refreshRemaining() {
-    const { count } = await supabase
+    const { count, error: locationPhotosError } = await supabase
       .from("location_photos")
       .select("id", { count: "exact", head: true })
       .is("compressed_at", null)
       .eq("media_type", "photo");
+    if (locationPhotosError) console.error("Couldn't read location_photos", locationPhotosError);
     setRemaining(count ?? 0);
   }
 

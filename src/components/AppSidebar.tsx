@@ -105,11 +105,12 @@ export default function AppSidebar() {
   const { data: brand } = useQuery({
     queryKey: ["sidebar-brand"],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: companySettingsError } = await supabase
         .from("company_settings")
         .select("company_name, logo_path")
         .limit(1)
         .maybeSingle();
+      if (companySettingsError) throw companySettingsError;
       return data;
     },
     staleTime: 5 * 60 * 1000,

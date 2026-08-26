@@ -210,8 +210,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     );
 
-    supabase.auth.getSession().then(({ data: { session } }) => {
+    supabase.auth.getSession().then(({ data: { session }, error }) => {
       clearTimeout(timeout);
+      // getSession resolves rather than rejects on failure, so the .catch below
+      // never saw this: a failed read arrived as session === null and, absent a
+      // stored session, signed the user out.
+      if (error) {
+        console.error("Couldn't read the stored session", error);
+        setSessionLoading(false);
+        return;
+      }
       if (session) {
         setSession(session);
         setUser(session.user);
