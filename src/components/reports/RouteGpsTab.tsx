@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { format, startOfWeek, endOfWeek, addWeeks } from "date-fns";
 import { Loader2, ChevronLeft, ChevronRight, MapPin, CheckCircle2, AlertTriangle, HelpCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -29,33 +30,60 @@ export default function RouteGpsTab() {
   const { data, isLoading } = useQuery({
     queryKey: ["route-gps-report", startStr, endStr],
     queryFn: async () => {
-      const [visitsRes, profilesRes] = await Promise.all([
-        supabase
-          .from("visits")
-          .select("id, scheduled_date, agent_id, status, started_at, gps_verified, gps_distance_meters, gps_checked_at, locations(name, address)")
-          .gte("scheduled_date", startStr)
-          .lte("scheduled_date", endStr)
-          .order("scheduled_date"),
+      // A week is ~1215 visits here, and one unpaged read returned PostgREST's
+      // first 1000 of them: a compliance report that quietly covered four days
+      // out of seven. Rather than page the joined select, ask two questions.
+      //
+      // Every row in the table below has been checked in (546 of the 1215), so
+      // the pool join only has to travel for those. The denominator — stops
+      // assigned, checked in or not — is one column wide and pages cheaply.
+      const [checkedIn, scheduled, profilesRes] = await Promise.all([
+        paginateAll<any>((from, to) =>
+          supabase
+            .from("visits")
+            .select("id, scheduled_date, agent_id, status, started_at, gps_verified, gps_distance_meters, gps_checked_at, locations(name, address)")
+            .gte("scheduled_date", startStr)
+            .lte("scheduled_date", endStr)
+            .not("started_at", "is", null)
+            .order("scheduled_date")
+            .order("id")
+            .range(from, to),
+        ),
+        paginateAll<{ agent_id: string | null }>((from, to) =>
+          supabase
+            .from("visits")
+            .select("agent_id")
+            .gte("scheduled_date", startStr)
+            .lte("scheduled_date", endStr)
+            .order("id")
+            .range(from, to),
+        ),
         supabase.from("profiles").select("user_id, full_name"),
       ]);
-      if (visitsRes.error) throw visitsRes.error;
       const names = new Map<string, string>();
       for (const p of (profilesRes.data as any[]) || []) names.set(p.user_id, p.full_name);
-      return { visits: (visitsRes.data as any[]) || [], names };
+      const scheduledByTech = new Map<string, number>();
+      for (const v of scheduled) {
+        const key = v.agent_id || "unassigned";
+        scheduledByTech.set(key, (scheduledByTech.get(key) || 0) + 1);
+      }
+      return { checkedIn, scheduledByTech, names };
     },
   });
 
   const byTech = useMemo(() => {
     if (!data) return [];
+    // Techs come from the scheduled set, so someone who checked in nowhere all
+    // week still shows up as 0/n rather than vanishing off the report.
     const groups = new Map<string, any[]>();
-    for (const v of data.visits) {
+    for (const key of data.scheduledByTech.keys()) groups.set(key, []);
+    for (const v of data.checkedIn) {
       const key = v.agent_id || "unassigned";
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key)!.push(v);
     }
     return Array.from(groups.entries())
-      .map(([agentId, visits]) => {
-        const checkedIn = visits.filter((v) => v.started_at);
+      .map(([agentId, checkedIn]) => {
         const verified = checkedIn.filter((v) => v.gps_verified === true);
         const outOfRange = checkedIn.filter((v) => v.gps_verified === false);
         const noGps = checkedIn.filter((v) => v.gps_verified === null || v.gps_verified === undefined);
@@ -65,7 +93,7 @@ export default function RouteGpsTab() {
         return {
           agentId,
           name: data.names.get(agentId) || "Unassigned",
-          total: visits.length,
+          total: data.scheduledByTech.get(agentId) || checkedIn.length,
           checkedIn: checkedIn.length,
           verified: verified.length,
           outOfRange: outOfRange.length,

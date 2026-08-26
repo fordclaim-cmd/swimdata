@@ -70,6 +70,7 @@ export default function Expenses() {
           .from("expenses")
           .select("*")
           .order("created_at", { ascending: false })
+          .order("id") // expenses entered in the same batch share a timestamp; pages need a unique key
           .range(from, to);
         // Techs only see their own expenses
         if (!canManageEverything) {
@@ -90,22 +91,26 @@ export default function Expenses() {
     },
   });
 
+  // jobMap below labels each expense with its job and client, so these two are
+  // lookups that have to be complete — not just pickers. The old .limit(200)
+  // and .limit(2000) both truncated (PostgREST answers with at most 1000 rows
+  // however high the client asks), leaving expenses attached to a job that had
+  // simply not been loaded showing a blank.
   const { data: jobs = [] } = useQuery({
     queryKey: ["jobs-list"],
-    queryFn: async () => {
-      const { data, error } = await supabase.from("jobs").select("id, title, customer_id").is("deleted_at", null).order("created_at", { ascending: false }).limit(200);
-      if (error) throw error;
-      return data;
-    },
+    queryFn: async () =>
+      await paginateAll<any>((from, to) =>
+        supabase.from("jobs").select("id, title, customer_id").is("deleted_at", null).order("created_at", { ascending: false }).order("id").range(from, to)
+      ),
   });
 
   const { data: customers = [] } = useQuery({
     queryKey: ["customers-list"],
-    queryFn: async () => {
-      const { data, error } = await supabase.from("customers").select("id, name").limit(2000);
-      if (error) throw error;
-      return data;
-    },
+    queryFn: async () =>
+      await paginateAll<any>((from, to) =>
+        // Ranging without a sort key returns arbitrary, possibly overlapping pages.
+        supabase.from("customers").select("id, name").order("name").order("id").range(from, to)
+      ),
   });
 
   const jobMap = useMemo(() => {

@@ -601,6 +601,9 @@ export default function CustomerDetail() {
     if (!visitEdit) return;
     if (!visitEdit.agent_id) { toast({ title: "Select a technician", variant: "destructive" }); return; }
     setSavingVisit(true);
+    // Set only on the series path, where the rebuilt visits are upserted and
+    // some of them may be absorbed by a booking this rebuild does not own.
+    let rebuilt: { written: number; intended: number } | null = null;
     try {
       const dayNum = parseInt(visitEdit.day_of_week);
       const endDate = visitEdit.end_date === "none" ? null : visitEdit.end_date;
@@ -656,14 +659,72 @@ export default function CustomerDetail() {
           d.setDate(d.getDate() + interval);
         }
         if (rows.length > 0) {
-          const { error: insErr } = await supabase.from("visits")
-            .upsert(rows, { onConflict: "route_assignment_id,scheduled_date", ignoreDuplicates: true });
-          if (insErr) throw insErr;
+          // The collision has to be found BEFORE the insert. PostgREST cannot
+          // express the ON CONFLICT this needs.
+          //
+          // The old comment here claimed that dropping the onConflict target
+          // makes PostgREST emit an untargeted ON CONFLICT DO NOTHING that
+          // absorbs either unique key. MEASURED against this database, through
+          // the app's own session, it does not: `Prefer:
+          // resolution=ignore-duplicates` with no `on_conflict` parameter
+          // targets the PRIMARY KEY alone, and a row hitting either
+          // visits_assignment_date_uk or visits_one_live_per_property_date
+          // comes back 409 / 23505 with the WHOLE batch unwritten. That threw:
+          // this rebuild had already DELETED the assignment's future visits, so
+          // one leftover date -- a completed or skipped row, which the delete's
+          // status filter spares, or a one-off visit on the same pool -- wiped
+          // the series and put nothing back.
+          //
+          // The delete above cleared this assignment's own scheduled rows, so
+          // what can still be in the way is a live visit on the same pool and
+          // date, or a non-scheduled row still carrying this assignment. Ask
+          // for both, rebuild around them, and report the split.
+          const { data: booked, error: bookedErr } = await supabase
+            .from("visits")
+            .select("scheduled_date, property_id, route_assignment_id, status, job_id")
+            .in("scheduled_date", rows.map((r) => r.scheduled_date))
+            .or(
+              `property_id.eq.${visitEdit.locationId},route_assignment_id.eq.${visitEdit.assignmentId}`,
+            );
+          if (bookedErr) throw bookedErr;
+          // The two indexes are partial on DIFFERENT predicates: the
+          // property/date key applies only to (status <> 'cancelled' AND
+          // job_id IS NULL), the assignment/date key to every row carrying that
+          // assignment, cancelled ones included.
+          const taken = new Set(
+            (booked || [])
+              .filter(
+                (r: any) =>
+                  r.route_assignment_id === visitEdit.assignmentId ||
+                  (r.property_id === visitEdit.locationId &&
+                    r.status !== "cancelled" &&
+                    r.job_id === null),
+              )
+              .map((r: any) => r.scheduled_date as string),
+          );
+          const free = rows.filter((r) => !taken.has(r.scheduled_date));
+
+          let written = 0;
+          if (free.length > 0) {
+            const { data: landed, error: insErr } = await supabase.from("visits").insert(free).select("id");
+            if (insErr) throw insErr;
+            written = landed?.length ?? 0;
+          }
+          rebuilt = { written, intended: rows.length };
         }
         // The route assignment updated above is the source of truth for the
         // technician, day and cadence — there is nothing to mirror back.
       }
-      toast({ title: "Schedule updated" });
+      if (rebuilt && rebuilt.written < rebuilt.intended) {
+        const alreadyBooked = rebuilt.intended - rebuilt.written;
+        toast({
+          title: `Rebuilt ${rebuilt.written} of ${rebuilt.intended} visits`,
+          description: `${alreadyBooked} date${alreadyBooked === 1 ? "" : "s"} already had a visit on this pool and ${alreadyBooked === 1 ? "was" : "were"} left unchanged.`,
+          variant: rebuilt.written === 0 ? "destructive" : undefined,
+        });
+      } else {
+        toast({ title: "Schedule updated" });
+      }
       logActivity({
         action: visitEdit.scope === "single" ? "rescheduled visit" : "updated",
         entityType: "visit",

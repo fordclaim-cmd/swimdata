@@ -33,28 +33,10 @@ import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
 import React from "react";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import { paginateAll } from "@/lib/paginate";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
 
 const EMPTY_JOB_ID_SET: ReadonlySet<string> = new Set<string>();
-
-// Page through PostgREST results so nothing is silently truncated by a cap.
-async function paginateAll<T = any>(
-  build: (from: number, to: number) => any,
-  pageSize = 1000,
-): Promise<T[]> {
-  const all: T[] = [];
-  let from = 0;
-  for (;;) {
-    const to = from + pageSize - 1;
-    const { data, error } = await build(from, to);
-    if (error) throw error;
-    const rows = (data as T[]) || [];
-    all.push(...rows);
-    if (rows.length < pageSize) break;
-    from += pageSize;
-  }
-  return all;
-}
 
 type Job = {
   id: string;
@@ -104,7 +86,11 @@ async function fetchJobs(includeDeleted: boolean): Promise<Job[]> {
     let q = supabase
       .from("jobs")
       .select("*, customers(name), locations(name, address)")
+      // created_at alone cannot decide a page boundary — two jobs created in the
+      // same tick would straddle it. Under 1000 rows today, so this is insurance,
+      // not a repair.
       .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
       .range(from, to);
     if (includeDeleted) q = q.not("deleted_at", "is", null);
     else q = q.is("deleted_at", null);
@@ -188,6 +174,9 @@ export default function Jobs() {
           .from("invoices")
           .select("job_id")
           .not("job_id", "is", null)
+          // One invoice carries a job_id today, so this never pages — but an
+          // unordered paginateAll is only ever one busy month from being wrong.
+          .order("id")
           .range(from, to),
       );
       return new Set(rows.map((r) => r.job_id).filter(Boolean) as string[]);

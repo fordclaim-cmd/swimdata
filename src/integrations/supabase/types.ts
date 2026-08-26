@@ -10,32 +10,7 @@ export type Database = {
   // Allows to automatically instantiate createClient with right options
   // instead of createClient<Database, { PostgrestVersion: 'XX' }>(URL, KEY)
   __InternalSupabase: {
-    PostgrestVersion: "14.15"
-  }
-  graphql_public: {
-    Tables: {
-      [_ in never]: never
-    }
-    Views: {
-      [_ in never]: never
-    }
-    Functions: {
-      graphql: {
-        Args: {
-          extensions?: Json
-          operationName?: string
-          query?: string
-          variables?: Json
-        }
-        Returns: Json
-      }
-    }
-    Enums: {
-      [_ in never]: never
-    }
-    CompositeTypes: {
-      [_ in never]: never
-    }
+    PostgrestVersion: "14.17"
   }
   public: {
     Tables: {
@@ -1256,34 +1231,46 @@ export type Database = {
       }
       custom_field_definitions: {
         Row: {
+          applies_to_types: string[] | null
           company_id: string
+          default_value: string | null
+          description: string | null
           display_name: string
           entity_type: string
           field_type: string
           id: string
           is_active: boolean
+          is_required: boolean
           key: string
           options: string[] | null
           sort_order: number
         }
         Insert: {
+          applies_to_types?: string[] | null
           company_id?: string
+          default_value?: string | null
+          description?: string | null
           display_name: string
           entity_type: string
           field_type?: string
           id?: string
           is_active?: boolean
+          is_required?: boolean
           key: string
           options?: string[] | null
           sort_order?: number
         }
         Update: {
+          applies_to_types?: string[] | null
           company_id?: string
+          default_value?: string | null
+          description?: string | null
           display_name?: string
           entity_type?: string
           field_type?: string
           id?: string
           is_active?: boolean
+          is_required?: boolean
           key?: string
           options?: string[] | null
           sort_order?: number
@@ -7768,7 +7755,7 @@ export type Database = {
         Returns: boolean
       }
       assign_route_day_tech: {
-        Args: { _day: number; _new_agent: string }
+        Args: { _assignment_ids?: string[]; _day: number; _new_agent: string }
         Returns: number
       }
       auth_claims: { Args: never; Returns: Json }
@@ -8055,6 +8042,8 @@ export type Database = {
       visit_frequency:
         | "weekly"
         | "twice_weekly"
+        | "three_times_weekly"
+        | "four_times_weekly"
         | "biweekly"
         | "monthly"
         | "custom"
@@ -8197,9 +8186,6 @@ export type CompositeTypes<
     : never
 
 export const Constants = {
-  graphql_public: {
-    Enums: {},
-  },
   public: {
     Enums: {
       agreement_status: ["active", "paused", "cancelled"],
@@ -8276,6 +8262,8 @@ export const Constants = {
       visit_frequency: [
         "weekly",
         "twice_weekly",
+        "three_times_weekly",
+        "four_times_weekly",
         "biweekly",
         "monthly",
         "custom",

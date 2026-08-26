@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useMemo } from "react";
+import { useState, useRef, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { Search, Users, Waves, X, User as UserIcon, LogOut, Bell, Sparkles } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
@@ -24,6 +24,31 @@ interface QuickResult {
   icon: typeof Users;
 }
 
+/** How many matches the dropdown will show. The footer reports the true total. */
+const SHOWN = 10;
+
+/**
+ * PostgREST's `or=` is a comma-separated list of filters and reads `,` `(` `)`
+ * as grammar, so those characters in a search term change what the query MEANS
+ * rather than being searched for; `%` and `*` are both ilike wildcards there.
+ * Blank those out. Apostrophes and underscores are deliberately kept — they
+ * are safe in an unquoted value (verified against the live tenant) and dropping
+ * them would break O'Brien and first_last@… for no gain.
+ */
+const sanitize = (s: string) => s.replace(/[,()"\\%*]/g, " ").replace(/\s+/g, " ").trim();
+
+/**
+ * A digits-only term should still find "555-0102". The browser used to strip
+ * punctuation from both sides, which it can no longer do now that the matching
+ * happens in Postgres, so put the wildcards between the digits instead:
+ * "5550102" becomes %5%5%5%0%1%0%2%. It matches across any separator the phone
+ * happens to be stored with. It is deliberately loose — seven digits in order
+ * is specific enough for a quick-search that shows its result count.
+ */
+const phonePattern = (digits: string) => `%${digits.split("").join("%")}%`;
+
+type QuickSearch = { results: QuickResult[]; total: number };
+
 export default function DesktopTopBar() {
   const navigate = useNavigate();
   const { user, signOut } = useAuth();
@@ -40,66 +65,109 @@ export default function DesktopTopBar() {
     queryFn: () => fetchProfile(),
   });
 
-  // Fetch clients
-  const { data: customers } = useQuery({
-    queryKey: ["topbar-customers"],
+  // Debounce so a fast typist issues one search, not one per keystroke. This
+  // box is mounted on every page, so its request rate is the whole app's.
+  const [term, setTerm] = useState("");
+  useEffect(() => {
+    const t = setTimeout(() => setTerm(query.trim()), 180);
+    return () => clearTimeout(t);
+  }, [query]);
+
+  /**
+   * Postgres does the matching now. It used to happen in the browser over two
+   * blanket reads — `customers` capped at 1000 of 1503 rows and `locations`
+   * with no limit at all — so a third of the book was unreachable through the
+   * search box on EVERY page, and every page paid for ~2400 rows it mostly
+   * never looked at. Searching server-side removes both problems at once: the
+   * whole table is searchable, and nothing is fetched until someone types.
+   *
+   * The cap that remains is honest. We ask for `SHOWN + 1` rows and an exact
+   * count, and the footer says "showing 10 of 46" rather than implying that
+   * ten is all there is.
+   */
+  const { data: search, isFetching: searching, isError: searchFailed } = useQuery<QuickSearch>({
+    queryKey: ["topbar-search", term],
+    enabled: term.length >= 2,
+    staleTime: 30 * 1000,
     queryFn: async () => {
-      const { data } = await supabase
-        .from("customers")
-        .select("id, name, email, phone, business_name, address, city")
-        .order("name")
-        .limit(5000);
-      return data || [];
-    },
-  });
+      const q = sanitize(term);
+      if (!q) return { results: [], total: 0 };
+      const digits = term.replace(/\D/g, "");
 
-  // Fetch locations
-  const { data: locations } = useQuery({
-    queryKey: ["topbar-locations"],
-    queryFn: async () => {
-      const { data } = await supabase
-        .from("locations")
-        .select("id, address, customers(name)")
-        .eq("active", true)
-        .order("address");
-      return data || [];
-    },
-  });
+      const custFilters = [
+        `name.ilike.%${q}%`,
+        `business_name.ilike.%${q}%`,
+        `email.ilike.%${q}%`,
+        `address.ilike.%${q}%`,
+        `city.ilike.%${q}%`,
+      ];
+      if (digits.length >= 3) custFilters.push(`phone.ilike.${phonePattern(digits)}`);
 
-  const results = useMemo<QuickResult[]>(() => {
-    const q = query.toLowerCase().trim();
-    if (!q) return [];
-    const out: QuickResult[] = [];
+      // A location matches on its own address/name/city OR on its customer's
+      // name. PostgREST cannot OR across an embedded table, so that is two
+      // requests whose rows are merged and de-duplicated by id below.
+      const [cust, byAddr, byCust] = await Promise.all([
+        supabase
+          .from("customers")
+          .select("id, name, email", { count: "exact" })
+          .or(custFilters.join(","))
+          .order("name").order("id").limit(SHOWN + 1),
+        supabase
+          .from("locations")
+          .select("id, address, customers(name)", { count: "exact" })
+          .eq("active", true)
+          .or(`address.ilike.%${q}%,name.ilike.%${q}%,city.ilike.%${q}%`)
+          .order("address").order("id").limit(SHOWN + 1),
+        supabase
+          .from("locations")
+          .select("id, address, customers!inner(name)", { count: "exact" })
+          .eq("active", true)
+          .ilike("customers.name", `%${q}%`)
+          .order("address").order("id").limit(SHOWN + 1),
+      ]);
 
-    const digits = q.replace(/\D/g, "");
-    (customers || []).forEach((c: any) => {
-      const phoneDigits = (c.phone || "").replace(/\D/g, "");
-      if (
-        c.name?.toLowerCase().includes(q) ||
-        c.business_name?.toLowerCase().includes(q) ||
-        c.email?.toLowerCase().includes(q) ||
-        (digits.length >= 3 && phoneDigits.includes(digits)) ||
-        c.address?.toLowerCase().includes(q) ||
-        c.city?.toLowerCase().includes(q)
-      ) {
-        out.push({ id: c.id, type: "client", title: c.name, subtitle: c.email || undefined, icon: Users });
-      }
-    });
+      // A failed page must not read as an empty one. Without this the dropdown
+      // says "No results" when what actually happened is that the query never
+      // ran — the same silent-empty lie the truncation was.
+      const failure = cust.error || byAddr.error || byCust.error;
+      if (failure) throw failure;
 
-    (locations || []).forEach((l: any) => {
-      if (l.address?.toLowerCase().includes(q) || l.customers?.name?.toLowerCase().includes(q)) {
-        out.push({
-          id: l.id,
-          type: "location",
-          title: l.address,
-          subtitle: l.customers?.name || undefined,
-          icon: Waves,
+      const clients: QuickResult[] = ((cust.data as any[]) || []).map((c) => ({
+        id: c.id, type: "client" as const, title: c.name, subtitle: c.email || undefined, icon: Users,
+      }));
+
+      const seen = new Set<string>();
+      const pools: QuickResult[] = [];
+      for (const l of [...(((byAddr.data as any[]) || [])), ...(((byCust.data as any[]) || []))]) {
+        if (seen.has(l.id)) continue;
+        seen.add(l.id);
+        pools.push({
+          id: l.id, type: "location", title: l.address,
+          subtitle: l.customers?.name || undefined, icon: Waves,
         });
       }
-    });
 
-    return out.slice(0, 10);
-  }, [query, customers, locations]);
+      // Give each kind its own share of the ten slots, then let whichever kind
+      // has more matches spend the other's leftovers. Concatenating instead
+      // would let eleven client hits push every pool off the list.
+      const clientSlots = Math.max(SHOWN - Math.min(pools.length, Math.floor(SHOWN / 2)), Math.ceil(SHOWN / 2));
+      const out = [
+        ...clients.slice(0, clientSlots),
+        ...pools.slice(0, SHOWN - Math.min(clients.length, clientSlots)),
+      ];
+
+      // A pool that matches on BOTH its address and its customer's name is
+      // counted by both location queries, so this total can read a little high
+      // — hence the "~" in the footer. Over-stating the haystack is the safe
+      // direction: it never tells a dispatcher that the record they are
+      // hunting for does not exist.
+      const total = (cust.count ?? 0) + (byAddr.count ?? 0) + (byCust.count ?? 0);
+      return { results: out.slice(0, SHOWN), total: Math.max(total, out.length) };
+    },
+  });
+
+  const results = search?.results ?? [];
+  const total = search?.total ?? 0;
 
   // Close on outside click
   useEffect(() => {
@@ -190,13 +258,29 @@ export default function DesktopTopBar() {
                   </button>
                 ))}
               </div>
+            ) : query.trim().length < 2 ? (
+              <div className="px-4 py-6 text-center text-sm text-muted-foreground">
+                Keep typing — two characters minimum
+              </div>
+            ) : searching ? (
+              <div className="px-4 py-6 text-center text-sm text-muted-foreground">Searching…</div>
+            ) : searchFailed ? (
+              <div className="px-4 py-6 text-center text-sm text-destructive">
+                Search failed — this is not "no matches". Try again.
+              </div>
             ) : (
               <div className="px-4 py-6 text-center text-sm text-muted-foreground">
                 No results for "{query}"
               </div>
             )}
             <div className="border-t border-border/50 px-4 py-2 flex items-center justify-between">
-              <span className="text-xs text-muted-foreground">{results.length} result{results.length !== 1 ? "s" : ""}</span>
+              {/* Say how much was NOT shown. The old footer counted the ten rows
+                  in front of the user as if they were the whole answer. */}
+              <span className="text-xs text-muted-foreground">
+                {total > results.length
+                  ? `Showing ${results.length} of ~${total} matches`
+                  : `${results.length} result${results.length !== 1 ? "s" : ""}`}
+              </span>
               <button
                 onClick={handleSubmit as any}
                 className="text-xs font-medium text-primary hover:underline"

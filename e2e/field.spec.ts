@@ -124,6 +124,8 @@ interface Stop {
   started_at: string | null;
   navigated_at: string | null;
   customerName: string | null;
+  /** Street line as MyRoutes prints it in the row — the only per-row handle the board offers. */
+  address: string | null;
 }
 
 /**
@@ -144,8 +146,8 @@ async function techStops(page: Page): Promise<{ techId: string | null; stops: St
   const rows = (await restSelect(
     page,
     `visits?agent_id=eq.${techId}&scheduled_date=eq.${today()}` +
-      `&select=id,status,property_id,started_at,navigated_at,locations(customers(name))` +
-      `&order=route_order.asc`,
+      `&select=id,status,property_id,started_at,navigated_at,locations(address,customers(name))` +
+      `&order=route_order.asc,id.asc`,
   )) as Array<Record<string, any>>;
 
   return {
@@ -157,8 +159,26 @@ async function techStops(page: Page): Promise<{ techId: string | null; stops: St
       started_at: r.started_at,
       navigated_at: r.navigated_at,
       customerName: r.locations?.customers?.name ?? null,
+      address: r.locations?.address ?? null,
     })),
   };
+}
+
+/**
+ * Read one visit's day-start stamp with an ALREADY-captured session.
+ *
+ * `visitRow` reaches the token through `page.evaluate`, which needs a live
+ * page. Tapping Navigate on a phone hands off to the maps app and takes the
+ * page with it, so every read after that tap goes through `page.request` —
+ * which Playwright scopes to the browser context, not the tab.
+ */
+async function navigatedAt(page: Page, s: Session, id: string): Promise<string | null> {
+  const res = await page.request.get(
+    `${s.url}/rest/v1/visits?id=eq.${id}&select=navigated_at`,
+    { headers: { Authorization: `Bearer ${s.token}`, apikey: s.anonKey }, failOnStatusCode: false },
+  );
+  const rows = (await res.json()) as Array<{ navigated_at: string | null }>;
+  return rows[0]?.navigated_at ?? null;
 }
 
 /** Read one visit back, whole, straight from the server. */
@@ -174,6 +194,22 @@ async function visitRow(page: Page, id: string): Promise<Record<string, any> | u
 
 /** Toasts are the app's only "did that land?" signal on this screen. */
 const toasts = (page: Page) => page.getByRole("status");
+
+/**
+ * The "Get directions" control belonging to ONE named stop row.
+ *
+ * A row is the div that owns that button as a direct child, and the street line
+ * it prints is the only per-row handle the board offers. Keyed off the
+ * aria-label rather than the row's classes so a restyle cannot quietly re-point
+ * this at nothing — and never `.first()`, which is how the day-start test used
+ * to tap one record and then assert against another.
+ */
+function directionsButton(page: Page, street: string) {
+  return page
+    .locator('div:has(> button[aria-label="Get directions"])')
+    .filter({ hasText: street })
+    .getByRole("button", { name: /get directions/i });
+}
 
 test.describe("technician route board", () => {
   test("asks only for this technician's own stops today", async ({ signedInAsTech }) => {
@@ -539,12 +575,41 @@ test.describe("starting the day", () => {
     const getSession = watchConnection(signedInAsTech);
     const { stops } = await techStops(signedInAsTech);
     if (!stops.length) test.skip(true, "The technician has no stops scheduled today");
-    const stop = stops[0];
-    if (stop.navigated_at) test.skip(true, "This stop already has a day-start stamp");
 
-    // openNavigation aims window.open at Google Maps. Stub it: the subject is
-    // the stamp, and the run must not chase a maps host (whose referrer is not
-    // on the owner's API key allowlist anyway).
+    // NOT stops[0], and not `.first()`.
+    //
+    // This test used to tap the first "Get directions" on the board and then
+    // poll stops[0]. Those are different rows, for two reasons the board makes
+    // no secret of. MyRoutes renders a MERGED list — visits + jobs + work
+    // orders — so the first row need not be a visit at all; and it renders the
+    // directions button only for `!isDone && stop.address`, so a completed
+    // first stop has no button and `.first()` silently slides down the list.
+    // MEASURED on the volume tenant: this technician's stops[0] (route_order 1)
+    // was `completed`, and the first button on screen belonged to the visit at
+    // route_order 3 — which still carried a navigated_at from an earlier run of
+    // this test, stamped there and then never cleaned up because the finally
+    // block restored stops[0] instead.
+    //
+    // So pick a stop that will certainly render a button, then click THAT row's
+    // button, addressed by the street line the row prints.
+    const streetCount = new Map<string, number>();
+    for (const v of stops) {
+      if (v.address) streetCount.set(v.address, (streetCount.get(v.address) ?? 0) + 1);
+    }
+    const target = stops.find(
+      (v) =>
+        v.status !== "completed" &&
+        !v.navigated_at &&
+        !!v.address &&
+        streetCount.get(v.address) === 1,
+    );
+    if (!target) test.skip(true, "No unstamped, uncompleted stop with a distinct address today");
+    const stop = target!;
+    const street = stop.address!;
+
+    // On a desktop UA openNavigation aims window.open at Google Maps. Stub it:
+    // the subject is the stamp, and the run must not chase a maps host (whose
+    // referrer is not on the owner's API key allowlist anyway).
     await signedInAsTech.addInitScript(() => {
       window.open = () => null;
     });
@@ -552,9 +617,17 @@ test.describe("starting the day", () => {
     await signedInAsTech.goto("/my-routes");
     await settle(signedInAsTech);
 
+    const directions = directionsButton(signedInAsTech, street);
+
+    // If the street line ever stops identifying exactly one row, this test is
+    // back to guessing which record it tapped — which is the whole defect.
+    await expect(directions, `"${street}" does not name exactly one stop row`).toHaveCount(1, {
+      timeout: 20_000,
+    });
+
     const s = await getSession();
     try {
-      await signedInAsTech.getByRole("button", { name: /get directions/i }).first().click();
+      await directions.click();
 
       // visits.navigated_at is where the tech's day start comes from — payroll
       // and day-length reporting read it, falling back to started_at. This write
@@ -562,23 +635,38 @@ test.describe("starting the day", () => {
       // it is deliberately best-effort, so a failure is swallowed and nothing on
       // screen changes. The server is the only witness.
       await expect
-        .poll(async () => (await visitRow(signedInAsTech, stop.id))?.navigated_at ?? null, {
+        .poll(async () => await navigatedAt(signedInAsTech, s, stop.id), {
           timeout: 20_000,
           message: "tapping Navigate never stamped navigated_at",
         })
         .not.toBeNull();
-      const first = (await visitRow(signedInAsTech, stop.id))!.navigated_at;
+      const first = await navigatedAt(signedInAsTech, s, stop.id);
 
       // First tap wins: the update carries `.is('navigated_at', null)`. Without
       // it, a tech who re-opens directions mid-route pushes their recorded start
       // later and loses the front of their day. The in-memory guard is per page
-      // load, so reload to make the second tap reach the server.
-      await signedInAsTech.reload();
-      await settle(signedInAsTech);
-      await signedInAsTech.getByRole("button", { name: /get directions/i }).first().click();
-      await signedInAsTech.waitForTimeout(2_000);
+      // load, so the second tap needs a fresh load to reach the server.
+      //
+      // A fresh PAGE, not reload(). On an Android user agent getNavigationUrl
+      // returns `google.navigation:q=…` and openNavigation assigns it to
+      // window.location — the handset hands off to Google Maps and the tech
+      // leaves the app, which is correct. Chromium has no handler for that
+      // scheme, so the tab detaches and reload() dies with "Not attached to an
+      // active page". Coming back on a new page is what the tech does anyway,
+      // and it keeps the first tap's real hand-off in the test instead of
+      // stubbing the behaviour under test out of the mobile project.
+      const again = await signedInAsTech.context().newPage();
+      await again.addInitScript(() => {
+        window.open = () => null;
+      });
+      await again.goto("/my-routes");
+      await settle(again);
+      const directionsAgain = directionsButton(again, street);
+      await expect(directionsAgain).toHaveCount(1, { timeout: 20_000 });
+      await directionsAgain.click();
+      await again.waitForTimeout(2_000);
       expect(
-        (await visitRow(signedInAsTech, stop.id))?.navigated_at,
+        await navigatedAt(again, s, stop.id),
         "a second tap moved the day start",
       ).toBe(first);
     } finally {

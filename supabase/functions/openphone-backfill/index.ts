@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -7,6 +8,12 @@ const corsHeaders = {
 };
 
 const QUO_BASE = "https://api.openphone.com";
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
 
 function toE164(p: string | null | undefined): string | null {
   if (!p) return null;
@@ -17,45 +24,83 @@ function toE164(p: string | null | undefined): string | null {
   return null;
 }
 
+// OpenPhone reports "incoming"/"outgoing"; the comm_direction enum spells them
+// "inbound"/"outbound". An unmapped label is dropped rather than guessed — a
+// bad enum value fails the entire batch insert, not just its own row.
+const DIRECTION: Record<string, "inbound" | "outbound"> = {
+  incoming: "inbound",
+  inbound: "inbound",
+  outgoing: "outbound",
+  outbound: "outbound",
+};
+
+const firstTo = (to: unknown): string | null =>
+  Array.isArray(to) ? (to[0] ?? null) : (typeof to === "string" && to ? to : null);
+
+const allTo = (to: unknown): string[] =>
+  Array.isArray(to) ? to : (typeof to === "string" && to ? [to] : []);
+
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
   try {
-    const authHeader = req.headers.get("Authorization") || "";
+    // Body is read BEFORE auth so the cron branch can see which tenant it was
+    // asked for. Nothing below acts on it until the caller is authorised.
+    const body = await req.json().catch(() => ({}));
+
     const cronSecret = req.headers.get("x-cron-secret");
-    const supabaseAdmin = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-    );
-
     const expectedCron = Deno.env.get("CRON_SECRET");
-    let allowed = expectedCron && cronSecret === expectedCron;
+    const isCron = Boolean(expectedCron) && cronSecret === expectedCron;
 
-    // Auth: admin user OR valid CRON_SECRET. Never trust client-decoded JWT
-    // claims — any browser session holds an anon token, so an anon-bypass
-    // would let any signed-in user trigger a full backfill (massive write
-    // volume on comm_messages/comm_calls).
-    if (!allowed && authHeader.startsWith("Bearer ")) {
-      const userClient = createClient(
-        Deno.env.get("SUPABASE_URL")!,
-        Deno.env.get("SUPABASE_ANON_KEY")!,
-        { global: { headers: { Authorization: authHeader } } },
-      );
-      const { data: { user } } = await userClient.auth.getUser();
-      if (user) {
-        const { data: roles } = await userClient.from("user_roles").select("role").eq("user_id", user.id);
-        if ((roles || []).some((r: any) => r.role === "admin")) allowed = true;
+    // WHICH TENANT.
+    //
+    // This walks a customer list and writes call/message history against it on
+    // a service-role client, which bypasses RLS entirely. It previously had no
+    // tenant concept at all: it read `customers` unscoped and unpaged — 1000 of
+    // the platform's 1747 rows, spanning every company — and wrote comm rows
+    // with no company_id. One tenant's backfill reached straight into another
+    // tenant's real customer list.
+    //
+    // An admin call is scoped to that admin's own company, resolved from
+    // profiles rather than from the request body. A cron call has no caller, so
+    // it must NAME the company: there is a single global QUO_API_KEY, i.e. one
+    // OpenPhone account, so "sweep every tenant" is not a meaningful default
+    // here — see the deferred note about per-tenant OpenPhone credentials.
+    let companyId: string;
+    let supabaseAdmin: SupabaseClient;
+
+    if (isCron) {
+      const requested = typeof body.company_id === "string" ? body.company_id.trim() : "";
+      if (!requested) {
+        return json({ error: "company_id is required for scheduled backfills" }, 400);
       }
-    }
-    if (!allowed) {
-      return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      supabaseAdmin = createClient(
+        Deno.env.get("SUPABASE_URL")!,
+        Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+      );
+      const { data: company, error: companyErr } = await supabaseAdmin
+        .from("companies")
+        .select("id")
+        .eq("id", requested)
+        .maybeSingle();
+      if (companyErr) {
+        console.error("company lookup failed", companyErr);
+        return json({ error: "Could not resolve company" }, 500);
+      }
+      if (!company) return json({ error: "Unknown company_id" }, 404);
+      companyId = company.id as string;
+    } else {
+      // Same gate as before — admin only — but it now also yields the company
+      // every query below is fenced to.
+      const caller = await requireTenant(req, { roles: ["admin"] });
+      supabaseAdmin = caller.supabase;
+      companyId = caller.companyId;
     }
 
     const quoApiKey = Deno.env.get("QUO_API_KEY");
     if (!quoApiKey) throw new Error("QUO_API_KEY not configured");
     const quoHeaders = { Authorization: quoApiKey, "Content-Type": "application/json" };
 
-    const body = await req.json().catch(() => ({}));
     const days = Math.min(Math.max(Number(body.days) || 2, 1), 1000);
     const offset = Math.max(0, Number(body.offset) || 0);
     const limit = Math.min(Math.max(Number(body.limit) || 60, 1), 200);
@@ -81,14 +126,33 @@ serve(async (req) => {
     // customers table and the customer_contacts table, so secondary
     // contacts (spouse, property manager, etc.) also get their history
     // pulled from OpenPhone.
-    const { data: allPrimary } = await supabaseAdmin
-      .from("customers")
-      .select("id, phone")
-      .not("phone", "is", null);
-    const { data: allContacts } = await supabaseAdmin
-      .from("customer_contacts")
-      .select("customer_id, phone")
-      .not("phone", "is", null);
+    // Fenced to one company, and PAGED. A bare .select() is capped at 1000 rows
+    // by PostgREST, so the old unpaged read returned 1000 of 1747 platform-wide
+    // customers and reported that truncated set as the total — "done" meant
+    // "we hit the cap", and which customers made the cut was row order.
+    const PAGE = 1000;
+    const fetchAllScoped = async (table: string, columns: string) => {
+      const rows: any[] = [];
+      for (let from = 0; ; from += PAGE) {
+        const { data, error } = await supabaseAdmin
+          .from(table)
+          .select(columns)
+          .eq("company_id", companyId)
+          .not("phone", "is", null)
+          .order("id", { ascending: true })
+          .range(from, from + PAGE - 1);
+        // Throw rather than return partial: a swallowed error here reads as
+        // "this tenant has no customers", and the run would report success
+        // having backfilled nothing.
+        if (error) throw new Error(`${table} read failed: ${error.message}`);
+        rows.push(...(data ?? []));
+        if ((data?.length ?? 0) < PAGE) break;
+      }
+      return rows;
+    };
+
+    const allPrimary = await fetchAllScoped("customers", "id, phone");
+    const allContacts = await fetchAllScoped("customer_contacts", "customer_id, phone");
 
     const seen = new Set<string>();
     const allTargets: { customerId: string; e164: string }[] = [];
@@ -133,21 +197,36 @@ serve(async (req) => {
             const items = (await cr.json()).data || [];
             for (const c of items) {
               if (new Date(c.createdAt) < sinceDate) continue;
+              // comm_calls has no phone_number_id / user_id / recording_url /
+              // raw column, and company_id + occurred_at are NOT NULL. Every
+              // insert here 42703'd, and the error was captured only as
+              // `if (!error) count++` — so the run still returned ok:true with
+              // callsUpserted:0. comm_calls is empty on this database because
+              // this has never once written a row.
+              const direction = DIRECTION[String(c.direction ?? "").toLowerCase()];
+              if (!direction) {
+                console.error("skipping call with unmapped direction", c.direction);
+                continue;
+              }
               callRows.push({
+                company_id: companyId,
+                customer_id: t.customerId,
                 openphone_id: c.id,
-                phone_number_id: pnId,
-                direction: c.direction,
-                status: c.status,
+                direction,
+                status: c.status ?? null,
                 duration_sec: c.duration ?? null,
                 participants: c.participants || [],
                 from_number: c.from || null,
-                to_numbers: Array.isArray(c.to) ? c.to : (c.to ? [c.to] : []),
-                user_id: c.userId || null,
+                to_number: firstTo(c.to),
+                to_numbers: allTo(c.to),
                 answered_at: c.answeredAt || null,
                 completed_at: c.completedAt || null,
-                created_at: c.createdAt,
-                recording_url: c.recordingUrl || null,
-                raw: c,
+                // When the call happened. `created_at` is when WE recorded it
+                // and has its own default; conflating the two backdated our
+                // own audit trail.
+                occurred_at: c.createdAt,
+                recording_path: c.recordingUrl || null,
+                customer_phone_normalized: t.e164,
               });
             }
           } else { apiErrors++; }
@@ -158,17 +237,26 @@ serve(async (req) => {
             const items = (await mr.json()).data || [];
             for (const m of items) {
               if (new Date(m.createdAt) < sinceDate) continue;
+              // Same shape of breakage as comm_calls above, plus `channel`,
+              // which is NOT NULL and was never supplied.
+              const direction = DIRECTION[String(m.direction ?? "").toLowerCase()];
+              if (!direction) {
+                console.error("skipping message with unmapped direction", m.direction);
+                continue;
+              }
               msgRows.push({
+                company_id: companyId,
+                customer_id: t.customerId,
                 openphone_id: m.id,
-                phone_number_id: pnId,
-                direction: m.direction,
-                status: m.status,
+                channel: "sms",
+                direction,
+                status: m.status ?? null,
                 body: m.text || m.body || null,
                 from_number: m.from || null,
-                to_numbers: Array.isArray(m.to) ? m.to : (m.to ? [m.to] : []),
-                user_id: m.userId || null,
-                created_at: m.createdAt,
-                raw: m,
+                to_number: firstTo(m.to),
+                to_numbers: allTo(m.to),
+                occurred_at: m.createdAt,
+                customer_phone_normalized: t.e164,
               });
             }
           } else { apiErrors++; }
@@ -179,28 +267,55 @@ serve(async (req) => {
         // Skip rows we already have — these are write-once historical records,
         // no need to re-upsert on every backfill run.
         const ids = callRows.map((r) => r.openphone_id);
-        const { data: existing } = await supabaseAdmin
+        const { data: existing, error: existingErr } = await supabaseAdmin
           .from("comm_calls")
           .select("openphone_id")
+          .eq("company_id", companyId)
           .in("openphone_id", ids);
-        const have = new Set((existing || []).map((r: any) => r.openphone_id));
-        const newRows = callRows.filter((r) => !have.has(r.openphone_id));
-        if (newRows.length > 0) {
-          const { error } = await supabaseAdmin.from("comm_calls").insert(newRows);
-          if (!error) { callsUpserted += newRows.length; hadData = true; }
+        // An empty `existing` means "we have none of these yet" and drives an
+        // insert of everything. If that emptiness is actually a failed query,
+        // we insert duplicates — so this one cannot be discarded.
+        if (existingErr) {
+          console.error("comm_calls dedupe read failed", existingErr);
+          apiErrors++;
+        } else {
+          const have = new Set((existing || []).map((r: any) => r.openphone_id));
+          const newRows = callRows.filter((r) => !have.has(r.openphone_id));
+          if (newRows.length > 0) {
+            const { error } = await supabaseAdmin.from("comm_calls").insert(newRows);
+            if (error) {
+              console.error("comm_calls insert failed", error);
+              apiErrors++;
+            } else {
+              callsUpserted += newRows.length;
+              hadData = true;
+            }
+          }
         }
       }
       if (msgRows.length > 0) {
         const ids = msgRows.map((r) => r.openphone_id);
-        const { data: existing } = await supabaseAdmin
+        const { data: existing, error: existingErr } = await supabaseAdmin
           .from("comm_messages")
           .select("openphone_id")
+          .eq("company_id", companyId)
           .in("openphone_id", ids);
-        const have = new Set((existing || []).map((r: any) => r.openphone_id));
-        const newRows = msgRows.filter((r) => !have.has(r.openphone_id));
-        if (newRows.length > 0) {
-          const { error } = await supabaseAdmin.from("comm_messages").insert(newRows);
-          if (!error) { msgsUpserted += newRows.length; hadData = true; }
+        if (existingErr) {
+          console.error("comm_messages dedupe read failed", existingErr);
+          apiErrors++;
+        } else {
+          const have = new Set((existing || []).map((r: any) => r.openphone_id));
+          const newRows = msgRows.filter((r) => !have.has(r.openphone_id));
+          if (newRows.length > 0) {
+            const { error } = await supabaseAdmin.from("comm_messages").insert(newRows);
+            if (error) {
+              console.error("comm_messages insert failed", error);
+              apiErrors++;
+            } else {
+              msgsUpserted += newRows.length;
+              hadData = true;
+            }
+          }
         }
       }
       if (hadData) customersWithData++;
@@ -216,18 +331,21 @@ serve(async (req) => {
     const nextOffset = currentOffset;
     const done = !timedOut && nextOffset >= totalCustomers;
 
-    return new Response(JSON.stringify({
-      ok: true, days, offset, limit,
+    return json({
+      ok: true, companyId, days, offset, limit,
       autoPage, processed, timedOut,
       batchSize: processed,
       totalCustomers, nextOffset, done,
       phoneNumbers: phoneNumberIds.length,
       customersWithData, callsUpserted, msgsUpserted, apiErrors,
-    }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
-  } catch (e) {
-    console.error("backfill error", e);
-    return new Response(JSON.stringify({ error: e instanceof Error ? e.message : "unknown" }), {
-      status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
+  } catch (e) {
+    if (e instanceof TenantAuthError) {
+      // 401 unusable token, 403 not an admin. Replaces the blanket 403 this
+      // function used to return for both.
+      return json({ error: e.status === 401 ? "Not authenticated" : "Forbidden" }, e.status);
+    }
+    console.error("backfill error", e);
+    return json({ error: e instanceof Error ? e.message : "unknown" }, 500);
   }
 });

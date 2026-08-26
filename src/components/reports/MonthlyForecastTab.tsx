@@ -28,11 +28,17 @@ async function fetchMonthlyLocations() {
   // Monthly status is derived from the active service agreement's rate type, so
   // there are no activation/deactivation stamps to page through — a pool counts
   // as monthly from the day its property record was created.
+  // 1078 rows is two pages, and range paging is offset paging: without a unique
+  // ORDER BY the two pages are independent scans of a planner-chosen order, so a
+  // pool can arrive twice while another never arrives at all. That lands
+  // directly on MRR — the headline number would drift between refreshes with no
+  // data change. Order by the pool id; it is the only unique key in the select.
   return paginateAll<MonthlyLoc>((from, to) =>
     supabase
       .from("locations")
       .select("id, service_cost, monthly_service_client, created_at")
       .eq("monthly_service_client", true)
+      .order("id")
       .range(from, to),
   );
 }

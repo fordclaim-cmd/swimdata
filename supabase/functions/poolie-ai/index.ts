@@ -55,8 +55,11 @@ RELAYING TO MANAGERS VIA SMS
 
 GENERAL RULES
 - Use tools to read data before answering anything factual. Never invent numbers, names, or amounts.
-- You only see what the signed-in user has permission to see (RLS). If a query returns nothing, say so.
-- Currency is USD. Invoice/quote amount fields are in CENTS — divide by 100 before showing dollars.
+- You only see records belonging to the signed-in user's company. If a query returns nothing, say so.
+- If a tool result contains an "error" field, the lookup FAILED. Say plainly that you could not check. Never report a failed lookup as "none", "zero", or "nothing found" — those are answers, and you do not have one.
+- If a tool result names fields in "unavailable", report those specific figures as unavailable and answer with the rest.
+- When a tool gives you both a count (e.g. uninvoiced_count) and a sample list, quote the count. The list is truncated; counting it understates the answer.
+- Currency is USD. Any field whose name ends in _dollars is ALREADY dollars — use it as-is. Raw amount fields (amount_due, amount_paid, amount_total) are in CENTS — divide by 100.
 - Be concise, mobile-friendly markdown. Short sections, bullets, bold totals. Techs read this on their phone.
 - When you reference a customer/invoice/call, include enough detail (name, address, date, $) so the user can find it.
 - Never expose internal IDs (UUIDs) to the user — refer to records by name, address, invoice number, or date.`;
@@ -92,7 +95,7 @@ const TOOLS = [
     type: "function",
     function: {
       name: "get_business_overview",
-      description: "High-level KPIs: customer count, active pool count, this-month revenue, paid vs outstanding, overdue count, open quotes count, open jobs count.",
+      description: "High-level KPIs: active customer count, active pool count, this-month revenue, paid vs outstanding, overdue count, open quotes count, open jobs count. Any KPI that could not be read comes back null and is named in `unavailable` — report those as unavailable, never as zero.",
       parameters: { type: "object", properties: {} },
     },
   },
@@ -141,7 +144,7 @@ const TOOLS = [
     type: "function",
     function: {
       name: "list_uninvoiced_pools",
-      description: "Active monthly-service pools that have NOT been invoiced this calendar month. Surfaces missed billing.",
+      description: "Active monthly-service pools that have NOT been invoiced this calendar month. Surfaces missed billing. Returns `uninvoiced_count` (the real total) plus a sample of up to 25 in `pools` — quote uninvoiced_count, never the length of the sample.",
       parameters: { type: "object", properties: {} },
     },
   },
@@ -238,56 +241,142 @@ function dollars(cents: number | null | undefined): number {
   return Math.round(((cents ?? 0) / 100) * 100) / 100;
 }
 
-async function runTool(name: string, args: any, admin: any, userId: string, companyId: string, adminFull?: any): Promise<unknown> {
+/**
+ * A tool that could not read must SAY it could not read.
+ *
+ * PostgREST reports a bad column, a bad enum value, or an RLS refusal as
+ * `error` with `data: null`. Every tool below used to destructure only `data`,
+ * so a failed query arrived as `[]` — and the model narrates `[]` as "you have
+ * none", confidently and wrongly. Route every failure through here so the
+ * answer is "I couldn't check" rather than a fabricated zero.
+ */
+function toolFailure(what: string, error: unknown): { error: string } {
+  console.error(`poolie-ai: reading ${what} failed`, error);
+  return {
+    error: `Could not read ${what} right now. Tell the user the lookup failed — do NOT report this as "none found" or as a zero.`,
+  };
+}
+
+/** PostgREST's implicit ceiling on an unbounded select. */
+const PAGE_SIZE = 1000;
+/** 6k rows is already far past what fits in the model's context. */
+const MAX_PAGES = 6;
+
+/**
+ * Read every row of a query instead of the first 1000.
+ *
+ * PostgREST silently truncates an unbounded select at 1000 rows, and a
+ * truncated read looks exactly like a complete one. This tenant has 1078
+ * monthly pools, so the 78 past the ceiling were invisible rather than
+ * reported. Page until the server returns a short batch, and tell the caller
+ * when we stopped early so it can say so instead of implying completeness.
+ */
+async function readAll<T>(
+  build: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: unknown }>,
+): Promise<{ rows: T[]; truncated: boolean; error: unknown }> {
+  const rows: T[] = [];
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const from = page * PAGE_SIZE;
+    const { data, error } = await build(from, from + PAGE_SIZE - 1);
+    if (error) return { rows, truncated: false, error };
+    const batch = data || [];
+    rows.push(...batch);
+    if (batch.length < PAGE_SIZE) return { rows, truncated: false, error: null };
+  }
+  return { rows, truncated: true, error: null };
+}
+
+/**
+ * `db` is the caller's own client, so RLS applies — but RLS scopes on the
+ * company_id claim baked into the JWT at sign-in, which is a snapshot that
+ * goes stale (a user moved between tenants keeps the old claim until their
+ * token refreshes). `companyId` comes from public.profiles via requireTenant
+ * and is the authoritative answer, so every query here filters on it directly.
+ * The tenant boundary is then this function's own, not something inherited
+ * from a policy or a dashboard toggle.
+ */
+async function runTool(name: string, args: any, db: any, userId: string, companyId: string, adminFull?: any): Promise<unknown> {
   switch (name) {
     case "search_customers": {
       const q = (args.query || "").trim();
       if (!q) return { results: [] };
       const term = `%${q}%`;
-      const { data } = await admin
+      const { data, error } = await db
         .from("customers")
         .select("id, name, business_name, customer_type, email, phone, address, city, state, status")
+        .eq("company_id", companyId)
         .or(
           `name.ilike.${term},business_name.ilike.${term},address.ilike.${term},city.ilike.${term},phone.ilike.${term},email.ilike.${term}`
         )
         .limit(15);
+      if (error) return toolFailure("the customer list", error);
       return { results: data || [] };
     }
     case "get_customer_details": {
       const id = args.customer_id;
-      const [{ data: customer }, { data: locations }, { data: invoices }, { data: visits }] =
-        await Promise.all([
-          admin
-            .from("customers")
-            .select("id, name, business_name, customer_type, email, phone, address, city, state, zip, status, notes, created_at")
-            .eq("id", id)
-            .maybeSingle(),
-          admin
-            .from("locations")
-            .select("id, name, address, city, pool_size, pool_type, service_cost, visit_frequency, active")
-            .eq("customer_id", id),
-          admin
-            .from("invoices")
-            .select("id, invoice_number, status, amount_due, amount_paid, due_date, paid_at, issued_at")
-            .eq("customer_id", id)
-            .order("issued_at", { ascending: false })
-            .limit(8),
-          admin
-            .from("visits")
-            .select("id, scheduled_date, status, completed_at, location_id")
-            .eq("customer_id", id)
-            .order("scheduled_date", { ascending: false })
-            .limit(8),
-        ]);
+      if (!id) return { error: "customer_id is required" };
+      const [customerRes, locationsRes, invoicesRes] = await Promise.all([
+        db
+          .from("customers")
+          .select("id, name, business_name, customer_type, email, phone, address, city, state, zip, status, notes, created_at")
+          .eq("company_id", companyId)
+          .eq("id", id)
+          .maybeSingle(),
+        db
+          .from("locations")
+          // public.locations.service_cost is DOLLARS already — the view is
+          // round(service_agreements.rate_cents / 100.0, 2). Named for what it
+          // is so nobody downstream divides by 100 a second time.
+          .select("id, name, address, city, pool_size, pool_type, service_cost_dollars:service_cost, visit_frequency, active")
+          .eq("company_id", companyId)
+          .eq("customer_id", id),
+        db
+          .from("invoices")
+          .select("id, invoice_number, status, amount_due, amount_paid, due_date, paid_at, issued_at")
+          .eq("company_id", companyId)
+          .eq("customer_id", id)
+          .order("issued_at", { ascending: false })
+          .limit(8),
+      ]);
+      if (customerRes.error) return toolFailure("this customer", customerRes.error);
+      if (!customerRes.data) return { error: "No customer with that id in this company." };
+      if (locationsRes.error) return toolFailure("this customer's pools", locationsRes.error);
+      if (invoicesRes.error) return toolFailure("this customer's invoices", invoicesRes.error);
+
+      const locations = locationsRes.data || [];
+      // Visits hang off the PROPERTY, never off the customer — there is no
+      // visits.customer_id and no visits.location_id. Reach them through the
+      // property ids we just read (locations.id IS properties.id).
+      let recentVisits: any[] = [];
+      const propertyIds = locations.map((l: any) => l.id);
+      if (propertyIds.length) {
+        const { data: visits, error: visitsError } = await db
+          .from("visits")
+          .select("id, scheduled_date, status, completed_at, property_id")
+          .eq("company_id", companyId)
+          .in("property_id", propertyIds)
+          .order("scheduled_date", { ascending: false })
+          .limit(8);
+        if (visitsError) return toolFailure("this customer's visits", visitsError);
+        const addressById = new Map(locations.map((l: any) => [l.id, l.address]));
+        recentVisits = (visits || []).map((v: any) => ({
+          id: v.id,
+          scheduled_date: v.scheduled_date,
+          status: v.status,
+          completed_at: v.completed_at,
+          address: addressById.get(v.property_id) ?? null,
+        }));
+      }
+
       return {
-        customer,
-        locations: locations || [],
-        recent_invoices: (invoices || []).map((i: any) => ({
+        customer: customerRes.data,
+        locations,
+        recent_invoices: (invoicesRes.data || []).map((i: any) => ({
           ...i,
           amount_due_dollars: dollars(i.amount_due),
           amount_paid_dollars: dollars(i.amount_paid),
         })),
-        recent_visits: visits || [],
+        recent_visits: recentVisits,
       };
     }
     case "get_business_overview": {
@@ -297,40 +386,83 @@ async function runTool(name: string, args: any, admin: any, userId: string, comp
       const monthStartIso = monthStart.toISOString();
       const today = new Date().toISOString().slice(0, 10);
 
-      const [
-        { count: customerCount },
-        { count: activePools },
-        { data: thisMonthInvoices },
-        { count: overdueCount },
-        { count: openQuotesCount },
-        { count: openJobsCount },
-      ] = await Promise.all([
-        admin.from("customers").select("id", { count: "exact", head: true }).eq("status", "client"),
-        admin.from("locations").select("id", { count: "exact", head: true }).eq("active", true),
-        admin
-          .from("invoices")
-          .select("amount_paid, amount_due, status, paid_at")
-          .gte("issued_at", monthStartIso),
-        admin
-          .from("invoices")
-          .select("id", { count: "exact", head: true })
-          .lt("due_date", today)
-          .neq("status", "paid"),
-        admin.from("quotes").select("id", { count: "exact", head: true }).in("status", ["draft", "sent", "viewed"]),
-        admin.from("jobs").select("id", { count: "exact", head: true }).in("status", ["scheduled", "in_progress"]),
-      ]);
+      const [customersRes, poolsRes, monthInvoicesRes, overdueRes, quotesRes, jobsRes] =
+        await Promise.all([
+          // customer_status is an enum of (lead, active, archived). "client" is
+          // not a member, so this filter used to 400 and the discarded error
+          // showed the owner a customer count of zero.
+          db
+            .from("customers")
+            .select("id", { count: "exact", head: true })
+            .eq("company_id", companyId)
+            .eq("status", "active"),
+          db
+            .from("locations")
+            .select("id", { count: "exact", head: true })
+            .eq("company_id", companyId)
+            .eq("active", true),
+          // Summed, not counted — a truncated read would understate revenue,
+          // so page it rather than take PostgREST's first 1000.
+          readAll<any>((from, to) =>
+            db
+              .from("invoices")
+              .select("amount_paid, amount_due, status, paid_at")
+              .eq("company_id", companyId)
+              .gte("issued_at", monthStartIso)
+              .order("id", { ascending: true })
+              .range(from, to)),
+          db
+            .from("invoices")
+            .select("id", { count: "exact", head: true })
+            .eq("company_id", companyId)
+            .lt("due_date", today)
+            .neq("status", "paid"),
+          db
+            .from("quotes")
+            .select("id", { count: "exact", head: true })
+            .eq("company_id", companyId)
+            .in("status", ["draft", "sent", "viewed"]),
+          db
+            .from("jobs")
+            .select("id", { count: "exact", head: true })
+            .eq("company_id", companyId)
+            .in("status", ["scheduled", "in_progress"]),
+        ]);
 
-      const paidCents = (thisMonthInvoices || []).reduce((s: number, i: any) => s + (i.amount_paid || 0), 0);
-      const billedCents = (thisMonthInvoices || []).reduce((s: number, i: any) => s + (i.amount_due || 0), 0);
+      // A KPI that failed to load is null and named in `unavailable`, never 0.
+      // Zero is a number the owner will act on; null is a gap they can see.
+      const unavailable: string[] = [];
+      const counted = (res: any, label: string): number | null => {
+        if (res.error) {
+          console.error(`poolie-ai: overview ${label} failed`, res.error);
+          unavailable.push(label);
+          return null;
+        }
+        return res.count ?? 0;
+      };
+
+      let billedDollars: number | null = null;
+      let collectedDollars: number | null = null;
+      if (monthInvoicesRes.error) {
+        console.error("poolie-ai: overview month-to-date invoices failed", monthInvoicesRes.error);
+        unavailable.push("month_to_date_billed_dollars", "month_to_date_collected_dollars");
+      } else {
+        const rows = monthInvoicesRes.rows;
+        billedDollars = dollars(rows.reduce((s: number, i: any) => s + (i.amount_due || 0), 0));
+        collectedDollars = dollars(rows.reduce((s: number, i: any) => s + (i.amount_paid || 0), 0));
+      }
 
       return {
-        customers_total: customerCount || 0,
-        active_pools: activePools || 0,
-        month_to_date_billed_dollars: dollars(billedCents),
-        month_to_date_collected_dollars: dollars(paidCents),
-        overdue_invoices_count: overdueCount || 0,
-        open_quotes_count: openQuotesCount || 0,
-        open_jobs_count: openJobsCount || 0,
+        active_customers: counted(customersRes, "active_customers"),
+        active_pools: counted(poolsRes, "active_pools"),
+        month_to_date_billed_dollars: billedDollars,
+        month_to_date_collected_dollars: collectedDollars,
+        overdue_invoices_count: counted(overdueRes, "overdue_invoices_count"),
+        open_quotes_count: counted(quotesRes, "open_quotes_count"),
+        open_jobs_count: counted(jobsRes, "open_jobs_count"),
+        ...(unavailable.length
+          ? { unavailable, note: "The fields listed in `unavailable` could not be read. Say so — do not report them as zero." }
+          : {}),
       };
     }
     case "get_revenue_summary": {
@@ -339,32 +471,42 @@ async function runTool(name: string, args: any, admin: any, userId: string, comp
       start.setMonth(start.getMonth() - (months - 1));
       start.setDate(1);
       start.setHours(0, 0, 0, 0);
-      const { data } = await admin
-        .from("invoices")
-        .select("paid_at, amount_paid")
-        .gte("paid_at", start.toISOString())
-        .not("paid_at", "is", null);
+      // Bucketed into a total, so a 1000-row truncation would quietly shrink a
+      // month's revenue rather than error — page it.
+      const { rows, truncated, error } = await readAll<any>((from, to) =>
+        db
+          .from("invoices")
+          .select("paid_at, amount_paid")
+          .eq("company_id", companyId)
+          .gte("paid_at", start.toISOString())
+          .not("paid_at", "is", null)
+          .order("id", { ascending: true })
+          .range(from, to));
+      if (error) return toolFailure("paid invoices", error);
       const buckets: Record<string, { paid_cents: number; invoice_count: number }> = {};
-      (data || []).forEach((i: any) => {
+      rows.forEach((i: any) => {
         const d = new Date(i.paid_at);
         const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
         if (!buckets[key]) buckets[key] = { paid_cents: 0, invoice_count: 0 };
         buckets[key].paid_cents += i.amount_paid || 0;
         buckets[key].invoice_count += 1;
       });
-      return Object.entries(buckets)
+      const months_out = Object.entries(buckets)
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([month, v]) => ({ month, paid_dollars: dollars(v.paid_cents), invoice_count: v.invoice_count }));
+      return truncated ? { months: months_out, truncated: true } : months_out;
     }
     case "list_overdue_invoices": {
       const today = new Date().toISOString().slice(0, 10);
-      const { data } = await admin
+      const { data, error } = await db
         .from("invoices")
         .select("id, invoice_number, customer_id, amount_due, amount_paid, due_date, status, customers(name, business_name)")
+        .eq("company_id", companyId)
         .lt("due_date", today)
         .neq("status", "paid")
         .order("due_date", { ascending: true })
         .limit(25);
+      if (error) return toolFailure("overdue invoices", error);
       return (data || []).map((i: any) => ({
         id: i.id,
         invoice_number: i.invoice_number,
@@ -377,12 +519,14 @@ async function runTool(name: string, args: any, admin: any, userId: string, comp
       }));
     }
     case "list_open_quotes": {
-      const { data } = await admin
+      const { data, error } = await db
         .from("quotes")
         .select("id, subject, status, amount_total, customer_id, created_at, customers(name, business_name)")
+        .eq("company_id", companyId)
         .in("status", ["draft", "sent", "viewed"])
         .order("created_at", { ascending: false })
         .limit(25);
+      if (error) return toolFailure("open quotes", error);
       return (data || []).map((q: any) => ({
         id: q.id,
         subject: q.subject,
@@ -396,19 +540,25 @@ async function runTool(name: string, args: any, admin: any, userId: string, comp
       const days = Math.min(Math.max(args.days || 7, 1), 90);
       const since = new Date();
       since.setDate(since.getDate() - days);
-      let q = admin
+      // The technician column is `agent_id` (visits_agent_id_fkey -> profiles).
+      // There is no visits.assigned_agent_id; that name belongs to jobs and to
+      // the locations view, and naming it here 400'd every call.
+      let q = db
         .from("visits")
-        .select("id, scheduled_date, status, completed_at, assigned_agent_id, locations(address, customers(name, business_name))")
+        .select("id, scheduled_date, status, completed_at, agent_id, profiles(full_name), locations(address, customers(name, business_name))")
+        .eq("company_id", companyId)
         .gte("scheduled_date", since.toISOString().slice(0, 10))
         .order("scheduled_date", { ascending: false })
         .limit(50);
       if (args.status) q = q.eq("status", args.status);
-      const { data } = await q;
+      const { data, error } = await q;
+      if (error) return toolFailure("recent visits", error);
       return (data || []).map((v: any) => ({
         id: v.id,
         scheduled_date: v.scheduled_date,
         status: v.status,
         completed_at: v.completed_at,
+        technician: v.profiles?.full_name || null,
         location: v.locations?.address,
         customer: v.locations?.customers?.business_name || v.locations?.customers?.name,
       }));
@@ -418,55 +568,89 @@ async function runTool(name: string, args: any, admin: any, userId: string, comp
       monthStart.setDate(1);
       monthStart.setHours(0, 0, 0, 0);
       const monthStartIso = monthStart.toISOString();
-      const [{ data: pools }, { data: invoicedLocs }] = await Promise.all([
-        admin
-          .from("locations")
-          .select("id, address, service_cost, customer_id, customers(name, business_name)")
-          .eq("active", true)
-          .eq("monthly_service_client", true),
-        admin
-          .from("invoices")
-          .select("location_id")
-          .gte("issued_at", monthStartIso)
-          .not("location_id", "is", null),
+      const [poolsRes, invoicedRes] = await Promise.all([
+        readAll<any>((from, to) =>
+          db
+            .from("locations")
+            .select("id, address, service_cost, customer_id, customers(name, business_name)")
+            .eq("company_id", companyId)
+            .eq("active", true)
+            .eq("monthly_service_client", true)
+            // Stable key for paging — without an order, pages can repeat or skip.
+            .order("id", { ascending: true })
+            .range(from, to)),
+        readAll<any>((from, to) =>
+          db
+            .from("invoices")
+            // The pool column on invoices is property_id. location_id has not
+            // existed since the schema was normalised; both the select and the
+            // not-null filter named it, so this whole read 400'd.
+            .select("property_id")
+            .eq("company_id", companyId)
+            .gte("issued_at", monthStartIso)
+            .not("property_id", "is", null)
+            .order("property_id", { ascending: true })
+            .range(from, to)),
       ]);
-      const invoicedSet = new Set((invoicedLocs || []).map((i: any) => i.location_id));
-      return (pools || [])
-        .filter((p: any) => !invoicedSet.has(p.id))
-        .map((p: any) => ({
+      if (poolsRes.error) return toolFailure("monthly-service pools", poolsRes.error);
+      // This set is SUBTRACTED from the pool list, so a swallowed failure here
+      // does not read as "no data" — it reads as "nothing was billed all
+      // month", and the answer becomes every pool instead of the few missed.
+      if (invoicedRes.error) return toolFailure("this month's invoices", invoicedRes.error);
+
+      const invoicedSet = new Set(invoicedRes.rows.map((i: any) => i.property_id));
+      const uninvoiced = poolsRes.rows.filter((p: any) => !invoicedSet.has(p.id));
+      // The handler hard-truncates a tool result at 8000 characters. Keep the
+      // sample small enough that the JSON survives whole, and put the counts
+      // FIRST so they survive even if something later grows past the budget.
+      const SAMPLE = 25;
+      return {
+        monthly_pools_checked: poolsRes.rows.length,
+        pools_invoiced_this_month: invoicedSet.size,
+        uninvoiced_count: uninvoiced.length,
+        showing: Math.min(uninvoiced.length, SAMPLE),
+        ...(poolsRes.truncated || invoicedRes.truncated
+          ? { truncated: true, note: "Row limit hit — these counts are a floor, not the whole book." }
+          : {}),
+        pools: uninvoiced.slice(0, SAMPLE).map((p: any) => ({
           location_id: p.id,
           address: p.address,
-          // service_cost is stored in cents — expose as dollars for the AI context.
-          service_cost_dollars: (Number(p.service_cost) || 0) / 100,
+          // public.locations.service_cost is ALREADY dollars: the view computes
+          // round(service_agreements.rate_cents / 100.0, 2). Dividing again
+          // turned a $150 route stop into $1.50.
+          service_cost_dollars: Number(p.service_cost) || 0,
           customer: p.customers?.business_name || p.customers?.name,
-        }))
-        .slice(0, 50);
+        })),
+      };
     }
     case "get_qa_flags": {
       const days = Math.min(Math.max(args.days || 14, 1), 60);
       const since = new Date();
       since.setDate(since.getDate() - days);
-      const { data } = await admin
+      const { data, error } = await db
         .from("visit_qa_results")
         .select("id, visit_id, overall_score, water_clarity, debris_severity, visible_debris, equipment_issues, tech_coaching_notes, created_at")
+        .eq("company_id", companyId)
         .gte("created_at", since.toISOString())
         .order("created_at", { ascending: false })
         .limit(30);
+      if (error) return toolFailure("photo-QA results", error);
       return (data || []).filter((r: any) => (r.overall_score ?? 5) <= 2 || r.visible_debris || (r.equipment_issues || []).length > 0);
     }
     case "list_recent_calls": {
       const days = Math.min(Math.max(args.days || 7, 1), 60);
       const since = new Date();
       since.setDate(since.getDate() - days);
-      let q = admin
+      let q = db
         .from("comm_calls")
         .select("id, direction, status, duration_sec, from_number, to_numbers, created_at, customer_id, transcript, customers(name, business_name)")
+        .eq("company_id", companyId)
         .gte("created_at", since.toISOString())
         .order("created_at", { ascending: false })
         .limit(25);
       if (args.customer_id) q = q.eq("customer_id", args.customer_id);
       const { data, error } = await q;
-      if (error) return { error: "Cannot read calls (you may not have permission)." };
+      if (error) return toolFailure("recent calls", error);
       return (data || []).map((c: any) => ({
         id: c.id,
         direction: c.direction,
@@ -480,12 +664,16 @@ async function runTool(name: string, args: any, admin: any, userId: string, comp
       }));
     }
     case "get_call_transcript": {
-      const { data, error } = await admin
+      const { data, error } = await db
         .from("comm_calls")
         .select("id, direction, status, duration_sec, from_number, to_numbers, created_at, transcript, customer_id, customers(name, business_name, phone)")
+        .eq("company_id", companyId)
         .eq("id", args.call_id)
         .maybeSingle();
-      if (error || !data) return { error: "Call not found or not accessible." };
+      if (error) return toolFailure("that call", error);
+      // Another tenant's call id and a nonexistent one answer identically, so
+      // this cannot be used to probe which ids are live on the platform.
+      if (!data) return { error: "Call not found." };
       // Compact the transcript to just speaker + text
       const t: any = data.transcript;
       const dialogue = Array.isArray(t?.dialogue)
@@ -508,15 +696,16 @@ async function runTool(name: string, args: any, admin: any, userId: string, comp
       const days = Math.min(Math.max(args.days || 7, 1), 60);
       const since = new Date();
       since.setDate(since.getDate() - days);
-      let q = admin
+      let q = db
         .from("comm_messages")
         .select("id, direction, body, from_number, to_numbers, created_at, customer_id, customers(name, business_name)")
+        .eq("company_id", companyId)
         .gte("created_at", since.toISOString())
         .order("created_at", { ascending: false })
         .limit(30);
       if (args.customer_id) q = q.eq("customer_id", args.customer_id);
       const { data, error } = await q;
-      if (error) return { error: "Cannot read messages (you may not have permission)." };
+      if (error) return toolFailure("recent messages", error);
       return (data || []).map((m: any) => ({
         id: m.id,
         direction: m.direction,
@@ -541,9 +730,14 @@ async function runTool(name: string, args: any, admin: any, userId: string, comp
         company_id: companyId,
       };
       if (args.customer_id) insertPayload.customer_id = args.customer_id;
-      if (args.location_id) insertPayload.location_id = args.location_id;
+      // The tool still speaks "location" to the model, because that is the
+      // vocabulary of the CRM's UI — but tasks has no location_id column, only
+      // property_id, and locations.id IS properties.id. Writing location_id
+      // made every ticket that named a pool fail the insert outright, which is
+      // the exact case a tech in the field is reporting.
+      if (args.location_id) insertPayload.property_id = args.location_id;
       if (args.due_date && /^\d{4}-\d{2}-\d{2}$/.test(args.due_date)) insertPayload.due_date = args.due_date;
-      const { data, error } = await admin
+      const { data, error } = await db
         .from("tasks")
         .insert(insertPayload)
         .select("id, subject, priority, status, created_at")
@@ -554,7 +748,7 @@ async function runTool(name: string, args: any, admin: any, userId: string, comp
       }
       // Notify admins/managers via the activity log (Notifications inbox).
       try {
-        await (adminFull || admin).from("activity_log").insert([{
+        await (adminFull || db).from("activity_log").insert([{
           company_id: companyId,
           user_id: userId,
           action: "poolie_ticket_created",
@@ -581,7 +775,7 @@ async function runTool(name: string, args: any, admin: any, userId: string, comp
 
       const quoKey = Deno.env.get("QUO_API_KEY");
       if (!quoKey) return { error: "Quo (OpenPhone) is not configured — SMS could not be sent. A ticket is still the safest fallback." };
-      const svc = adminFull || admin;
+      const svc = adminFull || db;
 
       // `svc` is the SERVICE ROLE client: RLS (including tenant_fence) does not
       // apply to it, so every statement below is filtered by company_id or it
@@ -739,8 +933,14 @@ serve(async (req) => {
       });
     }
 
-    // Use the user's auth context so RLS scopes every tool query to what they can see.
-    // create_ticket also runs as the user (RLS allows authenticated INSERT on tasks).
+    // Tool queries run in the user's auth context, so RLS still applies —
+    // but RLS is not the tenant boundary this function relies on. The
+    // tenant_fence policies compare company_id against the JWT's
+    // app_metadata.company_id, a value stamped when the token was minted; it
+    // lags a user who has been moved between tenants, and it disappears
+    // entirely if the access-token hook is ever switched off in the dashboard.
+    // runTool therefore filters every query on caller.companyId, which
+    // requireTenant read from public.profiles just now.
     const reader = userClient;
     // Service-role client used ONLY by notify_managers_via_sms to look up
     // other users' phones (cross-user reads bypass RLS). RLS is off for it, so

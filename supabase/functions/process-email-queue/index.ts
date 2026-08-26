@@ -119,24 +119,54 @@ Deno.serve(async (req) => {
 
   const supabase = createClient(supabaseUrl, supabaseServiceKey)
 
-  // 1. Check rate-limit cooldown and read queue config
-  const { data: state } = await supabase
+  // 1. Check rate-limit cooldown.
+  //
+  // email_send_state holds exactly five columns (company_id, sent_this_hour,
+  // hour_started_at, retry_after_until, updated_at). This select also named
+  // batch_size / send_delay_ms / auth_email_ttl_minutes /
+  // transactional_email_ttl_minutes, so it 42703'd, and the discarded error
+  // left `state` undefined: the cooldown check below could never fire and
+  // every tunable silently took its DEFAULT_* constant. The tunables are now
+  // read straight from those constants — which is exactly the behaviour that
+  // has been in effect — instead of from columns that do not exist.
+  //
+  // Scope: the queues are platform-wide pgmq queues and there is ONE Resend
+  // account behind them, so a 429 is an account-wide condition even though the
+  // table is keyed per tenant. We therefore treat a cooldown on ANY row as a
+  // cooldown for the whole worker; `.single()` was also a latent 500 waiting
+  // for the second tenant row to appear.
+  const { data: states, error: stateError } = await supabase
     .from('email_send_state')
-    .select('retry_after_until, batch_size, send_delay_ms, auth_email_ttl_minutes, transactional_email_ttl_minutes')
-    .single()
+    .select('company_id, retry_after_until')
 
-  if (state?.retry_after_until && new Date(state.retry_after_until) > new Date()) {
+  if (stateError) {
+    // Without this the worker cannot know it is in a backoff window, and would
+    // send straight back into the provider's rate limit.
+    console.error('Failed to read email_send_state', { error: stateError })
     return new Response(
-      JSON.stringify({ skipped: true, reason: 'rate_limited' }),
+      JSON.stringify({ error: 'Could not read send state' }),
+      { status: 500, headers: { 'Content-Type': 'application/json' } }
+    )
+  }
+
+  const now = new Date()
+  const cooledUntil = (states ?? [])
+    .map((row) => (row.retry_after_until ? new Date(row.retry_after_until as string) : null))
+    .filter((d): d is Date => d !== null && d > now)
+    .sort((a, b) => b.getTime() - a.getTime())[0]
+
+  if (cooledUntil) {
+    return new Response(
+      JSON.stringify({ skipped: true, reason: 'rate_limited', retry_after: cooledUntil.toISOString() }),
       { headers: { 'Content-Type': 'application/json' } }
     )
   }
 
-  const batchSize = state?.batch_size ?? DEFAULT_BATCH_SIZE
-  const sendDelayMs = state?.send_delay_ms ?? DEFAULT_SEND_DELAY_MS
+  const batchSize = DEFAULT_BATCH_SIZE
+  const sendDelayMs = DEFAULT_SEND_DELAY_MS
   const ttlMinutes: Record<string, number> = {
-    auth_emails: state?.auth_email_ttl_minutes ?? DEFAULT_AUTH_TTL_MINUTES,
-    transactional_emails: state?.transactional_email_ttl_minutes ?? DEFAULT_TRANSACTIONAL_TTL_MINUTES,
+    auth_emails: DEFAULT_AUTH_TTL_MINUTES,
+    transactional_emails: DEFAULT_TRANSACTIONAL_TTL_MINUTES,
   }
 
   let totalProcessed = 0
@@ -329,16 +359,39 @@ Deno.serve(async (req) => {
             error_message: errorMsg.slice(0, 1000),
           })
 
+          // Persist the cooldown so the NEXT cron tick skips instead of sending
+          // straight back into the rate limit.
+          //
+          // This used to filter `.eq('id', 1)` — email_send_state has no `id`
+          // column (its PK is company_id), so the update 42703'd, and the
+          // result was not captured at all. Combined with the broken read
+          // above, the backoff was neither written nor honoured.
+          //
+          // The limit belongs to the shared Resend account, so it is stamped on
+          // every row that already exists. Rows are only UPDATED, never
+          // created: a tenant with no send state has never sent mail and does
+          // not need a cooldown row conjured for it.
           const retryAfterSecs = getRetryAfterSeconds(error)
-          await supabase
-            .from('email_send_state')
-            .update({
-              retry_after_until: new Date(
-                Date.now() + retryAfterSecs * 1000
-              ).toISOString(),
-              updated_at: new Date().toISOString(),
-            })
-            .eq('id', 1)
+          const cooldownCompanyIds = (states ?? [])
+            .map((row) => row.company_id as string)
+            .filter(Boolean)
+
+          if (cooldownCompanyIds.length === 0) {
+            console.error('Rate limited, but no email_send_state row exists to record the cooldown on')
+          } else {
+            const { error: cooldownError } = await supabase
+              .from('email_send_state')
+              .update({
+                retry_after_until: new Date(
+                  Date.now() + retryAfterSecs * 1000
+                ).toISOString(),
+                updated_at: new Date().toISOString(),
+              })
+              .in('company_id', cooldownCompanyIds)
+            if (cooldownError) {
+              console.error('Failed to record rate-limit cooldown', { error: cooldownError })
+            }
+          }
 
           // Stop processing — remaining messages stay in queue (VT expires, retried next cycle)
           return new Response(

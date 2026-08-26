@@ -5,7 +5,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { Search as SearchIcon, Users, Inbox, FileText, Wrench, CircleDollarSign, Waves, X } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { supabase } from "@/integrations/supabase/client";
-import { sbData } from "@/lib/sb";
+import { paginateAll } from "@/lib/paginate";
 import { useTechNamesWithStatus } from "@/hooks/useTechNames";
 import { useQuery } from "@tanstack/react-query";
 import { cn } from "@/lib/utils";
@@ -142,6 +142,15 @@ interface SearchResult {
   updatedAt: string;
 }
 
+// A tech's scope filter is an id list, and an id list travels in the query
+// string. The gateway rejects the request outright once that URL gets long
+// enough -- measured against this project: 600 uuids 200 OK, 700 Bad Request.
+// A tech with 762 pools was over the line on both filters below, so the Clients
+// and Work Orders halves of search failed with 400 rather than returning
+// nothing, which is why this never showed up from an owner login. Same value
+// AdminDuplicateCustomers already chunks at.
+const ID_CHUNK = 200;
+
 export default function Search() {
   const [searchParams] = useSearchParams();
   const { user, isAdmin, isManager } = useAuth();
@@ -159,13 +168,20 @@ export default function Search() {
   const [activeSubFilter, setActiveSubFilter] = useState<string | null>(null);
   const navigate = useNavigate();
 
+  // Global search filters in the browser, so every row it is meant to find has
+  // to actually arrive. PostgREST returns at most 1000 rows per request, so all
+  // six datasets below are ranged rather than fetched in one shot. They sort by
+  // id, not updated_at: ranging needs a unique key or pages overlap, and the
+  // results list is re-sorted by updated_at client-side anyway.
   const { data: locations } = useQuery({
     queryKey: ["search-locations", isTech ? user?.id : "all"],
     queryFn: async () => {
-      let q = supabase.from("locations").select("id, name, address, active, customer_id, assigned_agent_id, day_of_week, customers(name), route_assignments(agent_id, day_of_week, active, updated_at), updated_at").order("updated_at", { ascending: false });
-      if (isTech && user) q = q.eq("assigned_agent_id", user.id);
-      const data = await sbData<any[]>(q as any);
-      return data || [];
+      const rows = await paginateAll<any>((from, to) => {
+        let q = supabase.from("locations").select("id, name, address, active, customer_id, assigned_agent_id, day_of_week, customers(name), route_assignments(agent_id, day_of_week, active, updated_at), updated_at").order("id").range(from, to);
+        if (isTech && user) q = q.eq("assigned_agent_id", user.id);
+        return q as any;
+      });
+      return rows || [];
     },
   });
 
@@ -184,27 +200,64 @@ export default function Search() {
     queryKey: ["search-customers", isTech ? assignedCustomerIds : "all"],
     enabled: !isTech || !!assignedCustomerIds,
     queryFn: async () => {
-      if (isTech) {
-        if (!assignedCustomerIds || assignedCustomerIds.length === 0) return [];
-        const data = await sbData<any[]>(supabase.from("customers").select("id, name, email, phone, business_name, status, address, city, updated_at, locations(address)").in("id", assignedCustomerIds).order("updated_at", { ascending: false }));
-        return data || [];
+      if (isTech && (!assignedCustomerIds || assignedCustomerIds.length === 0)) return [];
+      // No locations(address) embed here: the pools query above already loads
+      // every property, so the address fallback is a lookup, not a second join.
+      // Measured on 1503 customers, that embed cost 1543ms vs 610ms without it.
+      const cols = "id, name, email, phone, business_name, status, address, city, updated_at";
+      if (isTech && assignedCustomerIds) {
+        // Filtered on the primary key, so a chunk of ID_CHUNK ids can return at
+        // most ID_CHUNK rows -- no ranging needed, and the chunks are disjoint.
+        const rows: any[] = [];
+        for (let i = 0; i < assignedCustomerIds.length; i += ID_CHUNK) {
+          const { data, error } = await supabase
+            .from("customers")
+            .select(cols)
+            .in("id", assignedCustomerIds.slice(i, i + ID_CHUNK) as string[]);
+          if (error) throw error;
+          rows.push(...(data || []));
+        }
+        return rows;
       }
-      const data = await sbData<any[]>(supabase.from("customers").select("id, name, email, phone, business_name, status, address, city, updated_at, locations(address)").order("updated_at", { ascending: false }).limit(5000));
-      return data || [];
+      const rows = await paginateAll<any>((from, to) =>
+        supabase.from("customers").select(cols).order("id").range(from, to) as any
+      );
+      return rows || [];
     },
   });
+
+  // Fallback street address per customer, for clients with no address of their own.
+  const addressByCustomer = useMemo(() => {
+    const m = new Map<string, string>();
+    (locations || []).forEach((l: any) => {
+      if (l.customer_id && l.address && !m.has(l.customer_id)) m.set(l.customer_id, l.address);
+    });
+    return m;
+  }, [locations]);
 
   const { data: requests } = useQuery({
     queryKey: ["search-requests", isTech ? assignedPropertyIds : "all"],
     enabled: !isTech || !!assignedPropertyIds,
     queryFn: async () => {
-      if (isTech) {
-        if (!assignedPropertyIds || assignedPropertyIds.length === 0) return [];
-        const data = await sbData<any[]>(supabase.from("work_orders").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").in("property_id", assignedPropertyIds).order("updated_at", { ascending: false }));
-        return data || [];
+      if (isTech && (!assignedPropertyIds || assignedPropertyIds.length === 0)) return [];
+      const cols = "id, title, status, requested_date, updated_at, customers(name), locations(address)";
+      if (isTech && assignedPropertyIds) {
+        // Unlike the customers query, one property can own many work orders, so
+        // each chunk still has to page past the 1000-row cap on its own.
+        const rows: any[] = [];
+        for (let i = 0; i < assignedPropertyIds.length; i += ID_CHUNK) {
+          const chunk = assignedPropertyIds.slice(i, i + ID_CHUNK) as string[];
+          const page = await paginateAll<any>((from, to) =>
+            supabase.from("work_orders").select(cols).in("property_id", chunk).order("id").range(from, to) as any
+          );
+          rows.push(...page);
+        }
+        return rows;
       }
-      const data = await sbData<any[]>(supabase.from("work_orders").select("id, title, status, requested_date, updated_at, customers(name), locations(address)").order("updated_at", { ascending: false }));
-      return data || [];
+      const rows = await paginateAll<any>((from, to) =>
+        supabase.from("work_orders").select(cols).order("id").range(from, to) as any
+      );
+      return rows || [];
     },
   });
 
@@ -212,8 +265,9 @@ export default function Search() {
     queryKey: ["search-quotes"],
     enabled: !isTech,
     queryFn: async () => {
-      const data = await sbData<any[]>(supabase.from("quotes").select("id, subject, status, amount_total, updated_at, customers(name), locations(address)").order("updated_at", { ascending: false }));
-      return data || [];
+      return await paginateAll<any>((from, to) =>
+        supabase.from("quotes").select("id, subject, status, amount_total, updated_at, customers(name), locations(address)").order("id").range(from, to)
+      );
     },
   });
 
@@ -221,8 +275,9 @@ export default function Search() {
     queryKey: ["search-jobs"],
     enabled: !isTech,
     queryFn: async () => {
-      const data = await sbData<any[]>(supabase.from("jobs").select("id, title, status, estimated_cost, scheduled_date, updated_at, customers(name), locations(address)").is("deleted_at", null).order("updated_at", { ascending: false }));
-      return data || [];
+      return await paginateAll<any>((from, to) =>
+        supabase.from("jobs").select("id, title, status, estimated_cost, scheduled_date, updated_at, customers(name), locations(address)").is("deleted_at", null).order("id").range(from, to)
+      );
     },
   });
 
@@ -230,8 +285,13 @@ export default function Search() {
     queryKey: ["search-invoices"],
     enabled: !isTech,
     queryFn: async () => {
-      const data = await sbData<any[]>(supabase.from("invoices").select("id, invoice_number, status, amount_due, description, updated_at, customers(name), locations(address)").neq("status", "void").order("updated_at", { ascending: false }));
-      return data || [];
+      // No locations(address) embed: invoices.property_id has no foreign key to
+      // properties, so PostgREST rejects the join with PGRST200 and this whole
+      // query was failing — the invoices category has been coming back empty,
+      // not merely truncated. Measured 1051 invoices reachable once it is gone.
+      return await paginateAll<any>((from, to) =>
+        supabase.from("invoices").select("id, invoice_number, status, amount_due, description, updated_at, customers(name)").neq("status", "void").order("id").range(from, to)
+      );
     },
   });
 
@@ -285,7 +345,7 @@ export default function Search() {
           c.city?.toLowerCase().includes(q)
         ) {
           const custAddr = [c.address, c.city].filter(Boolean).join(", ");
-          const locAddr = c.locations?.[0]?.address || null;
+          const locAddr = addressByCustomer.get(c.id) || null;
           all.push({ id: c.id, type: "clients", title: c.name, subtitle: buildSubtitle(c.updated_at, custAddr || locAddr), status: c.status, updatedAt: c.updated_at });
         }
       });
@@ -348,7 +408,10 @@ export default function Search() {
         if (!q || inv.customers?.name?.toLowerCase().includes(q) || `#${inv.invoice_number}`.includes(q)) {
           const amt = formatAmount(inv.amount_due);
           const title = [inv.customers?.name, `#${inv.invoice_number}`, amt].filter(Boolean).join(" — ");
-          all.push({ id: inv.id, type: "invoices", title, subtitle: buildSubtitle(inv.updated_at, inv.locations?.address || null), status: inv.status, updatedAt: inv.updated_at });
+          // Date only: an invoice's own property address is not joinable (see the
+          // query above), and the client's other properties are not a substitute
+          // on a financial record.
+          all.push({ id: inv.id, type: "invoices", title, subtitle: buildSubtitle(inv.updated_at, null), status: inv.status, updatedAt: inv.updated_at });
         }
       });
     }

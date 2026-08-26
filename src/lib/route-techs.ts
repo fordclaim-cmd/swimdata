@@ -1,4 +1,5 @@
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 
 export type RouteTech = { user_id: string; full_name: string; agent_type?: string | null };
 
@@ -38,12 +39,19 @@ export async function fetchRouteTechs(withAgentType = false): Promise<RouteTech[
   // Mirrors get_assignable_staff: role decides, and `role` lives on `profiles`
   // itself, so this needs no second lookup through the user_roles view (whose
   // RLS only ever exposes the caller's own row anyway).
-  const [techRes, raRes] = await Promise.all([
+  const [techRes, raRows] = await Promise.all([
     supabase.from("profiles").select(cols).in("role", ["tech", "dispatcher", "owner", "office"]),
-    // PostgREST caps rows at 1000 by default; there are already ~500 active
-    // assignments, and silently truncating this list would drop technicians
-    // from every route picker in the app.
-    supabase.from("route_assignments").select("agent_id").eq("active", true).limit(5000),
+    // The point of this read is the DISTINCT set of agent_ids, and a truncated
+    // read still produces a plausible-looking set — just a smaller one. That is
+    // why `.limit(5000)` survived here: it never lifted PostgREST's 1000-row
+    // ceiling (measured: 1000 of 1469 active assignments), but on a tenant
+    // whose techs all happen to hold an assignment inside that first page the
+    // answer comes out right anyway. The failure only shows up on the tenant
+    // where the one tech nobody has scheduled lately sorts past row 1000, and
+    // then it shows up as that tech missing from every route picker. Page it.
+    paginateAll<{ agent_id: string | null }>((from, to) =>
+      supabase.from("route_assignments").select("agent_id").eq("active", true)
+        .order("id").range(from, to)),
   ]);
 
   const map = new Map<string, RouteTech>();
@@ -53,9 +61,8 @@ export async function fetchRouteTechs(withAgentType = false): Promise<RouteTech[
 
   const extraIds = Array.from(
     new Set(
-      [
-        ...((raRes.data as any[]) || []).map((r) => r.agent_id),
-      ]
+      raRows
+        .map((r) => r.agent_id)
         .filter((id): id is string => !!id && !map.has(id))
     )
   );

@@ -52,19 +52,28 @@ export default function RouteHealthTab() {
     queryFn: async () => {
       const today = format(new Date(), "yyyy-MM-dd");
       const [locations, assignments] = await Promise.all([
+        // `name` is not unique — 7 pool names are shared by 128 active pools —
+        // so it cannot carry range paging on its own. Tie-break on the id.
         paginateAll<any>((from, to) =>
           supabase
             .from("locations")
             .select("id, name, address, city, visit_frequency, monthly_service_client, customers(name)")
             .eq("active", true)
             .order("name")
+            .order("id")
             .range(from, to),
         ),
+        // route_assignments keys pools by property_id; `location_id` is the
+        // name this report uses for it, so alias rather than rename downstream.
+        // Ordering by id is what makes the paging safe here — there is no
+        // natural order to this read, and unordered range paging is "rows
+        // 1001-2000 of whatever the planner chose", twice.
         paginateAll<any>((from, to) =>
           supabase
             .from("route_assignments")
-            .select("location_id, agent_id, day_of_week, route_order, visit_frequency, end_date")
+            .select("location_id:property_id, agent_id, day_of_week, route_order, visit_frequency, end_date")
             .eq("active", true)
+            .order("id")
             .range(from, to),
         ),
       ]);

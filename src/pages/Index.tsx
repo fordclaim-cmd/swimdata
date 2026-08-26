@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { useAuth } from "@/hooks/useAuth";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format, addDays, startOfWeek, startOfMonth, endOfMonth, endOfWeek, isSameDay } from "date-fns";
@@ -12,6 +13,7 @@ import MobileHeader from "@/components/MobileHeader";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { usePermissions } from "@/hooks/usePermissions";
+import { toast } from "@/hooks/use-toast";
 import { warmAllRouteData } from "@/lib/route-data-prefetch";
 import { toDateOnlyString } from "@/lib/date-only";
 import { isValidCadenceDate } from "@/lib/visit-cadence";
@@ -60,6 +62,19 @@ function useDebouncedCallback(fn: () => void, delay: number) {
     clearTimeout(timer.current);
     timer.current = setTimeout(fn, delay);
   }, [fn, delay]);
+}
+
+/**
+ * The just-in-time materializer below runs on every dashboard fetch, and a
+ * stop it cannot claim stays unclaimable — so the same shortfall would resurface
+ * on each refocus and each poll. Report a given day's shortfall once per session
+ * and let a change in the number speak again.
+ */
+const jitShortfallSeen = new Set<string>();
+function reportJitShortfall(key: string, t: { title: string; description: string }) {
+  if (jitShortfallSeen.has(key)) return;
+  jitShortfallSeen.add(key);
+  toast({ ...t, variant: "destructive" });
 }
 
 async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, userId: string | undefined) {
@@ -113,12 +128,76 @@ async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, us
       route_order: ra.route_order ?? ((visits?.length || 0) + i),
       status: "scheduled" as const,
     }));
-    // Unique partial indexes on (route_assignment_id, scheduled_date) and
-    // (agent_id, property_id, scheduled_date) guard against duplicates.
-    const { error: insertErr } = await supabase
-      .from("visits")
-      .upsert(newVisits, { onConflict: "route_assignment_id,scheduled_date", ignoreDuplicates: true });
-    if (insertErr) console.warn("[dashboard] JIT visit insert failed", insertErr);
+    // The collision has to be found BEFORE the insert. PostgREST cannot express
+    // the ON CONFLICT this needs.
+    //
+    // The old comment here claimed that dropping the onConflict target makes
+    // PostgREST emit an untargeted ON CONFLICT DO NOTHING that absorbs either
+    // unique key. MEASURED against this database, through the app's own
+    // session, it does not: `Prefer: resolution=ignore-duplicates` with no
+    // `on_conflict` parameter targets the PRIMARY KEY alone, and a row hitting
+    // either visits_assignment_date_uk or visits_one_live_per_property_date
+    // comes back 409 / 23505 with the WHOLE batch unwritten. One pool already
+    // booked under another technician was therefore costing the board EVERY
+    // stop it was about to materialize for the day -- behind a console.warn.
+    //
+    // `existingKeys` cannot see that pool: it is keyed agent_id::property_id,
+    // so a visit on the same property under a different agent does not match.
+    // Read the day's live visits once and filter against the two index
+    // predicates directly. Paginated on `id`, a UNIQUE key -- a tenant-wide day
+    // can exceed the 1000-row cap, and LIMIT/OFFSET without a unique sort is
+    // free to repeat a row on one page and drop it from another.
+    const liveOnDate = await paginateAll<any>((from, to) =>
+      supabase
+        .from("visits")
+        .select("property_id, route_assignment_id, status, job_id")
+        .eq("scheduled_date", dateStr)
+        .order("id", { ascending: true })
+        .range(from, to)
+    ).catch((err) => {
+      console.warn("[dashboard] could not read the day's visits before materializing", err);
+      return null;
+    });
+    // The two indexes are partial on DIFFERENT predicates, so they are filtered
+    // apart rather than with one WHERE clause: the property/date key applies
+    // only to (status <> 'cancelled' AND job_id IS NULL), the assignment/date
+    // key to every row that carries an assignment, cancelled ones included.
+    const bookedProps = new Set(
+      (liveOnDate || [])
+        .filter((v: any) => v.status !== "cancelled" && v.job_id === null)
+        .map((v: any) => v.property_id as string),
+    );
+    const bookedAssignments = new Set(
+      (liveOnDate || []).map((v: any) => v.route_assignment_id as string | null).filter(Boolean),
+    );
+    // A failed read must not be taken as "nothing is booked" -- that is the
+    // batch-killing insert again. Skip materializing this pass instead.
+    const freeVisits = liveOnDate === null
+      ? []
+      : newVisits.filter(
+          (v) => !bookedProps.has(v.property_id) && !bookedAssignments.has(v.route_assignment_id),
+        );
+    const { data: landed, error: insertErr } = freeVisits.length
+      ? await supabase.from("visits").insert(freeVisits).select("id")
+      : { data: [] as { id: string }[], error: null };
+    if (liveOnDate === null) {
+      reportJitShortfall(`${dateStr}:unread`, {
+        title: `Route stops for ${dateStr} could not be checked for conflicts`,
+        description: "Nothing was added this pass, so the board may be short. Refresh to try again.",
+      });
+    } else if (insertErr) {
+      console.warn("[dashboard] JIT visit insert failed", insertErr);
+      reportJitShortfall(`${dateStr}:error`, {
+        title: "Some of today's route stops could not be created",
+        description: insertErr.message,
+      });
+    } else if ((landed?.length ?? 0) < newVisits.length) {
+      const taken = newVisits.length - (landed?.length ?? 0);
+      reportJitShortfall(`${dateStr}:${taken}`, {
+        title: `${taken} route stop${taken === 1 ? "" : "s"} missing from ${dateStr}`,
+        description: `${taken === 1 ? "That pool is" : "Those pools are"} already booked on that date under another route, so the stop was not added. Reassign it on the Route Dashboard.`,
+      });
+    }
     const refetchQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, property_id").eq("scheduled_date", dateStr);
     if (!canViewAllRoutes && userId) refetchQuery.eq("agent_id", userId);
     const { data: refreshed } = await refetchQuery;
@@ -231,7 +310,13 @@ async function fetchWorkflowStats() {
     supabase.from("quotes").select("id", { count: "exact", head: true }).eq("status", "approved"),
     supabase.from("quotes").select("amount_total, status").not("status", "eq", "declined"),
     supabase.from("jobs").select("id, status, estimated_cost").is("deleted_at", null).not("status", "eq", "cancelled"),
-    supabase.from("invoices").select("id, status, amount_due, amount_paid"),
+    // Receivables, awaiting-payment, past-due and draft totals all come out of
+    // this one read. Unpaged it returned 1000 of 1089 invoices and reported
+    // $85,763.98 outstanding against a true $92,791.23 — $7k of money owed
+    // simply absent from the dashboard. Four skinny columns page cheaply.
+    paginateAll<any>((from, to) =>
+      supabase.from("invoices").select("id, status, amount_due, amount_paid").order("id").range(from, to),
+    ).then((data) => ({ data })),
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true),
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true),
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true).is("assigned_agent_id", null),
@@ -392,23 +477,33 @@ export default function Index() {
     setVisitDrilldownLoading(true);
 
     if (period === "unassigned") {
-      const { data } = await supabase.from("locations").select("id, name, address, city, state, customer_id, customers(name)").eq("monthly_service_client", true).eq("active", true).is("assigned_agent_id", null).order("name");
-      setUnassignedPools((data as any[]) || []);
+      // The tile above this list is an exact server-side count, so the list has
+      // to be exact too or the two disagree with no explanation. 132 unassigned
+      // pools today, but the cap is 1000 and nothing here was watching for it.
+      const data = await paginateAll<any>((from, to) =>
+        supabase.from("locations").select("id, name, address, city, state, customer_id, customers(name)").eq("monthly_service_client", true).eq("active", true).is("assigned_agent_id", null).order("name").order("id").range(from, to),
+      );
+      setUnassignedPools(data);
       setVisitDrilldownItems([]);
       setVisitDrilldownLoading(false);
       return;
     }
 
-    let q = supabase.from("visits").select("id, status, visit_type, scheduled_date, scheduled_time, agent_id, locations(name, address, customers(name))").not("status", "eq", "cancelled").order("scheduled_date", { ascending: true });
-    if (!canViewAllRoutes && user) q = q.eq("agent_id", user.id);
-    if (period === "today") q = q.eq("scheduled_date", format(selectedDate, "yyyy-MM-dd"));
-    else {
-      const now = new Date();
-      q = q.gte("scheduled_date", format(startOfWeek(now, { weekStartsOn: 0 }), "yyyy-MM-dd")).lte("scheduled_date", format(endOfWeek(now, { weekStartsOn: 0 }), "yyyy-MM-dd"));
-    }
-
-    const { data } = await q;
-    setVisitDrilldownItems((data as any[]) || []);
+    // "This Week" is 1201 stops in this tenant against a 1000-row cap, so the
+    // drilldown used to list 201 fewer visits than the tile the operator just
+    // clicked — and the two numbers sat side by side. scheduled_date repeats
+    // by the hundred, so the id is what keeps the pages from overlapping.
+    const data = await paginateAll<any>((from, to) => {
+      let q = supabase.from("visits").select("id, status, visit_type, scheduled_date, scheduled_time, agent_id, locations(name, address, customers(name))").not("status", "eq", "cancelled").order("scheduled_date", { ascending: true }).order("id");
+      if (!canViewAllRoutes && user) q = q.eq("agent_id", user.id);
+      if (period === "today") q = q.eq("scheduled_date", format(selectedDate, "yyyy-MM-dd"));
+      else {
+        const now = new Date();
+        q = q.gte("scheduled_date", format(startOfWeek(now, { weekStartsOn: 0 }), "yyyy-MM-dd")).lte("scheduled_date", format(endOfWeek(now, { weekStartsOn: 0 }), "yyyy-MM-dd"));
+      }
+      return q.range(from, to);
+    });
+    setVisitDrilldownItems(data);
     setUnassignedPools([]);
     setVisitDrilldownLoading(false);
   };

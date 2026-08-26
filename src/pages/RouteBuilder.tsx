@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import { useMapKey as __useMapKey } from "@/hooks/useMapKey";
 import { useAuth } from "@/hooks/useAuth";
@@ -94,7 +95,14 @@ const DAYS = [
   { value: "6", label: "Saturday" },
 ];
 
-const DEFAULT_FREQUENCY = "weekly_maintenance";
+// "weekly" — the enum value, not a label.
+//
+// This was "weekly_maintenance", which is not a member of visit_frequency
+// (weekly | twice_weekly | biweekly | monthly | custom). Every attempt to add a
+// stop from this screen therefore came back 22P02 "invalid input value for enum
+// visit_frequency" and nothing was written: adding a stop to a route was
+// completely broken, and the label had simply been mistaken for the value.
+const DEFAULT_FREQUENCY = "weekly";
 
 const fmtDate = (d: string | null | undefined) => {
   if (!d) return null;
@@ -153,7 +161,8 @@ export default function RouteBuilder() {
         const rows = await fetchRouteTechs(false);
         return rows as TechProfile[];
       }
-      const { data } = await supabase.from("profiles").select("user_id, full_name").eq("user_id", user!.id);
+      const { data, error } = await supabase.from("profiles").select("user_id, full_name").eq("user_id", user!.id);
+      if (error) throw error;
       return (data ?? []) as TechProfile[];
     },
     enabled: !!user && !!role,
@@ -161,16 +170,41 @@ export default function RouteBuilder() {
     gcTime: 30 * 60 * 1000,
   });
 
-  const { data: locations = [] } = useQuery<LocationOption[]>({
+  // Every pool the combobox can offer, and the population the "Unassigned"
+  // filter counts. 1420 rows in the volume tenant, so it has to page: unpaged
+  // this returned PostgREST's first 1000 and the filter badge read 272
+  // unassigned against a true 378.
+  //
+  // src/lib/route-data-prefetch.ts warms this exact key, and because this query
+  // is staleTime 0 / refetchOnMount "always", whatever the mount refetch
+  // returns is what the screen ends up showing — a truncated read here silently
+  // overwrote the prefetcher's complete one, so the count on screen depended on
+  // whether the click beat the prefetch. Both halves must run the SAME query;
+  // if you change the select string or the ordering, change it there too.
+  //
+  // .order("name") alone cannot page this table — seven names repeat in the
+  // volume tenant, and a tie straddling a page boundary duplicates one row and
+  // drops another. `id` is the unique tiebreak paginateAll requires.
+  const {
+    data: locations = [],
+    error: locationsError,
+    isFetching: locationsFetching,
+    refetch: refetchLocations,
+  } = useQuery<LocationOption[]>({
     queryKey: ["route-builder", "locations"],
-    queryFn: async () => {
-      const { data } = await supabase
-        .from("locations")
-        .select("id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, monthly_service_client, created_at, customers(name)")
-        .eq("active", true)
-        .order("name");
-      return (data ?? []) as unknown as LocationOption[];
-    },
+    // paginateAll throws on a failed page instead of resolving empty, so a
+    // broken read surfaces as a query error rather than caching as a
+    // successful empty array and rendering an empty builder with no retry.
+    queryFn: () =>
+      paginateAll<any>((from, to) =>
+        supabase
+          .from("locations")
+          .select("id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, monthly_service_client, created_at, customers(name)")
+          .eq("active", true)
+          .order("name")
+          .order("id")
+          .range(from, to),
+      ) as Promise<LocationOption[]>,
     enabled: !!user,
     staleTime: 0,
     refetchOnMount: "always",
@@ -178,16 +212,35 @@ export default function RouteBuilder() {
   });
 
   // Most recent completed visit date per location (used in the customer dropdown).
+  //
+  // This is a per-pool aggregate built from a whole-table scan, so it has to
+  // read the whole table: unpaged, it saw 1000 of 3462 completed visits and
+  // knew a last-service date for 826 of the 1163 pools that have ever been
+  // serviced. Sorting by scheduled_date desc made that look deliberate — the
+  // newest visits, so surely the newest dates — but the truncation is by DATE,
+  // not by pool, so the pools it dropped were the ones serviced longest ago:
+  // exactly the ones a dispatcher opens this dropdown to find.
+  //
+  // Grouping by property_id first means the winner for each pool is the first
+  // row of its own run, so the reducer below still takes one pass. `id` is the
+  // unique tiebreaker paginateAll requires — (property_id, scheduled_date) is
+  // not unique, and a page boundary inside a tie would duplicate one row and
+  // lose another. Two columns over four pages is a cheap read.
   const { data: lastServiceDates = {} } = useQuery<Record<string, string>>({
     queryKey: ["route-builder", "last-service-dates"],
     queryFn: async () => {
-      const { data } = await supabase
-        .from("visits")
-        .select("property_id, scheduled_date")
-        .eq("status", "completed")
-        .order("scheduled_date", { ascending: false });
+      const rows = await paginateAll<{ property_id: string; scheduled_date: string }>((from, to) =>
+        supabase
+          .from("visits")
+          .select("property_id, scheduled_date")
+          .eq("status", "completed")
+          .order("property_id")
+          .order("scheduled_date", { ascending: false })
+          .order("id")
+          .range(from, to),
+      );
       const result: Record<string, string> = {};
-      (data ?? []).forEach((v) => {
+      rows.forEach((v) => {
         if (!result[v.property_id]) result[v.property_id] = v.scheduled_date;
       });
       return result;
@@ -206,32 +259,71 @@ export default function RouteBuilder() {
     enabled: !!selectedLocationId,
     staleTime: 0,
     queryFn: async () => {
-      const { data } = await supabase
+      // This list is what "Currently Assigned" reads, and the Remove buttons
+      // beside it act on. A swallowed error rendered "Not assigned to any route
+      // yet" for a pool that IS on a route — an invitation to double-book it.
+      const { data, error } = await supabase
         .from("route_assignments")
         .select("id, agent_id, day_of_week, visit_frequency")
         .eq("property_id", selectedLocationId)
         .eq("active", true)
         .or(`end_date.is.null,end_date.gte.${format(new Date(), "yyyy-MM-dd")}`)
         .order("day_of_week");
+      if (error) throw error;
       const rows = data ?? [];
       const ids = [...new Set(rows.map((r) => r.agent_id).filter(Boolean))] as string[];
       let names: Record<string, string> = {};
       if (ids.length > 0) {
-        const { data: profs } = await supabase.from("profiles").select("user_id, full_name").in("user_id", ids);
+        const { data: profs, error: profErr } = await supabase.from("profiles").select("user_id, full_name").in("user_id", ids);
+        if (profErr) throw profErr;
         names = Object.fromEntries((profs ?? []).map((p) => [p.user_id, p.full_name as string]));
       }
       return rows.map((r) => ({ ...r, tech_name: names[r.agent_id] || "Unassigned" }));
     },
   });
 
+  /**
+   * The date to stamp on a stop that is coming off the board.
+   *
+   * `assignment_dates_ordered` is CHECK (end_date is null or end_date >=
+   * start_date), and the two dates are kept on different clocks: start_date
+   * defaults to the database's CURRENT_DATE, which is UTC, while this screen's
+   * "today" is the browser's local date. Every evening after 8pm Eastern the
+   * browser is a day behind the database, so a plain `end_date = today` closes
+   * the row before it started and Postgres rejects the whole PATCH with 23514.
+   * Never write a close date earlier than the row's own start.
+   */
+  const closeDateFor = (startDate: string | null | undefined) => {
+    const today = format(new Date(), "yyyy-MM-dd");
+    return startDate && startDate > today ? startDate : today;
+  };
+
+  /** Close one assignment. Returns why it did not close, or null on success. */
+  const closeAssignment = async (assignmentId: string): Promise<string | null> => {
+    const { data: row, error: readErr } = await supabase
+      .from("route_assignments")
+      .select("start_date")
+      .eq("id", assignmentId)
+      .maybeSingle();
+    if (readErr) return readErr.message;
+    const { data, error } = await supabase
+      .from("route_assignments")
+      .update({ active: false, end_date: closeDateFor(row?.start_date) })
+      .eq("id", assignmentId)
+      .select("id");
+    if (error) return error.message;
+    // PostgREST answers a PATCH that matched no row with a cheerful 200 and an
+    // empty body. That is not an error, and it is not a removal either — asking
+    // for the rows back is the only way to tell the two apart.
+    if (!data || data.length === 0) return "That stop is no longer on this route.";
+    return null;
+  };
+
   const removeLocationAssignment = async (assignmentId: string) => {
     const today = format(new Date(), "yyyy-MM-dd");
-    const { error } = await supabase
-      .from("route_assignments")
-      .update({ active: false, end_date: today })
-      .eq("id", assignmentId);
-    if (error) {
-      toast({ title: "Error removing assignment", description: error.message, variant: "destructive" });
+    const failure = await closeAssignment(assignmentId);
+    if (failure) {
+      toast({ title: "Error removing assignment", description: failure, variant: "destructive" });
       return;
     }
     // Drop future scheduled visits tied to this assignment.
@@ -255,19 +347,37 @@ export default function RouteBuilder() {
     queryKey: techRouteKey,
     queryFn: async () => {
       const dayNum = parseInt(selectedDay);
-      let q = supabase
-        .from("route_assignments")
-        .select("id, property_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
-        .eq("day_of_week", dayNum)
-        .eq("active", true)
-        // Assignments closed at a past boundary are still flagged active until
-        // their last visit passes — showing them duplicates every stop.
-        .or(`end_date.is.null,end_date.gte.${format(new Date(), "yyyy-MM-dd")}`);
-      q = selectedTechId === UNASSIGNED_TECH
-        ? q.is("agent_id", null)
-        : q.eq("agent_id", selectedTechId);
-      const { data } = await q.order("route_order");
-      return ((data ?? []) as unknown as RouteAssignmentRow[]).map((row) => ({
+      // One tech-day is 208 stops at the top of the volume tenant, so this
+      // fits in a page today — but the board it feeds is the thing a
+      // dispatcher reorders and reassigns from, and a route silently missing
+      // its tail would be reassigned without it. Page it, and tiebreak on `id`:
+      // nothing constrains route_order to be unique within a tech-day (the
+      // sibling visits table already has a duplicate pair), and offset paging
+      // on a non-unique key repeats rows on one page and loses them on another.
+      // Sequential — one page of results means a speculative second request
+      // would be pure waste on a tech's tablet.
+      const rows = await paginateAll<RouteAssignmentRow>(
+        (from, to) => {
+          let q = supabase
+            .from("route_assignments")
+            .select("id, property_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
+            .eq("day_of_week", dayNum)
+            .eq("active", true)
+            // Assignments closed at a past boundary are still flagged active until
+            // their last visit passes — showing them duplicates every stop.
+            .or(`end_date.is.null,end_date.gte.${format(new Date(), "yyyy-MM-dd")}`);
+          q = selectedTechId === UNASSIGNED_TECH
+            ? q.is("agent_id", null)
+            : q.eq("agent_id", selectedTechId);
+          return q.order("route_order").order("id").range(from, to) as unknown as PromiseLike<{
+            data: RouteAssignmentRow[] | null; error: any;
+          }>;
+        },
+        1000,
+        50000,
+        1,
+      );
+      return rows.map((row) => ({
         ...(row.locations || { name: "Unnamed Pool", address: "", lat: null, lng: null, customers: null } as LocationOption),
         id: row.property_id,
         assignmentId: row.id,
@@ -358,25 +468,49 @@ export default function RouteBuilder() {
   // date, and edits are applied through apply-route-changes so this week is
   // not affected.
   const weekVisitsKey: (string | null)[] = ["route-builder", "week-visits", selectedTechId || null, selectedDay || null, viewDate];
+
+  // One tech's visits for one date. Both the displayed next-week board and the
+  // reassign handlers read this; they used to carry two copies of the select
+  // string and drifted apart once already, so there is exactly one now.
+  // `route_order` is NOT unique within a tech-day — one duplicated pair exists
+  // in the volume tenant right now — so `id` is the unique tiebreak paginateAll
+  // requires. Sequential: the busiest tech-day is 198 visits, one page, and a
+  // speculative second request would be pure waste on a tech's tablet.
+  const fetchWeekVisitRows = (techId: string, date: string) =>
+    paginateAll<any>(
+      (from, to) =>
+        (supabase as any)
+          .from("visits")
+          .select("id, property_id, route_order, route_assignment_id, scheduled_date, visit_type, route_assignments(end_date), locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
+          .eq("agent_id", techId)
+          .eq("scheduled_date", date)
+          .not("status", "eq", "cancelled")
+          .order("route_order")
+          .order("id")
+          .range(from, to),
+      1000,
+      50000,
+      1,
+    );
+
   const { data: weekVisits = [] } = useQuery<LocationOption[]>({
     queryKey: weekVisitsKey,
     queryFn: async () => {
       const dayNum = parseInt(selectedDay);
-      const { data } = await (supabase as any)
-        .from("visits")
-        .select("id, property_id, route_order, route_assignment_id, scheduled_date, visit_type, route_assignments(end_date), locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
-        .eq("agent_id", selectedTechId)
-        .eq("scheduled_date", viewDate)
-        .not("status", "eq", "cancelled")
-        .order("route_order");
-      return ((data ?? []) as any[]).map((row) => ({
+      const data = await fetchWeekVisitRows(selectedTechId, viewDate!);
+      return (data as any[]).map((row) => ({
         ...(row.locations || { name: "Unnamed Pool", address: "", lat: null, lng: null, customers: null } as LocationOption),
         id: row.property_id,
         visitId: row.id,
         assignmentId: row.route_assignment_id,
         assigned_agent_id: selectedTechId,
         day_of_week: dayNum,
-        visit_frequency: row.visit_type || "weekly_maintenance",
+        // The frequency comes from the LOCATION, which resolves it from the
+        // service agreement or the route assignment. This read row.visit_type — a
+        // recurring/one_off/callback value — as if it were a frequency, and fell
+        // back to "weekly_maintenance", which is not a visit_frequency member
+        // either. Both halves fed apply-route-changes and broke next-week edits.
+        visit_frequency: row.locations?.visit_frequency || "weekly",
         end_date: row.route_assignments?.end_date ?? null,
       }));
     },
@@ -425,6 +559,31 @@ export default function RouteBuilder() {
   const stopKey = (l: LocationOption) =>
     l.assignmentId || (l.visitId ? `visit:${l.visitId}` : l.id);
 
+  /**
+   * apply-route-changes refuses to book a visit on a day the pool already has
+   * a live one, and returns every date it skipped in `blocked`. The dispatcher
+   * used to see none of that: the route redrew, the skipped dates simply were
+   * not on it, and the only way to notice was to count stops. A date the
+   * server deliberately declined is information, not noise — say so.
+   */
+  const reportBlocked = (data: any) => {
+    const blocked: { location_id: string; scheduled_date: string; reason: string }[] =
+      Array.isArray(data?.blocked) ? data.blocked : [];
+    if (blocked.length === 0) return;
+    const nameOf = (id: string) =>
+      locations.find((l) => l.id === id)?.name || locations.find((l) => l.id === id)?.address || "a pool";
+    const first = blocked
+      .slice(0, 3)
+      .map((b) => `${nameOf(b.location_id)} on ${b.scheduled_date}`)
+      .join("; ");
+    toast({
+      title: `${blocked.length} visit${blocked.length === 1 ? "" : "s"} not scheduled`,
+      description:
+        `${first}${blocked.length > 3 ? `; and ${blocked.length - 3} more` : ""}` +
+        ` — ${blocked[0].reason}.`,
+    });
+  };
+
   const applyRouteChanges = async (
     techId: string,
     stops: Array<{ location_id: string; route_order: number; agent_id: string; visit_frequency: string; end_date: string | null }>,
@@ -456,6 +615,7 @@ export default function RouteBuilder() {
       },
     });
     if (error) throw error;
+    reportBlocked(data);
     return data;
     });
     // Keep the chain alive even if this call rejects.
@@ -486,22 +646,27 @@ export default function RouteBuilder() {
       },
     });
 
+  // The TARGET tech's existing next-week route, read so a reassignment can be
+  // appended to it. Every caller then hands the result straight to
+  // apply-route-changes, which treats the array as the tech's WHOLE day — so a
+  // read that failed quietly and returned [] did not lose the incoming stop,
+  // it erased everything the target tech already had. It throws now; both
+  // callers already sit inside a try/catch that toasts and rolls back.
   const fetchNextWeekStops = async (techId: string, dayNum: number, date: string) => {
-    const { data } = await (supabase as any)
-      .from("visits")
-      .select("id, property_id, route_order, route_assignment_id, scheduled_date, visit_type, route_assignments(end_date), locations(id, name, address, city, state, zip, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name))")
-      .eq("agent_id", techId)
-      .eq("scheduled_date", date)
-      .not("status", "eq", "cancelled")
-      .order("route_order");
-    return ((data ?? []) as any[]).map((row) => ({
+    const data = await fetchWeekVisitRows(techId, date);
+    return (data as any[]).map((row) => ({
       ...(row.locations || { name: "Unnamed Pool", address: "", lat: null, lng: null, customers: null } as LocationOption),
       id: row.property_id,
       visitId: row.id,
       assignmentId: row.route_assignment_id,
       assigned_agent_id: techId,
       day_of_week: dayNum,
-      visit_frequency: row.visit_type || "weekly_maintenance",
+      // The frequency comes from the LOCATION, which resolves it from the
+      // service agreement or the route assignment. This read row.visit_type — a
+      // recurring/one_off/callback value — as if it were a frequency, and fell
+      // back to "weekly_maintenance", which is not a visit_frequency member
+      // either. Both halves fed apply-route-changes and broke next-week edits.
+      visit_frequency: row.locations?.visit_frequency || "weekly",
       end_date: row.route_assignments?.end_date ?? null,
     }));
   };
@@ -527,32 +692,64 @@ export default function RouteBuilder() {
     const assignmentId = displayStops.find((l) => stopKey(l) === stopKeyValue)?.assignmentId || stopKeyValue;
 
     const removed = displayStops.find((l) => l.assignmentId === assignmentId);
+    // The row leaves the list immediately, but nothing is CLAIMED until the
+    // write answers. The success toast used to fire before the await, so a
+    // rejected close still read as "Removed from route" while the pool stayed
+    // live on the board and could not be cleanly added back.
     patchDisplayStops((prev) => prev.filter((l) => l.assignmentId !== assignmentId));
-    toast({ title: "Removed from route" });
-    const today = format(new Date(), "yyyy-MM-dd");
-    const { error } = await supabase
-      .from("route_assignments")
-      .update({ active: false, end_date: today })
-      .eq("id", assignmentId);
-    if (error) {
-      toast({ title: "Error", description: error.message, variant: "destructive" });
+    const restore = () => {
       if (removed) patchDisplayStops((prev) => [...prev, removed]);
       rollback();
-    } else {
-      // Already-materialized future visits must go too, otherwise the tech app
-      // keeps showing a "removed" stop for weeks.
-      const { error: visitError } = await supabase
-        .from("visits")
-        .delete()
-        .eq("route_assignment_id", assignmentId)
-        .eq("status", "scheduled")
-        .gte("scheduled_date", today);
-      if (visitError) {
-        toast({ title: "Removed from the route, but the tech's scheduled visits remain", description: visitError.message, variant: "destructive" });
-        rollback();
+    };
+
+    if (selectedTechId && selectedTechId !== UNASSIGNED_TECH) {
+      // The same RPC "Remove All" uses, for one stop. It closes the assignment
+      // and deletes its future visits in one transaction and dates the close
+      // with the database's own clock, so neither half can land without the
+      // other and the date constraint cannot reject it.
+      const { data, error } = await supabase.rpc("clear_route_stops", {
+        _agent: selectedTechId,
+        _day: Number(selectedDay),
+        _ids: [assignmentId],
+      });
+      if (error) {
+        toast({ title: "Error", description: error.message, variant: "destructive" });
+        restore();
+        return;
       }
+      if (Number(data ?? 0) === 0) {
+        toast({ title: "Nothing to remove", description: "That stop is no longer on this route.", variant: "destructive" });
+        restore();
+        return;
+      }
+      toast({ title: "Removed from route" });
       logRoute("removed stop from route", removed?.name || "Stop", { location_id: removed?.id }, assignmentId);
+      return;
     }
+
+    // The unassigned pile has no technician for clear_route_stops to match on,
+    // so it still takes two requests.
+    const failure = await closeAssignment(assignmentId);
+    if (failure) {
+      toast({ title: "Error", description: failure, variant: "destructive" });
+      restore();
+      return;
+    }
+    // Already-materialized future visits must go too, otherwise the tech app
+    // keeps showing a "removed" stop for weeks.
+    const { error: visitError } = await supabase
+      .from("visits")
+      .delete()
+      .eq("route_assignment_id", assignmentId)
+      .eq("status", "scheduled")
+      .gte("scheduled_date", format(new Date(), "yyyy-MM-dd"));
+    if (visitError) {
+      toast({ title: "Removed from the route, but the tech's scheduled visits remain", description: visitError.message, variant: "destructive" });
+      rollback();
+    } else {
+      toast({ title: "Removed from route" });
+    }
+    logRoute("removed stop from route", removed?.name || "Stop", { location_id: removed?.id }, assignmentId);
   };
 
   const handleReassign = async (stopKeyValue: string, newTechId: string) => {
@@ -788,12 +985,24 @@ export default function RouteBuilder() {
     // number — re-ranking them would rewrite history on the route sheet.
     let lockedIds = new Set<string>();
     if (viewDate && selectedTechId) {
-      const { data: doneVisits } = await supabase
+      // This read is the ONLY thing holding finished stops in place. Swallowing
+      // its error produced an empty lock set, which reads as "nothing is done
+      // yet" and lets the optimizer renumber stops the tech already serviced.
+      // Refuse to optimize rather than optimize on an unknown.
+      const { data: doneVisits, error: doneErr } = await supabase
         .from("visits")
         .select("property_id, status")
         .eq("agent_id", selectedTechId)
         .eq("scheduled_date", viewDate)
         .in("status", ["completed", "in_progress", "skipped"]);
+      if (doneErr) {
+        toast({
+          title: "Couldn't optimize",
+          description: `Couldn't check which stops are already done: ${doneErr.message}`,
+          variant: "destructive",
+        });
+        return;
+      }
       lockedIds = new Set((doneVisits || []).map((v) => v.property_id).filter(Boolean));
     }
     const locked = displayStops.filter((l) => lockedIds.has(l.id) && l.assignmentId);
@@ -984,7 +1193,14 @@ export default function RouteBuilder() {
           property_id: selectedLocationId,
           agent_id: selectedTechId,
           scheduled_date: format(d, "yyyy-MM-dd"),
-          visit_type: frequency as any,
+          // "recurring" — visit_type is (recurring | one_off | callback); it
+          // says WHAT KIND of visit this is, not how often. The frequency was
+          // written here, so every backfill came back 22P02 "invalid input
+          // value for enum visit_type" and the stop was created with NO visits.
+          // `as any` is what let a frequency masquerade as a type. A route stop
+          // is by definition recurring; the cadence lives on
+          // route_assignments.visit_frequency and drives intervalDays above.
+          visit_type: "recurring",
           route_order: routeOrder,
           route_assignment_id: routeAssignmentId,
         });
@@ -993,7 +1209,24 @@ export default function RouteBuilder() {
       const batches: typeof inserts[] = [];
       for (let i = 0; i < inserts.length; i += 50) batches.push(inserts.slice(i, i + 50));
       const results = await Promise.allSettled(
-        batches.map((b) => supabase.from("visits").upsert(b as any, { onConflict: "route_assignment_id,scheduled_date", ignoreDuplicates: true })),
+        batches.map((b) => supabase.from("visits").upsert(b as any, {
+        // No onConflict target, deliberately.
+        //
+        // This named "route_assignment_id,scheduled_date", which matches no
+        // index: the real one is visits_assignment_date_uk on
+        // (company_id, route_assignment_id, scheduled_date) WHERE
+        // route_assignment_id IS NOT NULL -- three columns and PARTIAL. Postgres
+        // cannot infer a partial index from a bare column list, so every one of
+        // these inserts came back 42P10 "there is no unique or exclusion
+        // constraint matching the ON CONFLICT specification" and wrote nothing.
+        //
+        // Dropping the target makes PostgREST emit an untargeted
+        // ON CONFLICT DO NOTHING, which is what is actually wanted here: there
+        // are now TWO keys a route visit can collide on -- that one, and
+        // visits_one_live_per_property_date (company_id, property_id,
+        // scheduled_date) -- and an untargeted clause absorbs either.
+        ignoreDuplicates: true,
+      })),
       );
       const failed = results.some((r) => r.status === "rejected" || (r.status === "fulfilled" && r.value.error));
       if (failed) {
@@ -1376,6 +1609,27 @@ export default function RouteBuilder() {
                   {locationFilterCounts[locFilter]}
                 </span>
               </div>
+
+              {/* A failed read used to be indistinguishable from a tenant with
+                  no pools: an empty combobox, a zero badge, no way back. Say so
+                  and offer the retry. */}
+              {locationsError && (
+                <div className="mb-1.5 flex items-start justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2">
+                  <p className="text-xs text-destructive">
+                    Couldn't load the location list. The count and the dropdown below are incomplete.
+                    {" "}{(locationsError as any)?.message || String(locationsError)}
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-6 shrink-0 px-2 text-[10px]"
+                    disabled={locationsFetching}
+                    onClick={() => refetchLocations()}
+                  >
+                    {locationsFetching ? <Loader2 className="h-3 w-3 animate-spin" /> : "Retry"}
+                  </Button>
+                </div>
+              )}
 
               <Popover open={locDropdownOpen} onOpenChange={setLocDropdownOpen}>
                 <PopoverTrigger asChild>

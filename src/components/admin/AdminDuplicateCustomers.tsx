@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -57,37 +58,28 @@ export default function AdminDuplicateCustomers() {
   const load = async () => {
     setLoading(true);
     try {
-      const { data: customers, error } = await supabase
-        .from("customers")
-        .select("id, name, email, phone, created_at");
-      if (error) throw error;
+      // A duplicate finder can only see duplicates among the rows it fetched.
+      // One unpaged select returns PostgREST's 1000-row cap and says nothing,
+      // which left 503 of this tenant's 1503 customers outside the comparison
+      // and any pair straddling that edge invisible. Page the whole table.
+      const customers = await paginateAll<any>((from, to) =>
+        supabase
+          .from("customers")
+          .select("id, name, email, phone, created_at")
+          .order("id")
+          .range(from, to),
+      );
 
-      const ids = (customers ?? []).map((c) => c.id);
-      // Fetch counts in parallel — only for tables that exist on this customer set
-      const countFor = async (table: "properties" | "invoices" | "jobs" | "quotes") => {
-        if (ids.length === 0) return new Map<string, number>();
-        const { data } = await supabase.from(table).select("customer_id").in("customer_id", ids);
-        const m = new Map<string, number>();
-        (data ?? []).forEach((r: any) => m.set(r.customer_id, (m.get(r.customer_id) ?? 0) + 1));
-        return m;
-      };
-      const [locs, invs, jbs, qts] = await Promise.all([
-        countFor("properties"),
-        countFor("invoices"),
-        countFor("jobs"),
-        countFor("quotes"),
-      ]);
-
-      const enriched: Row[] = (customers ?? []).map((c: any) => ({
+      const enriched: Row[] = customers.map((c: any) => ({
         id: c.id,
         name: c.name,
         email: c.email,
         phone: c.phone,
         created_at: c.created_at,
-        locations: locs.get(c.id) ?? 0,
-        invoices: invs.get(c.id) ?? 0,
-        jobs: jbs.get(c.id) ?? 0,
-        quotes: qts.get(c.id) ?? 0,
+        locations: 0,
+        invoices: 0,
+        jobs: 0,
+        quotes: 0,
       }));
 
       // Build duplicate groups
@@ -111,6 +103,44 @@ export default function AdminDuplicateCustomers() {
       const out: Group[] = [];
       for (const [k, rows] of byPhone) if (rows.length > 1) out.push({ type: "phone", key: k, rows });
       for (const [k, rows] of byEmail) if (rows.length > 1) out.push({ type: "email", key: k, rows });
+
+      // Count activity only for customers that landed in a duplicate group.
+      // Counting the whole table meant an in.() filter holding every customer
+      // id — ~37KB of URL for 1000 uuids — which the gateway rejects outright
+      // (measured: 200 at 600 ids, 400 at 700). Every count came back 0, so
+      // the "most activity first" sort below was sorting zeroes, and the pool
+      // / invoice / job / quote columns the operator merges on read blank.
+      // Duplicates are a small slice of the table, so this is also cheaper.
+      const dupRows = new Map<string, Row>();
+      for (const g of out) for (const r of g.rows) dupRows.set(r.id, r);
+      const dupIds = [...dupRows.keys()];
+      if (dupIds.length) {
+        const CHUNK = 200; // well under the measured URL ceiling
+        const countFor = async (table: "properties" | "invoices" | "jobs" | "quotes") => {
+          const m = new Map<string, number>();
+          for (let i = 0; i < dupIds.length; i += CHUNK) {
+            const chunk = dupIds.slice(i, i + CHUNK);
+            const rows = await paginateAll<{ customer_id: string }>((from, to) =>
+              supabase.from(table).select("customer_id").in("customer_id", chunk).order("id").range(from, to),
+            );
+            rows.forEach((r) => m.set(r.customer_id, (m.get(r.customer_id) ?? 0) + 1));
+          }
+          return m;
+        };
+        const [locs, invs, jbs, qts] = await Promise.all([
+          countFor("properties"),
+          countFor("invoices"),
+          countFor("jobs"),
+          countFor("quotes"),
+        ]);
+        for (const [id, r] of dupRows) {
+          r.locations = locs.get(id) ?? 0;
+          r.invoices = invs.get(id) ?? 0;
+          r.jobs = jbs.get(id) ?? 0;
+          r.quotes = qts.get(id) ?? 0;
+        }
+      }
+
       // Sort: groups with most-activity rows first
       out.sort((a, b) => {
         const score = (g: Group) =>

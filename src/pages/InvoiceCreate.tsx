@@ -2,6 +2,7 @@ import { useState, useMemo, useEffect, useRef } from "react";
 import { logActivity } from "@/lib/activity-log";
 import { productPrice } from "@/hooks/use-products-services";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { extractEdgeFunctionError } from "@/lib/edge-errors";
 import { useAuth } from "@/hooks/useAuth";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -69,6 +70,9 @@ export default function InvoiceCreate() {
   const [selectedLocationIds, setSelectedLocationIds] = useState<string[]>(
     preselectedLocationId ? [preselectedLocationId] : [],
   );
+  // True once an existing invoice's property links have actually been read.
+  // Guards the delete/re-insert sync on save — see the loader for why.
+  const [linksLoaded, setLinksLoaded] = useState(false);
   const selectedLocationId = selectedLocationIds[0] || "";
   const setSelectedLocationId = (id: string) => setSelectedLocationIds(id ? [id] : []);
   const toggleLocationId = (id: string) =>
@@ -288,14 +292,31 @@ export default function InvoiceCreate() {
       });
       if (items.length > 0) setLineItems(items);
       setEditPrepopulated(true);
-      // Load additional linked properties from junction table
+      // Load additional linked properties from junction table.
+      //
+      // The column is property_id: invoice_locations is a compat view over
+      // invoice_properties and exposes the normalized name. Selecting
+      // `location_id` returned 42703 and — because the error was discarded —
+      // left this array empty instead of raising. That was not a display bug.
+      // The save path below deletes every link for the invoice and re-inserts
+      // only when this array is non-empty, so opening an invoice and saving it
+      // silently destroyed its extra property links.
+      //
+      // linksLoaded gates that delete/re-insert: if this read fails we must
+      // leave the junction rows alone, because an empty array here is
+      // indistinguishable from "this invoice genuinely has no extra links".
       (async () => {
-        const { data: links } = await supabase
+        const { data: links, error } = await supabase
           .from("invoice_locations")
-          .select("location_id")
+          .select("property_id")
           .eq("invoice_id", editData.id);
+        if (error) {
+          console.error("Failed to load linked properties", error);
+          return;
+        }
+        setLinksLoaded(true);
         if (links && links.length > 0) {
-          setSelectedLocationIds(links.map((l: any) => l.location_id));
+          setSelectedLocationIds(links.map((l: any) => l.property_id));
         }
       })();
     }
@@ -356,12 +377,24 @@ export default function InvoiceCreate() {
   const { data: customers = [] } = useQuery({
     queryKey: ["all-customers-for-invoices"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("customers").select("id, name, email, phone, last_activity_at, status").order("name");
-      if (error) throw error;
-      const { data: locs } = await supabase.from("locations").select("id, customer_id").eq("active", true);
+      // Both halves feed the client picker, and both were single unpaged
+      // requests against PostgREST's 1000-row cap. Measured on this tenant:
+      // 1000 of 1503 customers arrived, so 503 clients could not be found in
+      // the picker at all; 1000 of 1420 active pools arrived, so property_count
+      // read low or zero for the ~420 that fell off the end. Order by id inside
+      // paginateAll — ranging needs a unique sort key or pages overlap — and
+      // sort by name afterwards, which is what the picker actually wants.
+      const rows = await paginateAll<any>((from, to) =>
+        supabase.from("customers").select("id, name, email, phone, last_activity_at, status").order("id").range(from, to) as any
+      );
+      const locs = await paginateAll<any>((from, to) =>
+        supabase.from("locations").select("id, customer_id").eq("active", true).order("id").range(from, to) as any
+      );
       const locCounts: Record<string, number> = {};
-      (locs || []).forEach((l: any) => { locCounts[l.customer_id] = (locCounts[l.customer_id] || 0) + 1; });
-      return (data || []).map((c: any) => ({ ...c, property_count: locCounts[c.id] || 0 }));
+      locs.forEach((l: any) => { locCounts[l.customer_id] = (locCounts[l.customer_id] || 0) + 1; });
+      return rows
+        .map((c: any) => ({ ...c, property_count: locCounts[c.id] || 0 }))
+        .sort((a: any, b: any) => (a.name || "").localeCompare(b.name || ""));
     },
     enabled: canAccess,
     staleTime: 1000 * 60 * 5,
@@ -540,12 +573,15 @@ export default function InvoiceCreate() {
         if (error || data?.error) {
           throw new Error(await extractEdgeFunctionError(error, data));
         }
-        // Sync property links
-        await supabase.from("invoice_locations").delete().eq("invoice_id", editId);
-        if (selectedLocationIds.length > 0) {
-          await supabase.from("invoice_locations").insert(
-            selectedLocationIds.map((lid) => ({ invoice_id: editId, property_id: lid }))
-          );
+        // Sync property links, but only when the existing ones were actually
+        // read — deleting against a failed read is how links got destroyed.
+        if (linksLoaded) {
+          await supabase.from("invoice_locations").delete().eq("invoice_id", editId);
+          if (selectedLocationIds.length > 0) {
+            await supabase.from("invoice_locations").insert(
+              selectedLocationIds.map((lid) => ({ invoice_id: editId, property_id: lid }))
+            );
+          }
         }
         toast({ title: "Invoice updated" });
         queryClient.invalidateQueries({ queryKey: ["invoices"] });

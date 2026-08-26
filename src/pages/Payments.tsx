@@ -194,6 +194,12 @@ export default function Payments() {
           .from("invoices")
           .select("id, customer_id, amount_paid, amount_due, status, paid_at, created_at, due_date, description, customers(name)")
           .order("created_at", { ascending: false })
+          // created_at is not unique here — 194 of these invoices share a
+          // timestamp with another, and two of them straddle the 1000-row page
+          // boundary exactly. Range paging sorts each page independently, so
+          // without a unique tiebreaker one of that pair can come back twice
+          // and the other not at all.
+          .order("id")
           .range(from, to)
       );
       // Only include invoices that represent actual payment activity.
@@ -249,18 +255,21 @@ export default function Payments() {
     enabled: canAccess,
   });
 
-  // All customers for enrollment dropdown
+  // All customers for enrollment dropdown. Ranged like the payments list above:
+  // a single select tops out at PostgREST's 1000 rows, and a client missing from
+  // this dropdown cannot be enrolled in autopay at all.
   const { data: allCustomers = [] } = useQuery({
     queryKey: ["all-customers-for-autopay"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("customers")
-        .select("id, name, email, phone, status")
-        .eq("status", "active")
-        .order("name");
-      if (error) throw error;
-      return data || [];
-    },
+    queryFn: async () =>
+      await paginateAll<any>((from, to) =>
+        supabase
+          .from("customers")
+          .select("id, name, email, phone, status")
+          .eq("status", "active")
+          .order("name")
+          .order("id")
+          .range(from, to)
+      ),
     enabled: canAccess,
   });
 
@@ -318,18 +327,20 @@ export default function Payments() {
     enabled: canAccess,
   });
 
-  // Locations for subscription enrollment
+  // Locations for subscription enrollment — same cap, same consequence: a
+  // property absent here cannot be put on a recurring plan.
   const { data: allLocations = [] } = useQuery({
     queryKey: ["all-locations-for-subs"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("locations")
-        .select("id, name, address, customer_id, service_cost, customers(name)")
-        .eq("active", true)
-        .order("name");
-      if (error) throw error;
-      return data || [];
-    },
+    queryFn: async () =>
+      await paginateAll<any>((from, to) =>
+        supabase
+          .from("locations")
+          .select("id, name, address, customer_id, service_cost, customers(name)")
+          .eq("active", true)
+          .order("name")
+          .order("id")
+          .range(from, to)
+      ),
     enabled: canAccess,
   });
 

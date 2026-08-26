@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -189,15 +190,38 @@ export default function CustomerReportsTab() {
 
   const load = async () => {
     setLoading(true);
-    const [{ data: s }, { data: locs }, { data: sends }] = await Promise.all([
+    try {
+      await loadInner();
+    } catch (e: any) {
+      // paginateAll rethrows PostgREST errors instead of handing back a null
+      // data field, so the spinner would otherwise never come down.
+      console.error(e);
+      toast.error(e?.message || "Could not load customer report settings");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const loadInner = async () => {
+    const [{ data: s }, locs, { data: sends }] = await Promise.all([
       supabase.from("customer_report_settings").select("*").limit(1).maybeSingle(),
-      supabase
-        .from("locations")
-        .select(
-          "id, name, address, send_visit_reports, customer_id, customers!inner(name, business_name, email)"
-        )
-        .eq("active", true)
-        .order("name"),
+      // Every active pool has to appear: this list IS the send_visit_reports
+      // switchboard, so a pool that never loads can never be opted in. Unpaged
+      // this returned PostgREST's first 1000 of 1420 and the last 420 pools were
+      // simply unreachable. Ordered by name for the UI, tie-broken on the
+      // primary key because paging is offset paging — duplicate names would
+      // otherwise let a pool land on two pages and another on none.
+      paginateAll<any>((from, to) =>
+        supabase
+          .from("locations")
+          .select(
+            "id, name, address, send_visit_reports, customer_id, customers!inner(name, business_name, email)"
+          )
+          .eq("active", true)
+          .order("name")
+          .order("id")
+          .range(from, to),
+      ),
       supabase
         .from("customer_report_sends")
         .select("id, visit_id, recipient_email, status, error_message, created_at, property_id")
@@ -205,22 +229,19 @@ export default function CustomerReportsTab() {
         .limit(25),
     ]);
     if (s) setSettings(s as Settings);
-    if (locs) {
-      setLocations(
-        (locs as any[]).map((l) => ({
-          id: l.id,
-          name: l.name,
-          address: l.address,
-          send_visit_reports: l.send_visit_reports,
-          customer_id: l.customer_id,
-          customer_name: l.customers?.name ?? null,
-          customer_business: l.customers?.business_name ?? null,
-          customer_email: l.customers?.email ?? null,
-        }))
-      );
-    }
+    setLocations(
+      (locs as any[]).map((l) => ({
+        id: l.id,
+        name: l.name,
+        address: l.address,
+        send_visit_reports: l.send_visit_reports,
+        customer_id: l.customer_id,
+        customer_name: l.customers?.name ?? null,
+        customer_business: l.customers?.business_name ?? null,
+        customer_email: l.customers?.email ?? null,
+      }))
+    );
     if (sends) setRecentSends(sends as SendRow[]);
-    setLoading(false);
   };
 
   useEffect(() => {

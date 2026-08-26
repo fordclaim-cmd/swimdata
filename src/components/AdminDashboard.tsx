@@ -1,5 +1,19 @@
+/**
+ * UNMOUNTED. Nothing imports this component — no route, no lazy import, no
+ * test. HomeDashboard.tsx is the dashboard that actually ships.
+ *
+ * It is kept correct rather than left to rot, because the month-stat block
+ * below was reading a calendar month of completed visits unpaged: 3462 rows in
+ * the volume tenant, of which PostgREST hands back 1000. Whoever routes to this
+ * screen would have inherited a "Route Stops Made" tile pinned at exactly 1000
+ * with no error to explain it. That read is paged now.
+ *
+ * If this screen is not coming back, delete the file — that is the owner's
+ * call, not a mechanical one.
+ */
 import { useEffect, useState, useMemo } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { VISIT_STATUS_LABELS, AGENT_TYPE_LABELS } from "@/lib/pool-data";
 import { format, startOfMonth, endOfMonth, subMonths } from "date-fns";
 import { DEFAULT_COMPANY_NAME } from "@/lib/company";
@@ -68,12 +82,26 @@ export default function AdminDashboard() {
   // Load monthly stats
   useEffect(() => {
     async function loadMonthStats(start: string, end: string): Promise<MonthStats> {
-      const { data: completedVisits } = await supabase
-        .from("visits")
-        .select("id, property_id, locations(customer_id)")
-        .eq("status", "completed")
-        .gte("scheduled_date", start)
-        .lte("scheduled_date", end);
+      // A month of completed visits is well past PostgREST's 1000-row ceiling —
+      // August 2026 in the volume tenant holds 3462 — so the unpaged read here
+      // capped "Route Stops Made" at a flat 1000 and shrank the distinct sets
+      // behind it (1163 pools and 1076 clients were counted as whatever fit).
+      // These are counts of distinct ids, which no head-count can answer, so the
+      // rows have to be walked; scheduled_date repeats hundreds of times a day
+      // and cannot order the pages, hence the primary key.
+      const completedVisits = await paginateAll<any>((from, to) =>
+        supabase
+          .from("visits")
+          .select("id, property_id, locations(customer_id)")
+          .eq("status", "completed")
+          .gte("scheduled_date", start)
+          .lte("scheduled_date", end)
+          .order("id")
+          .range(from, to),
+      ).catch((e) => {
+        console.error(e);
+        return [] as any[];
+      });
 
       const vArr = completedVisits || [];
       const uniqueCustomers = new Set(vArr.map((v: any) => v.locations?.customer_id).filter(Boolean));

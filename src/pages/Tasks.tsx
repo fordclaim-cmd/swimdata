@@ -6,7 +6,7 @@ import { useNavigate } from "react-router-dom";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
-import { sbData } from "@/lib/sb";
+import { paginateAll } from "@/lib/paginate";
 import { useAuth } from "@/hooks/useAuth";
 import { tenantPath } from "@/lib/storage-paths";
 import { Button } from "@/components/ui/button";
@@ -51,6 +51,11 @@ interface TaskRow {
   created_at: string;
   updated_at: string;
 }
+
+// A deliberate cap, unlike the 1000-row one PostgREST imposes: the whole task
+// list is filtered and searched in the browser, so it is bounded on purpose.
+// The list says so on screen when it bites.
+const TASK_FETCH_LIMIT = 500;
 
 const statusConfig: Record<TaskStatus, { label: string; color: string; icon: React.ElementType }> = {
   open: { label: "Open", color: "bg-blue-100 text-blue-800", icon: Clock },
@@ -98,26 +103,30 @@ export default function Tasks() {
         .from("tasks")
         .select("*")
         .order("created_at", { ascending: false })
-        .limit(500);
+        .limit(TASK_FETCH_LIMIT);
       if (error) throw error;
       return (data || []) as TaskRow[];
     },
   });
 
+  // These two feed the client/property pickers on the task form. .limit(2000)
+  // read as "give me everything" but PostgREST caps a response at 1000 rows, so
+  // a task could not be filed against anyone past the first 1000 names. Both
+  // selects are narrow, so ranging to the full set is cheap.
   const { data: customers = [] } = useQuery({
     queryKey: ["customers-list"],
-    queryFn: async () => {
-      const data = await sbData<any[]>(supabase.from("customers").select("id, name").order("name").limit(2000));
-      return data || [];
-    },
+    queryFn: async () =>
+      await paginateAll<any>((from, to) =>
+        supabase.from("customers").select("id, name").order("name").order("id").range(from, to)
+      ),
   });
 
   const { data: locations = [] } = useQuery({
     queryKey: ["locations-list"],
-    queryFn: async () => {
-      const data = await sbData<any[]>(supabase.from("locations").select("id, name, customer_id").order("name").limit(2000));
-      return data || [];
-    },
+    queryFn: async () =>
+      await paginateAll<any>((from, to) =>
+        supabase.from("locations").select("id, name, customer_id").order("name").order("id").range(from, to)
+      ),
   });
 
   const { data: profiles = [] } = useQuery({
@@ -143,12 +152,11 @@ export default function Tasks() {
     queryFn: async () => {
       const ids = tasks.map((t) => t.id);
       if (ids.length === 0) return [];
-      const { data } = await supabase
-        .from("task_attachments")
-        .select("*")
-        .in("task_id", ids)
-        .limit(1000);
-      const rows = (data || []) as Array<Record<string, any> & { signed_url?: string | null }>;
+      // One task can carry several attachments, so .in() over the task list can
+      // exceed PostgREST's 1000-row response cap and drop photos off later tasks.
+      const rows = (await paginateAll<any>((from, to) =>
+        supabase.from("task_attachments").select("*").in("task_id", ids).order("id").range(from, to)
+      )) as Array<Record<string, any> & { signed_url?: string | null }>;
       // Attachments store a storage PATH, not a URL. Raw path src values 404
       // on this private bucket — resolve signed URLs for every attachment.
       const { getSignedUrl } = await import("@/lib/storage-utils");
@@ -579,6 +587,14 @@ export default function Tasks() {
               );
             })}
             <ScrollSentinel sentinelRef={tasksSentinel} hasMore={tasksHasMore} visibleCount={visibleTasks.length} totalCount={filtered.length} />
+            {/* The query below fetches the 500 newest tasks, so the filters above
+                search those 500 and not the whole history. Say so rather than
+                let an older task look deleted. */}
+            {tasks.length >= TASK_FETCH_LIMIT && (
+              <p className="text-xs text-muted-foreground text-center pt-2">
+                Showing the {TASK_FETCH_LIMIT} most recent tasks. Older tasks are not searched here.
+              </p>
+            )}
           </div>
         )}
       </div>

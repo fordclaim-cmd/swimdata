@@ -2,6 +2,7 @@ import { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { logActivity } from "@/lib/activity-log";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { compressImage } from "@/lib/image-compress";
 import { useAuth } from "@/hooks/useAuth";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -118,13 +119,15 @@ export default function QuoteCreate() {
     };
   }, []);
 
+  // "all-customers" was never all of them: PostgREST returns at most 1000 rows
+  // per request, so the client picker ended partway through the alphabet and a
+  // quote could not be raised for anyone past it.
   const { data: customers = [] } = useQuery({
     queryKey: ["all-customers-for-quotes"],
-    queryFn: async () => {
-      const { data, error } = await supabase.from("customers").select("id, name, email, phone").order("name");
-      if (error) throw error;
-      return data;
-    },
+    queryFn: async () =>
+      await paginateAll<any>((from, to) =>
+        supabase.from("customers").select("id, name, email, phone").order("name").order("id").range(from, to)
+      ),
     enabled: canAccess,
   });
 

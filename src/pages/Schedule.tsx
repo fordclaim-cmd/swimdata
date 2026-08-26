@@ -1,6 +1,7 @@
-import { useState, useEffect, useMemo, useCallback } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { useMapKey as __useMapKey } from "@/hooks/useMapKey";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
@@ -95,6 +96,19 @@ export default function Schedule() {
   const [showAdd, setShowAdd] = useState(false);
   const [locations, setLocations] = useState<any[]>([]);
   const [addForm, setAddForm] = useState({ property_id: "", visit_type: "recurring", scheduled_time: "", agent_id: "", scheduled_date: "" });
+  // Add Visit used to be a bare button over an async insert: the dialog stayed
+  // open for the whole round trip and nothing stopped a second click, so an
+  // impatient double-click produced two identical visits.
+  //
+  // Two variables for one flag, and the split matters. The ref is the latch: it
+  // updates synchronously, so a second click landing in the same tick as the
+  // first already sees it set. The state only drives the button, and state
+  // cannot be the latch -- setAddSaving does not change the value the handler's
+  // own closure reads, and `disabled` does not take effect until React commits
+  // the re-render, both of which the second click of a real double-click can
+  // beat.
+  const addInFlight = useRef(false);
+  const [addSaving, setAddSaving] = useState(false);
 
   const weekStart = startOfWeek(currentDate, { weekStartsOn: 0 });
   const weekDays = Array.from({ length: 7 }, (_, i) => addDays(weekStart, i));
@@ -147,6 +161,15 @@ export default function Schedule() {
       return diff >= 0 && diff <= 30;
     });
 
+    // Two ways of getting this off the critical path have been tried and
+    // MEASURED, and both are here as a warning rather than as code. Running
+    // the materialiser beside the four reads instead of before them cost more
+    // than the ~400ms of waiting it saved (1968ms -> 2263ms, median of five):
+    // it is a write, and it contends with the reads it is meant to feed.
+    // Trimming the nested customers(name) out of the visits embed below saved
+    // 165ms on that one query (1123ms -> 959ms with the names read alongside)
+    // and moved this page's wall clock by nothing at all, because the tail is
+    // set by whichever of ~30 concurrent requests finishes last.
     if (jitDays.length > 0) {
       const { error: jitErr } = await supabase.rpc("materialize_my_route_visits", {
         _start: format(jitDays[0], "yyyy-MM-dd"),
@@ -157,61 +180,92 @@ export default function Schedule() {
       if (jitErr) console.error("Visit generation failed:", jitErr.message);
     }
 
-    // Now fetch the actual data for the week
-    const visitQuery = supabase
-      .from("visits")
-      .select("id, agent_id, property_id, scheduled_date, scheduled_time, status, visit_type, started_at, completed_at, locations(id, name, address, lat, lng, customers(name))")
-      .gte("scheduled_date", startStr)
-      .lte("scheduled_date", endStr)
-      .order("scheduled_time", { ascending: true });
+    // Now fetch the actual data for the week.
+    //
+    // Every one of these is paged. A week of this board is not a small result:
+    // the seeded tenant has 1215 visits in the current 7-day window and the
+    // unpaged query returned exactly 1000 of them, so 215 stops were missing
+    // from the grid with a success response, no warning, and per-tech counts
+    // that simply read low. A dispatcher assigning work off an incomplete
+    // board has no way to tell -- which is why this is paged rather than
+    // capped with a "showing first N" notice.
+    const JOB_COLUMNS =
+      "id, assigned_agent_id, property_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, locations(id, name, address, lat, lng, customers(name))";
 
-    if (!isAdmin) visitQuery.eq("agent_id", user!.id);
+    const visitsPromise = paginateAll<any>((from, to) => {
+      let q = supabase
+        .from("visits")
+        .select("id, agent_id, property_id, scheduled_date, scheduled_time, status, visit_type, started_at, completed_at, locations(id, name, address, lat, lng, customers(name))")
+        .gte("scheduled_date", startStr)
+        .lte("scheduled_date", endStr)
+        // scheduled_time is nullable and far from unique, so it cannot carry
+        // the paging on its own -- id breaks the ties.
+        .order("scheduled_time", { ascending: true })
+        .order("id", { ascending: true })
+        .range(from, to);
+      if (!isAdmin) q = q.eq("agent_id", user!.id);
+      return q;
+    });
 
-    const jobQuery = supabase
-      .from("jobs")
-      .select("id, assigned_agent_id, property_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, locations(id, name, address, lat, lng, customers(name))")
-      .gte("scheduled_date", startStr)
-      .lte("scheduled_date", endStr)
-      .not("assigned_agent_id", "is", null);
+    const jobsPromise = paginateAll<any>((from, to) => {
+      let q = supabase
+        .from("jobs")
+        .select(JOB_COLUMNS)
+        .gte("scheduled_date", startStr)
+        .lte("scheduled_date", endStr)
+        .not("assigned_agent_id", "is", null)
+        .order("id", { ascending: true })
+        .range(from, to);
+      if (!isAdmin) q = q.eq("assigned_agent_id", user!.id);
+      return q;
+    });
 
-    if (!isAdmin) jobQuery.eq("assigned_agent_id", user!.id);
-
-    const requestQuery = supabase
-      .from("work_orders")
-      .select("id, assigned_to, title, work_order_type, scheduled_date, scheduled_time, status, locations(id, name, address, lat, lng, customers(name))")
-      .gte("scheduled_date", startStr)
-      .lte("scheduled_date", endStr)
-      .not("assigned_to", "is", null)
-      .not("status", "in", "(closed,cancelled)");
-
-    if (!isAdmin) requestQuery.eq("assigned_to", user!.id);
+    const requestsPromise = paginateAll<any>((from, to) => {
+      let q = supabase
+        .from("work_orders")
+        .select("id, assigned_to, title, work_order_type, scheduled_date, scheduled_time, status, locations(id, name, address, lat, lng, customers(name))")
+        .gte("scheduled_date", startStr)
+        .lte("scheduled_date", endStr)
+        .not("assigned_to", "is", null)
+        .not("status", "in", "(closed,cancelled)")
+        .order("id", { ascending: true })
+        .range(from, to);
+      if (!isAdmin) q = q.eq("assigned_to", user!.id);
+      return q;
+    });
 
     // Also pick up jobs where the current user is on the team (multi-tech assignments)
-    const teamJobsPromise = (async () => {
-      if (isAdmin) return { data: [] as any[] };
+    const teamJobsPromise = (async (): Promise<any[]> => {
+      if (isAdmin) return [];
       const { data: tm } = await supabase
         .from("job_team_members")
         .select("job_id")
         .eq("agent_id", user!.id);
       const ids = (tm || []).map((r: any) => r.job_id);
-      if (ids.length === 0) return { data: [] as any[] };
-      return await supabase
-        .from("jobs")
-        .select("id, assigned_agent_id, property_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, locations(id, name, address, lat, lng, customers(name))")
-        .in("id", ids)
-        .gte("scheduled_date", startStr)
-        .lte("scheduled_date", endStr);
+      if (ids.length === 0) return [];
+      return await paginateAll<any>((from, to) =>
+        supabase
+          .from("jobs")
+          .select(JOB_COLUMNS)
+          .in("id", ids)
+          .gte("scheduled_date", startStr)
+          .lte("scheduled_date", endStr)
+          .order("id", { ascending: true })
+          .range(from, to)
+      );
     })();
 
-    const [visitRes, jobRes, teamJobRes, requestRes] = await Promise.all([visitQuery, jobQuery, teamJobsPromise, requestQuery]).catch((err) => {
+    const [visitRows, jobRows, teamJobRows, requestRows] = await Promise.all([
+      visitsPromise, jobsPromise, teamJobsPromise, requestsPromise,
+    ]).catch((err) => {
       console.error("Schedule load failed", err);
-      return [{ data: [] }, { data: [] }, { data: [] }, { data: [] }] as any[];
+      return [[], [], [], []] as any[][];
     });
 
     // Merge primary + team jobs, dedup by id, and ensure team jobs show on the current user's row
     const mergedJobsMap = new Map<string, any>();
-    ((jobRes.data || []) as any[]).forEach((j) => mergedJobsMap.set(j.id, j));
-    ((teamJobRes.data || []) as any[]).forEach((j) => {
+    (jobRows as any[]).forEach((j) => mergedJobsMap.set(j.id, j));
+    (teamJobRows as any[]).forEach((j) => {
       const existing = mergedJobsMap.get(j.id);
       // For non-admin, surface as their own row so it appears under their tech
       const row = !isAdmin ? { ...j, assigned_agent_id: user!.id } : j;
@@ -219,7 +273,7 @@ export default function Schedule() {
     });
     const mergedJobs = Array.from(mergedJobsMap.values());
 
-    const visitItems: VisitData[] = ((visitRes.data || []) as any[]).map((v) => ({
+    const visitItems: VisitData[] = (visitRows as any[]).map((v) => ({
       ...v,
       source: "visit" as const,
     }));
@@ -240,7 +294,7 @@ export default function Schedule() {
       locations: j.locations,
     }));
 
-    const requestItems: VisitData[] = ((requestRes.data || []) as any[]).map((r) => ({
+    const requestItems: VisitData[] = (requestRows as any[]).map((r) => ({
       id: r.id,
       agent_id: r.assigned_to,
       property_id: r.locations?.id || "",
@@ -358,40 +412,75 @@ export default function Schedule() {
 
   // Add visit
   const openAdd = async () => {
-    const { data } = await supabase.from("locations").select("*, customers(*)").eq("active", true).order("name");
-    setLocations(data || []);
+    // 1420 active pools, so this picker was quietly 420 pools short of the
+    // book: the ones sorting after the 1000th name could not be scheduled from
+    // this dialog at all. Paged, and narrowed to the columns the option row
+    // actually prints -- `*, customers(*)` was pulling every column of both
+    // tables to render "name (customer) — address".
+    const data = await paginateAll<any>((from, to) =>
+      supabase
+        .from("locations")
+        .select("id, name, address, customers(name)")
+        .eq("active", true)
+        .order("name", { ascending: true })
+        .order("id", { ascending: true })
+        .range(from, to)
+    ).catch((err) => {
+      console.error("Location list failed to load", err);
+      return [] as any[];
+    });
+    setLocations(data);
     setAddForm({ property_id: "", visit_type: "recurring", scheduled_time: "", agent_id: techs[0]?.user_id || "", scheduled_date: format(new Date(), "yyyy-MM-dd") });
     setShowAdd(true);
   };
 
   const handleAdd = async () => {
+    if (addInFlight.current) return;
     if (!addForm.property_id || !addForm.agent_id) {
       toast({ title: "Select location and tech", variant: "destructive" });
       return;
     }
-    const { data: existingVisit } = await supabase
-      .from("visits")
-      .select("id")
-      .eq("agent_id", addForm.agent_id)
-      .eq("property_id", addForm.property_id)
-      .eq("scheduled_date", addForm.scheduled_date)
-      .maybeSingle();
-    if (existingVisit) {
-      toast({ title: "Duplicate visit", description: "This location is already scheduled for this technician on this date.", variant: "destructive" });
-      return;
+    addInFlight.current = true;
+    setAddSaving(true);
+    try {
+      // There used to be a SELECT here that looked for an existing visit and
+      // bailed if it found one. A read can never prevent a write it does not
+      // participate in -- two clicks both read "nothing there" and both
+      // inserted -- and it asked the wrong question anyway: it filtered on
+      // agent_id, so booking the same pool twice on one day under two different
+      // techs sailed straight past it. The database decides now:
+      // visits_one_live_per_property_date allows exactly one live visit per
+      // pool per day, and we translate its rejection into English below.
+      const { error } = await supabase.from("visits").insert({
+        property_id: addForm.property_id,
+        agent_id: addForm.agent_id,
+        scheduled_date: addForm.scheduled_date,
+        visit_type: addForm.visit_type as any,
+        scheduled_time: addForm.scheduled_time || null,
+        status: "scheduled" as const,
+      });
+      if (error) {
+        if (error.code === "23505") {
+          // Losing the race is the expected outcome of a double-click, not a
+          // failure worth showing raw Postgres text for. Leave the dialog open
+          // so the date or the pool can be corrected without starting over.
+          toast({
+            title: "Already scheduled",
+            description: "This pool already has a visit on that date. Pick another date, or open the existing visit to change its tech or time.",
+            variant: "destructive",
+          });
+          return;
+        }
+        toast({ title: "Error", description: error.message, variant: "destructive" });
+        return;
+      }
+      toast({ title: "Visit added" });
+      setShowAdd(false);
+      loadVisits();
+    } finally {
+      addInFlight.current = false;
+      setAddSaving(false);
     }
-    const { error } = await supabase.from("visits").insert({
-      property_id: addForm.property_id,
-      agent_id: addForm.agent_id,
-      scheduled_date: addForm.scheduled_date,
-      visit_type: addForm.visit_type as any,
-      scheduled_time: addForm.scheduled_time || null,
-      status: "scheduled" as const,
-    });
-    if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
-    toast({ title: "Visit added" });
-    setShowAdd(false);
-    loadVisits();
   };
 
   // Map locations
@@ -1127,8 +1216,11 @@ export default function Schedule() {
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setShowAdd(false)}>Cancel</Button>
-            <Button onClick={handleAdd}>Add Visit</Button>
+            <Button variant="outline" onClick={() => setShowAdd(false)} disabled={addSaving}>Cancel</Button>
+            <Button onClick={handleAdd} disabled={addSaving}>
+              {addSaving && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
+              {addSaving ? "Adding..." : "Add Visit"}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

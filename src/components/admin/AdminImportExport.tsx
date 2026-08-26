@@ -1,6 +1,7 @@
 import { useState, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import {
   toVisitFrequency,
   updatePrimaryBodyOfWater,
@@ -191,6 +192,41 @@ function detectImportType(headers: string[]): ImportType {
   return hasTech || hasRouteDay ? "routes" : "customers_locations";
 }
 
+const READ_PAGE = 1000;
+
+/**
+ * Read every row of a table and prove the read was complete before the caller
+ * uses it.
+ *
+ * PostgREST caps a single select at 1000 rows server-side and returns 200, so a
+ * truncated read is indistinguishable from a small table — a client `.limit()`
+ * cannot raise that ceiling. Two things follow, and both matter here:
+ *
+ *  - `.range()` alone is not enough. Without a total-order `.order()` Postgres
+ *    may break ties differently between pages, so a paged read can skip a row
+ *    and repeat another. Every caller below orders on a unique tiebreaker.
+ *  - Paging can still come up short (a transport hiccup, a maxRows guard). A
+ *    short export looks like a finished backup and a short dedupe map looks
+ *    like the whole book, so we count first and throw rather than hand back
+ *    rows we cannot account for. Refusing is recoverable; a short file is not.
+ */
+async function readAllOrFail<T = any>(
+  label: string,
+  countQuery: () => PromiseLike<{ count: number | null; error: any }>,
+  pageQuery: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: any }>,
+): Promise<T[]> {
+  const { count, error: countError } = await countQuery();
+  if (countError) throw countError;
+  const expected = count ?? 0;
+  const rows = await paginateAll<T>(pageQuery, READ_PAGE, expected + READ_PAGE);
+  if (rows.length < expected) {
+    throw new Error(
+      `${label}: read ${rows.length} of ${expected} rows, so nothing was written. Please try again.`,
+    );
+  }
+  return rows;
+}
+
 export default function AdminImportExport() {
   const [activeTab, setActiveTab] = useState<"import" | "export">("import");
   const [exporting, setExporting] = useState(false);
@@ -262,21 +298,22 @@ export default function AdminImportExport() {
     if (importType === "leads") {
       try {
         const normPhone = (p: string) => p.replace(/\D/g, "").slice(-10);
-        const PAGE = 1000;
         const existingPhones = new Set<string>();
         const existingEmails = new Set<string>();
         const existingNames = new Set<string>();
-        for (let from = 0; ; from += PAGE) {
-          const { data, error } = await supabase.from("customers").select("name, phone, email").range(from, from + PAGE - 1);
-          if (error) throw error;
-          (data || []).forEach((c: any) => {
-            if (c.name) existingNames.add(String(c.name).trim().toLowerCase());
-            if (c.email) existingEmails.add(String(c.email).trim().toLowerCase());
-            const p = c.phone ? normPhone(String(c.phone)) : "";
-            if (p.length === 10) existingPhones.add(p);
-          });
-          if (!data || data.length < PAGE) break;
-        }
+        // A dedupe key we never loaded is a lead we re-create. Read the whole
+        // book, ordered by id so the pages tile, or abort the import.
+        const existingLeads = await readAllOrFail<any>(
+          "Duplicate check",
+          () => supabase.from("customers").select("id", { count: "exact", head: true }),
+          (from, to) => supabase.from("customers").select("id, name, phone, email").order("id").range(from, to),
+        );
+        existingLeads.forEach((c: any) => {
+          if (c.name) existingNames.add(String(c.name).trim().toLowerCase());
+          if (c.email) existingEmails.add(String(c.email).trim().toLowerCase());
+          const p = c.phone ? normPhone(String(c.phone)) : "";
+          if (p.length === 10) existingPhones.add(p);
+        });
 
         const seenPhone = new Set<string>();
         const seenEmail = new Set<string>();
@@ -373,23 +410,23 @@ export default function AdminImportExport() {
           if (u.full_name) byUserName.set(String(u.full_name).toLowerCase().trim(), u.user_id);
         });
 
-        // Paginate — Supabase caps a single select at 1000 rows by default.
-        const PAGE = 1000;
-        for (let from = 0; ; from += PAGE) {
-          const { data, error } = await supabase.from("customers").select("id, name").range(from, from + PAGE - 1);
-          if (error) throw error;
-          (data || []).forEach((c: any) => { if (c.name) customerCache.set(c.name.toLowerCase().trim(), c.id); });
-          if (!data || data.length < PAGE) break;
-        }
+        // Paged and ordered — a `.range()` with no `.order()` lets Postgres break
+        // ties differently per page, which drops and repeats rows silently.
+        const allCustomers = await readAllOrFail<any>(
+          "Customer lookup",
+          () => supabase.from("customers").select("id", { count: "exact", head: true }),
+          (from, to) => supabase.from("customers").select("id, name").order("id").range(from, to),
+        );
+        allCustomers.forEach((c: any) => { if (c.name) customerCache.set(c.name.toLowerCase().trim(), c.id); });
         // Unique constraint is on lower(trim(address)) GLOBALLY, not per customer.
         // Key by address alone so we update the existing row instead of hitting a dup-key error.
         const locByAddress = new Map<string, { id: string; customer_id: string }>();
-        for (let from = 0; ; from += PAGE) {
-          const { data, error } = await supabase.from("locations").select("id, address, customer_id").range(from, from + PAGE - 1);
-          if (error) throw error;
-          (data || []).forEach((l: any) => locByAddress.set((l.address || "").toLowerCase().trim(), { id: l.id, customer_id: l.customer_id }));
-          if (!data || data.length < PAGE) break;
-        }
+        const allLocations = await readAllOrFail<any>(
+          "Location lookup",
+          () => supabase.from("locations").select("id", { count: "exact", head: true }),
+          (from, to) => supabase.from("locations").select("id, address, customer_id").order("id").range(from, to),
+        );
+        allLocations.forEach((l: any) => locByAddress.set((l.address || "").toLowerCase().trim(), { id: l.id, customer_id: l.customer_id }));
         // Track addresses already processed in THIS import so multi-visit-per-week rows
         // don't overwrite an earlier day_of_week for the same location.
         const seenAddressesThisRun = new Set<string>();
@@ -501,8 +538,22 @@ export default function AdminImportExport() {
       }
     }
 
-    const { data: existingLocations } = await supabase.from("locations").select("address");
-    const existingAddresses = new Set((existingLocations || []).map((l) => l.address.toLowerCase().trim()));
+    // Addresses are globally unique; missing one here means the insert below
+    // fails on the constraint instead of being skipped as a known duplicate.
+    // A short read is not recoverable mid-import, so bail before writing a row.
+    let existingLocations: any[];
+    try {
+      existingLocations = await readAllOrFail<any>(
+        "Existing address check",
+        () => supabase.from("locations").select("id", { count: "exact", head: true }),
+        (from, to) => supabase.from("locations").select("id, address").order("id").range(from, to),
+      );
+    } catch (err: any) {
+      toast({ title: "Import cancelled", description: err?.message || String(err), variant: "destructive" });
+      setStep("map");
+      return;
+    }
+    const existingAddresses = new Set(existingLocations.map((l: any) => (l.address || "").toLowerCase().trim()));
 
     for (const row of rows) {
       const rowNum = rows.indexOf(row) + 2;
@@ -589,6 +640,12 @@ export default function AdminImportExport() {
   };
 
   const downloadCSV = (filename: string, csvHeaders: string[], csvRows: string[][]) => {
+    // A row wider than the header is how three unlabelled columns rode along in
+    // the combined export unnoticed. Fail here instead of shipping the file.
+    const ragged = csvRows.find((r) => r.length !== csvHeaders.length);
+    if (ragged) {
+      throw new Error(`${filename}: ${ragged.length} values under ${csvHeaders.length} headers — export aborted.`);
+    }
     const escape = (v: string) => (v.includes(",") || v.includes('"') || v.includes("\n")) ? `"${v.replace(/"/g, '""')}"` : v;
     const csv = [csvHeaders.map(escape).join(","), ...csvRows.map((r) => r.map(escape).join(","))].join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
@@ -602,21 +659,30 @@ export default function AdminImportExport() {
     setExporting(true);
     try {
       if (type === "customers") {
-        const { data, error } = await supabase.from("customers").select("*").order("name");
-        if (error) throw error;
+        // Ordered by name for the reader, then by id so the page boundaries are
+        // reproducible — names are not unique in a customer book.
+        const cols = "id, name, email, phone, address, city, state, zip, status, lead_source, lead_pipeline_status, notes, created_at";
+        const data = await readAllOrFail<any>(
+          "Customer export",
+          () => supabase.from("customers").select("id", { count: "exact", head: true }),
+          (from, to) => supabase.from("customers").select(cols).order("name").order("id").range(from, to),
+        );
         const h = ["Name", "Email", "Phone", "Address", "City", "State", "Zip", "Status", "Lead Source", "Lead Pipeline Status", "Notes", "Created"];
-        const r = (data || []).map((c) => [
+        const r = data.map((c: any) => [
           c.name, c.email || "", c.phone || "", c.address || "", c.city || "", c.state || "", c.zip || "",
           c.status || "", c.lead_source || "", c.lead_pipeline_status || "", c.notes || "", c.created_at?.split("T")[0] || "",
         ]);
         downloadCSV("customers_export.csv", h, r);
       } else if (type === "locations") {
-        const { data, error } = await supabase.from("locations").select("*, customers(name)").order("name");
-        if (error) throw error;
+        const data = await readAllOrFail<any>(
+          "Location export",
+          () => supabase.from("locations").select("id", { count: "exact", head: true }),
+          (from, to) => supabase.from("locations").select("*, customers(name)").order("name").order("id").range(from, to),
+        );
         const h = ["Customer", "Location Name", "Address", "City", "State", "Zip", "Pool Size", "Pool Type", "Pool Surface", "Chemical Preferences", "Service Day", "Service Cost", "Frequency", "Preferred Time", "Monthly Service Client", "Notes", "Service Notes", "Gate Code", "Pet Info", "Active", "Lat", "Lng"];
         const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
         const freqLabels: Record<string, string> = { weekly_maintenance: "Weekly", biweekly_maintenance: "Bi-Weekly", triweekly_maintenance: "Tri-Weekly" };
-        const r = (data || []).map((l: any) => [
+        const r = data.map((l: any) => [
           l.customers?.name || "", l.name, l.address, l.city || "", l.state || "", l.zip || "",
           l.pool_size || "", l.pool_type || "", l.pool_surface || "", l.chemical_preferences || "",
           // service_cost is stored in cents — export in dollars.
@@ -628,12 +694,18 @@ export default function AdminImportExport() {
         ]);
         downloadCSV("locations_export.csv", h, r);
       } else {
-        const { data: locs, error } = await supabase.from("locations").select("*, customers(name, email, phone, address, city, state, zip, status, lead_source, lead_pipeline_status)").order("name");
-        if (error) throw error;
+        const locs = await readAllOrFail<any>(
+          "Full export",
+          () => supabase.from("locations").select("id", { count: "exact", head: true }),
+          (from, to) => supabase
+            .from("locations")
+            .select("*, customers(name, email, phone, address, city, state, zip, status, lead_source, lead_pipeline_status)")
+            .order("name").order("id").range(from, to),
+        );
         const h = ["Customer", "Email", "Phone", "Customer Address", "Customer City", "Customer State", "Customer Zip", "Status", "Lead Source", "Lead Pipeline", "Location Name", "Address", "City", "State", "Zip", "Pool Size", "Pool Type", "Pool Surface", "Chemical Preferences", "Service Day", "Service Cost", "Frequency", "Preferred Time", "Monthly Service Client", "Notes", "Service Notes", "Gate Code", "Pet Info", "Active", "Lat", "Lng"];
         const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
         const freqLabels: Record<string, string> = { weekly_maintenance: "Weekly", biweekly_maintenance: "Bi-Weekly", triweekly_maintenance: "Tri-Weekly" };
-        const r = (locs || []).map((l: any) => [
+        const r = locs.map((l: any) => [
           l.customers?.name || "", l.customers?.email || "", l.customers?.phone || "",
           l.customers?.address || "", l.customers?.city || "", l.customers?.state || "", l.customers?.zip || "",
           l.customers?.status || "", l.customers?.lead_source || "", l.customers?.lead_pipeline_status || "",
@@ -645,7 +717,6 @@ export default function AdminImportExport() {
           l.monthly_service_client ? "Yes" : "No", l.notes || "", l.service_notes || "",
           l.gate_code || "", l.pet_info || "", l.active ? "Yes" : "No",
           l.lat?.toString() || "", l.lng?.toString() || "",
-          l.gate_code || "", l.pet_info || "", l.active ? "Yes" : "No",
         ]);
         downloadCSV("full_export.csv", h, r);
       }

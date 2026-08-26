@@ -13,6 +13,52 @@ export const ARCHIVE_REASONS = [
   "Other",
 ] as const;
 
+// Every filter below is an id list, and an id list travels in the query string.
+// The gateway rejects a request whose URL gets too long -- measured against this
+// project: 600 uuids 200 OK, 700 Bad Request. Customers.tsx offers a select-all
+// checkbox over 1447 non-archived clients, so a real bulk archive was 53KB of
+// URL and every statement here came back 400 (measured). Chunk at the same 200
+// AdminDuplicateCustomers and Payments already use.
+const ID_CHUNK = 200;
+
+function chunks<T>(ids: T[]): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < ids.length; i += ID_CHUNK) out.push(ids.slice(i, i + ID_CHUNK));
+  return out;
+}
+
+/**
+ * A chunked statement is no longer atomic: chunk 3 can fail after chunks 1 and 2
+ * have already committed. Say so, and name the step -- the operator needs to
+ * know a half-archived client may be sitting on a live route, not just that
+ * "something" returned Bad Request.
+ */
+class PartialArchiveError extends Error {
+  constructor(step: string, done: number, total: number, cause: any) {
+    super(
+      `Archive failed during "${step}" after ${done} of ${total} records. ` +
+        `Some clients may be partly archived and still on a route — refresh and retry. ` +
+        `(${cause?.message || cause})`,
+    );
+    this.name = "PartialArchiveError";
+  }
+}
+
+async function forEachChunk<T>(
+  step: string,
+  ids: T[],
+  run: (chunk: T[]) => PromiseLike<{ error: any }>,
+): Promise<void> {
+  let done = 0;
+  for (const chunk of chunks(ids)) {
+    const { error } = await run(chunk);
+    // Never discard this. A swallowed error here is what let the cascade below
+    // be skipped in silence while the operator saw a success toast.
+    if (error) throw new PartialArchiveError(step, done, ids.length, error);
+    done += chunk.length;
+  }
+}
+
 /**
  * Archives one or more clients and always cascades to their properties:
  * an archived client can never keep active pools on live routes, so the
@@ -26,33 +72,36 @@ export async function archiveCustomers(
 ): Promise<void> {
   if (ids.length === 0) return;
 
-  const { data: props } = await supabase
-    .from("properties")
-    .select("id")
-    .in("customer_id", ids);
-  const propertyIds = (props || []).map((p) => p.id);
+  // This lookup decides whether the cascade runs at all, so its error is the
+  // most dangerous one in the file: discarded, a 400 left propertyIds empty and
+  // the entire block below was skipped without a word.
+  const propertyIds: string[] = [];
+  for (const chunk of chunks(ids)) {
+    const { data, error } = await supabase.from("properties").select("id").in("customer_id", chunk);
+    if (error) throw new PartialArchiveError("looking up properties", 0, ids.length, error);
+    propertyIds.push(...(data || []).map((p) => p.id));
+  }
 
   if (propertyIds.length > 0) {
     // Pull pools off routes first so nothing regenerates behind us. Deactivating
     // the route assignment is what clears the assigned agent now that the agent
     // lives on route_assignments rather than on the property row.
-    await supabase.from("route_assignments").update({ active: false }).in("property_id", propertyIds);
+    await forEachChunk("removing pools from routes", propertyIds, (c) =>
+      supabase.from("route_assignments").update({ active: false }).in("property_id", c),
+    );
     // Cancelling the agreement is what stops monthly billing now that the
     // monthly flag is derived from service_agreements.rate_type.
-    await supabase
-      .from("service_agreements")
-      .update({ status: "cancelled" })
-      .in("property_id", propertyIds)
-      .eq("status", "active");
-    await supabase.from("properties").update({ active: false }).in("id", propertyIds);
+    await forEachChunk("cancelling service agreements", propertyIds, (c) =>
+      supabase.from("service_agreements").update({ status: "cancelled" }).in("property_id", c).eq("status", "active"),
+    );
+    await forEachChunk("deactivating properties", propertyIds, (c) =>
+      supabase.from("properties").update({ active: false }).in("id", c),
+    );
 
     const today = toDateOnlyString(new Date());
-    await supabase
-      .from("visits")
-      .delete()
-      .in("property_id", propertyIds)
-      .gte("scheduled_date", today)
-      .in("status", ["scheduled"]);
+    await forEachChunk("clearing future visits", propertyIds, (c) =>
+      supabase.from("visits").delete().in("property_id", c).gte("scheduled_date", today).in("status", ["scheduled"]),
+    );
   }
 
   // Close out open work orders and jobs for these clients.
@@ -65,27 +114,27 @@ export async function archiveCustomers(
   //
   // The `as never` casts are what let this compile: they silenced precisely the
   // type error that would have caught it. Removed along with the bad values.
-  await supabase
-    .from("work_orders")
-    .update({ status: "closed" })
-    .in("customer_id", ids)
-    .in("status", ["new", "triaged", "scheduled"]);
+  await forEachChunk("closing work orders", ids, (c) =>
+    supabase.from("work_orders").update({ status: "closed" }).in("customer_id", c).in("status", ["new", "triaged", "scheduled"]),
+  );
 
-  await supabase
-    .from("jobs")
-    .update({ status: "cancelled" })
-    .in("customer_id", ids)
-    .in("status", ["unscheduled", "scheduled", "in_progress"]);
+  await forEachChunk("cancelling jobs", ids, (c) =>
+    supabase.from("jobs").update({ status: "cancelled" }).in("customer_id", c).in("status", ["unscheduled", "scheduled", "in_progress"]),
+  );
 
-  const { error } = await supabase
-    .from("customers")
-    .update({
-      status: "archived",
-      archive_reason: reason,
-      archive_notes: notes || null,
-      archived_at: new Date().toISOString(),
-      archived_by: archivedBy || null,
-    })
-    .in("id", ids);
-  if (error) throw error;
+  // Last, so a client is only marked archived once its pools, routes, billing
+  // and open work have actually been dealt with.
+  const archivedAt = new Date().toISOString();
+  await forEachChunk("archiving clients", ids, (c) =>
+    supabase
+      .from("customers")
+      .update({
+        status: "archived",
+        archive_reason: reason,
+        archive_notes: notes || null,
+        archived_at: archivedAt,
+        archived_by: archivedBy || null,
+      })
+      .in("id", c),
+  );
 }

@@ -11,6 +11,7 @@
  * Photo uploads while offline are already durable via the photo outbox.
  */
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { cacheSet } from "@/lib/offline-cache";
 import { cacheVisitDetail } from "@/lib/offline-route-cache";
 import { VISIT_TYPE_LABELS } from "@/lib/pool-data";
@@ -22,6 +23,29 @@ let lastRun = 0;
 let inFlight: Promise<void> | null = null;
 let dashboardLastRun = 0;
 let dashboardInFlight: Promise<void> | null = null;
+
+/**
+ * paginateAll wearing the { data, error } shape the callers below already
+ * branch on, so a failed warm still leaves the previous offline cache alone
+ * instead of overwriting a good week with a partial one.
+ *
+ * Everything here is ordered by id and nothing else. PostgREST caps a response
+ * at 1000 rows, and these reads used to sort by route_order — which is 1..n per
+ * tech per day, so a week's rows interleave and the cut lands on whichever
+ * techs have the longest days, not on a tail. Order is irrelevant to the
+ * result: every consumer below re-sorts by (route_order, id) per date. Paging
+ * only needs the sort key to be unique.
+ */
+async function pagedRows<T = any>(
+  make: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: any }>,
+  concurrency = 4,
+): Promise<{ data: T[] | null; error: any }> {
+  try {
+    return { data: await paginateAll<T>(make, 1000, 50000, concurrency), error: null };
+  } catch (error) {
+    return { data: null, error };
+  }
+}
 
 function iso(d: Date) {
   const y = d.getFullYear();
@@ -83,27 +107,48 @@ export async function prefetchCurrentWeekRoutes(techId: string | null | undefine
 
     const [profileRes, visitsRes, jobsRes, requestsRes] = await Promise.all([
       supabase.from("profiles").select("full_name").eq("user_id", techId).maybeSingle(),
-      supabase
-        .from("visits")
-        .select("*, locations(*, customers(*))")
-        .eq("agent_id", techId)
-        .gte("scheduled_date", from)
-        .lte("scheduled_date", to)
-        .order("route_order", { ascending: true }),
-      supabase
-        .from("jobs")
-        .select("*, customers(name), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
-        .eq("assigned_agent_id", techId)
-        .gte("scheduled_date", from)
-        .lte("scheduled_date", to)
-        .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]),
-      supabase
-        .from("work_orders")
-        .select("id, title, description, work_order_type, status, updated_at, scheduled_date, scheduled_time, route_order, property_id, customers(name), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
-        .eq("assigned_to", techId)
-        .gte("scheduled_date", from)
-        .lte("scheduled_date", to)
-        .not("status", "in", "(closed,cancelled)"),
+      // One tech's week fits in a page today (756 stops for the busiest tech
+      // here), so all three of these page sequentially: the second request only
+      // happens once the first comes back full, and a speculative one costs a
+      // phone on cellular for nothing.
+      pagedRows(
+        (rFrom, rTo) =>
+          supabase
+            .from("visits")
+            .select("*, locations(*, customers(*))")
+            .eq("agent_id", techId)
+            .gte("scheduled_date", from)
+            .lte("scheduled_date", to)
+            .order("id")
+            .range(rFrom, rTo),
+        1,
+      ),
+      pagedRows(
+        (rFrom, rTo) =>
+          supabase
+            .from("jobs")
+            .select("*, customers(name), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+            .eq("assigned_agent_id", techId)
+            .gte("scheduled_date", from)
+            .lte("scheduled_date", to)
+            .in("status", ["unscheduled", "scheduled", "in_progress", "complete"])
+            .order("id")
+            .range(rFrom, rTo),
+        1,
+      ),
+      pagedRows(
+        (rFrom, rTo) =>
+          supabase
+            .from("work_orders")
+            .select("id, title, description, work_order_type, status, updated_at, scheduled_date, scheduled_time, route_order, property_id, customers(name), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+            .eq("assigned_to", techId)
+            .gte("scheduled_date", from)
+            .lte("scheduled_date", to)
+            .not("status", "in", "(closed,cancelled)")
+            .order("id")
+            .range(rFrom, rTo),
+        1,
+      ),
     ]);
 
     if (visitsRes.error) return; // leave any previous cache intact
@@ -263,26 +308,44 @@ export async function prefetchCurrentWeekDashboard(userId: string | null | undef
     const to = dates[dates.length - 1];
     const [techsResult, visitsRes, jobsRes, requestsRes] = await Promise.all([
       fetchRouteTechs(true).catch(() => []),
-      supabase
-        .from("visits")
-        .select("id,agent_id,property_id,route_assignment_id,scheduled_date,scheduled_time,status,visit_type,notes,skip_reason,missed_reason,route_order,started_at,completed_at,no_photo_confirmed,created_at,created_by,locations(id,name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))")
-        .gte("scheduled_date", from)
-        .lte("scheduled_date", to)
-        .neq("status", "cancelled")
-        .order("route_order", { ascending: true }),
-      supabase
-        .from("jobs")
-        .select("*, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
-        .gte("scheduled_date", from)
-        .lte("scheduled_date", to)
-        .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]),
-      supabase
-        .from("work_orders")
-        .select("id, title, work_order_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))")
-        .gte("scheduled_date", from)
-        .lte("scheduled_date", to)
-        .not("status", "in", "(closed,cancelled)")
-        .not("assigned_to", "is", null),
+      // Every tech's week, so this is the read the 1000-row cap actually bites:
+      // 1201 rows this week, and the 201 it dropped all came off the tails of
+      // one technician's five longest days.
+      pagedRows((rFrom, rTo) =>
+        supabase
+          .from("visits")
+          .select("id,agent_id,property_id,route_assignment_id,scheduled_date,scheduled_time,status,visit_type,notes,skip_reason,missed_reason,route_order,started_at,completed_at,no_photo_confirmed,created_at,created_by,locations(id,name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))")
+          .gte("scheduled_date", from)
+          .lte("scheduled_date", to)
+          .neq("status", "cancelled")
+          .order("id")
+          .range(rFrom, rTo),
+      ),
+      pagedRows(
+        (rFrom, rTo) =>
+          supabase
+            .from("jobs")
+            .select("*, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
+            .gte("scheduled_date", from)
+            .lte("scheduled_date", to)
+            .in("status", ["unscheduled", "scheduled", "in_progress", "complete"])
+            .order("id")
+            .range(rFrom, rTo),
+        1,
+      ),
+      pagedRows(
+        (rFrom, rTo) =>
+          supabase
+            .from("work_orders")
+            .select("id, title, work_order_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))")
+            .gte("scheduled_date", from)
+            .lte("scheduled_date", to)
+            .not("status", "in", "(closed,cancelled)")
+            .not("assigned_to", "is", null)
+            .order("id")
+            .range(rFrom, rTo),
+        1,
+      ),
     ]);
 
     if (visitsRes.error) return;

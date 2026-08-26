@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { useAuth } from "@/hooks/useAuth";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { MapPin, Calendar, ChevronRight, Loader2, Clock, Wrench, ClipboardList, Map as MapIcon, CheckCircle2, PlayCircle, Navigation, GripVertical } from "lucide-react";
@@ -116,13 +117,28 @@ export default function MyRoutes() {
         const cached = cacheGet<Loc[]>("my-routes-locations", { userId: user!.id });
         return cached?.data ?? [];
       }
+      // Paged: this is the tech's whole pool list, and the busiest route in the
+      // volume tenant is already at 762 of PostgREST's 1000-row ceiling. Unpaged
+      // it would start dropping the tail of a growing route with no error and no
+      // empty state — the pools would just stop existing in the app. address is
+      // not unique (a duplex, a re-typed address), so the id breaks the ties
+      // that offset paging would otherwise resolve differently per page.
+      // paginateAll throws rather than returning {error}, so it is folded back
+      // into the {data,error} shape the offline fallback below already reads.
       const raced = await raceTimeout(
-        supabase
-          .from("locations")
-          .select("id, name, address, city, state, day_of_week, customers(name)")
-          .eq("active", true)
-          .eq("assigned_agent_id", user!.id)
-          .order("address")
+        paginateAll<any>((from, to) =>
+          supabase
+            .from("locations")
+            .select("id, name, address, city, state, day_of_week, customers(name)")
+            .eq("active", true)
+            .eq("assigned_agent_id", user!.id)
+            .order("address")
+            .order("id")
+            .range(from, to),
+        ).then(
+          (rows) => ({ data: rows, error: null }),
+          (error) => ({ data: null, error }),
+        )
       );
       if ((raced as any).__timeout || (raced as any).error) {
         const cached = cacheGet<Loc[]>("my-routes-locations", { userId: user!.id });

@@ -44,30 +44,45 @@ export default function AdminEmailLog() {
 
   const days = RANGES.find((r) => r.id === rangeId)?.days ?? 7;
 
+  // A send log only grows, so this window is capped on purpose — but at a
+  // number the server will actually honour. The old .limit(2000) was a fiction:
+  // PostgREST returns at most 1000 rows whatever the client asks for, so "last
+  // 90 days" silently became "the most recent 1000 sends" with nothing on
+  // screen saying so. Ask for the real ceiling, ask the database for the true
+  // total alongside it, and say plainly when the two differ. Paging the whole
+  // log instead would be the wrong trade: this is a diagnostic view with a
+  // 500-row table, and the narrower range and status filters are the intended
+  // way down to the rows you want.
+  const PAGE_CAP = 1000;
   const { data, isLoading, refetch, isFetching } = useQuery({
     queryKey: ["email-send-log", days],
     queryFn: async () => {
       const since = new Date(Date.now() - days * 86400_000).toISOString();
-      const { data, error } = await supabase
+      const { data, error, count } = await supabase
         .from("email_send_log")
-        .select("id,message_id,template_name,recipient_email,status,error_message,created_at")
+        .select("id,message_id,template_name,recipient_email,status,error_message,created_at", { count: "exact" })
         .gte("created_at", since)
         .order("created_at", { ascending: false })
-        .limit(2000);
+        .order("id", { ascending: false })
+        .range(0, PAGE_CAP - 1);
       if (error) throw error;
-      return (data || []) as Row[];
+      return { rows: (data || []) as Row[], total: count ?? (data || []).length };
     },
   });
+
+  const rows = data?.rows;
+  const windowTotal = data?.total ?? 0;
+  const capped = windowTotal > (rows?.length ?? 0);
 
   // Deduplicate by message_id (keep latest)
   const latest = useMemo(() => {
     const map = new Map<string, Row>();
-    for (const r of data || []) {
+    for (const r of rows || []) {
       const key = r.message_id || r.id;
       if (!map.has(key)) map.set(key, r);
     }
     return Array.from(map.values());
-  }, [data]);
+  }, [rows]);
 
   const templates = useMemo(
     () => Array.from(new Set(latest.map((r) => r.template_name).filter(Boolean))) as string[],
@@ -110,6 +125,17 @@ export default function AdminEmailLog() {
           Refresh
         </Button>
       </div>
+
+      {/* The stat cards count only what was loaded, so say so when that is not
+          everything in the selected range — otherwise "Sent: 1000" reads as a
+          fact about the range rather than about the first page of it. */}
+      {capped && (
+        <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-3 py-2">
+          Showing the {rows?.length ?? 0} most recent of {windowTotal.toLocaleString()} emails in this range — the counts
+          below describe those only. Choose a shorter range to see the rest; the status, template and search filters
+          narrow what was already loaded, so they will not reach older sends.
+        </p>
+      )}
 
       {/* Stat cards */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
