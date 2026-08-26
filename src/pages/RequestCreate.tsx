@@ -1,7 +1,8 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { logActivity } from "@/lib/activity-log";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { REQUEST_TYPE_CONFIG } from "@/lib/request-types";
@@ -91,41 +92,40 @@ export default function RequestCreate() {
   const [custLocSearch, setCustLocSearch] = useState("");
   const [showCustLocPicker, setShowCustLocPicker] = useState(false);
 
+  // The two lists behind the customer-location picker. A plain select stops at
+  // PostgREST's 1000-row response cap, so past roughly the letter M the picker
+  // simply had no entry for a client or property that exists — ranging is what
+  // makes "all" true. The trailing .order("id") gives the pages a unique
+  // tiebreaker so no row is skipped or repeated across a boundary.
+  //
+  // lead_pipeline_status rides along here because the picker's second section
+  // (clients with no property of their own) needs it: it used to come from a
+  // second, separate select of the same table. Two full passes over customers
+  // was already wasteful at 1000 rows and is 1503 rows twice now that both
+  // page properly.
   const { data: customers = [] } = useQuery({
     queryKey: ["customers"],
     staleTime: 0,
     refetchOnMount: "always",
-    queryFn: async () => {
-      const { data } = await supabase
-        .from("customers")
-        .select("id, name, email, phone, address, city, state, zip")
-        .order("name");
-      return data || [];
-    },
+    queryFn: async () =>
+      await paginateAll<any>((from, to) =>
+        supabase
+          .from("customers")
+          .select("id, name, email, phone, address, city, state, zip, lead_pipeline_status")
+          .order("name")
+          .order("id")
+          .range(from, to)
+      ),
   });
 
   const { data: allLocations = [] } = useQuery({
     queryKey: ["all-locations"],
     staleTime: 0,
     refetchOnMount: "always",
-    queryFn: async () => {
-      const { data } = await supabase.from("locations").select("id, name, address, city, state, zip, customer_id").order("name");
-      return data || [];
-    },
-  });
-
-  // Leads (customers in lead pipeline) — selectable as customer-location using their address
-  const { data: leads = [] } = useQuery({
-    queryKey: ["leads-for-request-picker"],
-    staleTime: 0,
-    refetchOnMount: "always",
-    queryFn: async () => {
-      const { data } = await supabase
-        .from("customers")
-        .select("id, name, address, city, state, zip, lead_pipeline_status")
-        .order("name");
-      return data || [];
-    },
+    queryFn: async () =>
+      await paginateAll<any>((from, to) =>
+        supabase.from("locations").select("id, name, address, city, state, zip, customer_id").order("name").order("id").range(from, to)
+      ),
   });
 
   const { data: agents = [] } = useQuery({
@@ -138,9 +138,10 @@ export default function RequestCreate() {
 
   const selectedCustomer = customers.find((c) => c.id === customerId);
   const selectedLocation = allLocations.find((l) => l.id === locationId);
-  const selectedLead = !selectedLocation ? leads.find((l) => l.id === customerId) : null;
+  const selectedLead = !selectedLocation ? customers.find((c) => c.id === customerId) : null;
 
-  // Build combined customer-location list for search (includes leads as customer-only entries)
+  // Build combined customer-location list for search (clients with no property
+  // of their own, leads included, appear as customer-only entries).
   type PickerOpt = {
     customerId: string;
     locationId: string | null;
@@ -149,34 +150,41 @@ export default function RequestCreate() {
     custName: string;
     isLead?: boolean;
   };
-  const locationOptions: PickerOpt[] = allLocations.map((loc) => {
-    const cust = customers.find((c) => c.id === loc.customer_id);
-    return {
-      customerId: loc.customer_id,
-      locationId: loc.id,
-      label: `${cust?.name || "Unknown"} — ${loc.name}`,
-      sub: [loc.address, loc.city, loc.state].filter(Boolean).join(", "),
-      custName: cust?.name || "",
-    };
-  });
-  const leadOptions: PickerOpt[] = leads
-    .filter((l: any) => !allLocations.some((loc) => loc.customer_id === l.id))
-    .map((l: any) => ({
-      customerId: l.id,
-      locationId: null,
-      label: l.lead_pipeline_status ? `${l.name} (Lead)` : l.name,
-      sub: [l.address, l.city, l.state].filter(Boolean).join(", ") || "No address on file",
-      custName: l.name,
-      isLead: !!l.lead_pipeline_status,
-    }));
-  const custLocOptions: PickerOpt[] = [...locationOptions, ...leadOptions];
+  // Indexed and memoised, not scanned per row: pairing 1483 properties with
+  // 1503 clients by .find() is two million comparisons, and this ran again on
+  // every keystroke in the search box. That was survivable only while both
+  // lists were being truncated at 1000.
+  const custLocOptions: PickerOpt[] = useMemo(() => {
+    const custById = new Map<string, any>(customers.map((c: any) => [c.id, c]));
+    const customerHasProperty = new Set<string>(allLocations.map((l: any) => l.customer_id));
+    const locationOptions: PickerOpt[] = allLocations.map((loc: any) => {
+      const cust = custById.get(loc.customer_id);
+      return {
+        customerId: loc.customer_id,
+        locationId: loc.id,
+        label: `${cust?.name || "Unknown"} — ${loc.name}`,
+        sub: [loc.address, loc.city, loc.state].filter(Boolean).join(", "),
+        custName: cust?.name || "",
+      };
+    });
+    const customerOnlyOptions: PickerOpt[] = customers
+      .filter((c: any) => !customerHasProperty.has(c.id))
+      .map((c: any) => ({
+        customerId: c.id,
+        locationId: null,
+        label: c.lead_pipeline_status ? `${c.name} (Lead)` : c.name,
+        sub: [c.address, c.city, c.state].filter(Boolean).join(", ") || "No address on file",
+        custName: c.name,
+        isLead: !!c.lead_pipeline_status,
+      }));
+    return [...locationOptions, ...customerOnlyOptions];
+  }, [customers, allLocations]);
 
-  const filteredCustLoc = custLocSearch.trim()
-    ? custLocOptions.filter((o) =>
-        o.label.toLowerCase().includes(custLocSearch.toLowerCase()) ||
-        o.sub.toLowerCase().includes(custLocSearch.toLowerCase())
-      )
-    : custLocOptions;
+  const filteredCustLoc = useMemo(() => {
+    const q = custLocSearch.trim().toLowerCase();
+    if (!q) return custLocOptions;
+    return custLocOptions.filter((o) => o.label.toLowerCase().includes(q) || o.sub.toLowerCase().includes(q));
+  }, [custLocOptions, custLocSearch]);
 
   const handleSave = async () => {
     if (!requestType) {
@@ -305,7 +313,7 @@ export default function RequestCreate() {
     setAddressPromptOpen(false);
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["all-locations"] }),
-      queryClient.invalidateQueries({ queryKey: ["leads-for-request-picker"] }),
+      queryClient.invalidateQueries({ queryKey: ["customers"] }),
       queryClient.invalidateQueries({ queryKey: ["lead-prefill", leadId] }),
       queryClient.invalidateQueries({ queryKey: ["leads-pipeline"] }),
       queryClient.invalidateQueries({ queryKey: ["lead-detail", customerId] }),

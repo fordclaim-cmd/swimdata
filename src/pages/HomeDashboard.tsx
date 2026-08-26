@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { useAuth } from "@/hooks/useAuth";
 import { format, startOfMonth, endOfMonth, subMonths, startOfWeek, endOfWeek } from "date-fns";
 import MobileHeader from "@/components/MobileHeader";
@@ -63,7 +64,7 @@ async function fetchHomeDashboard() {
     { count: visitsCompleted },
     { count: unassignedLocs },
     { data: expensesThisMonth },
-    { data: monthlyLocations },
+    { count: monthlyPoolCount },
     { data: activeSubscriptions },
     { data: autopayMethods },
   ] = await Promise.all([
@@ -81,9 +82,23 @@ async function fetchHomeDashboard() {
     supabase.from("visits").select("id", { count: "exact", head: true }).eq("scheduled_date", today).eq("status", "completed"),
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true).is("assigned_agent_id", null),
     supabase.from("expenses").select("amount").gte("expense_date", thisMonthStart).lte("expense_date", thisMonthEnd).limit(1000),
-    supabase.from("locations").select("id, customer_id, service_cost, name, address, customers(name)").eq("active", true).eq("monthly_service_client", true).limit(1000),
-    supabase.from("customer_subscriptions").select("customer_id, property_id, status").eq("status", "active").limit(1000),
-    supabase.from("customer_payment_methods").select("customer_id, autopay_enabled").eq("autopay_enabled", true).limit(1000),
+    // The pool-count tiles need a number, not 1078 joined rows. .limit(1000)
+    // could not raise PostgREST's cap anyway, so the tile read 1000 monthly
+    // pools and derived "non-monthly" as 1420 - 1000 = 420 when the real
+    // answer is 342. Let the database do the counting.
+    supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true),
+    // These two are not display data — they are the EXCLUSION sets for the
+    // uninvoiced-monthly list below. A truncated exclusion set does not shorten
+    // that list, it lengthens it: every subscriber past row 1000 stops being
+    // recognised as a subscriber and reappears as someone to bill. The failure
+    // is dunning a customer who is already on autopay, so these get paged
+    // (id tie-break) rather than another .limit(1000) the server would ignore.
+    paginateAll<any>((from, to) =>
+      supabase.from("customer_subscriptions").select("customer_id, property_id, status").eq("status", "active").order("id").range(from, to),
+    ).then((data) => ({ data })),
+    paginateAll<any>((from, to) =>
+      supabase.from("customer_payment_methods").select("customer_id, autopay_enabled").eq("autopay_enabled", true).order("id").range(from, to),
+    ).then((data) => ({ data })),
   ]);
 
   const thisMonthInvoices = (invoicesAll || []).filter(i => i.created_at >= thisMonthStart && i.created_at <= thisMonthEnd + "T23:59:59");
@@ -172,6 +187,23 @@ async function fetchHomeDashboard() {
       .map(i => i.customer_id)
   );
 
+  // Only the uninvoiced panel needs the rows themselves, and it is off. When
+  // it comes back it needs all 1078 of them — it is a list of money not yet
+  // billed, so a missing pool is a missing invoice — hence paging with the id
+  // as tie-breaker rather than another silent .limit(1000).
+  const monthlyLocations: any[] = SHOW_UNINVOICED_MONTHLY
+    ? await paginateAll<any>((from, to) =>
+        supabase
+          .from("locations")
+          .select("id, customer_id, service_cost, name, address, customers(name)")
+          .eq("active", true)
+          .eq("monthly_service_client", true)
+          .order("name")
+          .order("id")
+          .range(from, to),
+      )
+    : [];
+
   const uninvoicedMonthlyList = (monthlyLocations || []).filter(loc => {
     // Exclude if has active subscription for this property or customer
     if (subPropertyIds.has(loc.id) || subCustomerIds.has(loc.customer_id)) return false;
@@ -201,8 +233,8 @@ async function fetchHomeDashboard() {
     recentInvoices,
     activeCustomers: activeCustomers ?? 0,
     totalLocations: totalLocations ?? 0,
-    monthlyPools: (monthlyLocations || []).length,
-    nonMonthlyPools: (totalLocations ?? 0) - (monthlyLocations || []).length,
+    monthlyPools: monthlyPoolCount ?? 0,
+    nonMonthlyPools: (totalLocations ?? 0) - (monthlyPoolCount ?? 0),
     requestsNew: newRequests.length,
     requestsOverdue: overdueRequests.length,
     newRequestsList: newRequests.slice(0, 5),

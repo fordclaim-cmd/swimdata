@@ -18,9 +18,17 @@ export type VisitFrequency = Database["public"]["Enums"]["visit_frequency"];
  * Anything without an enum member of its own (tri-weekly, for instance) is
  * recorded as "custom" rather than rejected.
  */
+const VISIT_FREQUENCY_MEMBERS: VisitFrequency[] = [
+  "weekly", "twice_weekly", "three_times_weekly", "four_times_weekly",
+  "biweekly", "monthly", "custom",
+];
+
 export function toVisitFrequency(value: string | null | undefined): VisitFrequency | null {
   const v = (value ?? "").toLowerCase().trim();
   if (!v) return null;
+  // An exact enum member wins outright: the prefix rules below would otherwise
+  // read "three_times_weekly" as unrecognised and store it as "custom".
+  if ((VISIT_FREQUENCY_MEMBERS as string[]).includes(v)) return v as VisitFrequency;
   if (v.startsWith("weekly")) return "weekly";
   if (v.startsWith("twice_weekly") || v.startsWith("twice weekly")) return "twice_weekly";
   if (v.startsWith("biweekly") || v.startsWith("bi-weekly") || v.startsWith("bi weekly")) return "biweekly";

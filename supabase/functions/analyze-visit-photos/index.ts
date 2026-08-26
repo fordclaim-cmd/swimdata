@@ -60,50 +60,77 @@ serve(async (req) => {
     // Ownership pre-check under the CALLER's JWT (RLS-scoped). Without this,
     // any authenticated user could enumerate visit UUIDs and run paid vision
     // analysis on — and read QA results for — visits they cannot see.
-    const claimsSub = String((claimsData.claims as { sub?: string }).sub ?? "");
-    if (claimsSub) {
-      const { data: visibleVisit, error: visErr } = await userClient
-        .from("visits")
-        .select("id")
-        .eq("id", visit_id)
-        .maybeSingle();
-      if (visErr || !visibleVisit) {
-        return new Response(JSON.stringify({ error: "Visit not found" }), {
-          status: 404,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
+    //
+    // This check is now UNCONDITIONAL. It used to be skipped entirely when the
+    // token carried no `sub`, which failed open into the service-role reads
+    // below. It also carries `company_id` out: that value comes from a row RLS
+    // already vouched for, so it is the tenant every service-role query below
+    // is fenced to.
+    const { data: visibleVisit, error: visErr } = await userClient
+      .from("visits")
+      .select("id, company_id")
+      .eq("id", visit_id)
+      .maybeSingle();
+    if (visErr || !visibleVisit?.company_id) {
+      return new Response(JSON.stringify({ error: "Visit not found" }), {
+        status: 404,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
     }
+    const companyId = visibleVisit.company_id as string;
 
     const admin = createClient(supabaseUrl, serviceKey);
 
-    // Load visit + photos
+    // Load visit + photos.
+    //
+    // The column is `property_id`; `location_id` was left behind by the
+    // properties/bodies_of_water normalisation and has never existed on this
+    // table. Every call 42703'd here and returned "Visit not found" — photo
+    // analysis was 100% dead while the message blamed a missing visit.
     const { data: visit, error: vErr } = await admin
       .from("visits")
-      .select("id, location_id")
+      .select("id, property_id")
       .eq("id", visit_id)
+      .eq("company_id", companyId)
       .maybeSingle();
     if (vErr || !visit) {
+      if (vErr) console.error("visit lookup failed", vErr);
       return new Response(JSON.stringify({ error: "Visit not found" }), {
         status: 404,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
 
-    const { data: photos } = await admin
+    const { data: photos, error: photosErr } = await admin
       .from("location_photos")
       .select("id, photo_url, category, caption")
       .eq("visit_id", visit_id)
+      .eq("company_id", companyId)
       .order("created_at", { ascending: false })
       .limit(MAX_PHOTOS);
+    // A discarded error here is indistinguishable from "the tech took no
+    // photos", and that difference decides whether we write a `no_photos` QA
+    // row over a visit that actually has some.
+    if (photosErr) {
+      console.error("photo lookup failed", photosErr);
+      return new Response(JSON.stringify({ error: "Could not load visit photos" }), {
+        status: 500,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
 
     if (!photos || photos.length === 0) {
-      const { data: row } = await admin
+      // visit_qa_results.location_id does not exist either (it is property_id),
+      // and company_id is NOT NULL defaulting to auth_company_id() — which is
+      // NULL under the service role. So this write had two independent reasons
+      // to fail and no way to report either.
+      const { data: row, error: noPhotoErr } = await admin
         .from("visit_qa_results")
         .upsert(
           {
             visit_id,
-            location_id: visit.location_id,
+            company_id: companyId,
+            property_id: visit.property_id,
             photo_count: 0,
             status: "no_photos",
           },
@@ -111,6 +138,10 @@ serve(async (req) => {
         )
         .select()
         .single();
+      if (noPhotoErr) {
+        console.error("no_photos upsert failed", noPhotoErr);
+        throw noPhotoErr;
+      }
       return new Response(JSON.stringify({ status: "no_photos", result: row }), {
         status: 200,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -271,10 +302,11 @@ serve(async (req) => {
     const aiData = await aiRes.json();
     const toolCall = aiData.choices?.[0]?.message?.tool_calls?.[0];
     if (!toolCall?.function?.arguments) {
-      await admin.from("visit_qa_results").upsert(
+      const { error: failRowErr } = await admin.from("visit_qa_results").upsert(
         {
           visit_id,
-          location_id: visit.location_id,
+          company_id: companyId,
+          property_id: visit.property_id,
           photo_count: imageContents.length,
           model,
           status: "failed",
@@ -283,6 +315,9 @@ serve(async (req) => {
         },
         { onConflict: "visit_id" }
       );
+      // Best-effort: we are already returning 500 for the AI failure, so a
+      // failure to RECORD it must not mask the original cause.
+      if (failRowErr) console.error("failed-status upsert failed", failRowErr);
       return new Response(JSON.stringify({ error: "No analysis returned" }), {
         status: 500,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -296,7 +331,8 @@ serve(async (req) => {
       .upsert(
         {
           visit_id,
-          location_id: visit.location_id,
+          company_id: companyId,
+          property_id: visit.property_id,
           photo_count: imageContents.length,
           model,
           overall_score: parsed.overall_score ?? null,

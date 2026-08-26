@@ -5,6 +5,7 @@ import { useTelHref } from "@/hooks/use-phone-href";
 import { useNavigate, useSearchParams, Link } from "react-router-dom";
 
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import type { Database } from "@/integrations/supabase/types";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
@@ -57,12 +58,20 @@ const jobTypeLabels: Record<string, string> = {
 };
 
 async function fetchFormData() {
-  const [c, l, techs] = await Promise.all([
-    supabase.from("customers").select("id, name, email, phone, address, city, state, zip").order("name"),
-    supabase.from("locations").select("id, name, address, city, state, zip, customer_id").eq("active", true).order("name"),
+  // Ranged, not one shot: PostgREST answers with at most 1000 rows, so a plain
+  // select silently cut both pickers off partway through the alphabet and a job
+  // could not be booked for anyone after that. Secondary .order("id") keeps the
+  // page boundaries stable when two rows share a name.
+  const [customers, locations, agents] = await Promise.all([
+    paginateAll<any>((from, to) =>
+      supabase.from("customers").select("id, name, email, phone, address, city, state, zip").order("name").order("id").range(from, to)
+    ),
+    paginateAll<any>((from, to) =>
+      supabase.from("locations").select("id, name, address, city, state, zip, customer_id").eq("active", true).order("name").order("id").range(from, to)
+    ),
     fetchRouteTechs(),
   ]);
-  return { customers: c.data || [], locations: l.data || [], agents: techs };
+  return { customers, locations, agents };
 }
 
 export default function JobCreate() {

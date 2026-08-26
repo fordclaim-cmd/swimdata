@@ -803,7 +803,11 @@ export default function Leads() {
           .from("customers")
           .select("id, name, phone, email, notes, lead_source, service_requested, lead_pipeline_status, address, created_at")
           .eq("status", "lead")
+          // 154 leads today, so this is a single page — but the pipeline only
+          // grows, and created_at alone would not decide the boundary once it
+          // does.
           .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
           .range(from, to)
       );
 

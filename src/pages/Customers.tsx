@@ -97,22 +97,68 @@ function formatLastActivity(dateStr: string | null) {
   return format(d, "MMM d");
 }
 
-async function fetchCustomersData(): Promise<CustomerWithLocations[]> {
+type CustomerRecord = Omit<CustomerWithLocations, "locations">;
+type PropertyRecord = CustomerWithLocations["locations"][number];
+
+/** Shared empty array so a customer with no properties keeps a stable identity. */
+const NO_PROPERTIES: PropertyRecord[] = [];
+
+/**
+ * The client list and its properties are fetched SIDE BY SIDE, not as one
+ * embedded join, and the split is the whole performance story of this page.
+ *
+ * Measured against the 1503-client tenant: asking PostgREST for
+ * `customers(..., locations(...))` costs 1419ms for a 1000-row page -- and
+ * 731ms for a SIXTY-row page. The price is the embedding, not the row count,
+ * so shrinking the page (server-side pagination) would have bought almost
+ * nothing. The same rows as two narrow reads are 336ms for all 1503 clients
+ * and 951ms for all 1483 properties, and the two run at the same time.
+ *
+ * Splitting them also decides when the table paints. Name, phone, status and
+ * the two date columns come from the clients read alone, so the list is on
+ * screen while the properties are still in flight, and the Address and Tech
+ * cells fill in behind it -- rather than every column waiting on the slowest
+ * join in the page.
+ */
+async function fetchCustomerRecords(): Promise<CustomerRecord[]> {
   const data = await paginateAll<any>((from, to) =>
     supabase
       .from("customers")
       .select(
-        "id, name, business_name, customer_type, email, phone, status, notes, last_activity_at, created_at, " +
-        "locations(id, name, address, city, state, zip, active, assigned_agent_id)"
+        "id, name, business_name, customer_type, email, phone, status, notes, last_activity_at, created_at"
       )
       .order("name")
+      // 292 of these names are shared with another customer, so name alone
+      // cannot decide where one page ends and the next begins.
+      .order("id")
       .range(from, to)
   );
-  return data as unknown as CustomerWithLocations[];
+  return data as unknown as CustomerRecord[];
+}
+
+async function fetchPropertiesByCustomer(): Promise<Map<string, PropertyRecord[]>> {
+  const rows = await paginateAll<any>((from, to) =>
+    supabase
+      .from("locations")
+      .select("id, name, address, city, state, zip, active, assigned_agent_id, customer_id")
+      // The primary key is the only unique column here, and range paging needs
+      // one -- the row order itself does not matter, the grouping below is
+      // keyed by customer.
+      .order("id")
+      .range(from, to)
+  );
+  const byCustomer = new Map<string, PropertyRecord[]>();
+  for (const { customer_id, ...loc } of rows) {
+    if (!customer_id) continue;
+    const list = byCustomer.get(customer_id);
+    if (list) list.push(loc as PropertyRecord);
+    else byCustomer.set(customer_id, [loc as PropertyRecord]);
+  }
+  return byCustomer;
 }
 
 const CustomerRow = React.memo(function CustomerRow({
-  c, selectedIds, toggleSelect, navigate, techNameById, canBulk,
+  c, selectedIds, toggleSelect, navigate, techNameById, canBulk, propertiesLoaded,
 }: {
   c: CustomerWithLocations;
   selectedIds: Set<string>;
@@ -120,6 +166,13 @@ const CustomerRow = React.memo(function CustomerRow({
   navigate: (path: string) => void;
   techNameById: Map<string, string>;
   canBulk: boolean;
+  /**
+   * False while the properties read is still in flight. The two cells below are
+   * the only ones that depend on it, and an em dash in them would claim "this
+   * client has no property" -- which is a different statement from "we do not
+   * know yet". They hold an ellipsis until the answer is real.
+   */
+  propertiesLoaded: boolean;
 }) {
   const cfg = statusConfig[c.status] || statusConfig.active;
   const streets = (c.locations || []).map((l) => l.address).filter(Boolean) as string[];
@@ -128,14 +181,16 @@ const CustomerRow = React.memo(function CustomerRow({
   const techIds = Array.from(new Set(activeLocs.map((l) => l.assigned_agent_id).filter(Boolean))) as string[];
   const hasUnassigned = activeLocs.some((l) => !l.assigned_agent_id);
   const techLabel =
-    activeLocs.length === 0
+    !propertiesLoaded
+      ? "…"
+      : activeLocs.length === 0
       ? "—"
       : techIds.length === 0
       ? "Unassigned"
       : techIds.map((id) => techNameById.get(id) || "Unknown").join(", ") +
         (hasUnassigned ? " +unassigned" : "");
   const techColor =
-    activeLocs.length === 0
+    !propertiesLoaded || activeLocs.length === 0
       ? "bg-muted text-muted-foreground border-border"
       : techIds.length === 0
       ? "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-900/30 dark:text-amber-300"
@@ -165,7 +220,9 @@ const CustomerRow = React.memo(function CustomerRow({
         </div>
       </TableCell>
       <TableCell className="py-3 text-sm text-muted-foreground" onClick={() => navigate(`/customer/${c.id}`)}>
-        {streets.length === 0 ? (
+        {!propertiesLoaded ? (
+          "…"
+        ) : streets.length === 0 ? (
           "—"
         ) : (
           <div className="flex flex-col gap-0.5">
@@ -227,12 +284,34 @@ export default function Customers() {
   const [showArchiveConfirm, setShowArchiveConfirm] = useState(false);
   const [archiving, setArchiving] = useState(false);
 
-  const { data: customers = [], isLoading: loading } = useQuery({
-    queryKey: ["customers-with-locations"],
-    queryFn: fetchCustomersData,
+  // Both keys sit UNDER ["customers-with-locations"], which is what every
+  // existing invalidateQueries call in the app -- here, and in
+  // LeadCreatePanel -- already passes. react-query matches query keys by
+  // prefix, so one invalidation still refreshes both halves.
+  const { data: customerRecords = [], isLoading: recordsLoading } = useQuery({
+    queryKey: ["customers-with-locations", "records"],
+    queryFn: fetchCustomerRecords,
     staleTime: 2 * 60 * 1000,
     gcTime: 10 * 60 * 1000,
   });
+
+  const { data: propertiesByCustomer } = useQuery({
+    queryKey: ["customers-with-locations", "properties"],
+    queryFn: fetchPropertiesByCustomer,
+    staleTime: 2 * 60 * 1000,
+    gcTime: 10 * 60 * 1000,
+  });
+
+  const propertiesLoaded = !!propertiesByCustomer;
+
+  const customers = useMemo<CustomerWithLocations[]>(
+    () =>
+      customerRecords.map((c) => ({
+        ...c,
+        locations: propertiesByCustomer?.get(c.id) ?? NO_PROPERTIES,
+      })),
+    [customerRecords, propertiesByCustomer],
+  );
 
   const { data: techs = [] } = useQuery({
     queryKey: ["route-techs"],
@@ -259,18 +338,32 @@ export default function Customers() {
     return s;
   }, [customers]);
 
+  // The "on a route / not on a route" filter is only correct if this set is
+  // complete: a customer missing from it reads as unrouted. PostgREST caps a
+  // response at 1000 rows no matter what .limit() asks for, so this has to be
+  // ranged. .order("id") is what makes the ranging stable — without a sort key
+  // the pages can overlap or skip.
+  //
+  // It is also the second most expensive request this page ever makes: an
+  // inner join from 1469 route_assignments into locations, MEASURED at 2464ms
+  // and 2975ms for its two pages. The Route filter starts on "All", so on a
+  // normal visit that cost bought nothing and simply queued behind the client
+  // list. It now waits until someone actually picks the filter.
   const { data: routeCustomerIds } = useQuery({
     queryKey: ["customers-with-active-route"],
+    enabled: routeFilter !== "all",
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from("route_assignments")
-        .select("locations!inner(customer_id)")
-        .is("end_date", null)
-        .eq("active", true)
-        .limit(5000);
-      if (error) throw error;
+      const rows = await paginateAll<any>((from, to) =>
+        supabase
+          .from("route_assignments")
+          .select("locations!inner(customer_id)")
+          .is("end_date", null)
+          .eq("active", true)
+          .order("id")
+          .range(from, to)
+      );
       const s = new Set<string>();
-      (data as any[] | null)?.forEach((r) => {
+      rows.forEach((r) => {
         const cid = r?.locations?.customer_id;
         if (cid) s.add(cid as string);
       });
@@ -278,6 +371,17 @@ export default function Customers() {
     },
     staleTime: 2 * 60 * 1000,
   });
+
+  // What "still loading" means depends on which filters are switched on. The
+  // table paints from the client records alone, but a filter that reads a
+  // property or a route assignment cannot be answered until its own read
+  // lands, and answering it early would quietly show the wrong rows rather
+  // than no rows.
+  const needsProperties = isTech || techFilter !== "all";
+  const loading =
+    recordsLoading ||
+    (needsProperties && !propertiesLoaded) ||
+    (routeFilter !== "all" && !routeCustomerIds);
 
   const { data: customerCounts } = useQuery({
     queryKey: ["customers-counts"],
@@ -384,7 +488,12 @@ export default function Customers() {
   }, [searchable, search, statusFilter, typeFilter, techFilter, routeFilter, routeCustomerIds, sortKey, sortDir, isTech, user]);
 
   // CSV export of the current (filtered) client list — was a dead menu item.
+  //
+  // The Properties column counts rows from the properties read, so exporting
+  // before that read lands would write a file full of zeroes. The menu item
+  // stays disabled until it is in.
   const handleExportClients = () => {
+    if (!propertiesLoaded) return;
     const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
     const rows = [
       ["Name", "Status", "Type", "Email", "Phone", "Business Name", "Properties"].map(esc).join(","),
@@ -527,7 +636,7 @@ export default function Customers() {
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
                   <DropdownMenuItem onClick={() => navigate("/import")}>Import clients</DropdownMenuItem>
-                  <DropdownMenuItem onClick={handleExportClients}>Export clients</DropdownMenuItem>
+                  <DropdownMenuItem onClick={handleExportClients} disabled={!propertiesLoaded}>Export clients</DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
             </>
@@ -716,6 +825,7 @@ export default function Customers() {
                     navigate={navigate}
                     techNameById={techNameById}
                     canBulk={canBulk}
+                    propertiesLoaded={propertiesLoaded}
                   />
                 ))}
               </TableBody>

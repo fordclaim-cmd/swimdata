@@ -3,6 +3,7 @@ import { StorageImage } from "@/components/StorageImage";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import { paginateAll } from "@/lib/paginate";
 import { getSignedUrl, removeStoredPaths } from "@/lib/storage-utils";
 import { resolveSignedUrls, getCachedSignedUrl } from "@/lib/signed-url-cache";
 import { fetchThumbViaCache, transformKeyOf, cacheStorageAvailable, purgeCachedThumbs } from "@/lib/thumb-cache";
@@ -132,15 +133,31 @@ export default function Photos() {
     [thumbSize, photoSize]
   );
 
-  // Lookup data (profiles / locations / customers) is small and stable —
-  // load once, cache aggressively. Photos use keyset pagination below.
+  // Lookup data (profiles / locations / customers) is stable — load once, cache
+  // aggressively. Photos use keyset pagination below.
+  //
+  // Locations and customers are PAGED, not fetched bare. Both are past
+  // PostgREST's 1000-row ceiling in a real tenant (1483 pools, 1503 clients),
+  // and a bare select silently returned the first 1000 — so the tail rendered
+  // with no pool or client name on the tile and could not be picked in the
+  // filters. These are join maps, not a list, so a visible cap would be no
+  // answer at all. Both selects are narrow (no embed), which is the shape
+  // paginate.ts says pages cheaply: two pages, one wave.
   const { data: lookupData } = useQuery({
     queryKey: ["photos-lookups"],
     queryFn: async () => {
       const [profilesRes, locationsRes, customersRes, jobsRes, requestsRes] = await Promise.all([
         fetchRouteTechs().then((rows) => ({ data: rows })),
-        supabase.from("locations").select("id, name, customer_id, address, city, state, zip"),
-        supabase.from("customers").select("id, name"),
+        paginateAll<any>((from, to) =>
+          supabase
+            .from("locations")
+            .select("id, name, customer_id, address, city, state, zip")
+            .order("id")
+            .range(from, to),
+        ).then((rows) => ({ data: rows })),
+        paginateAll<any>((from, to) =>
+          supabase.from("customers").select("id, name").order("id").range(from, to),
+        ).then((rows) => ({ data: rows })),
         supabase.from("jobs").select("id, title, job_number").is("deleted_at", null).order("job_number", { ascending: false }),
         supabase
           .from("work_orders")

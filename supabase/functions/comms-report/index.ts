@@ -7,6 +7,50 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
 };
 
+/** One page is all PostgREST will ever hand back, whatever `.limit()` asks. */
+const PAGE_SIZE = 1000;
+/** 25k calls or texts inside a 90-day window; past that the report is capped. */
+const MAX_PAGES = 25;
+
+/**
+ * Read every matching row, paging past PostgREST's 1000-row ceiling.
+ *
+ * The two reads below carried `.limit(5000)`, which PostgREST cannot honour --
+ * it answers with at most 1000 rows regardless. That is worse than a small
+ * report: every number this function returns is a SUM over the rows it got
+ * back (total calls, miss rate, after-hours rate, the daily series, the top-15
+ * tally), so a truncated read does not produce a visibly short report, it
+ * produces a confident wrong one -- "142 calls, 4% missed" for a month that
+ * had four thousand.
+ *
+ * Order by `id`. Range paging is offset paging: `range(1000, 1999)` means
+ * "rows 1001-2000 of whatever order the planner picked", and `created_at` is
+ * not unique enough to decide where a page ends.
+ *
+ * Errors are thrown, not discarded. These were `const { data: calls } = await
+ * ...`, which on failure leaves `calls` undefined, falls through `|| []`, and
+ * renders a report of all zeros -- indistinguishable from a genuinely quiet
+ * month. The caller's catch turns a throw into a 500 the UI can show.
+ */
+async function fetchAllRows<T>(
+  label: string,
+  build: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: unknown }>,
+): Promise<{ rows: T[]; truncated: boolean }> {
+  const rows: T[] = [];
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const from = page * PAGE_SIZE;
+    const { data, error } = await build(from, from + PAGE_SIZE - 1);
+    if (error) {
+      const msg = (error as { message?: string })?.message ?? String(error);
+      throw new Error(`comms-report: ${label} read failed: ${msg}`);
+    }
+    rows.push(...(data || []));
+    if ((data?.length ?? 0) < PAGE_SIZE) return { rows, truncated: false };
+  }
+  console.warn(`comms-report: ${label} hit the ${MAX_PAGES * PAGE_SIZE}-row ceiling; totals are capped`);
+  return { rows, truncated: true };
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
@@ -33,19 +77,27 @@ serve(async (req) => {
     const withInsights = !!body.withInsights;
     const since = new Date(Date.now() - days * 86400_000).toISOString();
 
-    const [{ data: calls }, { data: messages }] = await Promise.all([
-      supabase.from("comm_calls")
-        .select("id, direction, status, duration_sec, created_at, answered_at, customer_id")
-        .gte("created_at", since)
-        .limit(5000),
-      supabase.from("comm_messages")
-        .select("id, direction, body, created_at, customer_id")
-        .gte("created_at", since)
-        .limit(5000),
+    // Scoping note: this client carries the caller's Authorization header, not
+    // the service-role key, so RLS fences both reads to the caller's company.
+    // There is no explicit .eq("company_id") because there must not be one.
+    const [callsPage, messagesPage] = await Promise.all([
+      fetchAllRows<any>("comm_calls", (from, to) =>
+        supabase.from("comm_calls")
+          .select("id, direction, status, duration_sec, created_at, answered_at, customer_id")
+          .gte("created_at", since)
+          .order("id")
+          .range(from, to)),
+      fetchAllRows<any>("comm_messages", (from, to) =>
+        supabase.from("comm_messages")
+          .select("id, direction, body, created_at, customer_id")
+          .gte("created_at", since)
+          .order("id")
+          .range(from, to)),
     ]);
 
-    const c = calls || [];
-    const m = messages || [];
+    const c = callsPage.rows;
+    const m = messagesPage.rows;
+    const truncated = callsPage.truncated || messagesPage.truncated;
 
     const totalCalls = c.length;
     const inboundCalls = c.filter(x => x.direction === "incoming").length;
@@ -79,9 +131,14 @@ serve(async (req) => {
     c.forEach(x => { if (x.customer_id) { tally[x.customer_id] = tally[x.customer_id] || { calls: 0, texts: 0 }; tally[x.customer_id].calls++; } });
     m.forEach(x => { if (x.customer_id) { tally[x.customer_id] = tally[x.customer_id] || { calls: 0, texts: 0 }; tally[x.customer_id].texts++; } });
     const topIds = Object.entries(tally).sort((a, b) => (b[1].calls + b[1].texts) - (a[1].calls + a[1].texts)).slice(0, 15).map(([id]) => id);
-    const { data: custRows } = topIds.length
+    // Fifteen ids, so no paging -- but the error is logged rather than dropped:
+    // discarding it turned every row of the top-customers table into "Unknown"
+    // with nothing anywhere saying why. Names are cosmetic, so this warns and
+    // lets the rest of the report through instead of throwing.
+    const { data: custRows, error: custErr } = topIds.length
       ? await supabase.from("customers").select("id, name").in("id", topIds)
-      : { data: [] as any[] };
+      : { data: [] as any[], error: null };
+    if (custErr) console.warn("comms-report: customer name lookup failed", custErr);
     const nameById = new Map((custRows || []).map((x: any) => [x.id, x.name]));
     const topCustomers = topIds.map(id => ({ id, name: nameById.get(id) || "Unknown", ...tally[id] }));
 
@@ -96,6 +153,9 @@ serve(async (req) => {
       dailySeries,
       topCustomers,
       phoneNumberCount: 0, // not tracked locally
+      // True only if a tenant ever pushes past MAX_PAGES rows in the window.
+      // Present so a capped report says so instead of looking authoritative.
+      truncated,
     };
 
     let insights: string | null = null;

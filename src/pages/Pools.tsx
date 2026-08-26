@@ -7,6 +7,7 @@ import { geocodeAddress, coordsFor } from "@/lib/geocode";
 import { formatZip, formatState } from "@/lib/address-utils";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { updatePrimaryBodyOfWater, upsertServiceAgreement } from "@/lib/property-write";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
@@ -51,24 +52,24 @@ import { fetchRouteTechs } from "@/lib/route-techs";
 import { useTechNames } from "@/hooks/useTechNames";
 import { toDateOnlyString } from "@/lib/date-only";
 
+// The select-all checkbox can hand the bulk actions below every pool in the
+// tenant, and an `.in()` id list travels in the query string. The gateway
+// rejects the request once that URL gets long enough — measured against this
+// project: 600 uuids 200 OK, 700 Bad Request. At 1483 pools all three archive
+// statements came back 400, so "archive all" archived nothing. Chunk at the
+// same 200 AdminDuplicateCustomers and Payments already use.
+const ID_CHUNK = 200;
 
-// Paginate PostgREST responses so we never silently truncate at ~1000 rows.
-async function paginateAll<T = any>(
-  build: (from: number, to: number) => any,
-  pageSize = 1000,
-): Promise<T[]> {
-  const all: T[] = [];
-  let from = 0;
-  for (;;) {
-    const to = from + pageSize - 1;
-    const { data, error } = await build(from, to);
+async function eachIdChunk(
+  ids: string[],
+  run: (chunk: string[]) => PromiseLike<{ error: any }>,
+): Promise<void> {
+  for (let i = 0; i < ids.length; i += ID_CHUNK) {
+    const { error } = await run(ids.slice(i, i + ID_CHUNK));
+    // Chunking means a later failure leaves earlier chunks committed, which is
+    // exactly the partial state the caller's error toast already warns about.
     if (error) throw error;
-    const rows = (data as T[]) || [];
-    all.push(...rows);
-    if (rows.length < pageSize) break;
-    from += pageSize;
   }
-  return all;
 }
 
 export default function Pools() {
@@ -176,12 +177,18 @@ export default function Pools() {
       // without showing up anywhere in Manage Team.
       const showAll = isAdmin || isManager;
       if (showAll) {
+        // `day_of_week` takes 7 values across 1420 rows, so on its own it puts
+        // ~200 rows in a tie at every page boundary and leaves their order to
+        // the planner — the page-1/page-2 seam can then repeat one row and
+        // drop another between two requests that each look fine. `id` breaks
+        // every tie, which is what range paging needs to be total.
         return await paginateAll((from, to) =>
           supabase
             .from("locations")
             .select("*, customers(id, name)")
             .eq("active", statusFilter !== "archived")
             .order("day_of_week")
+            .order("id")
             .range(from, to)
         );
       } else {
@@ -320,25 +327,23 @@ export default function Pools() {
     const ids = Array.from(selectedIds);
     try {
       // Archive locations
-      const { error: locErr } = await supabase.from("properties").update({ active: false }).in("id", ids);
-      if (locErr) throw locErr;
+      await eachIdChunk(ids, (c) => supabase.from("properties").update({ active: false }).in("id", c));
 
       // Cancel future scheduled visits
       const today = toDateOnlyString(new Date());
-      const { error: visitErr } = await supabase
-        .from("visits")
-        .delete()
-        .in("property_id", ids)
-        .gte("scheduled_date", today)
-        .in("status", ["scheduled"]);
-      if (visitErr) throw visitErr;
+      await eachIdChunk(ids, (c) =>
+        supabase
+          .from("visits")
+          .delete()
+          .in("property_id", c)
+          .gte("scheduled_date", today)
+          .in("status", ["scheduled"]),
+      );
 
       // Unassign from jobs
-      const { error: jobErr } = await supabase
-        .from("jobs")
-        .update({ property_id: null })
-        .in("property_id", ids);
-      if (jobErr) throw jobErr;
+      await eachIdChunk(ids, (c) =>
+        supabase.from("jobs").update({ property_id: null }).in("property_id", c),
+      );
 
       toast({ title: `${ids.length} location(s) archived`, description: "Removed from routes and unassigned from jobs." });
       setSelectedIds(new Set());
@@ -360,8 +365,7 @@ export default function Pools() {
     setArchiving(true);
     const ids = Array.from(selectedIds);
     try {
-      const { error } = await supabase.from("properties").update({ active: true }).in("id", ids);
-      if (error) throw error;
+      await eachIdChunk(ids, (c) => supabase.from("properties").update({ active: true }).in("id", c));
       toast({ title: `${ids.length} location(s) restored`, description: "Locations are now active again." });
       setSelectedIds(new Set());
       setBulkUnarchiveOpen(false);

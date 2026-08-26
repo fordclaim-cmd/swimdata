@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { useAuth } from "@/hooks/useAuth";
 import { tenantPath } from "@/lib/storage-paths";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -42,12 +43,15 @@ export default function TaskCreate() {
   const [showClientPicker, setShowClientPicker] = useState(false);
   const [clientSearch, setClientSearch] = useState("");
 
+  // PostgREST caps a response at 1000 rows regardless of .limit(), so the old
+  // .limit(2000) quietly hid every client past the first 1000 by name.
+  // Distinct key from the Tasks page list: same name, different columns.
   const { data: customers = [] } = useQuery({
-    queryKey: ["customers-list"],
-    queryFn: async () => {
-      const { data } = await supabase.from("customers").select("id, name, email, phone").order("name").limit(2000);
-      return data || [];
-    },
+    queryKey: ["customers-picker-for-task"],
+    queryFn: async () =>
+      await paginateAll<any>((from, to) =>
+        supabase.from("customers").select("id, name, email, phone").order("name").order("id").range(from, to)
+      ),
   });
 
   const { data: locations = [] } = useQuery({

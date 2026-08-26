@@ -15,9 +15,16 @@ import {
   setMonthlyBilling,
   toVisitFrequency,
   updatePrimaryBodyOfWater,
-  upsertRouteAssignment,
   upsertServiceAgreement,
 } from "@/lib/property-write";
+import {
+  SERVICE_FREQUENCY_OPTIONS,
+  dayCountMismatch,
+  setServiceDays,
+  type VisitFrequency,
+} from "@/lib/service-days";
+import PoolClassSelect, { poolClassLabel, toPoolClass } from "@/components/locations/PoolClassSelect";
+import ServiceDayPicker from "@/components/locations/ServiceDayPicker";
 import { uploadLocationPhoto } from "@/lib/upload-location-photo";
 import { queuePhotoForLater, isNetworkFailure } from "@/lib/photo-outbox";
 import { captureGeotag } from "@/lib/image-compress";
@@ -27,7 +34,7 @@ import { useToast } from "@/hooks/use-toast";
 import { toast as sonnerToast } from "sonner";
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { getDayName, openNavigation, getNavigationUrl, VISIT_TYPE_LABELS, VISIT_STATUS_LABELS } from "@/lib/pool-data";
+import { openNavigation, getNavigationUrl, frequencyLabel, VISIT_TYPE_LABELS, VISIT_STATUS_LABELS } from "@/lib/pool-data";
 import { formatDays } from "@/lib/route-schedule";
 import {
   ArrowLeft, Navigation, MapPin, Wrench, Droplets, Camera, ClipboardList,
@@ -62,6 +69,13 @@ import { saveBlob } from "@/lib/save-file";
 import { EQUIPMENT_SLOTS, scanImage, blobToDataUrl, upsertScannedEquipment, consolidateEquipment, scanPendingEquipmentPhotos } from "@/lib/equipment-scan";
 import { parseDateOnly, toDateOnlyString } from "@/lib/date-only";
 import { displayStatus, MISSED_LABEL } from "@/lib/visit-status";
+
+/**
+ * Sentinel for the technician select when the pool's days are split between
+ * two or more techs. Picking it back is a no-op; picking a real name applies
+ * that tech to every serviced day.
+ */
+const MULTI_TECH = "multiple";
 
 function raceTimeout<T>(p: PromiseLike<T>, ms = 6000): Promise<T | { __timeout: true }> {
   return Promise.race([
@@ -242,6 +256,12 @@ export default function LocationDetail() {
       const scheduleTechNames = [...new Set(activeAssignments
         .map((r: any) => (r.agent_id ? profileMap.get(r.agent_id) : null))
         .filter(Boolean))] as string[];
+      // Kept alongside the names because the edit form has to tell "one tech on
+      // every day" apart from "two techs split across the days" before it
+      // rewrites anybody's assignment.
+      const scheduleTechIds = [...new Set(activeAssignments
+        .map((r: any) => r.agent_id)
+        .filter(Boolean))] as string[];
       const enrichedPhotos = (phRes.data || []).map((p: any) => ({
         ...p, uploader_name: profileMap.get(p.uploaded_by) || "Unknown",
       }));
@@ -263,6 +283,7 @@ export default function LocationDetail() {
         assignedTechName,
         scheduleDays,
         scheduleTechNames,
+        scheduleTechIds,
         scheduleFreqs,
       };
       cacheSet(cacheName, result);
@@ -290,10 +311,14 @@ export default function LocationDetail() {
   const assignedTechName = locationData?.assignedTechName ?? null;
   const scheduleDays: number[] = locationData?.scheduleDays ?? [];
   const scheduleTechNames: string[] = locationData?.scheduleTechNames ?? [];
+  const scheduleTechIds: string[] = locationData?.scheduleTechIds ?? [];
   const scheduleFreqs: string[] = locationData?.scheduleFreqs ?? [];
+  // The frequency is a visit_frequency enum member, not a visit_type — reading
+  // it through VISIT_TYPE_LABELS printed the raw "three_times_weekly".
   const freqLabel = (scheduleFreqs.length ? scheduleFreqs : [location?.visit_frequency].filter(Boolean))
-    .map((f: string) => VISIT_TYPE_LABELS[f] || f)
+    .map((f: string) => frequencyLabel(f))
     .join(", ") || "—";
+  const poolClassLabelText = poolClassLabel(location?.pool_type);
   const daysLabel = formatDays(scheduleDays, location?.day_of_week);
   const techsLabel = scheduleTechNames.length
     ? scheduleTechNames.join(", ")
@@ -306,30 +331,45 @@ export default function LocationDetail() {
     }
   }, [poolGuide]);
 
-  // Sync loc form when location loads
+  /**
+   * One form shape, built the same way whether the page just loaded or the user
+   * re-opened the editor. Service days and frequency come from the route
+   * assignment ROWS, not from the flat `locations` projection, which only ever
+   * exposes the first of them.
+   */
+  const buildLocForm = useCallback(() => ({
+    name: location?.name || "", address: location?.address || "", city: location?.city || "",
+    state: location?.state || "", zip: location?.zip || "", gate_code: location?.gate_code || "",
+    pet_info: location?.pet_info || "", pool_size: location?.pool_size || "",
+    // Pool class is three-state: null means nobody has decided yet.
+    pool_type: toPoolClass(location?.pool_type),
+    pool_surface: location?.pool_surface || "",
+    chemical_preferences: location?.chemical_preferences || "",
+    // service_cost is stored in cents — the input is dollars.
+    service_cost: location?.service_cost != null ? (Number(location.service_cost) / 100).toFixed(2) : "",
+    service_notes: location?.service_notes || "", notes: location?.notes || "",
+    preferred_time: location?.preferred_time || "",
+    service_days: scheduleDays,
+    // A pool split between two techs must not be collapsed onto one of them by
+    // the mere act of opening the editor.
+    assigned_agent_id: scheduleTechIds.length > 1
+      ? MULTI_TECH
+      : (scheduleTechIds[0] || location?.assigned_agent_id || "none"),
+    visit_frequency: (scheduleFreqs[0] as VisitFrequency | undefined)
+      || toVisitFrequency(location?.visit_frequency)
+      || "weekly",
+    zone: location?.zone || "",
+    has_spa: !!location?.has_spa,
+    has_screen_enclosure: !!location?.has_screen_enclosure,
+    heavy_debris_load: !!location?.heavy_debris_load,
+    active: location?.active !== false,
+  }), [location, scheduleDays, scheduleTechIds, scheduleFreqs]);
+
+  // Sync loc form when location loads. A background refetch must not yank the
+  // fields out from under someone mid-edit.
   useEffect(() => {
-    if (location) {
-      setLocForm({
-        name: location.name || "", address: location.address || "", city: location.city || "",
-        state: location.state || "", zip: location.zip || "", gate_code: location.gate_code || "",
-        pet_info: location.pet_info || "", pool_size: location.pool_size || "",
-        pool_type: location.pool_type || "", pool_surface: location.pool_surface || "",
-        chemical_preferences: location.chemical_preferences || "",
-        // service_cost is stored in cents — the input is dollars.
-        service_cost: location.service_cost != null ? (Number(location.service_cost) / 100).toFixed(2) : "",
-        service_notes: location.service_notes || "", notes: location.notes || "",
-        preferred_time: location.preferred_time || "",
-        day_of_week: location.day_of_week == null ? "unassigned" : String(location.day_of_week),
-        assigned_agent_id: location.assigned_agent_id || "none",
-        visit_frequency: location.visit_frequency || "weekly_maintenance",
-        zone: location.zone || "",
-        has_spa: !!location.has_spa,
-        has_screen_enclosure: !!location.has_screen_enclosure,
-        heavy_debris_load: !!location.heavy_debris_load,
-        active: location.active !== false,
-      });
-    }
-  }, [location]);
+    if (location && !editingDetails) setLocForm(buildLocForm());
+  }, [location, editingDetails, buildLocForm]);
 
   const invalidate = useCallback(() => {
     queryClient.invalidateQueries({ queryKey });
@@ -721,25 +761,7 @@ export default function LocationDetail() {
   };
 
   const openLocEdit = () => {
-    setLocForm({
-      name: location?.name || "", address: location?.address || "", city: location?.city || "",
-      state: location?.state || "", zip: location?.zip || "", gate_code: location?.gate_code || "",
-      pet_info: location?.pet_info || "", pool_size: location?.pool_size || "",
-      pool_type: location?.pool_type || "", pool_surface: location?.pool_surface || "",
-      chemical_preferences: location?.chemical_preferences || "",
-      // service_cost is stored in cents — the input is dollars.
-      service_cost: location?.service_cost != null ? (Number(location.service_cost) / 100).toFixed(2) : "",
-      service_notes: location?.service_notes || "", notes: location?.notes || "",
-      preferred_time: location?.preferred_time || "",
-      day_of_week: location?.day_of_week == null ? "unassigned" : String(location.day_of_week),
-      assigned_agent_id: location?.assigned_agent_id || "none",
-      visit_frequency: location?.visit_frequency || "weekly_maintenance",
-      zone: location?.zone || "",
-      has_spa: !!location?.has_spa,
-      has_screen_enclosure: !!location?.has_screen_enclosure,
-      heavy_debris_load: !!location?.heavy_debris_load,
-      active: location?.active !== false,
-    });
+    setLocForm(buildLocForm());
     setEditingDetails(true);
   };
 
@@ -751,17 +773,27 @@ export default function LocationDetail() {
     const addrError = validateAddressParts({ address: locForm.address, state: locForm.state, zip: locForm.zip });
     if (addrError) { toast({ title: "Check the address", description: addrError, variant: "destructive" }); return; }
     const costStr = locForm.service_cost?.replace(/[^0-9.]/g, "");
-    const newAgent = locForm.assigned_agent_id && locForm.assigned_agent_id !== "none" ? locForm.assigned_agent_id : null;
+    // "Multiple" is a display state, not a technician — it must never be written
+    // to agent_id.
+    const isMultiTech = locForm.assigned_agent_id === MULTI_TECH;
+    const newAgent = !isMultiTech && locForm.assigned_agent_id && locForm.assigned_agent_id !== "none"
+      ? locForm.assigned_agent_id
+      : null;
     // A pool that is (or is becoming) Monthly Active must have a service cost.
-    const willBeMonthly = !!location?.monthly_service_client || !!newAgent;
+    const willBeMonthly = !!location?.monthly_service_client || !!newAgent || isMultiTech;
     if (willBeMonthly && !(costStr && parseFloat(costStr) > 0)) {
       toast({ title: "Service Cost is required", description: "Monthly Active pools must have a service cost greater than $0.", variant: "destructive" });
       return;
     }
-    // NOTE: Sunday is 0 — `|| 1` silently converted Sunday to Monday.
-    const parsedDay = parseInt(locForm.day_of_week, 10);
-    const newDay = locForm.day_of_week === "unassigned" || !Number.isFinite(parsedDay) ? null : parsedDay;
-    const routeChanged = newAgent !== (location?.assigned_agent_id || null) || newDay !== (location?.day_of_week ?? null);
+    // Days are rows, so "which days" is a set, not a number. Sunday is 0, and
+    // an empty set is legitimate: the pool is simply not on anybody's route.
+    const newDays: number[] = Array.isArray(locForm.service_days) ? locForm.service_days : [];
+    const frequencyForDays = (locForm.visit_frequency as VisitFrequency) || "weekly";
+    const mismatch = dayCountMismatch(frequencyForDays, newDays.length);
+    if (mismatch) {
+      toast({ title: "Days don't match the frequency", description: mismatch, variant: "destructive" });
+      return;
+    }
     // If any address part changed, re-geocode using the FULL address
     // (street + city + state + zip) so the map pin lands on the right house.
     const addressChanged =
@@ -795,16 +827,23 @@ export default function LocationDetail() {
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
 
     const { error: waterError } = await updatePrimaryBodyOfWater(id!, {
-      pool_size: locForm.pool_size || null, pool_type: locForm.pool_type || null,
+      pool_size: locForm.pool_size || null,
+      // Saving null is a real answer ("nobody has decided yet"), never a default.
+      pool_type: toPoolClass(locForm.pool_type),
       surface_type: locForm.pool_surface || null, chemical_preferences: locForm.chemical_preferences || null,
     });
     if (waterError) { toast({ title: "Error", description: waterError.message, variant: "destructive" }); return; }
     const { error: spaError } = await setAttachedSpa(id!, !!locForm.has_spa);
     if (spaError) { toast({ title: "Error", description: spaError.message, variant: "destructive" }); return; }
-    const { error: routeError } = await upsertRouteAssignment(id!, {
-      agentId: newAgent, dayOfWeek: newDay, visitFrequency: frequency,
+    // One row per serviced weekday. Leaving the technician on "Multiple" passes
+    // `undefined`, which tells the reconciler not to touch who runs each day.
+    const { error: routeError, result: routeResult } = await setServiceDays(id!, {
+      days: newDays,
+      frequency,
+      agentId: locForm.assigned_agent_id === MULTI_TECH ? undefined : newAgent,
     });
     if (routeError) { toast({ title: "Error", description: routeError.message, variant: "destructive" }); return; }
+    const routeChanged = routeResult.changed;
     // Service cost is locked once set — only admins may change it.
     if (!serviceCostLocked && costStr && location?.customer_id) {
       // service_cost is stored in cents — convert dollars → cents on save.
@@ -1053,7 +1092,7 @@ export default function LocationDetail() {
                 { key: "name", label: "Location Name" },
                 { key: "city", label: "City *" }, { key: "state", label: "State *" }, { key: "zip", label: "Zip *" },
                 { key: "gate_code", label: "Gate Code" }, { key: "pet_info", label: "Pet Info" },
-                { key: "pool_size", label: "Pool Size" }, { key: "pool_type", label: "Pool Type" },
+                { key: "pool_size", label: "Pool Size" },
                 { key: "pool_surface", label: "Pool Surface" }, { key: "chemical_preferences", label: "Chemical Prefs" },
                 { key: "preferred_time", label: "Preferred Time" },
                 { key: "zone", label: "Zone (Inland / Coastal)" },
@@ -1072,29 +1111,67 @@ export default function LocationDetail() {
                 );
               })}
               <div className="rounded-lg border border-border p-3">
+                <Label className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Pool Class</Label>
+                <PoolClassSelect
+                  className="mt-1"
+                  value={locForm.pool_type}
+                  onChange={(v) => setLocForm(f => ({ ...f, pool_type: v }))}
+                />
+                <p className="text-[10px] text-muted-foreground mt-1">Drives pricing. Leave on “Please select” until it has been decided.</p>
+              </div>
+              <div className="rounded-lg border border-border p-3">
                 <Label className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Technician</Label>
                 <Select value={locForm.assigned_agent_id || "none"} onValueChange={(v) => setLocForm(f => ({ ...f, assigned_agent_id: v }))}>
                   <SelectTrigger className="mt-1"><SelectValue placeholder="Unassigned" /></SelectTrigger>
                   <SelectContent className="bg-popover z-50">
                     <SelectItem value="none">Unassigned</SelectItem>
+                    {/* Only offered while the days really are split; choosing a
+                        name from here puts every day on that one tech. */}
+                    {locForm.assigned_agent_id === MULTI_TECH && (
+                      <SelectItem value={MULTI_TECH}>Multiple ({scheduleTechNames.join(", ")})</SelectItem>
+                    )}
                     {techOptions.map((t: any) => (
                       <SelectItem key={t.id} value={t.id}>{t.name}</SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
+                {locForm.assigned_agent_id === MULTI_TECH && (
+                  <p className="text-[10px] text-muted-foreground mt-1">Split across techs — pick a name to move every day to one of them.</p>
+                )}
               </div>
               <div className="rounded-lg border border-border p-3">
-                <Label className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Day of Week</Label>
-                <Select value={locForm.day_of_week || "unassigned"} onValueChange={(v) => setLocForm(f => ({ ...f, day_of_week: v }))}>
-                  <SelectTrigger className="mt-1"><SelectValue placeholder="Unassigned" /></SelectTrigger>
+                <Label className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Frequency</Label>
+                <Select
+                  value={locForm.visit_frequency || "weekly"}
+                  onValueChange={(v) => setLocForm(f => ({ ...f, visit_frequency: v }))}
+                >
+                  <SelectTrigger className="mt-1" data-testid="service-frequency-select"><SelectValue /></SelectTrigger>
                   <SelectContent className="bg-popover z-50">
-                    <SelectItem value="unassigned">Unassigned</SelectItem>
-                    {[1, 2, 3, 4, 5, 6, 0].map((d) => (
-                      <SelectItem key={d} value={String(d)}>{getDayName(d)}</SelectItem>
+                    {/* "custom" is not offered, only preserved: it is what the
+                        importers record for a cadence with no enum member. */}
+                    {locForm.visit_frequency === "custom" && <SelectItem value="custom">Custom</SelectItem>}
+                    {SERVICE_FREQUENCY_OPTIONS.map((o) => (
+                      <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>
                     ))}
                   </SelectContent>
                 </Select>
-                <p className="text-[10px] text-muted-foreground mt-1">Changing the tech or day updates all future scheduled visits.</p>
+              </div>
+              <div className="rounded-lg border border-border p-3">
+                <Label className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Days</Label>
+                <ServiceDayPicker
+                  className="mt-2"
+                  value={Array.isArray(locForm.service_days) ? locForm.service_days : []}
+                  onChange={(days) => setLocForm(f => ({ ...f, service_days: days }))}
+                />
+                {(() => {
+                  const picked = Array.isArray(locForm.service_days) ? locForm.service_days : [];
+                  const mismatch = dayCountMismatch(locForm.visit_frequency as VisitFrequency, picked.length);
+                  if (mismatch) return <p className="text-[10px] text-destructive mt-1.5">{mismatch}</p>;
+                  if (picked.length === 0) {
+                    return <p className="text-[10px] text-muted-foreground mt-1.5">No days selected — saving takes this pool off the route.</p>;
+                  }
+                  return <p className="text-[10px] text-muted-foreground mt-1.5">Each day is its own stop. Changing the tech or days updates all future scheduled visits.</p>;
+                })()}
               </div>
               <div className="rounded-lg border border-border p-3 sm:col-span-2">
                 <Label className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Add-ons</Label>
@@ -1187,6 +1264,9 @@ export default function LocationDetail() {
                   { label: scheduleTechNames.length > 1 ? "Technicians" : "Technician", value: techsLabel },
                   { label: scheduleDays.length > 1 ? "Days" : "Day", value: daysLabel },
                   { label: scheduleFreqs.length > 1 ? "Frequencies" : "Frequency", value: freqLabel },
+                  // Not hidden behind the admin section: an undecided class is
+                  // something the office needs to see, because it blocks pricing.
+                  { label: "Pool Class", value: poolClassLabelText },
                   { label: "Preferred Time", value: location.preferred_time },
                   { label: "Gate Code", value: location.gate_code },
                   { label: "Pet Info", value: location.pet_info },
@@ -1223,7 +1303,6 @@ export default function LocationDetail() {
                   <div className="grid gap-3 sm:grid-cols-2 p-3 pt-0">
                     {[
                       { label: "Pool Size", value: location.pool_size },
-                      { label: "Pool Type", value: location.pool_type },
                       { label: "Pool Surface", value: location.pool_surface },
                       { label: "Zone", value: location.zone },
                       { label: "Add-ons", value: [

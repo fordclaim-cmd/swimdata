@@ -3,6 +3,7 @@ import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
 import { ScrollSentinel } from "@/components/ScrollSentinel";
 import { supabase } from "@/integrations/supabase/client";
 import { sbData } from "@/lib/sb";
+import { paginateAll } from "@/lib/paginate";
 import { useAuth } from "@/hooks/useAuth";
 import { usePermissions } from "@/hooks/usePermissions";
 import { PERMISSION_KEYS } from "@/lib/permission-keys";
@@ -138,8 +139,15 @@ export default function Invoices() {
   const { data: customers = [] } = useQuery({
     queryKey: ["customers-for-recurring"],
     queryFn: async () => {
-      const data = await sbData<any[]>(supabase.from("customers").select("id, name, email").eq("status", "active").order("name"));
-      return data || [];
+      // CustomerCombobox filters this array in the browser, so a customer that
+      // is not in it cannot be picked no matter what the operator types. The
+      // unpaged read returned 1000 of 1293 active customers and cut the
+      // alphabet off inside a name — 293 customers could not be billed from
+      // this tab. `name` repeats (220 active names are shared), so the id is
+      // what actually makes the page boundaries stable.
+      return await paginateAll<any>((from, to) =>
+        supabase.from("customers").select("id, name, email").eq("status", "active").order("name").order("id").range(from, to),
+      );
     },
     enabled: canAccess && activeTab === "recurring",
   });
@@ -164,12 +172,20 @@ export default function Invoices() {
   const { data: monthlyLocations = [], isLoading: monthlyLoading } = useQuery({
     queryKey: ["uninvoiced-monthly-locations"],
     queryFn: async () => {
-      const { data } = await supabase
-        .from("locations")
-        .select("id, name, address, customer_id, service_cost, customers(name, email)")
-        .eq("active", true)
-        .eq("monthly_service_client", true);
-      return data || [];
+      // This list is a worklist — every pool on it is money not yet billed —
+      // so a short list is a pool nobody invoices. 1078 monthly pools against
+      // PostgREST's 1000-row cap meant 78 were never offered. Page it, and
+      // tie-break the name order on the id so the two pages cannot overlap.
+      return await paginateAll<any>((from, to) =>
+        supabase
+          .from("locations")
+          .select("id, name, address, customer_id, service_cost, customers(name, email)")
+          .eq("active", true)
+          .eq("monthly_service_client", true)
+          .order("name")
+          .order("id")
+          .range(from, to),
+      );
     },
     enabled: canAccess && activeTab === "uninvoiced",
   });

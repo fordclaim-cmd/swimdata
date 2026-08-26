@@ -26,6 +26,28 @@ function raceTimeout<T>(p: PromiseLike<T>, ms = 6000): Promise<T | { __timeout: 
 const isOffline = () => typeof navigator !== "undefined" && navigator.onLine === false;
 const ROUTE_CACHE_VERSION = "v7";
 
+/**
+ * Page a query past PostgREST's 1000-row ceiling while keeping the
+ * `{ data, error }` shape the day-load callers destructure, and while staying
+ * lazy — nothing goes over the wire until the returned thunk is called, so the
+ * existing staging (visits first and painted, jobs and work orders after)
+ * is unchanged.
+ *
+ * paginateAll rejects on error; this resolves with `{ data: null, error }` so a
+ * failed read lands in the caller's existing error branch — which keeps the
+ * cached jobs/work orders on screen — instead of rejecting the race and being
+ * read as a timeout.
+ */
+function pagedRead<T>(
+  build: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: any }>,
+): () => Promise<{ data: T[] | null; error: any }> {
+  return () =>
+    paginateAll<T>(build).then(
+      (data) => ({ data, error: null }),
+      (error) => ({ data: null, error }),
+    );
+}
+
 /** Full display address: street, city, ST ZIP — used for both display and navigation. */
 function fullAddress(loc?: { address?: string | null; city?: string | null; state?: string | null; zip?: string | null } | null): string {
   if (!loc?.address) return "";
@@ -605,6 +627,15 @@ export default function RouteDashboard() {
   const visitsRequestSeq = useRef(0);
   const isReorderingRef = useRef(false);
 
+  // loadVisits needs the technician list, but only to label an offline cache
+  // entry -- nothing it FETCHES depends on it. Holding techs in the dependency
+  // array made the whole day reload every time loadTechs replaced the array
+  // (once from cache, again from the network), and MEASURED as the day's
+  // 259-stop joined query going out twice, ~840ms and ~1160ms, the first of
+  // which the request-sequence guard below then threw away. Reading it through
+  // a ref keeps the label current without making the fetch depend on it.
+  const techsRef = useRef<TechProfile[]>([]);
+
   // Dialogs
   const [moveDialog, setMoveDialog] = useState<{ visitId: string; newTechId: string } | null>(null);
   const [movePermanent, setMovePermanent] = useState(false);
@@ -652,6 +683,10 @@ export default function RouteDashboard() {
     }
     loadTechs();
   }, [user, authLoading, routeAccessLoading]);
+
+  // Mirror for loadVisits, which labels its offline cache entries from this
+  // list but must not refetch the day when the list is replaced.
+  useEffect(() => { techsRef.current = techs; }, [techs]);
 
   // Helpers
   const mapJobsToVisits = (jobsData: any[] | null): VisitWithLocation[] => {
@@ -775,29 +810,51 @@ export default function RouteDashboard() {
       return;
     }
 
-    const query = supabase
-      .from("visits")
-      .select(ROUTE_VISIT_SELECT)
-      .eq("scheduled_date", dateStr)
-      // Cancelled stops are not work: counting them inflated the day totals and
-      // the completion percentage, and surfaced stops for deactivated techs.
-      .neq("status", "cancelled")
-      .order("route_order", { ascending: true });
+    // These three reads ARE the day board, and all three were unpaged, so each
+    // stopped at PostgREST's 1000 rows with a 200 and no warning. MEASURED
+    // 2026-08-26 across every tenant: the busiest single day is 318
+    // non-cancelled visits, 6 jobs and 0 assigned work orders, and no day
+    // anywhere is over 900 — so the board is complete today and no number on
+    // screen moves. It stays complete until one big tenant or one heavy
+    // catch-up day, and the failure then is a dispatcher working a day board
+    // that is quietly missing stops.
+    //
+    // route_order is not a paging key — it repeats within a day and is null on
+    // plenty of rows — so `id` is the unique tie-break range paging needs. The
+    // server order is otherwise irrelevant: sortStops() re-sorts the combined
+    // list before any of it renders.
+    const readVisits = pagedRead<any>((from, to) =>
+      supabase
+        .from("visits")
+        .select(ROUTE_VISIT_SELECT)
+        .eq("scheduled_date", dateStr)
+        // Cancelled stops are not work: counting them inflated the day totals and
+        // the completion percentage, and surfaced stops for deactivated techs.
+        .neq("status", "cancelled")
+        .order("route_order", { ascending: true })
+        .order("id", { ascending: true })
+        .range(from, to));
 
-    const jobsQuery = supabase
-      .from("jobs")
-      .select("*, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
-      .eq("scheduled_date", dateStr)
-      .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]);
+    const readJobs = pagedRead<any>((from, to) =>
+      supabase
+        .from("jobs")
+        .select("*, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
+        .eq("scheduled_date", dateStr)
+        .in("status", ["unscheduled", "scheduled", "in_progress", "complete"])
+        .order("id", { ascending: true })
+        .range(from, to));
 
-    const requestsQuery = supabase
-      .from("work_orders")
-      .select("id, title, work_order_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
-      .eq("scheduled_date", dateStr)
-      .not("status", "in", "(closed,cancelled)")
-      .not("assigned_to", "is", null);
+    const readRequests = pagedRead<any>((from, to) =>
+      supabase
+        .from("work_orders")
+        .select("id, title, work_order_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
+        .eq("scheduled_date", dateStr)
+        .not("status", "in", "(closed,cancelled)")
+        .not("assigned_to", "is", null)
+        .order("id", { ascending: true })
+        .range(from, to));
 
-    const visitsRaced = await raceTimeout(query, 8000);
+    const visitsRaced = await raceTimeout(readVisits(), 8000);
     if (requestId !== visitsRequestSeq.current) return;
     if ((visitsRaced as any).__timeout) { setLoading(false); return; }
     const { data, error } = visitsRaced as any;
@@ -810,8 +867,8 @@ export default function RouteDashboard() {
     cacheSet(cacheKey, initialCombined);
 
     const [jobsResult, requestsResult] = await Promise.allSettled([
-      raceTimeout(jobsQuery, 4000),
-      raceTimeout(requestsQuery, 4000),
+      raceTimeout(readJobs(), 4000),
+      raceTimeout(readRequests(), 4000),
     ]);
     if (requestId !== visitsRequestSeq.current) return;
 
@@ -862,7 +919,7 @@ export default function RouteDashboard() {
           byTech.get(aid)!.push({ ...r, _isRequest: true });
         }
         for (const [techId, items] of byTech.entries()) {
-          const techName = techs.find((t) => t.user_id === techId)?.full_name || "Technician";
+          const techName = techsRef.current.find((t) => t.user_id === techId)?.full_name || "Technician";
           const stops = items.map((it: any) => {
             const isJob = !!it._isJob;
             const isRequest = !!it._isRequest;
@@ -897,7 +954,7 @@ export default function RouteDashboard() {
     }
 
     setLoading(false);
-  }, [dateStr, user, techs, authLoading, routeAccessLoading, canViewAllRoutes]);
+  }, [dateStr, user, authLoading, routeAccessLoading, canViewAllRoutes]);
 
   useEffect(() => { if (user && !authLoading && !routeAccessLoading) loadVisits(); }, [loadVisits, user, authLoading, routeAccessLoading]);
 
@@ -933,26 +990,69 @@ export default function RouteDashboard() {
 
       // Paged — PostgREST caps at 1000 rows, which would silently hide pools
       // or make already-scheduled ones look unscheduled.
-      const [allLocs, weekVisits] = await Promise.all([
-        paginateAll((from, to) =>
-          supabase.from("locations").select("*, customers(name)").eq("active", true).range(from, to)
+      //
+      // Both queries now carry `.order("id")`. paginateAll fetches pages
+      // concurrently, and an unordered `range()` is only ever "some 1000 rows
+      // in whatever order the planner picked" -- overlapping requests made that
+      // a real risk of a pool appearing on two pages while another appeared on
+      // none. The id is unique, so the window is closed.
+      //
+      // The locations select was `*`: 33 columns per row, 1420 rows, to render
+      // a name, an address, a regular day and a frequency badge. It asks for
+      // what the bin prints and what handleDirectAssign needs to write.
+      //
+      // The owning customer's name is fetched BESIDE the pools rather than
+      // embedded in them. That embed was this page's tail: MEASURED at 1178ms
+      // for the two pages of 1420 pools against 949ms for the same pools
+      // without it, while the whole 1503-row id/name list is 241ms on its own
+      // and rides along in the same wave. locations is already the slowest
+      // table here -- 569ms just to return 1000 bare ids where customers takes
+      // 240ms -- so it is the last table worth asking to carry a join.
+      const [allLocs, weekVisits, customerNames] = await Promise.all([
+        paginateAll<any>((from, to) =>
+          supabase
+            .from("locations")
+            .select("id, name, address, city, state, zip, day_of_week, visit_frequency, customer_id")
+            .eq("active", true)
+            .order("id", { ascending: true })
+            .range(from, to)
         ),
-        paginateAll((from, to) =>
+        paginateAll<any>((from, to) =>
           supabase
             .from("visits")
             .select("property_id")
             .gte("scheduled_date", weekKey)
             .lte("scheduled_date", weekEndStr)
             .neq("status", "cancelled")
+            .order("id", { ascending: true })
+            .range(from, to)
+        ),
+        paginateAll<any>((from, to) =>
+          supabase
+            .from("customers")
+            .select("id, name")
+            .order("id", { ascending: true })
             .range(from, to)
         ),
       ]).catch((err) => {
         console.error("[RouteDashboard] unscheduled load failed", err);
-        return [null, null] as any;
+        return [null, null, null] as any;
       });
       if (cancelled || !allLocs) return;
       const scheduledLocIds = new Set((weekVisits || []).map((v: any) => v.property_id));
-      setUnscheduledLocations(allLocs.filter((l) => !scheduledLocIds.has(l.id)));
+      const customerNameById = new Map<string, string>(
+        (customerNames || []).map((c: any) => [c.id as string, c.name as string]),
+      );
+      setUnscheduledLocations(
+        allLocs
+          .filter((l: any) => !scheduledLocIds.has(l.id))
+          // Re-shaped to the `customers: { name }` the bin's card and its
+          // search box already read, so only the fetch changed.
+          .map((l: any) => ({
+            ...l,
+            customers: l.customer_id ? { name: customerNameById.get(l.customer_id) ?? null } : null,
+          })),
+      );
     }
     loadUnscheduled();
     return () => { cancelled = true; };
@@ -1089,6 +1189,10 @@ export default function RouteDashboard() {
     // Optimistically remove from unscheduled bin so the UI updates immediately.
     setUnscheduledLocations((curr) => curr.filter((l) => l.id !== loc.id));
 
+    // Set only on the recurring path, where the series is upserted and some of
+    // it may be absorbed by an existing booking.
+    let scheduled: { written: number; intended: number } | null = null;
+
     if (recurring) {
       const dayOfWeek = loc.day_of_week ?? selectedDate.getDay();
       const frequency = loc.visit_frequency || "weekly_maintenance";
@@ -1131,15 +1235,62 @@ export default function RouteDashboard() {
       const uniqueDates = new Map<string, any>();
       inserts.forEach(i => uniqueDates.set(i.scheduled_date, i));
       const uniqueInserts = Array.from(uniqueDates.values());
-      for (let i = 0; i < uniqueInserts.length; i += 50) {
-        const batch = uniqueInserts.slice(i, i + 50);
-        const { error } = await supabase.from("visits").upsert(batch, { onConflict: "route_assignment_id,scheduled_date", ignoreDuplicates: true });
-        if (error) {
-          toast({ title: "Error", description: error.message, variant: "destructive" });
-          setUnscheduledLocations((curr) => (curr.find((l) => l.id === loc.id) ? curr : [loc, ...curr]));
-          return;
-        }
+
+      // The collision has to be found BEFORE the insert. PostgREST cannot
+      // express the ON CONFLICT this needs.
+      //
+      // The old comment here claimed that dropping the onConflict target makes
+      // PostgREST emit an untargeted ON CONFLICT DO NOTHING that absorbs either
+      // unique key. MEASURED against this database, through the app's own
+      // session, it does not: `Prefer: resolution=ignore-duplicates` with no
+      // `on_conflict` parameter targets the PRIMARY KEY alone.
+      //   * all-new rows                      -> 201, every row returned
+      //   * a row carrying a duplicate id      -> 201, zero rows returned
+      //   * a row hitting visits_assignment_date_uk        -> 409 / 23505
+      //   * a row hitting visits_one_live_per_property_date -> 409 / 23505
+      // Both partial indexes therefore reject the WHOLE batch, and 51 free
+      // dates were being thrown away because the 52nd was taken -- after the
+      // route_assignment row had already been written, leaving an assignment
+      // with no visits behind it.
+      //
+      // So ask which dates are already live for this pool, insert only the
+      // rest, and count what came back. Only the property/date key needs
+      // asking about: the route_assignment row was created a few lines up, so
+      // nothing can be pointing at it yet. The filter mirrors that index's
+      // predicate exactly -- status <> 'cancelled' AND job_id IS NULL.
+      const { data: booked, error: bookedErr } = await supabase
+        .from("visits")
+        .select("scheduled_date")
+        .eq("property_id", loc.id)
+        .in("scheduled_date", uniqueInserts.map((r) => r.scheduled_date))
+        .neq("status", "cancelled")
+        .is("job_id", null);
+      if (bookedErr) {
+        toast({ title: "Error", description: bookedErr.message, variant: "destructive" });
+        setUnscheduledLocations((curr) => (curr.find((l) => l.id === loc.id) ? curr : [loc, ...curr]));
+        return;
       }
+      const taken = new Set((booked || []).map((r: any) => r.scheduled_date as string));
+      const free = uniqueInserts.filter((r) => !taken.has(r.scheduled_date));
+
+      let written = 0;
+      for (let i = 0; i < free.length; i += 50) {
+        const batch = free.slice(i, i + 50);
+        const { data: landed, error } = await supabase.from("visits").insert(batch).select("id");
+        if (error) {
+          // 23505 here means another dispatcher claimed one of these dates
+          // between the read above and this write. Stop and report the split
+          // rather than dressing a race up as a failure of the whole assign.
+          if ((error as any).code !== "23505") {
+            toast({ title: "Error", description: error.message, variant: "destructive" });
+            setUnscheduledLocations((curr) => (curr.find((l) => l.id === loc.id) ? curr : [loc, ...curr]));
+            return;
+          }
+          break;
+        }
+        written += landed?.length ?? 0;
+      }
+      scheduled = { written, intended: uniqueInserts.length };
     } else {
       const { error } = await supabase.from("visits").insert({
         property_id: loc.id,
@@ -1156,7 +1307,19 @@ export default function RouteDashboard() {
       }
     }
 
-    toast({ title: `Assigned to route${recurring ? " (recurring + permanent)" : ""}` });
+    if (scheduled && scheduled.written < scheduled.intended) {
+      // The dispatcher needs the shortfall, not a success toast that covers it:
+      // the dates that collided are already on someone's route and were left
+      // exactly as they were.
+      const alreadyBooked = scheduled.intended - scheduled.written;
+      toast({
+        title: `Scheduled ${scheduled.written} of ${scheduled.intended} visits`,
+        description: `${alreadyBooked} date${alreadyBooked === 1 ? " was" : "s were"} already booked for this pool and left unchanged.`,
+        variant: scheduled.written === 0 ? "destructive" : undefined,
+      });
+    } else {
+      toast({ title: `Assigned to route${recurring ? " (recurring + permanent)" : ""}` });
+    }
     loadVisits();
   };
 

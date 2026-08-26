@@ -68,14 +68,36 @@ Deno.serve(async (req) => {
       .maybeSingle();
     if (!customer) return json({ error: "Client not found" }, 404);
 
-    const { data: settings } = await supabase
-      .from("company_settings")
-      .select("company_name, company_email")
-      .eq("company_id", caller.companyId)
-      .limit(1)
-      .maybeSingle();
-    const companyName = settings?.company_name || "Florida's Best Pools";
-    const companyEmail = settings?.company_email || null;
+    // The column is `email` — `company_email` has never existed, so this select
+    // returned 42703 and the discarded error left `settings` null. Both
+    // fallbacks then fired on every send: companyEmail went null, and
+    // companyName became a hardcoded literal naming ONE real tenant, so every
+    // other company's autopay mail went out branded as that company.
+    //
+    // The fallback is now the caller's own `companies.name` (NOT NULL), so a
+    // tenant with no company_settings row still gets its own name and never
+    // somebody else's.
+    const [{ data: settings, error: settingsErr }, { data: company, error: companyErr }] =
+      await Promise.all([
+        supabase
+          .from("company_settings")
+          .select("company_name, email")
+          .eq("company_id", caller.companyId)
+          .limit(1)
+          .maybeSingle(),
+        supabase
+          .from("companies")
+          .select("name")
+          .eq("id", caller.companyId)
+          .maybeSingle(),
+      ]);
+    if (settingsErr || companyErr) {
+      console.error("[send-autopay-link] branding lookup failed", settingsErr ?? companyErr);
+      return json({ error: "Could not load company settings" }, 500);
+    }
+    const companyName = settings?.company_name || company?.name;
+    if (!companyName) return json({ error: "Company profile is missing a name" }, 500);
+    const companyEmail = settings?.email || null;
 
     const total = items.reduce((s, i) => s + (Number(i.unit_amount) || 0), 0);
     const achTotal =

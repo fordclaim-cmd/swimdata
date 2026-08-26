@@ -83,7 +83,11 @@ export default function RouteAssignments() {
               .from("locations")
               .select("id, name, address, lat, lng, day_of_week, visit_frequency, assigned_agent_id, customers(name)")
               .eq("active", true)
+              // Address is very nearly unique here but not actually so (one
+              // duplicated address today), and "nearly" decides nothing at a
+              // page boundary. Tie-break on id.
               .order("address")
+              .order("id")
               .range(from, to)
           ),
           paginateAll((from, to) =>
@@ -91,7 +95,14 @@ export default function RouteAssignments() {
               .from("route_assignments")
               .select("id, property_id, agent_id, day_of_week, visit_frequency, route_order, locations(id, name, address, lat, lng, customers(name))")
               .eq("active", true)
+              // route_order is 1..n per tech per day, so a whole week collapses
+              // onto ~200 values and the 1000-row page boundary falls in the
+              // middle of a pile of them. It decided nothing there: stops
+              // duplicated onto one page and vanished from the map entirely.
+              // Keep route_order first — it drives the polyline order — and
+              // tie-break on the assignment id.
               .order("route_order")
+              .order("id")
               .range(from, to)
           ),
         ]);

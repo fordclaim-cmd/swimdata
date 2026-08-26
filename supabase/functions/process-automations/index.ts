@@ -66,172 +66,257 @@ Deno.serve(async (req) => {
     const now = new Date();
     const todayStr = now.toISOString().split("T")[0];
 
-    // Get company settings once
-    const { data: companySettings } = await supabase
-      .from("company_settings")
-      .select("company_name, website")
-      .eq("id", 1)
-      .maybeSingle();
-
-    const companyName = companySettings?.company_name || "Our Team";
-
-    // ── 1. Auto-cancel enrollments where invoice is paid ─────
-    const { data: activeEnrollments } = await supabase
-      .from("automation_enrollments")
-      .select("id, invoice_id, invoices(status, amount_paid, amount_due)")
-      .eq("status", "active")
-      .not("invoice_id", "is", null);
-
-    if (activeEnrollments) {
-      for (const enrollment of activeEnrollments) {
-        const invoice = (enrollment as any).invoices;
-        if (invoice && (invoice.status === "paid" || invoice.amount_paid >= invoice.amount_due)) {
-          await supabase
-            .from("automation_enrollments")
-            .update({ status: "completed", completed_at: now.toISOString() })
-            .eq("id", enrollment.id);
-        }
-      }
-    }
-
-    // ── 2. Auto-enroll based on trigger type ─────────────────
-    const { data: activeSequences } = await supabase
-      .from("automation_sequences")
-      .select("id, trigger_type")
-      .eq("is_active", true);
-
-    if (activeSequences) {
-      for (const seq of activeSequences) {
-        if (seq.trigger_type === "invoice_overdue") {
-          // Enroll invoices that are overdue (due_date < today, not paid/void/draft)
-          const { data: overdueInvoices } = await supabase
-            .from("invoices")
-            .select("id, customer_id, due_date, status")
-            .lt("due_date", todayStr)
-            .not("status", "in", '("paid","void","draft")')
-            .gt("amount_due", 0);
-
-          if (overdueInvoices) {
-            const { data: existing } = await supabase
-              .from("automation_enrollments")
-              .select("invoice_id")
-              .eq("sequence_id", seq.id)
-              .in("status", ["active", "completed"]);
-
-            const enrolled = new Set((existing || []).map((e: any) => e.invoice_id));
-
-            for (const inv of overdueInvoices) {
-              if (!enrolled.has(inv.id)) {
-                await supabase.from("automation_enrollments").insert({
-                  sequence_id: seq.id,
-                  customer_id: inv.customer_id,
-                  invoice_id: inv.id,
-                  current_step_order: 0,
-                  status: "active",
-                });
-              }
-            }
-          }
-        } else if (seq.trigger_type === "review_request") {
-          // Enroll customers with a recently completed visit (last 24h) who haven't been enrolled
-          const yesterday = new Date(now.getTime() - 86400000).toISOString().split("T")[0];
-          const { data: recentVisits } = await supabase
-            .from("visits")
-            .select("id, location_id, locations(customer_id)")
-            .eq("status", "completed")
-            .gte("completed_at", yesterday + "T00:00:00Z");
-
-          if (recentVisits) {
-            const { data: existing } = await supabase
-              .from("automation_enrollments")
-              .select("customer_id")
-              .eq("sequence_id", seq.id)
-              .in("status", ["active", "completed"]);
-
-            const enrolled = new Set((existing || []).map((e: any) => e.customer_id));
-
-            for (const visit of recentVisits) {
-              const customerId = (visit as any).locations?.customer_id;
-              if (customerId && !enrolled.has(customerId)) {
-                await supabase.from("automation_enrollments").insert({
-                  sequence_id: seq.id,
-                  customer_id: customerId,
-                  current_step_order: 0,
-                  status: "active",
-                });
-              }
-            }
-          }
-        } else if (seq.trigger_type === "welcome") {
-          // Enroll new active customers (created in last 24h) who haven't been enrolled
-          const yesterday = new Date(now.getTime() - 86400000).toISOString();
-          const { data: newCustomers } = await supabase
-            .from("customers")
-            .select("id")
-            .eq("status", "active")
-            .gte("created_at", yesterday);
-
-          if (newCustomers) {
-            const { data: existing } = await supabase
-              .from("automation_enrollments")
-              .select("customer_id")
-              .eq("sequence_id", seq.id)
-              .in("status", ["active", "completed"]);
-
-            const enrolled = new Set((existing || []).map((e: any) => e.customer_id));
-
-            for (const cust of newCustomers) {
-              if (!enrolled.has(cust.id)) {
-                await supabase.from("automation_enrollments").insert({
-                  sequence_id: seq.id,
-                  customer_id: cust.id,
-                  current_step_order: 0,
-                  status: "active",
-                });
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // ── 3. Process pending steps ─────────────────────────────
-    const { data: pendingEnrollments } = await supabase
-      .from("automation_enrollments")
-      .select(`
-        id, sequence_id, customer_id, invoice_id, current_step_order, last_step_sent_at, enrolled_at,
-        customers(name, email, phone),
-        invoices(invoice_number, amount_due, due_date, stripe_invoice_id, id)
-      `)
-      .eq("status", "active");
-
-    // Lazy-init Stripe
+    // Lazy-init Stripe (once for the whole sweep, not once per tenant)
     let stripe: any = null;
     const getStripe = () => {
       if (!stripe) stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") || "", { apiVersion: "2025-08-27.basil" });
       return stripe;
     };
 
-    if (pendingEnrollments) {
-      for (const enrollment of pendingEnrollments) {
+    // This is a platform-wide cron on a SERVICE-ROLE client, so RLS is off and
+    // nothing scopes a query except the query itself. Sweeping every tenant is
+    // the right shape for this job; issuing ONE query across all of them was
+    // not. It mixed every company's enrollments, invoices, visits and customers
+    // into a single pass — and PostgREST's 1000-row cap then made *which*
+    // tenants got processed a function of row order.
+    //
+    // So: loop per company, fence every read with .eq("company_id", ...), and
+    // pass company_id explicitly on every insert. That last part is not
+    // optional — these columns are NOT NULL and default to auth_company_id(),
+    // which is NULL under the service role, so an insert that omits it fails.
+    const { data: companies, error: companiesError } = await supabase
+      .from("companies")
+      .select("id, name");
+    if (companiesError) throw companiesError;
+
+    for (const company of companies ?? []) {
+      const companyId = company.id as string;
+
+      // Per-tenant branding. This used to filter `.eq("id", 1)` against a uuid
+      // column, so it failed 22P02 on every run; the discarded error left
+      // companySettings undefined and every tenant's mail went out signed
+      // "Our Team". The fallback is now the company's own name.
+      const { data: companySettings, error: settingsError } = await supabase
+        .from("company_settings")
+        .select("company_name, website, social_google")
+        .eq("company_id", companyId)
+        .maybeSingle();
+      if (settingsError) {
+        console.error("company_settings lookup failed", { companyId, error: settingsError });
+        continue;
+      }
+
+      const companyName = companySettings?.company_name || company.name;
+      // Was a hardcoded g.page link belonging to ONE real tenant, mailed to
+      // every other tenant's customers. Each company's review link is its own.
+      const reviewLink = companySettings?.social_google || "";
+
+      // ── 1. Auto-cancel enrollments where invoice is paid ─────
+      const { data: activeEnrollments, error: activeEnrollmentsError } = await supabase
+        .from("automation_enrollments")
+        .select("id, invoice_id, invoices(status, amount_paid, amount_due)")
+        .eq("company_id", companyId)
+        .eq("status", "active")
+        .not("invoice_id", "is", null);
+      if (activeEnrollmentsError) {
+        console.error("active enrollment lookup failed", { companyId, error: activeEnrollmentsError });
+        continue;
+      }
+
+      for (const enrollment of activeEnrollments ?? []) {
+        const invoice = (enrollment as any).invoices;
+        if (invoice && (invoice.status === "paid" || invoice.amount_paid >= invoice.amount_due)) {
+          await supabase
+            .from("automation_enrollments")
+            .update({ status: "completed", completed_at: now.toISOString() })
+            .eq("id", enrollment.id)
+            .eq("company_id", companyId);
+        }
+      }
+
+      // ── 2. Auto-enroll based on trigger type ─────────────────
+      const { data: activeSequences, error: activeSequencesError } = await supabase
+        .from("automation_sequences")
+        .select("id, trigger_type")
+        .eq("company_id", companyId)
+        .eq("is_active", true);
+      if (activeSequencesError) {
+        console.error("sequence lookup failed", { companyId, error: activeSequencesError });
+        continue;
+      }
+
+      for (const seq of activeSequences ?? []) {
+        if (seq.trigger_type === "invoice_overdue") {
+          // Enroll invoices that are overdue (due_date < today, not paid/void/draft)
+          const { data: overdueInvoices, error: overdueError } = await supabase
+            .from("invoices")
+            .select("id, customer_id, due_date, status")
+            .eq("company_id", companyId)
+            .lt("due_date", todayStr)
+            .not("status", "in", '("paid","void","draft")')
+            .gt("amount_due", 0);
+          if (overdueError) {
+            console.error("overdue invoice lookup failed", { companyId, error: overdueError });
+            continue;
+          }
+
+          const { data: existing, error: existingError } = await supabase
+            .from("automation_enrollments")
+            .select("invoice_id")
+            .eq("company_id", companyId)
+            .eq("sequence_id", seq.id)
+            .in("status", ["active", "completed"]);
+          // Discarding this error reads as "nobody is enrolled yet", which
+          // would re-enroll every overdue invoice on the tenant, every hour.
+          if (existingError) {
+            console.error("enrollment dedupe lookup failed", { companyId, error: existingError });
+            continue;
+          }
+
+          const enrolled = new Set((existing ?? []).map((e: any) => e.invoice_id));
+
+          for (const inv of overdueInvoices ?? []) {
+            if (!enrolled.has(inv.id)) {
+              await supabase.from("automation_enrollments").insert({
+                company_id: companyId,
+                sequence_id: seq.id,
+                customer_id: inv.customer_id,
+                invoice_id: inv.id,
+                current_step_order: 0,
+                status: "active",
+              });
+            }
+          }
+        } else if (seq.trigger_type === "review_request") {
+          // Enroll customers with a recently completed visit (last 24h) who haven't been enrolled
+          const yesterday = new Date(now.getTime() - 86400000).toISOString().split("T")[0];
+          // visits.location_id has never existed — the column is property_id —
+          // so this 42703'd, and the discarded error left recentVisits
+          // undefined, which reads exactly like "no completed visits
+          // yesterday". This automation has enrolled NOBODY, ever.
+          const { data: recentVisits, error: recentVisitsError } = await supabase
+            .from("visits")
+            .select("id, property_id, properties(customer_id)")
+            .eq("company_id", companyId)
+            .eq("status", "completed")
+            .gte("completed_at", yesterday + "T00:00:00Z");
+          if (recentVisitsError) {
+            console.error("recent visit lookup failed", { companyId, error: recentVisitsError });
+            continue;
+          }
+
+          const { data: existing, error: existingError } = await supabase
+            .from("automation_enrollments")
+            .select("customer_id")
+            .eq("company_id", companyId)
+            .eq("sequence_id", seq.id)
+            .in("status", ["active", "completed"]);
+          if (existingError) {
+            console.error("enrollment dedupe lookup failed", { companyId, error: existingError });
+            continue;
+          }
+
+          const enrolled = new Set((existing ?? []).map((e: any) => e.customer_id));
+
+          for (const visit of recentVisits ?? []) {
+            const customerId = (visit as any).properties?.customer_id;
+            if (customerId && !enrolled.has(customerId)) {
+              // Two completed visits for one customer in the window must not
+              // become two enrollments — the dedupe set has to grow as we go.
+              enrolled.add(customerId);
+              await supabase.from("automation_enrollments").insert({
+                company_id: companyId,
+                sequence_id: seq.id,
+                customer_id: customerId,
+                current_step_order: 0,
+                status: "active",
+              });
+            }
+          }
+        } else if (seq.trigger_type === "welcome") {
+          // Enroll new active customers (created in last 24h) who haven't been enrolled
+          const yesterday = new Date(now.getTime() - 86400000).toISOString();
+          const { data: newCustomers, error: newCustomersError } = await supabase
+            .from("customers")
+            .select("id")
+            .eq("company_id", companyId)
+            .eq("status", "active")
+            .gte("created_at", yesterday);
+          if (newCustomersError) {
+            console.error("new customer lookup failed", { companyId, error: newCustomersError });
+            continue;
+          }
+
+          const { data: existing, error: existingError } = await supabase
+            .from("automation_enrollments")
+            .select("customer_id")
+            .eq("company_id", companyId)
+            .eq("sequence_id", seq.id)
+            .in("status", ["active", "completed"]);
+          if (existingError) {
+            console.error("enrollment dedupe lookup failed", { companyId, error: existingError });
+            continue;
+          }
+
+          const enrolled = new Set((existing ?? []).map((e: any) => e.customer_id));
+
+          for (const cust of newCustomers ?? []) {
+            if (!enrolled.has(cust.id)) {
+              await supabase.from("automation_enrollments").insert({
+                company_id: companyId,
+                sequence_id: seq.id,
+                customer_id: cust.id,
+                current_step_order: 0,
+                status: "active",
+              });
+            }
+          }
+        }
+      }
+
+      // ── 3. Process pending steps ─────────────────────────────
+      const { data: pendingEnrollments, error: pendingError } = await supabase
+        .from("automation_enrollments")
+        .select(`
+          id, sequence_id, customer_id, invoice_id, current_step_order, last_step_sent_at, enrolled_at,
+          customers(name, email, phone),
+          invoices(invoice_number, amount_due, due_date, stripe_invoice_id, id)
+        `)
+        .eq("company_id", companyId)
+        .eq("status", "active");
+      if (pendingError) {
+        console.error("pending enrollment lookup failed", { companyId, error: pendingError });
+        continue;
+      }
+
+      for (const enrollment of pendingEnrollments ?? []) {
         const customer = (enrollment as any).customers;
         const invoice = (enrollment as any).invoices;
         if (!customer) continue;
 
         // Get the current step (skip inactive steps)
-        const { data: step } = await supabase
+        const { data: step, error: stepError } = await supabase
           .from("automation_steps")
           .select("*")
+          .eq("company_id", companyId)
           .eq("sequence_id", enrollment.sequence_id)
           .eq("step_order", enrollment.current_step_order)
           .maybeSingle();
+        // A failed lookup is NOT "the sequence ran out of steps". Discarding it
+        // would complete the enrollment below and silently drop the remaining
+        // messages.
+        if (stepError) {
+          console.error("step lookup failed", { companyId, enrollmentId: enrollment.id, error: stepError });
+          continue;
+        }
 
         if (!step) {
           // No more steps — complete the enrollment
           await supabase
             .from("automation_enrollments")
             .update({ status: "completed", completed_at: now.toISOString() })
-            .eq("id", enrollment.id);
+            .eq("id", enrollment.id)
+            .eq("company_id", companyId);
           continue;
         }
 
@@ -240,7 +325,8 @@ Deno.serve(async (req) => {
           await supabase
             .from("automation_enrollments")
             .update({ current_step_order: enrollment.current_step_order + 1 })
-            .eq("id", enrollment.id);
+            .eq("id", enrollment.id)
+            .eq("company_id", companyId);
           continue;
         }
 
@@ -281,8 +367,20 @@ Deno.serve(async (req) => {
           }
         }
 
-        // Google review link
-        const reviewLink = "https://g.page/r/CcgSyCrtoI7OEBM/review";
+        // A review step with no configured link would mail a dangling
+        // "leave us a review at ". Hold the enrollment where it is rather than
+        // sending that or silently dropping the step — it delivers on the next
+        // tick once the tenant fills in its review URL.
+        const needsReviewLink =
+          String(step.body_template ?? "").includes("{{review_link}}") ||
+          String(step.subject ?? "").includes("{{review_link}}");
+        if (needsReviewLink && !reviewLink) {
+          console.error("review step held: company has no social_google review link configured", {
+            companyId,
+            enrollmentId: enrollment.id,
+          });
+          continue;
+        }
 
         const vars: Record<string, string> = {
           "{{customer_name}}": customer.name || "Customer",
@@ -357,23 +455,31 @@ Deno.serve(async (req) => {
 
         // Advance to next step
         const nextStepOrder = enrollment.current_step_order + 1;
-        const { data: nextStep } = await supabase
+        const { data: nextStep, error: nextStepError } = await supabase
           .from("automation_steps")
           .select("id")
+          .eq("company_id", companyId)
           .eq("sequence_id", enrollment.sequence_id)
           .gte("step_order", nextStepOrder)
           .order("step_order", { ascending: true })
           .limit(1)
           .maybeSingle();
+        // "No next step" completes the enrollment, so a swallowed error here
+        // ends a sequence early and drops every message after this one.
+        if (nextStepError) {
+          console.error("next step lookup failed", { companyId, enrollmentId: enrollment.id, error: nextStepError });
+          continue;
+        }
 
         await supabase
           .from("automation_enrollments")
           .update({
-            current_step_order: nextStep ? nextStep.id ? nextStepOrder : nextStepOrder : nextStepOrder,
+            current_step_order: nextStepOrder,
             last_step_sent_at: now.toISOString(),
             ...(nextStep ? {} : { status: "completed", completed_at: now.toISOString() }),
           })
-          .eq("id", enrollment.id);
+          .eq("id", enrollment.id)
+          .eq("company_id", companyId);
 
         console.log(
           `Sent step ${step.step_order} (${sent.join("+") || "none"}) for enrollment ${enrollment.id} to ${customer.name}`

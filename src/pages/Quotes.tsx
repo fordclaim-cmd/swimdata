@@ -80,7 +80,11 @@ export default function Quotes() {
         supabase
           .from("quotes")
           .select("*, customers(name, email), locations(name, address, city, state, zip)")
+          // Quotes get imported in batches: 240 rows share only 122 distinct
+          // created_at values, so created_at is a weak sort key here even though
+          // it happens to fit on one page today. Tie-break on id.
           .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
           .range(from, to)
       );
       return data as any[];

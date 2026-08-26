@@ -3,6 +3,7 @@ import { findCustomerByPhone, DUPLICATE_PHONE_MESSAGE } from "@/lib/duplicate-ph
 import { useState, useEffect } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { useAuth } from "@/hooks/useAuth";
 import { ArrowLeft, Plus, User, MapPin, Loader2, Megaphone } from "lucide-react";
 import { toast } from "sonner";
@@ -40,6 +41,8 @@ export default function AddCustomer() {
   const [step, setStep] = useState<"customer" | "pool">("customer");
   const [saving, setSaving] = useState(false);
   const [existingCustomers, setExistingCustomers] = useState<any[]>([]);
+  const [customerListError, setCustomerListError] = useState(false);
+  const [customerListReload, setCustomerListReload] = useState(0);
   const [useExisting, setUseExisting] = useState(true);
 
   // Customer/Lead fields
@@ -104,11 +107,34 @@ export default function AddCustomer() {
     }
   };
 
+  // .limit(2000) never lifted PostgREST's 1000-row ceiling, so the combobox
+  // stopped at the first 1000 names alphabetically and everyone after them
+  // looked like a new customer. (id, name) is small enough to hold in full.
+  //
+  // paginateAll throws if ANY page errors, and swallowing that left the picker
+  // empty and silent — which reads as "this company has no customers" and ends
+  // in the same duplicate the paging was added to prevent. A short list and an
+  // empty one are the same lie told at different volumes; say it failed and
+  // offer the retry instead.
   useEffect(() => {
-    supabase.from("customers").select("id, name").order("name").limit(2000).then(({ data }) => {
-      if (data) setExistingCustomers(data);
-    });
-  }, []);
+    let cancelled = false;
+    paginateAll<{ id: string; name: string }>((from, to) =>
+      supabase.from("customers").select("id, name").order("name").order("id").range(from, to)
+    )
+      .then((rows) => {
+        if (cancelled) return;
+        setExistingCustomers(rows);
+        setCustomerListError(false);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.error("[AddCustomer] customer list failed to load", err);
+        setExistingCustomers([]);
+        setCustomerListError(true);
+        toast.error("Could not load the customer list — search may miss existing customers.");
+      });
+    return () => { cancelled = true; };
+  }, [customerListReload]);
 
   useEffect(() => {
     supabase.from("profiles").select("user_id, full_name").order("full_name").then(({ data }) => {
@@ -293,6 +319,19 @@ export default function AddCustomer() {
                     onValueChange={setCustomerId}
                     placeholder="Search by full name..."
                   />
+                  {customerListError && (
+                    <p className="mt-2 text-sm text-destructive">
+                      The customer list did not load, so this picker is empty — it is not
+                      that there are no customers. Retry before adding a new one.{" "}
+                      <button
+                        type="button"
+                        onClick={() => setCustomerListReload((n) => n + 1)}
+                        className="font-medium underline"
+                      >
+                        Retry
+                      </button>
+                    </p>
+                  )}
                 </div>
               </div>
             ) : (

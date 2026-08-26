@@ -1,4 +1,5 @@
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { tenantPath } from "@/lib/storage-paths";
 import { cacheGet, cacheSet } from "@/lib/offline-cache";
 import { toDateOnlyString } from "@/lib/date-only";
@@ -122,9 +123,13 @@ export const VISIT_TYPE_OPTIONS: Record<string, string> = {
  * Distinct from VISIT_TYPE_LABELS; see the note above.
  */
 export const VISIT_FREQUENCY_LABELS: Record<string, string> = {
+  // "2x/3x/4x" is how the office says it out loud, and the multiplier is the
+  // number of weekday rows the pool carries.
   weekly: "Weekly",
-  twice_weekly: "Twice Weekly",
-  biweekly: "Bi-Weekly",
+  twice_weekly: "Weekly 2x",
+  three_times_weekly: "Weekly 3x",
+  four_times_weekly: "Weekly 4x",
+  biweekly: "Biweekly",
   monthly: "Monthly",
   custom: "Custom",
   // legacy values, read-only
@@ -132,6 +137,12 @@ export const VISIT_FREQUENCY_LABELS: Record<string, string> = {
   biweekly_maintenance: "Bi-Weekly Maintenance",
   triweekly_maintenance: "Tri-Weekly Maintenance",
 };
+
+/** Frequency as a person reads it, falling back to the raw enum member. */
+export function frequencyLabel(value: string | null | undefined): string {
+  if (!value) return "—";
+  return VISIT_FREQUENCY_LABELS[value] || value;
+}
 
 export const VISIT_STATUS_LABELS: Record<string, string> = {
   scheduled: "Scheduled",
@@ -185,20 +196,33 @@ export async function fetchVisitsByDate(date: string) {
   return data || [];
 }
 
-// Fetch all locations assigned to the logged-in agent
+// Fetch all locations assigned to the logged-in agent.
+//
+// Paged. "All" is the contract this function's callers rely on, and one route
+// is not comfortably under PostgREST's 1000-row ceiling any more: the busiest
+// agent in the volume tenant already holds 762 pools. Unpaged, the day that
+// route passes 1000 the tech app would quietly drop the tail with no error.
+// day_of_week is far from unique (seven values over hundreds of rows), so it
+// cannot be the sort key on its own — the primary key breaks the ties.
 export async function fetchMyLocations() {
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return [];
 
-  const { data, error } = await supabase
-    .from("locations")
-    .select("*, customers(*)")
-    .eq("assigned_agent_id", user.id)
-    .eq("active", true)
-    .order("day_of_week");
-
-  if (error) { console.error(error); return []; }
-  return data || [];
+  try {
+    return await paginateAll<any>((from, to) =>
+      supabase
+        .from("locations")
+        .select("*, customers(*)")
+        .eq("assigned_agent_id", user.id)
+        .eq("active", true)
+        .order("day_of_week")
+        .order("id")
+        .range(from, to),
+    );
+  } catch (error) {
+    console.error(error);
+    return [];
+  }
 }
 
 // Fetch a single visit with location info

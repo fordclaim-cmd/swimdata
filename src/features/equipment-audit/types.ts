@@ -165,4 +165,11 @@ export interface WriteBackPlan {
   ops: WriteBackOp[];
   /** Fields skipped because the tech never confirmed them. */
   skippedUnconfirmed: number;
+  /**
+   * Confirmed fields the plan decided to write that public.equipment has no
+   * column for, so they were dropped at the wire. Set by the write-back hook,
+   * never by planWriteBack — the plan is schema-agnostic on purpose. Empty
+   * (absent) once migration 20260815141240 reaches prod; see UNMAPPED_FIELDS.
+   */
+  unpersistedFields?: string[];
 }

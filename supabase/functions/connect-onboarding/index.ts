@@ -306,6 +306,7 @@ Deno.serve(async (req) => {
       // account id, which is the only way to keep this response, the webhook
       // handler and the fail-closed gate reading the same five fields.
       let shape: StatusShape;
+      let authoritative = true;
       try {
         const acct = await stripe.accounts.retrieve(accountId);
         shape = {
@@ -328,11 +329,24 @@ Deno.serve(async (req) => {
             "?include=configuration.merchant&include=identity&include=requirements&include=defaults",
         );
         shape = statusFromV2(accountId, acct);
+        // Answer from the fallback, but do NOT write it down. See below.
+        authoritative = false;
       }
 
+      // Only an authoritative read updates the stored flags.
+      //
+      // The fallback runs precisely when something is already off — a 429, a
+      // 5xx, or the propagation window right after an account is created — and
+      // it can legitimately report a not-yet-ready account as charges_enabled
+      // false. Persisting that turned a transient blip into a durable "this
+      // tenant cannot take payments", which is a self-inflicted outage that
+      // nothing would clear until someone opened this screen again at a luckier
+      // moment. The caller still gets the fallback's answer; the database keeps
+      // the last reading it could trust.
       if (
-        shape.charges_enabled !== company.connect_charges_enabled ||
-        shape.payouts_enabled !== company.connect_payouts_enabled
+        authoritative &&
+        (shape.charges_enabled !== company.connect_charges_enabled ||
+          shape.payouts_enabled !== company.connect_payouts_enabled)
       ) {
         await caller.supabase
           .from("companies")
@@ -457,20 +471,22 @@ Deno.serve(async (req) => {
       // forbids), so there is no link to mint. Rather than return a broken URL,
       // say so in a form the UI can act on and hand back the address the tenant
       // signs into with their own Stripe credentials.
-      try {
-        const login = await stripe.accounts.createLoginLink(accountId);
-        return json({ url: login.url });
-      } catch (loginErr) {
-        console.warn("login link unavailable for a full-dashboard account", loginErr);
-        return json(
-          {
-            error: "Sign in to Stripe with your own Stripe login.",
-            code: "login_link_unsupported",
-            dashboard_url: STRIPE_DASHBOARD_URL,
-          },
-          409,
-        );
-      }
+      // Answered directly, without calling Stripe.
+      //
+      // createLoginLink is Express-only and these accounts are dashboard:"full",
+      // so the call can never succeed — and wrapping it in a catch-all turned
+      // EVERY failure, including a genuine outage or an auth problem, into the
+      // same cheerful "use your own login" 409. A call that cannot succeed
+      // should not be made, and a catch that cannot distinguish causes should
+      // not exist.
+      return json(
+        {
+          error: "Sign in to Stripe with your own Stripe login.",
+          code: "login_link_unsupported",
+          dashboard_url: STRIPE_DASHBOARD_URL,
+        },
+        409,
+      );
     }
 
     return json({ error: `Unknown action "${action}".` }, 400);

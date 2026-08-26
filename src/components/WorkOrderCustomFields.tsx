@@ -16,6 +16,8 @@ import { Badge } from "@/components/ui/badge";
 export type RequestFieldDef = {
   id: string;
   field_type: string;
+  /** The definition's stable slug. Stored as `key`; aliased on read so this shape
+   *  survives the rename without a second column to keep in step. */
   internal_name: string;
   display_name: string;
   description: string | null;
@@ -35,7 +37,7 @@ export function useRequestFieldDefs(requestType: string | null | undefined) {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("custom_field_definitions")
-        .select("id, field_type, internal_name, display_name, description, is_required, default_value, options, applies_to_types, sort_order")
+        .select("id, field_type, internal_name:key, display_name, description, is_required, default_value, options, applies_to_types, sort_order")
         .eq("entity_type", "request" as any)
         .eq("is_active", true)
         .order("sort_order", { ascending: true });

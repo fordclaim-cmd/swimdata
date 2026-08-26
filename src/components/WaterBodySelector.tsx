@@ -7,6 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/hooks/use-toast";
 import { Droplets, Plus, Pencil, Trash2 } from "lucide-react";
+import PoolClassSelect, { toPoolClass, type PoolClass } from "@/components/locations/PoolClassSelect";
 
 /**
  * `water_bodies` is the one compat view that deliberately keeps `location_id`
@@ -69,21 +70,23 @@ export default function WaterBodySelector({ locationId, value, onChange, canEdit
   const { data: bodies = [] } = useWaterBodies(locationId);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<WaterBody | null>(null);
-  const [form, setForm] = useState({ name: "", pool_type: "", surface_type: "", pool_size: "" });
+  const [form, setForm] = useState<{ name: string; pool_type: PoolClass | null; surface_type: string; pool_size: string }>(
+    { name: "", pool_type: null, surface_type: "", pool_size: "" },
+  );
   const [saving, setSaving] = useState(false);
 
   const refresh = () => queryClient.invalidateQueries({ queryKey: ["water-bodies", locationId] });
 
   const openNew = () => {
     setEditing(null);
-    setForm({ name: "", pool_type: "", surface_type: "", pool_size: "" });
+    setForm({ name: "", pool_type: null, surface_type: "", pool_size: "" });
     setDialogOpen(true);
   };
 
   const openEdit = (b: WaterBody) => {
     setEditing(b);
     setForm({
-      name: b.name, pool_type: b.pool_type || "", surface_type: b.surface_type || "",
+      name: b.name, pool_type: toPoolClass(b.pool_type), surface_type: b.surface_type || "",
       pool_size: b.pool_size || "",
     });
     setDialogOpen(true);
@@ -95,7 +98,8 @@ export default function WaterBodySelector({ locationId, value, onChange, canEdit
     const payload = {
       location_id: locationId,
       name: form.name.trim(),
-      pool_type: form.pool_type.trim() || null,
+      // Constrained to commercial | residential; null is the undecided state.
+      pool_type: form.pool_type,
       surface_type: form.surface_type.trim() || null,
       pool_size: form.pool_size.trim() || null,
     };
@@ -182,7 +186,10 @@ export default function WaterBodySelector({ locationId, value, onChange, canEdit
               <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="Spa, Kiddie Pool, Fountain…" />
             </div>
             <div className="grid gap-3 sm:grid-cols-2">
-              <div><Label>Type</Label><Input value={form.pool_type} onChange={(e) => setForm({ ...form, pool_type: e.target.value })} /></div>
+              <div>
+                <Label>Class</Label>
+                <PoolClassSelect value={form.pool_type} onChange={(v) => setForm({ ...form, pool_type: v })} />
+              </div>
               <div><Label>Surface</Label><Input value={form.surface_type} onChange={(e) => setForm({ ...form, surface_type: e.target.value })} /></div>
             </div>
             <div><Label>Size (gallons)</Label><Input value={form.pool_size} onChange={(e) => setForm({ ...form, pool_size: e.target.value })} /></div>

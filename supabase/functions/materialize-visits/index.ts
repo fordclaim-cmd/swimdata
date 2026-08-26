@@ -5,9 +5,16 @@
 // (weekly=7, biweekly=14, triweekly=21), anchored on route_assignments.anchor_date.
 //
 // Implemented as a thin wrapper over the SECURITY DEFINER SQL function
-// public.materialize_route_visits(days_ahead) which already performs the
-// ON CONFLICT (route_assignment_id, scheduled_date) DO NOTHING upsert.
-// Keeping the loop in SQL keeps this idempotent and O(1) round-trips.
+// public.materialize_route_visits(days_ahead), which does the whole cadence in
+// one INSERT ... ON CONFLICT DO NOTHING. Keeping the loop in SQL keeps this
+// idempotent and O(1) round-trips.
+//
+// That function skips any date that already has a live visit for the property,
+// including one a dispatcher added by hand with no route_assignment_id. It has
+// to: this runs unattended against every tenant, and while it was blind to
+// hand-added visits it either double-booked the pool or -- once
+// visits_one_live_per_property_date existed -- aborted the entire night's run
+// for every other tenant on one tenant's 23505.
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
 

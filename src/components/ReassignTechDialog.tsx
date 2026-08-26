@@ -55,7 +55,9 @@ export default function ReassignTechDialog({
       .eq("scheduled_date", dateStr)
       .neq("status", "cancelled");
     if (!includeCompleted) q = q.neq("status", "completed");
-    const { data, error } = await q.select("id, location_id");
+    // property_id. visits has no location_id column, so PostgREST rejected the
+    // whole PATCH with 42703 and "Reassign all stops" could never do anything.
+    const { data, error } = await q.select("id, property_id");
     if (error) { setSaving(false); toast.error(error.message); return; }
 
     const moved = data?.length ?? 0;
@@ -64,8 +66,11 @@ export default function ReassignTechDialog({
     // Builder / Route Assignments stay in sync with what techs actually run.
     let routesUpdated = 0;
     if (permanent) {
+      // Reads property_id, matching what the select above now returns. The RPC
+      // parameter is still named _location_id — that is the wire name of the
+      // compat layer, and a property id is what it expects.
       const locationIds = Array.from(
-        new Set(((data as any[]) || []).map((r) => r.location_id).filter(Boolean)),
+        new Set(((data as any[]) || []).map((r) => r.property_id).filter(Boolean)),
       );
       for (const locId of locationIds) {
         const { error: rpcErr } = await (supabase as any).rpc("sync_assignment_from_visits", {
