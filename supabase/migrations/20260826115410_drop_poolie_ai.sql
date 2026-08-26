@@ -1,0 +1,33 @@
+-- Drop the Poolie AI chat feature's storage.
+--
+-- The feature is being removed from the product, so its two tables have no
+-- remaining reader or writer: the only client was src/components/PoolieAISheet.tsx
+-- and the only server-side toucher was supabase/functions/poolie-ai/, both
+-- deleted in the same change.
+--
+-- MEASURED before dropping, on nehptsmfefgekpbjflqg as service_role (i.e. not
+-- filtered by RLS, so these are whole-database totals across all three
+-- tenants):
+--     select count(*) from public.ai_conversations  ->  0
+--     select count(*) from public.ai_messages       ->  0
+-- No customer data is lost here.
+--
+-- Also measured: nothing else in the database depends on either table. The
+-- only inbound foreign keys are ai_messages -> ai_conversations (the pair is
+-- self-contained); no view, materialized view, or function body references
+-- either name. So `drop table` with no cascade beyond the pair itself is
+-- enough, and a CASCADE that silently ate an unrelated object cannot happen.
+--
+-- The two tables are still CREATEd by the earlier baseline migrations
+-- (20260802140000_baseline_09_app_reconciliation.sql, and constrained further
+-- by ..._baseline_10_compat_views.sql). Those are deliberately left alone —
+-- this repo replays migrations in order from source, so a rebuild creates them
+-- and then this migration drops them again. Rewriting the baselines instead
+-- would change already-applied history for no gain.
+--
+-- Dropping ai_conversations takes its RLS policy, its updated_at trigger, its
+-- three indexes and the tenantize()-installed company_id fence down with it;
+-- likewise for ai_messages. Order matters only in that the child goes first.
+
+drop table if exists public.ai_messages;
+drop table if exists public.ai_conversations;
