@@ -147,11 +147,20 @@ export async function getConnectStatus(
   supabase: SupabaseClient,
   companyId: string,
 ): Promise<ConnectStatus> {
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("companies")
     .select("stripe_connect_account_id, connect_charges_enabled, connect_payouts_enabled")
     .eq("id", companyId)
     .maybeSingle();
+
+  // "Not set up yet" and "we could not check" produce the same shape here, and
+  // callers turn that shape into ConnectNotReadyError — so a failed read tells a
+  // fully onboarded tenant to go and finish onboarding. They then check Stripe,
+  // find nothing wrong, and have nothing to go on. Refusing the charge is still
+  // right; claiming to know why is not.
+  if (error) {
+    throw new Error(`Could not read Connect status for company ${companyId}: ${error.message}`);
+  }
 
   return {
     accountId: (data?.stripe_connect_account_id as string) ?? null,

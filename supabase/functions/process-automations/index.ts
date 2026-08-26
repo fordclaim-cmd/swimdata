@@ -54,8 +54,17 @@ Deno.serve(async (req) => {
           status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
-      const { data: roleCheck } = await supabase
+      // This read IS the admin gate. A discarded error reads as "not an admin"
+      // — the safe direction, but it blames the caller's permissions for a
+      // database fault, which is the wrong thing to go and fix.
+      const { data: roleCheck, error: roleCheckErr } = await supabase
         .from("user_roles").select("role").eq("user_id", user.id).eq("role", "admin").maybeSingle();
+      if (roleCheckErr) {
+        console.error("process-automations: admin role lookup failed", { userId: user.id, error: roleCheckErr });
+        return new Response(JSON.stringify({ error: "Could not verify permissions" }), {
+          status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
       if (!roleCheck) {
         return new Response(JSON.stringify({ error: "Admin access required" }), {
           status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },

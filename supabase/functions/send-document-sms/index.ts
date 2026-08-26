@@ -43,26 +43,54 @@ Deno.serve(async (req) => {
     // Load the document + customer
     let customerId: string | null = null;
     let docStatus: string | null = null;
+    // `docStatus` decides whether the document is advanced to 'sent' after the
+    // text goes out, so a failed read that came back as "not found" was only
+    // safe because it returns early. Keep it fail-closed, but stop reporting a
+    // broken query as a missing document -- the office chases a 404 by
+    // re-creating the quote, and never learns the read is failing.
     if (docType === "quote") {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("quotes").select("id, customer_id, status").eq("id", docId)
         .eq("company_id", caller.companyId).maybeSingle();
+      if (error) {
+        console.error("[send-document-sms] quote lookup failed", { docId, companyId: caller.companyId, error });
+        return json({ error: "Could not load the quote; nothing was sent" }, 502);
+      }
       if (!data) return json({ error: "Quote not found" }, 404);
       customerId = data.customer_id;
       docStatus = data.status;
     } else {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("invoices").select("id, customer_id, status").eq("id", docId)
         .eq("company_id", caller.companyId).maybeSingle();
+      if (error) {
+        console.error("[send-document-sms] invoice lookup failed", { docId, companyId: caller.companyId, error });
+        return json({ error: "Could not load the invoice; nothing was sent" }, 502);
+      }
       if (!data) return json({ error: "Invoice not found" }, 404);
       customerId = data.customer_id;
       docStatus = data.status;
     }
     if (!customerId) return json({ error: "Document has no customer" }, 400);
 
-    const { data: customer } = await supabase
+    const { data: customer, error: customerErr } = await supabase
       .from("customers").select("phone").eq("id", customerId)
       .eq("company_id", caller.companyId).maybeSingle();
+    // DANGEROUS. What this function texts is a client_portal_tokens link -- a
+    // bearer credential to the customer's whole portal. A discarded error made
+    // `customer?.phone` empty, and the line below then falls through to
+    // `phoneOverride`, a number typed into the send dialog. So a transient read
+    // failure meant the number ON FILE was never consulted and the portal link
+    // went to whatever the caller typed, with the record that could have
+    // contradicted it unread. A text cannot be recalled: refuse instead.
+    if (customerErr) {
+      console.error("[send-document-sms] customer phone lookup failed", {
+        customerId,
+        companyId: caller.companyId,
+        error: customerErr,
+      });
+      return json({ error: "Could not verify the customer's phone number; nothing was sent" }, 502);
+    }
 
     const rawPhone = phoneOverride || customer?.phone || "";
     let digits = rawPhone.replace(/[^\d]/g, "");
@@ -72,12 +100,23 @@ Deno.serve(async (req) => {
 
     // Mint or reuse the customer's portal token
     let token: string;
-    const { data: existing } = await supabase
+    const { data: existing, error: existingErr } = await supabase
       .from("client_portal_tokens")
       .select("token, revoked, expires_at")
       .eq("customer_id", customerId)
       .eq("company_id", caller.companyId)
       .maybeSingle();
+    // See send-quote-email: there is no unique key on (company_id,
+    // customer_id), so a discarded error mints a duplicate live token and every
+    // later read of this row answers PGRST116 for good.
+    if (existingErr) {
+      console.error("[send-document-sms] portal token lookup failed", {
+        companyId: caller.companyId,
+        customerId,
+        error: existingErr,
+      });
+      throw new Error("Could not read the client's portal token; message not sent");
+    }
     const stillValid = existing && !existing.revoked &&
       (!existing.expires_at || new Date(existing.expires_at).getTime() > Date.now());
     if (stillValid) {
@@ -86,13 +125,21 @@ Deno.serve(async (req) => {
       const bytes = new Uint8Array(32);
       crypto.getRandomValues(bytes);
       token = Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
-      if (existing) {
-        await supabase.from("client_portal_tokens")
+      // The write that makes `token` real. Unchecked, a failure here still let
+      // the text go out -- carrying a portal link that resolves against a row
+      // that was never written -- and the caller was told it succeeded. The
+      // customer taps a dead link and only they ever know.
+      const { error: mintErr } = existing
+        ? await supabase.from("client_portal_tokens")
           .update({ token, revoked: false, expires_at: new Date(Date.now() + 365 * 86400000).toISOString() })
           .eq("customer_id", customerId)
-          .eq("company_id", caller.companyId);
-      } else {
-        await supabase.from("client_portal_tokens").insert({ customer_id: customerId, token, company_id: caller.companyId });
+          .eq("company_id", caller.companyId)
+        : await supabase.from("client_portal_tokens").insert({ customer_id: customerId, token, company_id: caller.companyId });
+      if (mintErr) {
+        console.error("[send-document-sms] portal token write failed; nothing sent", {
+          companyId: caller.companyId, customerId, error: mintErr,
+        });
+        return json({ error: "Could not issue the customer's portal link; nothing was sent" }, 502);
       }
     }
 

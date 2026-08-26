@@ -60,9 +60,15 @@ Deno.serve(async (req) => {
         Deno.env.get("SUPABASE_URL")!,
         Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
       );
-      await admin.auth.resetPasswordForEmail(username, {
+      // Same class as the lookups below: the result was discarded entirely, so
+      // a rejected send was reported to the user as a successful one. Log it;
+      // the response stays uniform for the same anti-enumeration reason.
+      const { error: emailResetErr } = await admin.auth.resetPasswordForEmail(username, {
         redirectTo: Deno.env.get("PASSWORD_RESET_REDIRECT_URL") ?? undefined,
       });
+      if (emailResetErr) {
+        console.error("resolve-username: resetPasswordForEmail failed", emailResetErr.message);
+      }
       return new Response(JSON.stringify({ ok: true }), {
         status: 200,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -81,17 +87,48 @@ Deno.serve(async (req) => {
       Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
     );
 
-    const { data: profile } = await supabase
+    // AUTH-ADJACENT LOOKUP. Three outcomes have to stay distinguishable to US
+    // and indistinguishable to the CALLER:
+    //   no such username        -> send nothing
+    //   username exists         -> send the recovery mail
+    //   lookup could not run    -> send nothing, but it is OUR fault
+    // Discarding the error collapsed the third into the first: a broken
+    // profiles read looked exactly like "that name isn't registered", so every
+    // password reset on the platform silently stopped working and nothing
+    // anywhere said so — no user can report a 200 that means "ok".
+    //
+    // The error is bound and logged, but it deliberately does NOT change the
+    // status code. maybeSingle() raises PGRST116 when MORE THAN ONE row
+    // matches, which is a username-dependent failure; surfacing it as a
+    // distinct 4xx/5xx would rebuild the enumeration oracle this endpoint
+    // exists to remove — it would answer "this username is duplicated" to an
+    // unauthenticated stranger. Uniform 200, loud log, alert on the log.
+    const { data: profile, error: profileErr } = await supabase
       .from("profiles")
       .select("user_id")
       .eq("username", username)
       .maybeSingle();
+    if (profileErr) {
+      console.error("resolve-username: profile lookup failed; NO recovery email was sent", {
+        code: (profileErr as { code?: string }).code,
+        message: profileErr.message,
+      });
+    }
 
     // Identical response whether or not the username exists — no more
     // enumeration oracle, and the caller never receives anyone's email.
     // The recovery email is triggered entirely server-side.
     if (profile?.user_id) {
-      const { data: userRes } = await supabase.auth.admin.getUserById(profile.user_id);
+      // Same reasoning: a failure here means the account exists but we could
+      // not read its address, which is not "no email on file". Log it so the
+      // silent non-delivery is visible; the response stays uniform.
+      const { data: userRes, error: userErr } = await supabase.auth.admin.getUserById(profile.user_id);
+      if (userErr) {
+        console.error("resolve-username: getUserById failed; NO recovery email was sent", {
+          userId: profile.user_id,
+          message: userErr.message,
+        });
+      }
       const email = userRes?.user?.email;
       if (email) {
         const redirectTo = Deno.env.get("PASSWORD_RESET_REDIRECT_URL") ?? undefined;

@@ -43,6 +43,93 @@ function describeError(err: unknown): string {
   return String(err);
 }
 
+/**
+ * Stripe's subscription vocabulary is not this schema's.
+ *
+ * `customer_subscriptions.status` is the enum sub_status, whose members are
+ * (active, past_due, paused, cancelled) — British spelling, four values.
+ * Stripe's are (active, trialing, past_due, unpaid, incomplete,
+ * incomplete_expired, canceled, paused) — American spelling, eight values.
+ * Every place this function wrote Stripe's value straight through, or wrote the
+ * literal "canceled", Postgres answered 22P02 and rejected the ENTIRE
+ * statement. Proven live against this project:
+ *
+ *   update customer_subscriptions set status = 'canceled'
+ *     -> 22P02 invalid input value for enum sub_status: "canceled"
+ *   update customer_subscriptions set status = 'trialing'
+ *     -> 22P02 invalid input value for enum sub_status: "trialing"
+ *
+ * So `cancel_subscription` cancelled the subscription at Stripe and then failed
+ * to record it — the CRM still shows the customer as subscribed. And the
+ * create/link inserts died whenever Stripe answered anything but "active" or
+ * "past_due", leaving a subscription that bills every month with no row here at
+ * all.
+ *
+ * Returning null for an unrecognised status is deliberate: a status this map
+ * has never seen must not be guessed into a value that decides whether a
+ * customer is billed. Callers omit `status` and log instead.
+ */
+const SUB_STATUS_BY_STRIPE: Record<string, "active" | "past_due" | "paused" | "cancelled"> = {
+  active: "active",
+  // A trial is a live subscription; this schema has no separate trial state.
+  trialing: "active",
+  past_due: "past_due",
+  // Stripe gave up retrying, but the subscription is not cancelled.
+  unpaid: "past_due",
+  // First invoice unpaid — owed, not cancelled.
+  incomplete: "past_due",
+  incomplete_expired: "cancelled",
+  canceled: "cancelled",
+  paused: "paused",
+};
+function toSubStatus(stripeStatus: string | null | undefined) {
+  return (stripeStatus && SUB_STATUS_BY_STRIPE[stripeStatus]) || null;
+}
+
+/**
+ * Stripe's INVOICE vocabulary -> our `invoice_status` enum.
+ *
+ * The same defect as SUB_STATUS_BY_STRIPE above, one table over. `sync` wrote
+ * `status: stripeInv.status || "draft"` straight into the column, but the two
+ * vocabularies only overlap on three values:
+ *
+ *   Stripe: draft, open, paid, uncollectible, void
+ *   Ours:   draft, sent, partial, paid, void, bad_debt, refunded,
+ *           partially_refunded
+ *
+ * Proven live against this project:
+ *   update invoices set status='open', amount_paid=9500 where id=...
+ *     -> 22P02 invalid input value for enum invoice_status: "open"
+ *   ... and the same for 'uncollectible'.
+ *
+ * Postgres rejects the WHOLE statement, so `amount_due` and `amount_paid` --
+ * the numbers the office actually syncs for -- never landed either. A sync that
+ * appeared to succeed (nothing read the update's result) left the invoice
+ * showing stale money.
+ *
+ * `open` most nearly means `sent`: Stripe has finalised and issued it, nothing
+ * has been collected. `uncollectible` most nearly means `bad_debt`: legitimate,
+ * not going to be collected, stays in the history as a loss.
+ *
+ * Anything this map has never seen returns null and the caller OMITS `status`
+ * rather than inventing one. A status that overstates what happened to the
+ * money -- guessing "paid", or defaulting to "draft" over an invoice Stripe
+ * already issued -- is worse than a status that did not move.
+ */
+const INVOICE_STATUS_BY_STRIPE: Record<
+  string,
+  "draft" | "sent" | "paid" | "void" | "bad_debt"
+> = {
+  draft: "draft",
+  open: "sent",
+  paid: "paid",
+  uncollectible: "bad_debt",
+  void: "void",
+};
+function toInvoiceStatus(stripeStatus: string | null | undefined) {
+  return (stripeStatus && INVOICE_STATUS_BY_STRIPE[stripeStatus]) || null;
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
@@ -104,11 +191,14 @@ serve(async (req) => {
       "get_charge_detail",
     ];
     if (PLATFORM_WIDE_ACTIONS.includes(action)) {
-      const { data: co } = await supabase
+      const { data: co, error: coErr } = await supabase
         .from("companies")
         .select("connect_charges_enabled")
         .eq("id", companyId)
         .maybeSingle();
+      if (coErr) {
+        console.error("[manage-invoices] connect-gate: companies lookup failed; treating the platform-wide read as NOT enabled", { companyId, error: coErr });
+      }
 
       if (!co?.connect_charges_enabled) {
         console.warn("[manage-invoices] platform-wide read blocked (Connect not enabled)", {
@@ -270,12 +360,16 @@ serve(async (req) => {
       // only — this lets us save invoices for customers without an email,
       // and Stripe is created lazily when the invoice is actually sent.
       if (!draft_only) {
-        const { data: customer } = await supabase
+        const { data: customer, error: customerErr } = await supabase
           .from("customers")
           .select("name, email")
           .eq("id", customer_id)
           .eq("company_id", companyId)
           .single();
+        if (customerErr && customerErr.code !== "PGRST116") {
+          console.error("[manage-invoices] Could not read this customer; invoice not sent", { companyId, error: customerErr });
+          throw new Error("Could not read this customer; invoice not sent");
+        }
         if (!customer) throw new Error("Customer not found");
 
         if (customer.email) {
@@ -388,12 +482,16 @@ serve(async (req) => {
     // ── FINALIZE (SEND) INVOICE ──
     if (action === "finalize") {
       const { invoice_id } = body;
-      const { data: inv } = await supabase
+      const { data: inv, error: invErr } = await supabase
         .from("invoices")
         .select("stripe_invoice_id")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
+      if (invErr && invErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this invoice; finalize not attempted", { companyId, error: invErr });
+        throw new Error("Could not read this invoice; finalize not attempted");
+      }
       if (!inv) throw new Error("Invoice not found");
 
       if (!inv.stripe_invoice_id) {
@@ -466,12 +564,16 @@ serve(async (req) => {
       const { invoice_id } = body;
       if (!invoice_id) throw new Error("invoice_id required");
 
-      const { data: inv } = await supabase
+      const { data: inv, error: invErr } = await supabase
         .from("invoices")
         .select("id, stripe_invoice_id, customer_id, invoice_number, amount_due, amount_paid, due_date")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
+      if (invErr && invErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this invoice; send not attempted", { companyId, error: invErr });
+        throw new Error("Could not read this invoice; send not attempted");
+      }
       if (!inv) throw new Error("Invoice not found");
 
       // Finalize without auto_advance email (mark as ready but do not let Stripe email it)
@@ -500,29 +602,43 @@ serve(async (req) => {
       }
 
       // Customer + company
-      const { data: customer } = await supabase
+      const { data: customer, error: customerErr } = await supabase
         .from("customers")
         .select("name, email, business_name")
         .eq("id", inv.customer_id)
         .eq("company_id", companyId)
         .single();
+      if (customerErr && customerErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this customer; send not attempted", { companyId, error: customerErr });
+        throw new Error("Could not read this customer; send not attempted");
+      }
       if (!customer?.email) throw new Error("Customer has no email");
 
-      const { data: company } = await supabase
+      const { data: company, error: companyErr } = await supabase
         .from("company_settings")
         .select("company_name, email")
         .eq("company_id", companyId)
         .limit(1)
         .maybeSingle();
+      if (companyErr) {
+        console.error("[manage-invoices] company_settings lookup failed; the email goes out without company details", { companyId, error: companyErr });
+      }
 
       // Mint or fetch the portal token for this customer
       let token: string;
-      const { data: existing } = await supabase
+      const { data: existing, error: existingErr } = await supabase
         .from("client_portal_tokens")
         .select("token, revoked, expires_at")
         .eq("customer_id", inv.customer_id)
         .eq("company_id", companyId)
         .maybeSingle();
+      // See send-quote-email: no unique key on (company_id, customer_id), so a
+      // discarded error mints a duplicate live token and every later read of
+      // this row answers PGRST116 for good.
+      if (existingErr) {
+        console.error("[manage-invoices] portal token lookup failed", { companyId, customerId: inv.customer_id, error: existingErr });
+        throw new Error("Could not read the client's portal token");
+      }
       const stillValid = existing && !existing.revoked &&
         (!existing.expires_at || new Date(existing.expires_at).getTime() > Date.now());
       if (stillValid) {
@@ -628,12 +744,18 @@ serve(async (req) => {
     // ── SYNC STATUS from Stripe ──
     if (action === "sync") {
       const { invoice_id } = body;
-      const { data: inv } = await supabase
+      const { data: inv, error: invErr } = await supabase
         .from("invoices")
         .select("stripe_invoice_id, status")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
-        .single();
+        .maybeSingle();
+      // inv.status is the value we fall back to when Stripe's status does not
+      // map, so a failed read must not be flattened into "Invoice not found".
+      if (invErr) {
+        console.error("[manage-invoices] sync: invoice lookup failed", { companyId, invoiceId: invoice_id, error: invErr });
+        throw new Error("Could not read this invoice; sync not attempted");
+      }
       if (!inv) throw new Error("Invoice not found");
 
       if (!inv.stripe_invoice_id) {
@@ -644,31 +766,101 @@ serve(async (req) => {
       }
 
       const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
-      const updateData: any = {
-        status: stripeInv.status || "draft",
+
+      // Money first: these two are the reason anyone presses Sync, and they are
+      // written whether or not Stripe's status maps onto ours. Bundling an
+      // unmapped status in with them is what made Postgres reject the entire
+      // UPDATE and take amount_due/amount_paid down with it.
+      const updateData: Record<string, unknown> = {
         amount_due: stripeInv.amount_due,
         amount_paid: stripeInv.amount_paid,
       };
+
+      let mappedStatus:
+        | "draft"
+        | "sent"
+        | "partial"
+        | "paid"
+        | "void"
+        | "bad_debt"
+        | null = toInvoiceStatus(stripeInv.status);
+      // Stripe says "open" for anything finalised and not settled, including an
+      // invoice it has taken a part-payment against. Our enum distinguishes the
+      // two, and the distinction comes from Stripe's OWN numbers rather than
+      // from a guess: money has arrived, but not all of it.
+      if (
+        mappedStatus === "sent" &&
+        typeof stripeInv.amount_paid === "number" &&
+        typeof stripeInv.amount_due === "number" &&
+        stripeInv.amount_paid > 0 &&
+        stripeInv.amount_paid < stripeInv.amount_due
+      ) {
+        mappedStatus = "partial";
+      }
+
+      if (mappedStatus) {
+        updateData.status = mappedStatus;
+      } else {
+        // Never pass an unmapped value through. The local status stays put and
+        // the caller is told the sync was partial, instead of the whole write
+        // dying on a 22P02 that nothing read.
+        console.error("[manage-invoices] sync: unmapped Stripe invoice status; local status left unchanged", {
+          companyId,
+          invoiceId: invoice_id,
+          stripeStatus: stripeInv.status ?? null,
+          localStatus: inv.status,
+        });
+      }
+
       if (stripeInv.status === "paid") {
         updateData.paid_at = new Date((stripeInv as any).status_transitions?.paid_at * 1000 || Date.now()).toISOString();
       }
 
-      await supabase.from("invoices").update(updateData).eq("id", invoice_id).eq("company_id", companyId);
+      const { error: syncUpdateErr } = await supabase
+        .from("invoices")
+        .update(updateData)
+        .eq("id", invoice_id)
+        .eq("company_id", companyId);
+      // An unchecked result here is how the 22P02 stayed invisible: the office
+      // saw "Synced" over an invoice whose amounts had not moved.
+      if (syncUpdateErr) {
+        console.error("[manage-invoices] sync: invoice update failed", {
+          companyId,
+          invoiceId: invoice_id,
+          stripeStatus: stripeInv.status ?? null,
+          error: syncUpdateErr,
+        });
+        throw new Error("Could not save the synced invoice status or amounts");
+      }
 
-      return new Response(JSON.stringify({ status: stripeInv.status }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({
+          status: mappedStatus ?? inv.status,
+          stripe_status: stripeInv.status ?? null,
+          status_synced: mappedStatus !== null,
+          ...(mappedStatus
+            ? {}
+            : { message: `Amounts synced. Stripe status "${stripeInv.status ?? "unknown"}" has no equivalent here, so the status was left unchanged.` }),
+        }),
+        {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        },
+      );
     }
 
     // ── VOID INVOICE ──
     if (action === "void") {
       const { invoice_id } = body;
-      const { data: inv } = await supabase
+      const { data: inv, error: invErr } = await supabase
         .from("invoices")
         .select("stripe_invoice_id")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
+      if (invErr && invErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this invoice; void not attempted", { companyId, error: invErr });
+        throw new Error("Could not read this invoice; void not attempted");
+      }
       if (!inv) throw new Error("Invoice not found");
 
       if (!inv.stripe_invoice_id) {
@@ -742,12 +934,16 @@ serve(async (req) => {
         throw new Error("A reason is required to write off an invoice");
       }
 
-      const { data: inv } = await supabase
+      const { data: inv, error: invErr } = await supabase
         .from("invoices")
         .select("id, status, amount_due, amount_paid, stripe_invoice_id")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
+      if (invErr && invErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this invoice; write-off not attempted", { companyId, error: invErr });
+        throw new Error("Could not read this invoice; write-off not attempted");
+      }
       if (!inv) throw new Error("Invoice not found");
 
       const outstanding = (inv.amount_due || 0) - (inv.amount_paid || 0);
@@ -802,12 +998,16 @@ serve(async (req) => {
     if (action === "delete") {
       const { invoice_id } = body;
       if (!invoice_id) throw new Error("invoice_id required");
-      const { data: inv } = await supabase
+      const { data: inv, error: invErr } = await supabase
         .from("invoices")
         .select("stripe_invoice_id, status")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
+      if (invErr && invErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this invoice; delete not attempted", { companyId, error: invErr });
+        throw new Error("Could not read this invoice; delete not attempted");
+      }
       if (!inv) throw new Error("Invoice not found");
 
       // If there is a Stripe invoice that isn't a draft, void it first so
@@ -859,12 +1059,16 @@ serve(async (req) => {
       if (!invoice_id) throw new Error("invoice_id required");
 
       // Fetch the existing invoice to check Stripe status
-      const { data: existingInv } = await supabase
+      const { data: existingInv, error: existingInvErr } = await supabase
         .from("invoices")
         .select("stripe_invoice_id, status, accept_card, accept_ach")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
+      if (existingInvErr && existingInvErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this invoice; update not attempted", { companyId, error: existingInvErr });
+        throw new Error("Could not read this invoice; update not attempted");
+      }
 
       // Update invoice record
       const updateData: any = {};
@@ -1144,12 +1348,16 @@ serve(async (req) => {
       const { customer_id, payment_type } = body; // payment_type: 'card' | 'us_bank_account'
       if (!customer_id) throw new Error("customer_id required");
 
-      const { data: customer } = await supabase
+      const { data: customer, error: customerErr } = await supabase
         .from("customers")
         .select("name, email")
         .eq("id", customer_id)
         .eq("company_id", companyId)
         .single();
+      if (customerErr && customerErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this customer; the payment link was not created", { companyId, error: customerErr });
+        throw new Error("Could not read this customer; the payment link was not created");
+      }
       if (!customer) throw new Error("Customer not found");
 
       // Find or create Stripe customer
@@ -1269,12 +1477,16 @@ serve(async (req) => {
       const { payment_method_id, enabled } = body;
       if (!payment_method_id) throw new Error("payment_method_id required");
 
-      const { data: pm } = await supabase
+      const { data: pm, error: pmErr } = await supabase
         .from("customer_payment_methods")
         .select("*")
         .eq("id", payment_method_id)
         .eq("company_id", companyId)
         .single();
+      if (pmErr && pmErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this payment method; autopay was not changed", { companyId, error: pmErr });
+        throw new Error("Could not read this payment method; autopay was not changed");
+      }
       if (!pm) throw new Error("Payment method not found");
 
       if (enabled) {
@@ -1302,12 +1514,16 @@ serve(async (req) => {
       const { payment_method_id } = body;
       if (!payment_method_id) throw new Error("payment_method_id required");
 
-      const { data: pm } = await supabase
+      const { data: pm, error: pmErr } = await supabase
         .from("customer_payment_methods")
         .select("stripe_payment_method_id")
         .eq("id", payment_method_id)
         .eq("company_id", companyId)
         .single();
+      if (pmErr && pmErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this payment method; nothing was removed", { companyId, error: pmErr });
+        throw new Error("Could not read this payment method; nothing was removed");
+      }
 
       if (pm?.stripe_payment_method_id) {
         try {
@@ -1327,23 +1543,37 @@ serve(async (req) => {
       const { invoice_id } = body;
       if (!invoice_id) throw new Error("invoice_id required");
 
-      const { data: inv } = await supabase
+      const { data: inv, error: invErr } = await supabase
         .from("invoices")
         .select("*, customers(name, email)")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
-        .single();
+        .maybeSingle();
+      // amount_due and amount_paid from this row decide how much is charged to
+      // somebody's card. A read that failed must never reach that arithmetic,
+      // and must not be reported as "Invoice not found".
+      if (invErr) {
+        console.error("[manage-invoices] autopay: invoice lookup failed", { companyId, invoiceId: invoice_id, error: invErr });
+        throw new Error("Could not read this invoice; charge not attempted");
+      }
       if (!inv) throw new Error("Invoice not found");
       if (inv.status === "paid") throw new Error("Invoice already paid");
 
       // Find autopay payment method for this customer
-      const { data: methods } = await supabase
+      const { data: methods, error: methodsErr } = await supabase
         .from("customer_payment_methods")
         .select("*")
         .eq("customer_id", inv.customer_id)
         .eq("company_id", companyId)
         .eq("autopay_enabled", true)
         .limit(1);
+      // "No autopay payment method found" is the message an office manager acts
+      // on — they go and re-enrol a customer who was already enrolled. Say which
+      // it is.
+      if (methodsErr) {
+        console.error("[manage-invoices] autopay method lookup failed", { companyId, customerId: inv.customer_id, error: methodsErr });
+        throw new Error("Could not read this customer's autopay method; charge not attempted");
+      }
 
       if (!methods || methods.length === 0) {
         throw new Error("No autopay payment method found for this customer");
@@ -1354,13 +1584,27 @@ serve(async (req) => {
       if (balance <= 0) throw new Error("No balance due");
 
       // Credit-card surcharge (configurable in Admin → Settings; ACH stays fee-free)
-      const { data: ccSettings } = await supabase
+      //
+      // The stray `.eq("id", 1)` made this 22P02 (company_settings.id is a
+      // uuid) on every autopay charge. The error was discarded, ccSettings came
+      // back null, and the `?? 3` fallback quietly billed the customer a 3%
+      // card surcharge — while all three tenants have cc_surcharge_pct = 0.00
+      // configured. company_id is the key; the sibling read in collect_payment
+      // below always had it right, which is why only autopay was affected.
+      //
+      // The fallback is gone with it. Guessing a percentage to add to somebody
+      // else's card is not a recoverable mistake, so a settings read that fails
+      // now stops the charge instead of inventing a fee.
+      const { data: ccSettings, error: ccSettingsError } = await supabase
         .from("company_settings")
         .select("cc_surcharge_pct")
         .eq("company_id", companyId)
-        .eq("id", 1)
         .maybeSingle();
-      const CC_SURCHARGE_PCT = Number(ccSettings?.cc_surcharge_pct ?? 3) / 100;
+      if (ccSettingsError) {
+        console.error("[manage-invoices] autopay surcharge lookup failed", { companyId, error: ccSettingsError });
+        throw new Error("Could not read the card surcharge setting; charge not attempted");
+      }
+      const CC_SURCHARGE_PCT = Number(ccSettings?.cc_surcharge_pct ?? 0) / 100;
       const surchargePctLabel = (CC_SURCHARGE_PCT * 100).toFixed(2).replace(/\.?0+$/, "");
       const isCard = pm.payment_type === "card";
       const surchargeCents = isCard ? Math.round(balance * CC_SURCHARGE_PCT) : 0;
@@ -1386,6 +1630,24 @@ serve(async (req) => {
       });
 
       if (paymentIntent.status === "succeeded") {
+        // The card fee raises the invoice's TOTAL as well as its paid amount.
+        //
+        // This path used to book it on one side only: it charged
+        // `balance + surchargeCents` and then wrote
+        // `amount_paid: inv.amount_due + surchargeCents` while leaving
+        // amount_due alone. The row ended amount_paid > amount_due and read as
+        // OVER-PAID, and the fee line item inserted just above pushed the
+        // line-item total past amount_due too.
+        //
+        // The sibling collect_payment path (`settle`, below) already does it
+        // right -- `const newDue = (p.invoice.amount_due || 0) + fee;` with a
+        // comment saying exactly why -- so collect_payment is the correct one
+        // and this is made to agree with it: the fee is a real charge against
+        // the customer, so it belongs on the invoice as an amount owed, not
+        // just as an amount received.
+        const newDue = (inv.amount_due || 0) + surchargeCents;
+        const newPaid = (inv.amount_paid || 0) + balance + surchargeCents;
+
         // Book the card surcharge as revenue — previously the customer was
         // charged balance + surcharge but only `amount_due` was recorded,
         // silently dropping the fee from the books.
@@ -1400,17 +1662,44 @@ serve(async (req) => {
               unit_amount: surchargeCents,
               amount: surchargeCents,
             });
-          if (feeLineErr) console.error("Error recording surcharge line item:", feeLineErr);
+          // The card has already been charged, so the totals below still have
+          // to include the fee whatever happens here — otherwise the invoice
+          // under-states what the customer paid. What a failure costs is the
+          // line-item breakdown, which is worth saying out loud.
+          if (feeLineErr) {
+            console.error("[manage-invoices] autopay: surcharge line item NOT recorded; the invoice total includes a fee with no line to explain it", {
+              companyId,
+              invoiceId: invoice_id,
+              surchargeCents,
+              error: feeLineErr,
+            });
+          }
         }
-        await supabase
+
+        const { error: paidUpdErr } = await supabase
           .from("invoices")
           .update({
-            status: "paid",
-            amount_paid: inv.amount_due + surchargeCents,
-            paid_at: new Date().toISOString(),
+            status: newPaid >= newDue ? "paid" : "partial",
+            amount_due: newDue,
+            amount_paid: newPaid,
+            paid_at: newPaid >= newDue ? new Date().toISOString() : null,
           })
           .eq("id", invoice_id)
           .eq("company_id", companyId);
+        // An unchecked result meant a successful charge could leave the invoice
+        // sitting unpaid, and the office would autopay it again.
+        if (paidUpdErr) {
+          console.error("[manage-invoices] autopay: card charged but invoice NOT marked paid", {
+            companyId,
+            invoiceId: invoice_id,
+            paymentIntentId: paymentIntent.id,
+            chargeAmount,
+            error: paidUpdErr,
+          });
+          throw new Error(
+            `Payment of ${chargeAmount} cents succeeded (${paymentIntent.id}) but the invoice could not be updated. Do not retry this charge; reconcile the invoice manually.`,
+          );
+        }
       }
 
       return new Response(JSON.stringify({
@@ -1503,24 +1792,34 @@ serve(async (req) => {
         | null = null;
       if (isSaved) {
         if (!payment_method_id) throw new Error("payment_method_id required");
-        const { data: pm } = await supabase
+        const { data: pm, error: pmErr } = await supabase
           .from("customer_payment_methods")
           .select("id, payment_type, stripe_customer_id, stripe_payment_method_id, brand, last4")
           .eq("id", payment_method_id)
           .eq("company_id", companyId)
           .eq("customer_id", payerId)
           .maybeSingle();
+        if (pmErr) {
+          console.error("[manage-invoices] Could not read the saved payment method; no card was charged", { companyId, error: pmErr });
+          throw new Error("Could not read the saved payment method; no card was charged");
+        }
         if (!pm) throw new TenantAuthError(404, "Not found");
         savedPm = pm;
       }
 
       // Credit-card surcharge (configurable in Admin → Settings; ACH stays fee-free)
-      const { data: ccSettings } = await supabase
+      // Same reasoning as the autopay path above: a swallowed error here would
+      // add a percentage nobody configured to a customer's card.
+      const { data: ccSettings, error: ccSettingsError } = await supabase
         .from("company_settings")
         .select("cc_surcharge_pct")
         .eq("company_id", companyId)
         .maybeSingle();
-      const CC_SURCHARGE_PCT = Number(ccSettings?.cc_surcharge_pct ?? 3) / 100;
+      if (ccSettingsError) {
+        console.error("[manage-invoices] surcharge lookup failed", { companyId, error: ccSettingsError });
+        throw new Error("Could not read the card surcharge setting; payment not attempted");
+      }
+      const CC_SURCHARGE_PCT = Number(ccSettings?.cc_surcharge_pct ?? 0) / 100;
       const surchargePctLabel = (CC_SURCHARGE_PCT * 100).toFixed(2).replace(/\.?0+$/, "");
       const isCard = method === "card" || method === "record_card" ||
         (isSaved && savedPm?.payment_type === "card");
@@ -1658,12 +1957,16 @@ serve(async (req) => {
       }
 
       // ── 3. Stripe Checkout — card details are entered on Stripe, never here ──
-      const { data: payer } = await supabase
+      const { data: payer, error: payerErr } = await supabase
         .from("customers")
         .select("name, email")
         .eq("id", payerId)
         .eq("company_id", companyId)
         .maybeSingle();
+      if (payerErr) {
+        console.error("[manage-invoices] Could not read the payer; no checkout was created", { companyId, error: payerErr });
+        throw new Error("Could not read the payer; no checkout was created");
+      }
 
       let payerStripeId: string | undefined;
       if (payer?.email) {
@@ -1765,12 +2068,16 @@ serve(async (req) => {
       if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
 
       // Get location service_cost
-      const { data: location } = await supabase
+      const { data: location, error: locationErr } = await supabase
         .from("locations")
         .select("service_cost, name, address")
         .eq("id", location_id)
         .eq("company_id", companyId)
         .single();
+      if (locationErr && locationErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this property's service cost; no subscription was created", { companyId, error: locationErr });
+        throw new Error("Could not read this property's service cost; no subscription was created");
+      }
       if (!location) throw new Error("Location not found");
 
       // price_override arrives in DOLLARS; locations.service_cost is stored in CENTS.
@@ -1787,12 +2094,16 @@ serve(async (req) => {
         await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id).eq("company_id", companyId);
       }
 
-      const { data: customer } = await supabase
+      const { data: customer, error: customerErr } = await supabase
         .from("customers")
         .select("name, email")
         .eq("id", customer_id)
         .eq("company_id", companyId)
         .single();
+      if (customerErr && customerErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this customer; no subscription was created", { companyId, error: customerErr });
+        throw new Error("Could not read this customer; no subscription was created");
+      }
       if (!customer) throw new Error("Customer not found");
 
       // Find or create Stripe customer
@@ -1807,13 +2118,17 @@ serve(async (req) => {
       }
 
       // Check if client has a saved payment method
-      const { data: savedMethods } = await supabase
+      const { data: savedMethods, error: savedMethodsErr } = await supabase
         .from("customer_payment_methods")
         .select("*")
         .eq("customer_id", customer_id)
         .eq("company_id", companyId)
         .eq("autopay_enabled", true)
         .limit(1);
+      if (savedMethodsErr) {
+        console.error("[manage-invoices] Could not read this customer's saved payment methods; no subscription was created", { companyId, error: savedMethodsErr });
+        throw new Error("Could not read this customer's saved payment methods; no subscription was created");
+      }
 
       const hasSavedMethod = savedMethods && savedMethods.length > 0;
 
@@ -1844,8 +2159,17 @@ serve(async (req) => {
           metadata: { location_id, customer_id },
         });
 
-        // Save to our DB
-        await supabase.from("customer_subscriptions").insert({
+        // Save to our DB. See SUB_STATUS_BY_STRIPE: a freshly created
+        // subscription commonly comes back "incomplete", which is a 22P02
+        // against sub_status and would have thrown away this whole row — a
+        // subscription billing monthly at Stripe and invisible in the CRM.
+        const mappedStatus = toSubStatus(subscription.status);
+        if (!mappedStatus) {
+          console.error("[manage-invoices] unmapped Stripe subscription status; recording as past_due", {
+            companyId, subscriptionId: subscription.id, stripeStatus: subscription.status,
+          });
+        }
+        const { error: subInsertErr } = await supabase.from("customer_subscriptions").insert({
           company_id: companyId,
           customer_id,
           // customer_subscriptions stores property_id too.
@@ -1853,11 +2177,24 @@ serve(async (req) => {
           stripe_subscription_id: subscription.id,
           stripe_customer_id: stripeCustomerId,
           stripe_price_id: price.id,
-          status: subscription.status,
+          // status is NOT NULL here, so an unmapped value cannot simply be
+          // omitted. past_due is the conservative stand-in: it shows the
+          // subscription as needing attention rather than silently "active".
+          status: mappedStatus ?? "past_due",
           amount: amountCents,
           current_period_start: new Date(subscription.current_period_start * 1000).toISOString(),
           current_period_end: new Date(subscription.current_period_end * 1000).toISOString(),
         });
+        // The customer is now being billed monthly by Stripe. If that fact did
+        // not reach our books, saying "success" is a lie with a price on it.
+        if (subInsertErr) {
+          console.error("[manage-invoices] subscription created at Stripe but NOT recorded", {
+            companyId, customerId: customer_id, subscriptionId: subscription.id, error: subInsertErr,
+          });
+          throw new Error(
+            `Subscription ${subscription.id} was created at Stripe but could not be saved: ${describeError(subInsertErr)}`,
+          );
+        }
 
         return new Response(JSON.stringify({ success: true, subscription_id: subscription.id }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -1885,12 +2222,16 @@ serve(async (req) => {
       const { customer_id, location_id, price_override } = body;
       if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
 
-      const { data: location } = await supabase
+      const { data: location, error: locationErr } = await supabase
         .from("locations")
         .select("service_cost, name, address")
         .eq("id", location_id)
         .eq("company_id", companyId)
         .single();
+      if (locationErr && locationErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this property's service cost; no autopay link was created", { companyId, error: locationErr });
+        throw new Error("Could not read this property's service cost; no autopay link was created");
+      }
       if (!location) throw new Error("Location not found");
 
       // price_override arrives in DOLLARS; locations.service_cost is stored in CENTS.
@@ -1907,12 +2248,16 @@ serve(async (req) => {
         await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id).eq("company_id", companyId);
       }
 
-      const { data: customer } = await supabase
+      const { data: customer, error: customerErr } = await supabase
         .from("customers")
         .select("name, email")
         .eq("id", customer_id)
         .eq("company_id", companyId)
         .single();
+      if (customerErr && customerErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this customer; no autopay link was created", { companyId, error: customerErr });
+        throw new Error("Could not read this customer; no autopay link was created");
+      }
       if (!customer) throw new Error("Customer not found");
 
       let stripeCustomerId: string;
@@ -1968,7 +2313,14 @@ serve(async (req) => {
           throw new Error("Each item needs a name and unit_amount > 0");
         }
       }
-      const achDiscountPct = Math.max(0, Math.min(50, Number(rawDiscount ?? 2) || 0));
+      // The default was `?? 2`: a caller that omitted ach_discount_pct got a 2%
+      // ACH discount nobody configured, for the LIFE of the subscription this
+      // link creates. It errs toward under-charging rather than over-charging,
+      // which is why it went unnoticed, but it is the same defect shape as the
+      // `cc_surcharge_pct ?? 3` fallbacks already removed from this file: a
+      // money percentage falling back to a hardcoded NON-ZERO default. The only
+      // defensible default for a discount nobody asked for is none.
+      const achDiscountPct = Math.max(0, Math.min(50, Number(rawDiscount ?? 0) || 0));
       const paymentOptions: "both" | "card" | "ach" =
         rawOptions === "card" || rawOptions === "ach" ? rawOptions : "both";
 
@@ -2105,12 +2457,16 @@ serve(async (req) => {
       const { customer_id, location_id } = body;
       if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
 
-      const { data: customer } = await supabase
+      const { data: customer, error: customerErr } = await supabase
         .from("customers")
         .select("email")
         .eq("id", customer_id)
         .eq("company_id", companyId)
         .single();
+      if (customerErr && customerErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this customer; the subscription result was not saved", { companyId, error: customerErr });
+        throw new Error("Could not read this customer; the subscription result was not saved");
+      }
       if (!customer?.email) throw new Error("Customer email not found");
 
       const customers = await stripe.customers.list({ email: customer.email, limit: 1 });
@@ -2130,15 +2486,31 @@ serve(async (req) => {
       if (!sub) throw new Error("No active subscription found");
 
       // Check if already saved
-      const { data: existing } = await supabase
+      const { data: existing, error: existingErr } = await supabase
         .from("customer_subscriptions")
         .select("id")
         .eq("stripe_subscription_id", sub.id)
         .eq("company_id", companyId)
         .limit(1);
+      // An empty array is the signal to insert, so a swallowed error inserts a
+      // duplicate subscription row for a subscription that is already linked —
+      // and the office screens then show the customer billed twice. Bail out
+      // instead: the Stripe subscription exists either way, and re-running this
+      // action once the read works will link it exactly once.
+      if (existingErr) {
+        console.error("[manage-invoices] subscription dedup check failed", { companyId, subId: sub.id, error: existingErr });
+        throw new Error("Could not verify whether this subscription is already linked");
+      }
 
       if (!existing || existing.length === 0) {
-        await supabase.from("customer_subscriptions").insert({
+        // Mapped, not passed through — see SUB_STATUS_BY_STRIPE.
+        const mappedStatus = toSubStatus(sub.status);
+        if (!mappedStatus) {
+          console.error("[manage-invoices] unmapped Stripe subscription status; recording as past_due", {
+            companyId, subscriptionId: sub.id, stripeStatus: sub.status,
+          });
+        }
+        const { error: linkErr } = await supabase.from("customer_subscriptions").insert({
           company_id: companyId,
           customer_id,
           // property_id, as above -- there is no location_id column here.
@@ -2146,25 +2518,35 @@ serve(async (req) => {
           stripe_subscription_id: sub.id,
           stripe_customer_id: stripeCustomerId,
           stripe_price_id: sub.items.data[0]?.price?.id || null,
-          status: sub.status,
+          status: mappedStatus ?? "past_due",
           amount: sub.items.data[0]?.price?.unit_amount || 0,
           current_period_start: new Date(sub.current_period_start * 1000).toISOString(),
           current_period_end: new Date(sub.current_period_end * 1000).toISOString(),
         });
+        if (linkErr) {
+          console.error("[manage-invoices] failed to link Stripe subscription", {
+            companyId, subscriptionId: sub.id, error: linkErr,
+          });
+          throw new Error(`Could not link subscription ${sub.id}: ${describeError(linkErr)}`);
+        }
       }
 
       // Also save payment method if not already saved
       const defaultPm = (customers.data[0] as any).invoice_settings?.default_payment_method;
       if (defaultPm) {
         const pmId = typeof defaultPm === "string" ? defaultPm : defaultPm.id;
-        const { data: existingPm } = await supabase
+        const { data: existingPm, error: existingPmErr } = await supabase
           .from("customer_payment_methods")
           .select("id")
           .eq("stripe_payment_method_id", pmId)
           .eq("company_id", companyId)
           .limit(1);
-
-        if (!existingPm || existingPm.length === 0) {
+        // Same shape, worse consequence: a duplicated payment-method row can be
+        // picked up independently by autopay. Skip the save rather than risk it
+        // — the card is still on the Stripe customer and re-syncs next time.
+        if (existingPmErr) {
+          console.error("[manage-invoices] payment-method dedup check failed; not saving", { companyId, pmId, error: existingPmErr });
+        } else if (!existingPm || existingPm.length === 0) {
           const pm = await stripe.paymentMethods.retrieve(pmId);
           await supabase.from("customer_payment_methods").insert({
             company_id: companyId,
@@ -2206,23 +2588,47 @@ serve(async (req) => {
       const { subscription_id } = body;
       if (!subscription_id) throw new Error("subscription_id required");
 
-      const { data: sub } = await supabase
+      const { data: sub, error: subErr } = await supabase
         .from("customer_subscriptions")
         .select("stripe_subscription_id")
         .eq("id", subscription_id)
         .eq("company_id", companyId)
         .single();
+      if (subErr && subErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this subscription; it was not synced", { companyId, error: subErr });
+        throw new Error("Could not read this subscription; it was not synced");
+      }
       if (!sub) throw new Error("Subscription not found");
 
       const stripeSub = await stripe.subscriptions.retrieve(sub.stripe_subscription_id);
-      await supabase.from("customer_subscriptions").update({
-        status: stripeSub.status,
-        current_period_start: new Date(stripeSub.current_period_start * 1000).toISOString(),
-        current_period_end: new Date(stripeSub.current_period_end * 1000).toISOString(),
-        canceled_at: stripeSub.canceled_at ? new Date(stripeSub.canceled_at * 1000).toISOString() : null,
-      }).eq("id", subscription_id).eq("company_id", companyId);
+      // Mapped, not passed through — see SUB_STATUS_BY_STRIPE. "trialing" alone
+      // was enough to make this whole UPDATE a 22P02, which meant the period
+      // dates and canceled_at never synced either.
+      const mappedStatus = toSubStatus(stripeSub.status);
+      // An unrecognised status is left out rather than guessed: the dates still
+      // sync, and the status keeps its last known-good value instead of one
+      // this map invented.
+      if (!mappedStatus) {
+        console.error("[manage-invoices] unmapped Stripe subscription status; status left unchanged", {
+          companyId, subscriptionId: stripeSub.id, stripeStatus: stripeSub.status,
+        });
+      }
+      const { error: syncErr } = await supabase
+        .from("customer_subscriptions")
+        .update({
+          current_period_start: new Date(stripeSub.current_period_start * 1000).toISOString(),
+          current_period_end: new Date(stripeSub.current_period_end * 1000).toISOString(),
+          canceled_at: stripeSub.canceled_at ? new Date(stripeSub.canceled_at * 1000).toISOString() : null,
+          ...(mappedStatus ? { status: mappedStatus } : {}),
+        })
+        .eq("id", subscription_id)
+        .eq("company_id", companyId);
+      if (syncErr) {
+        console.error("[manage-invoices] subscription sync write failed", { companyId, subscription_id, error: syncErr });
+        throw new Error(`Could not save the synced subscription: ${describeError(syncErr)}`);
+      }
 
-      return new Response(JSON.stringify({ status: stripeSub.status }), {
+      return new Response(JSON.stringify({ status: mappedStatus ?? stripeSub.status, stripe_status: stripeSub.status }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
@@ -2232,22 +2638,46 @@ serve(async (req) => {
       const { subscription_id } = body;
       if (!subscription_id) throw new Error("subscription_id required");
 
-      const { data: sub } = await supabase
+      const { data: sub, error: subErr } = await supabase
         .from("customer_subscriptions")
         .select("stripe_subscription_id")
         .eq("id", subscription_id)
         .eq("company_id", companyId)
         .single();
+      if (subErr && subErr.code !== "PGRST116") {
+        console.error("[manage-invoices] Could not read this subscription; it was NOT cancelled", { companyId, error: subErr });
+        throw new Error("Could not read this subscription; it was NOT cancelled");
+      }
       if (!sub) throw new Error("Subscription not found");
 
       const canceled = await stripe.subscriptions.cancel(sub.stripe_subscription_id);
 
-      await supabase.from("customer_subscriptions").update({
-        status: "canceled",
-        canceled_at: new Date().toISOString(),
+      // sub_status is British: (active, past_due, paused, cancelled). Stripe's
+      // "canceled" was a 22P02 that rejected this UPDATE outright, so every
+      // cancellation left the CRM showing the customer as still subscribed
+      // while Stripe had already stopped billing. Mapped through
+      // SUB_STATUS_BY_STRIPE from the object Stripe actually returned, so the
+      // spelling lives in exactly one place.
+      const cancelStatus = toSubStatus(canceled.status) ?? "cancelled";
+      const { error: cancelErr } = await supabase.from("customer_subscriptions").update({
+        status: cancelStatus,
+        canceled_at: canceled.canceled_at
+          ? new Date(canceled.canceled_at * 1000).toISOString()
+          : new Date().toISOString(),
       }).eq("id", subscription_id).eq("company_id", companyId);
+      // Billing has already stopped at Stripe. Reporting success while the CRM
+      // still shows an active subscription is how a customer gets chased for a
+      // subscription they cancelled.
+      if (cancelErr) {
+        console.error("[manage-invoices] subscription cancelled at Stripe but NOT recorded", {
+          companyId, subscription_id, stripeSubscriptionId: sub.stripe_subscription_id, error: cancelErr,
+        });
+        throw new Error(
+          `Subscription was cancelled at Stripe but the change could not be saved: ${describeError(cancelErr)}`,
+        );
+      }
 
-      return new Response(JSON.stringify({ success: true }), {
+      return new Response(JSON.stringify({ success: true, status: cancelStatus }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
@@ -2375,12 +2805,15 @@ serve(async (req) => {
       // Try to find internal invoice number
       let invoiceNumber: string | null = null;
       if (invoice?.id) {
-        const { data: inv } = await supabase
+        const { data: inv, error: invErr } = await supabase
           .from("invoices")
           .select("invoice_number")
           .eq("stripe_invoice_id", invoice.id)
           .eq("company_id", companyId)
           .maybeSingle();
+        if (invErr) {
+          console.error("[manage-invoices] invoice-number lookup failed; the receipt shows no invoice number", { companyId, error: invErr });
+        }
         if (inv) invoiceNumber = String(inv.invoice_number);
       }
 
@@ -2396,12 +2829,15 @@ serve(async (req) => {
       let customerAddress: string | null = null;
       let customerPhone: string | null = null;
       if (customer?.email) {
-        const { data: cust } = await supabase
+        const { data: cust, error: custErr } = await supabase
           .from("customers")
           .select("address, city, state, zip, phone")
           .eq("email", customer.email)
           .eq("company_id", companyId)
           .maybeSingle();
+        if (custErr) {
+          console.error("[manage-invoices] customer-address lookup failed; the receipt shows no address", { companyId, error: custErr });
+        }
         if (cust) {
           const addrParts = [cust.address, cust.city, cust.state, cust.zip].filter(Boolean);
           customerAddress = addrParts.join(", ");
@@ -2494,12 +2930,19 @@ serve(async (req) => {
       const LEDGER_COLS = "id, invoice_id, amount_cents, refunded_cents";
       type LedgerRow = { id: string; invoice_id: string | null; amount_cents: number; refunded_cents: number };
 
-      const { data: ownedByCharge } = await supabase
+      const { data: ownedByCharge, error: ownedByChargeErr } = await supabase
         .from("payments")
         .select(LEDGER_COLS)
         .eq("company_id", companyId)
         .eq("stripe_charge_id", charge_id)
         .maybeSingle();
+      // Refusing the refund is the right call either way, so the response below
+      // stays deliberately vague. The LOG must not: "not owned by tenant" sends
+      // whoever is on the phone with the customer hunting for the wrong charge,
+      // when the truth is the ownership query never ran.
+      if (ownedByChargeErr) {
+        console.error("[manage-invoices] refund ownership lookup failed", { companyId, charge_id, error: ownedByChargeErr });
+      }
 
       let ledgerRow = (ownedByCharge as LedgerRow | null) ?? null;
       let owned = !!ledgerRow;
@@ -2513,12 +2956,15 @@ serve(async (req) => {
             ? probe.payment_intent
             : probe.payment_intent?.id;
           if (pi) {
-            const { data: ownedByIntent } = await supabase
+            const { data: ownedByIntent, error: ownedByIntentErr } = await supabase
               .from("payments")
               .select(LEDGER_COLS)
               .eq("company_id", companyId)
               .eq("stripe_payment_intent_id", pi)
               .maybeSingle();
+            if (ownedByIntentErr) {
+              console.error("[manage-invoices] refund ownership fallback lookup failed", { companyId, charge_id, pi, error: ownedByIntentErr });
+            }
             ledgerRow = (ownedByIntent as LedgerRow | null) ?? null;
             owned = !!ledgerRow;
           }
