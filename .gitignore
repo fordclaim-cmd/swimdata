@@ -76,3 +76,7 @@ playwright-report/
 tmp/
 f_*.txt
 ids_*.txt
+# `nul` is a reserved Windows device name; a file by that name is always the
+# result of a `> nul` redirect written in a bash context by mistake.
+nul
+cons.mjs
