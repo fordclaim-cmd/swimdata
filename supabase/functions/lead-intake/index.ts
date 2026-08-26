@@ -64,6 +64,31 @@ serve(async (req) => {
     const supabaseKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const supabase = createClient(supabaseUrl, supabaseKey);
 
+    // WHICH TENANT.
+    //
+    // `customers.company_id` is NOT NULL and defaults to auth_company_id(),
+    // which is NULL on this service-role client — a trigger then raises 22004
+    // "company_id is required: no tenant session present and none supplied".
+    // The tenant cannot come from the request body: the shared secret is the
+    // only authentication here, so a body-supplied company_id would let any
+    // landing page write leads into any other company. It comes from the
+    // matching secret's own configuration instead, which is exactly what the
+    // LEAD_INTAKE_SECRET_<TAG> scheme already expresses.
+    const companyId =
+      (matchedSourceTag ? Deno.env.get(`LEAD_INTAKE_COMPANY_ID_${matchedSourceTag}`) : null) ||
+      Deno.env.get("LEAD_INTAKE_COMPANY_ID");
+    if (!companyId) {
+      // Fail closed and loudly. Returning 200 here would tell the ad platform
+      // the lead was captured when nothing was written.
+      console.error("[lead-intake] no company configured for this secret", {
+        tag: matchedSourceTag ?? "(default)",
+      });
+      return new Response(JSON.stringify({ error: "Lead intake is not configured for this key" }), {
+        status: 503,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
     let body: Record<string, unknown>;
     try {
       body = await req.json();
@@ -204,14 +229,93 @@ serve(async (req) => {
     const consent_ip = trimOrNull(body.consent_ip) || req.headers.get("cf-connecting-ip") || forwardedFor;
     const consent_user_agent = trimOrNull(body.consent_user_agent) || req.headers.get("user-agent");
 
+    // ------------------------------------------------------------------------
+    // WHERE THE EXTRA FIELDS GO.
+    //
+    // This function used to write 29 columns on INSERT and 33 on UPDATE that
+    // `customers` does not have. Probed live, the insert answered
+    //   400 PGRST204 Could not find the 'consent_ip' column of 'customers'
+    // and PostgREST reports one missing column at a time, so all 29 were
+    // rejected the same way: EVERY lead submission failed, on the endpoint the
+    // ad spend points at.
+    //
+    // `customers.lead_details` is a NOT NULL jsonb defaulting to '{}' and is
+    // exactly the home for per-submission detail that is not a first-class CRM
+    // field. Grouping it keeps everything queryable
+    // (`lead_details->'consent'->>'ip'`) without a schema change — and a schema
+    // change here would mean DDL on the live database plus a regeneration of
+    // the shared generated types, neither of which belongs in a query-shape fix.
+    //
+    // NOTHING IS DROPPED. In particular the consent block is compliance
+    // evidence: consent_text / source_url / ip / user_agent / method / version
+    // are all preserved verbatim under lead_details.consent, and
+    // `consent_timestamp` stays a real column because it is the write-once
+    // sentinel the guards below read.
+    // ------------------------------------------------------------------------
+    const compact = (o: Record<string, unknown>): Record<string, unknown> =>
+      Object.fromEntries(Object.entries(o).filter(([, v]) => v !== null && v !== undefined));
+
+    const attributionDetail = compact({
+      landing_page_url, gclid, fbclid, gbraid, wbraid, msclkid, ttclid,
+      utm_term, utm_content, utm_id, referrer, session_id,
+      user_agent, ip_address, submitted_at,
+    });
+    const consentDetail = compact({
+      text: consent_text,
+      source_url: consent_source_url,
+      ip: consent_ip,
+      user_agent: consent_user_agent,
+      method: consent_method,
+      version: consent_version,
+    });
+    const quoteDetail = compact({
+      pool_size, pool_type, zone,
+      has_spa: body.has_spa !== undefined ? has_spa : null,
+      estimate_low, estimate_high,
+    });
+    const intakeDetail = compact({
+      spam_score,
+      is_junk: body.is_junk !== undefined ? is_junk : null,
+    });
+
+    /** Shallow-merge a sub-object into an existing lead_details blob. */
+    const mergeSection = (
+      base: Record<string, unknown>,
+      key: string,
+      patch: Record<string, unknown>,
+    ) => {
+      if (!Object.keys(patch).length) return;
+      const prior = (base[key] && typeof base[key] === "object" ? base[key] : {}) as Record<string, unknown>;
+      base[key] = { ...prior, ...patch };
+    };
+
     // --- Idempotency short-circuit: if a key is supplied and matches an existing
     //     row, return that row immediately without creating or updating anything. ---
     if (idempotency_key) {
-      const { data: dupe } = await supabase
+      const { data: dupe, error: dupeErr } = await supabase
         .from("customers")
         .select("id")
+        // Service role bypasses RLS, so the tenant fence has to be written out.
+        // Without it an idempotency key could match another company's row and
+        // this would return THEIR customer id to this caller.
+        .eq("company_id", companyId)
         .eq("idempotency_key", idempotency_key)
         .maybeSingle();
+      // The caller (an ad platform or web form) retries on anything that is not
+      // a 200, so this guard is the only thing keeping one submission from
+      // becoming several lead records with several "new lead" alerts. A
+      // discarded error reads as "no match" and creates the duplicate. 503 asks
+      // the caller to retry, which is what the idempotency key is FOR.
+      if (dupeErr) {
+        console.error("[lead-intake] idempotency check failed", { idempotency_key, error: dupeErr });
+        return new Response(JSON.stringify({
+          success: false,
+          error: "Could not verify idempotency key; please retry",
+        }), {
+          status: 503,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
       if (dupe) {
         return new Response(JSON.stringify({
           success: true,
@@ -248,22 +352,50 @@ serve(async (req) => {
       ? (notes ? `${poolDetailsBlock}\n\n${notes}` : poolDetailsBlock)
       : notes;
 
-    // Check for duplicate by email or phone
-    let existingCustomer = null;
+    // Check for duplicate by email or phone.
+    //
+    // Both reads are fenced to this tenant and both bind their error. Unfenced,
+    // a lead for one company matched another company's customer and the update
+    // path below then wrote into that other tenant's row. Unbound, a failed read
+    // reads as "no duplicate" and creates a second record for a customer we
+    // already have.
+    let existingCustomer: { id: string; name: string } | null = null;
     if (email) {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("customers")
         .select("id, name")
+        .eq("company_id", companyId)
         .eq("email", email)
         .maybeSingle();
+      if (error) {
+        console.error("[lead-intake] duplicate-by-email lookup failed", { error });
+        return new Response(JSON.stringify({
+          success: false,
+          error: "Could not check for an existing lead; please retry",
+        }), {
+          status: 503,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
       existingCustomer = data;
     }
     if (!existingCustomer && phone) {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("customers")
         .select("id, name")
+        .eq("company_id", companyId)
         .eq("phone", phone)
         .maybeSingle();
+      if (error) {
+        console.error("[lead-intake] duplicate-by-phone lookup failed", { error });
+        return new Response(JSON.stringify({
+          success: false,
+          error: "Could not check for an existing lead; please retry",
+        }), {
+          status: 503,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
       existingCustomer = data;
     }
 
@@ -272,16 +404,52 @@ serve(async (req) => {
         last_activity_at: new Date().toISOString(),
       };
 
-      if (finalNotes) {
-        const { data: current } = await supabase
-          .from("customers")
-          .select("notes")
-          .eq("id", existingCustomer.id)
-          .single();
-        
-        updatePayload.notes = current?.notes
-          ? `${current.notes}\n\n--- New submission (${new Date().toISOString()}) ---\n${finalNotes}`
-          : finalNotes;
+      // ONE read for everything the update path needs to look at first: the
+      // notes to append to, the two write-once sentinels, and the jsonb blob to
+      // merge into. Every one of those decisions is "write only if the stored
+      // value is absent", so a discarded error would read as absent and
+      // overwrite the thing the guard exists to protect. On a failed read we
+      // touch none of them.
+      const { data: current, error: currentErr } = await supabase
+        .from("customers")
+        .select("notes, idempotency_key, consent_timestamp, lead_details")
+        .eq("company_id", companyId)
+        .eq("id", existingCustomer.id)
+        .single();
+
+      if (currentErr) {
+        console.error("[lead-intake] current-row read failed; only last_activity_at will be touched", {
+          customerId: existingCustomer.id, error: currentErr,
+        });
+      } else {
+        if (finalNotes) {
+          updatePayload.notes = current?.notes
+            ? `${current.notes}\n\n--- New submission (${new Date().toISOString()}) ---\n${finalNotes}`
+            : finalNotes;
+        }
+
+        // idempotency_key: write-once (avoid clobbering an earlier key with a new one)
+        if (idempotency_key && !current?.idempotency_key) {
+          updatePayload.idempotency_key = idempotency_key;
+        }
+
+        // TCPA consent: write-once. Consent is the record that proves this
+        // customer agreed to be contacted, including the original timestamp,
+        // IP and user agent, and there is no copy anywhere else to restore it
+        // from — so a later re-submission never replaces it.
+        const writeConsent = !current?.consent_timestamp && Boolean(consent_text);
+        if (writeConsent) updatePayload.consent_timestamp = consent_timestamp;
+
+        const merged = {
+          ...((current?.lead_details && typeof current.lead_details === "object"
+            ? current.lead_details
+            : {}) as Record<string, unknown>),
+        };
+        mergeSection(merged, "attribution", attributionDetail);
+        mergeSection(merged, "quote", quoteDetail);
+        mergeSection(merged, "intake", intakeDetail);
+        if (writeConsent) mergeSection(merged, "consent", consentDetail);
+        updatePayload.lead_details = merged;
       }
 
       if (utm_source) updatePayload.utm_source = utm_source;
@@ -290,67 +458,31 @@ serve(async (req) => {
       if (campaign_name) updatePayload.campaign_name = campaign_name;
       if (ad_name) updatePayload.ad_name = ad_name;
       if (form_name) updatePayload.form_name = form_name;
-      if (landing_page_url) updatePayload.landing_page_url = landing_page_url;
 
-      // Extended attribution / tracking — only overwrite when a fresh value arrives
-      if (gclid) updatePayload.gclid = gclid;
-      if (fbclid) updatePayload.fbclid = fbclid;
-      if (gbraid) updatePayload.gbraid = gbraid;
-      if (wbraid) updatePayload.wbraid = wbraid;
-      if (msclkid) updatePayload.msclkid = msclkid;
-      if (ttclid) updatePayload.ttclid = ttclid;
-      if (utm_term) updatePayload.utm_term = utm_term;
-      if (utm_content) updatePayload.utm_content = utm_content;
-      if (utm_id) updatePayload.utm_id = utm_id;
-      if (referrer) updatePayload.referrer = referrer;
-      if (session_id) updatePayload.session_id = session_id;
-      if (user_agent) updatePayload.user_agent = user_agent;
-      if (ip_address) updatePayload.ip_address = ip_address;
-      if (submitted_at) updatePayload.submitted_at = submitted_at;
-      if (spam_score != null) updatePayload.spam_score = spam_score;
-      if (body.is_junk !== undefined) updatePayload.is_junk = is_junk;
-      // idempotency_key: write-once (avoid clobbering an earlier key with a new one)
-      if (idempotency_key) {
-        const { data: priorKey } = await supabase
-          .from("customers")
-          .select("idempotency_key")
-          .eq("id", existingCustomer.id)
-          .single();
-        if (!priorKey?.idempotency_key) {
-          updatePayload.idempotency_key = idempotency_key;
-        }
-      }
-
-      // TCPA consent: write-once. Only set if no prior consent recorded.
-      const { data: priorConsent } = await supabase
-        .from("customers")
-        .select("consent_timestamp")
-        .eq("id", existingCustomer.id)
-        .single();
-      if (!priorConsent?.consent_timestamp && consent_text) {
-        updatePayload.consent_text = consent_text;
-        updatePayload.consent_timestamp = consent_timestamp;
-        updatePayload.consent_source_url = consent_source_url;
-        updatePayload.consent_ip = consent_ip;
-        updatePayload.consent_user_agent = consent_user_agent;
-        updatePayload.consent_method = consent_method;
-        updatePayload.consent_version = consent_version;
-      }
-
-      // Pool quote details — only overwrite if a new value was provided
-      if (pool_size) updatePayload.pool_size = pool_size;
-      if (pool_type) updatePayload.pool_type = pool_type;
-      if (zone) updatePayload.zone = zone;
-      if (body.has_spa !== undefined) updatePayload.has_spa = has_spa;
+      // Pool quote details that DO have their own column
       if (body.has_screen !== undefined) updatePayload.has_screen_enclosure = has_screen;
       if (body.heavy_debris !== undefined) updatePayload.heavy_debris_load = heavy_debris;
-      if (estimate_low != null) updatePayload.estimate_low = estimate_low;
-      if (estimate_high != null) updatePayload.estimate_high = estimate_high;
 
-      await supabase
+      // The update itself was fire-and-forget: no error binding at all, so a
+      // rejected write still returned `{"success": true, "action": "updated"}`
+      // to the ad platform. That response is the only signal the caller gets.
+      const { error: updateError } = await supabase
         .from("customers")
         .update(updatePayload)
+        .eq("company_id", companyId)
         .eq("id", existingCustomer.id);
+
+      if (updateError) {
+        console.error("[lead-intake] update failed", { customerId: existingCustomer.id, error: updateError });
+        return new Response(JSON.stringify({
+          error: "Failed to update lead",
+          details: updateError.message,
+          code: updateError.code,
+        }), {
+          status: 500,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
 
       return new Response(JSON.stringify({
         success: true,
@@ -375,22 +507,25 @@ serve(async (req) => {
     const { data: newCustomer, error: insertError } = await supabase
       .from("customers")
       .insert({
+        company_id: companyId,
         name, email, phone, address, city, state, zip,
         notes: finalNotes,
         status: "lead",
         lead_pipeline_status: "lead",
         lead_source,
         utm_source, utm_medium, utm_campaign,
-        campaign_name, ad_name, form_name, landing_page_url,
-        pool_size, pool_type, zone,
-        has_spa, has_screen_enclosure: has_screen, heavy_debris_load: heavy_debris,
-        estimate_low, estimate_high,
-        consent_text, consent_timestamp, consent_source_url,
-        consent_ip, consent_user_agent, consent_method, consent_version,
-        gclid, fbclid, gbraid, wbraid, msclkid, ttclid,
-        utm_term, utm_content, utm_id, referrer, session_id,
-        user_agent, ip_address, submitted_at,
-        idempotency_key, spam_score, is_junk,
+        campaign_name, ad_name, form_name,
+        has_screen_enclosure: has_screen, heavy_debris_load: heavy_debris,
+        consent_timestamp,
+        idempotency_key,
+        // Everything without a column of its own — see the note above. Empty
+        // sections are omitted so `lead_details` stays readable.
+        lead_details: {
+          ...(Object.keys(attributionDetail).length ? { attribution: attributionDetail } : {}),
+          ...(Object.keys(consentDetail).length ? { consent: consentDetail } : {}),
+          ...(Object.keys(quoteDetail).length ? { quote: quoteDetail } : {}),
+          ...(Object.keys(intakeDetail).length ? { intake: intakeDetail } : {}),
+        },
       })
       .select("id")
       .single();

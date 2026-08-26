@@ -64,7 +64,19 @@ Deno.serve(async (req) => {
 
       if (isAlreadyRegistered) {
         // Find the existing user
-        const { data: listData } = await adminClient.auth.admin.listUsers();
+        const { data: listData, error: listErr } = await adminClient.auth.admin.listUsers();
+        // Everything protective below hangs off finding the existing user: the
+        // "never touch an active account" refusal, and the reference-clearing
+        // cascade that has to run before an unconfirmed account is deleted. An
+        // empty list reads as "this email is new", so a discarded error walks
+        // straight past both guards.
+        if (listErr) {
+          console.error("[invite-user] could not list existing users", listErr);
+          return new Response(
+            JSON.stringify({ error: "Could not check for an existing account; invite not sent" }),
+            { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+          );
+        }
         const existingUser = listData?.users?.find(
           (u: any) => u.email?.toLowerCase() === email.toLowerCase()
         );
@@ -96,12 +108,28 @@ Deno.serve(async (req) => {
           // account is not ours we fall through to the generic "already
           // registered" error below rather than confirming anything about
           // another tenant.
-          const { data: existingProfile } = await adminClient
+          const { data: existingProfile, error: existingProfileErr } = await adminClient
             .from("profiles")
             .select("id")
             .eq("id", existingUser.id)
             .eq("company_id", caller.companyId)
             .maybeSingle();
+          // This gate decides whether the unconfirmed account belongs to the
+          // caller's tenant. Falsy means "not ours, leave it alone" — a
+          // reasonable default that a swallowed error borrows without earning,
+          // leaving the admin with an invite that fails on a duplicate email
+          // and no way to see the real cause.
+          if (existingProfileErr) {
+            console.error("[invite-user] tenant membership check failed", {
+              companyId: caller.companyId,
+              userId: existingUser.id,
+              error: existingProfileErr,
+            });
+            return new Response(
+              JSON.stringify({ error: "Could not verify the existing account; invite not sent" }),
+              { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+            );
+          }
 
           if (existingProfile) {
             const userId = existingUser.id;

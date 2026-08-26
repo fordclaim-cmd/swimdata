@@ -85,10 +85,21 @@ Deno.serve(async (req) => {
     const anon = createClient(supabaseUrl, Deno.env.get('SUPABASE_ANON_KEY') ?? '')
     const { data: userData, error: userErr } = await anon.auth.getUser(jwt)
     if (!userErr && userData.user) {
-      const { data: roles } = await admin
+      // This read IS the permission gate. Discarding the error would leave
+      // `roles` null, `authorized` false, and answer a valid admin with a bare
+      // 401 — indistinguishable from a bad token, so the operator re-issues
+      // credentials for what is actually a broken table read. Say which it is.
+      const { data: roles, error: rolesErr } = await admin
         .from('user_roles')
         .select('role')
         .eq('user_id', userData.user.id)
+      if (rolesErr) {
+        console.error('missed-visit-alerts: role lookup failed', {
+          userId: userData.user.id,
+          error: rolesErr,
+        })
+        return json({ error: 'Could not verify permissions' }, 500)
+      }
       authorized = (roles || []).some((r: any) =>
         ['admin', 'manager'].includes(r.role)
       )
@@ -140,10 +151,24 @@ Deno.serve(async (req) => {
   const agentIds = [...new Set(all.map((v: any) => v.agent_id).filter(Boolean))]
   const names = new Map<string, string>()
   if (agentIds.length) {
-    const { data: profs } = await admin
+    // Name enrichment, not a gate — the missed visits are the point of the
+    // report and are worth sending without names. But a discarded error here
+    // empties `names`, and the old rendering then printed "Unassigned" for
+    // every stop, including the ones that DO have an agent_id. That is an ops
+    // alert asserting "nobody was sent to this pool" when somebody was; the
+    // office chases a scheduling ghost. Log it, keep going, and never let an
+    // absent name be rendered as an absent assignment (see below).
+    const { data: profs, error: profsErr } = await admin
       .from('profiles')
       .select('id, full_name')
       .in('id', agentIds)
+    if (profsErr) {
+      console.error('missed-visit-alerts: technician name lookup failed', {
+        date,
+        agentCount: agentIds.length,
+        error: profsErr,
+      })
+    }
     for (const p of profs || []) names.set(p.id, p.full_name || '')
   }
   const missed = all.filter(
@@ -161,7 +186,12 @@ Deno.serve(async (req) => {
     visits: missed.map((v: any) => ({
       location_name: v.locations?.name || 'Unnamed pool',
       address: v.locations?.address || '',
-      technician_name: names.get(v.agent_id) || 'Unassigned',
+      // "Unassigned" is a claim about the schedule and is only ever made when
+      // the visit genuinely has no agent. A missing NAME for a real agent_id
+      // is a claim about this function, and says so.
+      technician_name: !v.agent_id
+        ? 'Unassigned'
+        : names.get(v.agent_id) || 'Name unavailable',
       scheduled_time: v.scheduled_time
         ? String(v.scheduled_time).slice(0, 5)
         : '',

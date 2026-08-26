@@ -35,39 +35,91 @@ Deno.serve(async (req) => {
     const recipientOverride =
       typeof body.recipient_email === "string" ? body.recipient_email.trim() : null;
 
-    const { data: quote } = await supabase
+    const { data: quote, error: quoteErr } = await supabase
       .from("quotes")
       .select("id, quote_number, customer_id, amount_total, deposit_mode, deposit_type, deposit_value, status")
       .eq("id", quoteId)
       .eq("company_id", caller.companyId)
       .maybeSingle();
+    // Every figure in the email -- total, deposit, quote number -- comes from
+    // this row. A discarded failure reported it as a missing quote, which is a
+    // lie the office acts on; nothing was sent either way, so keep it closed
+    // and name the real cause.
+    if (quoteErr) {
+      console.error("[send-quote-email] quote lookup failed", { quoteId, companyId: caller.companyId, error: quoteErr });
+      return json({ error: "Could not load the quote; nothing was sent" }, 502);
+    }
     if (!quote) return json({ error: "Quote not found" }, 404);
 
-    const { data: customer } = await supabase
+    const { data: customer, error: customerErr } = await supabase
       .from("customers")
       .select("name, business_name, email")
       .eq("id", quote.customer_id)
       .eq("company_id", caller.companyId)
       .maybeSingle();
+    // DANGEROUS. The email carries a client_portal_tokens link, which is a
+    // bearer credential for this customer's portal. A discarded error emptied
+    // `customer?.email`, and the next line falls through to the address typed
+    // into the send dialog -- so a broken read meant the address ON FILE was
+    // never consulted and the portal link went wherever the caller pointed it,
+    // with the record that could have contradicted it unread.
+    if (customerErr) {
+      console.error("[send-quote-email] customer lookup failed", {
+        customerId: quote.customer_id,
+        companyId: caller.companyId,
+        error: customerErr,
+      });
+      return json({ error: "Could not verify the customer's email; nothing was sent" }, 502);
+    }
 
     const recipient = recipientOverride || customer?.email || null;
     if (!recipient) return json({ error: "Customer has no email on file" }, 400);
 
-    const { data: company } = await supabase
+    const { data: company, error: companyErr } = await supabase
       .from("company_settings")
       .select("company_name, email")
       .eq("company_id", caller.companyId)
       .limit(1)
       .maybeSingle();
+    // DANGEROUS, and the exact shape that branded every tenant's autopay email
+    // with another company's name. These two values ARE the sender identity:
+    // `company_name` is who the quote appears to come from and `company_email`
+    // is where the customer's reply goes. A discarded error turned both into
+    // "" further down, mailing a request for money from nobody, with no way to
+    // reply. An email cannot be recalled -- refuse and let the office retry.
+    if (companyErr) {
+      console.error("[send-quote-email] company branding lookup failed", { companyId: caller.companyId, error: companyErr });
+      return json({ error: "Could not load your company details; nothing was sent" }, 502);
+    }
+    if (!company) {
+      // Not an error: the row genuinely does not exist yet. Still worth saying
+      // out loud, because the quote goes out unbranded.
+      console.warn("[send-quote-email] no company_settings row; quote will be sent unbranded", { companyId: caller.companyId });
+    }
 
     // Mint or reuse this customer's portal token
     let token: string;
-    const { data: existing } = await supabase
+    const { data: existing, error: existingErr } = await supabase
       .from("client_portal_tokens")
       .select("token, revoked, expires_at")
       .eq("customer_id", quote.customer_id)
       .eq("company_id", caller.companyId)
       .maybeSingle();
+    // client_portal_tokens has no unique key on (company_id, customer_id) —
+    // only on token — so `existing` being undefined sends us down the INSERT
+    // branch and gives the customer a SECOND live portal token. That is not a
+    // one-off: this same .maybeSingle() then answers PGRST116 "multiple rows"
+    // for that customer from then on, which discards again and inserts again.
+    // One transient read failure would poison the customer's portal link
+    // permanently, so refuse rather than mint.
+    if (existingErr) {
+      console.error("[send-quote-email] portal token lookup failed", {
+        companyId: caller.companyId,
+        customerId: quote.customer_id,
+        error: existingErr,
+      });
+      throw new Error("Could not read the client's portal token; quote not sent");
+    }
     const stillValid = existing && !existing.revoked &&
       (!existing.expires_at || new Date(existing.expires_at).getTime() > Date.now());
     if (stillValid) {
@@ -76,18 +128,26 @@ Deno.serve(async (req) => {
       const bytes = new Uint8Array(32);
       crypto.getRandomValues(bytes);
       token = Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
-      if (existing) {
-        await supabase
+      // The write that makes `token` real. Unchecked, a failure here still let
+      // the quote go out -- carrying a portal link that resolves against a row
+      // that was never written -- and the caller was told it succeeded. The
+      // customer clicks through to a dead page and only they ever know.
+      const { error: mintErr } = existing
+        ? await supabase
           .from("client_portal_tokens")
           .update({ token, revoked: false, expires_at: new Date(Date.now() + 365 * 86400000).toISOString() })
           .eq("customer_id", quote.customer_id)
-          .eq("company_id", caller.companyId);
-      } else {
-        await supabase.from("client_portal_tokens").insert({
+          .eq("company_id", caller.companyId)
+        : await supabase.from("client_portal_tokens").insert({
           customer_id: quote.customer_id,
           token,
           company_id: caller.companyId,
         });
+      if (mintErr) {
+        console.error("[send-quote-email] portal token write failed; nothing sent", {
+          companyId: caller.companyId, customerId: quote.customer_id, error: mintErr,
+        });
+        return json({ error: "Could not issue the customer's portal link; nothing was sent" }, 502);
       }
     }
 
@@ -156,14 +216,31 @@ Deno.serve(async (req) => {
       return json({ error: "Could not send email" }, 500);
     }
 
+    // The client's copy is now away and cannot be recalled, so a failure past
+    // this point must not fail the request -- the office would resend and mail
+    // the customer a second quote. Report the truth instead of swallowing it.
+    let copySent: boolean | undefined;
     if (sendCopy) {
+      copySent = false;
       // The copy goes to the caller's own auth address; look it up by the id
       // requireTenant verified rather than trusting anything in the body.
-      const { data: callerUser } = await supabase.auth.admin.getUserById(caller.userId);
+      const { data: callerUser, error: callerUserErr } = await supabase.auth.admin.getUserById(caller.userId);
+      // A failed lookup left `callerEmail` undefined and skipped the copy in
+      // silence, while the response still said success -- the caller ticked
+      // "send me a copy", got a green tick, and no copy ever arrived.
+      if (callerUserErr) {
+        console.error("[send-quote-email] could not resolve the caller's address; no copy sent", {
+          userId: caller.userId,
+          error: callerUserErr,
+        });
+      }
       const callerEmail = callerUser?.user?.email;
       if (callerEmail) {
         const copyErr = await sendTo(callerEmail, "copy");
         if (copyErr) console.error("[send-quote-email] copy failed", copyErr);
+        else copySent = true;
+      } else if (!callerUserErr) {
+        console.error("[send-quote-email] caller has no email address; no copy sent", { userId: caller.userId });
       }
     }
 
@@ -175,7 +252,7 @@ Deno.serve(async (req) => {
         .eq("company_id", caller.companyId);
     }
 
-    return json({ success: true, portal_url: portalUrl, recipient });
+    return json({ success: true, portal_url: portalUrl, recipient, copy_sent: copySent });
   } catch (e) {
     if (e instanceof TenantAuthError) {
       // Same statuses and strings this function returned before: 401 for an

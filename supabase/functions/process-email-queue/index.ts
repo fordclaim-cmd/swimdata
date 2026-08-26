@@ -260,12 +260,28 @@ Deno.serve(async (req) => {
 
       // Guard: skip if another worker already sent this message (VT expired race)
       if (payload.message_id) {
-        const { data: alreadySent } = await supabase
+        const { data: alreadySent, error: alreadySentError } = await supabase
           .from('email_send_log')
           .select('id')
           .eq('message_id', payload.message_id)
           .eq('status', 'sent')
           .maybeSingle()
+
+        // This is the only thing standing between a VT-expiry race and the
+        // customer getting the same email twice. A discarded error here is
+        // indistinguishable from "not sent yet", so the failure mode is a
+        // duplicate send — not a missed one. Leave the message in the queue
+        // (no delete_email) so the next tick retries once the read works
+        // again; a late email is recoverable, a duplicate one is not.
+        if (alreadySentError) {
+          console.error('Duplicate-send guard failed; leaving message queued rather than risking a double send', {
+            queue,
+            msg_id: msg.msg_id,
+            message_id: payload.message_id,
+            error: alreadySentError,
+          })
+          continue
+        }
 
         if (alreadySent) {
           console.warn('Skipping duplicate send (already sent)', {
