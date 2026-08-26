@@ -261,7 +261,8 @@ export default function CustomerDetail() {
   const { data: profilesData = [] } = useQuery({
     queryKey: ["profiles-basic"],
     queryFn: async () => {
-      const { data } = await supabase.from("profiles").select("user_id, full_name").order("full_name");
+      const { data, error: profilesError } = await supabase.from("profiles").select("user_id, full_name").order("full_name");
+      if (profilesError) throw profilesError;
       return data || [];
     },
     staleTime: 1000 * 60 * 5,
@@ -288,11 +289,12 @@ export default function CustomerDetail() {
     const locIds = locs.map(l => l.id);
     if (locIds.length > 0) {
       // Route assignments are the source of truth for who services a property.
-      const { data: raData } = await supabase
+      const { data: raData, error: raDataError } = await supabase
         .from("route_assignments")
         .select("property_id, agent_id, day_of_week")
         .in("property_id", locIds)
         .eq("active", true);
+      if (raDataError) console.error("Couldn't read route_assignments", raDataError);
       const raMap: Record<string, { agent_id: string; day_of_week: number }[]> = {};
       (raData || []).forEach((r: any) => {
         if (!r.agent_id) return;
@@ -522,7 +524,10 @@ export default function CustomerDetail() {
   const saveRouteAssignment = async () => {
     if (!routeLocId || !routeForm.agent_id) { toast({ title: "Select a location and technician", variant: "destructive" }); return; }
     const dayNum = parseInt(routeForm.day_of_week);
-    const { data: existing } = await supabase
+    // This read is the only thing standing between the save below and a second
+    // identical assignment. Unbound, a failure read as "no duplicate" and the
+    // write went through, so the pool got two stops on the same day.
+    const { data: existing, error: existingError } = await supabase
       .from("route_assignments")
       .select("id")
       .eq("property_id", routeLocId)
@@ -530,6 +535,7 @@ export default function CustomerDetail() {
       .eq("agent_id", routeForm.agent_id)
       .eq("active", true)
       .maybeSingle();
+    if (existingError) { toast({ title: "Couldn't save assignment", description: `Duplicate check failed: ${existingError.message}`, variant: "destructive" }); return; }
     if (existing) { toast({ title: "Duplicate assignment", description: "This location is already assigned to this technician on this day.", variant: "destructive" }); return; }
     const { error } = await upsertRouteAssignment(routeLocId, {
       agentId: routeForm.agent_id, dayOfWeek: dayNum, visitFrequency: toVisitFrequency(routeForm.visit_frequency),
@@ -543,11 +549,12 @@ export default function CustomerDetail() {
   const openVisitEdit = async (v: VisitData) => {
     let ra: any = null;
     if (v.route_assignment_id) {
-      const { data } = await supabase
+      const { data, error: routeAssignmentsError } = await supabase
         .from("route_assignments")
         .select("id, agent_id, day_of_week, visit_frequency, anchor_date, end_date, route_order, property_id")
         .eq("id", v.route_assignment_id)
         .maybeSingle();
+      if (routeAssignmentsError) console.error("Couldn't read route_assignments", routeAssignmentsError);
       ra = data;
     }
     setVisitEdit({
@@ -773,55 +780,55 @@ export default function CustomerDetail() {
 
   const { data: customFields = [] } = useQuery({
     queryKey: ["custom-field-defs-customer"],
-    queryFn: async () => { const { data } = await supabase.from("custom_field_definitions").select("id, display_name, field_type").eq("entity_type", "customer").eq("is_active", true).order("sort_order"); return data || []; },
+    queryFn: async () => { const { data, error } = await supabase.from("custom_field_definitions").select("id, display_name, field_type").eq("entity_type", "customer").eq("is_active", true).order("sort_order"); if (error) throw error; return data || []; },
     staleTime: 1000 * 60 * 5,
   });
 
   const { data: customFieldValues = [] } = useQuery({
     queryKey: ["custom-field-values-customer", id],
-    queryFn: async () => { if (!id) return []; const { data } = await supabase.from("custom_field_values").select("field_id, entity_id, value_text, value_number, value_boolean, value_date, value_datetime, value_json").eq("entity_id", id!); return data || []; },
+    queryFn: async () => { if (!id) return []; const { data, error } = await supabase.from("custom_field_values").select("field_id, entity_id, value_text, value_number, value_boolean, value_date, value_datetime, value_json").eq("entity_id", id!); if (error) throw error; return data || []; },
     enabled: !!id,
     staleTime: 1000 * 60 * 5,
   });
 
   const { data: locationCustomFields = [] } = useQuery({
     queryKey: ["custom-field-defs-location"],
-    queryFn: async () => { const { data } = await supabase.from("custom_field_definitions").select("id, display_name, field_type").eq("entity_type", "location").eq("is_active", true).order("sort_order"); return data || []; },
+    queryFn: async () => { const { data, error } = await supabase.from("custom_field_definitions").select("id, display_name, field_type").eq("entity_type", "location").eq("is_active", true).order("sort_order"); if (error) throw error; return data || []; },
     staleTime: 1000 * 60 * 5,
   });
 
   const locIds = useMemo(() => locations.map(l => l.id), [locations]);
   const { data: locationFieldValues = [] } = useQuery({
     queryKey: ["custom-field-values-locations", locIds],
-    queryFn: async () => { if (locIds.length === 0) return []; const { data } = await supabase.from("custom_field_values").select("field_id, entity_id, value_text, value_number, value_boolean, value_date, value_datetime, value_json").in("entity_id", locIds); return data || []; },
+    queryFn: async () => { if (locIds.length === 0) return []; const { data, error } = await supabase.from("custom_field_values").select("field_id, entity_id, value_text, value_number, value_boolean, value_date, value_datetime, value_json").in("entity_id", locIds); if (error) throw error; return data || []; },
     enabled: locIds.length > 0,
     staleTime: 1000 * 60 * 5,
   });
 
   const { data: invoices = [] } = useQuery({
     queryKey: ["customer-invoices-sidebar", id],
-    queryFn: async () => { const { data } = await supabase.from("invoices").select("id, invoice_number, description, status, created_at, amount_due, amount_paid, paid_at").eq("customer_id", id!).order("created_at", { ascending: false }).limit(10); return data || []; },
+    queryFn: async () => { const { data, error } = await supabase.from("invoices").select("id, invoice_number, description, status, created_at, amount_due, amount_paid, paid_at").eq("customer_id", id!).order("created_at", { ascending: false }).limit(10); if (error) throw error; return data || []; },
     enabled: !!id,
     staleTime: 1000 * 60 * 5,
   });
 
   const { data: quotes = [] } = useQuery({
     queryKey: ["customer-quotes-sidebar", id],
-    queryFn: async () => { const { data } = await supabase.from("quotes").select("id, subject, status, created_at, amount_total").eq("customer_id", id!).order("created_at", { ascending: false }).limit(10); return data || []; },
+    queryFn: async () => { const { data, error } = await supabase.from("quotes").select("id, subject, status, created_at, amount_total").eq("customer_id", id!).order("created_at", { ascending: false }).limit(10); if (error) throw error; return data || []; },
     enabled: !!id,
     staleTime: 1000 * 60 * 5,
   });
 
   const { data: jobs = [] } = useQuery({
     queryKey: ["customer-jobs-sidebar", id],
-    queryFn: async () => { const { data } = await supabase.from("jobs").select("id, title, status, scheduled_date, created_at, estimated_cost, assigned_agent_id").eq("customer_id", id!).is("deleted_at", null).order("created_at", { ascending: false }).limit(10); return data || []; },
+    queryFn: async () => { const { data, error } = await supabase.from("jobs").select("id, title, status, scheduled_date, created_at, estimated_cost, assigned_agent_id").eq("customer_id", id!).is("deleted_at", null).order("created_at", { ascending: false }).limit(10); if (error) throw error; return data || []; },
     enabled: !!id,
     staleTime: 1000 * 60 * 5,
   });
 
   const { data: requests = [] } = useQuery({
     queryKey: ["customer-requests-sidebar", id],
-    queryFn: async () => { const { data } = await supabase.from("work_orders").select("id, title, status, requested_date, created_at").eq("customer_id", id!).order("created_at", { ascending: false }).limit(10); return data || []; },
+    queryFn: async () => { const { data, error } = await supabase.from("work_orders").select("id, title, status, requested_date, created_at").eq("customer_id", id!).order("created_at", { ascending: false }).limit(10); if (error) throw error; return data || []; },
     enabled: !!id,
     staleTime: 1000 * 60 * 5,
   });

@@ -6,6 +6,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { format, formatDistanceToNow } from "date-fns";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import {
   X,
   ChevronLeft,
@@ -184,13 +185,17 @@ export default function ActivityFeedSheet({ open, onOpenChange }: Props) {
     localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
   }, [prefs]);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ["activity-feed-sheet", user?.id],
     enabled: !!user && open,
     staleTime: 1000 * 30,
     refetchInterval: open ? 1000 * 30 : false,
     queryFn: async () => {
-      const [{ data: activities }, { data: profiles }] = await Promise.all([
+      // Promise.all does not reject on a failed Supabase read -- it resolves as
+      // { data: null, error }. Unbound, that error becomes `activities || []`,
+      // and the sheet's empty state says "No activity yet": a broken feed and a
+      // quiet day render identically, so nobody goes looking.
+      const [{ data: activities, error: activitiesErr }, { data: profiles, error: profilesErr }] = await Promise.all([
         supabase
           .from("activity_log")
           .select("*")
@@ -198,6 +203,8 @@ export default function ActivityFeedSheet({ open, onOpenChange }: Props) {
           .limit(100),
         supabase.from("profiles").select("user_id, full_name, avatar_url"),
       ]);
+      if (activitiesErr) throw activitiesErr;
+      if (profilesErr) throw profilesErr;
       const pMap = new Map<string, any>();
       (profiles || []).forEach((p) => pMap.set(p.user_id, p));
       return { activities: activities || [], pMap };
@@ -275,6 +282,18 @@ export default function ActivityFeedSheet({ open, onOpenChange }: Props) {
           ) : isLoading ? (
             <div className="flex items-center justify-center py-20">
               <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+            </div>
+          ) : isError ? (
+            // Must sit ABOVE the empty state: on error React Query leaves data
+            // undefined with isLoading false, so "No activity yet" would claim
+            // the feed is empty when it simply never loaded.
+            <div className="px-5 py-8">
+              <QueryErrorState
+                variant="inline"
+                title="Couldn't load activity"
+                error={error}
+                onRetry={() => refetch()}
+              />
             </div>
           ) : items.length === 0 ? (
             <div className="py-16 text-center px-5">

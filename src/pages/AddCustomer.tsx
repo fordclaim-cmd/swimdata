@@ -137,7 +137,10 @@ export default function AddCustomer() {
   }, [customerListReload]);
 
   useEffect(() => {
-    supabase.from("profiles").select("user_id, full_name").order("full_name").then(({ data }) => {
+    supabase.from("profiles").select("user_id, full_name").order("full_name").then(({ data, error }) => {
+      // An empty technician picker and a failed technician read look identical
+      // on screen; say which one happened.
+      if (error) { console.error("Couldn't read profiles for the technician picker", error); toast.error("Couldn't load technicians"); return; }
       if (data) setTechs(data as any);
     });
   }, []);

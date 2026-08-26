@@ -38,12 +38,16 @@ import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
 
 const EMPTY_JOB_ID_SET: ReadonlySet<string> = new Set<string>();
 
+// Mirrors `jobs` as it ACTUALLY is. `location_id` and `notes` used to be
+// declared here and exist on neither side: the columns are `property_id` and
+// `description`, and nothing in this file ever read the two phantoms. They were
+// invisible while typecheck was a no-op; `tsc -b` reports them as the two
+// properties the real row is "missing".
 type Job = {
   id: string;
   title: string;
   description: string | null;
   customer_id: string | null;
-  location_id: string | null;
   assigned_agent_id: string | null;
   job_type: string;
   status: string;
@@ -53,7 +57,6 @@ type Job = {
   completed_at: string | null;
   estimated_cost: number | null;
   actual_cost: number | null;
-  notes: string | null;
   created_at: string;
   customers?: { name: string } | null;
   locations?: { name: string; address: string } | null;
@@ -336,10 +339,19 @@ export default function Jobs() {
     if (showTrash) {
       // Collect linked location_photos storage paths before hard-deleting so we can
       // best-effort clean the storage bucket after the DB delete succeeds.
-      const { data: linkedPhotos } = await supabase
+      // Once the jobs are gone the photo rows cascade with them, so this read is
+      // the last chance to learn those paths. An unbound failure here produced an
+      // empty list that looked like "no photos" and the hard delete went ahead
+      // anyway, orphaning every blob permanently. Don't delete on an unknown.
+      const { data: linkedPhotos, error: photoLookupError } = await supabase
         .from("location_photos")
         .select("photo_url")
         .in("job_id", ids);
+      if (photoLookupError) {
+        setBulkDeleting(false);
+        toast({ title: "Delete cancelled", description: `Couldn't list the photos attached to these jobs (${photoLookupError.message}), so nothing was deleted.`, variant: "destructive" });
+        return;
+      }
       const { error } = await supabase.from("jobs").delete().in("id", ids);
       setBulkDeleting(false);
       if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }

@@ -16,6 +16,7 @@ import { format } from "date-fns";
 import { cacheGet, cacheSet, formatCachedAt } from "@/lib/offline-cache";
 import { cacheLocationDetail, cacheVisitDetail } from "@/lib/offline-route-cache";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
+import { resolveLocationNames } from "@/lib/location-embed";
 import PullToRefresh from "@/components/PullToRefresh";
 import { toast } from "sonner";
 import {
@@ -46,6 +47,12 @@ function raceTimeout<T>(p: PromiseLike<T>, ms = 6000): Promise<T | { __timeout: 
 }
 
 const DAY_LABELS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+// The name/address/city/state/zip every stop row prints, read off `properties`
+// with the `locations` view's column names aliased back on. The view would add
+// three laterals per row for pool, route and agreement data nothing here shows.
+const STOP_LOCATION =
+  "locations:properties(name:nickname,address:line1,city,state,zip:postal_code,customers(name))";
 
 interface Loc {
   id: string;
@@ -129,6 +136,9 @@ export default function MyRoutes() {
         paginateAll<any>((from, to) =>
           supabase
             .from("locations")
+            // Stays on the view: day_of_week groups the list and
+            // assigned_agent_id scopes it, and both come from its
+            // route_assignment lateral — `properties` has neither.
             .select("id, name, address, city, state, day_of_week, customers(name)")
             .eq("active", true)
             .eq("assigned_agent_id", user!.id)
@@ -168,7 +178,10 @@ export default function MyRoutes() {
       const raced = await raceTimeout(
         supabase
           .from("visits")
-          .select("id, scheduled_time, status, property_id, route_order, locations(name, address, city, state, zip, customers(name))")
+          // The stop row prints a name, an address and a city/state/zip, all plain
+          // columns on `properties`. Asking the `locations` view for them bought
+          // three per-row laterals whose output nothing here reads.
+          .select("id, scheduled_time, status, property_id, route_order, " + STOP_LOCATION)
           .eq("agent_id", user!.id)
           .eq("scheduled_date", todayStr)
           .order("route_order", { ascending: true })
@@ -179,7 +192,9 @@ export default function MyRoutes() {
         return { rows: [], fromCache: false, savedAt: Date.now() };
       }
       const { data } = raced as { data: any };
-      const rows = (data || []) as unknown as VisitRow[];
+      // `properties.nickname` is blank on most pools; the view folded in the
+      // street line, and the row still expects that one `name`.
+      const rows = resolveLocationNames((data || []) as unknown as VisitRow[]);
       rows.forEach(cacheVisitDetail);
       cacheSet(cacheName, rows, user!.id);
       return { rows, fromCache: false, savedAt: Date.now() };
@@ -213,13 +228,13 @@ export default function MyRoutes() {
       const raced = await raceTimeout(Promise.all([
         supabase
           .from("jobs")
-          .select("id, title, job_type, scheduled_time, status, route_order, customers(name, address, city, state, zip), locations(name, address, city, state, zip, customers(name))")
+          .select("id, title, job_type, scheduled_time, status, route_order, customers(name, address, city, state, zip), " + STOP_LOCATION)
           .eq("assigned_agent_id", user!.id)
           .eq("scheduled_date", todayStr)
           .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]),
         supabase
           .from("work_orders")
-          .select("id, title, description, work_order_type, scheduled_time, status, route_order, location_override, customers(name, address, city, state, zip), locations(name, address, city, state, zip, customers(name))")
+          .select("id, title, description, work_order_type, scheduled_time, status, route_order, location_override, customers(name, address, city, state, zip), " + STOP_LOCATION)
           .eq("assigned_to", user!.id)
           .eq("scheduled_date", todayStr)
           .not("status", "in", "(closed,cancelled)"),
@@ -227,6 +242,8 @@ export default function MyRoutes() {
       if ((raced as any).__timeout) return cached?.data ?? [];
       const [jobsRes, reqRes] = raced as any;
       if (jobsRes.error && reqRes.error) return cached?.data ?? [];
+      if (!jobsRes.error) resolveLocationNames(jobsRes.data || []);
+      if (!reqRes.error) resolveLocationNames(reqRes.data || []);
       const jobs: ExtraStop[] = ((jobsRes.data as any[]) || []).map((j) => ({
         id: j.id,
         kind: "job",
@@ -276,7 +293,7 @@ export default function MyRoutes() {
       .channel(`my-routes-${user.id}-${todayStr}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "visits" }, refresh)
       .on("postgres_changes", { event: "*", schema: "public", table: "jobs" }, refresh)
-      .on("postgres_changes", { event: "*", schema: "public", table: "requests" }, refresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "work_orders" }, refresh)
       .subscribe();
     const onVisible = () => {
       if (document.visibilityState === "visible") refresh();

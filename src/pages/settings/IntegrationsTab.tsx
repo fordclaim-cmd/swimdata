@@ -108,7 +108,16 @@ function GoogleAdsWebhookCard() {
 
   useEffect(() => {
     // Per-tenant singleton keyed on company_id — RLS already picks the row.
-    supabase.from("company_settings").select("google_ads_webhook_url").maybeSingle().then(({ data }) => {
+    supabase.from("company_settings").select("google_ads_webhook_url").maybeSingle().then(({ data, error }) => {
+      // `loaded` is what enables Save, and Save writes `webhookUrl || null`. A
+      // failed read used to leave the field blank AND enable the button, so one
+      // click erased a webhook that was configured and working. Stay disabled
+      // until we've actually seen the stored value.
+      if (error) {
+        console.error("Couldn't read the Google Ads webhook setting", error);
+        toast({ title: "Couldn't load integration settings", description: `${error.message} — reload before saving.`, variant: "destructive" });
+        return;
+      }
       if (data?.google_ads_webhook_url) setWebhookUrl(data.google_ads_webhook_url);
       setLoaded(true);
     });

@@ -76,7 +76,8 @@ export default function AdminAuditLog() {
   const { data: profiles } = useQuery({
     queryKey: ["audit-profiles"],
     queryFn: async () => {
-      const { data } = await supabase.from("profiles").select("user_id, full_name").order("full_name");
+      const { data, error: profilesError } = await supabase.from("profiles").select("user_id, full_name").order("full_name");
+      if (profilesError) throw profilesError;
       return data || [];
     },
     staleTime: 5 * 60 * 1000,
@@ -117,10 +118,11 @@ export default function AdminAuditLog() {
   const { data: distinctMeta } = useQuery({
     queryKey: ["audit-distinct"],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: activityLogError } = await supabase
         .from("activity_log")
         .select("entity_type, action")
         .limit(1000);
+      if (activityLogError) throw activityLogError;
       const types = new Set<string>();
       const actions = new Set<string>();
       (data || []).forEach((r: any) => {

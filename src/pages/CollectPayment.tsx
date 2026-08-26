@@ -125,7 +125,17 @@ export default function CollectPayment() {
     enabled: propertyIds.length > 0,
   });
 
-  const { data: companySettings } = useQuery({
+  // The surcharge rate is what this screen SHOWS the operator and EMAILS the
+  // customer. A receipt that overstates the charge is the document the customer
+  // keeps, so the rate is a precondition of rendering a total — not something to
+  // guess while the read is in flight.
+  const {
+    data: companySettings,
+    isPending: settingsPending,
+    isError: settingsUnavailable,
+    error: settingsError,
+    refetch: refetchSettings,
+  } = useQuery({
     queryKey: ["company-settings"],
     queryFn: async () => {
       const { data, error } = await supabase.from("company_settings").select("*").single();
@@ -152,11 +162,35 @@ export default function CollectPayment() {
 
   if (!canAccess) return <Navigate to="/home" replace />;
 
-  const isLoading = anchorLoading || invoicesLoading;
+  const isLoading = anchorLoading || invoicesLoading || settingsPending;
   if (isLoading) {
     return (
       <div className="flex min-h-[50vh] items-center justify-center">
         <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
+  // Without the rate we cannot state a total honestly: 0% and 3% are both
+  // plausible and the difference lands on a customer's receipt. Show nothing
+  // and refuse the action rather than invent a number.
+  if (settingsUnavailable || !companySettings) {
+    return (
+      <div className="mx-auto max-w-lg px-4 py-20 text-center">
+        <h1 className="text-lg font-bold text-heading">Payment settings unavailable</h1>
+        <p className="mt-2 text-sm text-muted-foreground">
+          The credit-card surcharge rate for this company could not be loaded, so the amount to
+          charge cannot be shown. Nothing has been charged.
+        </p>
+        {settingsError instanceof Error && (
+          <p className="mt-2 text-xs text-muted-foreground">{settingsError.message}</p>
+        )}
+        <div className="mt-6 flex items-center justify-center gap-2">
+          <Button variant="outline" onClick={() => navigate(`/invoices/${id}`)}>
+            Back to invoice
+          </Button>
+          <Button onClick={() => void refetchSettings()}>Retry</Button>
+        </div>
       </div>
     );
   }
@@ -181,7 +215,11 @@ export default function CollectPayment() {
     .filter((i) => selectedIds.has(i.id))
     .reduce((s, i) => s + amountFor(i.id, i.balance), 0);
 
-  const CC_SURCHARGE_PCT = Number((companySettings as { cc_surcharge_pct?: number } | null)?.cc_surcharge_pct ?? 3) / 100;
+  // cc_surcharge_pct is NOT NULL DEFAULT 0 and the gate above guarantees the row
+  // is loaded, so `?? 0` only covers a column that is genuinely absent. A rate
+  // must never fall back to a hardcoded non-zero default — zero is a real
+  // configured answer, and every tenant stores 0.00 today.
+  const CC_SURCHARGE_PCT = Number((companySettings as { cc_surcharge_pct?: number }).cc_surcharge_pct ?? 0) / 100;
   const surchargePctLabel = (CC_SURCHARGE_PCT * 100).toFixed(2).replace(/\.?0+$/, "");
   // A tenant with no surcharge configured should not see "(+0% fee)" hung off
   // every card option — that reads as a bug, not as "there is no fee".
@@ -312,21 +350,27 @@ export default function CollectPayment() {
       await queryClient.invalidateQueries({ queryKey: ["invoices"] });
       await queryClient.invalidateQueries({ queryKey: ["payments-overview"] });
 
+      // manage-invoices recomputes the surcharge from company_settings and
+      // returns the amount it actually settled. Report THAT — not this screen's
+      // own arithmetic — so the toast, the activity log and the emailed receipt
+      // can never overstate what the customer was charged.
+      const settledCents = typeof data?.amount_cents === "number" ? data.amount_cents : totalCents;
+
       logActivity({
         action: "completed",
         entityType: "invoice",
         entityId: id!,
         entityLabel: `Payment from ${customerName}`,
-        metadata: { amount_cents: totalCents, method: methodLabel, invoices: allocations.length },
+        metadata: { amount_cents: settledCents, method: methodLabel, invoices: allocations.length },
       });
 
       toast({
         title: "Payment recorded",
-        description: `${formatCents(totalCents)} applied across ${allocations.length} invoice${allocations.length === 1 ? "" : "s"}.`,
+        description: `${formatCents(settledCents)} applied across ${allocations.length} invoice${allocations.length === 1 ? "" : "s"}.`,
       });
 
       if (emailReceipt && customer?.email) {
-        setReceiptAmountCents(totalCents);
+        setReceiptAmountCents(settledCents);
         setReceiptOpen(true);
       } else {
         navigate(`/invoices/${id}`);

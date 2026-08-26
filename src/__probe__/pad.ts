@@ -1,0 +1,21 @@
+import { supabase } from "@/integrations/supabase/client";
+export async function q1() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q2() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q3() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q4() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q5() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q6() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q7() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q8() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q9() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q10() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q11() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q12() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q13() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q14() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q15() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q16() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q17() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q18() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q19() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }
+export async function q20() { const { data, error } = await supabase.from("pools").select("id"); if (error) throw error; return data; }

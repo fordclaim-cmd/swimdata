@@ -204,8 +204,14 @@ function money(cents: number | null | undefined, currency = "usd") {
   return new Intl.NumberFormat("en-US", { style: "currency", currency: (currency || "usd").toUpperCase() }).format((cents || 0) / 100);
 }
 
-function pctLabel(pct: number) {
-  return Number(pct ?? 0).toFixed(2).replace(/\.?0+$/, "");
+/**
+ * The percentage is only ever rendered from a rate the server sent back.
+ * `null` means "not read yet" and must NOT collapse to a number — labelling a
+ * $0.00 fee as "3% Card Fee" on a homeowner's invoice is a money statement,
+ * not a placeholder.
+ */
+function pctLabel(pct: number | null) {
+  return pct === null ? null : Number(pct).toFixed(2).replace(/\.?0+$/, "");
 }
 
 function InvoicesList({ token, onOpen }: { token: string; onOpen: (id: string) => void }) {
@@ -309,7 +315,9 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   const [creatingIntent, setCreatingIntent] = useState(false);
   const [payMethod, setPayMethod] = useState<"us_bank_account" | "card">("us_bank_account");
   const [surchargeCents, setSurchargeCents] = useState(0);
-  const [surchargePct, setSurchargePct] = useState(3);
+  // Starts UNKNOWN, not 3. The old seed showed "+3% fee" on the card button
+  // before any server response, for tenants that charge nothing.
+  const [surchargePct, setSurchargePct] = useState<number | null>(null);
   const [totalCents, setTotalCents] = useState(0);
 
   useEffect(() => { call(token, "get_invoice", { invoice_id: invoiceId }).then(setData); }, [token, invoiceId]);
@@ -327,7 +335,9 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
       setClientSecret(r.client_secret);
       setIntentId(r.payment_intent_id);
       setSurchargeCents(r.surcharge_cents || 0);
-      setSurchargePct(r.surcharge_pct ?? 3);
+      // client-portal always returns surcharge_pct; anything else is unknown,
+      // and unknown is shown as unknown rather than as an invented 3%.
+      setSurchargePct(typeof r.surcharge_pct === "number" ? r.surcharge_pct : null);
       setTotalCents(r.total_amount_cents || 0);
     } catch (e: any) {
       toast({ title: "Error", description: e.message, variant: "destructive" });
@@ -418,7 +428,9 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
           {money(totalCents || remaining, inv.currency)}
         </div>
         {surchargeCents > 0 && (
-          <div className="text-xs text-warning-on-surface mb-3">includes {pctLabel(surchargePct)}% card fee</div>
+          <div className="text-xs text-warning-on-surface mb-3">
+            {surchargePct === null ? "includes a card fee" : `includes ${pctLabel(surchargePct)}% card fee`}
+          </div>
         )}
         {!surchargeCents && <div className="mb-4" />}
         {paid ? (
@@ -443,14 +455,20 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
                 className={`text-left rounded-lg border px-3 py-2 text-xs transition ${payMethod === "card" ? "border-warning bg-warning-surface" : "border-border hover:border-foreground/30"}`}
               >
                 <div className="font-semibold">Credit/Debit Card</div>
-                <div className="text-warning-on-surface font-medium">+{pctLabel(surchargePct)}% fee</div>
+                <div className="text-warning-on-surface font-medium">
+                  {surchargePct === null
+                    ? "Fee shown before you pay"
+                    : surchargePct > 0
+                      ? `+${pctLabel(surchargePct)}% fee`
+                      : "No fee"}
+                </div>
               </button>
             </div>
 
             {surchargeCents > 0 && (
               <div className="mb-3 rounded-lg border border-border bg-secondary px-3 py-2 text-xs space-y-0.5">
                 <div className="flex justify-between"><span>Invoice</span><span>{money(remaining, inv.currency)}</span></div>
-                <div className="flex justify-between"><span>{pctLabel(surchargePct)}% Card Fee</span><span>{money(surchargeCents, inv.currency)}</span></div>
+                <div className="flex justify-between"><span>{surchargePct === null ? "Card Fee" : `${pctLabel(surchargePct)}% Card Fee`}</span><span>{money(surchargeCents, inv.currency)}</span></div>
                 <div className="flex justify-between font-semibold border-t border-border pt-0.5 mt-0.5"><span>Total</span><span>{money(totalCents, inv.currency)}</span></div>
               </div>
             )}

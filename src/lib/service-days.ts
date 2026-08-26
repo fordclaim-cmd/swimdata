@@ -152,7 +152,12 @@ export async function setServiceDays(
 
   // Kept rows: carry the new label and adopt the technician only when one was
   // chosen. end_date is deliberately absent from this patch — see the revive.
-  const keepPatch: Record<string, unknown> = {};
+  // Typed to the table's own Update shape, not `Record<string, unknown>`.
+  // A `Record<string, unknown>` is assignable to nothing PostgREST checks: it
+  // erases the column names, so a typo'd or renamed key here would compile
+  // cleanly and fail at runtime as PGRST204 — the exact shape of failure this
+  // module is meant to avoid.
+  const keepPatch: Database["public"]["Tables"]["route_assignments"]["Update"] = {};
   if (opts.frequency) keepPatch.visit_frequency = opts.frequency;
   if (opts.agentId !== undefined) keepPatch.agent_id = opts.agentId;
   const patchIds = keep

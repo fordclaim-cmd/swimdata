@@ -56,7 +56,8 @@ export default function LocationReportsTab({ locationId, customerId, canEdit }: 
   const { data: profilesData = [] } = useQuery({
     queryKey: ["profiles-basic"],
     queryFn: async () => {
-      const { data } = await supabase.from("profiles").select("user_id, full_name").order("full_name");
+      const { data, error: profilesError } = await supabase.from("profiles").select("user_id, full_name").order("full_name");
+      if (profilesError) throw profilesError;
       return data || [];
     },
     staleTime: 1000 * 60 * 10,

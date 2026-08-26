@@ -8,6 +8,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import {
   Dialog,
   DialogContent,
@@ -73,6 +74,7 @@ export default function CustomerReportsTab() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [locations, setLocations] = useState<LocationRow[]>([]);
   const [recentSends, setRecentSends] = useState<SendRow[]>([]);
   const [search, setSearch] = useState("");
@@ -190,12 +192,17 @@ export default function CustomerReportsTab() {
 
   const load = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       await loadInner();
     } catch (e: any) {
       // paginateAll rethrows PostgREST errors instead of handing back a null
       // data field, so the spinner would otherwise never come down.
       console.error(e);
+      // A toast alone was not enough: it disappears, and the gate below is
+      // `loading || !settings`, so a failed settings read left this tab
+      // spinning forever with nothing on screen explaining why.
+      setLoadError(e);
       toast.error(e?.message || "Could not load customer report settings");
     } finally {
       setLoading(false);
@@ -203,7 +210,13 @@ export default function CustomerReportsTab() {
   };
 
   const loadInner = async () => {
-    const [{ data: s }, locs, { data: sends }] = await Promise.all([
+    // Promise.all resolves a failed Supabase read as { data: null, error }, so
+    // binding only `data` here discarded both errors. The settings read failing
+    // left `settings` null, which the render gate below reads as "still
+    // loading" -- a permanent spinner; the sends read failing showed an empty
+    // "recent sends" log, which is what a working, never-used feature looks
+    // like. Only `locs` was ever safe, because paginateAll rethrows.
+    const [{ data: s, error: sErr }, locs, { data: sends, error: sendsErr }] = await Promise.all([
       supabase.from("customer_report_settings").select("*").limit(1).maybeSingle(),
       // Every active pool has to appear: this list IS the send_visit_reports
       // switchboard, so a pool that never loads can never be opted in. Unpaged
@@ -228,6 +241,8 @@ export default function CustomerReportsTab() {
         .order("created_at", { ascending: false })
         .limit(25),
     ]);
+    if (sErr) throw sErr;
+    if (sendsErr) throw sendsErr;
     if (s) setSettings(s as Settings);
     setLocations(
       (locs as any[]).map((l) => ({
@@ -311,6 +326,16 @@ export default function CustomerReportsTab() {
   const missingEmailCount = locations.filter(
     (l) => l.send_visit_reports && !l.customer_email
   ).length;
+
+  if (!loading && loadError) {
+    return (
+      <QueryErrorState
+        title="Couldn't load customer report settings"
+        error={loadError}
+        onRetry={() => load()}
+      />
+    );
+  }
 
   if (loading || !settings) {
     return (

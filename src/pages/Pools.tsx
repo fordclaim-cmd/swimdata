@@ -526,10 +526,28 @@ export default function Pools() {
     setSingleDeleting(true);
     // Collect storage paths for related photos + guide media so we can best-effort
     // clean the storage buckets after the DB cascade delete completes.
-    const [{ data: locPhotos }, { data: guideRows }] = await Promise.all([
+    const [{ data: locPhotos, error: locPhotosErr }, { data: guideRows, error: guideRowsErr }] = await Promise.all([
       supabase.from("location_photos").select("photo_url").eq("property_id", deleteLoc.id),
       supabase.from("guide_media").select("media_url").eq("property_id", deleteLoc.id),
     ]);
+    // These two reads decide what gets cleaned out of the storage buckets, and
+    // the row delete below is irreversible. Promise.all resolves a failed read
+    // as { data: null, error }, so an unbound error here read as "this pool has
+    // no photos": the DB cascade would still run and every photo and guide file
+    // would be stranded in the bucket with no row left pointing at it -- unable
+    // to be found, unable to be deleted, still holding customer property
+    // imagery. Refuse to start a delete we cannot finish.
+    if (locPhotosErr || guideRowsErr) {
+      setSingleDeleting(false);
+      toast({
+        title: "Couldn't delete this location",
+        description:
+          (locPhotosErr || guideRowsErr)?.message ||
+          "Its photos and guide media could not be listed, so nothing was deleted. Try again.",
+        variant: "destructive",
+      });
+      return;
+    }
     const { error } = await supabase.from("properties").delete().eq("id", deleteLoc.id);
     setSingleDeleting(false);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }

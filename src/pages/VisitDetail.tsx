@@ -146,12 +146,13 @@ export default function VisitDetail() {
     queryKey: photosQueryKey,
     queryFn: async () => {
       if (!visit?.property_id) return [];
-      const { data } = await supabase
+      const { data, error: locationPhotosError } = await supabase
         .from("location_photos")
         .select("*")
         .eq("property_id", visit.property_id)
         .is("deleted_at", null)
         .order("created_at", { ascending: false });
+      if (locationPhotosError) throw locationPhotosError;
       return data || [];
     },
     enabled: !!visit?.property_id,
@@ -314,18 +315,37 @@ export default function VisitDetail() {
         }
         setLoading(false);
         if (v?.property_id) {
-          supabase.from("chemical_readings").select("*").eq("property_id", v.property_id).order("reading_date", { ascending: false }).limit(10).then(({ data }) => setReadings(data || []));
-          supabase.from("equipment").select("*").eq("property_id", v.property_id).eq("status", "active").order("created_at").then(({ data }) => setEquipmentList(data || []));
+          // These four fan out in parallel and each one used to pipe its result
+          // straight into state with `|| []`, so a failed read presented to the
+          // technician as "this pool has no readings / no equipment / no
+          // recommendations". Leave the panel in its prior state and log instead
+          // of asserting an empty pool.
+          supabase.from("chemical_readings").select("*").eq("property_id", v.property_id).order("reading_date", { ascending: false }).limit(10).then(({ data, error }) => {
+            if (error) console.error("Couldn't read chemical_readings", error);
+            else setReadings(data || []);
+          });
+          supabase.from("equipment").select("*").eq("property_id", v.property_id).eq("status", "active").order("created_at").then(({ data, error }) => {
+            if (error) console.error("Couldn't read equipment", error);
+            else setEquipmentList(data || []);
+          });
           // A "global" template is one that isn't tied to a property (the old
           // is_global flag did not survive the normalisation).
-          supabase.from("checklist_templates").select("*, checklist_items(*)").or(`property_id.eq.${v.property_id},property_id.is.null`).order("created_at").then(({ data }) => setTemplates(data || []));
-          supabase.from("pool_guides").select("*").eq("property_id", v.property_id).order("updated_at", { ascending: false }).limit(1).then(async ({ data }) => {
+          supabase.from("checklist_templates").select("*, checklist_items(*)").or(`property_id.eq.${v.property_id},property_id.is.null`).order("created_at").then(({ data, error }) => {
+            if (error) console.error("Couldn't read checklist_templates", error);
+            else setTemplates(data || []);
+          });
+          supabase.from("pool_guides").select("*").eq("property_id", v.property_id).order("updated_at", { ascending: false }).limit(1).then(async ({ data, error }) => {
+            // saveGuideNotes branches UPDATE vs INSERT on poolGuide, so a failed
+            // read left here as `null` would have inserted a second guide for a
+            // pool that already had one.
+            if (error) { console.error("Couldn't read pool_guides", error); return; }
             const guide = data?.[0] || null;
             setPoolGuide(guide);
             setGuideNotes(guide?.content || "");
             if (guide) {
-              const { data: mediaData } = await supabase.from("guide_media").select("*").eq("guide_id", guide.id).order("created_at", { ascending: false });
-              setGuideMedia(mediaData || []);
+              const { data: mediaData, error: mediaDataError } = await supabase.from("guide_media").select("*").eq("guide_id", guide.id).order("created_at", { ascending: false });
+              if (mediaDataError) console.error("Couldn't read guide_media", mediaDataError);
+              else setGuideMedia(mediaData || []);
             }
           });
         }
@@ -521,7 +541,8 @@ export default function VisitDetail() {
       toast({ title: "Saved offline", description: "Reading will sync when you're back in range." });
       return;
     }
-    const { data } = await supabase.from("chemical_readings").select("*").eq("property_id", visit.property_id).order("reading_date", { ascending: false }).limit(10);
+    const { data, error: chemicalReadingsError } = await supabase.from("chemical_readings").select("*").eq("property_id", visit.property_id).order("reading_date", { ascending: false }).limit(10);
+    if (chemicalReadingsError) console.error("Couldn't read chemical_readings", chemicalReadingsError);
     setReadings(data || []);
     toast({ title: "Reading logged" });
   }
@@ -660,7 +681,8 @@ export default function VisitDetail() {
         toast({ title: "Error", description: res.error?.message || "Could not check in", variant: "destructive" });
         // The UI was flipped optimistically before persisting — restore the
         // authoritative row so a rejected check-in doesn't look saved.
-        const { data: current } = await supabase.from("visits").select("*").eq("id", id!).maybeSingle();
+        const { data: current, error: currentError } = await supabase.from("visits").select("*").eq("id", id!).maybeSingle();
+        if (currentError) console.error("Couldn't read visits", currentError);
         if (current) setVisit(current);
         return;
       }
@@ -673,7 +695,8 @@ export default function VisitDetail() {
         toast({ title: "Error", description: res.error?.message || "Could not complete visit", variant: "destructive" });
         // The UI was flipped optimistically before persisting — restore the
         // authoritative row so a rejected completion doesn't look saved.
-        const { data: current } = await supabase.from("visits").select("*").eq("id", id!).maybeSingle();
+        const { data: current, error: currentError } = await supabase.from("visits").select("*").eq("id", id!).maybeSingle();
+        if (currentError) console.error("Couldn't read visits", currentError);
         if (current) setVisit(current);
         return;
       }
@@ -783,11 +806,22 @@ export default function VisitDetail() {
     const { error: upErr } = await supabase.storage.from("guide-media").upload(path, blob, { contentType: blob.type || file.type });
     if (upErr) { toast({ title: "Upload failed", description: upErr.message, variant: "destructive" }); setGuideMediaUploading(false); return; }
     const storedPath = `guide-media/${path}`;
-    await supabase.from("guide_media").insert({
+    const { error: insErr } = await supabase.from("guide_media").insert({
       guide_id: guideId, property_id: visit.property_id, media_url: storedPath, media_type: mediaType, uploaded_by: user?.id,
     });
-    const { data: mediaData } = await supabase.from("guide_media").select("*").eq("guide_id", guideId).order("created_at", { ascending: false });
-    setGuideMedia(mediaData || []);
+    if (insErr) {
+      // The blob is in the bucket but nothing points at it. Say so rather than
+      // claiming the upload succeeded.
+      toast({ title: "Upload failed", description: insErr.message, variant: "destructive" });
+      setGuideMediaUploading(false);
+      e.target.value = "";
+      return;
+    }
+    const { data: mediaData, error: mediaErr } = await supabase.from("guide_media").select("*").eq("guide_id", guideId).order("created_at", { ascending: false });
+    // Don't blank the gallery on a failed refetch: an empty list is also what
+    // deleteGuideMedia reads to find storage paths, and it renders as "no media".
+    if (mediaErr) console.error("Couldn't refresh pool guide media", mediaErr);
+    else setGuideMedia(mediaData || []);
     setGuideMediaUploading(false);
     toast({ title: `${mediaType.charAt(0).toUpperCase() + mediaType.slice(1)} uploaded` });
     e.target.value = "";
@@ -809,7 +843,11 @@ export default function VisitDetail() {
   };
 
   const deleteGuideMedia = async (mediaId: string) => {
-    const target = guideMedia.find((m: any) => m.id === mediaId);
+    // Read the storage path back from the row rather than trusting local state:
+    // once the row is gone nothing knows where the blob lives, and a list that
+    // failed to load looks identical to one with no match in it.
+    const { data: target, error: lookupError } = await supabase.from("guide_media").select("media_url").eq("id", mediaId).maybeSingle();
+    if (lookupError) { toast({ title: "Couldn't delete media", description: `Storage path lookup failed: ${lookupError.message}`, variant: "destructive" }); return; }
     const { error } = await supabase.from("guide_media").delete().eq("id", mediaId);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     if (target?.media_url) removeStoredPaths([target.media_url]).catch(() => {});
@@ -832,11 +870,12 @@ export default function VisitDetail() {
   // --- Opportunities (checklist templates) ---
   const reloadTemplates = async () => {
     if (!visit?.property_id) return;
-    const { data } = await supabase
+    const { data, error: checklistTemplatesError } = await supabase
       .from("checklist_templates")
       .select("*, checklist_items(*)")
       .or(`property_id.eq.${visit.property_id},property_id.is.null`)
       .order("created_at");
+    if (checklistTemplatesError) console.error("Couldn't read checklist_templates", checklistTemplatesError);
     setTemplates(data || []);
   };
 
@@ -898,7 +937,8 @@ export default function VisitDetail() {
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     toast({ title: editEquip ? "Equipment updated" : "Equipment added" });
     setEquipDialog(false);
-    const { data } = await supabase.from("equipment").select("*").eq("property_id", visit.property_id).eq("status", "active").order("created_at");
+    const { data, error: equipmentError } = await supabase.from("equipment").select("*").eq("property_id", visit.property_id).eq("status", "active").order("created_at");
+    if (equipmentError) console.error("Couldn't read equipment", equipmentError);
     setEquipmentList(data || []);
   };
 
@@ -927,7 +967,8 @@ export default function VisitDetail() {
         if (!insertError) created++;
       }
       toast({ title: `${created} equipment item${created !== 1 ? "s" : ""} added`, description: data.equipment.map((eq: any) => eq.name).join(", ") });
-      const { data: eqData } = await supabase.from("equipment").select("*").eq("property_id", visit.property_id).eq("status", "active").order("created_at");
+      const { data: eqData, error: eqDataError } = await supabase.from("equipment").select("*").eq("property_id", visit.property_id).eq("status", "active").order("created_at");
+      if (eqDataError) console.error("Couldn't read equipment", eqDataError);
       setEquipmentList(eqData || []);
     } catch (err: any) {
       toast({ title: "Scan failed", description: err?.message || "Could not analyze the photo.", variant: "destructive" });

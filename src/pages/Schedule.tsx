@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { paginateAll } from "@/lib/paginate";
+import { resolveLocationNames } from "@/lib/location-embed";
 import { useMapKey as __useMapKey } from "@/hooks/useMapKey";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
@@ -12,6 +13,7 @@ import {
   MoreHorizontal, Wrench, Filter, Loader2, MapPin, ClipboardList, Droplets, CalendarDays,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -82,6 +84,10 @@ export default function Schedule() {
   const [techs, setTechs] = useState<TechProfile[]>([]);
   const [visits, setVisits] = useState<VisitData[]>([]);
   const [unscheduledVisits, setUnscheduledVisits] = useState<UnscheduledItem[]>([]);
+  const [unscheduledError, setUnscheduledError] = useState<unknown>(null);
+  // Retry handle for the unscheduled bin: the loader lives inside its effect,
+  // so a counter in the dependency list is what re-runs it.
+  const [unscheduledReload, setUnscheduledReload] = useState(0);
   const [loading, setLoading] = useState(true);
   const [showScheduled, setShowScheduled] = useState(true);
   const [sourceFilter, setSourceFilter] = useState<"all" | "visit" | "job" | "request">("all");
@@ -125,15 +131,31 @@ export default function Schedule() {
   useEffect(() => {
     async function loadTechs() {
       if (isAdmin) {
-        const { data } = await supabase.from("profiles").select("user_id, full_name").order("full_name");
+        const { data, error } = await supabase.from("profiles").select("user_id, full_name").order("full_name");
+        // `data || []` on a failed read emptied the tech list, and the tech list
+        // IS the week grid: every column, the mobile groups, and the Add Visit
+        // dialog's default assignee come off it. An admin then sees an empty
+        // schedule that looks exactly like a company with no staff on it.
+        if (error) {
+          console.error("Schedule: tech list load failed", error);
+          toast({ title: "Could not load technicians", description: error.message, variant: "destructive" });
+          return;
+        }
         setTechs(data || []);
       } else if (user) {
-        const { data } = await supabase.from("profiles").select("user_id, full_name").eq("user_id", user.id).single();
+        const { data, error } = await supabase.from("profiles").select("user_id, full_name").eq("user_id", user.id).single();
+        if (error) {
+          console.error("Schedule: own profile load failed", error);
+          toast({ title: "Could not load your profile", description: error.message, variant: "destructive" });
+          return;
+        }
         if (data) setTechs([data]);
       }
     }
     if (user) loadTechs();
-  }, [user, isAdmin]);
+    // `toast` is the module-scope function from use-toast.ts:137, returned
+    // unchanged by every useToast() call, so listing it cannot re-run this.
+  }, [user, isAdmin, toast]);
 
   // Load visits + jobs for the week. Any missing recurring visits for the
   // viewed range are generated server-side first.
@@ -189,13 +211,24 @@ export default function Schedule() {
     // that simply read low. A dispatcher assigning work off an incomplete
     // board has no way to tell -- which is why this is paged rather than
     // capped with a "showing first N" notice.
+    // The grid prints a name, an address and a map pin. Every one of those is a
+    // plain column on `properties`, so these read the table and alias the view's
+    // names back on rather than paying for its three per-row laterals.
+    const GRID_LOCATION =
+      "locations:properties(id,name:nickname,address:line1,lat:latitude,lng:longitude,customers(name))";
     const JOB_COLUMNS =
-      "id, assigned_agent_id, property_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, locations(id, name, address, lat, lng, customers(name))";
+      "id, assigned_agent_id, property_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, " + GRID_LOCATION;
 
+    // Each of the three reads below keeps its own query variable name. They are
+    // assignee-filtered on three different columns -- visits.agent_id,
+    // jobs.assigned_agent_id, work_orders.assigned_to -- because the tables
+    // genuinely disagree, and while all three were called `q` the schema audit
+    // resolved every `.eq()` against the last `.from()` in the enclosing scope
+    // and reported two of them as errors against `work_orders`.
     const visitsPromise = paginateAll<any>((from, to) => {
-      let q = supabase
+      let visitsQ = supabase
         .from("visits")
-        .select("id, agent_id, property_id, scheduled_date, scheduled_time, status, visit_type, started_at, completed_at, locations(id, name, address, lat, lng, customers(name))")
+        .select("id, agent_id, property_id, scheduled_date, scheduled_time, status, visit_type, started_at, completed_at, " + GRID_LOCATION)
         .gte("scheduled_date", startStr)
         .lte("scheduled_date", endStr)
         // scheduled_time is nullable and far from unique, so it cannot carry
@@ -203,12 +236,12 @@ export default function Schedule() {
         .order("scheduled_time", { ascending: true })
         .order("id", { ascending: true })
         .range(from, to);
-      if (!isAdmin) q = q.eq("agent_id", user!.id);
-      return q;
+      if (!isAdmin) visitsQ = visitsQ.eq("agent_id", user!.id);
+      return visitsQ;
     });
 
     const jobsPromise = paginateAll<any>((from, to) => {
-      let q = supabase
+      let jobsQ = supabase
         .from("jobs")
         .select(JOB_COLUMNS)
         .gte("scheduled_date", startStr)
@@ -216,31 +249,49 @@ export default function Schedule() {
         .not("assigned_agent_id", "is", null)
         .order("id", { ascending: true })
         .range(from, to);
-      if (!isAdmin) q = q.eq("assigned_agent_id", user!.id);
-      return q;
+      if (!isAdmin) jobsQ = jobsQ.eq("assigned_agent_id", user!.id);
+      return jobsQ;
     });
 
     const requestsPromise = paginateAll<any>((from, to) => {
-      let q = supabase
+      let workOrdersQ = supabase
         .from("work_orders")
-        .select("id, assigned_to, title, work_order_type, scheduled_date, scheduled_time, status, locations(id, name, address, lat, lng, customers(name))")
+        .select("id, assigned_to, title, work_order_type, scheduled_date, scheduled_time, status, " + GRID_LOCATION)
         .gte("scheduled_date", startStr)
         .lte("scheduled_date", endStr)
         .not("assigned_to", "is", null)
         .not("status", "in", "(closed,cancelled)")
         .order("id", { ascending: true })
         .range(from, to);
-      if (!isAdmin) q = q.eq("assigned_to", user!.id);
-      return q;
+      if (!isAdmin) workOrdersQ = workOrdersQ.eq("assigned_to", user!.id);
+      return workOrdersQ;
     });
 
     // Also pick up jobs where the current user is on the team (multi-tech assignments)
     const teamJobsPromise = (async (): Promise<any[]> => {
       if (isAdmin) return [];
-      const { data: tm } = await supabase
+      // `tm || []` on a failed read produced an empty id list, and the early
+      // return below then reported "no team jobs" -- so a tech assigned to a
+      // multi-tech job saw a week with that job simply missing, with nothing
+      // anywhere saying the lookup had failed.
+      //
+      // Deliberately NOT thrown: the Promise.all below catches and substitutes
+      // `[[], [], [], []]`, so throwing here would blank the ENTIRE week --
+      // visits, jobs and work orders included -- over one secondary lookup.
+      // Surface it and degrade only this slice.
+      const { data: tm, error: tmErr } = await supabase
         .from("job_team_members")
         .select("job_id")
         .eq("agent_id", user!.id);
+      if (tmErr) {
+        console.error("Schedule: team job membership lookup failed", tmErr);
+        toast({
+          title: "Some jobs may be missing",
+          description: "Could not load the jobs you are on as a team member.",
+          variant: "destructive",
+        });
+        return [];
+      }
       const ids = (tm || []).map((r: any) => r.job_id);
       if (ids.length === 0) return [];
       return await paginateAll<any>((from, to) =>
@@ -258,9 +309,21 @@ export default function Schedule() {
     const [visitRows, jobRows, teamJobRows, requestRows] = await Promise.all([
       visitsPromise, jobsPromise, teamJobsPromise, requestsPromise,
     ]).catch((err) => {
+      // Same class as everything else fixed on this pass: this substitutes four
+      // empty arrays, and an empty week is what a genuinely free week looks
+      // like. The log alone is not enough -- nobody has the console open.
       console.error("Schedule load failed", err);
+      toast({
+        title: "Schedule could not be loaded",
+        description: "This week is showing as empty because the query failed, not because it is free.",
+        variant: "destructive",
+      });
       return [[], [], [], []] as any[][];
     });
+
+    // `properties.nickname` is blank for most pools; the view folded in the street
+    // line and the grid still expects that single `name`.
+    [visitRows, jobRows, teamJobRows, requestRows].forEach((rows) => resolveLocationNames(rows as any[]));
 
     // Merge primary + team jobs, dedup by id, and ensure team jobs show on the current user's row
     const mergedJobsMap = new Map<string, any>();
@@ -321,19 +384,35 @@ export default function Schedule() {
   useEffect(() => {
     async function loadUnscheduled() {
       // For now, show jobs that are pending/unassigned
-      const [{ data: jobData }, { data: reqData }] = await Promise.all([
+      const BIN_LOCATION =
+        "locations:properties(name:nickname,address:line1,city,zip:postal_code,customers(name))";
+      const [{ data: jobData, error: jobErr }, { data: reqData, error: reqErr }] = await Promise.all([
         supabase
           .from("jobs")
-          .select("id, job_type, property_id, customer_id, scheduled_date, locations(name, address, city, zip:zip, customers(name))")
+          .select("id, job_type, property_id, customer_id, scheduled_date, " + BIN_LOCATION)
           .in("status", ["unscheduled", "scheduled"])
           .order("scheduled_date"),
         supabase
           .from("work_orders")
-          .select("id, work_order_type, property_id, customer_id, scheduled_date, locations(name, address, city, zip:zip, customers(name))")
+          .select("id, work_order_type, property_id, customer_id, scheduled_date, " + BIN_LOCATION)
           .is("assigned_to", null)
           .not("status", "in", "(closed,cancelled)")
           .order("created_at"),
       ]);
+      // Promise.all resolves a failed read as { data: null, error }. Unbound,
+      // both errors collapsed into `jobData || []` and the bin rendered "No
+      // unscheduled items" -- the one sentence that means "everything is
+      // scheduled". Work that nobody has put on the board is precisely the work
+      // that gets forgotten, so say the read failed and keep whatever the bin
+      // already held rather than replacing it with an empty one.
+      if (jobErr || reqErr) {
+        console.error("Unscheduled bin load failed", jobErr || reqErr);
+        setUnscheduledError(jobErr || reqErr);
+        return;
+      }
+      setUnscheduledError(null);
+      resolveLocationNames(jobData || []);
+      resolveLocationNames(reqData || []);
 
       const jobItems: UnscheduledItem[] = (jobData || []).map((j: any) => ({
         id: j.id,
@@ -356,7 +435,7 @@ export default function Schedule() {
       setUnscheduledVisits([...requestItems, ...jobItems]);
     }
     loadUnscheduled();
-  }, [startStr, endStr]);
+  }, [startStr, endStr, unscheduledReload]);
 
   // Get visits for a specific tech + day
   const getVisitsForTechDay = (techId: string, date: Date) => {
@@ -417,18 +496,31 @@ export default function Schedule() {
     // this dialog at all. Paged, and narrowed to the columns the option row
     // actually prints -- `*, customers(*)` was pulling every column of both
     // tables to render "name (customer) — address".
+    //
+    // Reads `properties` rather than the `locations` view: three of the columns
+    // the option row prints are plain, and the view's laterals were 13,037 of
+    // this read's 13,167 shared buffers (26.7ms -> 7.0ms).
+    //
+    // Paging orders by nickname, which is null for most pools, so the option
+    // list is alphabetized here instead. The set is the same either way; the
+    // ordering now comes from the browser's collation rather than the
+    // database's, which can reorder names that differ only in punctuation.
     const data = await paginateAll<any>((from, to) =>
       supabase
-        .from("locations")
-        .select("id, name, address, customers(name)")
+        .from("properties")
+        .select("id, name:nickname, address:line1, customers(name)")
         .eq("active", true)
-        .order("name", { ascending: true })
+        .order("nickname", { ascending: true })
         .order("id", { ascending: true })
         .range(from, to)
     ).catch((err) => {
       console.error("Location list failed to load", err);
       return [] as any[];
     });
+    // `name` is the raw nickname here, blank on most pools; the view folded in
+    // the street line, and the option row prints that same single name.
+    for (const loc of data) if (!loc.name) loc.name = loc.address ?? null;
+    data.sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? "")) || String(a.id).localeCompare(String(b.id)));
     setLocations(data);
     setAddForm({ property_id: "", visit_type: "recurring", scheduled_time: "", agent_id: techs[0]?.user_id || "", scheduled_date: format(new Date(), "yyyy-MM-dd") });
     setShowAdd(true);
@@ -1082,7 +1174,14 @@ export default function Schedule() {
                   const filteredUnscheduled = unscheduledFilter === "requests"
                     ? unscheduledVisits.filter((u) => u.source === "request")
                     : unscheduledVisits;
-                  return filteredUnscheduled.length === 0 ? (
+                  return unscheduledError ? (
+                  <QueryErrorState
+                    variant="inline"
+                    title="Couldn't load unscheduled work"
+                    error={unscheduledError}
+                    onRetry={() => setUnscheduledReload((n) => n + 1)}
+                  />
+                ) : filteredUnscheduled.length === 0 ? (
                   <p className="text-sm text-muted-foreground text-center py-6">No unscheduled items</p>
                 ) : (
                   filteredUnscheduled.slice(0, 10).map((item) => (

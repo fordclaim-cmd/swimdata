@@ -32,16 +32,33 @@ export default function ForcePasswordChange({ children }: { children: React.Reac
       return;
     }
     setChecked(false);
-    supabase
-      .from("profiles")
-      .select("must_change_password")
-      .eq("user_id", user.id)
-      .maybeSingle()
-      .then(({ data }) => {
-        if (cancelled) return;
-        setRequired(Boolean(data?.must_change_password));
+    // This is a gate, and an unbound error made it fail open silently: a failed
+    // read left `data` null, `required` false, and the user walked straight past
+    // a password change the admin had mandated. One retry covers the transient
+    // case; a persistent failure still lets the user through (locking everyone
+    // out of the app over a read blip is worse) but says so loudly instead of
+    // looking like a clean "not required".
+    const check = async (attempt: number): Promise<void> => {
+      const { data, error } = await supabase
+        .from("profiles")
+        .select("must_change_password")
+        .eq("user_id", user.id)
+        .maybeSingle();
+      if (cancelled) return;
+      if (error) {
+        if (attempt === 0) return check(1);
+        console.error("Forced password-change check failed; proceeding UNVERIFIED", error);
+        toast.error("Couldn't verify your password status", {
+          description: "You may be prompted to change it next time you sign in.",
+        });
+        setRequired(false);
         setChecked(true);
-      });
+        return;
+      }
+      setRequired(Boolean(data?.must_change_password));
+      setChecked(true);
+    };
+    void check(0);
     return () => { cancelled = true; };
   }, [user]);
 
