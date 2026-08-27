@@ -1,0 +1,65 @@
+# GUARD 1 -- the schema audit, as a check that runs on every PR.
+#
+# `tsc --noEmit` has been exiting 0 this whole time while queries were dead in
+# production: a PostgREST select string is an opaque `string` to the compiler, so
+# a query naming a column that does not exist typechecks cleanly and 42703s only
+# at runtime. This job is the only step here that can see inside a select string.
+#
+# Deliberately separate from ci.yml: this needs no secrets, so it runs on forks
+# too, and it stays green or red on its own terms rather than being masked by an
+# unrelated failure in the build.
+
+name: Schema Guard
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: schema-guard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  schema:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Runs first on purpose. The failure mode of a static checker is silence:
+      # it keeps exiting 0 while a refactor quietly stops it matching anything.
+      # The fixtures prove it still catches every known defect shape AND still
+      # stays quiet on correct code, before its verdict on real source is trusted.
+      - name: Schema audit self-test
+        run: npm run schema:audit:selftest
+
+      - name: Schema audit
+        run: npm run schema:audit
+
+      # Typecheck and lint deliberately do NOT run here any more. ci.yml runs
+      # `npm run verify`, which is exactly selftest -> audit -> typecheck -> lint,
+      # and duplicating half of it in a second workflow only raises the question
+      # of which one is authoritative. This job keeps the narrow purpose its
+      # header describes: the schema guard alone, visible on its own terms and
+      # not masked by a build failure.
+      #
+      # The lint step that used to sit here was `continue-on-error: true`, which
+      # let the backlog grow unopposed. It is now `npm run lint:ci` inside verify
+      # -- a RATCHET against scripts/lint-baseline.json.
+      #
+      # That baseline is NO LONGER two bare totals. Totals could not see a
+      # regression: on 2026-08-26 `npm run verify` was green with 16 standing
+      # `no-unchecked-supabase-error` violations, and because 110 of the 146
+      # errors were `no-explicit-any`, a NEW money bug could be paid for by
+      # deleting an unrelated `any`. Counts are now kept per file per rule, and
+      # `no-unchecked-supabase-error` has a hard floor of zero rather than a
+      # baseline entry. See scripts/README.md.

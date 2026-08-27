@@ -29,9 +29,35 @@ second lockfile can silently change which registry a build installs from.
 Other useful scripts:
 
 ```sh
-npm run build       # production build
-npx tsc --noEmit    # typecheck
+npm run build                # production build
+npm run verify               # the gate: all six checks below, in order
+npm run typecheck            # tsc -b   -> src/ and vite.config.ts ONLY
+npm run typecheck:functions  # tsc -p tsconfig.functions.json -> supabase/functions/
+npm run lint:ci              # lint ratchet, per file per rule
+npm run schema:audit         # columns/tables/enums inside PostgREST select strings
 ```
+
+**`npx tsc --noEmit` is not the typecheck for this repo, and never was.** Run
+bare, `tsc` resolves the root `tsconfig.json`, which is `"files": []` with two
+project references — so it compiles **zero files and exits 0 unconditionally**.
+Measured 2026-08-26: with `const DELIBERATE_TYPE_ERROR: number = "not a number";`
+in `src/pages/settings/CompanyTab.tsx`, `npx tsc --noEmit` exited **0** and
+`npm run typecheck` exited **2**, naming the line. Believing the former is how
+"tsc: 0" was reported for a whole session while nothing was being checked.
+
+Know the scope of the real one, too. `npm run typecheck` is `tsc -b`, which
+builds exactly two projects: `tsconfig.app.json` (`include: ["src"]`) and
+`tsconfig.node.json` (`include: ["vite.config.ts"]`). It covers **nothing under
+`supabase/functions/`** — every edge function is typed only by the separate
+`npm run typecheck:functions` (`tsconfig.functions.json`). It is also not
+strict: `tsconfig.app.json` sets `strict: false` (so `strictNullChecks` is off
+with it) and `noImplicitAny: false`, so the `data: null` half of a failed
+Supabase read is not type-detectable even inside `src/` — that is what the
+`swimdata/no-unchecked-supabase-error` eslint rule exists to catch.
+
+`scripts/README.md` is the authority on what each of the six `verify` steps can
+and cannot see, and which baselines are shrink-only. Read it before trusting a
+green run.
 
 ## Tenancy model
 
