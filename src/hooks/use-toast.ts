@@ -1,6 +1,7 @@
 import * as React from "react";
 
 import type { ToastActionElement, ToastProps } from "@/components/ui/toast";
+import { containsRawErrorText, friendlyToastProps } from "@/lib/friendly-errors";
 
 const TOAST_LIMIT = 1;
 const TOAST_REMOVE_DELAY = 1000000;
@@ -134,8 +135,27 @@ function dispatch(action: Action) {
 
 type Toast = Omit<ToasterToast, "id">;
 
-function toast({ ...props }: Toast) {
+function toast({ ...raw }: Toast) {
   const id = genId();
+
+  // ── WHY THIS LINE EXISTS ────────────────────────────────────────────────
+  // The owner was shown `invalid input syntax for type uuid: ""` by a toast on
+  // /jobs/new. The app already had a humanizing layer, but it was installed
+  // over sonner's `toast.error` only — and this, the shadcn toast, is what 65
+  // files call. So the layer covered 44 files and the raw Postgres string came
+  // out of one of the other 65.
+  //
+  // Patching from outside is impossible here: `toast` is a module-local
+  // function, not a property on an object. So the humanizing happens inline,
+  // and it happens in ONE place rather than in 65 call sites. Only destructive
+  // toasts are touched — plus any toast whose text is unmistakably a raw
+  // database string, because plenty of error toasts in this codebase forget to
+  // set the variant and a leak must not depend on remembering to.
+  const isErrorToast =
+    raw.variant === "destructive" ||
+    containsRawErrorText(raw.description) ||
+    containsRawErrorText(raw.title);
+  const props = isErrorToast ? friendlyToastProps(raw) : raw;
 
   const update = (props: ToasterToast) =>
     dispatch({

@@ -231,6 +231,12 @@ export default function AddCustomer() {
   }
 
   async function handleSavePool(allowNoTech = false) {
+    // `customerId` starts as "" and only fills in once the contact step
+    // succeeded or an existing client was picked. Sending "" to a uuid column
+    // is what produced `invalid input syntax for type uuid: ""` on /jobs/new —
+    // an empty string is not a missing value, and the database is right to
+    // refuse it. Say what to do instead of letting Postgres answer.
+    if (!customerId) { toast.error("Please choose a client before adding a property."); return; }
     if (!address.trim()) { toast.error("Address is required"); return; }
     if (!city.trim()) { toast.error("City is required"); return; }
     if (!state.trim()) { toast.error("State is required"); return; }

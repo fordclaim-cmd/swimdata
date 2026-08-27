@@ -1,5 +1,5 @@
 import { useState, useMemo, useRef, useEffect } from "react";
-import { Check, ChevronsUpDown, Search } from "lucide-react";
+import { AlertTriangle, Check, ChevronsUpDown, RefreshCw, Search } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Button } from "@/components/ui/button";
@@ -18,14 +18,31 @@ interface CustomerComboboxProps {
   onValueChange: (value: string) => void;
   placeholder?: string;
   className?: string;
+  /** True while the customer list is still being fetched. */
+  loading?: boolean;
+  /** Set when the fetch failed. The list is then empty for a reason. */
+  error?: unknown;
+  /** Retry the failed fetch. Rendered as a button inside the empty state. */
+  onRetry?: () => void;
 }
 
+/**
+ * Four different situations used to print the same four words, "No customers
+ * found": still loading, the read failed, the tenant genuinely has no
+ * customers, and a search that matched nothing. The first two are the ones
+ * that matter -- a job could not be booked for anyone and the screen said
+ * nothing about why -- so each gets its own sentence, and a failed read gets a
+ * way back.
+ */
 export default function CustomerCombobox({
   customers,
   value,
   onValueChange,
   placeholder = "Search or select a customer...",
   className,
+  loading = false,
+  error,
+  onRetry,
 }: CustomerComboboxProps) {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -86,7 +103,13 @@ export default function CustomerCombobox({
         </div>
         <div className="max-h-60 overflow-y-auto p-1">
           {filtered.length === 0 ? (
-            <p className="text-sm text-muted-foreground text-center py-4">No customers found</p>
+            <EmptyState
+              loading={loading}
+              error={error}
+              search={search.trim()}
+              total={customers.length}
+              onRetry={onRetry}
+            />
           ) : (
             filtered.map((c) => (
               <button
@@ -119,4 +142,67 @@ export default function CustomerCombobox({
       </PopoverContent>
     </Popover>
   );
+}
+
+function EmptyState({
+  loading,
+  error,
+  search,
+  total,
+  onRetry,
+}: {
+  loading: boolean;
+  error: unknown;
+  search: string;
+  total: number;
+  onRetry?: () => void;
+}) {
+  if (error) {
+    return (
+      <div className="px-3 py-5 flex flex-col items-center text-center gap-2">
+        <AlertTriangle className="h-4 w-4 text-destructive" strokeWidth={2.5} />
+        <p className="text-sm font-medium text-foreground">Couldn't load your clients</p>
+        <p className="text-xs text-muted-foreground">
+          The list didn't load, so nothing is shown here. Check your connection and try again.
+        </p>
+        {onRetry && (
+          <Button
+            variant="outline"
+            size="sm"
+            className="mt-1 gap-1.5"
+            onClick={(e) => {
+              e.preventDefault();
+              onRetry();
+            }}
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Retry
+          </Button>
+        )}
+      </div>
+    );
+  }
+
+  if (loading) {
+    return <p className="text-sm text-muted-foreground text-center py-4">Loading clients…</p>;
+  }
+
+  // A search that matched nothing is a different situation from having no
+  // clients at all, and the wording has to say which.
+  if (search) {
+    return (
+      <p className="text-sm text-muted-foreground text-center py-4 px-3 break-words">
+        No clients match “{search}”
+      </p>
+    );
+  }
+
+  if (total === 0) {
+    return (
+      <p className="text-sm text-muted-foreground text-center py-4 px-3">
+        You don't have any clients yet. Add one first, then come back here.
+      </p>
+    );
+  }
+
+  return <p className="text-sm text-muted-foreground text-center py-4">No customers found</p>;
 }
