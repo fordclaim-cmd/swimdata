@@ -13,6 +13,19 @@
  *
  * Run against the pre-fix component, the two "blocked" cases fail by reporting
  * the invoice this screen inserted anyway: amount_due 10300 on a 10000 deposit.
+ *
+ * WHAT CHANGED. The manual "Save Payment" path no longer writes those rows from
+ * the browser: it calls collect-deposit, which recomputes required / paid /
+ * in-flight / remaining server-side and does the writing itself. So the
+ * assertions moved from "the browser inserted this invoice" to "the browser
+ * asked the server for exactly this, and wrote NOTHING of its own" — which is a
+ * stronger statement of the same property, because the row-writing is now
+ * behind a boundary a stale or tampered client cannot talk its way past.
+ *
+ * The surcharge assertions split accordingly: the RATE the screen shows the
+ * office is still pinned here (it must never be invented), and the amount that
+ * reaches the books is pinned in the edge function, which derives the fee from
+ * its own read of company_settings and never from the request.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
@@ -29,7 +42,7 @@ const state = vi.hoisted(() => {
     invoiceInserts: [] as Row[],
     lineItemInserts: [] as Row[],
     quoteUpdates: [] as Row[],
-    edgeInvocations: [] as string[],
+    edgeInvocations: [] as Array<{ name: string; body: Record<string, unknown> }>,
   };
 });
 
@@ -97,8 +110,23 @@ vi.mock("@/integrations/supabase/client", () => {
       from: (table: string) => builder(table),
       auth: { getUser: () => Promise.resolve({ data: { user: { id: "user-1" } }, error: null }) },
       functions: {
-        invoke: (name: string) => {
-          state.edgeInvocations.push(name);
+        invoke: (name: string, opts: { body: Record<string, unknown> }) => {
+          const body = opts?.body ?? {};
+          state.edgeInvocations.push({ name, body });
+          // The manual path now goes through collect-deposit as well, so the
+          // fake has to answer in that action's shape. The row-writing that
+          // used to happen in the browser happens behind this call now.
+          if (body.action === "record_manual_deposit") {
+            return Promise.resolve({
+              data: {
+                recorded: true,
+                invoice_id: "inv-1",
+                invoice_number: 1001,
+                amount_cents: body.amount_cents,
+              },
+              error: null,
+            });
+          }
           return Promise.resolve({ data: { url: "https://stripe.test/checkout" }, error: null });
         },
       },
@@ -169,7 +197,8 @@ async function attemptRecordedCardPayment(user: ReturnType<typeof userEvent.setu
   const save = screen.queryByRole("button", { name: /^save payment$/i });
   if (!save) return false;
   await user.click(save);
-  await waitFor(() => expect(state.invoiceInserts.length).toBeGreaterThan(0));
+  // The write is the EDGE CALL now, not an insert from this component.
+  await waitFor(() => expect(state.edgeInvocations.length).toBeGreaterThan(0));
   return true;
 }
 
@@ -220,17 +249,27 @@ describe("CollectDeposit — card surcharge", () => {
     renderScreen();
     await screen.findByRole("combobox");
 
+    // Nothing on screen offers to charge a fee at 0%.
+    expect(screen.queryByText(/processing fee/i)).toBeNull();
+
     const attempted = await attemptRecordedCardPayment(user);
     expect(attempted).toBe(true);
 
-    expect(state.invoiceInserts).toHaveLength(1);
-    expect(state.invoiceInserts[0].amount_due).toBe(10000);
-    expect(state.invoiceInserts[0].amount_paid).toBe(10000);
-    // One line item only: the deposit. No "Credit Card Processing Fee".
-    expect(state.lineItemInserts).toHaveLength(1);
-    expect(String(state.lineItemInserts[0].description)).not.toMatch(/processing fee/i);
-    await waitFor(() => expect(state.quoteUpdates).toHaveLength(1));
-    expect(state.quoteUpdates[0].deposit_paid_cents).toBe(10000);
+    // ONE call, carrying the BASE deposit and the method KEY. The surcharge is
+    // not in it and must not be: collect-deposit reads cc_surcharge_pct itself
+    // and derives the fee from its own read, so a client that believed in a fee
+    // cannot put one on a homeowner's invoice.
+    expect(state.edgeInvocations).toHaveLength(1);
+    expect(state.edgeInvocations[0].name).toBe("collect-deposit");
+    expect(state.edgeInvocations[0].body.action).toBe("record_manual_deposit");
+    expect(state.edgeInvocations[0].body.amount_cents).toBe(10000);
+    expect(state.edgeInvocations[0].body.payment_method).toBe("record_card");
+    expect(state.edgeInvocations[0].body).not.toHaveProperty("surcharge_cents");
+
+    // And the browser wrote nothing at all.
+    expect(state.invoiceInserts).toEqual([]);
+    expect(state.lineItemInserts).toEqual([]);
+    expect(state.quoteUpdates).toEqual([]);
   });
 
   it("applies exactly the configured rate when one is set", async () => {
@@ -239,12 +278,30 @@ describe("CollectDeposit — card surcharge", () => {
     renderScreen();
     await screen.findByRole("combobox");
 
+    // The rate the office is SHOWN is exactly the configured one — 3.5% of a
+    // $100.00 deposit is $3.50, total $103.50. Asserted BEFORE the save,
+    // because a successful save navigates away. This is the half that has to be
+    // pinned in the browser: it is the number the office reads out to the
+    // customer before running the card.
+    await user.click(screen.getByRole("combobox"));
+    const cardOptions = (await screen.findAllByRole("option")).filter((o) =>
+      /credit\/debit card/i.test(o.textContent ?? ""),
+    );
+    await user.click(cardOptions[cardOptions.length - 1]);
+    expect(screen.getByText("Credit Card Processing Fee (3.5%)")).toBeTruthy();
+    expect(screen.getByText("$3.50")).toBeTruthy();
+    // The total appears in the breakdown AND on the Charge button; both must
+    // read $103.50, so assert on all of them rather than on "exactly one".
+    expect(screen.getAllByText("$103.50").length).toBeGreaterThan(0);
+
     const attempted = await attemptRecordedCardPayment(user);
     expect(attempted).toBe(true);
 
-    expect(state.invoiceInserts[0].amount_due).toBe(10350);
-    expect(state.lineItemInserts).toHaveLength(2);
-    expect(state.lineItemInserts[1].description).toBe("Credit Card Processing Fee (3.5%)");
-    expect(state.lineItemInserts[1].amount).toBe(350);
+    // The request still carries the BASE amount only.
+    expect(state.edgeInvocations).toHaveLength(1);
+    expect(state.edgeInvocations[0].body.amount_cents).toBe(10000);
+    expect(state.edgeInvocations[0].body.payment_method).toBe("record_card");
+    expect(state.invoiceInserts).toEqual([]);
+    expect(state.quoteUpdates).toEqual([]);
   });
 });

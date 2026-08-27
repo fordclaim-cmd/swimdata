@@ -1,6 +1,6 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
-import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { requireTenant, TenantAuthError, type TenantCaller } from "../_shared/tenant.ts";
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
 
 // Quote numbers are integers in this schema, but a value that becomes a
@@ -14,6 +14,321 @@ const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
 };
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+    status,
+  });
+}
+
+/**
+ * The payment methods a MANUAL deposit record may claim, and their labels.
+ *
+ * The label is derived HERE, from a closed set, rather than taken from the
+ * request. This endpoint writes the label into invoices.notes, and a label the
+ * caller supplies is caller-controlled text on a financial record.
+ *
+ * `card`/`ach` are absent on purpose: those are the Stripe checkout methods and
+ * they are recorded by the webhook when the money actually moves, never by a
+ * manual entry.
+ */
+const MANUAL_PAYMENT_METHODS: Record<string, { label: string; isCard: boolean }> = {
+  other: { label: "Other", isCard: false },
+  record_ach: { label: "Bank Payment (ACH)", isCard: false },
+  cash: { label: "Cash", isCard: false },
+  check: { label: "Check", isCard: false },
+  record_card: { label: "Credit/Debit Card", isCard: true },
+  cashapp: { label: "Cash App", isCard: false },
+  paypal: { label: "PayPal", isCard: false },
+  venmo: { label: "Venmo", isCard: false },
+  zelle: { label: "Zelle", isCard: false },
+};
+
+/**
+ * The service-role client requireTenant() hands back.
+ *
+ * Taken off TenantCaller rather than re-imported from supabase-js, so this file
+ * has exactly one source of truth for what that client is, and so neither
+ * helper below needs an `any`.
+ */
+type AdminClient = TenantCaller["supabase"];
+
+/** A refusal that already knows its status code and response body. */
+class DepositRefusal extends Error {
+  readonly status: number;
+  readonly body: Record<string, unknown>;
+  constructor(status: number, body: Record<string, unknown>) {
+    super(String(body.error ?? "Deposit refused"));
+    this.name = "DepositRefusal";
+    this.status = status;
+    this.body = body;
+  }
+}
+
+interface DepositHold {
+  amount_cents: number;
+  stripe_object_id: string;
+  stripe_object_kind: string;
+  source: string;
+  created_at: string;
+  expires_at: string;
+}
+
+interface DepositState {
+  quote: {
+    id: string;
+    quote_number: number | null;
+    customer_id: string;
+    property_id: string | null;
+    amount_total: number | null;
+    deposit_mode: string | null;
+    deposit_type: string | null;
+    deposit_value: number | null;
+    deposit_paid_cents: number | null;
+  };
+  requiredCents: number;
+  ledgerPaidCents: number;
+  invoicePaidCents: number;
+  paidCents: number;
+  heldCents: number;
+  holds: DepositHold[];
+  remainingCents: number;
+}
+
+/**
+ * What this quote asks for, what has been collected, what is still clearing,
+ * and therefore what may be charged right now.
+ *
+ * ONE computation, shared by both actions below. The checkout action and the
+ * manual-record action used to answer this question in two different places —
+ * this function and, for the manual path, nothing at all on the server — which
+ * is precisely how the two could disagree about the same quote.
+ *
+ * Every read failure REFUSES. Not one of them is allowed to flatten into a
+ * zero: a missing prior payment reads as "nothing has been paid" and bills the
+ * homeowner their deposit a second time.
+ */
+async function loadDepositState(
+  supabaseAdmin: AdminClient,
+  companyId: string,
+  quoteId: string,
+): Promise<DepositState> {
+  // deposit_paid_cents is the ledger. It was not selected here once, and that
+  // omission is what let a deposit be taken twice: the homeowner paid through
+  // the portal or a Stripe checkout, the webhook credited deposit_paid_cents,
+  // and this function -- which never looked -- happily created a second
+  // checkout for the full deposit again.
+  //
+  // property_id comes back for the manual-record action's invoice.
+  const { data: quote, error: quoteErr } = await supabaseAdmin
+    .from("quotes")
+    .select("id, quote_number, customer_id, property_id, amount_total, deposit_mode, deposit_type, deposit_value, deposit_paid_cents")
+    .eq("id", quoteId)
+    .eq("company_id", companyId)
+    .maybeSingle();
+  // Every number below turns this row into an amount charged to a card. A
+  // read that failed must not be flattened into "Quote not found" and must
+  // never reach the arithmetic.
+  if (quoteErr) {
+    console.error("[collect-deposit] quote lookup failed; refusing", {
+      companyId,
+      quoteId,
+      error: quoteErr,
+    });
+    throw new Error("Could not load this quote; no deposit was attempted");
+  }
+  if (!quote) throw new Error("Quote not found");
+
+  const totalCents = Number(quote.amount_total) || 0;
+  const depositValue = Number(quote.deposit_value) || 0;
+  // What this quote asks for in total. With no deposit configured the office
+  // collects the whole quote, so that is the required figure.
+  const requiredCents =
+    quote.deposit_mode === "deposit" && depositValue > 0
+      ? quote.deposit_type === "percent"
+        ? Math.round((totalCents * depositValue) / 100)
+        : Math.round(depositValue * 100)
+      : totalCents;
+
+  // ── What has already been collected ──
+  //
+  // Belt and braces, exactly as client-portal does it. The ledger column is
+  // authoritative (QuoteDetail, JobDetail and InvoiceCreate all read it), but
+  // the webhook that records a Stripe-checkout deposit writes the invoice
+  // first and credits the ledger second, logging and returning 200 if that
+  // credit fails. So a deposit invoice can exist with the ledger un-credited.
+  // Taking the LARGER of the two can only ever REDUCE what is charged, which
+  // is the safe direction for a number that becomes a card charge.
+  const ledgerPaidCents = Number(quote.deposit_paid_cents) || 0;
+
+  // Three routes record a deposit and each writes its own description:
+  //   office  (src/pages/CollectDeposit.tsx)  `Deposit for Quote #<first 8 of the id>`
+  //   portal  (client-portal)                 `Deposit for Quote <first 8 of the id>`
+  //   webhook (stripe-webhook)                `Deposit for Quote #<quote_number>`
+  // The office's local is NAMED quoteNumber but holds `id.slice(0,8)`, which
+  // is why that third format is the only one carrying a real quote number.
+  // Match on the common prefix and filter in JS rather than assembling a
+  // PostgREST `.or()` out of values that could contain its delimiters.
+  const idPrefix = String(quote.id).slice(0, 8).toUpperCase();
+  // Anchored on the right, because `#30` is a SUBSTRING of `#302`. This is
+  // not hypothetical: the volume tenant's quote numbers run 1..302 today and
+  // 100 of its pairs are prefixes of each other, so the unanchored
+  // `.includes()` this replaces only needed one customer to hold two of them.
+  // Proven live with quote #30 and an invoice reading
+  // `Deposit for Quote #302`: it reported 10000 cents already paid and
+  // refused a deposit that had never been paid at all. The error direction is
+  // safe for the customer, but blocking a legitimate charge is still wrong.
+  const quoteNumberRe = quote.quote_number == null
+    ? null
+    : new RegExp(`#${escapeForRegExp(String(quote.quote_number))}(?!\\d)`);
+  const { data: depInvoices, error: depInvErr } = await supabaseAdmin
+    .from("invoices")
+    .select("amount_paid, description")
+    .eq("company_id", companyId)
+    .eq("customer_id", quote.customer_id)
+    .ilike("description", "%Deposit for Quote%");
+  // A discarded error sums to zero, walks past the "already paid" guard and
+  // bills the homeowner their deposit a second time. There is no safe amount
+  // to charge when the prior-payments read failed, so charge nothing.
+  if (depInvErr) {
+    console.error("[collect-deposit] prior-deposit lookup failed; refusing", {
+      companyId,
+      quoteId,
+      error: depInvErr,
+    });
+    throw new Error("Could not confirm what has already been paid on this quote; no deposit was attempted");
+  }
+  const invoicePaidCents = (depInvoices || [])
+    .filter((i: { description: string | null }) => {
+      const d = (i.description || "").toUpperCase();
+      return d.includes(idPrefix) || (quoteNumberRe !== null && quoteNumberRe.test(d));
+    })
+    .reduce((sum: number, i: { amount_paid: number | null }) => sum + (Number(i.amount_paid) || 0), 0);
+
+  const paidCents = Math.max(ledgerPaidCents, invoicePaidCents);
+
+  // ── The third term: DEBITED, and not yet landed ──
+  //
+  // Both figures above can only ever see SETTLED money. An ACH deposit — the
+  // office's own "Bank payment (ACH)" button asks Stripe for `us_bank_account`
+  // by name — leaves the customer's account IMMEDIATELY and settles days
+  // later. Until it settles quotes.deposit_paid_cents is 0, no deposit invoice
+  // exists, and `paidCents` above is 0, so this function used to mint a second
+  // checkout for the whole deposit. MEASURED live on the volume tenant: with
+  // $100.00 in flight, ledgerPaidCents=0, invoicePaidCents=0, paidCents=0,
+  // remainingCents=10000 — the full deposit, offered again.
+  //
+  // quote_deposit_hold_cents() is the ONLY implementation of "which holds
+  // count"; client-portal and the office screen call the same function rather
+  // than re-deriving the rule. p_company_id is passed explicitly because this
+  // runs under the service role, which bypasses RLS — the fence has to be
+  // written on the call.
+  const { data: holdRows, error: holdErr } = await supabaseAdmin
+    .rpc("quote_deposit_holds_in_flight", { p_quote_id: quoteId, p_company_id: companyId });
+  if (holdErr) {
+    console.error("[collect-deposit] in-flight deposit lookup failed; refusing", {
+      companyId,
+      quoteId,
+      error: holdErr,
+    });
+    throw new Error("Could not confirm whether a payment is already clearing on this quote; no deposit was attempted");
+  }
+  const holds = (holdRows || []) as DepositHold[];
+  const heldCents = holds.reduce((sum, h) => sum + (Number(h.amount_cents) || 0), 0);
+
+  return {
+    quote,
+    requiredCents,
+    ledgerPaidCents,
+    invoicePaidCents,
+    paidCents,
+    heldCents,
+    holds,
+    remainingCents: Math.max(0, requiredCents - paidCents - heldCents),
+  };
+}
+
+/** Refuse, loudly and specifically, when nothing remains to collect. */
+function refuseIfNothingRemains(state: DepositState): void {
+  if (state.remainingCents > 0) return;
+  if (state.heldCents > 0) {
+    // A DIFFERENT fact from "already paid", and it must be said differently:
+    // the money has left the customer's bank but has not landed, and if the
+    // bank returns it this quote becomes collectable again. Telling the office
+    // "already paid" here would be a false statement about money that may yet
+    // fail.
+    const soonest = state.holds
+      .map((h) => h.expires_at)
+      .sort()[0] ?? null;
+    throw new DepositRefusal(409, {
+      error: `A payment of $${(state.heldCents / 100).toFixed(2)} for this deposit is still clearing and has not settled yet. Nothing further can be collected until it lands or is returned.`,
+      code: "deposit_payment_in_flight",
+      required_cents: state.requiredCents,
+      paid_cents: state.paidCents,
+      in_flight_cents: state.heldCents,
+      remaining_cents: 0,
+      in_flight_until: soonest,
+    });
+  }
+  throw new DepositRefusal(409, {
+    error: "This quote's deposit has already been paid in full",
+    code: "deposit_already_paid",
+    required_cents: state.requiredCents,
+    paid_cents: state.paidCents,
+    remaining_cents: 0,
+  });
+}
+
+/**
+ * How much to charge, given what the caller asked for.
+ *
+ * The cap is the REMAINING balance — not the full quote total, which is what
+ * allowed a second full deposit through. An amount the caller did supply and
+ * that we cannot honour is refused rather than quietly rewritten.
+ */
+function resolveChargeCents(state: DepositState, amountCents: unknown): number {
+  if (amountCents === undefined || amountCents === null || amountCents === "") {
+    return state.remainingCents;
+  }
+  const requested = Number(amountCents);
+  if (!Number.isInteger(requested) || requested <= 0) {
+    throw new Error("amount_cents must be a positive whole number of cents");
+  }
+  if (requested > state.remainingCents) {
+    throw new DepositRefusal(409, {
+      error: state.heldCents > 0
+        ? `Only ${state.remainingCents} cents remain collectable on this quote: ${state.paidCents} cents have been paid and ${state.heldCents} cents are still clearing`
+        : `Only ${state.remainingCents} cents remain on this quote's deposit; ${state.paidCents} cents have already been paid`,
+      code: "amount_exceeds_remaining_deposit",
+      required_cents: state.requiredCents,
+      paid_cents: state.paidCents,
+      in_flight_cents: state.heldCents,
+      remaining_cents: state.remainingCents,
+    });
+  }
+  return requested;
+}
+
+/**
+ * The card surcharge, read and never assumed.
+ *
+ * A discarded error and a `?? 3` fallback together mean an unreachable settings
+ * row silently adds 3% to a homeowner's deposit. Every tenant in this project
+ * has cc_surcharge_pct = 0.00; the default was never theirs.
+ */
+async function readSurchargePct(supabaseAdmin: AdminClient, companyId: string): Promise<number> {
+  const { data, error } = await supabaseAdmin
+    .from("company_settings")
+    .select("cc_surcharge_pct")
+    .eq("company_id", companyId)
+    .maybeSingle();
+  if (error) {
+    console.error("[collect-deposit] surcharge lookup failed", { companyId, error });
+    throw new Error("Could not read the card surcharge setting; deposit not attempted");
+  }
+  return Number(data?.cc_surcharge_pct ?? 0) / 100;
+}
 
 serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -30,169 +345,190 @@ serve(async (req) => {
     // Only admins/managers may originate a charge against a quote.
     const allowed = caller.legacyRole === "admin" || caller.legacyRole === "manager";
     if (!allowed) {
-      return new Response(JSON.stringify({ error: "Not authorized to collect payments" }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-        status: 403,
-      });
+      return json({ error: "Not authorized to collect payments" }, 403);
     }
 
-    const { quote_id, amount_cents, customer_email, customer_name, description, payment_method_type } = await req.json();
+    const body = await req.json();
+    const {
+      action,
+      quote_id,
+      amount_cents,
+      customer_email,
+      customer_name,
+      description,
+      payment_method_type,
+      payment_method,
+    } = body;
     if (!quote_id) throw new Error("quote_id is required");
 
-    // ── Derive the amount server-side from the quote; never trust the client blindly ──
-    //
-    // deposit_paid_cents is selected because it is the ledger. It was not, and
-    // that omission is what let a deposit be taken twice: the homeowner pays
-    // through the portal or a Stripe checkout, the webhook credits
-    // deposit_paid_cents, and this function -- which never looked -- happily
-    // created a second checkout for the full deposit again.
-    const { data: quote, error: quoteErr } = await supabaseAdmin
-      .from("quotes")
-      .select("id, quote_number, customer_id, amount_total, deposit_mode, deposit_type, deposit_value, deposit_paid_cents")
-      .eq("id", quote_id)
-      .eq("company_id", caller.companyId)
-      .maybeSingle();
-    // Every number below turns this row into an amount charged to a card. A
-    // read that failed must not be flattened into "Quote not found" and must
-    // never reach the arithmetic.
-    if (quoteErr) {
-      console.error("[collect-deposit] quote lookup failed; refusing to create a checkout", {
-        companyId: caller.companyId,
-        quoteId: quote_id,
-        error: quoteErr,
-      });
-      throw new Error("Could not load this quote; no deposit was attempted");
-    }
-    if (!quote) throw new Error("Quote not found");
-
-    const totalCents = Number(quote.amount_total) || 0;
-    const depositValue = Number(quote.deposit_value) || 0;
-    // What this quote asks for in total. With no deposit configured the office
-    // collects the whole quote, so that is the required figure.
-    const requiredCents =
-      quote.deposit_mode === "deposit" && depositValue > 0
-        ? quote.deposit_type === "percent"
-          ? Math.round((totalCents * depositValue) / 100)
-          : Math.round(depositValue * 100)
-        : totalCents;
-
-    // ── What has already been collected ──
-    //
-    // Belt and braces, exactly as client-portal does it. The ledger column is
-    // authoritative (QuoteDetail, JobDetail and InvoiceCreate all read it), but
-    // the webhook that records a Stripe-checkout deposit writes the invoice
-    // first and credits the ledger second, logging and returning 200 if that
-    // credit fails. So a deposit invoice can exist with the ledger un-credited.
-    // Taking the LARGER of the two can only ever REDUCE what is charged, which
-    // is the safe direction for a number that becomes a card charge.
-    const ledgerPaidCents = Number(quote.deposit_paid_cents) || 0;
-
-    // Three routes record a deposit and each writes its own description:
-    //   office  (src/pages/CollectDeposit.tsx)  `Deposit for Quote #<first 8 of the id>`
-    //   portal  (client-portal)                 `Deposit for Quote <first 8 of the id>`
-    //   webhook (stripe-webhook)                `Deposit for Quote #<quote_number>`
-    // The office's local is NAMED quoteNumber but holds `id.slice(0,8)`, which
-    // is why that third format is the only one carrying a real quote number.
-    // Match on the common prefix and filter in JS rather than assembling a
-    // PostgREST `.or()` out of values that could contain its delimiters.
-    const idPrefix = String(quote.id).slice(0, 8).toUpperCase();
-    // Anchored on the right, because `#30` is a SUBSTRING of `#302`. This is
-    // not hypothetical: the volume tenant's quote numbers run 1..302 today and
-    // 100 of its pairs are prefixes of each other, so the unanchored
-    // `.includes()` this replaces only needed one customer to hold two of them.
-    // Proven live with quote #30 and an invoice reading
-    // `Deposit for Quote #302`: it reported 10000 cents already paid and
-    // refused a deposit that had never been paid at all. The error direction is
-    // safe for the customer, but blocking a legitimate charge is still wrong.
-    const quoteNumberRe = quote.quote_number == null
-      ? null
-      : new RegExp(`#${escapeForRegExp(String(quote.quote_number))}(?!\\d)`);
-    const { data: depInvoices, error: depInvErr } = await supabaseAdmin
-      .from("invoices")
-      .select("amount_paid, description")
-      .eq("company_id", caller.companyId)
-      .eq("customer_id", quote.customer_id)
-      .ilike("description", "%Deposit for Quote%");
-    // A discarded error sums to zero, walks past the "already paid" guard and
-    // bills the homeowner their deposit a second time. There is no safe amount
-    // to charge when the prior-payments read failed, so charge nothing.
-    if (depInvErr) {
-      console.error("[collect-deposit] prior-deposit lookup failed; refusing to create a checkout", {
-        companyId: caller.companyId,
-        quoteId: quote_id,
-        error: depInvErr,
-      });
-      throw new Error("Could not confirm what has already been paid on this quote; no deposit was attempted");
-    }
-    const invoicePaidCents = (depInvoices || [])
-      .filter((i: { description: string | null }) => {
-        const d = (i.description || "").toUpperCase();
-        return d.includes(idPrefix) || (quoteNumberRe !== null && quoteNumberRe.test(d));
-      })
-      .reduce((sum: number, i: { amount_paid: number | null }) => sum + (Number(i.amount_paid) || 0), 0);
-
-    const paidCents = Math.max(ledgerPaidCents, invoicePaidCents);
-    const remainingCents = Math.max(0, requiredCents - paidCents);
-    if (remainingCents <= 0) {
-      // Refuse, loudly and specifically. The office screen shows the same
-      // figure, but this function is the boundary -- it is what a tampered or
-      // stale client has to get past.
-      return new Response(
-        JSON.stringify({
-          error: "This quote's deposit has already been paid in full",
-          code: "deposit_already_paid",
-          required_cents: requiredCents,
-          paid_cents: paidCents,
-          remaining_cents: 0,
-        }),
-        { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 409 },
-      );
-    }
-
-    // A caller may collect a partial amount, but the cap is the REMAINING
-    // balance -- not the full quote total, which is what allowed a second full
-    // deposit through. An amount the caller did supply and that we cannot
-    // honour is refused rather than quietly rewritten to something else.
-    const requested = Number(amount_cents);
-    let chargeCents: number;
-    if (amount_cents === undefined || amount_cents === null || amount_cents === "") {
-      chargeCents = remainingCents;
-    } else if (!Number.isInteger(requested) || requested <= 0) {
-      throw new Error("amount_cents must be a positive whole number of cents");
-    } else if (requested > remainingCents) {
-      return new Response(
-        JSON.stringify({
-          error: `Only ${remainingCents} cents remain on this quote's deposit; ${paidCents} cents have already been paid`,
-          code: "amount_exceeds_remaining_deposit",
-          required_cents: requiredCents,
-          paid_cents: paidCents,
-          remaining_cents: remainingCents,
-        }),
-        { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 409 },
-      );
-    } else {
-      chargeCents = requested;
-    }
+    // ── Derive everything server-side from the quote; never trust the client ──
+    const state = await loadDepositState(supabaseAdmin, caller.companyId, quote_id);
+    refuseIfNothingRemains(state);
+    const chargeCents = resolveChargeCents(state, amount_cents);
     if (chargeCents <= 0) throw new Error("Nothing to charge for this quote");
 
-    // Credit-card surcharge (configurable in Admin → Settings; ACH stays fee-free)
-    const { data: ccSettings, error: ccSettingsError } = await supabaseAdmin
-      .from("company_settings")
-      .select("cc_surcharge_pct")
-      .eq("company_id", caller.companyId)
-      .maybeSingle();
-    // A discarded error and a `?? 3` fallback together mean an unreachable
-    // settings row silently adds 3% to a homeowner's deposit. Every tenant in
-    // this project has cc_surcharge_pct = 0.00; the default was never theirs.
-    if (ccSettingsError) {
-      console.error("[collect-deposit] surcharge lookup failed", {
-        companyId: caller.companyId,
-        error: ccSettingsError,
-      });
-      throw new Error("Could not read the card surcharge setting; deposit not attempted");
-    }
-    const CC_SURCHARGE_PCT = Number(ccSettings?.cc_surcharge_pct ?? 0) / 100;
+    const CC_SURCHARGE_PCT = await readSurchargePct(supabaseAdmin, caller.companyId);
     const surchargePctLabel = (CC_SURCHARGE_PCT * 100).toFixed(2).replace(/\.?0+$/, "");
+
+    // ════════════════════════════════════════════════════════════════════════
+    // RECORD A MANUAL DEPOSIT — cash, cheque, a card run on the office terminal
+    // ════════════════════════════════════════════════════════════════════════
+    //
+    // THE SERVER IS THE BOUNDARY, AND THIS PATH DID NOT HAVE ONE.
+    //
+    // CollectDeposit.tsx used to insert the paid invoice, its line items and
+    // the ledger credit straight from the browser through RLS. Every guard on
+    // that path — "is anything outstanding", "does this exceed the remainder",
+    // and the re-read that closed the stale-cache window — ran in the component
+    // that was about to do the writing. A client that is out of date, tampered
+    // with, or simply looking at a React Query cache from before the customer
+    // paid in the portal could take the deposit again, and nothing downstream
+    // would notice. The Stripe path never had that problem because THIS
+    // function recomputes required/paid/held/remaining and answers 409.
+    //
+    // So the manual path comes through here as well now, and it is judged by
+    // exactly the same arithmetic as the checkout path, on the same read, in
+    // the same request. The screen keeps its client-side checks — they give the
+    // office an instant, specific message — but they are a convenience now, not
+    // the guard.
+    if (action === "record_manual_deposit") {
+      const methodKey = String(payment_method ?? "other");
+      const method = MANUAL_PAYMENT_METHODS[methodKey];
+      if (!method) {
+        return json({ error: `Unknown payment method "${methodKey}"`, code: "unknown_payment_method" }, 400);
+      }
+      const surchargeCents = method.isCard ? Math.round(chargeCents * CC_SURCHARGE_PCT) : 0;
+
+      const idPrefix = String(state.quote.id).slice(0, 8).toUpperCase();
+      // The description all four routes' guards search on. It must keep this
+      // shape: depositDescriptionMatcher in client-portal, the matcher in
+      // loadDepositState above and the one in CollectDeposit.tsx all decide
+      // "has this quote's deposit been paid?" by reading it.
+      const depositDescription = `Deposit for Quote #${idPrefix}`;
+
+      // ── amount_paid is the BASE deposit, NOT base + card surcharge ──
+      //
+      // The two records of one payment used to disagree by exactly the fee:
+      // this row was written with amount_due = amount_paid = base + surcharge
+      // while the ledger credit below used base alone. Both are read as "how
+      // much of this deposit has been paid" — loadDepositState takes
+      // max(ledger, sum(amount_paid)) precisely to reconcile them — so a card
+      // deposit at 3% wrote 10300 into one and 10000 into the other for a
+      // requirement of 10000, and max() then reported the deposit as
+      // OVER-paid. InvoiceCreate deducts deposit_paid_cents from the job total,
+      // so the customer was discounted the $3.00 fee they had just paid.
+      //
+      // Base-only is also what every OTHER writer of a deposit invoice does:
+      // stripe-webhook credits `Number(metadata.base_amount_cents)` into both
+      // columns for a checkout that charged base + surcharge, and
+      // client-portal's confirm_deposit_payment does the same. The surcharge is
+      // a processor fee, not credit against what the quote asks for.
+      //
+      // The trade, stated plainly: the fee no longer appears as a line item on
+      // this invoice, so the invoice totals the deposit rather than the cash
+      // taken. It is recorded in `notes` instead. Every tenant on this platform
+      // is at cc_surcharge_pct = 0.00 today, so nothing changes in practice —
+      // but the two records now agree by construction rather than by luck.
+      const notes = surchargeCents > 0
+        ? `Manual payment via ${method.label} — plus a ${surchargePctLabel}% card processing fee of $${(surchargeCents / 100).toFixed(2)} collected on top (a processor fee, not deposit credit)`
+        : `Manual payment via ${method.label}`;
+
+      const { data: invoice, error: invoiceErr } = await supabaseAdmin
+        .from("invoices")
+        .insert({
+          // EXPLICIT. invoices.company_id is NOT NULL DEFAULT auth_company_id(),
+          // which is NULL under the service role this function runs as, so
+          // omitting it raises 22004 from the set_company_id() trigger.
+          company_id: caller.companyId,
+          customer_id: state.quote.customer_id,
+          property_id: state.quote.property_id,
+          amount_due: chargeCents,
+          amount_paid: chargeCents,
+          status: "paid",
+          paid_at: new Date().toISOString(),
+          issued_at: new Date().toISOString(),
+          description: depositDescription,
+          notes,
+          created_by: caller.userId,
+        })
+        .select("id, invoice_number")
+        .maybeSingle();
+      if (invoiceErr) {
+        console.error("[collect-deposit] manual deposit invoice insert failed; NOTHING was recorded", {
+          companyId: caller.companyId, quoteId: quote_id, chargeCents, error: invoiceErr,
+        });
+        throw new Error(`The deposit could not be recorded: ${invoiceErr.message}`);
+      }
+      if (!invoice) {
+        throw new Error("The deposit invoice was written but no row came back; nothing further was recorded");
+      }
+
+      // InvoiceDetail computes the subtotal by summing line_items.amount — it
+      // does NOT read invoices.amount_due — so an invoice with no line items
+      // renders a $0.00 subtotal against its real total. The amount here equals
+      // amount_due above, which is what keeps the receipt internally consistent.
+      const { error: lineErr } = await supabaseAdmin.from("invoice_line_items").insert({
+        company_id: caller.companyId,
+        invoice_id: invoice.id,
+        description: depositDescription,
+        quantity: 1,
+        unit_amount: chargeCents,
+        amount: chargeCents,
+      });
+      if (lineErr) {
+        console.error("[collect-deposit] manual deposit invoice recorded but its LINE ITEM was not", {
+          companyId: caller.companyId, invoiceId: invoice.id, chargeCents, error: lineErr,
+        });
+        throw new Error(`Invoice #${invoice.invoice_number} saved but its line item did not: ${lineErr.message}`);
+      }
+
+      // Invoices carry no quote_id, so the quote row itself is the ledger for
+      // how much deposit has been collected.
+      //
+      // Credited from the RECONCILED figure (state.paidCents), not from
+      // quotes.deposit_paid_cents alone. When the ledger is behind the deposit
+      // invoices — the state max() exists for — adding to the stale column
+      // would leave it stale for ever, and every later reader that trusts it
+      // (InvoiceCreate deducts it from the job total) would under-credit the
+      // customer. Writing max(ledger, invoices) + this payment repairs the
+      // column on the way past.
+      //
+      // The affected ROW COUNT is checked: a PostgREST UPDATE that matches no
+      // row is a SUCCESS in Postgres, and this is the only ledger write.
+      const { data: ledgerRows, error: ledgerErr } = await supabaseAdmin
+        .from("quotes")
+        .update({ deposit_paid_cents: state.paidCents + chargeCents })
+        .eq("id", quote_id)
+        .eq("company_id", caller.companyId)
+        .select("id, deposit_paid_cents");
+      if (ledgerErr) {
+        console.error("[collect-deposit] manual deposit invoice recorded but the ledger credit FAILED", {
+          companyId: caller.companyId, quoteId: quote_id, invoiceId: invoice.id, chargeCents, error: ledgerErr,
+        });
+        throw new Error(`Invoice #${invoice.invoice_number} saved but the quote's deposit balance was not updated: ${ledgerErr.message}`);
+      }
+      if (!ledgerRows || ledgerRows.length === 0) {
+        console.error("[collect-deposit] manual deposit ledger UPDATE matched NO ROWS", {
+          companyId: caller.companyId, quoteId: quote_id, invoiceId: invoice.id, chargeCents,
+        });
+        throw new Error(`Invoice #${invoice.invoice_number} saved but the quote's deposit balance matched no row and was not updated`);
+      }
+
+      return json({
+        recorded: true,
+        invoice_id: invoice.id,
+        invoice_number: invoice.invoice_number,
+        amount_cents: chargeCents,
+        surcharge_cents: surchargeCents,
+        deposit_paid_cents: ledgerRows[0].deposit_paid_cents,
+        required_cents: state.requiredCents,
+        remaining_cents: Math.max(0, state.remainingCents - chargeCents),
+      });
+    }
+
+    // ════════════════════════════════════════════════════════════════════════
+    // STRIPE CHECKOUT — the office sends the customer a hosted payment page
+    // ════════════════════════════════════════════════════════════════════════
     const isCard = payment_method_type !== "us_bank_account";
     const surchargeCents = isCard ? Math.round(chargeCents * CC_SURCHARGE_PCT) : 0;
 
@@ -240,7 +576,7 @@ serve(async (req) => {
             unit_amount: chargeCents,
             product_data: {
               name: description || `Deposit for Quote`,
-              description: `Quote ${quote_id.slice(0, 8).toUpperCase()}`,
+              description: `Quote ${String(quote_id).slice(0, 8).toUpperCase()}`,
             },
           },
           quantity: 1,
@@ -265,39 +601,37 @@ serve(async (req) => {
         quote_id,
         type: "quote_deposit",
         base_amount_cents: String(chargeCents),
-        expected_deposit_cents: String(requiredCents),
+        expected_deposit_cents: String(state.requiredCents),
         // What the ledger said when this checkout was created. The webhook
         // credits deposit_paid_cents on the way back in; recording the figure
         // the cap was computed from makes a double-take reconstructable.
-        deposit_paid_cents_at_checkout: String(paidCents),
-        remaining_deposit_cents: String(remainingCents),
+        deposit_paid_cents_at_checkout: String(state.paidCents),
+        // And what was already CLEARING. When this session is the one that
+        // later turns out to have double-collected, this is the number that
+        // says whether the guard saw the in-flight money or not.
+        deposit_in_flight_cents_at_checkout: String(state.heldCents),
+        remaining_deposit_cents: String(state.remainingCents),
         surcharge_cents: String(surchargeCents),
       },
     }, { idempotencyKey: `quote-deposit-${quote_id}-${chargeCents}-${isCard ? "card" : "ach"}` });
 
-    return new Response(JSON.stringify({ url: session.url }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-      status: 200,
-    });
+    return json({ url: session.url }, 200);
   } catch (error) {
+    if (error instanceof DepositRefusal) {
+      // Not an error condition — the guard doing its job. Logged at info so a
+      // legitimate refusal does not read as a fault in the logs.
+      console.log("[collect-deposit] refused:", error.body);
+      return json(error.body, error.status);
+    }
     console.error("Error creating deposit checkout:", error);
     if (error instanceof ConnectNotReadyError) {
       // 409 with a code so the quote screen can prompt the owner to connect
       // Stripe, rather than showing the homeowner a generic failure.
-      return new Response(
-        JSON.stringify({ error: error.message, code: error.code }),
-        { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: error.status },
-      );
+      return json({ error: error.message, code: error.code }, error.status);
     }
     if (error instanceof TenantAuthError) {
-      return new Response(JSON.stringify({ error: error.message }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-        status: error.status,
-      });
+      return json({ error: error.message }, error.status);
     }
-    return new Response(JSON.stringify({ error: error.message }), {
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-      status: 500,
-    });
+    return json({ error: (error as Error).message }, 500);
   }
 });

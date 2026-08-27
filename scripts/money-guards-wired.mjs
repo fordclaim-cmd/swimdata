@@ -1,0 +1,297 @@
+// GUARD 6 -- the money guards are actually CONNECTED TO A RUNNER.
+//
+// ── The defect this exists for ───────────────────────────────────────────────
+//
+// supabase/functions/stripe-webhook/index.test.ts and
+// supabase/functions/collect-deposit/index.test.ts have existed for weeks. They
+// assert the surcharge exclusion, partial-payment status, refund double-counting
+// and the deposit matcher. NOT ONE of those assertions has ever executed:
+//
+//   * vitest.config.ts pins `include` to ["src/**/*.{test,spec}.{ts,tsx}"], so
+//     `npm run test` never collects them;
+//   * `deno test` appears in no package.json script and in no workflow;
+//   * Deno is not installed on the development machine.
+//
+// And supabase/functions/stripe-webhook/checkout-outcome.ts -- a module whose
+// own header says it exists so the judgement "can be executed and asserted on
+// directly" -- was imported by NO test at all. `grep -rn checkout-outcome`
+// returned exactly one consumer: the handler.
+//
+// So the repository looked tested in the one area where being wrong costs a
+// customer money twice. That is the same shape as `tsc -p` on a `"files": []`
+// config, and as the CI workflow that pointed at a .nvmrc which never existed:
+// a green signal from a thing that checked nothing.
+//
+// ── What this asserts ────────────────────────────────────────────────────────
+//
+//   1. `npm run verify` runs `npm run test`. Tests being IN verify is load-
+//      bearing and recent -- until 2026-08-26 verify was six checks, none of
+//      them vitest, and all six were green while `npx vitest run` was RED.
+//   2. Every money guard file exists, and every module it guards exists.
+//   3. vitest's OWN include/exclude globs, parsed out of vitest.config.ts,
+//      actually match those guard files. Narrowing `include` would otherwise
+//      silently un-run them and `npm run test` would still exit 0 -- which is
+//      precisely how the edge-function tests came to be dead.
+//   4. Every *.test.ts under supabase/functions/ is either executed by a runner
+//      that is wired up, or DECLARED below as not executed. A new Deno test file
+//      that nothing runs fails this guard instead of quietly joining the other
+//      two.
+//
+// Deliberately NOT a ratchet with a counts file: there is no acceptable number
+// of unrun money tests other than the ones named here with a reason.
+
+import fs from "node:fs";
+import path from "node:path";
+import url from "node:url";
+
+const HERE = path.dirname(url.fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, "..");
+const rel = (p) => path.relative(ROOT, p).replace(/\\/g, "/");
+
+const failures = [];
+const notes = [];
+const fail = (msg) => failures.push(msg);
+
+// ── 1. the guard files, and the modules they guard ───────────────────────────
+
+/**
+ * Each entry: a test file that must run, and the production module whose
+ * behaviour it pins. `module` is what makes the pairing meaningful -- a test
+ * asserting a COPY of the logic declared inside the test file proves nothing
+ * about production, which is exactly what the two Deno files below do.
+ */
+const MONEY_GUARDS = [
+  {
+    test: "src/test/edge-money/checkout-outcome.test.ts",
+    module: "supabase/functions/stripe-webhook/checkout-outcome.ts",
+    covers:
+      "settle / in_flight / failed for every checkout event x payment_status. The ACH clearing window: `checkout.session.completed` with payment_status \"unpaid\" must NOT book the money.",
+  },
+  {
+    test: "src/test/edge-money/deposit-matcher-copies.test.ts",
+    module: "supabase/functions/_shared/deposit-matcher.ts",
+    covers:
+      "the three independent copies of depositDescriptionMatcher agree with the canonical rule, fixture by fixture. That agreement IS the double-collection defence.",
+  },
+];
+
+/** The three files that still carry their own copy of the matcher. */
+const MATCHER_COPIES = [
+  "src/pages/CollectDeposit.tsx",
+  "supabase/functions/client-portal/index.ts",
+  "supabase/functions/collect-deposit/index.ts",
+];
+
+for (const g of MONEY_GUARDS) {
+  if (!fs.existsSync(path.join(ROOT, g.test))) fail(`missing money guard: ${g.test}`);
+  if (!fs.existsSync(path.join(ROOT, g.module))) fail(`missing module under guard: ${g.module}`);
+}
+for (const f of MATCHER_COPIES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing deposit route: ${f} -- deposit-matcher-copies.test.ts reads it by path.`);
+  }
+}
+
+// ── 2. verify runs the tests ─────────────────────────────────────────────────
+
+const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8"));
+const verify = pkg.scripts?.verify ?? "";
+if (!/\brun\s+test\b/.test(verify)) {
+  fail(
+    `package.json "verify" does not run the test suite.\n` +
+      `    verify = ${verify}\n` +
+      `    Every assertion in ${MONEY_GUARDS.length} money guard file(s) would stop running and verify would stay green.`,
+  );
+}
+if (!/\brun\s+guards:wired\b/.test(verify)) {
+  fail(`package.json "verify" does not run guards:wired, so this guard would itself go unrun.`);
+}
+
+// ── 3. vitest actually collects them ─────────────────────────────────────────
+
+const vitestConfigPath = path.join(ROOT, "vitest.config.ts");
+const vitestConfig = fs.readFileSync(vitestConfigPath, "utf8");
+
+/** Pull a string-array option out of the config source. */
+function globArray(name) {
+  const m = new RegExp(`\\b${name}:\\s*\\[([^\\]]*)\\]`).exec(vitestConfig);
+  if (!m) return null;
+  return [...m[1].matchAll(/["'`]([^"'`]+)["'`]/g)].map((x) => x[1]);
+}
+
+/** Supports the subset vitest configs use here: `**`, `*`, `?`, `{a,b}`. */
+function globToRegExp(glob) {
+  let re = "";
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === "*") {
+      if (glob[i + 1] === "*") {
+        if (glob[i + 2] === "/") {
+          re += "(?:[^/]+/)*";
+          i += 2;
+        } else {
+          re += ".*";
+          i += 1;
+        }
+      } else {
+        re += "[^/]*";
+      }
+    } else if (c === "{") {
+      const end = glob.indexOf("}", i);
+      if (end < 0) throw new Error(`unterminated { in glob ${glob}`);
+      re += `(?:${glob
+        .slice(i + 1, end)
+        .split(",")
+        .map((a) => a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+        .join("|")})`;
+      i = end;
+    } else if (c === "?") {
+      re += "[^/]";
+    } else if (".+^$()|[]\\".includes(c)) {
+      re += `\\${c}`;
+    } else {
+      re += c;
+    }
+  }
+  return new RegExp(`^${re}$`);
+}
+
+const include = globArray("include");
+const exclude = globArray("exclude") ?? [];
+if (!include) {
+  fail(`could not parse the \`include\` globs out of vitest.config.ts. Parse it, do not skip it.`);
+} else {
+  // Self-test the glob engine first. A matcher that matches nothing would
+  // report every guard as uncollected; one that matches everything would report
+  // them all as fine. Neither must be discovered from the verdict.
+  const probe = globToRegExp("src/**/*.{test,spec}.{ts,tsx}");
+  const engineOk =
+    probe.test("src/test/edge-money/checkout-outcome.test.ts") &&
+    probe.test("src/lib/money.spec.tsx") &&
+    !probe.test("src/lib/money.ts") &&
+    !probe.test("e2e/routes.spec.ts");
+  if (!engineOk) fail(`the glob matcher in this script is broken; its verdict on vitest.config.ts means nothing.`);
+
+  for (const g of MONEY_GUARDS) {
+    const included = include.some((p) => globToRegExp(p).test(g.test));
+    const excluded = exclude.some((p) => globToRegExp(p).test(g.test));
+    if (!included) {
+      fail(
+        `vitest will NOT collect ${g.test}\n` +
+          `    include = ${JSON.stringify(include)}\n` +
+          `    It would stop running and \`npm run test\` would still exit 0.\n` +
+          `    Covers: ${g.covers}`,
+      );
+    }
+    if (excluded) {
+      fail(`vitest EXCLUDES ${g.test} via ${JSON.stringify(exclude)}.`);
+    }
+  }
+}
+
+// ── 4. no Deno test file may quietly go unrun ────────────────────────────────
+
+/**
+ * Test files under supabase/functions/ that NOTHING executes, each with the
+ * reason it is acceptable for now. Adding a file here is a decision, and the
+ * decision is printed on every run.
+ *
+ * All four entries below are Deno test files. Their live-endpoint assertions
+ * need secrets and a deployed function; the MONEY assertions in the first two
+ * run against private copies of the logic declared inside the test file itself
+ * (`creditedCents`, `refundedPaid`, `deriveCharge`, `matchesQuote`), so even a
+ * Deno runner would not be testing the handlers. See ci.yml's `edge-deno-tests`
+ * job.
+ *
+ * THE LIST WAS TWO ENTRIES LONG WHEN IT WAS WRITTEN. This guard's first run
+ * found four: generate-recurring-invoices and lead-intake were dead too and
+ * nobody had counted them. That is the argument for the guard in one line.
+ */
+const DECLARED_UNRUN = new Map([
+  [
+    "supabase/functions/stripe-webhook/index.test.ts",
+    "Deno. 3 live-endpoint checks (need secrets + a deployed function) + 7 assertions against COPIES of the credit/refund math declared in the test file. The copies prove nothing about index.ts; the real fix is extracting that math the way checkout-outcome.ts was extracted.",
+  ],
+  [
+    "supabase/functions/collect-deposit/index.test.ts",
+    "Deno. 2 live-endpoint checks + 9 assertions against COPIES of deriveCharge/matchesQuote declared in the test file. The matcher half is now genuinely covered by src/test/edge-money/deposit-matcher-copies.test.ts, which runs the real source.",
+  ],
+  [
+    "supabase/functions/generate-recurring-invoices/index.test.ts",
+    "Deno. 2 checks, both live-endpoint (OPTIONS preflight, non-admin rejection). No pure logic to port; it needs a deployed function and secrets or it tests nothing.",
+  ],
+  [
+    "supabase/functions/lead-intake/index.test.ts",
+    "Deno. 4 checks, all live-endpoint (method rejection, webhook-secret rejection, preflight). No pure logic to port.",
+  ],
+]);
+
+function walk(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === "node_modules") continue;
+    const p = path.join(dir, entry.name);
+    if (entry.isDirectory()) walk(p, out);
+    else if (/\.(test|spec)\.tsx?$/.test(entry.name)) out.push(rel(p));
+  }
+  return out;
+}
+
+const functionsDir = path.join(ROOT, "supabase", "functions");
+const found = fs.existsSync(functionsDir) ? walk(functionsDir).sort() : [];
+
+// Is a Deno runner wired up anywhere? If so, these files are no longer unrun and
+// the declaration above must be emptied rather than left to rot.
+const workflowsDir = path.join(ROOT, ".github", "workflows");
+const workflowSources = fs.existsSync(workflowsDir)
+  ? fs.readdirSync(workflowsDir).map((f) => fs.readFileSync(path.join(workflowsDir, f), "utf8"))
+  : [];
+const scriptSources = Object.values(pkg.scripts ?? {});
+const denoRunnerWired =
+  [...workflowSources, ...scriptSources].some((s) => /deno\s+test/.test(s)) &&
+  // A job gated on secrets that are not set does not execute anything.
+  !workflowSources.some((s) => /deno\s+test/.test(s) && /secrets\./.test(s));
+
+for (const f of found) {
+  if (!DECLARED_UNRUN.has(f) && !denoRunnerWired) {
+    fail(
+      `${f} is a test file under supabase/functions/ and NOTHING runs it.\n` +
+        `    vitest's include does not reach supabase/functions/, and no unconditional \`deno test\` is wired.\n` +
+        `    Either wire a runner, port the pure logic to a vitest guard under src/test/edge-money/,\n` +
+        `    or add it to DECLARED_UNRUN in ${rel(path.join(HERE, "money-guards-wired.mjs"))} with the reason.`,
+    );
+  }
+}
+for (const [f] of DECLARED_UNRUN) {
+  if (!found.includes(f)) notes.push(`declared-unrun file no longer exists (safe to drop the entry): ${f}`);
+}
+if (denoRunnerWired && DECLARED_UNRUN.size > 0) {
+  notes.push(
+    `an unconditional \`deno test\` is now wired -- empty DECLARED_UNRUN so the list does not outlive the problem.`,
+  );
+}
+
+// ── report ───────────────────────────────────────────────────────────────────
+
+console.log(`money-guards-wired: ${MONEY_GUARDS.length} money guard(s), collected by vitest and run by \`npm run verify\`:`);
+for (const g of MONEY_GUARDS) console.log(`  ${g.test}\n      -> ${g.module}\n      ${g.covers}`);
+
+if (found.length) {
+  console.log(`\n  ${found.length} test file(s) under supabase/functions/. Executed by: ${denoRunnerWired ? "deno test (wired)" : "NOTHING"}.`);
+  for (const f of found) {
+    const why = DECLARED_UNRUN.get(f);
+    console.log(`    ${f}${why ? `\n        DECLARED UNRUN: ${why}` : ""}`);
+  }
+}
+for (const n of notes) console.log(`  note: ${n}`);
+
+if (failures.length) {
+  console.error(`\nmoney-guards-wired: FAIL -- ${failures.length} problem(s).\n`);
+  for (const f of failures) console.error(`  * ${f}\n`);
+  console.error(
+    `A money guard that no runner collects is worse than no guard, because the green tick\n` +
+      `is read as coverage. Wire it back in; do not delete the assertion.`,
+  );
+  process.exit(1);
+}
+
+console.log(`\nmoney-guards-wired: OK.`);
