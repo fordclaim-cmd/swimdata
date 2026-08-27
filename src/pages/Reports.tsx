@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useCallback } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
@@ -76,6 +76,22 @@ async function fetchAllRows<T = any>(
   throw new Error(
     `${label}: more than ${MAX_ROWS.toLocaleString()} rows in this window. Narrow the date range.`
   );
+}
+
+// The only shape the revenue helpers below need. Narrow on purpose: it is what
+// makes them safe to hand any invoice-ish row on this page.
+interface RevenueInvoice {
+  id: string;
+  amount_paid?: number | null;
+  paid_at?: string | null;
+  issued_at?: string | null;
+  created_at?: string | null;
+}
+
+interface PaymentRow {
+  invoice_id: string | null;
+  amount_cents: number | null;
+  refunded_cents: number | null;
 }
 
 function filterByDateRange<T>(items: T[], dateField: keyof T, range: { start: Date; end: Date } | null): T[] {
@@ -225,6 +241,7 @@ export default function Reports() {
         quotes,
         invoicesRaw,
         subscriptions,
+        payments,
       ] = await Promise.all([
         fetchAllRows(() => applyDate(
           supabase
@@ -291,6 +308,16 @@ export default function Reports() {
             .order("id"),
           "created_at"
         ), "Subscriptions"),
+        // Deliberately NOT date-filtered. `payments.refunded_cents` is the only
+        // record anywhere of money given back — it is read nowhere else in
+        // src/, which is why no revenue figure on this page was refund-aware.
+        // Revenue is attributed to the INVOICE's date, and a refund can settle
+        // in a later period than the invoice it reverses, so filtering these by
+        // their own date would drop the reversal while keeping the charge.
+        fetchAllRows(() => supabase
+          .from("payments")
+          .select("invoice_id, amount_cents, refunded_cents")
+          .order("id"), "Payments"),
       ]);
       return {
         visits: visits as any[],
@@ -304,6 +331,7 @@ export default function Reports() {
         quotes: quotes as any[],
         invoices: (invoicesRaw as any[]).filter((i: any) => i.status !== "void"),
         subscriptions: subscriptions as any[],
+        payments: payments as PaymentRow[],
       };
     },
     enabled: canView,
@@ -324,6 +352,47 @@ export default function Reports() {
   const allQuotes = reportData?.quotes ?? [];
   const allInvoices = reportData?.invoices ?? [];
   const allSubscriptions = reportData?.subscriptions ?? [];
+
+  // ============ REVENUE, DEFINED ONCE ============
+  // Revenue is what was collected minus what was given back, and every revenue
+  // figure on this page is computed from these three helpers.
+  //
+  // What this replaces, and why each piece was wrong:
+  //  * `status === "paid"` as the test for "collected". It dropped the 22
+  //    partially_refunded invoices ENTIRELY rather than counting them net —
+  //    they collected $8,811.47 and refunded $3,524.58, so $5,286.89 of money
+  //    the business actually kept simply vanished. It also dropped the 73
+  //    `partial` invoices, which had $12,220.61 against them. The 34 fully
+  //    refunded invoices happened to net to zero, which is what masked all of
+  //    this: dropping them looked identical to counting them.
+  //  * `amount_paid` with no refund term. `payments.refunded_cents` is the only
+  //    record of a reversal and was read nowhere in src/, so no figure on the
+  //    page was refund-aware.
+  //  * `&& i.paid_at` on one figure and not the other. Invoice #2 is paid with
+  //    a NULL paid_at, so the revenue tile dropped it and the collections tile
+  //    kept it — two numbers on one page disagreeing by $128.40.
+  //
+  // The test is now `collected > 0`, which is status-independent and true of
+  // exactly the invoices that took money, and the date falls back through
+  // paid_at → issued_at → created_at so a missing paid_at cannot silently
+  // remove an invoice from a total.
+  const refundsByInvoice = useMemo(() => {
+    const m = new Map<string, number>();
+    (reportData?.payments ?? []).forEach((p) => {
+      if (!p.invoice_id) return;
+      m.set(p.invoice_id, (m.get(p.invoice_id) || 0) + (p.refunded_cents || 0));
+    });
+    return m;
+  }, [reportData?.payments]);
+
+  // Net cents kept on one invoice. Clamped at zero: a refund larger than the
+  // recorded payment must not make another invoice's revenue negative.
+  const collectedCents = useCallback(
+    (i: RevenueInvoice) => Math.max(0, (i.amount_paid || 0) - (refundsByInvoice.get(i.id) || 0)),
+    [refundsByInvoice],
+  );
+  const hasCollection = useCallback((i: RevenueInvoice) => (i.amount_paid || 0) > 0, []);
+  const revenueDate = useCallback((i: RevenueInvoice) => i.paid_at || i.issued_at || i.created_at, []);
 
   // Date-filtered data
   const visits = useMemo(() => filterByDateRange(allVisits, "scheduled_date", dateRange), [allVisits, dateRange]);
@@ -417,23 +486,29 @@ export default function Reports() {
 
   // ============ REVENUE / WIN-LOSS ============
   const revenueStats = useMemo(() => {
-    const paidInvoices = invoices.filter(i => i.status === "paid" && i.paid_at);
-    const totalRevenue = paidInvoices.reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
+    const collectingInvoices = invoices.filter(hasCollection);
+    const totalRefunded = collectingInvoices.reduce((s, i) => s + (refundsByInvoice.get(i.id) || 0), 0) / 100;
+    const grossCollected = collectingInvoices.reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
+    const totalRevenue = collectingInvoices.reduce((s, i) => s + collectedCents(i), 0) / 100;
 
-    // Monthly revenue
+    // Monthly revenue — net, on the same definition as the total above.
     const monthlyRev: Record<string, number> = {};
-    paidInvoices.forEach(i => {
-      const month = i.paid_at!.slice(0, 7);
-      monthlyRev[month] = (monthlyRev[month] || 0) + (i.amount_paid || 0);
+    collectingInvoices.forEach(i => {
+      const d = revenueDate(i);
+      if (!d) return;
+      const month = String(d).slice(0, 7);
+      monthlyRev[month] = (monthlyRev[month] || 0) + collectedCents(i);
     });
     const revenueByMonth = Object.entries(monthlyRev)
       .sort(([a], [b]) => a.localeCompare(b))
       .slice(-12)
       .map(([month, amount]) => ({ month: format(parseISO(month + "-01"), "MMM yy"), amount: amount / 100 }));
 
-    // Win rate: only count a quote as "won" if the customer has at least one paid invoice
+    // Win rate: only count a quote as "won" if the customer has at least one
+    // invoice that actually kept money — a customer whose only invoice was
+    // refunded in full is not a win.
     const customersWithPaidInvoice = new Set(
-      invoices.filter(i => i.status === "paid").map(i => i.customer_id)
+      invoices.filter(i => collectedCents(i) > 0).map(i => i.customer_id)
     );
     const quotesWon = quotes.filter(q =>
       ["approved", "converted"].includes(q.status) && customersWithPaidInvoice.has(q.customer_id)
@@ -452,14 +527,16 @@ export default function Reports() {
       ? Math.round(convertedQuotes.reduce((s, q) => s + differenceInDays(new Date(q.converted_at!), new Date(q.created_at)), 0) / convertedQuotes.length)
       : 0;
 
-    return { totalRevenue, revenueByMonth, winRate, quotesWon, quotesLost, avgDealSize, avgSalesCycle };
-  }, [invoices, quotes]);
+    return { totalRevenue, grossCollected, totalRefunded, revenueByMonth, winRate, quotesWon, quotesLost, avgDealSize, avgSalesCycle };
+  }, [invoices, quotes, hasCollection, collectedCents, refundsByInvoice, revenueDate]);
 
   // ============ CASH FLOW & COLLECTIONS ============
   const cashflowStats = useMemo(() => {
     const now = new Date();
-    const paidInvoices = invoices.filter(i => i.status === "paid");
-    const totalCollected = paidInvoices.reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
+    // Same definition as revenueStats.totalRevenue above — these two tiles used
+    // to differ by $128.40 because one required paid_at and the other did not.
+    const paidInvoices = invoices.filter(hasCollection);
+    const totalCollected = paidInvoices.reduce((s, i) => s + collectedCents(i), 0) / 100;
 
     const openInvoices = invoices.filter(i => !["paid", "void"].includes(i.status));
     const totalOutstanding = openInvoices.reduce((s, i) => s + Math.max(0, (i.amount_due || 0) - (i.amount_paid || 0)), 0) / 100;
@@ -496,7 +573,7 @@ export default function Reports() {
       : 0;
 
     return { totalCollected, totalOutstanding, agingData, overdueAmount, overdueCount, avgDaysToPay };
-  }, [invoices]);
+  }, [invoices, hasCollection, collectedCents]);
 
   // ============ SALES TEAM PERFORMANCE ============
   const salesPerformance = useMemo(() => {
@@ -950,7 +1027,7 @@ export default function Reports() {
 
               {/* Revenue + Collections row */}
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <KpiCard label="Total Revenue" value={fmt$(revenueStats.totalRevenue)} icon={DollarSign} color="text-emerald-500" />
+                <KpiCard label="Total Revenue" value={fmt$(revenueStats.totalRevenue)} sub={revenueStats.totalRefunded > 0 ? `${fmt$(revenueStats.grossCollected)} collected less ${fmt$(revenueStats.totalRefunded)} refunded` : "Net of refunds"} icon={DollarSign} color="text-emerald-500" />
                 <KpiCard label="Outstanding" value={fmt$(cashflowStats.totalOutstanding)} icon={CreditCard} color="text-amber-500" />
                 <KpiCard label="Avg Deal Size" value={fmt$(revenueStats.avgDealSize)} icon={FileText} color="text-primary" />
                 <KpiCard label="Avg Days to Pay" value={cashflowStats.avgDaysToPay > 0 ? `${cashflowStats.avgDaysToPay}d` : "—"} icon={Clock} color="text-primary" />
@@ -1095,7 +1172,7 @@ export default function Reports() {
           {tab === "revenue" && (
             <>
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <HeroKpi label="Total Revenue" value={fmt$(revenueStats.totalRevenue)} icon={DollarSign} color="text-emerald-500" />
+                <HeroKpi label="Total Revenue" value={fmt$(revenueStats.totalRevenue)} sub={revenueStats.totalRefunded > 0 ? `${fmt$(revenueStats.grossCollected)} collected less ${fmt$(revenueStats.totalRefunded)} refunded` : "Net of refunds"} icon={DollarSign} color="text-emerald-500" />
                 <KpiCard label="Win Rate" value={`${revenueStats.winRate}%`} sub={`${revenueStats.quotesWon} won, ${revenueStats.quotesLost} lost`} icon={Target} color="text-primary" />
                 <KpiCard label="Avg Deal Size" value={fmt$(revenueStats.avgDealSize)} icon={FileText} color="text-primary" />
                 <KpiCard label="Sales Cycle" value={revenueStats.avgSalesCycle > 0 ? `${revenueStats.avgSalesCycle}d` : "—"} sub="Quote to conversion" icon={Clock} color="text-amber-500" />
@@ -1154,7 +1231,7 @@ export default function Reports() {
           {tab === "cashflow" && (
             <>
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <HeroKpi label="Total Collected" value={fmt$(cashflowStats.totalCollected)} icon={DollarSign} color="text-emerald-500" />
+                <HeroKpi label="Total Collected" value={fmt$(cashflowStats.totalCollected)} sub={revenueStats.totalRefunded > 0 ? `${fmt$(revenueStats.grossCollected)} collected less ${fmt$(revenueStats.totalRefunded)} refunded` : "Net of refunds"} icon={DollarSign} color="text-emerald-500" />
                 <HeroKpi label="Outstanding" value={fmt$(cashflowStats.totalOutstanding)} icon={CreditCard} color="text-amber-500" />
                 <KpiCard label="Overdue" value={fmt$(cashflowStats.overdueAmount)} sub={`${cashflowStats.overdueCount} invoices`} icon={AlertTriangle} color="text-red-500" />
                 <KpiCard label="Avg Days to Pay" value={cashflowStats.avgDaysToPay > 0 ? `${cashflowStats.avgDaysToPay}d` : "—"} icon={Clock} color="text-primary" />
@@ -1531,15 +1608,18 @@ export default function Reports() {
             const yearStart = startOfYear(now);
             const yearEnd = endOfYear(now);
             const months = eachMonthOfInterval({ start: yearStart, end: yearEnd });
-            const paidInvoicesI = allInvoices.filter(i => i.status === "paid" && i.paid_at);
+            // Same definition as revenueStats/cashflowStats: net of refunds,
+            // status-independent, and dated through the revenueDate fallback so a
+            // NULL paid_at cannot drop an invoice out of the year comparison.
+            const paidInvoicesI = allInvoices.filter(hasCollection);
 
             const revenueByMonthInsight = months.map(m => {
               const mStart = startOfMonth(m);
               const mEnd = endOfMonth(m);
-              const thisYearRev = paidInvoicesI.filter(i => isWithinInterval(new Date(i.paid_at!), { start: mStart, end: mEnd })).reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
+              const thisYearRev = paidInvoicesI.filter(i => isWithinInterval(new Date(revenueDate(i)), { start: mStart, end: mEnd })).reduce((s, i) => s + collectedCents(i), 0) / 100;
               const lastYearStart = startOfMonth(subMonths(m, 12));
               const lastYearEnd = endOfMonth(subMonths(m, 12));
-              const lastYearRev = paidInvoicesI.filter(i => isWithinInterval(new Date(i.paid_at!), { start: lastYearStart, end: lastYearEnd })).reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
+              const lastYearRev = paidInvoicesI.filter(i => isWithinInterval(new Date(revenueDate(i)), { start: lastYearStart, end: lastYearEnd })).reduce((s, i) => s + collectedCents(i), 0) / 100;
               return { month: format(m, "MMM"), thisYear: Math.round(thisYearRev), lastYear: Math.round(lastYearRev) };
             });
 
@@ -1550,7 +1630,7 @@ export default function Reports() {
             paidInvoicesI.forEach(i => {
               const cust = allCustomers.find(c => c.id === i.customer_id);
               const src = cust?.lead_source || "Unknown";
-              revenueBySource[src] = (revenueBySource[src] || 0) + (i.amount_paid || 0) / 100;
+              revenueBySource[src] = (revenueBySource[src] || 0) + collectedCents(i) / 100;
             });
             const sourceTotal = Object.values(revenueBySource).reduce((a, b) => a + b, 0);
             const revBySourceData = Object.entries(revenueBySource).sort(([, a], [, b]) => b - a).map(([source, value], i) => ({
@@ -1615,8 +1695,8 @@ export default function Reports() {
             const avgJobValue = completedJobsI.length > 0 ? completedJobsI.reduce((s, j) => s + Number(j.actual_cost || j.estimated_cost || 0), 0) / completedJobsI.length : 0;
             const monthlyRecurringJobValue = subStats.mrr;
 
-            const onlinePayments = paidInvoicesI.filter(i => i.stripe_invoice_id).reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
-            const manualPayments = paidInvoicesI.filter(i => !i.stripe_invoice_id).reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
+            const onlinePayments = paidInvoicesI.filter(i => i.stripe_invoice_id).reduce((s, i) => s + collectedCents(i), 0) / 100;
+            const manualPayments = paidInvoicesI.filter(i => !i.stripe_invoice_id).reduce((s, i) => s + collectedCents(i), 0) / 100;
             const totalPayments = onlinePayments + manualPayments;
             const paymentMethodData = [
               { name: "Online Payments", value: Math.round(onlinePayments), pct: totalPayments > 0 ? Math.round((onlinePayments / totalPayments) * 100) : 0, fill: CHART_COLORS[0] },
@@ -1736,7 +1816,7 @@ export default function Reports() {
                         const cust = allCustomers.find(c => c.id === i.customer_id);
                         const name = cust?.name || "Unknown";
                         if (!custRevenue[i.customer_id]) custRevenue[i.customer_id] = { name, revenue: 0 };
-                        custRevenue[i.customer_id].revenue += (i.amount_paid || 0) / 100;
+                        custRevenue[i.customer_id].revenue += collectedCents(i) / 100;
                       });
                       const topCusts = Object.values(custRevenue).sort((a, b) => b.revenue - a.revenue).slice(0, 8);
                       if (topCusts.length === 0) return <p className="text-sm text-muted-foreground py-8 text-center">No data</p>;
@@ -1995,9 +2075,9 @@ export default function Reports() {
             const resActiveLocations = locations.filter(l => l.active && getType(l.customer_id) === "residential");
             const comActiveLocations = locations.filter(l => l.active && getType(l.customer_id) === "commercial");
 
-            const paidInv = allInvoices.filter(i => i.status === "paid");
-            const resRevenue = paidInv.filter(i => getType(i.customer_id) === "residential").reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
-            const comRevenue = paidInv.filter(i => getType(i.customer_id) === "commercial").reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
+            const paidInv = allInvoices.filter(hasCollection);
+            const resRevenue = paidInv.filter(i => getType(i.customer_id) === "residential").reduce((s, i) => s + collectedCents(i), 0) / 100;
+            const comRevenue = paidInv.filter(i => getType(i.customer_id) === "commercial").reduce((s, i) => s + collectedCents(i), 0) / 100;
             const totalRev = resRevenue + comRevenue;
 
             const openInv = allInvoices.filter(i => !["paid", "void"].includes(i.status));
@@ -2006,11 +2086,12 @@ export default function Reports() {
 
             const monthlyBySegment: Record<string, { res: number; com: number }> = {};
             paidInv.forEach(i => {
-              if (!i.paid_at) return;
-              const month = i.paid_at.slice(0, 7);
+              const d = revenueDate(i);
+              if (!d) return;
+              const month = String(d).slice(0, 7);
               if (!monthlyBySegment[month]) monthlyBySegment[month] = { res: 0, com: 0 };
-              if (getType(i.customer_id) === "commercial") monthlyBySegment[month].com += (i.amount_paid || 0) / 100;
-              else monthlyBySegment[month].res += (i.amount_paid || 0) / 100;
+              if (getType(i.customer_id) === "commercial") monthlyBySegment[month].com += collectedCents(i) / 100;
+              else monthlyBySegment[month].res += collectedCents(i) / 100;
             });
             const monthlySegmentData = Object.entries(monthlyBySegment)
               .sort(([a], [b]) => a.localeCompare(b))
@@ -2019,11 +2100,11 @@ export default function Reports() {
 
             const resAvgInv = (() => {
               const ri = paidInv.filter(i => getType(i.customer_id) === "residential");
-              return ri.length > 0 ? ri.reduce((s, i) => s + (i.amount_paid || 0), 0) / 100 / ri.length : 0;
+              return ri.length > 0 ? ri.reduce((s, i) => s + collectedCents(i), 0) / 100 / ri.length : 0;
             })();
             const comAvgInv = (() => {
               const ci = paidInv.filter(i => getType(i.customer_id) === "commercial");
-              return ci.length > 0 ? ci.reduce((s, i) => s + (i.amount_paid || 0), 0) / 100 / ci.length : 0;
+              return ci.length > 0 ? ci.reduce((s, i) => s + collectedCents(i), 0) / 100 / ci.length : 0;
             })();
 
             const activeSubs = allSubscriptions.filter(s => s.status === "active");

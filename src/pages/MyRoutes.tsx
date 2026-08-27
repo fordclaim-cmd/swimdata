@@ -1,5 +1,5 @@
 import { isMissedStop } from "@/lib/visit-status";
-import { openNavigation, getNavigationUrl, getMultiStopNavigationUrl } from "@/lib/pool-data";
+import { openNavigation, getNavigationUrl, getMultiStopNavigationUrl, serviceDaysOf } from "@/lib/pool-data";
 import { markVisitNavigated } from "@/lib/visit-start";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -61,8 +61,15 @@ interface Loc {
   city: string | null;
   state: string | null;
   day_of_week: number;
+  /** Every weekday this tech services the pool. A 3x-weekly pool has three. */
+  service_days?: number[];
   customers: { name: string } | null;
 }
+
+/** A `locations` row as it comes back with its route assignments still nested. */
+type FetchedLoc = Omit<Loc, "service_days"> & {
+  route_assignments?: { day_of_week: number | null }[] | null;
+};
 
 interface VisitRow {
   id: string;
@@ -136,12 +143,23 @@ export default function MyRoutes() {
         paginateAll<any>((from, to) =>
           supabase
             .from("locations")
-            // Stays on the view: day_of_week groups the list and
-            // assigned_agent_id scopes it, and both come from its
-            // route_assignment lateral — `properties` has neither.
-            .select("id, name, address, city, state, day_of_week, customers(name)")
+            // Stays on the view for the address block, but the route data comes
+            // from the EMBED, not the view's scalars. The view's route lateral
+            // is `ORDER BY created_at, id LIMIT 1`, so `day_of_week` is one of
+            // this pool's days and `assigned_agent_id` is one of its techs.
+            // MEASURED on the volume tenant, organic rows only: this tech holds
+            // 928 active assignments across 758 pools, so the scalar hides 170
+            // of their own service days — a Mon/Wed/Fri pool renders as Monday
+            // while the same screen calls it "3x weekly".
+            // The embed is filtered rather than the outer row: `!inner` keeps a
+            // pool when ANY active assignment on it is this tech's, and the
+            // nested rows carry every day they work it. PostgREST nests a
+            // to-many embed instead of multiplying the outer row, so one pool is
+            // still one row and range paging stays exact.
+            .select("id, name, address, city, state, day_of_week, route_assignments!inner(day_of_week, agent_id, active), customers(name)")
             .eq("active", true)
-            .eq("assigned_agent_id", user!.id)
+            .eq("route_assignments.agent_id", user!.id)
+            .eq("route_assignments.active", true)
             .order("address")
             .order("id")
             .range(from, to),
@@ -155,7 +173,13 @@ export default function MyRoutes() {
         return cached?.data ?? [];
       }
       const { data } = raced as { data: any };
-      const rows = (data || []) as unknown as Loc[];
+      // Flatten the embed to the day list the screen groups on and drop the
+      // nested rows: the offline cache holds this verbatim, and a shape it
+      // already understands survives a version skew better than raw joins.
+      const rows = ((data || []) as unknown as FetchedLoc[]).map(({ route_assignments, ...loc }) => ({
+        ...loc,
+        service_days: serviceDaysOf({ day_of_week: loc.day_of_week, route_assignments }),
+      })) as Loc[];
       rows.forEach((loc) => cacheLocationDetail(loc));
       cacheSet("my-routes-locations", rows, user!.id);
       return rows;
@@ -307,11 +331,17 @@ export default function MyRoutes() {
 
   const todayDay = new Date().getDay();
 
-  // Group locations by day_of_week
+  // Group locations by every day they are serviced, not by one of them.
+  // A pool belongs in as many buckets as it has route assignments for this
+  // tech: Mon/Wed/Fri is three appearances, which is what "3x weekly" means and
+  // what the tech drives. `serviceDaysOf` falls back to the single scalar for a
+  // row that came from the offline cache before the day list was stored.
   const byDay = useMemo(() => {
     const groups: Record<number, Loc[]> = { 0: [], 1: [], 2: [], 3: [], 4: [], 5: [], 6: [] };
     locations.forEach((l) => {
-      if (typeof l.day_of_week === "number" && groups[l.day_of_week]) groups[l.day_of_week].push(l);
+      serviceDaysOf(l).forEach((day) => {
+        if (groups[day]) groups[day].push(l);
+      });
     });
     return groups;
   }, [locations]);

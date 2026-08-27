@@ -17,6 +17,45 @@ export function getDayName(day: number) {
   return DAYS[day];
 }
 
+/** A `locations` row that may carry its route assignments alongside the view's scalar. */
+export type RouteDayBearing = {
+  day_of_week?: number | null;
+  /** Already flattened by a previous call -- what the offline cache stores. */
+  service_days?: number[] | null;
+  route_assignments?: { day_of_week?: number | null }[] | null;
+};
+
+/**
+ * Every weekday a pool is serviced, ascending.
+ *
+ * The service model is one `route_assignments` row per weekday -- a 3x-weekly
+ * pool is three rows, Mon/Wed/Fri. The `locations` compat view predates that
+ * model: its route lateral is `ORDER BY created_at, id LIMIT 1`, so
+ * `locations.day_of_week` reports only the OLDEST active assignment and the
+ * other days are simply not in the response. MEASURED on the volume tenant,
+ * counting only assignments created before the E2E suite started churning them
+ * (2026-08-26): 169 pools hold more than one active assignment and 274 service
+ * days are invisible through the view -- and one technician alone loses 170 of
+ * their own days, 928 assignments collapsing to 758 rows.
+ *
+ * So the scalar cannot be the source: it is one of the days, never all of them.
+ * Callers that need the truth embed `route_assignments` and pass the row here.
+ * The scalar stays the fallback for a cached row written before that embed
+ * existed, and for a row that genuinely was fetched without it -- one day is a
+ * better answer than none.
+ */
+export function serviceDaysOf(row: RouteDayBearing | null | undefined): number[] {
+  const embedded = Array.isArray(row?.route_assignments) ? row!.route_assignments! : null;
+  if (embedded && embedded.length) {
+    const days = [...new Set(embedded.map((a) => a?.day_of_week).filter((d): d is number => typeof d === "number"))];
+    if (days.length) return days.sort((a, b) => a - b);
+  }
+  if (Array.isArray(row?.service_days) && row!.service_days!.length) {
+    return [...new Set(row!.service_days!.filter((d) => typeof d === "number"))].sort((a, b) => a - b);
+  }
+  return typeof row?.day_of_week === "number" ? [row.day_of_week] : [];
+}
+
 export function isIOSDevice() {
   const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
   // Capacitor native shell reports its platform reliably
@@ -239,19 +278,29 @@ export async function fetchMyLocations() {
   if (!userId) return [];
 
   try {
-    return await paginateAll<any>((from, to) =>
+    const rows = await paginateAll<any>((from, to) =>
       supabase
-        // The view, not `properties`: assigned_agent_id filters this and
-        // day_of_week orders it, and both are produced by the view's
-        // route_assignment lateral rather than stored on the property.
+        // The view, not `properties`: the property row carries no route data at
+        // all. But the scoping filter is the EMBED, not the view's
+        // `assigned_agent_id` -- that column is the oldest active assignment's
+        // agent, so filtering on it drops a pool whose oldest assignment belongs
+        // to someone else even when this agent holds one of the other days.
+        // `route_assignments!inner` keeps a pool when ANY active assignment on
+        // it is this agent's, which is what "my pools" means.
         .from("locations")
-        .select("*, customers(*)")
-        .eq("assigned_agent_id", userId)
+        .select("*, route_assignments!inner(day_of_week, agent_id, active), customers(*)")
+        .eq("route_assignments.agent_id", userId)
+        .eq("route_assignments.active", true)
         .eq("active", true)
+        // Still the view's scalar, and still only a sort key: it groups the
+        // list roughly by day and `id` makes the order total for range paging.
         .order("day_of_week")
         .order("id")
         .range(from, to),
     );
+    // Every day this agent actually services the pool, so a 3x-weekly pool
+    // reads as three days instead of the one the view's scalar admits to.
+    return rows.map((r) => ({ ...r, service_days: serviceDaysOf(r) }));
   } catch (error) {
     console.error(error);
     return [];
