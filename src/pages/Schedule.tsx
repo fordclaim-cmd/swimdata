@@ -11,6 +11,7 @@ import { format, addDays, subDays, startOfWeek, isSameDay, addWeeks, subWeeks, d
 import {
   ChevronLeft, ChevronRight, ChevronDown, Plus, Calendar as CalendarIcon, RefreshCw,
   MoreHorizontal, Wrench, Filter, Loader2, MapPin, ClipboardList, Droplets, CalendarDays,
+  AlertTriangle,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import QueryErrorState from "@/components/patterns/QueryErrorState";
@@ -73,6 +74,16 @@ interface UnscheduledItem {
 }
 
 const TECH_COLORS = ["#a3c639", "#991b1b", "#ea580c", "#16a34a", "#2563eb", "#7c3aed", "#db2777", "#0891b2"];
+
+// Sentinel agent for dated work that nobody owns yet. The week reads used to
+// require an assignee (`.not("assigned_agent_id","is",null)` on jobs and
+// `.not("assigned_to","is",null)` on work orders), so 46 dated jobs and 103
+// dated work orders in this tenant never reached the grid -- and the 846 visits
+// with a null agent_id came back from the read but matched no tech row, so they
+// fell out just the same. That is precisely the work a dispatcher opens this
+// screen to find. It is now grouped under its own row instead of dropped.
+const UNASSIGNED_AGENT_ID = "__unassigned__";
+const UNASSIGNED_COLOR = "#dc2626";
 
 export default function Schedule() {
   const { user, isAdmin } = useAuth();
@@ -246,7 +257,6 @@ export default function Schedule() {
         .select(JOB_COLUMNS)
         .gte("scheduled_date", startStr)
         .lte("scheduled_date", endStr)
-        .not("assigned_agent_id", "is", null)
         .order("id", { ascending: true })
         .range(from, to);
       if (!isAdmin) jobsQ = jobsQ.eq("assigned_agent_id", user!.id);
@@ -259,7 +269,6 @@ export default function Schedule() {
         .select("id, assigned_to, title, work_order_type, scheduled_date, scheduled_time, status, " + GRID_LOCATION)
         .gte("scheduled_date", startStr)
         .lte("scheduled_date", endStr)
-        .not("assigned_to", "is", null)
         .not("status", "in", "(closed,cancelled)")
         .order("id", { ascending: true })
         .range(from, to);
@@ -336,14 +345,18 @@ export default function Schedule() {
     });
     const mergedJobs = Array.from(mergedJobsMap.values());
 
+    // A null assignee is folded onto the sentinel agent so the row below can
+    // group it. Non-admin reads are `.eq(<assignee>, user.id)`, so nulls never
+    // reach here for a technician -- the Unassigned row is a dispatcher view.
     const visitItems: VisitData[] = (visitRows as any[]).map((v) => ({
       ...v,
+      agent_id: v.agent_id || UNASSIGNED_AGENT_ID,
       source: "visit" as const,
     }));
 
     const jobItems: VisitData[] = mergedJobs.map((j) => ({
       id: j.id,
-      agent_id: j.assigned_agent_id,
+      agent_id: j.assigned_agent_id || UNASSIGNED_AGENT_ID,
       property_id: j.property_id,
       scheduled_date: j.scheduled_date,
       scheduled_time: j.scheduled_time,
@@ -359,7 +372,7 @@ export default function Schedule() {
 
     const requestItems: VisitData[] = (requestRows as any[]).map((r) => ({
       id: r.id,
-      agent_id: r.assigned_to,
+      agent_id: r.assigned_to || UNASSIGNED_AGENT_ID,
       property_id: r.locations?.id || "",
       scheduled_date: r.scheduled_date,
       scheduled_time: r.scheduled_time || null,
@@ -626,8 +639,25 @@ export default function Schedule() {
     (sourceFilter === "all" || v.source === sourceFilter)
   );
 
+  // Rows for the week grid. The Unassigned row is appended only when the loaded
+  // week actually holds unowned work, so an absent row means "nothing is
+  // unassigned" rather than an always-on empty lane. It is never offered to a
+  // technician: their reads are assignee-scoped, so the row would always be
+  // empty for them.
+  const hasUnassignedWork = useMemo(
+    () => visits.some((v) => v.agent_id === UNASSIGNED_AGENT_ID),
+    [visits],
+  );
+  const gridTechs = useMemo<TechProfile[]>(
+    () =>
+      isAdmin && hasUnassignedWork
+        ? [...techs, { user_id: UNASSIGNED_AGENT_ID, full_name: "Unassigned" }]
+        : techs,
+    [techs, isAdmin, hasUnassignedWork],
+  );
+
   // Group by tech for admin day/timeline view
-  const mobileTechGroups = techs.map((tech) => ({
+  const mobileTechGroups = gridTechs.map((tech) => ({
     tech,
     items: mobileDayVisits.filter((v) => v.agent_id === tech.user_id),
   })).filter((g) => g.items.length > 0 || isAdmin);
@@ -755,6 +785,8 @@ export default function Schedule() {
             if (items.length === 0) return null;
             const isCollapsed = collapsedTechs.has(tech.user_id);
             const completed = items.filter((v) => v.status === "completed").length;
+            const isUnassignedGroup = tech.user_id === UNASSIGNED_AGENT_ID;
+            const groupColor = isUnassignedGroup ? UNASSIGNED_COLOR : TECH_COLORS[techIdx % TECH_COLORS.length];
             return (
               <div key={tech.user_id} className="rounded-2xl border border-border bg-card overflow-hidden">
                 {/* Tech section header */}
@@ -764,16 +796,16 @@ export default function Schedule() {
                 >
                   <span
                     className="h-3 w-3 rounded-full shrink-0"
-                    style={{ backgroundColor: TECH_COLORS[techIdx % TECH_COLORS.length] }}
+                    style={{ backgroundColor: groupColor }}
                   />
                   <span
                     className="text-sm font-bold flex-1 text-left truncate"
-                    style={{ color: TECH_COLORS[techIdx % TECH_COLORS.length] }}
+                    style={{ color: groupColor }}
                   >
                     {tech.full_name}
                   </span>
                   <span className="text-xs text-muted-foreground font-medium">
-                    {completed}/{items.length}
+                    {isUnassignedGroup ? `${items.length} to assign` : `${completed}/${items.length}`}
                   </span>
                   <ChevronDown
                     className={`h-4 w-4 text-muted-foreground transition-transform ${isCollapsed ? "" : "rotate-180"}`}
@@ -1005,11 +1037,15 @@ export default function Schedule() {
                     <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
                   </div>
                 ) : (
-                  techs.map((tech, techIdx) => (
-                    <div key={tech.user_id} className="grid flex-1 min-h-[90px]" style={{ gridTemplateColumns: "160px repeat(7, 1fr)" }}>
+                  gridTechs.map((tech, techIdx) => {
+                    const isUnassignedRow = tech.user_id === UNASSIGNED_AGENT_ID;
+                    const rowColor = isUnassignedRow ? UNASSIGNED_COLOR : TECH_COLORS[techIdx % TECH_COLORS.length];
+                    return (
+                    <div key={tech.user_id} className={`grid flex-1 min-h-[90px] ${isUnassignedRow ? "bg-destructive/5" : ""}`} style={{ gridTemplateColumns: "160px repeat(7, 1fr)" }}>
                       {/* Tech Name */}
-                      <div className="px-3 py-3 border-b border-r border-border flex items-center h-full">
-                        <span className="text-sm font-semibold" style={{ color: TECH_COLORS[techIdx % TECH_COLORS.length] }}>
+                      <div className="px-3 py-3 border-b border-r border-border flex items-center gap-1.5 h-full">
+                        {isUnassignedRow && <AlertTriangle className="h-3.5 w-3.5 shrink-0" style={{ color: rowColor }} />}
+                        <span className="text-sm font-semibold" style={{ color: rowColor }}>
                           {tech.full_name}
                         </span>
                       </div>
@@ -1028,9 +1064,12 @@ export default function Schedule() {
                             key={dayIdx}
                             className={`px-2 py-2 border-b border-r border-border last:border-r-0 h-full relative group ${hasVisits ? "cursor-pointer" : ""}`}
                             onClick={() => {
-                              if (hasVisits) {
-                                navigate(`/route/${tech.user_id}/${format(day, "yyyy-MM-dd")}`);
-                              }
+                              if (!hasVisits) return;
+                              // The Unassigned row has no tech to route, so the
+                              // cell opens its item list in place instead of
+                              // navigating to /route/__unassigned__.
+                              if (isUnassignedRow) setExpandedCell(isExpanded ? null : cellKey);
+                              else navigate(`/route/${tech.user_id}/${format(day, "yyyy-MM-dd")}`);
                             }}
                           >
                             {/* More menu — toggles the per-stop expansion block */}
@@ -1045,8 +1084,8 @@ export default function Schedule() {
                             {hasVisits ? (
                               <div className="flex flex-col justify-between h-full gap-1">
                                 <div className="flex items-center gap-1.5">
-                                  <div className="h-3 w-3 rounded-sm shrink-0" style={{ backgroundColor: TECH_COLORS[techIdx % TECH_COLORS.length] }} />
-                                  <span className="text-sm font-bold text-foreground">{stats.completed} / {stats.total}</span>
+                                  <div className="h-3 w-3 rounded-sm shrink-0" style={{ backgroundColor: rowColor }} />
+                                  <span className="text-sm font-bold text-foreground">{isUnassignedRow ? `${stats.total} unassigned` : `${stats.completed} / ${stats.total}`}</span>
                                 </div>
 
                                 <div className="flex flex-wrap gap-1">
@@ -1076,7 +1115,7 @@ export default function Schedule() {
                                 </div>
 
                                 <div className="h-1.5 w-full bg-muted rounded-full overflow-hidden">
-                                  <div className="h-full rounded-full transition-all" style={{ width: `${progressPct}%`, backgroundColor: TECH_COLORS[techIdx % TECH_COLORS.length] }} />
+                                  <div className="h-full rounded-full transition-all" style={{ width: `${progressPct}%`, backgroundColor: rowColor }} />
                                 </div>
 
                                 {(stats.startTime || stats.endTime) && (
@@ -1140,7 +1179,8 @@ export default function Schedule() {
                         );
                       })}
                     </div>
-                  ))
+                    );
+                  })
                 )}
                 </div>
               </div>
