@@ -5,6 +5,12 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
+import {
+  type DepositInvoiceRow,
+  judgeDepositCapture,
+  overCaptureNote,
+  reconcileDepositPaid,
+} from "../_shared/deposit-reconciliation.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -786,12 +792,27 @@ Deno.serve(async (req) => {
       if (depositHeldCents === null) {
         return json({ error: "Could not load this quote's deposit status; please try again" }, 503);
       }
-      const depositPaidCents = Math.max(
-        (depInv || [])
-          .filter((i: { description: string | null }) => matchesThisQuote(i.description))
-          .reduce((s: number, i: any) => s + (i.amount_paid || 0), 0),
-        Number(quote.deposit_paid_cents || 0),
+      // Was `Math.max(sum(amount_paid), quotes.deposit_paid_cents)`. The ledger
+      // half of that max only ever goes UP — all four writers of
+      // deposit_paid_cents are `+` and nothing decrements — so after a refund it
+      // was the larger AND the wrong one, and this screen told a homeowner whose
+      // deposit had been given back that it was still paid in full. MEASURED on
+      // the volume tenant, quote #900101: deposit invoice at amount_paid 0 /
+      // status refunded, this action still answered paid_cents 10000,
+      // remaining_cents 0. reconcileDepositPaid() lets the invoices win when one
+      // of them records a refund, and keeps the max() everywhere else.
+      const depositReconciled = reconcileDepositPaid(
+        quote.deposit_paid_cents,
+        (depInv || []).filter((i: { description: string | null }) => matchesThisQuote(i.description)) as DepositInvoiceRow[],
       );
+      const depositPaidCents = depositReconciled.paidCents;
+      if (depositReconciled.refundSeen && depositReconciled.ledgerAheadCents > 0) {
+        console.error("[client-portal] STALE DEPOSIT LEDGER on get_quote: a refund is recorded against this quote's deposit invoices but quotes.deposit_paid_cents was never decremented", {
+          companyId: portalCompanyId, customerId, quoteId: quote.id,
+          ledgerPaidCents: depositReconciled.ledgerPaidCents,
+          invoicePaidCents: depositReconciled.invoicePaidCents,
+        });
+      }
       const { data: customer, error: quoteCustomerErr } = await supabase
         .from("customers")
         .select("name, business_name, email, phone, address, city, state, zip")
@@ -859,7 +880,10 @@ Deno.serve(async (req) => {
       const matchesThisQuote = depositDescriptionMatcher(quote.id, quote.quote_number);
       const { data: depInv, error: depInvErr } = await supabase
         .from("invoices")
-        .select("amount_paid, description")
+        // `status` is new and load-bearing: it is the only field on these rows
+        // that records money going BACK to the customer, and the reconciliation
+        // below needs it to tell a refund from a lost ledger credit.
+        .select("amount_paid, status, description")
         .eq("company_id", portalCompanyId)
         .eq("customer_id", customerId)
         .ilike("description", "%Deposit for Quote%");
@@ -874,9 +898,8 @@ Deno.serve(async (req) => {
         });
         return json({ error: "Could not confirm what has already been paid; please try again" }, 503);
       }
-      const paidFromInvoices = (depInv || [])
-        .filter((i: { description: string | null }) => matchesThisQuote(i.description))
-        .reduce((s: number, i: any) => s + (i.amount_paid || 0), 0);
+      const matchedDepositInvoices = (depInv || [])
+        .filter((i: { description: string | null }) => matchesThisQuote(i.description)) as DepositInvoiceRow[];
       // That filter is the whole point. This function writes
       // `Deposit for Quote <idPrefix>`; the office writes
       // `Deposit for Quote #<idPrefix>` and the Stripe-checkout webhook writes
@@ -889,10 +912,25 @@ Deno.serve(async (req) => {
       //
       // quotes.deposit_paid_cents is the ledger the rest of the app treats as
       // authoritative (QuoteDetail, JobDetail, InvoiceCreate all read it).
-      // Taking the larger of the two can only ever REDUCE what is charged,
-      // which is the safe direction for a number that becomes a card charge.
-      const paidFromQuote = Number(quote.deposit_paid_cents || 0);
-      const paid = Math.max(paidFromInvoices, paidFromQuote);
+      //
+      // This was `Math.max(paidFromInvoices, paidFromQuote)`, justified as "can
+      // only ever REDUCE what is charged". True for a LOST ledger credit, and
+      // exactly wrong for a REFUND — the one direction the ledger never moves,
+      // because all four writers of deposit_paid_cents are `+`. MEASURED on the
+      // volume tenant, quote #900101: with the deposit invoice refunded to
+      // amount_paid 0 the stale ledger still won and this endpoint answered
+      // "Deposit already paid" to a homeowner who had been refunded and now
+      // genuinely owed the deposit. reconcileDepositPaid() keeps the max()
+      // except when a matched deposit invoice records a refund.
+      const reconciled = reconcileDepositPaid(quote.deposit_paid_cents, matchedDepositInvoices);
+      const paidFromInvoices = reconciled.invoicePaidCents;
+      const paid = reconciled.paidCents;
+      if (reconciled.refundSeen && reconciled.ledgerAheadCents > 0) {
+        console.error("[client-portal] STALE DEPOSIT LEDGER: a refund is recorded against this quote's deposit invoices but quotes.deposit_paid_cents was never decremented", {
+          companyId: portalCompanyId, customerId, quoteId: quote.id,
+          ledgerPaidCents: reconciled.ledgerPaidCents, invoicePaidCents: reconciled.invoicePaidCents,
+        });
+      }
 
       // ── The third term: money already DEBITED and still clearing ──
       //
@@ -911,6 +949,22 @@ Deno.serve(async (req) => {
       }
       const remaining = Math.max(0, required - paid - held);
       if (remaining <= 0) {
+        // SETTLED money first. `remaining` is 0 whenever paid + held >= required,
+        // so this used to tell a homeowner whose deposit had fully LANDED that
+        // their payment was "still clearing" — for up to the 14 days a hold
+        // lives — whenever any hold was still on the row. The identical ordering
+        // bug is in collect-deposit's refuseIfNothingRemains and is fixed there
+        // too; both now test "is it already covered by money that arrived?"
+        // before "is something in flight?".
+        if (paid >= required) {
+          return json({
+            error: "Deposit already paid",
+            code: "deposit_already_paid",
+            required_cents: required,
+            paid_cents: paid,
+            in_flight_cents: held,
+          }, 400);
+        }
         if (held > 0) {
           // A distinct message and a distinct code, because this is not the
           // same fact as "already paid" and the homeowner must not be told
@@ -978,6 +1032,33 @@ Deno.serve(async (req) => {
       const surchargeCents = method === "card" ? Math.round(remaining * CC_SURCHARGE_PCT) : 0;
       const chargeAmount = remaining + surchargeCents;
 
+      // ── ONE INTENT PER (QUOTE, AMOUNT, METHOD) — the authorisation window ──
+      //
+      // quote_deposit_holds closes the SETTLEMENT window. It never closed this
+      // one. Every call here used to MINT A NEW PaymentIntent, and its
+      // client_secret then stays live indefinitely: the homeowner opens the
+      // deposit page twice, gets two intents for the same outstanding deposit,
+      // and confirms both. invoices_stripe_pi_uk is UNIQUE per INTENT, not per
+      // quote, so both settle into two paid invoices and two ledger credits.
+      // That repro needs no race at all.
+      //
+      // An idempotency key keyed on what the intent IS — this quote, this
+      // outstanding amount, this method — makes the second page load return the
+      // FIRST intent instead of a second one. It is the same device
+      // collect-deposit already uses on its checkout session
+      // (`quote-deposit-${quote_id}-${chargeCents}-${...}`), for the same
+      // reason.
+      //
+      // `remaining` is in the key deliberately, not `chargeAmount`: it is the
+      // figure the guards above computed and the one that changes when part of
+      // the deposit is paid elsewhere. A genuinely different outstanding balance
+      // IS a different intent and must get its own.
+      //
+      // Stripe expires idempotency keys after 24h, so this bounds the window
+      // rather than closing it for ever — which is why the CAPTURE side is
+      // re-validated as well (confirm_deposit_payment below, and
+      // stripe-webhook's payment_intent.succeeded). Belt and braces: this stops
+      // the second intent existing, and that catches it if one does.
       const intent = await stripe.paymentIntents.create({
         amount: chargeAmount,
         currency: "usd",
@@ -991,9 +1072,13 @@ Deno.serve(async (req) => {
           type: "quote_deposit",
           base_amount_cents: String(remaining),
           surcharge_cents: String(surchargeCents),
+          // What was outstanding when this intent was minted. When a capture
+          // later turns out to have over-run, this is the number that says
+          // whether the authorisation guard saw the money or not.
+          outstanding_deposit_cents_at_auth: String(remaining),
         },
         description: `Deposit for Quote #${idPrefix}`,
-      });
+      }, { idempotencyKey: `portal-deposit-pi-${quote.id}-${remaining}-${method}` });
       return json({
         client_secret: intent.client_secret,
         payment_intent_id: intent.id,
@@ -1073,6 +1158,99 @@ Deno.serve(async (req) => {
       // office's collect-deposit and CollectDeposit.tsx all decide "has this
       // quote's deposit already been paid?" by reading invoice DESCRIPTIONS.
       const depositDescription = `Deposit for Quote ${idPrefix}`;
+
+      // ── RE-VALIDATE AT CAPTURE, NOT ONLY AT AUTHORISATION ──
+      //
+      // The guard that decided this amount ran when the PaymentIntent was
+      // MINTED, and its client_secret has been live ever since. Nothing here
+      // asked, again, what the quote still owed: `base_amount_cents` was
+      // credited blind, and invoices_stripe_pi_uk is unique per INTENT, so two
+      // intents for one quote settle twice.
+      //
+      // The recheck deliberately EXCLUDES this intent's own records — a
+      // redelivery may already have written the invoice, and an ACH hold for
+      // this very intent may still be pending — because counting either would
+      // make every honest capture look like an over-capture.
+      //
+      // Every read here fails OPEN into "cannot judge", never into a number:
+      // this branch cannot refuse anything (the money has already moved at
+      // Stripe) so a failed read must not be allowed to invent an excess and
+      // stamp OVER-COLLECTED on a clean receipt. It says it could not check.
+      let captureNote: string | null = null;
+      // The RECONCILED "already paid before this capture". The ledger credit
+      // further down adds to this rather than to the raw ledger column: a ledger
+      // left stale-high by a refund that was never decremented would otherwise
+      // be added to, and the double would be permanent. null means the
+      // re-validation could not run, and the credit falls back to the old
+      // read-modify-write.
+      let captureAlreadyPaidCents: number | null = null;
+      if (quoteId) {
+        const { data: capQuote, error: capQuoteErr } = await supabase
+          .from("quotes")
+          .select("id, quote_number, amount_total, deposit_mode, deposit_type, deposit_value, deposit_paid_cents")
+          .eq("id", quoteId)
+          .eq("company_id", portalCompanyId)
+          .maybeSingle();
+        const { data: capInv, error: capInvErr } = await supabase
+          .from("invoices")
+          .select("amount_paid, status, description, stripe_payment_intent_id")
+          .eq("company_id", portalCompanyId)
+          .eq("customer_id", customerId)
+          .ilike("description", "%Deposit for Quote%");
+        const capHeldRows = await supabase
+          .rpc("quote_deposit_holds_in_flight", { p_quote_id: quoteId, p_company_id: portalCompanyId });
+        if (capQuoteErr || capInvErr || capHeldRows.error || !capQuote) {
+          console.error("[client-portal] could not re-validate this deposit capture against what was outstanding; it was recorded WITHOUT that check", {
+            companyId: portalCompanyId, customerId, quoteId, intent: intent.id, baseAmount,
+            quoteError: capQuoteErr, invoiceError: capInvErr, holdError: capHeldRows.error,
+          });
+        } else {
+          const capRequired = capQuote.deposit_mode === "deposit" && capQuote.deposit_value
+            ? (capQuote.deposit_type === "percent"
+              ? Math.round((capQuote.amount_total || 0) * Number(capQuote.deposit_value) / 100)
+              : Math.round(Number(capQuote.deposit_value) * 100))
+            : 0;
+          const capMatches = depositDescriptionMatcher(capQuote.id, capQuote.quote_number);
+          const capMine = (capInv || []).filter((i: { description: string | null }) => capMatches(i.description));
+          // This action is re-entrant — the success page calls it again on every
+          // refresh, and stripe-webhook writes the same row. On a second run the
+          // ledger already carries THIS intent's credit and, unlike its invoice,
+          // a scalar cannot have it subtracted back out. Judging that state
+          // would report the whole capture as an excess, so the judgement made
+          // on the first run stands.
+          const capAlreadyRecorded = capMine.some(
+            (i: { stripe_payment_intent_id: string | null }) => i.stripe_payment_intent_id === intent.id,
+          );
+          const capReconciled = reconcileDepositPaid(
+            capQuote.deposit_paid_cents,
+            capMine.filter((i: { stripe_payment_intent_id: string | null }) =>
+              i.stripe_payment_intent_id !== intent.id) as DepositInvoiceRow[],
+          );
+          const capHeld = (capHeldRows.data || [])
+            .filter((h: { stripe_object_id: string }) => h.stripe_object_id !== intent.id)
+            .reduce((s: number, h: { amount_cents: number | null }) => s + (Number(h.amount_cents) || 0), 0);
+          captureAlreadyPaidCents = capAlreadyRecorded ? null : capReconciled.paidCents;
+          const verdict = judgeDepositCapture({
+            requiredCents: capRequired,
+            alreadyPaidCents: capReconciled.paidCents,
+            heldCents: capHeld,
+            capturedCents: baseAmount,
+          });
+          if (!capAlreadyRecorded && verdict.overCaptured) {
+            captureNote = overCaptureNote(verdict, baseAmount);
+            // ERROR level, with every number needed to reconstruct it. This is
+            // the homeowner having been charged for money the quote no longer
+            // owed, and until now it left no trace anywhere.
+            console.error("[client-portal] DEPOSIT OVER-COLLECTED — a capture landed for more than this quote still owed", {
+              companyId: portalCompanyId, customerId, quoteId, intent: intent.id,
+              capturedCents: baseAmount, requiredCents: capRequired,
+              alreadyPaidCents: capReconciled.paidCents, heldCents: capHeld,
+              outstandingCents: verdict.outstandingCents, excessCents: verdict.excessCents,
+            });
+          }
+        }
+      }
+
       // `.select("id")` because the line item below needs the invoice id. This
       // insert returned nothing at all before, which is part of why it was easy
       // to miss that nothing downstream of it existed.
@@ -1084,6 +1262,9 @@ Deno.serve(async (req) => {
         amount_paid: baseAmount,
         currency: "usd",
         description: depositDescription,
+        // The over-capture is written onto the ROW, not only into a log line a
+        // pool company will never read. This is the office's copy of the fact.
+        notes: captureNote,
         paid_at: new Date().toISOString(),
         issued_at: new Date().toISOString(),
         stripe_customer_id: typeof intent.customer === "string" ? intent.customer : null,
@@ -1167,9 +1348,15 @@ Deno.serve(async (req) => {
             companyId: portalCompanyId, customerId, quoteId, baseAmount, error: qErr ?? "quote not found",
           });
         } else {
+          // Credited from the RECONCILED figure when the capture re-validation
+          // above was able to compute one, not from the raw column. A ledger
+          // left stale-high by a refund nothing decremented would otherwise be
+          // added to and the overstatement made permanent — collect-deposit's
+          // manual path repairs the column the same way, for the same reason.
+          const ledgerBase = captureAlreadyPaidCents ?? Number(q.deposit_paid_cents || 0);
           const { error: ledgerErr } = await supabase
             .from("quotes")
-            .update({ deposit_paid_cents: Number(q.deposit_paid_cents || 0) + baseAmount })
+            .update({ deposit_paid_cents: ledgerBase + baseAmount })
             .eq("id", quoteId)
             .eq("customer_id", customerId);
           if (ledgerErr) {

@@ -2,6 +2,7 @@ import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { requireTenant, TenantAuthError, type TenantCaller } from "../_shared/tenant.ts";
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
+import { type DepositInvoiceRow, reconcileDepositPaid } from "../_shared/deposit-reconciliation.ts";
 
 // Quote numbers are integers in this schema, but a value that becomes a
 // RegExp is escaped on principle: the day one is not an integer must not be
@@ -184,7 +185,11 @@ async function loadDepositState(
     : new RegExp(`#${escapeForRegExp(String(quote.quote_number))}(?!\\d)`);
   const { data: depInvoices, error: depInvErr } = await supabaseAdmin
     .from("invoices")
-    .select("amount_paid, description")
+    // `status` is new and it is load-bearing. It is the only field on these
+    // rows that says money went BACK to the customer, and without it the
+    // reconciliation below cannot tell a ledger that is AHEAD because a credit
+    // was lost from a ledger that is ahead because a refund was never applied.
+    .select("amount_paid, status, description")
     .eq("company_id", companyId)
     .eq("customer_id", quote.customer_id)
     .ilike("description", "%Deposit for Quote%");
@@ -199,14 +204,42 @@ async function loadDepositState(
     });
     throw new Error("Could not confirm what has already been paid on this quote; no deposit was attempted");
   }
-  const invoicePaidCents = (depInvoices || [])
+  const matchedDepositInvoices = (depInvoices || [])
     .filter((i: { description: string | null }) => {
       const d = (i.description || "").toUpperCase();
       return d.includes(idPrefix) || (quoteNumberRe !== null && quoteNumberRe.test(d));
     })
-    .reduce((sum: number, i: { amount_paid: number | null }) => sum + (Number(i.amount_paid) || 0), 0);
+    .map((i: DepositInvoiceRow) => i);
 
-  const paidCents = Math.max(ledgerPaidCents, invoicePaidCents);
+  // ── The reconciliation, and the one direction it used to get wrong ──
+  //
+  // This was `Math.max(ledgerPaidCents, invoicePaidCents)`. That is right for a
+  // LOST ledger credit and exactly wrong for a REFUND, which is the one
+  // direction the ledger never moves: all four writers of deposit_paid_cents
+  // are `+`. MEASURED on quote #900101 of the volume tenant — deposit invoice
+  // at amount_paid 0 / status refunded, ledger still 10000 — this function
+  // answered `409 deposit_already_paid` on a deposit that had been given back,
+  // and the quote was uncollectable for ever. reconcileDepositPaid() lets the
+  // invoices win when, and only when, one of them records a refund; see its
+  // header for why those are the only two ways the pair can disagree.
+  const reconciled = reconcileDepositPaid(ledgerPaidCents, matchedDepositInvoices);
+  const invoicePaidCents = reconciled.invoicePaidCents;
+  const paidCents = reconciled.paidCents;
+  // A ledger sitting above the invoices WITH a refund on record is the S2 defect
+  // caught in the act. stripe-webhook's charge.refunded now decrements the
+  // ledger, so reaching here means that decrement never ran — a refund issued
+  // from the Stripe dashboard against a charge whose invoice could not be found,
+  // or a ledger UPDATE that failed. The guard is right either way; the ledger is
+  // stale and a human should know.
+  if (reconciled.refundSeen && reconciled.ledgerAheadCents > 0) {
+    console.error("[collect-deposit] STALE DEPOSIT LEDGER: a refund is recorded on this quote's deposit invoices but quotes.deposit_paid_cents was never decremented", {
+      companyId,
+      quoteId,
+      ledgerPaidCents: reconciled.ledgerPaidCents,
+      invoicePaidCents: reconciled.invoicePaidCents,
+      ledgerAheadCents: reconciled.ledgerAheadCents,
+    });
+  }
 
   // ── The third term: DEBITED, and not yet landed ──
   //
@@ -252,6 +285,31 @@ async function loadDepositState(
 /** Refuse, loudly and specifically, when nothing remains to collect. */
 function refuseIfNothingRemains(state: DepositState): void {
   if (state.remainingCents > 0) return;
+  // ── SETTLED money is checked FIRST, and that ordering is the whole point ──
+  //
+  // This used to branch on `heldCents > 0` before asking whether the deposit was
+  // already covered by money that has LANDED. remaining is 0 whenever
+  // paid + held >= required, so a quote whose deposit is fully PAID while a
+  // hold is still on the row — an ACH hold whose settle never released it, a
+  // second attempt that is still clearing, a hold running out its 14 days —
+  // was told "still clearing, nothing further can be collected until it lands
+  // or is returned". That is a false statement about money that has already
+  // landed, made to the office and, in client-portal's copy of the same
+  // ordering, to the homeowner who paid it.
+  //
+  // "Already paid in full" is the stronger and truer fact, so it is tested
+  // first. `deposit_payment_in_flight` now means what it says: settled money
+  // does NOT cover the deposit and the difference is in flight.
+  if (state.paidCents >= state.requiredCents) {
+    throw new DepositRefusal(409, {
+      error: "This quote's deposit has already been paid in full",
+      code: "deposit_already_paid",
+      required_cents: state.requiredCents,
+      paid_cents: state.paidCents,
+      in_flight_cents: state.heldCents,
+      remaining_cents: 0,
+    });
+  }
   if (state.heldCents > 0) {
     // A DIFFERENT fact from "already paid", and it must be said differently:
     // the money has left the customer's bank but has not landed, and if the
