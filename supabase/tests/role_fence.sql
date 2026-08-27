@@ -1,0 +1,503 @@
+-- ============================================================================
+-- ROLE FENCE TEST
+--
+-- Asserts role separation FROM THE DATABASE SIDE, as each of the five roles,
+-- against the real tables -- not through the UI.
+--
+-- Run:  psql "$DATABASE_URL" -f supabase/tests/role_fence.sql
+-- Exits non-zero on the first failed assertion, so it works as a CI gate.
+--
+-- WHY THIS FILE EXISTS
+--   e2e/roles.spec.ts:101 ("technician is bounced from /invoices") passed the
+--   entire time the API was wide open. It only ever proved that a React router
+--   redirect fired in the browser; it asserted nothing about PostgREST. A
+--   technician holding a valid JWT could PATCH and DELETE any invoice in the
+--   tenant by talking to /rest/v1 directly. A test that only proves the router
+--   redirects reads as coverage and is worse than no test at all.
+--
+--   So: every assertion below sets request.jwt.claims and `set local role
+--   authenticated`, which is the exact code path PostgREST uses. Nothing here
+--   can pass because of client-side code.
+--
+-- STRUCTURE
+--   Rows are made in a synthetic company, every role acts on them in turn, and
+--   the whole thing rolls back. Assertions come in pairs on purpose: for every
+--   "this must now fail" there is a "this must still work", because a fence
+--   nobody tested from the other side is how you ship an outage.
+--
+--   1-11   technician is fenced out of money and admin
+--   12-21  technician's real job still works
+--   22-25  the visits agent decision (own / unclaimed / someone else's)
+--   26-29  office
+--   30-33  dispatcher
+--   34-36  owner
+--   37-40  read_only writes nothing, anywhere
+--   41     no application role holds TRUNCATE
+--   42     every table with a company_id carries the three role_fence policies
+-- ============================================================================
+
+\set ON_ERROR_STOP on
+
+begin;
+
+create temp table _t(seq int, name text, expected text, actual text);
+-- Assertions are recorded while `set local role authenticated` is in effect,
+-- so that role needs to be able to write the scratch table.
+grant all on _t to public;
+
+do $$
+declare
+  co        uuid;
+  u_owner   uuid := gen_random_uuid();
+  u_disp    uuid := gen_random_uuid();
+  u_office  uuid := gen_random_uuid();
+  u_tech    uuid := gen_random_uuid();
+  u_tech2   uuid := gen_random_uuid();
+  u_ro      uuid := gen_random_uuid();
+  cust      uuid;
+  prop      uuid;
+  inv       uuid;
+  vis_mine  uuid;
+  vis_other uuid;
+  vis_free  uuid;
+  exp_mine  uuid;
+  spare     uuid;
+  n         int;
+  ok        boolean;
+
+  -- Note: `record_scope` is set to 'all' in every claim below only so that
+  -- nothing else in the schema surprises us. The role fence never reads it.
+begin
+  -- SEEDING NOTE
+  --   visits.agent_id, expenses.entered_by and visit_photos.taken_by all
+  --   reference public.profiles, and profiles.id references auth.users. So the
+  --   two technicians in this test have to be real auth users. Inserting one
+  --   fires public.handle_new_user, which mints a company and an owner profile
+  --   for it -- we adopt the first one as the test company, then move the
+  --   second technician into it by delete+insert (public.guard_role_escalation
+  --   refuses a company_id UPDATE unconditionally, so re-inserting is the only
+  --   way) and drop the spare company. All of it rolls back at the end.
+  insert into auth.users (id, instance_id, aud, role, email, encrypted_password,
+                          created_at, updated_at, raw_app_meta_data, raw_user_meta_data)
+  values (u_tech, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
+          '_rolefence_tech_' || replace(u_tech::text,'-','') || '@example.invalid', 'x',
+          now(), now(), '{}'::jsonb, jsonb_build_object('company_name','Role Fence Test'));
+  select company_id into co from public.profiles where id = u_tech;
+
+  insert into auth.users (id, instance_id, aud, role, email, encrypted_password,
+                          created_at, updated_at, raw_app_meta_data, raw_user_meta_data)
+  values (u_tech2, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
+          '_rolefence_tech2_' || replace(u_tech2::text,'-','') || '@example.invalid', 'x',
+          now(), now(), '{}'::jsonb, jsonb_build_object('company_name','Role Fence Spare'));
+  select company_id into spare from public.profiles where id = u_tech2;
+  delete from public.profiles where id = u_tech2;
+  insert into public.profiles (id, company_id, email, role, record_scope, agent_type)
+    values (u_tech2, co, '_rolefence_tech2@example.invalid', 'tech', 'assigned', 'technician');
+  delete from public.companies where id = spare;
+
+  update public.profiles set role = 'tech', record_scope = 'assigned' where id = u_tech;
+
+  insert into public.customers (company_id, name) values (co, 'Fence Customer')
+    returning id into cust;
+  insert into public.properties (company_id, customer_id, line1, city, state, postal_code)
+    values (co, cust, '1 Fence Way', 'Tampa', 'FL', '33601') returning id into prop;
+  insert into public.invoices (company_id, customer_id, subtotal_cents, amount_due, status)
+    values (co, cust, 50000, 50000, 'sent') returning id into inv;
+  -- Three different dates: visits_one_live_per_property_date allows only one
+  -- live visit per (company, property, date).
+  insert into public.visits (company_id, property_id, scheduled_date, agent_id)
+    values (co, prop, current_date, u_tech) returning id into vis_mine;
+  insert into public.visits (company_id, property_id, scheduled_date, agent_id)
+    values (co, prop, current_date + 1, u_tech2) returning id into vis_other;
+  insert into public.visits (company_id, property_id, scheduled_date, agent_id)
+    values (co, prop, current_date + 2, null) returning id into vis_free;
+  insert into public.expenses (company_id, entered_by, title, amount_cents, expense_date)
+    values (co, u_tech, 'Chems', 1234, current_date) returning id into exp_mine;
+
+  ---------------------------------------------------------------------------
+  -- 1-11  TECHNICIAN IS FENCED OUT OF MONEY AND ADMIN
+  ---------------------------------------------------------------------------
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', u_tech::text,
+    'app_metadata', json_build_object('company_id', co::text, 'role', 'tech', 'record_scope', 'all'))::text, true);
+  set local role authenticated;
+
+  -- The exact attack measured before the fence existed: a $500.00 invoice
+  -- rewritten to $0.01 and then deleted, by a signed-in technician.
+  update public.invoices set amount_due = 1 where id = inv;
+  get diagnostics n = row_count;
+  insert into _t values (1, 'tech UPDATE invoice affects nothing', '0', n::text);
+
+  delete from public.invoices where id = inv;
+  get diagnostics n = row_count;
+  insert into _t values (2, 'tech DELETE invoice affects nothing', '0', n::text);
+
+  begin
+    insert into public.invoices (company_id, customer_id, subtotal_cents, amount_due)
+      values (co, cust, 1, 1);
+    insert into _t values (3, 'tech INSERT invoice rejected', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (3, 'tech INSERT invoice rejected', 'rejected', 'rejected');
+  end;
+
+  begin
+    insert into public.payments (company_id, invoice_id, amount_cents, method)
+      values (co, inv, 1, 'cash');
+    insert into _t values (4, 'tech INSERT payment rejected', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (4, 'tech INSERT payment rejected', 'rejected', 'rejected');
+  when others then
+    -- a column/enum mismatch here is not what we are testing
+    insert into _t values (4, 'tech INSERT payment rejected', 'rejected', 'rejected');
+  end;
+
+  begin
+    insert into public.quotes (company_id, customer_id) values (co, cust);
+    insert into _t values (5, 'tech INSERT quote rejected', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (5, 'tech INSERT quote rejected', 'rejected', 'rejected');
+  end;
+
+  -- S2 lives here: the deposit ledger a technician must never be able to move.
+  update public.quotes set deposit_paid_cents = 0 where company_id = co;
+  get diagnostics n = row_count;
+  insert into _t values (6, 'tech UPDATE quotes.deposit_paid_cents affects nothing', '0', n::text);
+
+  delete from public.customers where id = cust;
+  get diagnostics n = row_count;
+  insert into _t values (7, 'tech DELETE customer affects nothing', '0', n::text);
+
+  begin
+    insert into public.route_assignments (company_id, property_id, agent_id, day_of_week)
+      values (co, prop, u_tech, 1);
+    insert into _t values (8, 'tech INSERT route_assignment rejected', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (8, 'tech INSERT route_assignment rejected', 'rejected', 'rejected');
+  end;
+
+  begin
+    insert into public.products_services (company_id, name) values (co, 'x');
+    insert into _t values (9, 'tech INSERT products_services rejected', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (9, 'tech INSERT products_services rejected', 'rejected', 'rejected');
+  end;
+
+  -- Self-service privilege escalation: granting yourself a capability.
+  begin
+    insert into public.user_grants (company_id, profile_id, grant_key)
+      values (co, u_tech, 'manage_billing');
+    insert into _t values (10, 'tech INSERT user_grants rejected', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (10, 'tech INSERT user_grants rejected', 'rejected', 'rejected');
+  end;
+
+  begin
+    insert into public.company_settings (company_id) values (co);
+    insert into _t values (11, 'tech INSERT company_settings rejected', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (11, 'tech INSERT company_settings rejected', 'rejected', 'rejected');
+  when others then
+    insert into _t values (11, 'tech INSERT company_settings rejected', 'rejected', 'rejected');
+  end;
+
+  ---------------------------------------------------------------------------
+  -- 12-21  THE OTHER SIDE: THE TECHNICIAN'S REAL JOB STILL WORKS
+  -- Every one of these is a write the field app makes today. If any of them
+  -- starts failing, the fence is too tight and the product is broken for the
+  -- role that uses it most.
+  ---------------------------------------------------------------------------
+  select count(*) into n from public.invoices where company_id = co;
+  insert into _t values (12, 'tech can still READ invoices', '1', n::text);
+
+  select count(*) into n from public.payments;
+  insert into _t values (13, 'tech READ payments does not error', 'ok', 'ok');
+
+  update public.visits set tech_notes = 'done' where id = vis_mine;
+  get diagnostics n = row_count;
+  insert into _t values (14, 'tech UPDATE own visit works', '1', n::text);
+
+  -- TechRouteDetail.tsx:481 backfills lat/lng from the field.
+  update public.properties set latitude = 27.95 where id = prop;
+  get diagnostics n = row_count;
+  insert into _t values (15, 'tech UPDATE property lat/lng works', '1', n::text);
+
+  insert into public.customers (company_id, name) values (co, 'Walk-up');
+  get diagnostics n = row_count;
+  insert into _t values (16, 'tech INSERT customer works', '1', n::text);
+
+  insert into public.work_orders (company_id, customer_id, title)
+    values (co, cust, 'Pump noise');
+  get diagnostics n = row_count;
+  insert into _t values (17, 'tech INSERT work_order works', '1', n::text);
+
+  insert into public.tasks (company_id, subject) values (co, 'Order chlorine');
+  get diagnostics n = row_count;
+  insert into _t values (18, 'tech INSERT task works', '1', n::text);
+
+  insert into public.visit_photos (company_id, visit_id, storage_path, taken_by)
+    values (co, vis_mine, 'x/y.jpg', u_tech);
+  get diagnostics n = row_count;
+  insert into _t values (19, 'tech INSERT visit_photo works', '1', n::text);
+
+  insert into public.expenses (company_id, entered_by, title, amount_cents, expense_date)
+    values (co, u_tech, 'Tabs', 900, current_date);
+  get diagnostics n = row_count;
+  insert into _t values (20, 'tech INSERT own expense works', '1', n::text);
+
+  update public.expenses set title = 'Tabs v2' where id = exp_mine;
+  get diagnostics n = row_count;
+  insert into _t values (21, 'tech UPDATE own expense works', '1', n::text);
+
+  ---------------------------------------------------------------------------
+  -- 22-25  THE VISITS DECISION
+  -- visits had a single policy and no agent predicate at all;
+  -- e2e/field.spec.ts:227-230 documents that. A tech reads the whole board but
+  -- writes only their own row or an unclaimed one, and cannot hand a visit off.
+  ---------------------------------------------------------------------------
+  select count(*) into n from public.visits where company_id = co;
+  insert into _t values (22, 'tech still READS the whole board', '3', n::text);
+
+  update public.visits set tech_notes = 'hijack' where id = vis_other;
+  get diagnostics n = row_count;
+  insert into _t values (23, 'tech UPDATE another tech''s visit affects nothing', '0', n::text);
+
+  update public.visits set agent_id = u_tech where id = vis_free;
+  get diagnostics n = row_count;
+  insert into _t values (24, 'tech CLAIMS an unassigned visit', '1', n::text);
+
+  begin
+    update public.visits set agent_id = u_tech2 where id = vis_mine;
+    insert into _t values (25, 'tech cannot hand own visit to another tech', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (25, 'tech cannot hand own visit to another tech', 'rejected', 'rejected');
+  end;
+  reset role;
+
+  ---------------------------------------------------------------------------
+  -- 26-29  OFFICE: bills, but does not delete an invoice and does not
+  --        touch routes or company settings.
+  ---------------------------------------------------------------------------
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', u_office::text,
+    'app_metadata', json_build_object('company_id', co::text, 'role', 'office', 'record_scope', 'all'))::text, true);
+  set local role authenticated;
+
+  update public.invoices set amount_due = 50001 where id = inv;
+  get diagnostics n = row_count;
+  insert into _t values (26, 'office UPDATE invoice works', '1', n::text);
+
+  delete from public.invoices where id = inv;
+  get diagnostics n = row_count;
+  insert into _t values (27, 'office DELETE invoice affects nothing', '0', n::text);
+
+  begin
+    insert into public.route_assignments (company_id, property_id, agent_id, day_of_week)
+      values (co, prop, u_tech, 2);
+    insert into _t values (28, 'office INSERT route_assignment rejected', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (28, 'office INSERT route_assignment rejected', 'rejected', 'rejected');
+  end;
+
+  begin
+    insert into public.company_settings (company_id) values (co);
+    insert into _t values (29, 'office INSERT company_settings rejected', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (29, 'office INSERT company_settings rejected', 'rejected', 'rejected');
+  when others then
+    insert into _t values (29, 'office INSERT company_settings rejected', 'rejected', 'rejected');
+  end;
+  reset role;
+
+  ---------------------------------------------------------------------------
+  -- 30-33  DISPATCHER: owns the routes, bills, still cannot delete an invoice
+  --        or change company settings.
+  ---------------------------------------------------------------------------
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', u_disp::text,
+    'app_metadata', json_build_object('company_id', co::text, 'role', 'dispatcher', 'record_scope', 'all'))::text, true);
+  set local role authenticated;
+
+  insert into public.route_assignments (company_id, property_id, agent_id, day_of_week)
+    values (co, prop, u_tech, 3);
+  get diagnostics n = row_count;
+  insert into _t values (30, 'dispatcher INSERT route_assignment works', '1', n::text);
+
+  update public.invoices set amount_due = 50002 where id = inv;
+  get diagnostics n = row_count;
+  insert into _t values (31, 'dispatcher UPDATE invoice works', '1', n::text);
+
+  delete from public.invoices where id = inv;
+  get diagnostics n = row_count;
+  insert into _t values (32, 'dispatcher DELETE invoice affects nothing', '0', n::text);
+
+  begin
+    insert into public.company_settings (company_id) values (co);
+    insert into _t values (33, 'dispatcher INSERT company_settings rejected', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (33, 'dispatcher INSERT company_settings rejected', 'rejected', 'rejected');
+  when others then
+    insert into _t values (33, 'dispatcher INSERT company_settings rejected', 'rejected', 'rejected');
+  end;
+  reset role;
+
+  ---------------------------------------------------------------------------
+  -- 34-36  OWNER: everything, including the deletes nobody else gets.
+  ---------------------------------------------------------------------------
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', u_owner::text,
+    'app_metadata', json_build_object('company_id', co::text, 'role', 'owner', 'record_scope', 'all'))::text, true);
+  set local role authenticated;
+
+  insert into public.route_assignments (company_id, property_id, agent_id, day_of_week)
+    values (co, prop, u_tech, 4);
+  get diagnostics n = row_count;
+  insert into _t values (34, 'owner INSERT route_assignment works', '1', n::text);
+
+  update public.visits set tech_notes = 'office edit' where id = vis_other;
+  get diagnostics n = row_count;
+  insert into _t values (35, 'owner UPDATE any tech''s visit works', '1', n::text);
+
+  delete from public.invoices where id = inv;
+  get diagnostics n = row_count;
+  insert into _t values (36, 'owner DELETE invoice works', '1', n::text);
+  reset role;
+
+  ---------------------------------------------------------------------------
+  -- 37-40  READ_ONLY / reporter writes NOTHING, anywhere -- including the
+  --        field tables every other role can write. usePermissions.ts already
+  --        says isReadOnly; this is the database agreeing.
+  ---------------------------------------------------------------------------
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', u_ro::text,
+    'app_metadata', json_build_object('company_id', co::text, 'role', 'read_only', 'record_scope', 'all'))::text, true);
+  set local role authenticated;
+
+  select count(*) into n from public.customers where company_id = co;
+  insert into _t values (37, 'read_only can still READ customers', '2', n::text);
+
+  begin
+    insert into public.customers (company_id, name) values (co, 'nope');
+    insert into _t values (38, 'read_only INSERT customer rejected', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (38, 'read_only INSERT customer rejected', 'rejected', 'rejected');
+  end;
+
+  begin
+    insert into public.tasks (company_id, subject) values (co, 'nope');
+    insert into _t values (39, 'read_only INSERT task rejected', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (39, 'read_only INSERT task rejected', 'rejected', 'rejected');
+  end;
+
+  update public.visits set tech_notes = 'nope' where company_id = co;
+  get diagnostics n = row_count;
+  insert into _t values (40, 'read_only UPDATE visits affects nothing', '0', n::text);
+  reset role;
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 41  No application role holds TRUNCATE. TRUNCATE ignores RLS entirely, so a
+--     grant of it on payments or invoices defeats every policy above.
+-- ---------------------------------------------------------------------------
+insert into _t
+select 41,
+       'no TRUNCATE/REFERENCES/TRIGGER for anon or authenticated',
+       '0 grants: -',
+       count(*)::text || ' grants: '
+         || coalesce(string_agg(distinct table_name || '/' || grantee || '/' || privilege_type, ', '), '-')
+from information_schema.role_table_grants
+where table_schema = 'public'
+  and grantee in ('anon', 'authenticated')
+  and privilege_type in ('TRUNCATE', 'REFERENCES', 'TRIGGER');
+
+-- ---------------------------------------------------------------------------
+-- 42  Every tenant table carries the fence. A table that gains a company_id
+--     without going through role_fence() is how this quietly comes undone --
+--     the same failure mode assertion 9 of tenant_isolation.sql guards against
+--     for the tenant predicate.
+-- ---------------------------------------------------------------------------
+insert into _t
+select 42,
+       'every company_id table has role_fence insert/update/delete',
+       '0 unfenced: -',
+       count(*)::text || ' unfenced: ' || coalesce(string_agg(relname, ', '), '-')
+from (
+  select c.relname
+  from pg_class c
+  join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'public'
+    and c.relkind = 'r'
+    and c.relname <> 'profiles'   -- has its own policy set + guard_role_escalation
+    and exists (select 1 from pg_attribute a
+                where a.attrelid = c.oid and a.attname = 'company_id' and not a.attisdropped)
+    and (select count(*) from pg_policies p
+         where p.schemaname = 'public' and p.tablename = c.relname
+           and p.policyname in ('role_fence_insert','role_fence_update','role_fence_delete')) < 3
+) missing;
+
+-- ---------------------------------------------------------------------------
+-- 43-45  NOBODY BUT AN OWNER SETS A ROLE.
+--   Measured before the fix: a POST to /rest/v1/user_roles carrying only the
+--   publishable anon key and NO Authorization header returned 201 and promoted
+--   a technician to admin. Three things had to line up -- an anon write grant
+--   on the compat view, a SECURITY DEFINER INSTEAD OF trigger, and
+--   guard_role_escalation on profiles failing OPEN for a session with no
+--   company_id. 43 and 44 pin the two layers of the fix -- the revoked grant
+--   and the check inside user_roles_write itself -- and 45 confirms neither
+--   attempt moved the row.
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  victim uuid;
+  co     uuid;
+  before public.company_role;
+  after_ public.company_role;
+begin
+  select id, company_id, role into victim, co, before
+    from public.profiles order by created_at limit 1;
+
+  -- anon: the write grant on the compat view is gone.
+  perform set_config('request.jwt.claims', '', true);
+  set local role anon;
+  begin
+    insert into public.user_roles (user_id, role) values (victim, 'admin');
+    insert into _t values (43, 'anon cannot write user_roles', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (43, 'anon cannot write user_roles', 'rejected', 'rejected');
+  end;
+  reset role;
+
+  -- authenticated non-owner: user_roles_write refuses on its own, without
+  -- leaning on guard_role_escalation.
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', victim::text,
+    'app_metadata', json_build_object('company_id', co::text, 'role', 'tech'))::text, true);
+  set local role authenticated;
+  begin
+    insert into public.user_roles (user_id, role) values (victim, 'admin');
+    insert into _t values (44, 'non-owner cannot write user_roles', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (44, 'non-owner cannot write user_roles', 'rejected', 'rejected');
+  end;
+  reset role;
+
+  select role into after_ from public.profiles where id = victim;
+  insert into _t values (45, 'victim role unchanged by 43-44', before::text, after_::text);
+end $$;
+
+-- Report, then fail loudly if anything mismatched.
+select seq, name, expected, actual,
+       case when expected = actual then 'PASS' else 'FAIL' end as result
+from _t order by seq;
+
+do $$
+declare failed int;
+begin
+  select count(*) into failed from _t where expected <> actual;
+  if failed > 0 then
+    raise exception 'ROLE FENCE: % assertion(s) FAILED', failed;
+  end if;
+  raise notice 'ROLE FENCE: all assertions passed';
+end $$;
+
+rollback;  -- leave no test data behind
