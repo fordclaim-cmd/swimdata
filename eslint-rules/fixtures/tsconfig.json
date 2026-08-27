@@ -1,0 +1,24 @@
+{
+  // The project the RuleTester type-aware cases parse against. typescript-eslint
+  // needs every file it type-checks to be inside a tsconfig, and RuleTester code
+  // is a VIRTUAL file -- so it is given a real path (eslint-rules/fixtures/file.ts)
+  // that this project includes.
+  //
+  // Nothing else compiles it: tsconfig.app.json covers src, tsconfig.functions.json
+  // covers supabase/functions, and the root tsconfig has files: []. Kept loose on
+  // purpose -- these fixtures exist to make the CHECKER resolve types, not to be
+  // typechecked. node_modules resolves by walking up to the repo root, which is how
+  // `import type { SupabaseClient } from "@supabase/supabase-js"` gets the real
+  // PostgrestResponse types into a test case.
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": false,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": []
+  },
+  "include": ["file.ts"]
+}
