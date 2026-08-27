@@ -13,6 +13,21 @@ function json(data: unknown, status = 200) {
   })
 }
 
+// A read that FAILED is not a read that came back empty. This endpoint is
+// unauthenticated and runs on the service role, and everything it returns is
+// shown to a customer as a statement of fact about their pool service. Where a
+// failed query would silently subtract content from that report -- or answer
+// "invalid link" for a link that is fine -- say so and let them retry, rather
+// than publishing a quietly incomplete report they cannot tell from a complete
+// one.
+function unavailable(where: string, error: unknown) {
+  console.error(`[get-visit-report] ${where} read failed`, error)
+  return json(
+    { error: 'This report is temporarily unavailable. Please try the link again shortly.' },
+    503
+  )
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response(null, { headers: corsHeaders })
   if (req.method !== 'GET') return json({ error: 'Method not allowed' }, 405)
@@ -25,70 +40,100 @@ Deno.serve(async (req) => {
   const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
   const admin = createClient(supabaseUrl, serviceKey)
 
-  const { data: tok } = await admin
+  const { data: tok, error: tokErr } = await admin
     .from('visit_report_tokens')
     .select('visit_id, expires_at')
     .eq('token', token)
     .maybeSingle()
+  // This read IS the access gate. Discarded, a failure became `tok = null` and
+  // answered "Invalid link" -- telling a customer holding a perfectly good link
+  // that it is bad, and hiding a broken gate behind a plausible message.
+  if (tokErr) return unavailable('token', tokErr)
   if (!tok) return json({ error: 'Invalid link' }, 404)
   if (new Date(tok.expires_at) < new Date()) {
     return json({ error: 'This link has expired' }, 410)
   }
 
-  const { data: visit } = await admin
+  const { data: visit, error: visitErr } = await admin
     .from('visits')
     .select('id, property_id, agent_id, scheduled_date, completed_at, notes, status, visit_type')
     .eq('id', tok.visit_id)
     .maybeSingle()
+  // The token resolved, so the visit exists. "Visit not found" here meant the
+  // read broke, and told the customer their service call never happened.
+  if (visitErr) return unavailable('visit', visitErr)
   if (!visit) return json({ error: 'Visit not found' }, 404)
 
-  const { data: location } = await admin
+  const { data: location, error: locErr } = await admin
     .from('locations')
     .select('id, name, address, customer_id')
     .eq('id', visit.property_id)
     .maybeSingle()
+  // Which pool this report is about. A failure blanked the name and address and
+  // then skipped the customer lookup entirely, producing an unattributed report.
+  if (locErr) return unavailable('location', locErr)
 
-  const { data: customer } = location
-    ? await admin
-        .from('customers')
-        .select('name, business_name')
-        .eq('id', location.customer_id)
-        .maybeSingle()
-    : { data: null as any }
+  let customer: { name: string | null; business_name: string | null } | null = null
+  if (location) {
+    const { data: cust, error: custErr } = await admin
+      .from('customers')
+      .select('name, business_name')
+      .eq('id', location.customer_id)
+      .maybeSingle()
+    if (custErr) return unavailable('customer', custErr)
+    customer = cust
+  }
 
   let techName = ''
   if (visit.agent_id) {
-    const { data: t } = await admin
+    const { data: t, error: techErr } = await admin
       .from('profiles')
       .select('full_name')
       .eq('user_id', visit.agent_id)
       .maybeSingle()
+    // BENIGN. A profile row can legitimately be missing, so a blank technician
+    // name is already an expected outcome here and nothing downstream branches
+    // on it -- it renders as an empty line. Log the difference and continue.
+    if (techErr) {
+      console.error('[get-visit-report] technician name lookup failed', techErr)
+    }
     techName = t?.full_name || ''
   }
 
   // All photos for this visit; fall back to same-day location photos
-  let { data: photos } = await admin
+  const { data: visitPhotos, error: photosErr } = await admin
     .from('location_photos')
     .select('id, photo_url, caption, created_at')
     .eq('property_id', visit.property_id)
     .eq('visit_id', visit.id)
     .order('created_at', { ascending: false })
+  // DANGEROUS, and not merely a missing gallery: the emptiness this failure
+  // produced was the condition for the fallback below, which drops `visit_id`
+  // and sweeps up EVERY photo on the property for that calendar day. A broken
+  // visit-scoped read therefore published another visit's photos -- a different
+  // tech's separate call, or a repair job -- as the record of this one. Only
+  // widen the search for a query that genuinely returned no rows.
+  if (photosErr) return unavailable('visit photos', photosErr)
 
-  if (!photos || photos.length === 0) {
-    if (visit.scheduled_date) {
-      const dayStart = `${visit.scheduled_date}T00:00:00`
-      const dayEnd = `${visit.scheduled_date}T23:59:59`
-      const r = await admin
-        .from('location_photos')
-        .select('id, photo_url, caption, created_at')
-        .eq('property_id', visit.property_id)
-        .gte('created_at', dayStart)
-        .lte('created_at', dayEnd)
-        .order('created_at', { ascending: false })
-      photos = r.data || []
-    } else photos = []
+  let photos = visitPhotos ?? []
+  if (photos.length === 0 && visit.scheduled_date) {
+    const dayStart = `${visit.scheduled_date}T00:00:00`
+    const dayEnd = `${visit.scheduled_date}T23:59:59`
+    const { data: dayPhotos, error: dayPhotosErr } = await admin
+      .from('location_photos')
+      .select('id, photo_url, caption, created_at')
+      .eq('property_id', visit.property_id)
+      .gte('created_at', dayStart)
+      .lte('created_at', dayEnd)
+      .order('created_at', { ascending: false })
+    if (dayPhotosErr) return unavailable('same-day photos', dayPhotosErr)
+    photos = dayPhotos ?? []
   }
 
+  // A photo that fails to sign returns null and is filtered out of the gallery
+  // below, so a discarded storage error DELETED photos from the report: the
+  // customer saw three of five and had no way to know two were missing.
+  let signingFailed = false
   async function sign(stored: string, w = 1200): Promise<string | null> {
     if (!stored) return null
     if (/^https?:\/\//.test(stored)) return stored
@@ -96,14 +141,19 @@ Deno.serve(async (req) => {
     if (slash < 0) return null
     const bucket = stored.slice(0, slash)
     const path = stored.slice(slash + 1)
-    const { data } = await admin.storage
+    const { data, error } = await admin.storage
       .from(bucket)
       .createSignedUrl(path, 60 * 60, { transform: { width: w, quality: 85 } })
+    if (error) {
+      console.error('[get-visit-report] could not sign photo', { bucket, path, error })
+      signingFailed = true
+      return null
+    }
     return data?.signedUrl ?? null
   }
 
   const signedPhotos = await Promise.all(
-    (photos || []).map(async (p) => ({
+    photos.map(async (p) => ({
       id: p.id,
       url: await sign(p.photo_url, 1200),
       thumb: await sign(p.photo_url, 400),
@@ -111,12 +161,19 @@ Deno.serve(async (req) => {
       created_at: p.created_at,
     }))
   )
+  if (signingFailed) {
+    return unavailable('photo signing', 'one or more photos could not be signed')
+  }
 
   // Chemical readings, if any, for this visit
-  const { data: readings } = await admin
+  const { data: readings, error: readingsErr } = await admin
     .from('chemical_readings')
     .select('*')
     .eq('visit_id', visit.id)
+  // `readings || []` renders as "no chemistry was taken on this visit". That is
+  // a claim about the service performed, not an absence of decoration, and the
+  // customer cannot tell it apart from a visit where none was recorded.
+  if (readingsErr) return unavailable('chemical readings', readingsErr)
 
   return json({
     visit: {

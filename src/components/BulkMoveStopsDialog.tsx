@@ -46,6 +46,7 @@ export default function BulkMoveStopsDialog({
   const [techId, setTechId] = useState<string>(KEEP_TECH);
   const [saving, setSaving] = useState(false);
   const [conflicts, setConflicts] = useState<string[]>([]);
+  const [conflictCheckFailed, setConflictCheckFailed] = useState(false);
   const [checking, setChecking] = useState(false);
 
   useEffect(() => {
@@ -63,13 +64,25 @@ export default function BulkMoveStopsDialog({
       // embeds from foreign keys and a view has none, so `locations(name)` could
       // never have joined. `name` is likewise a view-only alias — the underlying
       // column is nickname, falling back to the street line.
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("visits")
         .select("id, property_id, properties(nickname, line1)")
         .eq("scheduled_date", newDate)
         .in("property_id", locIds.length ? locIds : ["00000000-0000-0000-0000-000000000000"])
         .neq("status", "cancelled");
       if (cancelled) return;
+      // This is a warning, and an unbound failure made it fail open: no rows
+      // came back, so the dialog reported "no conflicts" and the move went
+      // through, double-booking the pool. "Couldn't check" has to look
+      // different from "checked, nothing found".
+      if (error) {
+        console.error("Duplicate-visit check failed", error);
+        setConflicts([]);
+        setConflictCheckFailed(true);
+        setChecking(false);
+        return;
+      }
+      setConflictCheckFailed(false);
       const movingIds = new Set(stops.map((s) => s.id));
       const dupes = (data || [])
         .filter((v: any) => !movingIds.has(v.id))
@@ -180,6 +193,16 @@ export default function BulkMoveStopsDialog({
               <AlertDescription className="text-xs">
                 {conflicts.slice(0, 3).join(", ")} already {conflicts.length === 1 ? "has" : "have"} a visit on{" "}
                 {format(parseDateOnly(newDate), "EEE, MMM d")}. Those moves will be rejected.
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {!checking && conflictCheckFailed && (
+            <Alert variant="destructive">
+              <AlertTriangle className="h-4 w-4" />
+              <AlertDescription className="text-xs">
+                Couldn't check for existing visits on {format(parseDateOnly(newDate), "EEE, MMM d")}. Move anyway
+                and any double-booked stop will be rejected on save.
               </AlertDescription>
             </Alert>
           )}

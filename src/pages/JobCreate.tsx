@@ -18,6 +18,8 @@ import LineItemPickerSheet from "@/components/LineItemPickerSheet";
 import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import CustomerCombobox from "@/components/CustomerCombobox";
+import { reportDbError } from "@/lib/db-errors";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { Button } from "@/components/ui/button";
@@ -57,21 +59,24 @@ const jobTypeLabels: Record<string, string> = {
   triweekly_maintenance: "Tri-Weekly Maintenance",
 };
 
-async function fetchFormData() {
-  // Ranged, not one shot: PostgREST answers with at most 1000 rows, so a plain
-  // select silently cut both pickers off partway through the alphabet and a job
-  // could not be booked for anyone after that. Secondary .order("id") keeps the
-  // page boundaries stable when two rows share a name.
-  const [customers, locations, agents] = await Promise.all([
-    paginateAll<any>((from, to) =>
-      supabase.from("customers").select("id, name, email, phone, address, city, state, zip").order("name").order("id").range(from, to)
-    ),
-    paginateAll<any>((from, to) =>
-      supabase.from("locations").select("id, name, address, city, state, zip, customer_id").eq("active", true).order("name").order("id").range(from, to)
-    ),
-    fetchRouteTechs(),
-  ]);
-  return { customers, locations, agents };
+// Ranged, not one shot: PostgREST answers with at most 1000 rows, so a plain
+// select silently cut both pickers off partway through the alphabet and a job
+// could not be booked for anyone after that. Secondary .order("id") keeps the
+// page boundaries stable when two rows share a name.
+const fetchJobCustomers = () =>
+  paginateAll<any>((from, to) =>
+    supabase.from("customers").select("id, name, email, phone, address, city, state, zip").order("name").order("id").range(from, to)
+  );
+
+const fetchJobLocations = () =>
+  paginateAll<any>((from, to) =>
+    supabase.from("locations").select("id, name, address, city, state, zip, customer_id").eq("active", true).order("name").order("id").range(from, to)
+  );
+
+/** Joins labels into "clients and properties" / "clients, properties and the team list". */
+function listSentence(parts: string[]): string {
+  if (parts.length <= 1) return parts[0] ?? "";
+  return `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
 }
 
 export default function JobCreate() {
@@ -134,26 +139,81 @@ export default function JobCreate() {
   const [deleting, setDeleting] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
-  const { data: formData } = useQuery({
-    queryKey: ["jobs-form-data"],
-    queryFn: fetchFormData,
+  // Three independent reads under three keys of their own.
+  //
+  // This screen used to make one Promise.all under the single key
+  // "jobs-form-data" -- a key src/pages/Jobs.tsx ALSO uses, for a queryFn that
+  // returns only { agents }. Whichever screen mounted first won the cache
+  // entry, so opening /jobs and clicking "New Job" within the five-minute
+  // staleTime handed JobCreate the jobs-list shape: formData.customers was
+  // undefined, the client picker rendered "No customers found" on a tenant
+  // with 232 active clients, and -- measured in the browser and in edge_logs
+  // -- the screen issued no /rest/v1/customers request at all, so there was
+  // nothing to find in the logs either. Saving then posted customer_id: ""
+  // into a uuid column.
+  //
+  // Two things keep that from coming back: keys that name this screen and its
+  // payload, and three separate queries, so a failure in the assignee list
+  // cannot empty the client picker. Never key a query on data it does not
+  // fully describe.
+  const customersQuery = useQuery({
+    queryKey: ["job-create", "customers"],
+    queryFn: fetchJobCustomers,
+    enabled: !!user,
+    staleTime: 1000 * 60 * 5,
+  });
+  const locationsQuery = useQuery({
+    queryKey: ["job-create", "locations", "active"],
+    queryFn: fetchJobLocations,
+    enabled: !!user,
+    staleTime: 1000 * 60 * 5,
+  });
+  const agentsQuery = useQuery({
+    queryKey: ["job-create", "assignable-staff"],
+    queryFn: () => fetchRouteTechs(),
     enabled: !!user,
     staleTime: 1000 * 60 * 5,
   });
 
-  const customers = formData?.customers || [];
-  const locations = formData?.locations || [];
-  const agents = formData?.agents || [];
+  const customers = customersQuery.data || [];
+  const locations = locationsQuery.data || [];
+  const agents = agentsQuery.data || [];
+
+  // The user gets a sentence; whoever has to debug this gets the raw error.
+  useEffect(() => {
+    if (customersQuery.error) console.error("Couldn't load clients for the job form", customersQuery.error);
+    if (locationsQuery.error) console.error("Couldn't load properties for the job form", locationsQuery.error);
+    if (agentsQuery.error) console.error("Couldn't load assignable staff for the job form", agentsQuery.error);
+  }, [customersQuery.error, locationsQuery.error, agentsQuery.error]);
+
+  const failedReads: { label: string; refetch: () => void; error: unknown }[] = [];
+  if (customersQuery.isError) failedReads.push({ label: "your clients", refetch: () => { void customersQuery.refetch(); }, error: customersQuery.error });
+  if (locationsQuery.isError) failedReads.push({ label: "properties", refetch: () => { void locationsQuery.refetch(); }, error: locationsQuery.error });
+  if (agentsQuery.isError) failedReads.push({ label: "the team list", refetch: () => { void agentsQuery.refetch(); }, error: agentsQuery.error });
+
+  // Visible, retryable, and specific about which read broke. Without this a
+  // thrown fetch was indistinguishable from a tenant that has no clients.
+  const readErrorBanner = failedReads.length > 0 ? (
+    <div className="mb-4 rounded-lg border border-destructive/30 bg-destructive/5">
+      <QueryErrorState
+        variant="inline"
+        title={`Couldn't load ${listSentence(failedReads.map((f) => f.label))}`}
+        error={failedReads[0].error}
+        onRetry={() => failedReads.forEach((f) => f.refetch())}
+      />
+    </div>
+  ) : null;
 
   // Prefill from source work order (Convert-to-Job flow)
   const { data: sourceRequest } = useQuery({
     queryKey: ["source-request-for-job", requestId],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: workOrdersError } = await supabase
         .from("work_orders")
         .select("id, title, description, customer_id, property_id")
         .eq("id", requestId)
         .single();
+      if (workOrdersError) throw workOrdersError;
       return data;
     },
     enabled: !!requestId,
@@ -277,7 +337,13 @@ export default function JobCreate() {
     const { error } = await supabase.from("jobs").update({ deleted_at: new Date().toISOString() }).eq("id", editId);
     setDeleting(false);
     if (error) {
-      toast({ title: "Error deleting job", description: error.message, variant: "destructive" });
+      toast({
+        title: "Couldn't delete this job",
+        description: reportDbError("job delete", error, {
+          fallback: "The job wasn't deleted. Please try again.",
+        }),
+        variant: "destructive",
+      });
     } else {
       toast({ title: "Job deleted" });
       await queryClient.invalidateQueries({ queryKey: ["jobs"] });
@@ -288,6 +354,20 @@ export default function JobCreate() {
   const handleSave = async () => {
     if (!title.trim()) {
       toast({ title: "Title is required", variant: "destructive" });
+      return;
+    }
+
+    // jobs.customer_id is a uuid, and customerId is "" until someone picks a
+    // client. Sending the empty string produced `invalid input syntax for type
+    // uuid: ""` on screen — a database sentence in a place a person reads. The
+    // guard belongs here rather than at the insert: by the time Postgres
+    // objects, the only honest thing left to say is "something went wrong".
+    if (!customerId) {
+      toast({
+        title: "Choose a client for this job",
+        description: "Pick the client this job is for, then save again.",
+        variant: "destructive",
+      });
       return;
     }
 
@@ -333,7 +413,13 @@ export default function JobCreate() {
     setSaving(false);
 
     if (error) {
-      toast({ title: isEditMode ? "Error updating job" : "Error creating job", description: error.message, variant: "destructive" });
+      toast({
+        title: isEditMode ? "Couldn't update this job" : "Couldn't create this job",
+        description: reportDbError(isEditMode ? "job update" : "job create", error, {
+          fallback: "The job wasn't saved. Please try again.",
+        }),
+        variant: "destructive",
+      });
       return;
     }
 
@@ -366,6 +452,7 @@ export default function JobCreate() {
         </div>
 
         <div className="w-full px-4 md:px-8 pt-4 lg:pt-8">
+          {readErrorBanner}
           {/* Main card */}
           <div className="bg-card border border-border rounded-lg p-6 mb-6">
             {/* Title: "Job for [Customer]" */}
@@ -692,6 +779,7 @@ export default function JobCreate() {
       </div>
 
       <div className="w-full px-4 md:px-8 pt-4 lg:pt-8">
+        {readErrorBanner}
         {/* Header */}
         <div className="border-t-4 border-primary rounded-t-lg" />
         <div className="bg-card border border-t-0 border-border rounded-b-lg p-6 mb-6">
@@ -710,6 +798,9 @@ export default function JobCreate() {
               value={customerId}
               onValueChange={(v) => { setCustomerId(v); setLocationId(""); }}
               placeholder="Select a client"
+              loading={customersQuery.isLoading}
+              error={customersQuery.error}
+              onRetry={() => customersQuery.refetch()}
             />
             {filteredLocations.length > 0 && (
               <Select value={locationId} onValueChange={setLocationId}>

@@ -133,7 +133,7 @@ Deno.serve(async (req) => {
     return json({ error: 'Not authorized for this visit' }, 403)
   }
 
-  const { data: location } = await admin
+  const { data: location, error: locErr } = await admin
     .from('locations')
     .select(
       'id, name, address, customer_id, send_visit_reports'
@@ -141,14 +141,37 @@ Deno.serve(async (req) => {
     .eq('id', visit.property_id)
     .eq('company_id', companyId)
     .maybeSingle()
+  // The visit resolved inside this tenant, so its location exists. A discarded
+  // failure reported it as "Location not found", which sends the office looking
+  // for a data problem that isn't there. Nothing is emailed either way.
+  if (locErr) {
+    console.error('[send-visit-report] location lookup failed', {
+      companyId, visitId: visit.id, error: locErr,
+    })
+    return json({ error: 'Could not load the pool for this visit; nothing was emailed' }, 500)
+  }
   if (!location) return json({ error: 'Location not found' }, 404)
 
-  const { data: customer } = await admin
+  const { data: customer, error: customerErr } = await admin
     .from('customers')
     .select('id, name, business_name, email')
     .eq('id', location.customer_id)
     .eq('company_id', companyId)
     .maybeSingle()
+  // DANGEROUS. This row decides WHO the report goes to. A discarded error
+  // emptied `customer?.email`, and the fallback chain below then hands the
+  // decision to `overrideEmail` -- an address supplied in the request body --
+  // so a transient read failure meant the address on file was never consulted
+  // and a company-branded report, with photos of the customer's property and a
+  // magic link to the full record, was mailed wherever the caller pointed it.
+  // The same failure also nulls `customer_id` on the audit row, so the send
+  // could not even be traced back afterwards.
+  if (customerErr) {
+    console.error('[send-visit-report] customer lookup failed', {
+      companyId, visitId: visit.id, customerId: location.customer_id, error: customerErr,
+    })
+    return json({ error: "Could not verify the customer's email; nothing was emailed" }, 500)
+  }
 
   const recipientEmail =
     overrideEmail?.trim() || customer?.email?.trim() || null
@@ -169,12 +192,33 @@ Deno.serve(async (req) => {
 
 
   // Settings
-  const { data: settings } = await admin
+  const { data: settings, error: settingsErr } = await admin
     .from('customer_report_settings')
     .select('*')
     .eq('company_id', companyId)
     .limit(1)
     .maybeSingle()
+  // DANGEROUS, and the widest-blast-radius read in this function. Discarded,
+  // one failure did all of the following at once, silently:
+  //   * the `enabled === false` gate below is skipped entirely, so a company
+  //     that switched customer reports OFF has one mailed to their customer
+  //     anyway -- a permission gate failing OPEN;
+  //   * `include_photos ?? true` and `include_notes ?? true` default back ON,
+  //     attaching photos and internal visit notes a tenant deliberately
+  //     suppressed;
+  //   * `email_subject` falls back to a generic subject line and `intro_text`
+  //     and `sign_off` fall back to '', so the customer receives the tenant's
+  //     branded report with an EMPTY BODY.
+  // Every one of those is unrecallable once sent. Refuse.
+  if (settingsErr) {
+    console.error('[send-visit-report] report settings lookup failed; refusing to send with defaults', {
+      companyId, visitId: visit.id, error: settingsErr,
+    })
+    return json(
+      { error: 'Could not load your customer-report settings; nothing was emailed' },
+      500
+    )
+  }
   if (settings && settings.enabled === false) {
     return json({ error: 'Customer reports are disabled in settings' }, 400)
   }
@@ -182,29 +226,47 @@ Deno.serve(async (req) => {
   // Technician name
   let techName = ''
   if (visit.agent_id) {
-    const { data: tech } = await admin
+    const { data: tech, error: techErr } = await admin
       .from('profiles')
       .select('full_name')
       .eq('user_id', visit.agent_id)
       .eq('company_id', companyId)
       .maybeSingle()
+    // BENIGN. A missing profile row is already an expected outcome, and the
+    // only consequence is that {{technician_name}} renders as the generic
+    // 'our technician' -- true whoever serviced the pool, and it asserts
+    // nothing about the visit. Log the difference and send.
+    if (techErr) {
+      console.error('[send-visit-report] technician name lookup failed; report will say "our technician"', {
+        companyId, visitId: visit.id, error: techErr,
+      })
+    }
     techName = tech?.full_name || ''
   }
 
   // Photos for this visit (fall back: photos for the location on that date)
-  const { data: visitPhotos } = await admin
+  const { data: visitPhotos, error: visitPhotosErr } = await admin
     .from('location_photos')
     .select('id, photo_url, created_at')
     .eq('property_id', visit.property_id)
     .eq('visit_id', visit.id)
     .eq('company_id', companyId)
     .order('created_at', { ascending: false })
+  // No photos is a legitimate outcome, so a swallowed error reads as "the tech
+  // took none" and the customer gets a service report with the evidence
+  // missing. The report is still worth sending; the log is what tells anyone
+  // the difference between an empty visit and a broken query.
+  if (visitPhotosErr) {
+    console.error('[send-visit-report] visit photo lookup failed; report will go out without photos', {
+      companyId, visitId: visit.id, error: visitPhotosErr,
+    })
+  }
 
   let photos = visitPhotos || []
   if (photos.length === 0 && visit.scheduled_date) {
     const dayStart = `${visit.scheduled_date}T00:00:00`
     const dayEnd = `${visit.scheduled_date}T23:59:59`
-    const { data: dayPhotos } = await admin
+    const { data: dayPhotos, error: dayPhotosErr } = await admin
       .from('location_photos')
       .select('id, photo_url, created_at')
       .eq('property_id', visit.property_id)
@@ -212,6 +274,11 @@ Deno.serve(async (req) => {
       .gte('created_at', dayStart)
       .lte('created_at', dayEnd)
       .order('created_at', { ascending: false })
+    if (dayPhotosErr) {
+      console.error('[send-visit-report] same-day photo fallback failed; report will go out without photos', {
+        companyId, visitId: visit.id, error: dayPhotosErr,
+      })
+    }
     photos = dayPhotos || []
   }
 
@@ -248,7 +315,19 @@ Deno.serve(async (req) => {
     const { error: tokErr } = await admin
       .from('visit_report_tokens')
       .insert({ token, visit_id: visit.id, company_id: companyId })
-    if (tokErr) console.error('token insert error', tokErr)
+    // This row is what the "view full report" link resolves against:
+    // get-visit-report looks the token up in visit_report_tokens and answers
+    // "Invalid link" when it is absent. Bound but only logged, a failed insert
+    // still emailed the customer that link, and the send reported success --
+    // the customer is told their report is ready and lands on "Invalid link".
+    // (The customer_report_sends comment further down claims THAT row is what
+    // the link resolves against. It is not; this one is.)
+    if (tokErr) {
+      console.error('[send-visit-report] report token insert failed; not emailing a dead link', {
+        companyId, visitId: visit.id, error: tokErr,
+      })
+      return json({ error: 'Could not issue the report link; nothing was emailed' }, 500)
+    }
   }
 
   const origin = req.headers.get('origin') || ''
@@ -305,13 +384,27 @@ Deno.serve(async (req) => {
     : `${visitDayName ? `${visitDayName}'s` : 'that'} visit`
 
   // Recommendations for this pool
-  const { data: upgrades } = await admin
+  const { data: upgrades, error: upgradesErr } = await admin
     .from('recommended_upgrades')
     .select('title, description')
     .eq('property_id', location.id)
     .eq('company_id', companyId)
     .order('created_at', { ascending: false })
     .limit(5)
+  // DANGEROUS. An empty list here does not render as blank -- it renders as
+  // the sentence "No recommendations at this time.", which is an affirmative
+  // claim manufactured out of a failed query. This is where a tech's note that
+  // the pump is failing or the barrier is unsafe reaches the homeowner, so a
+  // discarded error told the customer in writing that their pool needs nothing.
+  if (upgradesErr) {
+    console.error('[send-visit-report] recommendations lookup failed; refusing to claim there are none', {
+      companyId, visitId: visit.id, error: upgradesErr,
+    })
+    return json(
+      { error: 'Could not load this pool\u2019s recommendations; nothing was emailed' },
+      500
+    )
+  }
   const recommendationsStr =
     (upgrades || [])
       .map((u) =>
@@ -320,7 +413,7 @@ Deno.serve(async (req) => {
       .join('\n') || 'No recommendations at this time.'
 
   // Next scheduled visit for this pool
-  const { data: nextVisit } = await admin
+  const { data: nextVisit, error: nextVisitErr } = await admin
     .from('visits')
     .select('scheduled_date')
     .eq('property_id', visit.property_id)
@@ -330,6 +423,20 @@ Deno.serve(async (req) => {
     .order('scheduled_date', { ascending: true })
     .limit(1)
     .maybeSingle()
+  // Same shape as the recommendations above: no row does not render as blank,
+  // it renders as "To be scheduled". A discarded failure therefore told a
+  // customer on a live route that no further service is booked -- they call the
+  // office, or they stop leaving the gate unlocked. A genuine absence still
+  // arrives here as data: null with no error, so that case is unchanged.
+  if (nextVisitErr) {
+    console.error('[send-visit-report] next-visit lookup failed; refusing to claim none is booked', {
+      companyId, visitId: visit.id, error: nextVisitErr,
+    })
+    return json(
+      { error: 'Could not load the next scheduled visit; nothing was emailed' },
+      500
+    )
+  }
   const nextVisitStr = nextVisit?.scheduled_date
     ? fmtDate(nextVisit.scheduled_date)
     : 'To be scheduled'
@@ -403,7 +510,7 @@ Deno.serve(async (req) => {
   }
 
   // Insert audit record (queued)
-  const { data: sendRow } = await admin
+  const { data: sendRow, error: sendRowErr } = await admin
     .from('customer_report_sends')
     .insert({
       visit_id: visit.id,
@@ -417,6 +524,20 @@ Deno.serve(async (req) => {
     })
     .select('id')
     .maybeSingle()
+
+  // This row is not just an audit trail: it is where `token` is stored, and
+  // that token is what the "view full report" link in the email resolves
+  // against. Sending after a failed insert mails the customer a link that can
+  // never work, and the discarded error meant nobody found out — the send
+  // reported success and only the customer saw the dead page.
+  if (sendRowErr || !sendRow?.id) {
+    console.error('[send-visit-report] could not record the send; not emailing a report whose link would be dead', {
+      companyId,
+      visitId: visit.id,
+      error: sendRowErr ?? 'insert returned no row',
+    })
+    return json({ error: 'Could not record the report send; nothing was emailed' }, 500)
+  }
 
   // Invoke send-transactional-email
   try {

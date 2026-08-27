@@ -88,11 +88,16 @@ async function resolveCompanyId(
   const fromMeta = metadata?.company_id;
   if (fromMeta) return fromMeta;
   if (!customerId) return null;
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("companies")
     .select("id")
     .eq("stripe_platform_customer_id", customerId)
     .maybeSingle();
+  // Returning null on a failed read makes the caller log "could not be matched
+  // to a company" and drop a subscription state change — a cancellation or a
+  // reactivation the tenant paid for. Throwing instead reaches the handler's
+  // catch, which clears the dedup row so Stripe's redelivery can actually run.
+  if (error) throw new Error(`company lookup for stripe customer ${customerId} failed: ${error.message}`);
   return (data?.id as string) ?? null;
 }
 
@@ -229,11 +234,15 @@ Deno.serve(async (req) => {
         // the fallback for any account created outside this flow.
         let companyId = (acct.metadata?.company_id as string) || null;
         if (!companyId) {
-          const { data } = await supabase
+          const { data, error } = await supabase
             .from("companies")
             .select("id")
             .eq("stripe_connect_account_id", acct.id)
             .maybeSingle();
+          // Same reasoning as resolveCompanyId: a failed lookup that reads as
+          // "matched no company" leaves connect_charges_enabled stale, and the
+          // tenant sees onboarding stuck at pending with nothing in the log.
+          if (error) throw new Error(`company lookup for connect account ${acct.id} failed: ${error.message}`);
           companyId = (data?.id as string) ?? null;
         }
 

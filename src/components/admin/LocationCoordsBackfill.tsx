@@ -28,11 +28,12 @@ export default function LocationCoordsBackfill() {
   useEffect(() => { stopRef.current = stopRequested; }, [stopRequested]);
 
   async function refreshRemaining() {
-    const { count } = await supabase
+    const { count, error: locationsError } = await supabase
       .from("locations")
       .select("id", { count: "exact", head: true })
       .or("lat.is.null,lng.is.null")
       .eq("active", true);
+    if (locationsError) console.error("Couldn't read locations", locationsError);
     setRemaining(count ?? 0);
   }
   useEffect(() => { refreshRemaining(); }, []);

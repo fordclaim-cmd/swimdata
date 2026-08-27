@@ -25,6 +25,7 @@ import TrialBanner from "@/components/TrialBanner";
 import PlanGate from "@/components/PlanGate";
 import { AppUpdatePrompt } from "@/components/AppUpdatePrompt";
 import { prefetchRoute } from "@/lib/route-prefetch";
+import { usePlatformAdmin } from "@/hooks/usePlatformAdmin";
 
 // Public marketing pages (lazy — keep the authed bundle lean).
 const Landing = lazy(() => import("@/marketing/Landing"));
@@ -72,6 +73,7 @@ const JobCreate = lazy(() => import("./pages/JobCreate"));
 const Tasks = lazy(() => import("./pages/Tasks"));
 const TaskCreate = lazy(() => import("./pages/TaskCreate"));
 const Settings = lazy(() => import("./pages/Settings"));
+const PlatformConsole = lazy(() => import("./pages/PlatformConsole"));
 const CustomerDetail = lazy(() => import("./pages/CustomerDetail"));
 const Reports = lazy(() => import("./pages/Reports"));
 const CustomerReports = lazy(() => import("./pages/CustomerReports"));
@@ -319,6 +321,31 @@ function VerifiedAdminManagerRoute({ children }: { children: React.ReactNode }) 
   return <>{children}</>;
 }
 
+/**
+ * Platform console — gated on the `platform_admins` ALLOW-LIST, never on a
+ * company role.
+ *
+ * An owner of any tenant is still an owner; that is not the same as being the
+ * operator of OnePolerApp. So this wrapper does not consult isAdmin/isManager
+ * at all: it asks the edge function, which reads a table no browser can see.
+ *
+ * The route refuses on its own rather than relying on the nav item being
+ * hidden. This codebase already learned that once this week — a technician was
+ * "bounced" from /invoices by a router redirect while the API stayed wide open.
+ * Here the redirect is the third of three refusals, behind the edge function's
+ * allow-list check and the database function's own check; it exists so a
+ * pasted URL lands somewhere sensible, not to be the control.
+ */
+function PlatformAdminRoute({ children }: { children: React.ReactNode }) {
+  const { user, loading } = useAuth();
+  const { isPlatformAdmin, isPending } = usePlatformAdmin();
+  if (loading) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Loading...</p></div>;
+  if (!user) return <Navigate to="/auth" replace />;
+  if (isPending) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Verifying access…</p></div>;
+  if (!isPlatformAdmin) return <Navigate to="/home" replace />;
+  return <>{children}</>;
+}
+
 // Photos: admins/managers anywhere; other roles on desktop/web only
 // (blocked inside the native mobile app), and scoped to their own uploads.
 function PhotosRoute({ children }: { children: React.ReactNode }) {
@@ -455,6 +482,7 @@ function AppRoutes() {
         <Route path="/tasks" element={<ProtectedRoute><AppLayout><Tasks /></AppLayout></ProtectedRoute>} />
         <Route path="/tasks/new" element={<AdminManagerRoute><AppLayout><TaskCreate /></AppLayout></AdminManagerRoute>} />
         <Route path="/settings" element={<ProtectedRoute><AppLayout><Settings /></AppLayout></ProtectedRoute>} />
+        <Route path="/platform" element={<PlatformAdminRoute><AppLayout><PlatformConsole /></AppLayout></PlatformAdminRoute>} />
         <Route path="/notifications" element={<ProtectedRoute><AppLayout><Notifications /></AppLayout></ProtectedRoute>} />
         <Route path="/reports" element={<AdminOnlyRoute><AppLayout><Reports /></AppLayout></AdminOnlyRoute>} />
         <Route path="/reports/comms" element={<AdminOnlyRoute><AppLayout><CommsReports /></AppLayout></AdminOnlyRoute>} />

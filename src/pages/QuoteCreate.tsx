@@ -144,10 +144,11 @@ export default function QuoteCreate() {
   const { data: companySettings } = useQuery({
     queryKey: ["company-settings-for-quote"],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: companySettingsError } = await supabase
         .from("company_settings")
         .select("company_name, email, allow_deposits, default_deposit_type, default_deposit_value")
         .maybeSingle();
+      if (companySettingsError) throw companySettingsError;
       return data;
     },
     enabled: canAccess,
@@ -175,11 +176,12 @@ export default function QuoteCreate() {
   const { data: sourceRequest } = useQuery({
     queryKey: ["source-request-for-quote", requestId],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: workOrdersError } = await supabase
         .from("work_orders")
         .select("id, title, description, customer_id, property_id")
         .eq("id", requestId)
         .single();
+      if (workOrdersError) throw workOrdersError;
       return data;
     },
     enabled: !!requestId,
@@ -760,7 +762,8 @@ export default function QuoteCreate() {
                     if (!id) return;
                     setActing(true);
                     try {
-                      const { data: quote } = await supabase.from("quotes").select("subject, notes, customer_id, property_id, amount_total").eq("id", id).single();
+                      const { data: quote, error: quoteError } = await supabase.from("quotes").select("subject, notes, customer_id, property_id, amount_total").eq("id", id).single();
+                      if (quoteError) console.error("Couldn't read quotes", quoteError);
                       const { data: job, error: jobErr } = await supabase.from("jobs").insert({
                         title: (quote as any)?.subject || "Job from Quote",
                         description: `Converted from quote. ${(quote as any)?.notes || ""}`,

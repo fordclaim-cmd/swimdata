@@ -115,56 +115,149 @@ Deno.serve(async (req) => {
   }
 
   const supabase = createClient(supabaseUrl, supabaseServiceKey)
-  const metadata = {
-    provider: 'resend',
-    event_type: event.type,
-    email_id: event.data?.email_id ?? null,
-    bounce: event.data?.bounce ?? null,
+
+  // WHERE THE PROVIDER DETAIL GOES.
+  //
+  // This used to pass `metadata: {…}` to BOTH writes. Neither table has a
+  // `metadata` column, so PostgREST answered 400 PGRST204 ("Could not find the
+  // 'metadata' column of 'suppressed_emails' in the schema cache") on the
+  // upsert — and the upsert is the one whose failure returns 500, so every
+  // bounce and every complaint Resend has ever delivered here was rejected and
+  // retried forever. Nothing was suppressed and nothing was logged.
+  //
+  // `suppressed_emails` is (email, reason, created_at, company_id) and nothing
+  // more; `email_send_log` has a free-text `error_message`. So the provider
+  // trail is folded into `error_message` on the append-only log row written
+  // alongside every suppression — same information, same request, one column
+  // that exists — rather than dropped. (The alternative is a migration adding
+  // `metadata jsonb` to both tables; see the note in the handover.)
+  const detail = [
+    'provider=resend',
+    `event=${event.type ?? 'unknown'}`,
+    `email_id=${event.data?.email_id ?? 'none'}`,
+    event.data?.bounce?.type ? `bounce_type=${event.data.bounce.type}` : null,
+    event.data?.bounce?.subType ? `bounce_subtype=${event.data.bounce.subType}` : null,
+  ]
+    .filter(Boolean)
+    .join(' ')
+
+  /**
+   * WHICH TENANT.
+   *
+   * `suppressed_emails.company_id` is NOT NULL and defaults to
+   * auth_company_id(). This is a webhook: there is no user JWT, so that default
+   * is NULL and a trigger raises 22004 "company_id is required: no tenant
+   * session present and none supplied". A Resend event carries no tenant
+   * either, so it has to be recovered from our own send history:
+   *
+   *   1. the send-log row for this exact Resend message id — authoritative;
+   *   2. failing that, every tenant that has ever mailed this address. A hard
+   *      bounce is a property of the mailbox, not of the sender, so suppressing
+   *      it for each of them is correct rather than over-broad.
+   *
+   * Returns null (not an empty list) when the lookup itself failed, so the
+   * caller can tell "nobody mailed them" apart from "we could not find out" —
+   * an empty read treated as the former is how a suppression goes missing.
+   */
+  async function tenantsFor(email: string): Promise<string[] | null> {
+    const emailId = event.data?.email_id
+    if (emailId) {
+      const { data, error } = await supabase
+        .from('email_send_log')
+        .select('company_id')
+        .eq('message_id', emailId)
+        .not('company_id', 'is', null)
+      if (error) {
+        console.error('send-log lookup by message_id failed', { error })
+        return null
+      }
+      const ids = [...new Set((data ?? []).map((r) => r.company_id as string))]
+      if (ids.length) return ids
+    }
+
+    const { data, error } = await supabase
+      .from('email_send_log')
+      .select('company_id')
+      .eq('recipient_email', email)
+      .not('company_id', 'is', null)
+    if (error) {
+      console.error('send-log lookup by recipient failed', { error })
+      return null
+    }
+    return [...new Set((data ?? []).map((r) => r.company_id as string))]
   }
+
+  let suppressed = 0
+  const unattributed: string[] = []
 
   for (const raw of recipients) {
     const email = raw.toLowerCase()
 
-    // Idempotent: Resend retries, and a repeat must not error.
-    const { error: suppressError } = await supabase
-      .from('suppressed_emails')
-      .upsert({ email, reason, metadata }, { onConflict: 'email' })
-
-    if (suppressError) {
-      console.error('Failed to upsert suppressed email', {
-        error: suppressError,
+    const companyIds = await tenantsFor(email)
+    if (companyIds === null) {
+      // The lookup failed, not the write. 500 so Resend retries.
+      return jsonResponse({ error: 'Failed to resolve tenant for suppression' }, 500)
+    }
+    if (!companyIds.length) {
+      // We have no record of mailing this address, so there is no tenant to
+      // suppress it for. Retrying cannot change that — report it loudly in
+      // both the log and the response instead of pretending it succeeded.
+      console.error('Suppression could not be attributed to any tenant', {
         email_redacted: redact(email),
+        reason,
+        event_type: event.type,
       })
-      // 500 so Resend retries — losing a suppression means mailing a
-      // complainant again, which costs sending reputation.
-      return jsonResponse({ error: 'Failed to write suppression' }, 500)
+      unattributed.push(redact(email))
+      continue
     }
 
-    // Append-only history; never mutate an existing send-log row.
-    const { error: insertError } = await supabase.from('email_send_log').insert({
-      message_id: event.data?.email_id ?? null,
-      template_name: 'system',
-      recipient_email: email,
-      status: reason === 'bounce' ? 'bounced' : 'complained',
-      error_message:
-        reason === 'bounce'
-          ? `Permanent bounce — ${event.data?.bounce?.message ?? 'address rejected'}`
-          : 'Spam complaint — recipient marked email as spam',
-      metadata,
-    })
+    for (const company_id of companyIds) {
+      // Idempotent: Resend retries, and a repeat must not error. The unique
+      // index is (company_id, email) -- `onConflict: 'email'` alone matched no
+      // constraint and would have failed 42P10 even with the column fixed.
+      const { error: suppressError } = await supabase
+        .from('suppressed_emails')
+        .upsert({ company_id, email, reason }, { onConflict: 'company_id,email' })
 
-    if (insertError) {
-      // Non-fatal: the suppression itself is recorded, which is what protects
-      // deliverability. Losing the audit line is not worth a retry storm.
-      console.warn('Failed to insert email_send_log', { error: insertError })
+      if (suppressError) {
+        console.error('Failed to upsert suppressed email', {
+          error: suppressError,
+          email_redacted: redact(email),
+          company_id,
+        })
+        // 500 so Resend retries — losing a suppression means mailing a
+        // complainant again, which costs sending reputation.
+        return jsonResponse({ error: 'Failed to write suppression' }, 500)
+      }
+      suppressed++
+
+      // Append-only history; never mutate an existing send-log row.
+      const { error: insertError } = await supabase.from('email_send_log').insert({
+        company_id,
+        message_id: event.data?.email_id ?? null,
+        template_name: 'system',
+        recipient_email: email,
+        status: reason === 'bounce' ? 'bounced' : 'complained',
+        error_message:
+          (reason === 'bounce'
+            ? `Permanent bounce — ${event.data?.bounce?.message ?? 'address rejected'}`
+            : 'Spam complaint — recipient marked email as spam') + ` [${detail}]`,
+      })
+
+      if (insertError) {
+        // Non-fatal: the suppression itself is recorded, which is what protects
+        // deliverability. Losing the audit line is not worth a retry storm.
+        console.warn('Failed to insert email_send_log', { error: insertError, company_id })
+      }
+
+      console.log('Suppression processed', {
+        email_redacted: redact(email),
+        reason,
+        event_type: event.type,
+        company_id,
+      })
     }
-
-    console.log('Suppression processed', {
-      email_redacted: redact(email),
-      reason,
-      event_type: event.type,
-    })
   }
 
-  return jsonResponse({ success: true, suppressed: recipients.length })
+  return jsonResponse({ success: true, suppressed, unattributed })
 })

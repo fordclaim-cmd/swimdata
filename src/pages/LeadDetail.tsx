@@ -285,14 +285,25 @@ export default function LeadDetail({ leadId, embedded = false }: { leadId?: stri
     if (createProperty && (lead as any).address) {
       // Don't create a duplicate property if one already exists at this address
       const addr = String((lead as any).address).trim();
-      const { data: existing } = await supabase
+      // The insert below is gated entirely on this list being empty, so a
+      // discarded error read as "no properties yet" and created a duplicate at
+      // the same address every time the convert button was pressed.
+      const { data: existing, error: existingError } = await supabase
         .from("locations")
         .select("id, address")
         .eq("customer_id", id!);
-      const dupe = (existing || []).find((l: any) =>
-        (l.address || "").trim().toLowerCase() === addr.toLowerCase()
-      );
-      if (dupe || (existing && existing.length > 0)) {
+      const dupe = existingError
+        ? undefined
+        : (existing || []).find((l: any) => (l.address || "").trim().toLowerCase() === addr.toLowerCase());
+      if (existingError) {
+        // The lead is already converted at this point, so carry on rather than
+        // abandoning the flow — just don't insert a property we can't prove is
+        // missing. `poolCreated` stays false, which routes the user to the
+        // client page with the add-pool dialog primed.
+        toast.error("Couldn't check for an existing property", {
+          description: `${existingError.message}. Add the pool from the client page.`,
+        });
+      } else if (dupe || (existing && existing.length > 0)) {
         poolCreated = true;
       } else {
       const { error: locErr } = await supabase
@@ -316,10 +327,11 @@ export default function LeadDetail({ leadId, embedded = false }: { leadId?: stri
     // If no pool was created during conversion, check if one already exists.
     // If not, drop the user into the customer page with the add-pool dialog primed.
     if (!poolCreated) {
-      const { count } = await supabase
+      const { count, error: locationsError } = await supabase
         .from("locations")
         .select("id", { count: "exact", head: true })
         .eq("customer_id", id!);
+      if (locationsError) console.error("Couldn't read locations", locationsError);
       if (!count || count === 0) {
         navigate(`/customer/${id}?addPool=1`);
         return;

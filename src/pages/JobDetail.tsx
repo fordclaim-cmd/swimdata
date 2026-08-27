@@ -95,7 +95,8 @@ export default function JobDetail() {
   const { data: docSettings } = useQuery({
     queryKey: ["document-settings-for-job"],
     queryFn: async () => {
-      const { data } = await supabase.from("document_settings").select("job_contract_disclaimer, job_show_signature_line").maybeSingle();
+      const { data, error: documentSettingsError } = await supabase.from("document_settings").select("job_contract_disclaimer, job_show_signature_line").maybeSingle();
+      if (documentSettingsError) throw documentSettingsError;
       return data;
     },
     staleTime: 1000 * 60 * 5,
@@ -104,11 +105,12 @@ export default function JobDetail() {
   const { data: visits = [] } = useQuery({
     queryKey: ["job-visits", id],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: visitsError } = await supabase
         .from("visits")
         .select("id, scheduled_date, status, agent_id, started_at, completed_at")
         .eq("job_id", id!)
         .order("scheduled_date", { ascending: false });
+      if (visitsError) throw visitsError;
       return data || [];
     },
     enabled: !!id,
@@ -118,11 +120,12 @@ export default function JobDetail() {
   const { data: linkedQuote } = useQuery({
     queryKey: ["job-linked-quote", job?.quote_id],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: quotesError } = await supabase
         .from("quotes")
         .select("id, amount_total, deposit_mode, deposit_type, deposit_value, discount_amount, tax_rate, deposit_paid_cents")
         .eq("id", job!.quote_id!)
         .single();
+      if (quotesError) throw quotesError;
       return data;
     },
     enabled: !!job?.quote_id,
@@ -132,11 +135,12 @@ export default function JobDetail() {
   const { data: quoteLineItems = [] } = useQuery({
     queryKey: ["job-quote-line-items", job?.quote_id],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: quoteLineItemsError } = await supabase
         .from("quote_line_items")
         .select("id, description, quantity, unit_amount, amount, sort_order")
         .eq("quote_id", job!.quote_id!)
         .order("sort_order");
+      if (quoteLineItemsError) throw quoteLineItemsError;
       return data || [];
     },
     enabled: !!job?.quote_id,
@@ -147,11 +151,12 @@ export default function JobDetail() {
   const { data: invoices = [] } = useQuery({
     queryKey: ["job-invoices", id],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: invoicesError } = await supabase
         .from("invoices")
         .select("id, invoice_number, status, amount_due, amount_paid, due_date, description")
         .eq("job_id", id!)
         .order("created_at", { ascending: false });
+      if (invoicesError) throw invoicesError;
       return data || [];
     },
     enabled: !!id,
@@ -161,11 +166,12 @@ export default function JobDetail() {
   const { data: expenses = [] } = useQuery({
     queryKey: ["job-expenses", id],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: expensesError } = await supabase
         .from("expenses")
         .select("id, title, amount, category, expense_date, status")
         .eq("job_id", id!)
         .order("expense_date", { ascending: false });
+      if (expensesError) throw expensesError;
       return data || [];
     },
     enabled: !!id,
@@ -189,13 +195,18 @@ export default function JobDetail() {
   });
 
   // Fetch team members for this job
-  const { data: teamMembers = [] } = useQuery({
+  const { data: teamMembers = [], isError: teamMembersFailed } = useQuery({
     queryKey: ["job-team-members", id],
     queryFn: async () => {
-      const { data } = await supabase
+      // toggleTeamMember decides DELETE vs INSERT from this list. Swallowing the
+      // error resolved the query with an empty array, so react-query treated it
+      // as a successful "nobody is assigned" and every toggle became an insert —
+      // including for people already on the job. Throw so it reads as a failure.
+      const { data, error } = await supabase
         .from("job_team_members")
         .select("agent_id")
         .eq("job_id", id!);
+      if (error) throw error;
       return (data || []).map(r => r.agent_id);
     },
     enabled: !!id,
@@ -205,6 +216,13 @@ export default function JobDetail() {
 
   const toggleTeamMember = async (agentId: string) => {
     if (!id) return;
+    // The default `[]` above is also what a failed load looks like, and the
+    // branch below is DELETE-or-INSERT off exactly that value. Don't write
+    // against a team list we don't actually have.
+    if (teamMembersFailed) {
+      toast({ title: "Team list unavailable", description: "Reload the job before changing its team.", variant: "destructive" });
+      return;
+    }
     const isAssigned = teamMembers.includes(agentId);
     // Check errors — the UI used to invalidate regardless, showing a team
     // state that never actually saved.

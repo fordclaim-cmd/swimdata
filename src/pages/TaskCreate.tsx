@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
+import type { Database } from "@/integrations/supabase/types";
 import { paginateAll } from "@/lib/paginate";
 import { useAuth } from "@/hooks/useAuth";
 import { tenantPath } from "@/lib/storage-paths";
@@ -36,7 +37,20 @@ export default function TaskCreate() {
   const [locationId, setLocationId] = useState("");
   const [assignedTo, setAssignedTo] = useState("");
   const [dueDate, setDueDate] = useState<Date | undefined>();
-  const [priority, setPriority] = useState("normal");
+  // tasks.priority is the `job_priority` enum, not free text. Inferring `string`
+  // from useState("normal") is what let an arbitrary value reach the insert;
+  // the four SelectItems below are exactly the enum's members.
+  const [priority, setPriority] =
+    useState<Database["public"]["Enums"]["job_priority"]>("normal");
+  // Radix hands onValueChange a plain `string`. Narrow with a real runtime
+  // check rather than a cast: if a SelectItem value and the enum ever drift
+  // apart, this keeps the last valid value instead of sending a 22P02.
+  const PRIORITIES = ["low", "normal", "high", "urgent"] as const;
+  const handlePriorityChange = (value: string) => {
+    if ((PRIORITIES as readonly string[]).includes(value)) {
+      setPriority(value as (typeof PRIORITIES)[number]);
+    }
+  };
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
 
   // Client selection
@@ -58,7 +72,8 @@ export default function TaskCreate() {
     queryKey: ["locations-list", customerId],
     queryFn: async () => {
       if (!customerId) return [];
-      const { data } = await supabase.from("locations").select("id, name, address, customer_id").eq("customer_id", customerId).eq("active", true).order("name");
+      const { data, error: locationsError } = await supabase.from("locations").select("id, name, address, customer_id").eq("customer_id", customerId).eq("active", true).order("name");
+      if (locationsError) throw locationsError;
       return data || [];
     },
     enabled: !!customerId,
@@ -70,10 +85,11 @@ export default function TaskCreate() {
       // Technicians, managers and admins (admins are dual-rolled techs here)
       const { fetchRouteTechs } = await import("@/lib/route-techs");
       const techs = await fetchRouteTechs(true);
-      const { data: mgrs } = await supabase
+      const { data: mgrs, error: mgrsError } = await supabase
         .from("profiles")
         .select("user_id, full_name, agent_type")
         .eq("agent_type", "manager");
+      if (mgrsError) throw mgrsError;
       const map = new Map<string, any>();
       for (const p of [...techs, ...((mgrs as any[]) || [])]) map.set(p.user_id, p);
       return Array.from(map.values()).sort((a, b) =>
@@ -328,7 +344,7 @@ export default function TaskCreate() {
         {/* Priority */}
         <div className="py-4 border-b border-border">
           <Label className="text-xs text-muted-foreground mb-1.5 block">Priority</Label>
-          <Select value={priority} onValueChange={setPriority}>
+          <Select value={priority} onValueChange={handlePriorityChange}>
             <SelectTrigger className="h-10 text-sm">
               <SelectValue />
             </SelectTrigger>

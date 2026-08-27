@@ -68,7 +68,16 @@ serve(async (req) => {
     const { data: { user }, error: userErr } = await supabase.auth.getUser();
     if (userErr || !user) return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
-    const { data: roles } = await supabase.from("user_roles").select("role").eq("user_id", user.id);
+    // This read IS the permission gate. A discarded error would make `roles`
+    // null, `allowed` false, and hand a legitimate admin a 403 that says
+    // "you may not do this" when the truth is "I could not find out". The
+    // direction is safe; the answer is a lie, and a lie that sends an admin
+    // hunting through role assignments instead of the database. Separate them.
+    const { data: roles, error: rolesErr } = await supabase.from("user_roles").select("role").eq("user_id", user.id);
+    if (rolesErr) {
+      console.error("comms-report: role lookup failed", { userId: user.id, error: rolesErr });
+      return new Response(JSON.stringify({ error: "Could not verify permissions" }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
     const allowed = (roles || []).some((r: any) => r.role === "admin" || r.role === "manager");
     if (!allowed) return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
 

@@ -72,9 +72,12 @@ export default function AcceptInvite() {
         }
       });
 
-      let { data: { session } } = await supabase.auth.getSession();
+      const { data: sessionData, error: sessionError } = await supabase.auth.getSession();
+      if (sessionError) console.error("Couldn't read the current session while accepting an invite", sessionError);
+      let session = sessionData.session;
       if (!session && inviteTokens.current) {
-        const { data } = await supabase.auth.setSession(inviteTokens.current);
+        const { data, error: sessionError } = await supabase.auth.setSession(inviteTokens.current);
+        if (sessionError) console.error("Couldn't read session", sessionError);
         session = data.session;
       }
       if (!isMounted) return;
@@ -118,7 +121,11 @@ export default function AcceptInvite() {
     try {
       // The invite session can be dropped (link reopened, another tab, cleared
       // storage). Re-establish it from the link tokens before updating.
-      const { data: { session: current } } = await supabase.auth.getSession();
+      // A failed read here reads as "no session" and drops into the re-establish
+      // branch, which then reports an expired invite for what was a transient
+      // failure. Surface the real reason.
+      const { data: { session: current }, error: currentError } = await supabase.auth.getSession();
+      if (currentError) throw currentError;
       if (!current) {
         if (inviteTokens.current) {
           const { error: setErr } = await supabase.auth.setSession(inviteTokens.current);

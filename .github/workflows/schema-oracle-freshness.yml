@@ -1,0 +1,63 @@
+# The other half of GUARD 1.
+#
+# The PR check validates queries against src/integrations/supabase/types.ts,
+# because that file is committed and needs no credentials. The cost of that
+# choice is that types.ts can drift from the live database -- it was measured
+# stale for two tables on 2026-08-25 and produced four phantom failures. A stale
+# oracle weakens the guard in both directions: it invents failures, and it stops
+# seeing real ones.
+#
+# So staleness is a failure of its own rather than a silent degradation. It lives
+# in a separate workflow because it needs a secret, and a job that needs a secret
+# cannot run on a pull request from a fork.
+#
+# Required repository secrets:
+#   SUPABASE_ACCESS_TOKEN  -- a personal access token with access to the project
+#   SUPABASE_PROJECT_ID    -- the project ref
+
+name: Schema Oracle Freshness
+
+on:
+  schedule:
+    # Daily, early UTC. Drift is introduced by a migration, not by a commit, so
+    # this cannot be attached to a push and still catch anything.
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  freshness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Assert types.ts still matches the live schema
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_ID: ${{ secrets.SUPABASE_PROJECT_ID }}
+        run: npm run schema:oracle:check
+
+      # GUARD 3, riding along because this is the one workflow that already holds
+      # the credentials it needs. REPORTING ONLY, and deliberately so: it reads
+      # what production actually rejected in the last 24h, and on 2026-08-26 that
+      # was 1,995 schema-drift errors -- ALL of which were already fixed in the
+      # repo and still live in production because the deployed bundle is behind
+      # main. Failing a build on that would be failing it for a deploy lag, not a
+      # code defect. `if: always()` so a stale oracle above does not hide it.
+      #
+      # Read the output. `npm run schema:audit` answers "is the code wrong?";
+      # this answers "what is breaking right now, and how often?" -- and the gap
+      # between the two answers is how far production has drifted from main.
+      - name: Production error triage (reporting only)
+        if: always()
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_ID: ${{ secrets.SUPABASE_PROJECT_ID }}
+        run: npm run logs:errors

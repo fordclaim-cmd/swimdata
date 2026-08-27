@@ -270,40 +270,33 @@ export function PhotoLightbox({
     let cancelled = false;
 
     (async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("photo_comments")
         .select("id, photo_id, user_id, body, created_at")
         .eq("photo_id", photo.id)
         .order("created_at", { ascending: true });
       if (cancelled) return;
+      if (error) {
+        // Without this the thread rendered EMPTY on a failed read, which is
+        // exactly what a photo with no comments looks like. Say so instead:
+        // "no comments" and "we could not load the comments" are different
+        // facts and the reader cannot tell them apart from a blank panel.
+        toast({ title: "Comments unavailable", description: error.message, variant: "destructive" });
+        return;
+      }
       const rows = (data as PhotoComment[]) || [];
       setComments(rows);
       await loadCommenterNames(rows.map((c) => c.user_id));
     })();
 
-    const channel = supabase
-      .channel(`photo-comments-${photo.id}`)
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "photo_comments", filter: `photo_id=eq.${photo.id}` },
-        async (payload) => {
-          if (payload.eventType === "INSERT") {
-            const row = payload.new as PhotoComment;
-            setComments((prev) => prev.some((c) => c.id === row.id) ? prev : [...prev, row]);
-            await loadCommenterNames([row.user_id]);
-          } else if (payload.eventType === "DELETE") {
-            setComments((prev) => prev.filter((c) => c.id !== (payload.old as PhotoComment).id));
-          } else if (payload.eventType === "UPDATE") {
-            const row = payload.new as PhotoComment;
-            setComments((prev) => prev.map((c) => c.id === row.id ? row : c));
-          }
-        }
-      )
-      .subscribe();
-
+    // Posting and deleting update `comments` directly. This used to lean on a
+    // postgres_changes subscription to render even your own comment, but
+    // photo_comments was never added to the supabase_realtime publication, so
+    // that event never arrived and a posted comment simply vanished until the
+    // lightbox was reopened. Publishing the table for a thread only two people
+    // ever read is not worth the WAL it would put through the poller.
     return () => {
       cancelled = true;
-      supabase.removeChannel(channel);
     };
   }, [photo?.id, readOnly]);
 
@@ -340,10 +333,18 @@ export function PhotoLightbox({
   async function loadCommenterNames(userIds: string[]) {
     const missing = userIds.filter((id) => id && !commenters.has(id));
     if (missing.length === 0) return;
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("profiles")
       .select("user_id, full_name")
       .in("user_id", missing);
+    // A failed lookup leaves every author reading "Unknown", which is also what
+    // a genuinely missing profile row looks like. Nothing is deleted or
+    // subtracted here, so the comments still render -- but the failure gets a
+    // name in the console instead of being indistinguishable from real data.
+    if (error) {
+      console.error("PhotoLightbox: commenter name lookup failed", error);
+      return;
+    }
     setCommenters((prev) => {
       const next = new Map(prev);
       for (const p of data || []) next.set(p.user_id, p.full_name || "Unknown");
@@ -384,20 +385,32 @@ export function PhotoLightbox({
     setPosting(true);
     const body = commentDraft.trim();
     setCommentDraft("");
-    const { error } = await supabase
+    // Take the row back from the insert so the thread can show it immediately —
+    // id and created_at are server-assigned and the list is ordered by them.
+    const { data, error } = await supabase
       .from("photo_comments")
-      .insert({ photo_id: photo.id, user_id: user.id, body });
+      .insert({ photo_id: photo.id, user_id: user.id, body })
+      .select("id, photo_id, user_id, body, created_at")
+      .single();
     setPosting(false);
-    if (error) {
+    if (error || !data) {
       toast({ title: "Error", description: "Failed to post comment", variant: "destructive" });
       setCommentDraft(body);
+      return;
     }
+    const row = data as PhotoComment;
+    setComments((prev) => (prev.some((c) => c.id === row.id) ? prev : [...prev, row]));
+    await loadCommenterNames([row.user_id]);
   }
 
   async function deleteComment(id: string) {
     if (readOnly) return;
     const { error } = await supabase.from("photo_comments").delete().eq("id", id);
-    if (error) toast({ title: "Error", description: error.message, variant: "destructive" });
+    if (error) {
+      toast({ title: "Error", description: error.message, variant: "destructive" });
+      return;
+    }
+    setComments((prev) => prev.filter((c) => c.id !== id));
   }
 
   async function deletePhoto() {

@@ -6,6 +6,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { format, formatDistanceToNow } from "date-fns";
 import MobileHeader from "@/components/MobileHeader";
 import { Switch } from "@/components/ui/switch";
+import { useToast } from "@/hooks/use-toast";
 import { parseDateOnly } from "@/lib/date-only";
 import {
   Bell,
@@ -86,22 +87,31 @@ function getActionLabel(action: string, entityType: string, metadata?: any): str
 }
 
 async function fetchActivityFeed(observerId: string) {
+  // Two of the three reads below are turned into EXCLUSION sets, and an
+  // exclusion set built from a discarded error does not shrink the feed, it
+  // widens it: an empty `roles` means no user is recognised as an admin, and an
+  // empty `prefs` means nobody's "stop tracking me" is honoured. Both fail in
+  // the direction of surfacing colleagues' activity that should have been
+  // filtered out, so this whole function refuses rather than approximating.
   // Get tracking prefs
-  const { data: prefs } = await supabase
+  const { data: prefs, error: prefsError } = await supabase
     .from("notification_tracking_prefs")
     .select("tracked_user_id, enabled")
     .eq("observer_id", observerId);
+  if (prefsError) throw prefsError;
 
   // Get all profiles (non-admin users are the ones we track)
-  const { data: profiles } = await supabase
+  const { data: profiles, error: profilesError } = await supabase
     .from("profiles")
     .select("user_id, full_name, avatar_url, agent_type")
     .order("full_name");
+  if (profilesError) throw profilesError;
 
   // Get user roles to identify non-admin users
-  const { data: roles } = await supabase
+  const { data: roles, error: rolesError } = await supabase
     .from("user_roles")
     .select("user_id, role");
+  if (rolesError) throw rolesError;
 
   const adminIds = new Set(
     (roles || []).filter(r => r.role === "admin").map(r => r.user_id)
@@ -121,12 +131,13 @@ async function fetchActivityFeed(observerId: string) {
   // Fetch activity for enabled users (last 7 days, max 100)
   let activities: any[] = [];
   if (enabledUserIds.length > 0) {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("activity_log")
       .select("*")
       .in("user_id", enabledUserIds)
       .order("created_at", { ascending: false })
       .limit(100);
+    if (error) throw error;
     activities = data || [];
   }
 
@@ -140,6 +151,7 @@ async function fetchActivityFeed(observerId: string) {
 export default function Notifications() {
   const { user, isAdmin, role } = useAuth();
   const navigate = useNavigate();
+  const { toast } = useToast();
   const queryClient = useQueryClient();
   const [showSettings, setShowSettings] = useState(false);
   const [tab, setTab] = useState<"activity" | "tasks">("activity");
@@ -161,13 +173,14 @@ export default function Notifications() {
   const { data: openTasks = [], isLoading: tasksLoading } = useQuery({
     queryKey: ["notifications-open-tasks", user?.id],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("tasks")
         .select("id, subject, instructions, priority, status, due_date, assigned_to, customer_id, property_id, created_at")
         .neq("status", "done")
         .order("due_date", { ascending: true, nullsFirst: false })
         .order("created_at", { ascending: false })
         .limit(100);
+      if (error) throw error;
       return data || [];
     },
     enabled: !!user && (isAdmin || role === "manager"),
@@ -190,25 +203,31 @@ export default function Notifications() {
 
   const togglePref = useMutation({
     mutationFn: async ({ trackedUserId, enabled }: { trackedUserId: string; enabled: boolean }) => {
-      const { data: existing } = await supabase
+      // Read-then-branch: a discarded error here reads as "no pref row yet" and
+      // inserts a second one, and the write results were unchecked too, so the
+      // toggle reported success either way.
+      const { data: existing, error: lookupError } = await supabase
         .from("notification_tracking_prefs")
         .select("id")
         .eq("observer_id", user!.id)
         .eq("tracked_user_id", trackedUserId)
         .maybeSingle();
+      if (lookupError) throw lookupError;
 
-      if (existing) {
-        await supabase
-          .from("notification_tracking_prefs")
-          .update({ enabled, updated_at: new Date().toISOString() })
-          .eq("id", existing.id);
-      } else {
-        await supabase
-          .from("notification_tracking_prefs")
-          .insert({ observer_id: user!.id, tracked_user_id: trackedUserId, enabled });
-      }
+      const { error: writeError } = existing
+        ? await supabase
+            .from("notification_tracking_prefs")
+            .update({ enabled, updated_at: new Date().toISOString() })
+            .eq("id", existing.id)
+        : await supabase
+            .from("notification_tracking_prefs")
+            .insert({ observer_id: user!.id, tracked_user_id: trackedUserId, enabled });
+      if (writeError) throw writeError;
     },
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["notifications-feed"] }),
+    onError: (err: unknown) => {
+      toast({ title: "Couldn't save that setting", description: err instanceof Error ? err.message : "Please try again.", variant: "destructive" });
+    },
   });
 
   // Build profile lookup

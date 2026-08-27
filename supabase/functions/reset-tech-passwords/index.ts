@@ -78,20 +78,43 @@ Deno.serve(async (req) => {
       const { data: techs, error: techErr } = await techQuery;
       if (techErr) return json({ error: techErr.message }, 500);
 
-      const ids = (techs ?? []).map((t) => t.user_id);
-      let rolesQuery = adminClient
-        .from("user_roles")
-        .select("user_id, role")
-        .in("user_id", ids);
-      if (companyId) rolesQuery = rolesQuery.eq("company_id", companyId);
-      const { data: roles } = await rolesQuery;
+      const ids = (techs ?? []).map((t) => t.user_id as string);
+
+      // SECURITY: `elevated` below is an EXCLUSION set, so this read failing
+      // open is the worst possible direction -- a null `roles` made the set
+      // empty, which reads as "nobody is privileged" rather than "the check
+      // failed", and every admin/manager/hr/office/reporter account that also
+      // carries agent_type=technician then had a known password written onto
+      // it. The error is bound and refuses.
+      //
+      // Read in chunks for the same reason: the id list rides in the URL, so a
+      // single `.in()` breaks well before the tenant is large. Measured against
+      // this project (GET /rest/v1/user_roles?user_id=in.(...)): 300 ids = 200
+      // OK, 400 ids = connection failure, 700 ids = HTTP 400, 2000 ids = 414.
+      // Both of those surface as { data: null, error }, which is exactly the
+      // fail-open above. 100 ids per chunk, not the repo's usual 200, because
+      // user_roles fans out -- one row per role per user, and the compat view
+      // emits up to five roles, so 200 ids could reach the 1000-row PostgREST
+      // cap and truncate silently in the same direction.
+      const ROLE_ID_CHUNK = 100;
+      const roles: { user_id: string; role: string }[] = [];
+      for (let i = 0; i < ids.length; i += ROLE_ID_CHUNK) {
+        let rolesQuery = adminClient
+          .from("user_roles")
+          .select("user_id, role")
+          .in("user_id", ids.slice(i, i + ROLE_ID_CHUNK));
+        if (companyId) rolesQuery = rolesQuery.eq("company_id", companyId);
+        const { data: chunk, error: rolesErr } = await rolesQuery;
+        if (rolesErr) return json({ error: rolesErr.message }, 500);
+        roles.push(...((chunk ?? []) as { user_id: string; role: string }[]));
+      }
 
       // Roles excluded from a bulk reset, matched against user_roles.role.
       // 'partner' came off this list with the partner product area -- that
       // compat view only ever emits admin|manager|office|agent|reporter, so it
       // could never match anyway.
       const elevated = new Set(
-        (roles ?? [])
+        roles
           .filter((r) => ["admin", "manager", "hr", "office", "reporter"].includes(r.role))
           .map((r) => r.user_id),
       );

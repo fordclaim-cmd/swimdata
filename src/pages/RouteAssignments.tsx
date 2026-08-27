@@ -66,7 +66,10 @@ export default function RouteAssignments() {
   const addPanelRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    supabase.functions.invoke("maps-api").then(({ data }) => {
+    supabase.functions.invoke("maps-api").then(({ data, error }) => {
+      // No key means the map silently doesn't render; without this the reason
+      // never reached anyone.
+      if (error) { console.error("Couldn't fetch the Maps API key", error); return; }
       if (data?.key) setMapKey(data.key);
     });
   }, []);

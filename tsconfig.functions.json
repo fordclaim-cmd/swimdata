@@ -1,0 +1,52 @@
+{
+  // Typechecks supabase/functions/** -- which `tsc -b` did NOT cover at all
+  // before 2026-08-26. See scripts/typecheck/deno-shims.d.ts for the proof and
+  // for exactly what this does and does not catch.
+  //
+  // NOT a project reference of tsconfig.json, and deliberately so: the edge
+  // functions are Deno modules with URL imports, a different lib set and no
+  // JSX, so folding them into the app build would mean loosening the app build.
+  // `npm run typecheck` runs `tsc -b` AND this, as two separate invocations.
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "moduleDetection": "force",
+    "allowImportingTsExtensions": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "allowJs": false,
+    // The transactional email templates are .tsx rendered server-side with
+    // @react-email, so JSX has to be on or every one of them is a parse error.
+    "jsx": "react-jsx",
+    "jsxImportSource": "react",
+    // No ambient @types are auto-included: an edge function runs in Deno, not in
+    // a browser or in Node, and pulling in whatever happens to be installed
+    // would type globals that do not exist at runtime.
+    //
+    // NOTE: `/// <reference types="npm:@types/react@18.3.1" />` in 12 of those
+    // templates CANNOT be resolved here. TypeScript resolves a type-reference
+    // directive through typeRoots directories, not through `paths` (measured:
+    // adding a paths entry for it changed nothing, 12 TS2688 before and after),
+    // and `npm:@types` is not a legal directory name on Windows so a typeRoot
+    // cannot be built for it either. scripts/typecheck-functions.mjs suppresses
+    // exactly that one directive and nothing else. See its header.
+    "types": [],
+    "typeRoots": ["./node_modules/@types"],
+
+    // Matched to tsconfig.app.json ON PURPOSE. Turning strictness UP here while
+    // src/ runs loose would make this job red on day one for reasons unrelated
+    // to the defects it exists to catch, and a job that is red for unrelated
+    // reasons is a job nobody reads. Raising strictness is a separate, measured
+    // decision -- see the strictNullChecks note in scripts/typecheck/README.md.
+    "strict": false,
+    "strictNullChecks": false,
+    "noImplicitAny": false,
+    "noUnusedLocals": false,
+    "noUnusedParameters": false
+  },
+  "include": ["supabase/functions/**/*.ts", "supabase/functions/**/*.tsx", "scripts/typecheck/deno-shims.d.ts"]
+}

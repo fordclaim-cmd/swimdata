@@ -29,12 +29,13 @@ export default function PhotoDerivativesBackfill() {
   useEffect(() => { stopRef.current = stopRequested; }, [stopRequested]);
 
   async function refreshRemaining() {
-    const { count } = await supabase
+    const { count, error: locationPhotosError } = await supabase
       .from("location_photos")
       .select("id", { count: "exact", head: true })
       .eq("derivatives_ready", false)
       .eq("media_type", "photo")
       .is("deleted_at", null);
+    if (locationPhotosError) console.error("Couldn't read location_photos", locationPhotosError);
     setRemaining(count ?? 0);
   }
 

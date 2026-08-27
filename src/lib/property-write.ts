@@ -1,5 +1,6 @@
 import { supabase } from "@/integrations/supabase/client";
 import type { Database } from "@/integrations/supabase/types";
+import type { PostgrestError } from "@supabase/supabase-js";
 
 /**
  * Writing a property the normalized way.
@@ -43,16 +44,25 @@ export type PoolFields = {
   chemical_preferences?: string | null;
 };
 
-/** The pool if the property has one, else the oldest body of water. */
-export async function primaryBodyOfWaterId(propertyId: string): Promise<string | null> {
-  const { data } = await supabase
+/**
+ * The pool if the property has one, else the oldest body of water.
+ *
+ * Returns the error alongside the id rather than collapsing both to `null`:
+ * "this property has no body of water" and "the lookup failed" lead to opposite
+ * decisions in every caller, and callers used to see only the first.
+ */
+export async function primaryBodyOfWaterId(
+  propertyId: string,
+): Promise<{ id: string | null; error: PostgrestError | null }> {
+  const { data, error } = await supabase
     .from("bodies_of_water")
     .select("id, kind, created_at")
     .eq("property_id", propertyId)
     .order("created_at", { ascending: true })
     .order("id", { ascending: true });
-  if (!data || data.length === 0) return null;
-  return (data.find((b) => b.kind === "pool") ?? data[0]).id;
+  if (error) return { id: null, error };
+  if (!data || data.length === 0) return { id: null, error: null };
+  return { id: (data.find((b) => b.kind === "pool") ?? data[0]).id, error: null };
 }
 
 /** Gallons follows the digits typed into Pool Size, the way the flat model did. */
@@ -66,7 +76,10 @@ function gallonsFromPoolSize(poolSize: string | null | undefined): number | null
  * a property auto-creates one, so this only ever updates.
  */
 export async function updatePrimaryBodyOfWater(propertyId: string, fields: PoolFields) {
-  const bodyId = await primaryBodyOfWaterId(propertyId);
+  const { id: bodyId, error: lookupError } = await primaryBodyOfWaterId(propertyId);
+  // A failed lookup used to return `{ error: null }` from here, so the caller
+  // toasted "saved" over a write that never happened.
+  if (lookupError) return { error: lookupError };
   if (!bodyId) return { error: null };
   const gallons = gallonsFromPoolSize(fields.pool_size);
   const { error } = await supabase
@@ -78,12 +91,17 @@ export async function updatePrimaryBodyOfWater(propertyId: string, fields: PoolF
 
 /** An attached spa is a second body of water, not a flag on the property. */
 export async function setAttachedSpa(propertyId: string, hasSpa: boolean) {
-  const { data: spas } = await supabase
+  // Both branches below are decided by `exists`, so a failed read is not a
+  // cosmetic problem: unbound, it made `exists` false, which turned "spa on"
+  // into a duplicate spa row and "spa off" into a silent no-op that still
+  // returned `{ error: null }`. Refuse rather than guess.
+  const { data: spas, error: lookupError } = await supabase
     .from("bodies_of_water")
     .select("id")
     .eq("property_id", propertyId)
     .eq("kind", "spa")
     .eq("active", true);
+  if (lookupError) return { error: lookupError };
   const exists = (spas ?? []).length > 0;
   if (hasSpa && !exists) {
     const { error } = await supabase
@@ -108,13 +126,18 @@ export async function upsertRouteAssignment(
   propertyId: string,
   opts: { agentId?: string | null; dayOfWeek?: number | null; visitFrequency?: VisitFrequency | null },
 ) {
-  const { data: existing } = await supabase
+  // This read is the whole difference between UPDATE and INSERT. Unbound, a
+  // failure looked exactly like "no assignment yet" and the insert below ran,
+  // leaving the property with two active assignments — which route generation
+  // reads as two stops.
+  const { data: existing, error: lookupError } = await supabase
     .from("route_assignments")
     .select("id")
     .eq("property_id", propertyId)
     .eq("active", true)
     .order("created_at", { ascending: true })
     .limit(1);
+  if (lookupError) return { error: lookupError };
   const current = existing?.[0];
 
   if (current) {
@@ -160,13 +183,17 @@ export async function upsertServiceAgreement(
   propertyId: string,
   opts: { serviceCost: number; monthly?: boolean; visitFrequency?: VisitFrequency | null },
 ) {
-  const { data: existing } = await supabase
+  // Same shape as upsertRouteAssignment: an unbound failure reads as "no
+  // agreement" and inserts a second active one, and two active agreements on a
+  // property is two prices on the same pool.
+  const { data: existing, error: lookupError } = await supabase
     .from("service_agreements")
     .select("id")
     .eq("property_id", propertyId)
     .eq("status", "active")
     .order("created_at", { ascending: true })
     .limit(1);
+  if (lookupError) return { error: lookupError };
   const current = existing?.[0];
   const rate_type = opts.monthly ? "per_month" : "per_stop";
   const rate_cents = serviceCostToRateCents(opts.serviceCost);

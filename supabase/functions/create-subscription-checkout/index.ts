@@ -91,12 +91,22 @@ Deno.serve(async (req) => {
     // Reuse the tenant's Stripe Customer, or create one and remember it.
     let customerId = company.stripe_platform_customer_id as string | null;
     if (!customerId) {
-      const { data: owner } = await caller.supabase
+      const { data: owner, error: ownerError } = await caller.supabase
         .from("profiles")
         .select("email, full_name")
         .eq("id", caller.userId)
         .eq("company_id", caller.companyId)
         .maybeSingle();
+      // The Stripe customer created below is stored on the company and reused
+      // for every future invoice. A discarded error here bakes in a customer
+      // with no email — no receipts, no dunning mail — and nothing says so.
+      if (ownerError) {
+        console.error("[create-subscription-checkout] owner lookup failed; not creating a Stripe customer without an email", {
+          companyId: caller.companyId,
+          error: ownerError,
+        });
+        throw new Error("Could not read your account email; checkout not started");
+      }
 
       const customer = await stripe.customers.create({
         name: company.name as string,

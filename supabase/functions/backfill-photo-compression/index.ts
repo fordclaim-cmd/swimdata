@@ -70,13 +70,29 @@ Deno.serve(async (req) => {
 
   if (selErr) return json({ error: selErr.message }, 500);
 
-  // Total remaining for progress UI
-  const { count: remainingBefore } = await admin
+  // Total remaining for progress UI.
+  //
+  // Not cosmetic: the response's `remainingAfter` is computed from this number,
+  // and with the error discarded a failed count became `remainingBefore ?? 0`,
+  // so `remainingAfter` came back 0 and the admin UI showed "All photos
+  // compressed" and disabled the button while the uncompressed photos were
+  // still sitting there. A backfill that reports "nothing remaining" because
+  // its count query failed looks finished when it is not. The UI already
+  // handles a failed invocation (error toast, "Backfill paused"), and the work
+  // is idempotent, so failing here costs a re-run and nothing else.
+  const { count: remainingBefore, error: countErr } = await admin
     .from("location_photos")
     .select("id", { count: "exact", head: true })
     .eq("company_id", caller.companyId)
     .is("compressed_at", null)
     .eq("media_type", "photo");
+
+  if (countErr) {
+    console.error("[backfill-photo-compression] remaining count failed", {
+      companyId: caller.companyId, error: countErr,
+    });
+    return json({ error: countErr.message }, 500);
+  }
 
   let processed = 0;
   let skipped = 0;

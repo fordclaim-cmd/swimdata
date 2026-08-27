@@ -363,12 +363,23 @@ Deno.serve(async (req) => {
     // ── START / RESUME ONBOARDING ───────────────────────────────────────────
     if (action === "start") {
       if (!accountId) {
-        const { data: owner } = await caller.supabase
+        const { data: owner, error: ownerError } = await caller.supabase
           .from("profiles")
           .select("email")
           .eq("id", caller.userId)
           .eq("company_id", caller.companyId)
           .maybeSingle();
+        // A Connect account is created once and is awkward to replace. Sending
+        // Stripe a null owner email because a SELECT failed leaves the tenant
+        // with an account Stripe cannot contact for verification, and the
+        // discarded error gave no clue why onboarding stalled.
+        if (ownerError) {
+          console.error("[connect-onboarding] owner email lookup failed; not creating a Connect account without it", {
+            companyId: caller.companyId,
+            error: ownerError,
+          });
+          throw new Error("Could not read your account email; Connect account not created");
+        }
 
         let created: Record<string, unknown>;
         try {

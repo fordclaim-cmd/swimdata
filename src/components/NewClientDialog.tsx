@@ -8,6 +8,9 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/useAuth";
 import { supabase } from "@/integrations/supabase/client";
+// `locations` is a compat view writable only via an INSTEAD OF trigger, which the
+// type generator does not model. See writable-views.ts for the proof.
+import { supabaseWritableViews } from "@/integrations/supabase/writable-views";
 import { logActivity } from "@/lib/activity-log";
 import { X, Loader2 } from "lucide-react";
 import { validateAddressParts, normalizeState } from "@/lib/address-validation";
@@ -122,7 +125,7 @@ export default function NewClientDialog({ open, onOpenChange, onCreated }: Props
     // Optionally create a location if address provided
     if (street1.trim() && city.trim() && stateVal.trim() && zip.trim()) {
       const addr = [street1.trim(), street2.trim()].filter(Boolean).join(", ");
-      await supabase.from("locations").insert({
+      await supabaseWritableViews.from("locations").insert({
         customer_id: data.id,
         assigned_agent_id: user?.id || null,
         name: addr,

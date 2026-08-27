@@ -1,0 +1,22 @@
+{
+  "_comment": "Standing TypeScript errors under supabase/functions/, per file per TS code. These are REAL type errors, not accepted noise: read the list `npm run typecheck:functions` prints on every run. A key going UP fails; a key going DOWN never does. Regenerate with `npm run typecheck:functions -- --update` (shrink-only; --allow-growth to pin new ones).",
+  "_sites": [
+    "supabase/functions/_shared/standard-webhooks.ts:116:5  TS2769  No overload matches this call.",
+    "supabase/functions/apply-route-changes/index.ts:204:52  TS2339  Property 'label' does not exist on type 'Normalised'.",
+    "supabase/functions/list-users/index.ts:108:26  TS2339  Property 'email' does not exist on type 'unknown'.",
+    "supabase/functions/list-users/index.ts:114:33  TS2339  Property 'last_sign_in_at' does not exist on type 'unknown'.",
+    "supabase/functions/list-users/index.ts:115:32  TS2339  Property 'email_confirmed_at' does not exist on type 'unknown'.",
+    "supabase/functions/process-email-queue/index.ts:64:5  TS2353  Object literal may only specify known properties, and 'message_id' does not exist in type 'never[]'.",
+    "supabase/functions/process-email-queue/index.ts:70:55  TS2345  Argument of type '{ source_queue: string; dlq_name: string; message_id: number; payload: Record<string, unknown>; }' is not assignable to parameter of type 'never'.",
+    "supabase/functions/process-email-queue/index.ts:250:27  TS2345  Argument of type 'SupabaseClient<any, \"public\", \"public\", any, any>' is not assignable to parameter of type 'SupabaseClient<unknown, { PostgrestVersion: string; }, never, never, { PostgrestVersion: string; }>'.",
+    "supabase/functions/process-email-queue/index.ts:257:25  TS2345  Argument of type 'SupabaseClient<any, \"public\", \"public\", any, any>' is not assignable to parameter of type 'SupabaseClient<unknown, { PostgrestVersion: string; }, never, never, { PostgrestVersion: string; }>'.",
+    "supabase/functions/process-email-queue/index.ts:422:27  TS2345  Argument of type 'SupabaseClient<any, \"public\", \"public\", any, any>' is not assignable to parameter of type 'SupabaseClient<unknown, { PostgrestVersion: string; }, never, never, { PostgrestVersion: string; }>'."
+  ],
+  "counts": {
+    "supabase/functions/_shared/standard-webhooks.ts::TS2769": 1,
+    "supabase/functions/apply-route-changes/index.ts::TS2339": 1,
+    "supabase/functions/list-users/index.ts::TS2339": 3,
+    "supabase/functions/process-email-queue/index.ts::TS2345": 4,
+    "supabase/functions/process-email-queue/index.ts::TS2353": 1
+  }
+}

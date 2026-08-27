@@ -8,6 +8,7 @@ import { format, startOfMonth, endOfMonth, subMonths, startOfWeek, endOfWeek } f
 import MobileHeader from "@/components/MobileHeader";
 import { FadeIn } from "@/components/FadeIn";
 import TodaysOperationsPanel from "@/components/TodaysOperationsPanel";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import WeeklyRouteBoard from "@/components/WeeklyRouteBoard";
 import {
   DollarSign,
@@ -39,6 +40,30 @@ function formatCompact(n: number) {
 
 const SHOW_UNINVOICED_MONTHLY = false; // hidden until payments are collected
 
+/**
+ * `Promise.all` does NOT reject when a Supabase read fails. A failed select
+ * still RESOLVES, as `{ data: null, error }` -- so array-destructuring the
+ * results and binding only `data` discards every error in the batch, and the
+ * `|| []` on the next line turns a 400 into "this tenant has no rows". The
+ * dashboard then prints a confident zero, or -- worse, below -- builds an
+ * exclusion set out of nothing.
+ *
+ * Turn the first failure into a real throw so React Query reports it and the
+ * screen can say "this did not load" instead of inventing a number. The caller
+ * MUST have an error branch: React Query does not propagate a queryFn throw to
+ * an error boundary, it sets isError and leaves data undefined, so a component
+ * gated on `isLoading || !data` would spin forever.
+ */
+function firstReadError(reads: Array<[string, unknown]>): Error | null {
+  for (const [label, err] of reads) {
+    if (!err) continue;
+    const detail = (err as { message?: string }).message ?? String(err);
+    const wrapped = new Error(`${label} read failed: ${detail}`) as Error & { cause?: unknown };
+    wrapped.cause = err;
+    return wrapped;
+  }
+  return null;
+}
 
 async function fetchHomeDashboard() {
   const now = new Date();
@@ -51,22 +76,22 @@ async function fetchHomeDashboard() {
   const weekEnd = format(endOfWeek(now, { weekStartsOn: 0 }), "yyyy-MM-dd");
 
   const [
-    { data: invoicesAll },
-    { data: invoicesLastMonth },
-    { count: activeCustomers },
-    { count: totalLocations },
-    { data: requestsNewData },
-    { data: requestsOverdueData },
-    { data: quotesData },
-    { data: jobsData },
-    { count: visitsToday },
-    { count: visitsWeek },
-    { count: visitsCompleted },
-    { count: unassignedLocs },
-    { data: expensesThisMonth },
-    { count: monthlyPoolCount },
-    { data: activeSubscriptions },
-    { data: autopayMethods },
+    { data: invoicesAll, error: invoicesAllErr },
+    { data: invoicesLastMonth, error: invoicesLastMonthErr },
+    { count: activeCustomers, error: activeCustomersErr },
+    { count: totalLocations, error: totalLocationsErr },
+    { data: requestsNewData, error: requestsNewErr },
+    { data: requestsOverdueData, error: requestsOverdueErr },
+    { data: quotesData, error: quotesErr },
+    { data: jobsData, error: jobsErr },
+    { count: visitsToday, error: visitsTodayErr },
+    { count: visitsWeek, error: visitsWeekErr },
+    { count: visitsCompleted, error: visitsCompletedErr },
+    { count: unassignedLocs, error: unassignedLocsErr },
+    { data: expensesThisMonth, error: expensesErr },
+    { count: monthlyPoolCount, error: monthlyPoolCountErr },
+    { data: activeSubscriptions, error: activeSubscriptionsErr },
+    { data: autopayMethods, error: autopayMethodsErr },
   ] = await Promise.all([
     // Only fetch invoices from the last 3 months instead of ALL invoices
     supabase.from("invoices").select("id, status, amount_due, amount_paid, created_at, due_date, customer_id, customers(name)").gte("created_at", lastMonthStart).order("created_at", { ascending: false }).limit(1000),
@@ -93,13 +118,46 @@ async function fetchHomeDashboard() {
     // recognised as a subscriber and reappears as someone to bill. The failure
     // is dunning a customer who is already on autopay, so these get paged
     // (id tie-break) rather than another .limit(1000) the server would ignore.
+    // `error: null` is not decoration: paginateAll RETHROWS a PostgREST error
+    // rather than handing back a null data field, so these two legs reject the
+    // whole Promise.all on failure and can never carry an error of their own.
+    // Binding it keeps every leg the same shape for the check below.
     paginateAll<any>((from, to) =>
       supabase.from("customer_subscriptions").select("customer_id, property_id, status").eq("status", "active").order("id").range(from, to),
-    ).then((data) => ({ data })),
+    ).then((data) => ({ data, error: null })),
     paginateAll<any>((from, to) =>
       supabase.from("customer_payment_methods").select("customer_id, autopay_enabled").eq("autopay_enabled", true).order("id").range(from, to),
-    ).then((data) => ({ data })),
+    ).then((data) => ({ data, error: null })),
   ]);
+
+  // EVERY leg is checked, not just the ones that feed money tiles. The two that
+  // matter most are the last pair: activeSubscriptions and autopayMethods are
+  // the EXCLUSION sets for the uninvoiced-monthly list, and an empty exclusion
+  // set does not shorten that list, it lengthens it -- every subscriber stops
+  // being recognised as a subscriber and reappears as someone to bill. The
+  // failure mode is dunning a customer who is already on autopay. The rest are
+  // the same class one step milder: expenses feeds `profit = revenue - 0`, and
+  // monthlyPoolCount feeds `nonMonthlyPools = total - 0`, both of which read as
+  // fact on screen.
+  const readError = firstReadError([
+    ["invoices", invoicesAllErr],
+    ["invoices (last month)", invoicesLastMonthErr],
+    ["active customers", activeCustomersErr],
+    ["locations", totalLocationsErr],
+    ["new requests", requestsNewErr],
+    ["overdue requests", requestsOverdueErr],
+    ["quotes", quotesErr],
+    ["jobs", jobsErr],
+    ["visits today", visitsTodayErr],
+    ["visits this week", visitsWeekErr],
+    ["visits completed", visitsCompletedErr],
+    ["unassigned locations", unassignedLocsErr],
+    ["expenses", expensesErr],
+    ["monthly pool count", monthlyPoolCountErr],
+    ["active subscriptions", activeSubscriptionsErr],
+    ["autopay methods", autopayMethodsErr],
+  ]);
+  if (readError) throw readError;
 
   const thisMonthInvoices = (invoicesAll || []).filter(i => i.created_at >= thisMonthStart && i.created_at <= thisMonthEnd + "T23:59:59");
   const revenueThisMonth = thisMonthInvoices.filter(i => i.status === "paid").reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
@@ -331,7 +389,7 @@ export default function HomeDashboard() {
     setActivePanel(prev => prev === panel ? null : panel);
   };
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ["home-dashboard"],
     queryFn: fetchHomeDashboard,
     enabled: !!user,
@@ -364,6 +422,26 @@ export default function HomeDashboard() {
   const revenueTrend = data && data.revenueLastMonth > 0
     ? ((data.revenueThisMonth - data.revenueLastMonth) / data.revenueLastMonth) * 100
     : 0;
+
+  // This branch has to come FIRST, and it has to exist. React Query does not
+  // hand a queryFn throw to an error boundary: it sets isError and leaves data
+  // undefined with isLoading false. Without this, the `isLoading || !data` gate
+  // below catches the failure and spins the skeleton forever -- worse than the
+  // stale zero it replaced, because nothing ever tells the operator why.
+  if (isError) {
+    return (
+      <div className="min-h-screen bg-background">
+        <MobileHeader title="Home" subtitle={format(new Date(), "EEEE, MMMM d")} />
+        <div className="px-4 pt-6">
+          <QueryErrorState
+            title="Couldn't load your dashboard"
+            error={error}
+            onRetry={() => refetch()}
+          />
+        </div>
+      </div>
+    );
+  }
 
   if (isLoading || !data) {
     return (

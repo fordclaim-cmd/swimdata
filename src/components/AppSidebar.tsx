@@ -6,6 +6,7 @@ import {
   BarChart3, ListTodo, Camera, Waves, Inbox,
   PlusCircle, CreditCard, CircleDollarSign, UserPlus, MessageSquarePlus, Mail,
   FilePlus2, ReceiptText, WalletCards, User as UserIcon, GraduationCap, Phone,
+  Gauge,
 } from "lucide-react";
 import { useState } from "react";
 import { cn } from "@/lib/utils";
@@ -13,6 +14,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { Separator } from "@/components/ui/separator";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useUnreadLeads } from "@/hooks/useUnreadLeads";
+import { usePlatformAdmin } from "@/hooks/usePlatformAdmin";
 import { prefetchRoute } from "@/lib/route-prefetch";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
@@ -96,6 +98,9 @@ export default function AppSidebar() {
   const { role } = useAuth();
   const userRole: SidebarRole = (role || "agent") as SidebarRole;
   const { count: unreadLeadCount } = useUnreadLeads();
+  // Platform operator, NOT a company role. `role` above answers "owner of this
+  // tenant"; this answers "operator of OnePolerApp", which no tenant role implies.
+  const { isPlatformAdmin } = usePlatformAdmin();
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(
     new Set(navItems.filter((n) => n.children && (location.pathname.startsWith(n.path) || n.children.some((c) => location.pathname.startsWith(c.path)))).map((n) => n.path))
   );
@@ -105,11 +110,12 @@ export default function AppSidebar() {
   const { data: brand } = useQuery({
     queryKey: ["sidebar-brand"],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: companySettingsError } = await supabase
         .from("company_settings")
         .select("company_name, logo_path")
         .limit(1)
         .maybeSingle();
+      if (companySettingsError) throw companySettingsError;
       return data;
     },
     staleTime: 5 * 60 * 1000,
@@ -274,6 +280,34 @@ export default function AppSidebar() {
           );
         })}
       </nav>
+
+      {/* PLATFORM CONSOLE — deliberately its own box, below Settings.
+          It is a different KIND of thing from everything above it: those rows
+          are this company's tools, this one is the OnePolerApp platform's own
+          books. Rendered only for a member of the platform_admins allow-list,
+          and INVISIBLE rather than disabled to everyone else — a greyed-out
+          row would announce that the screen exists. Visibility is not the
+          control: /platform refuses on its own, and so does the edge function
+          behind it. */}
+      {isPlatformAdmin && (
+        <div className="px-2 pb-3 pt-1 shrink-0">
+          <Separator className="mb-2.5 mx-1" />
+          <NavLink
+            to="/platform"
+            className="block rounded-xl border border-primary/25 bg-primary/[0.06] px-3 py-2.5 transition-colors duration-150 hover:bg-primary/[0.1]"
+            activeClassName="bg-primary/15 border-primary/40"
+            onClick={() => setMobileOpen(false)}
+          >
+            <span className="flex items-center gap-2">
+              <Gauge className="h-4 w-4 shrink-0 text-primary" strokeWidth={2} />
+              <span className="text-sm font-semibold text-heading">Platform</span>
+            </span>
+            <span className="mt-0.5 block text-[11px] leading-snug text-muted-foreground">
+              Sign-ups, trials &amp; paying customers
+            </span>
+          </NavLink>
+        </div>
+      )}
     </>
   );
 

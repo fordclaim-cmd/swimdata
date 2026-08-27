@@ -10,6 +10,7 @@ import TechCard from "@/components/route/TechCard";
 import TodaysOperationsPanel from "@/components/TodaysOperationsPanel";
 import WeeklyRouteChanges from "@/components/WeeklyRouteChanges";
 import MobileHeader from "@/components/MobileHeader";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -98,9 +99,43 @@ async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, us
     photosQuery.eq("uploaded_by", userId);
   }
 
-  const [{ data: profiles }, { data: visits }, { data: jobsData }, { data: requestsData }, { data: assignedLocs }, { data: photosData }] = await Promise.all([
+  const [
+    { data: profiles, error: profilesErr },
+    { data: visits, error: visitsErr },
+    { data: jobsData, error: jobsErr },
+    { data: requestsData, error: requestsErr },
+    { data: assignedLocs, error: assignedLocsErr },
+    { data: photosData, error: photosErr },
+  ] = await Promise.all([
     profilesQuery, visitQuery, jobQuery, requestQuery, locsQuery, photosQuery,
   ]);
+
+  // Two of these six are not display data, and both fail in the direction that
+  // costs work rather than the one that shows it:
+  //
+  //   visits       -> `existingKeys`, the EXCLUSION set that decides which route
+  //                   stops are missing. Empty, every assignment looks missing
+  //                   and this function proposes materializing the whole day
+  //                   again. (The liveOnDate re-read below is what has been
+  //                   stopping those inserts from landing -- a second guard
+  //                   doing the first guard's job.)
+  //   assignedLocs -> the opposite: empty means "nothing is due", so the day is
+  //                   never materialized at all and the board is simply short
+  //                   stops, with no shortfall reported because that whole
+  //                   branch is skipped.
+  //
+  // `profiles` empty is the one an operator sees: techMap ends up empty and the
+  // route overview renders "No routes scheduled -- try selecting a different
+  // day" on a day that is fully booked.
+  const readError = firstReadError([
+    ["profiles", profilesErr],
+    ["visits", visitsErr],
+    ["jobs", jobsErr],
+    ["work orders", requestsErr],
+    ["route assignments", assignedLocsErr],
+    ["location photos", photosErr],
+  ]);
+  if (readError) throw readError;
 
   const existingKeys = new Set((visits || []).map(v => `${v.agent_id}::${v.property_id}`));
   // Only materialize stops that are genuinely due on this date:
@@ -200,7 +235,11 @@ async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, us
     }
     const refetchQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, property_id").eq("scheduled_date", dateStr);
     if (!canViewAllRoutes && userId) refetchQuery.eq("agent_id", userId);
-    const { data: refreshed } = await refetchQuery;
+    // This assignment REPLACES the day's visits wholesale. Unbound, a failed
+    // re-read set finalVisits to null and every technician's card reported 0
+    // stops -- on a day whose stops this function had just materialized.
+    const { data: refreshed, error: refreshedErr } = await refetchQuery;
+    if (refreshedErr) throw refreshedErr;
     finalVisits = refreshed;
   }
 
@@ -262,6 +301,29 @@ async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, us
   return Array.from(techMap.values()).filter(t => t.total > 0).sort((a, b) => a.full_name.localeCompare(b.full_name));
 }
 
+/**
+ * `Promise.all` does NOT reject when a Supabase read fails. A failed select
+ * still RESOLVES, as `{ data: null, error }` -- so array-destructuring the
+ * results and binding only `data`/`count` discards every error in the batch,
+ * and the `|| []` / `?? 0` on the next line turns a 400 into "this tenant has
+ * no rows". The dashboard then prints a confident zero: $0 receivables and 0
+ * past-due invoices look exactly like a company that has been paid.
+ *
+ * Turn the first failure into a real throw so React Query reports it. The
+ * caller MUST have an error branch -- React Query does not propagate a queryFn
+ * throw to an error boundary, it sets isError and leaves data undefined.
+ */
+function firstReadError(reads: Array<[string, unknown]>): Error | null {
+  for (const [label, err] of reads) {
+    if (!err) continue;
+    const detail = (err as { message?: string }).message ?? String(err);
+    const wrapped = new Error(`${label} read failed: ${detail}`) as Error & { cause?: unknown };
+    wrapped.cause = err;
+    return wrapped;
+  }
+  return null;
+}
+
 async function fetchVisitCounts(selectedDate: Date, canViewAllRoutes: boolean, userId: string | undefined) {
   const today = format(selectedDate, "yyyy-MM-dd");
   // "This Week" is always the current calendar week (Sun–Sat), regardless of selected day
@@ -283,6 +345,13 @@ async function fetchVisitCounts(selectedDate: Date, canViewAllRoutes: boolean, u
     unassignedQuery,
   ]);
 
+  const countError = firstReadError([
+    ["visits today", todayRes.error],
+    ["visits this week", weekRes.error],
+    ["unassigned monthly pools", unassignedRes.error],
+  ]);
+  if (countError) throw countError;
+
   return { today: todayRes.count ?? 0, week: weekRes.count ?? 0, unassigned: unassignedRes.count ?? 0 };
 }
 
@@ -291,17 +360,17 @@ async function fetchWorkflowStats() {
   // Requests page derives it: still `new`, with a scheduled day already past.
   const todayStr = toDateOnlyString(new Date());
   const [
-    { count: requestsNew },
-    { count: requestsAssessment },
-    { count: requestsOverdue },
-    { count: quotesDraft },
-    { count: quotesApproved },
-    { data: quotesData },
-    { data: jobsData },
-    { data: invoicesData },
-    { count: monthlyPools },
-    { count: totalLocations },
-    { count: monthlyUnassigned },
+    { count: requestsNew, error: requestsNewErr },
+    { count: requestsAssessment, error: requestsAssessmentErr },
+    { count: requestsOverdue, error: requestsOverdueErr },
+    { count: quotesDraft, error: quotesDraftErr },
+    { count: quotesApproved, error: quotesApprovedErr },
+    { data: quotesData, error: quotesErr },
+    { data: jobsData, error: jobsErr },
+    { data: invoicesData, error: invoicesErr },
+    { count: monthlyPools, error: monthlyPoolsErr },
+    { count: totalLocations, error: totalLocationsErr },
+    { count: monthlyUnassigned, error: monthlyUnassignedErr },
   ] = await Promise.all([
     supabase.from("work_orders").select("id", { count: "exact", head: true }).eq("status", "new"),
     supabase.from("work_orders").select("id", { count: "exact", head: true }).eq("status", "triaged"),
@@ -314,13 +383,37 @@ async function fetchWorkflowStats() {
     // this one read. Unpaged it returned 1000 of 1089 invoices and reported
     // $85,763.98 outstanding against a true $92,791.23 — $7k of money owed
     // simply absent from the dashboard. Four skinny columns page cheaply.
+    // `error: null` is not decoration: paginateAll RETHROWS a PostgREST error
+    // rather than handing back a null data field, so this leg rejects the whole
+    // Promise.all on failure and can never carry an error of its own. Binding
+    // it keeps every leg the same shape for the check below.
     paginateAll<any>((from, to) =>
       supabase.from("invoices").select("id, status, amount_due, amount_paid").order("id").range(from, to),
-    ).then((data) => ({ data })),
+    ).then((data) => ({ data, error: null })),
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true),
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true),
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true).is("assigned_agent_id", null),
   ]);
+
+  // Receivables, revenue, past-due and every "requires invoicing" count below
+  // are derived from these eleven reads with `|| []` and `?? 0`. A discarded
+  // error does not blank the tile, it fills it with $0 / 0 -- which is the same
+  // shape a healthy, fully-collected month has. Refuse to return numbers that
+  // were computed from a failed read.
+  const readError = firstReadError([
+    ["new requests", requestsNewErr],
+    ["triaged requests", requestsAssessmentErr],
+    ["overdue requests", requestsOverdueErr],
+    ["draft quotes", quotesDraftErr],
+    ["approved quotes", quotesApprovedErr],
+    ["quotes", quotesErr],
+    ["jobs", jobsErr],
+    ["invoices", invoicesErr],
+    ["monthly pools", monthlyPoolsErr],
+    ["locations", totalLocationsErr],
+    ["unassigned monthly pools", monthlyUnassignedErr],
+  ]);
+  if (readError) throw readError;
 
   // Quotes total value
   const quotesTotal = (quotesData || []).reduce((s: number, q: any) => s + (q.amount_total || 0), 0);
@@ -365,7 +458,11 @@ async function fetchTodaysAppointments(dateStr: string, canViewAllRoutes: boolea
     .not("status", "eq", "cancelled")
     .order("scheduled_time", { ascending: true });
   if (!canViewAllRoutes && userId) q = q.eq("agent_id", userId);
-  const { data } = await q;
+  // `q` is a `let`, so the no-unchecked-supabase-error rule cannot resolve it
+  // back to the client and never flagged this one. Same bug all the same: an
+  // unbound error here renders a tech's day as "no appointments".
+  const { data, error } = await q;
+  if (error) throw error;
   return (data || []) as any[];
 }
 
@@ -396,7 +493,13 @@ export default function Index() {
   // tanstack cache and looks like every tech has 0 stops.
   const authReady = !!user && !authLoading && role !== null;
 
-  const { data: techs = [], isLoading: loading } = useQuery({
+  const {
+    data: techs = [],
+    isLoading: loading,
+    isError: techsFailed,
+    error: techsError,
+    refetch: refetchTechs,
+  } = useQuery({
     queryKey: ["dashboard-techs", dateStr, canViewAllRoutes, user?.id],
     queryFn: () => fetchDashboardData(dateStr, canViewAllRoutes, user?.id),
     enabled: authReady,
@@ -408,7 +511,7 @@ export default function Index() {
     enabled: authReady,
   });
 
-  const { data: workflow } = useQuery({
+  const { data: workflow, error: workflowError, refetch: refetchWorkflow } = useQuery({
     queryKey: ["dashboard-workflow"],
     queryFn: fetchWorkflowStats,
     enabled: !!user && canManageData,
@@ -580,6 +683,20 @@ export default function Index() {
             </div>
           </div>
 
+          {/* Every tile below reads `workflow?.x ?? 0`, so a failed fetch does
+              not blank them -- it prints zeros that look like a quiet day.
+              React Query leaves `workflow` undefined on error, so the error
+              object is the only thing that can tell the two apart. */}
+          {workflowError ? (
+          <div className="p-3">
+            <QueryErrorState
+              variant="inline"
+              title="Couldn't load workflow stats"
+              error={workflowError}
+              onRetry={() => refetchWorkflow()}
+            />
+          </div>
+          ) : (
           <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             {/* Requests */}
             <button onClick={() => navigate("/requests")} className="rounded-2xl glass-panel p-4 text-left hover:shadow-md transition-all group">
@@ -647,6 +764,7 @@ export default function Index() {
               </div>
             </button>
           </div>
+          )}
         </div>
         )}
 
@@ -654,6 +772,16 @@ export default function Index() {
         {canManageData && (
         <div className="hidden md:block space-y-4">
           <h2 className="text-base font-bold">Business Performance</h2>
+          {/* Receivables and Revenue are the two most expensive numbers on this
+              screen to get wrong: `$0` here reads as "everybody has paid". */}
+          {workflowError ? (
+          <QueryErrorState
+            variant="inline"
+            title="Couldn't load business performance"
+            error={workflowError}
+            onRetry={() => refetchWorkflow()}
+          />
+          ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <button onClick={() => navigate("/invoices")} className="rounded-xl p-5 text-left hover:shadow-lg transition-all relative overflow-hidden bg-gradient-to-br from-[hsl(215,65%,28%)] to-[hsl(215,55%,38%)] text-white">
               <div className="flex items-center justify-between">
@@ -704,6 +832,7 @@ export default function Index() {
               <p className="text-xs font-medium text-muted-foreground mt-1">Active non-monthly pools</p>
             </button>
           </div>
+          )}
           <WeeklyRouteChanges />
         </div>
         )}
@@ -873,6 +1002,15 @@ export default function Index() {
                 <Loader2 className="h-8 w-8 animate-spin" />
                 <p className="text-sm">Loading routes...</p>
               </div>
+            ) : techsFailed ? (
+              // `techs = []` is the default on failure, and the empty state
+              // below tells the operator to pick a different day -- advice that
+              // is wrong on a fully booked one.
+              <QueryErrorState
+                title="Couldn't load today's routes"
+                error={techsError}
+                onRetry={() => refetchTechs()}
+              />
             ) : techs.length === 0 ? (
               <div className="py-16 text-center">
                 <div className="inline-flex h-16 w-16 items-center justify-center rounded-2xl bg-muted mb-3">

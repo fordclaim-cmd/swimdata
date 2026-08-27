@@ -86,5 +86,6 @@ Deno.test("refunds: a replayed refund event is a no-op on the balance", () => {
 Deno.test("refunds: full refund zeroes the balance and flags refunded", () => {
   const paid = refundedPaid(25000, 25000, 25000);
   assertEquals(paid, 0);
-  assertEquals(paid <= 0 ? "refunded" : "partial_refund", "refunded");
+  // Mirrors the handler: the enum member is `partially_refunded`.
+  assertEquals(paid <= 0 ? "refunded" : "partially_refunded", "refunded");
 });

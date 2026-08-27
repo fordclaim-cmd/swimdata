@@ -1,3 +1,42 @@
+# The build gate.
+#
+# THIS FILE WAS BROKEN AND HAD NEVER RUN A SINGLE CHECK.
+#
+# Two independent fatal defects, both proven from the repository on 2026-08-26:
+#
+#   1. `node-version-file: .nvmrc` -- and `.nvmrc` does not exist. It has never
+#      existed in ANY commit on ANY branch (`git log --all -- .nvmrc` is empty).
+#      actions/setup-node hard-fails when the file it is told to read is absent,
+#      so the job died at step two of six on every run since this file was added
+#      on 2026-08-05. Typecheck, lint, tests and build never executed.
+#
+#   2. `bun run lint:ci` -- and no `lint:ci` script existed in package.json.
+#      Even past defect 1, that step could only fail.
+#
+# So the repository had a CI workflow, a green-looking badge story, and zero
+# enforcement, while 21 typecheck errors and a `tsc` invocation that compiled
+# zero files accumulated underneath it. That is the same failure as the old
+# `typecheck` script: a gate that reports success without checking anything is
+# worse than no gate, because it is trusted.
+#
+# What changed:
+#   * Pinned Node 22 outright, matching schema-guard.yml. A version file can go
+#     missing; a literal cannot.
+#   * npm, not bun. package-lock.json is current (2026-08-24); bun.lockb is from
+#     2026-08-02 and resolves different versions than anything anyone has tested.
+#     One package manager, one lockfile, and `npm ci` fails loudly when the
+#     lockfile and package.json disagree.
+#   * `npm run verify` as one step: schema audit self-test, schema audit,
+#     typecheck, lint ratchet. Every one exits non-zero on failure and `run:`
+#     fails the job on a non-zero exit, so there is nothing here that can report
+#     success without having checked.
+#
+# `npm run typecheck` is `tsc -b`, NOT the old `tsc -p tsconfig.json`. That
+# config is `"files": []` plus project references, so `-p` compiled zero files
+# and exited 0 unconditionally. `-b` walks the referenced projects and actually
+# compiles them. If you ever see this step pass in under a couple of seconds,
+# suspect it has been reverted.
+
 name: CI
 
 on:
@@ -18,23 +57,137 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version-file: .nvmrc
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
+          node-version: "22"
+          cache: npm
 
       - name: Install dependencies
-        run: bun install
+        run: npm ci
 
-      - name: Typecheck
-        run: bun run typecheck
+      # Fails the job the moment the shipped `typecheck` script stops being the
+      # real one. `npm run verify` would still exit 0 with `tsc -p` restored, so
+      # assert the flag itself rather than trusting the step that follows.
+      #
+      # The same assertion now covers `typecheck:functions`. `tsc -b` builds
+      # tsconfig.app.json (include: ["src"]) and tsconfig.node.json
+      # (include: ["vite.config.ts"]) and NOTHING ELSE -- proven 2026-08-26 by
+      # inserting `const DELIBERATE_TYPE_ERROR: number = "not a number";` into
+      # supabase/functions/send-visit-report/index.ts, where `npm run typecheck`
+      # exited 0 with no diagnostic while the identical line in
+      # src/lib/route-changes.ts exited 2. Dropping the second step would
+      # silently un-cover every edge function again, money paths included, and
+      # the job would still be green. So assert it is wired in.
+      - name: Assert both typecheck steps are the real ones
+        run: |
+          set -euo pipefail
+          script="$(node -p "require('./package.json').scripts.typecheck")"
+          echo "typecheck = $script"
+          case "$script" in
+            *"tsc -b"*) echo "OK: project-references build." ;;
+            *) echo "::error::typecheck is '$script'. 'tsc -p' compiles ZERO files against this tsconfig and exits 0 unconditionally. It must be 'tsc -b'."; exit 1 ;;
+          esac
+          verify="$(node -p "require('./package.json').scripts.verify")"
+          echo "verify = $verify"
+          case "$verify" in
+            *"typecheck:functions"*) echo "OK: supabase/functions is typechecked." ;;
+            *) echo "::error::verify does not run typecheck:functions. supabase/functions would have ZERO type coverage -- stripe-webhook, manage-invoices, client-portal and collect-deposit included."; exit 1 ;;
+          esac
+          case "$verify" in
+            *"lint:rules:test"*) echo "OK: the custom eslint rule's fixtures run." ;;
+            *) echo "::error::verify does not run lint:rules:test. The failure mode of a lint rule is SILENCE -- on 2026-08-26 'npx eslint src/pages/HomeDashboard.tsx' reported 0 errors on a file with 16 unchecked Supabase results."; exit 1 ;;
+          esac
+          # THE MONEY TESTS. Asserted here for the same reason as the two above:
+          # the failure mode is a green tick over an assertion that no longer
+          # executes. Measured 2026-08-26 -- vitest.config.ts pins `include` to
+          # src/**, and `deno test` appears in no script and no workflow, so
+          # supabase/functions/stripe-webhook/index.test.ts and
+          # collect-deposit/index.test.ts had NEVER run a single assertion, and
+          # checkout-outcome.ts -- written expressly to be assertable -- was
+          # imported by no test at all.
+          case "$verify" in
+            *"run test"*) echo "OK: the vitest suite runs." ;;
+            *) echo "::error::verify does not run the test suite. Until 2026-08-26 it did not, and all six checks were green while 'npx vitest run' was RED."; exit 1 ;;
+          esac
+          case "$verify" in
+            *"guards:wired"*) echo "OK: the money guards are asserted to be collected by a runner." ;;
+            *) echo "::error::verify does not run guards:wired. Nothing would then check that the edge-money guards are still collected by vitest -- narrowing the include glob would silently un-run them and 'npm run test' would still exit 0."; exit 1 ;;
+          esac
 
-      - name: Lint (baselined, ratchet down over time)
-        run: bun run lint:ci
+      # THE REAL SCOPE OF THIS STEP, so nobody reads a green tick as more than it
+      # is. `npm run verify` is six checks:
+      #
+      #   schema:audit:selftest  fixtures prove the audit still matches at all
+      #   schema:audit           the ONLY guard that reads inside a PostgREST
+      #                          select string; covers src/ AND supabase/functions/
+      #   lint:rules:test        fixtures prove no-unchecked-supabase-error still
+      #                          matches, including the Promise.all shapes
+      #   typecheck              tsc -b  -->  src/ and vite.config.ts ONLY, and
+      #                          with strict/strictNullChecks/noImplicitAny all
+      #                          FALSE, so the `data: null` half of the Supabase
+      #                          bug class is not type-detectable even there
+      #   typecheck:functions    tsc -p tsconfig.functions.json  -->
+      #                          supabase/functions/**, with Deno globals and
+      #                          remote URL imports shimmed. Stripe calls in
+      #                          there are `any`: the server-side `stripe`
+      #                          package is not a dependency of this repo.
+      #   lint:ci                the ratchet, per file per rule, with a hard
+      #                          floor of ZERO for no-unchecked-supabase-error
+      #
+      # Full detail in scripts/README.md and scripts/typecheck/README.md.
+      #
+      # The self-tests run first on purpose: the failure mode of a static checker
+      # is silence, so the fixtures prove it still catches the known defect
+      # shapes before its verdict on real source is worth anything.
+      - name: Verify (schema audit + rule fixtures + typecheck src + typecheck edge functions + lint ratchet)
+        run: npm run verify
 
       - name: Tests
-        run: bun run test
+        run: npm run test
 
       - name: Build
-        run: bun run build
+        run: npm run build
+
+  # ── The Deno half of "the money tests do not run" ───────────────────────────
+  #
+  # Four test files under supabase/functions/ are written for Deno and executed
+  # by nothing: stripe-webhook, collect-deposit, generate-recurring-invoices and
+  # lead-intake. `npm run guards:wired` lists them on every run and fails if a
+  # FIFTH appears undeclared.
+  #
+  # Porting them to vitest is not possible as they stand: every one of them
+  # fetches its live deployed function URL. That is also the ONLY thing in them
+  # worth running here -- their money assertions (surcharge, partial payment,
+  # refund double-counting, the deposit matcher) are declared against private
+  # COPIES of the logic INSIDE the test files, so they would pass just as
+  # happily with the handlers deleted. The genuinely-covered logic lives in
+  # src/test/edge-money/, which imports the real modules and runs in `verify`.
+  #
+  # THIS JOB IS INERT UNTIL SOMEONE ADDS THE SECRETS, and says so out loud
+  # rather than reporting a green tick for work it did not do. It cannot be
+  # gated with `if: secrets...` at the job level, because a job that does not
+  # appear is a job nobody misses.
+  #
+  # The two secrets are deliberately named for TEST, not prod: these tests POST
+  # to live endpoints. Point them at a tenant you are willing to have written to.
+  edge-deno-tests:
+    name: Edge function tests (Deno, live endpoints)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Run the Deno edge-function tests, or say why they did not run
+        env:
+          VITE_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
+          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ secrets.TEST_SUPABASE_PUBLISHABLE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VITE_SUPABASE_URL}" ] || [ -z "${VITE_SUPABASE_PUBLISHABLE_KEY}" ]; then
+            echo "::warning title=Edge Deno tests did NOT run::TEST_SUPABASE_URL / TEST_SUPABASE_PUBLISHABLE_KEY are not set. The 11 assertions in the four Deno test files under supabase/functions/ did not execute. They post to live function URLs, so they cannot run without a target. Nothing else in CI covers them."
+            echo "Skipped: no test-project secrets configured. This is reported, not hidden."
+            exit 0
+          fi
+          echo "Running Deno tests against ${VITE_SUPABASE_URL}"
+          deno test --allow-net --allow-env --allow-read supabase/functions/

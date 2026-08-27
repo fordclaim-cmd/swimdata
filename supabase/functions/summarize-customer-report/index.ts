@@ -48,19 +48,37 @@ serve(async (req) => {
 
     const admin = createClient(supabaseUrl, serviceKey);
 
-    // The caller must be able to see the report (RLS-scoped read)
-    const { data: visible } = await userClient
+    // The caller must be able to see the report (RLS-scoped read).
+    //
+    // This read IS the tenant gate: everything after it runs on `admin`, which
+    // is the service role and bypasses RLS entirely. A discarded error made
+    // `visible` null and produced a 404 — the safe direction, but it tells the
+    // user their report does not exist when it does, and hides a broken read
+    // behind the most ordinary response this function has. The failure is not
+    // report-dependent, so a 500 discloses nothing a 404 didn't.
+    const { data: visible, error: visibleErr } = await userClient
       .from("customer_reports")
       .select("id")
       .eq("id", report_id)
       .maybeSingle();
+    if (visibleErr) {
+      console.error("summarize-customer-report: visibility check failed", { report_id, error: visibleErr });
+      return json({ error: "Could not verify access to this report" }, 500);
+    }
     if (!visible) return json({ error: "Report not found" }, 404);
 
-    const { data: report } = await admin
+    // Access is already settled above; this is the fetch. A discarded error
+    // still reported "Report not found", so a broken read looked like a
+    // deleted report and the user deleted nothing.
+    const { data: report, error: reportErr } = await admin
       .from("customer_reports")
       .select("id, title, report_type, source, performed_by, report_date, notes, file_path, file_name, mime_type")
       .eq("id", report_id)
       .maybeSingle();
+    if (reportErr) {
+      console.error("summarize-customer-report: report fetch failed", { report_id, error: reportErr });
+      return json({ error: "Could not load the report" }, 500);
+    }
     if (!report) return json({ error: "Report not found" }, 404);
     if (!report.file_path) return json({ error: "Report has no attachment" }, 400);
 
