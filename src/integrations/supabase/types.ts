@@ -4057,6 +4057,51 @@ export type Database = {
           },
         ]
       }
+      platform_admin_audit: {
+        Row: {
+          action: string
+          actor_user_id: string
+          at: string
+          id: string
+          params: Json
+          target_company_id: string | null
+        }
+        Insert: {
+          action: string
+          actor_user_id: string
+          at?: string
+          id?: string
+          params?: Json
+          target_company_id?: string | null
+        }
+        Update: {
+          action?: string
+          actor_user_id?: string
+          at?: string
+          id?: string
+          params?: Json
+          target_company_id?: string | null
+        }
+        Relationships: []
+      }
+      platform_admins: {
+        Row: {
+          granted_at: string
+          granted_by: string | null
+          user_id: string
+        }
+        Insert: {
+          granted_at?: string
+          granted_by?: string | null
+          user_id: string
+        }
+        Update: {
+          granted_at?: string
+          granted_by?: string | null
+          user_id?: string
+        }
+        Relationships: []
+      }
       products_services: {
         Row: {
           active: boolean
@@ -7812,6 +7857,30 @@ export type Database = {
       }
       plan_pool_limit: { Args: { p_plan: string }; Returns: number }
       plan_property_limit: { Args: { _plan: string }; Returns: number }
+      platform_company_roster: {
+        Args: { p_actor: string }
+        Returns: {
+          active_customer_count: number
+          active_pool_count: number
+          active_user_count: number
+          canceled_at: string
+          cancel_scheduled: boolean
+          company_id: string
+          company_name: string
+          current_period_end: string
+          customer_count: number
+          has_stripe_platform_customer: boolean
+          has_stripe_subscription: boolean
+          last_activity_at: string
+          lifecycle_state: string
+          plan: string
+          plan_interval: string
+          signed_up_at: string
+          status: string
+          trial_days_remaining: number
+          trial_ends_at: string
+        }[]
+      }
       provision_tenant_defaults: {
         Args: { _company_id: string }
         Returns: undefined
