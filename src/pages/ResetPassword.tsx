@@ -101,8 +101,11 @@ export default function ResetPassword() {
         }
 
         // 4. Already have a session
-        const { data: { session } } = await supabase.auth.getSession();
+        const { data: { session }, error: sessionError } = await supabase.auth.getSession();
         if (cancelled) return;
+        // Distinguish "no session on this link" (expired) from "we couldn't
+        // check"; both used to render the same expired-link dead end.
+        if (sessionError) { markInvalid(sessionError.message); return; }
         if (session?.user) {
           markReady();
           return;

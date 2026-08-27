@@ -69,7 +69,15 @@ export default function CallIntelligenceReports() {
       return;
     }
     setSaving(true);
-    const { data: { user } } = await supabase.auth.getUser();
+    // created_by comes off this call; an unnoticed failure files the report
+    // under nobody.
+    const { data: userData, error: userError } = await supabase.auth.getUser();
+    if (userError) {
+      setSaving(false);
+      toast.error("Save failed", { description: userError.message });
+      return;
+    }
+    const user = userData.user;
     if (creating) {
       const { data, error } = await supabase
         .from("call_intelligence_reports")

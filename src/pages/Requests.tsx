@@ -304,11 +304,19 @@ export default function Requests() {
                 const ids = filtered.map((r) => r.id);
                 let commentsByRequest = new Map<string, string>();
                 if (ids.length) {
-                  const { data: comments } = await supabase
+                  const { data: comments, error: commentsError } = await supabase
                     .from("work_order_comments")
                     .select("work_order_id, body, created_at, user_id")
                     .in("work_order_id", ids)
                     .order("created_at", { ascending: true });
+                  // A CSV that quietly omits a column reads as "there were no
+                  // comments", and it leaves the app for a spreadsheet where
+                  // nobody can tell the difference. Stop rather than export it.
+                  if (commentsError) {
+                    console.error("Couldn't read work_order_comments", commentsError);
+                    toast.error("Export cancelled", { description: `Couldn't load request comments: ${commentsError.message}` });
+                    return;
+                  }
                   for (const c of comments || []) {
                     const author = profileMap.get((c as any).user_id) || "Unknown";
                     const when = (c as any).created_at ? format(new Date((c as any).created_at), "yyyy-MM-dd HH:mm") : "";

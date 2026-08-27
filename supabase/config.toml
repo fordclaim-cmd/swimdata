@@ -68,6 +68,22 @@ project_id = "nehptsmfefgekpbjflqg"
   [functions.billing-portal]
     verify_jwt = true
 
+  # --- Platform console (cross-tenant operator view), added 2026-08-27 ---
+  # PINNED EXPLICITLY, not left to the gateway default. This is the only
+  # endpoint on the platform that reads across every tenant; if the default
+  # ever flips, an unauthenticated request must still be rejected before the
+  # function body runs. The in-code allow-list check (public.platform_admins)
+  # and the check inside platform_company_roster() are the layers behind this
+  # one, not a substitute for it.
+  #
+  # verify_jwt = true is the OUTER check only, and it is NOT sufficient on its
+  # own: the gateway accepts the project's own service-role and anon keys as
+  # bearer tokens, because both are validly signed JWTs. The function therefore
+  # requires the token's `role` claim to be "authenticated" before it looks at
+  # anything else. Holding the service-role key gets a 401 here, by design.
+  [functions.platform-console]
+    verify_jwt = true
+
   # Stripe signs its deliveries with `stripe-signature`; it has no Supabase JWT.
   # Left unpinned this deployed with verify_jwt = true and the gateway rejected
   # every event with 401 UNAUTHORIZED_NO_AUTH_HEADER before the function's own

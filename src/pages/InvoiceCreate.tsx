@@ -158,35 +158,45 @@ export default function InvoiceCreate() {
       let quoteDiscountCents = 0;
       const quoteId: string | null = (job as any).quote_id || null;
 
+      // Every read below feeds a dollar figure on the invoice this page is about
+      // to prefill, so none of them may fail quietly. Throwing leaves the form
+      // blank and shows the query's error state; swallowing prefills a WRONG
+      // number, which is the version the customer receives.
       if ((job as any).quote_id) {
         // Fetch quote line items
-        const { data: qli } = await supabase
+        const { data: qli, error: qliError } = await supabase
           .from("quote_line_items")
           .select("description, quantity, unit_amount")
           .eq("quote_id", (job as any).quote_id)
           .order("sort_order");
+        if (qliError) throw qliError;
         if (qli && qli.length > 0) {
           items = qli.map((li: any) => ({ description: li.description, detailDescription: "", quantity: li.quantity, unit_amount: li.unit_amount / 100 }));
         }
 
         // Fetch quote to get total
-        const { data: quote } = await supabase
+        const { data: quote, error: quoteError } = await supabase
           .from("quotes")
           .select("amount_total, deposit_mode, deposit_type, deposit_value, tax_rate, discount_amount, deposit_paid_cents")
           .eq("id", (job as any).quote_id)
           .single();
+        if (quoteError) throw quoteError;
         if (quote) {
           quoteTotal = quote.amount_total;
           quoteTaxRate = toNumber((quote as any).tax_rate, 0);
           quoteDiscountCents = Math.round(toNumber((quote as any).discount_amount, 0));
         }
 
-        // Check for existing paid invoices linked to this job (deposits already collected)
-        const { data: paidInvoices } = await supabase
+        // Check for existing paid invoices linked to this job (deposits already
+        // collected). This is the deposit CREDIT: an unbound failure left the
+        // list empty, depositPaidCents at 0, and the customer was billed the
+        // full amount a second time for a deposit they had already paid.
+        const { data: paidInvoices, error: paidError } = await supabase
           .from("invoices")
           .select("amount_paid")
           .eq("job_id", jobId)
           .in("status", ["paid"]);
+        if (paidError) throw paidError;
 
         if (paidInvoices && paidInvoices.length > 0) {
           depositPaidCents = paidInvoices.reduce((sum: number, inv: any) => sum + (inv.amount_paid || 0), 0);
@@ -327,11 +337,21 @@ export default function InvoiceCreate() {
     if (editId || paymentDefaultsLoaded) return;
     let cancelled = false;
     (async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("company_settings")
         .select("default_payment_option, accept_online_invoice_payments")
         .maybeSingle();
       if (cancelled) return;
+      // accept_online_invoice_payments is a company-level OFF switch, and an
+      // unbound failure here fell through to the component defaults with card
+      // and ACH on — i.e. the setting failed open. Leave the toggles alone and
+      // say the defaults could not be read.
+      if (error) {
+        console.error("Couldn't read company payment defaults", error);
+        toast({ title: "Payment defaults unavailable", description: "Check the card/ACH options below before sending.", variant: "destructive" });
+        setPaymentDefaultsLoaded(true);
+        return;
+      }
       if (data && data.accept_online_invoice_payments !== false) {
         const opt = (data.default_payment_option as string) || "both";
         setAcceptCard(opt === "both" || opt === "card");

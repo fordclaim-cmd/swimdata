@@ -88,15 +88,47 @@ export default function Invoices() {
   // Date-only comparison — invoices flip past_due after their due day ends in local time.
   const todayIso = useMemo(() => format(new Date(), "yyyy-MM-dd"), []);
 
-  // Fetch invoices from the last 6 months for performance (covers all active billing cycles)
-  const invoiceLookback = useMemo(() => {
-    const d = new Date();
-    d.setMonth(d.getMonth() - 6);
-    return d.toISOString();
-  }, []);
+  // ONE definition of the selected window. It is the server-side filter, the
+  // query key, and the label on the summary cards, so the fetch and the control
+  // cannot disagree.
+  //
+  // This used to be a hidden 6-month `.gte("created_at", ...)` justified as
+  // "performance". That is the same defect the paging loop below was written to
+  // fix — a cap that silently drops the OLDEST invoices, exactly the delinquent
+  // ones — with months as the unit instead of rows: 89 of 1090 invoices in this
+  // tenant fell outside it and 15 of those were unpaid, $1,808.31 of
+  // receivables that never rendered. Worse, the control offered This year /
+  // Last year / custom and filtered CLIENT-SIDE over rows the fetch had never
+  // retrieved, so "Last year" answered confidently from data it did not have.
+  // The window is now whatever the operator picked, and "All" means all.
+  const [dateFrom, dateTo] = useMemo<[Date | null, Date | null]>(() => {
+    const now = new Date();
+    switch (dateRange) {
+      case "last_week": return [subDays(now, 7), now];
+      case "last_30": return [subDays(now, 30), now];
+      case "last_month": return [startOfMonth(subMonths(now, 1)), startOfMonth(now)];
+      case "this_year": return [startOfYear(now), now];
+      case "last_year": return [startOfYear(subYears(now, 1)), startOfYear(now)];
+      case "custom":
+        return [customFrom ? new Date(customFrom) : null, customTo ? new Date(customTo + "T23:59:59") : null];
+      default: return [null, null];
+    }
+  }, [dateRange, customFrom, customTo]);
+
+  const dateRangeLabel = ({
+    all: "All time",
+    last_week: "Last week",
+    last_30: "Last 30 days",
+    last_month: "Last month",
+    this_year: "This year",
+    last_year: "Last year",
+    custom: "Custom range",
+  } as const)[dateRange];
 
   const { data: invoices = [], isLoading } = useQuery({
-    queryKey: ["invoices"],
+    // Prefixed with "invoices" so the existing invalidateQueries(["invoices"])
+    // calls still match every window.
+    queryKey: ["invoices", dateRange, dateFrom?.toISOString() ?? null, dateTo?.toISOString() ?? null],
     queryFn: async () => {
       // PostgREST caps a response at 1000 rows. Ordered newest-first, that
       // silently dropped the OLDEST invoices — exactly the delinquent ones —
@@ -104,10 +136,12 @@ export default function Invoices() {
       const PAGE = 1000;
       const all: any[] = [];
       for (let from = 0; from < 50000; from += PAGE) {
-        const { data, error } = await supabase
+        let q = supabase
           .from("invoices")
-          .select("id, status, description, invoice_number, amount_due, amount_paid, due_date, created_at, customer_id, customers(name, email)")
-          .gte("created_at", invoiceLookback)
+          .select("id, status, description, invoice_number, amount_due, amount_paid, due_date, created_at, customer_id, customers(name, email)");
+        if (dateFrom) q = q.gte("created_at", dateFrom.toISOString());
+        if (dateTo) q = q.lte("created_at", dateTo.toISOString());
+        const { data, error } = await q
           .order("created_at", { ascending: false })
           .order("id")
           .range(from, from + PAGE - 1);
@@ -210,22 +244,46 @@ export default function Invoices() {
     staleTime: 5 * 60 * 1000,
   });
 
+  // This tab asks "who has NOT been billed this month", so it needs this
+  // month's invoices specifically. It used to read them out of the main list,
+  // which was safe only while that list was pinned to a fixed 6-month window
+  // that always contained the current month. Now that the list honours the
+  // operator's date range, picking "Last year" would have emptied this set and
+  // reported every monthly pool as uninvoiced. It reads its own month.
+  const { data: thisMonthInvoices = [] } = useQuery({
+    queryKey: ["invoices-this-month", thisMonthStart],
+    queryFn: async () =>
+      await paginateAll<any>((from, to) =>
+        supabase
+          .from("invoices")
+          .select("customer_id, status, created_at")
+          .gte("created_at", thisMonthStart)
+          // The client-side predicate this replaces read ["paid","sent","open"],
+          // but `open` is not a member of the invoice_status enum (draft, sent,
+          // partial, paid, void, bad_debt, refunded, partially_refunded), so it
+          // never matched anything. Sent server-side it is not merely dead — it
+          // is a 22P02 that fails the whole read. The effective set is kept
+          // exactly as it behaved: paid or sent.
+          .in("status", ["paid", "sent"])
+          .order("id")
+          .range(from, to),
+      ),
+    enabled: canAccess && activeTab === "uninvoiced",
+    staleTime: 60 * 1000,
+  });
+
   const uninvoicedList = useMemo(() => {
     if (activeTab !== "uninvoiced") return [];
     const subCustomerIds = new Set(activeSubscriptions.map((s: any) => s.customer_id));
     const subLocationIds = new Set(activeSubscriptions.map((s: any) => s.property_id).filter(Boolean));
     const autopayCustomerIds = new Set(autopayMethods.map((m: any) => m.customer_id));
-    const thisMonthInvoiceCustomerIds = new Set(
-      invoices
-        .filter((i: any) => i.created_at >= thisMonthStart && ["paid", "sent", "open"].includes(i.status))
-        .map((i: any) => i.customer_id)
-    );
+    const thisMonthInvoiceCustomerIds = new Set(thisMonthInvoices.map((i: any) => i.customer_id));
     return monthlyLocations.filter((loc: any) => {
       if (subLocationIds.has(loc.id) || subCustomerIds.has(loc.customer_id)) return false;
       if (autopayCustomerIds.has(loc.customer_id)) return false;
       return !thisMonthInvoiceCustomerIds.has(loc.customer_id);
     });
-  }, [activeTab, monthlyLocations, activeSubscriptions, autopayMethods, invoices, thisMonthStart]);
+  }, [activeTab, monthlyLocations, activeSubscriptions, autopayMethods, thisMonthInvoices]);
 
   const uninvoicedValue = useMemo(() => uninvoicedList.reduce((s: number, l: any) => s + (Number(l.service_cost) || 0), 0), [uninvoicedList]);
   const uninvoicedLoading = monthlyLoading || subsLoading || autopayLoading;
@@ -280,28 +338,9 @@ export default function Invoices() {
     else if (statusFilter === "not_yet_due") result = result.filter((inv) => !["paid", "void", "draft"].includes(inv.status) && inv._effectiveStatus !== "past_due");
     else if (statusFilter === "awaiting_all") result = result.filter((inv) => !["paid", "void", "draft"].includes(inv.status));
     else if (statusFilter !== "all") result = result.filter((inv) => inv._effectiveStatus === statusFilter);
-    // Date-range filter (by created_at); mirrors the Quotes page pattern.
-    const [dateFrom, dateTo] = ((): [Date | null, Date | null] => {
-      const now = new Date();
-      switch (dateRange) {
-        case "last_week": return [subDays(now, 7), now];
-        case "last_30": return [subDays(now, 30), now];
-        case "last_month": return [startOfMonth(subMonths(now, 1)), startOfMonth(now)];
-        case "this_year": return [startOfYear(now), now];
-        case "last_year": return [startOfYear(subYears(now, 1)), startOfYear(now)];
-        case "custom":
-          return [customFrom ? new Date(customFrom) : null, customTo ? new Date(customTo + "T23:59:59") : null];
-        default: return [null, null];
-      }
-    })();
-    if (dateFrom || dateTo) {
-      result = result.filter((inv) => {
-        const c = new Date(inv.created_at);
-        if (dateFrom && c < dateFrom) return false;
-        if (dateTo && c > dateTo) return false;
-        return true;
-      });
-    }
+    // No date filter here on purpose: the fetch above already applied the
+    // selected window server-side. Re-filtering client-side is what let the
+    // control offer ranges the fetch never went and got.
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       result = result.filter((inv) =>
@@ -325,7 +364,7 @@ export default function Invoices() {
       return 0;
     });
     return result;
-  }, [invoices, statusFilter, searchQuery, sortField, sortDir, dateRange, customFrom, customTo, todayIso]);
+  }, [invoices, statusFilter, searchQuery, sortField, sortDir, todayIso]);
 
   const { visibleItems: visibleInvoices, hasMore: invoicesHasMore, sentinelRef: invoicesSentinel } = useInfiniteScroll(filteredInvoices);
 
@@ -770,7 +809,7 @@ export default function Invoices() {
           <Card className="border-border">
             <CardContent className="p-4 md:p-5">
               <h3 className="font-semibold text-sm text-muted-foreground mb-1">Issued</h3>
-              <p className="text-xs text-muted-foreground mb-2">Last 6 months</p>
+              <p className="text-xs text-muted-foreground mb-2">{dateRangeLabel}</p>
               <p className="text-3xl font-bold text-foreground">{stats.totalInvoices}</p>
               <p className="text-xs text-muted-foreground mt-1">{formatDollars(stats.totalAmount)}</p>
             </CardContent>
@@ -779,7 +818,7 @@ export default function Invoices() {
           <Card className="border-border">
             <CardContent className="p-4 md:p-5">
               <h3 className="font-semibold text-sm text-muted-foreground mb-1">Average invoice</h3>
-              <p className="text-xs text-muted-foreground mb-2">Last 6 months</p>
+              <p className="text-xs text-muted-foreground mb-2">{dateRangeLabel}</p>
               <p className="text-3xl font-bold text-foreground">{formatCents(Math.round(stats.avgInvoice))}</p>
             </CardContent>
           </Card>
@@ -787,7 +826,7 @@ export default function Invoices() {
           <Card className="border-border">
             <CardContent className="p-4 md:p-5">
               <h3 className="font-semibold text-sm text-muted-foreground mb-1">Paid invoices</h3>
-              <p className="text-xs text-muted-foreground mb-2">Last 6 months</p>
+              <p className="text-xs text-muted-foreground mb-2">{dateRangeLabel}</p>
               <p className="text-3xl font-bold text-foreground">{stats.paidCount}</p>
               <p className="text-xs text-muted-foreground mt-1">of {stats.totalInvoices} total</p>
             </CardContent>

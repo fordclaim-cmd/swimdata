@@ -31,16 +31,36 @@ Deno.serve(async (req) => {
     const supabaseAdmin = caller.supabase;
 
     // Get all users with profiles and roles — the caller's tenant only.
-    const { data: profiles } = await supabaseAdmin
+    const { data: profiles, error: profilesError } = await supabaseAdmin
       .from("profiles")
       .select("user_id, full_name, agent_type, phone, avatar_url, created_at, username")
       .eq("company_id", caller.companyId)
       .order("full_name");
+    // profiles IS the team list — an empty read renders "no users" for a tenant
+    // that has plenty, which reads as a permissions problem and sends the admin
+    // looking in the wrong place. Answer honestly instead.
+    if (profilesError) {
+      console.error("[list-users] profile lookup failed:", profilesError);
+      return new Response(
+        JSON.stringify({ error: "Could not load the team list" }),
+        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
 
-    const { data: roles } = await supabaseAdmin
+    const { data: roles, error: rolesError } = await supabaseAdmin
       .from("user_roles")
       .select("user_id, role")
       .eq("company_id", caller.companyId);
+    // Missing roles silently default to ["agent"] below, so a failed read
+    // demotes every admin and manager on screen — the same failure the
+    // listUsers note describes, one column over.
+    if (rolesError) {
+      console.error("[list-users] role lookup failed:", rolesError);
+      return new Response(
+        JSON.stringify({ error: "Could not load team roles" }),
+        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
 
     // Get auth users for email & status. auth.admin.listUsers is NOT
     // tenant-aware — it returns every user on the platform — so restrict it to

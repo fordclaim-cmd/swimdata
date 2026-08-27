@@ -66,3 +66,54 @@ Deno.test("deposit amount: flat deposit value converts dollars to cents", () => 
   const flat = { amount_total: 500000, deposit_mode: "deposit", deposit_type: "flat", deposit_value: 250 };
   assertEquals(deriveCharge(flat, undefined).charge, 25000);
 });
+
+// ── "Has this quote's deposit already been paid?" ─────────────────────────────
+//
+// Mirrors the description filter in index.ts. Three routes record a deposit and
+// each writes its own description:
+//   office  (src/pages/CollectDeposit.tsx)  `Deposit for Quote #<first 8 of the id>`
+//   portal  (client-portal)                 `Deposit for Quote <first 8 of the id>`
+//   webhook (stripe-webhook)                `Deposit for Quote #<quote_number>`
+// A description is not a key, and this is what it costs: keep this mirror in
+// step with index.ts and with client-portal's depositDescriptionMatcher.
+function escapeForRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesQuote(quote: { id: string; quote_number: number | null }, description: string | null) {
+  const idPrefix = String(quote.id).slice(0, 8).toUpperCase();
+  const quoteNumberRe = quote.quote_number == null
+    ? null
+    : new RegExp(`#${escapeForRegExp(String(quote.quote_number))}(?!\\d)`);
+  const d = (description || "").toUpperCase();
+  return d.includes(idPrefix) || (quoteNumberRe !== null && quoteNumberRe.test(d));
+}
+
+const Q30 = { id: "6e9c8c35-c3bc-447b-9f4c-f24edd5a126e", quote_number: 30 };
+
+Deno.test("deposit match: sees the webhook's quote-number format", () => {
+  assertEquals(matchesQuote(Q30, "Deposit for Quote #30"), true);
+});
+
+Deno.test("deposit match: sees the office's `#<id prefix>` format", () => {
+  assertEquals(matchesQuote(Q30, "Deposit for Quote #6E9C8C35"), true);
+});
+
+Deno.test("deposit match: sees the portal's bare `<id prefix>` format", () => {
+  assertEquals(matchesQuote(Q30, "Deposit for Quote 6E9C8C35"), true);
+});
+
+Deno.test("deposit match: #30 does NOT swallow #302", () => {
+  // Proven live on the volume tenant: with only quote #302's deposit invoice
+  // present, the unanchored `.includes("#30")` this replaces reported 10000
+  // cents already paid on quote #30 and refused a deposit that had never been
+  // paid. Quote numbers there run 1..302, so `#1` was a prefix of 100 others.
+  assertEquals(matchesQuote(Q30, "Deposit for Quote #302"), false);
+  assertEquals(matchesQuote({ id: "00000000-0000-0000-0000-000000000000", quote_number: 1 }, "Deposit for Quote #100"), false);
+});
+
+Deno.test("deposit match: a quote with no number still matches on the id prefix", () => {
+  const q = { id: "6e9c8c35-c3bc-447b-9f4c-f24edd5a126e", quote_number: null };
+  assertEquals(matchesQuote(q, "Deposit for Quote 6E9C8C35"), true);
+  assertEquals(matchesQuote(q, "Deposit for Quote #302"), false);
+});

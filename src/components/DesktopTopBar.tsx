@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
-import { Search, Users, Waves, X, User as UserIcon, LogOut, Bell, Sparkles } from "lucide-react";
+import { Search, Users, Waves, X, User as UserIcon, LogOut, Bell } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/useAuth";
@@ -14,7 +14,6 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { fetchProfile } from "@/lib/pool-data";
 import ActivityFeedSheet from "@/components/ActivityFeedSheet";
-import PoolieAISheet from "@/components/PoolieAISheet";
 
 interface QuickResult {
   id: string;
@@ -54,7 +53,6 @@ export default function DesktopTopBar() {
   const { user, signOut } = useAuth();
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
-  const [poolieOpen, setPoolieOpen] = useState(false);
   const [feedOpen, setFeedOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -292,16 +290,6 @@ export default function DesktopTopBar() {
         )}
       </div>
 
-      {/* Poolie AI */}
-      <button
-        onClick={() => setPoolieOpen(true)}
-        aria-label="Poolie AI"
-        title="Poolie AI"
-        className="h-9 w-9 rounded-full flex items-center justify-center text-foreground hover:bg-muted/60 transition-[transform,background-color] duration-150 active:scale-95 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30"
-      >
-        <Sparkles className="h-5 w-5" strokeWidth={2.5} />
-      </button>
-
       {/* Notifications */}
       <button
         onClick={() => setFeedOpen(true)}
@@ -313,8 +301,6 @@ export default function DesktopTopBar() {
       </button>
 
       <ActivityFeedSheet open={feedOpen} onOpenChange={setFeedOpen} />
-
-      <PoolieAISheet open={poolieOpen} onOpenChange={setPoolieOpen} />
 
       {/* User avatar menu - always render when authenticated */}
       {user ? (

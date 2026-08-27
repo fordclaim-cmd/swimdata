@@ -449,7 +449,11 @@ export default function AdminImportExport() {
             let customerId = customerCache.get(customerName.toLowerCase().trim());
             if (!customerId) {
               // Double-check the DB to avoid creating duplicates when the cache misses.
-              const { data: found } = await supabase.from("customers").select("id").ilike("name", customerName).limit(1).maybeSingle();
+              // Unbound, a failure here reads as "no such customer" and the
+              // insert below runs — once per row, so one bad read partway
+              // through a CSV duplicates the rest of the customer list.
+              const { data: found, error: lookupError } = await supabase.from("customers").select("id").ilike("name", customerName).limit(1).maybeSingle();
+              if (lookupError) throw new Error(`Couldn't check whether "${customerName}" already exists: ${lookupError.message}`);
               if (found) {
                 customerId = found.id;
               } else {
@@ -569,7 +573,11 @@ export default function AdminImportExport() {
 
         let customerId = customerCache.get(customerName.toLowerCase());
         if (!customerId) {
-          const { data: existing } = await supabase.from("customers").select("id").ilike("name", customerName).maybeSingle();
+          // Same duplicate guard as the route import above: a discarded error
+          // here means every remaining row inserts a fresh copy of a customer
+          // that already exists.
+          const { data: existing, error: lookupError } = await supabase.from("customers").select("id").ilike("name", customerName).maybeSingle();
+          if (lookupError) throw new Error(`Couldn't check whether "${customerName}" already exists: ${lookupError.message}`);
           if (existing) { customerId = existing.id; }
           else {
             const { data: created, error } = await supabase.from("customers").insert({

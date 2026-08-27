@@ -1,5 +1,5 @@
 import { isMissedStop } from "@/lib/visit-status";
-import { openNavigation, getNavigationUrl, getMultiStopNavigationUrl } from "@/lib/pool-data";
+import { openNavigation, getNavigationUrl, getMultiStopNavigationUrl, serviceDaysOf } from "@/lib/pool-data";
 import { markVisitNavigated } from "@/lib/visit-start";
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
@@ -16,6 +16,7 @@ import { format } from "date-fns";
 import { cacheGet, cacheSet, formatCachedAt } from "@/lib/offline-cache";
 import { cacheLocationDetail, cacheVisitDetail } from "@/lib/offline-route-cache";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
+import { resolveLocationNames } from "@/lib/location-embed";
 import PullToRefresh from "@/components/PullToRefresh";
 import { toast } from "sonner";
 import {
@@ -47,6 +48,12 @@ function raceTimeout<T>(p: PromiseLike<T>, ms = 6000): Promise<T | { __timeout: 
 
 const DAY_LABELS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
+// The name/address/city/state/zip every stop row prints, read off `properties`
+// with the `locations` view's column names aliased back on. The view would add
+// three laterals per row for pool, route and agreement data nothing here shows.
+const STOP_LOCATION =
+  "locations:properties(name:nickname,address:line1,city,state,zip:postal_code,customers(name))";
+
 interface Loc {
   id: string;
   name: string;
@@ -54,8 +61,15 @@ interface Loc {
   city: string | null;
   state: string | null;
   day_of_week: number;
+  /** Every weekday this tech services the pool. A 3x-weekly pool has three. */
+  service_days?: number[];
   customers: { name: string } | null;
 }
+
+/** A `locations` row as it comes back with its route assignments still nested. */
+type FetchedLoc = Omit<Loc, "service_days"> & {
+  route_assignments?: { day_of_week: number | null }[] | null;
+};
 
 interface VisitRow {
   id: string;
@@ -129,9 +143,23 @@ export default function MyRoutes() {
         paginateAll<any>((from, to) =>
           supabase
             .from("locations")
-            .select("id, name, address, city, state, day_of_week, customers(name)")
+            // Stays on the view for the address block, but the route data comes
+            // from the EMBED, not the view's scalars. The view's route lateral
+            // is `ORDER BY created_at, id LIMIT 1`, so `day_of_week` is one of
+            // this pool's days and `assigned_agent_id` is one of its techs.
+            // MEASURED on the volume tenant, organic rows only: this tech holds
+            // 928 active assignments across 758 pools, so the scalar hides 170
+            // of their own service days — a Mon/Wed/Fri pool renders as Monday
+            // while the same screen calls it "3x weekly".
+            // The embed is filtered rather than the outer row: `!inner` keeps a
+            // pool when ANY active assignment on it is this tech's, and the
+            // nested rows carry every day they work it. PostgREST nests a
+            // to-many embed instead of multiplying the outer row, so one pool is
+            // still one row and range paging stays exact.
+            .select("id, name, address, city, state, day_of_week, route_assignments!inner(day_of_week, agent_id, active), customers(name)")
             .eq("active", true)
-            .eq("assigned_agent_id", user!.id)
+            .eq("route_assignments.agent_id", user!.id)
+            .eq("route_assignments.active", true)
             .order("address")
             .order("id")
             .range(from, to),
@@ -145,7 +173,13 @@ export default function MyRoutes() {
         return cached?.data ?? [];
       }
       const { data } = raced as { data: any };
-      const rows = (data || []) as unknown as Loc[];
+      // Flatten the embed to the day list the screen groups on and drop the
+      // nested rows: the offline cache holds this verbatim, and a shape it
+      // already understands survives a version skew better than raw joins.
+      const rows = ((data || []) as unknown as FetchedLoc[]).map(({ route_assignments, ...loc }) => ({
+        ...loc,
+        service_days: serviceDaysOf({ day_of_week: loc.day_of_week, route_assignments }),
+      })) as Loc[];
       rows.forEach((loc) => cacheLocationDetail(loc));
       cacheSet("my-routes-locations", rows, user!.id);
       return rows;
@@ -168,7 +202,10 @@ export default function MyRoutes() {
       const raced = await raceTimeout(
         supabase
           .from("visits")
-          .select("id, scheduled_time, status, property_id, route_order, locations(name, address, city, state, zip, customers(name))")
+          // The stop row prints a name, an address and a city/state/zip, all plain
+          // columns on `properties`. Asking the `locations` view for them bought
+          // three per-row laterals whose output nothing here reads.
+          .select("id, scheduled_time, status, property_id, route_order, " + STOP_LOCATION)
           .eq("agent_id", user!.id)
           .eq("scheduled_date", todayStr)
           .order("route_order", { ascending: true })
@@ -179,7 +216,9 @@ export default function MyRoutes() {
         return { rows: [], fromCache: false, savedAt: Date.now() };
       }
       const { data } = raced as { data: any };
-      const rows = (data || []) as unknown as VisitRow[];
+      // `properties.nickname` is blank on most pools; the view folded in the
+      // street line, and the row still expects that one `name`.
+      const rows = resolveLocationNames((data || []) as unknown as VisitRow[]);
       rows.forEach(cacheVisitDetail);
       cacheSet(cacheName, rows, user!.id);
       return { rows, fromCache: false, savedAt: Date.now() };
@@ -213,13 +252,13 @@ export default function MyRoutes() {
       const raced = await raceTimeout(Promise.all([
         supabase
           .from("jobs")
-          .select("id, title, job_type, scheduled_time, status, route_order, customers(name, address, city, state, zip), locations(name, address, city, state, zip, customers(name))")
+          .select("id, title, job_type, scheduled_time, status, route_order, customers(name, address, city, state, zip), " + STOP_LOCATION)
           .eq("assigned_agent_id", user!.id)
           .eq("scheduled_date", todayStr)
           .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]),
         supabase
           .from("work_orders")
-          .select("id, title, description, work_order_type, scheduled_time, status, route_order, location_override, customers(name, address, city, state, zip), locations(name, address, city, state, zip, customers(name))")
+          .select("id, title, description, work_order_type, scheduled_time, status, route_order, location_override, customers(name, address, city, state, zip), " + STOP_LOCATION)
           .eq("assigned_to", user!.id)
           .eq("scheduled_date", todayStr)
           .not("status", "in", "(closed,cancelled)"),
@@ -227,6 +266,8 @@ export default function MyRoutes() {
       if ((raced as any).__timeout) return cached?.data ?? [];
       const [jobsRes, reqRes] = raced as any;
       if (jobsRes.error && reqRes.error) return cached?.data ?? [];
+      if (!jobsRes.error) resolveLocationNames(jobsRes.data || []);
+      if (!reqRes.error) resolveLocationNames(reqRes.data || []);
       const jobs: ExtraStop[] = ((jobsRes.data as any[]) || []).map((j) => ({
         id: j.id,
         kind: "job",
@@ -276,7 +317,7 @@ export default function MyRoutes() {
       .channel(`my-routes-${user.id}-${todayStr}`)
       .on("postgres_changes", { event: "*", schema: "public", table: "visits" }, refresh)
       .on("postgres_changes", { event: "*", schema: "public", table: "jobs" }, refresh)
-      .on("postgres_changes", { event: "*", schema: "public", table: "requests" }, refresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "work_orders" }, refresh)
       .subscribe();
     const onVisible = () => {
       if (document.visibilityState === "visible") refresh();
@@ -290,11 +331,17 @@ export default function MyRoutes() {
 
   const todayDay = new Date().getDay();
 
-  // Group locations by day_of_week
+  // Group locations by every day they are serviced, not by one of them.
+  // A pool belongs in as many buckets as it has route assignments for this
+  // tech: Mon/Wed/Fri is three appearances, which is what "3x weekly" means and
+  // what the tech drives. `serviceDaysOf` falls back to the single scalar for a
+  // row that came from the offline cache before the day list was stored.
   const byDay = useMemo(() => {
     const groups: Record<number, Loc[]> = { 0: [], 1: [], 2: [], 3: [], 4: [], 5: [], 6: [] };
     locations.forEach((l) => {
-      if (typeof l.day_of_week === "number" && groups[l.day_of_week]) groups[l.day_of_week].push(l);
+      serviceDaysOf(l).forEach((day) => {
+        if (groups[day]) groups[day].push(l);
+      });
     });
     return groups;
   }, [locations]);

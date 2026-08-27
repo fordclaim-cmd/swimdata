@@ -33,6 +33,7 @@ import { Input } from "@/components/ui/input";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import MobileHeader from "@/components/MobileHeader";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { useUnreadLeads } from "@/hooks/useUnreadLeads";
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
@@ -795,7 +796,7 @@ export default function Leads() {
     useSensor(TouchSensor, { activationConstraint: { delay: 180, tolerance: 8 } })
   );
 
-  const { data: leads = [], isLoading } = useQuery({
+  const { data: leads = [], isLoading, isError, error: leadsError, refetch: refetchLeads } = useQuery({
     queryKey: ["leads-pipeline"],
     queryFn: async () => {
       const customers = await paginateAll<any>((from, to) =>
@@ -817,10 +818,23 @@ export default function Leads() {
 
       // Last contact = most recent Quo (OpenPhone) call or text, either direction.
       // Computed server-side so it isn't capped by row limits on the comms tables.
-      const [{ data: contacts }, { data: stats }] = await Promise.all([
+      // These two are not decoration. `last_contacted_at` drives the stale-24h
+      // flag, the touch counter against MIN_LEAD_TOUCHES, and the DEFAULT SORT
+      // (nulls first). Promise.all resolves a failed rpc as { data: null,
+      // error }, so discarding these errors did not blank those columns -- it
+      // set every lead to "never contacted, 0 touches" and floated the whole
+      // pipeline to the top of the follow-up list. The operator then re-calls
+      // customers who were called this morning, and nothing on screen says so.
+      //
+      // `(supabase as any).rpc(...)` also hides this call from the
+      // no-unchecked-supabase-error rule: unwindChain does not step through a
+      // TSAsExpression, so the chain never resolves back to the client.
+      const [{ data: contacts, error: contactsErr }, { data: stats, error: statsErr }] = await Promise.all([
         (supabase as any).rpc("get_lead_last_contact"),
         (supabase as any).rpc("get_lead_comm_stats"),
       ]);
+      if (contactsErr) throw contactsErr;
+      if (statsErr) throw statsErr;
       const lastMap = new Map<string, string>();
       (contacts || []).forEach((r: any) => {
         if (r.customer_id && r.last_contacted_at) lastMap.set(r.customer_id, r.last_contacted_at);
@@ -867,20 +881,22 @@ export default function Leads() {
   const fireConversionWebhook = async (lead: Lead) => {
     try {
       // Fetch webhook URL from company settings
-      const { data: settings } = await supabase
+      const { data: settings, error: settingsError } = await supabase
         .from("company_settings")
         .select("google_ads_webhook_url")
         .maybeSingle();
+      if (settingsError) console.error("Couldn't read company_settings", settingsError);
 
       const webhookUrl = settings?.google_ads_webhook_url;
       if (!webhookUrl) return;
 
       // Fetch full customer data for attribution fields
-      const { data: customer } = await supabase
+      const { data: customer, error: customerError } = await supabase
         .from("customers")
         .select("name, email, phone, lead_source, utm_source, utm_medium, utm_campaign, campaign_name, form_name, ad_name")
         .eq("id", lead.id)
         .single();
+      if (customerError) console.error("Couldn't read customers", customerError);
 
       if (!customer) return;
 
@@ -1088,6 +1104,15 @@ export default function Leads() {
         <div className="flex items-center justify-center py-20">
           <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
         </div>
+      ) : isError ? (
+        // `leads = []` is the default on failure, so without this the board
+        // renders its columns with no cards -- indistinguishable from a
+        // pipeline that is genuinely empty.
+        <QueryErrorState
+          title="Couldn't load the lead pipeline"
+          error={leadsError}
+          onRetry={() => refetchLeads()}
+        />
       ) : view === "list" ? (
         <LeadListView leads={leads} search={search} />
       ) : (

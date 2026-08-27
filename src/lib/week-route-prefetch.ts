@@ -16,6 +16,7 @@ import { cacheSet } from "@/lib/offline-cache";
 import { cacheVisitDetail } from "@/lib/offline-route-cache";
 import { VISIT_TYPE_LABELS } from "@/lib/pool-data";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import { LOCATION_EMBED, LOCATION_EMBED_NOTES, resolveLocationNames } from "@/lib/location-embed";
 
 const ROUTE_CACHE_VERSION = "v7";
 const MIN_INTERVAL_MS = 10 * 60 * 1000; // don't re-warm more than every 10 min
@@ -115,6 +116,9 @@ export async function prefetchCurrentWeekRoutes(techId: string | null | undefine
         (rFrom, rTo) =>
           supabase
             .from("visits")
+            // Keeps the `locations` view on purpose. These rows go straight into
+            // cacheVisitDetail, and the offline visit page reads pool_size and
+            // assigned_agent_id — both produced only by the view's laterals.
             .select("*, locations(*, customers(*))")
             .eq("agent_id", techId)
             .gte("scheduled_date", from)
@@ -127,7 +131,7 @@ export async function prefetchCurrentWeekRoutes(techId: string | null | undefine
         (rFrom, rTo) =>
           supabase
             .from("jobs")
-            .select("*, customers(name), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+            .select("*, customers(name), " + LOCATION_EMBED_NOTES)
             .eq("assigned_agent_id", techId)
             .gte("scheduled_date", from)
             .lte("scheduled_date", to)
@@ -140,7 +144,7 @@ export async function prefetchCurrentWeekRoutes(techId: string | null | undefine
         (rFrom, rTo) =>
           supabase
             .from("work_orders")
-            .select("id, title, description, work_order_type, status, updated_at, scheduled_date, scheduled_time, route_order, property_id, customers(name), locations(id, name, address, city, state, zip, lat, lng, gate_code, notes, customers(name))")
+            .select("id, title, description, work_order_type, status, updated_at, scheduled_date, scheduled_time, route_order, property_id, customers(name), " + LOCATION_EMBED_NOTES)
             .eq("assigned_to", techId)
             .gte("scheduled_date", from)
             .lte("scheduled_date", to)
@@ -152,6 +156,12 @@ export async function prefetchCurrentWeekRoutes(techId: string | null | undefine
     ]);
 
     if (visitsRes.error) return; // leave any previous cache intact
+
+    // The job/work-order embeds read `properties`, whose `name` is the raw
+    // nickname. Fold the street line back in once, in place, before either of
+    // the two passes below reads these rows.
+    if (!jobsRes.error) resolveLocationNames(jobsRes.data || []);
+    if (!requestsRes.error) resolveLocationNames(requestsRes.data || []);
 
     const techName = profileRes.data?.full_name || "Technician";
     const visits = (visitsRes.data || []) as any[];
@@ -314,7 +324,7 @@ export async function prefetchCurrentWeekDashboard(userId: string | null | undef
       pagedRows((rFrom, rTo) =>
         supabase
           .from("visits")
-          .select("id,agent_id,property_id,route_assignment_id,scheduled_date,scheduled_time,status,visit_type,notes,skip_reason,missed_reason,route_order,started_at,completed_at,no_photo_confirmed,created_at,created_by,locations(id,name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))")
+          .select("id,agent_id,property_id,route_assignment_id,scheduled_date,scheduled_time,status,visit_type,notes,skip_reason,missed_reason,route_order,started_at,completed_at,no_photo_confirmed,created_at,created_by," + LOCATION_EMBED)
           .gte("scheduled_date", from)
           .lte("scheduled_date", to)
           .neq("status", "cancelled")
@@ -325,7 +335,7 @@ export async function prefetchCurrentWeekDashboard(userId: string | null | undef
         (rFrom, rTo) =>
           supabase
             .from("jobs")
-            .select("*, customers(name, address, city, state, zip), locations(id, name, address, city, state, zip, lat, lng, gate_code, pet_info, service_notes, customers(name))")
+            .select("*, customers(name, address, city, state, zip), " + LOCATION_EMBED)
             .gte("scheduled_date", from)
             .lte("scheduled_date", to)
             .in("status", ["unscheduled", "scheduled", "in_progress", "complete"])
@@ -337,7 +347,7 @@ export async function prefetchCurrentWeekDashboard(userId: string | null | undef
         (rFrom, rTo) =>
           supabase
             .from("work_orders")
-            .select("id, title, work_order_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), locations(id, name,address,city,state,zip,lat,lng,gate_code,pet_info,service_notes,customers(name))")
+            .select("id, title, work_order_type, status, scheduled_date, scheduled_time, route_order, property_id, assigned_to, description, location_override, customers(name, address, city, state, zip), " + LOCATION_EMBED)
             .gte("scheduled_date", from)
             .lte("scheduled_date", to)
             .not("status", "in", "(closed,cancelled)")
@@ -349,6 +359,10 @@ export async function prefetchCurrentWeekDashboard(userId: string | null | undef
     ]);
 
     if (visitsRes.error) return;
+    // Same fold-in as above: these three feed the day-board cache directly.
+    resolveLocationNames(visitsRes.data || []);
+    if (!jobsRes.error) resolveLocationNames(jobsRes.data || []);
+    if (!requestsRes.error) resolveLocationNames(requestsRes.data || []);
     if (techsResult.length > 0) cacheSet(`route-dash-${ROUTE_CACHE_VERSION}-techs-all`, techsResult);
 
     for (const date of dates) {

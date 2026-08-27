@@ -77,13 +77,14 @@ export default function StopDetailsDrawer({
 
   async function loadPhotos() {
     if (!visit?.id) { setPhotos([]); return; }
-    const { data } = await supabase
+    const { data, error: locationPhotosError } = await supabase
       .from("location_photos")
       .select("photo_url")
       .eq("visit_id", visit.id)
       .is("deleted_at", null)
       .order("created_at", { ascending: false })
       .limit(12);
+    if (locationPhotosError) console.error("Couldn't read location_photos", locationPhotosError);
     const paths = (data || []).map((p: any) => p.photo_url).filter(Boolean);
     if (!paths.length) { setPhotos([]); return; }
     const map = await resolveSignedUrls(paths, { width: 300, height: 300, quality: 70 });

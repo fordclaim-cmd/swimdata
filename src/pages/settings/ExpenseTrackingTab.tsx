@@ -39,10 +39,11 @@ export default function ExpenseTrackingTab() {
   const [savingMileage, setSavingMileage] = useState(false);
   useEffect(() => {
     (async () => {
-      const { data } = await supabase
+      const { data, error: companySettingsError } = await supabase
         .from("company_settings")
         .select("mileage_rate_cents")
         .maybeSingle();
+      if (companySettingsError) console.error("Couldn't read company_settings", companySettingsError);
       if (data?.mileage_rate_cents != null) setMileageCents(data.mileage_rate_cents);
     })();
   }, []);

@@ -26,26 +26,111 @@ import type { Page } from "@playwright/test";
  * 409 also means "already_subscribed" or "no_subscription", which are unrelated
  * conditions on the very same money surface.
  *
- * The test tenant deliberately has stripe_connect_account_id = null, so the
- * code is always 'not_connected'. Nothing here calls connect-onboarding
- * action:'start' — that creates a real Express account, cannot be undone, and
- * would silently retire every assertion in this file.
+ * ─── THE GATE HAS THREE STATES, NOT TWO ────────────────────────────────────
+ *
+ * This file used to hardcode `code === 'not_connected'`, because the test
+ * tenant had stripe_connect_account_id = null and nothing here calls
+ * connect-onboarding action:'start'. Someone then onboarded the tenant by hand
+ * and sixteen assertions went red — not because the gate broke, but because it
+ * moved to its SECOND fail-closed state and the tests only knew about the
+ * first. Sixteen red rows for working code is how a suite gets ignored.
+ *
+ * _shared/stripe-connect.ts refuses in two distinct ways, and they are not
+ * interchangeable:
+ *
+ *   no stripe_connect_account_id            -> 409 not_connected
+ *   account, connect_charges_enabled false  -> 409 charges_disabled
+ *   account, charges enabled                -> no refusal; money moves
+ *
+ * So the expected code is DERIVED, per test, from the same two columns
+ * `connectedStripe` itself reads — not asserted from memory. That keeps the
+ * assertion exact (a gate that answered not_connected while an account exists
+ * would have stopped consulting charges_enabled, and fails here), keeps it
+ * honest as the tenant's onboarding progresses, and restores full
+ * `not_connected` coverage the instant this suite is pointed at a tenant with
+ * no Connect account.
+ *
+ * THE REFUSAL IS STILL THE ASSERTION. Both codes mean the same thing about
+ * money: there is no Stripe client, so there is no code path that charges a
+ * card. What changed is which sentence the office is shown, and the UI branches
+ * on the code to decide between "connect an account" and "Stripe is still
+ * verifying you".
+ *
+ * The third state is the dangerous one for a TEST, not for a user: with charges
+ * enabled these endpoints succeed, open real Checkout sessions and charge real
+ * cards. Every test below that drives a charge refuses to run in that state and
+ * says why, rather than quietly passing or quietly spending.
+ *
+ * Nothing here calls connect-onboarding action:'start' — that creates a real
+ * connected account and cannot be undone.
  */
 
-/** 409 + a code the UI can branch on. Both halves matter — see the header. */
+/** The two ways the gate says no. Both are fail-closed; neither moves money. */
+type RefusalCode = "not_connected" | "charges_disabled";
+
+interface GateState {
+  accountId: string | null;
+  chargesEnabled: boolean;
+  /** The code the gate must answer with, or null when the gate is open. */
+  expected: RefusalCode | null;
+}
+
+/**
+ * What this tenant's gate must do, read from the columns the gate reads.
+ *
+ * Deliberately the DB row and not connect-onboarding's `status` action: status
+ * asks Stripe live and writes the answer back, so using it here would let the
+ * expectation and the behaviour drift apart mid-test, and would make every
+ * assertion in this file depend on a Stripe round-trip.
+ */
+async function gateState(page: Page): Promise<GateState> {
+  const [row] = (await restSelect(
+    page,
+    "companies?select=stripe_connect_account_id,connect_charges_enabled&limit=1",
+  )) as Array<{ stripe_connect_account_id: string | null; connect_charges_enabled: boolean | null }>;
+
+  const accountId = row?.stripe_connect_account_id ?? null;
+  const chargesEnabled = row?.connect_charges_enabled === true;
+  return {
+    accountId,
+    chargesEnabled,
+    expected: !accountId ? "not_connected" : !chargesEnabled ? "charges_disabled" : null,
+  };
+}
+
+/**
+ * Refuse to drive a charge against a tenant that can actually take one.
+ *
+ * Not a convenience skip: on a charges-enabled tenant every assertion below
+ * would be testing a live payment path with a real Stripe account behind it.
+ * The message names the tenant so nobody has to guess which deployment the run
+ * was pointed at.
+ */
+function skipIfChargesEnabled(gate: GateState): void {
+  test.skip(
+    gate.expected === null,
+    `This tenant's Stripe account (${gate.accountId}) has charges ENABLED, so the fail-closed ` +
+      `path does not exist for it and driving these endpoints would open real Checkout sessions. ` +
+      `Point the suite at a tenant that has not finished onboarding to exercise the refusals.`,
+  );
+}
+
+/** 409 + the code this tenant's state demands. Both halves matter — see the header. */
 function expectConnectRefusal(
   res: { status: number; body: string; json: unknown },
   where: string,
+  expected: RefusalCode,
 ) {
   const code = (res.json as { code?: string } | null)?.code;
   expect(
     res.status,
-    `${where} did not refuse without Stripe Connect — it answered ${res.status}:\n  ${res.body.slice(0, 400)}`,
+    `${where} did not refuse without a usable Stripe Connect account — it answered ${res.status}:\n  ${res.body.slice(0, 400)}`,
   ).toBe(409);
   expect(
     code,
-    `${where} refused but without a code the UI can act on:\n  ${res.body.slice(0, 400)}`,
-  ).toBe("not_connected");
+    `${where} refused, but with code "${code}" where this tenant's state demands "${expected}". ` +
+      `A gate that stops distinguishing the two states shows the office the wrong instruction:\n  ${res.body.slice(0, 400)}`,
+  ).toBe(expected);
 }
 
 interface InvoiceRow {
@@ -196,6 +281,9 @@ test.describe("Stripe Connect gating — a homeowner's card", () => {
   });
 
   test("collect_payment by card or ACH is refused, not routed to the platform", async ({ signedIn }) => {
+    const gate = await gateState(signedIn);
+    skipIfChargesEnabled(gate);
+
     const inv = await invoiceWithBalance(signedIn);
     if (!inv) test.skip(true, "No invoice on this account has an outstanding balance");
 
@@ -212,7 +300,7 @@ test.describe("Stripe Connect gating — a homeowner's card", () => {
         allocations: [{ invoice_id: inv!.id, amount_cents: 1 }],
         origin: "http://localhost:8080",
       });
-      expectConnectRefusal(res, `collect_payment method="${method}"`);
+      expectConnectRefusal(res, `collect_payment method="${method}"`, gate.expected!);
 
       // A checkout URL would be the regression: it means a card form opened
       // against an account we cannot pay out from.
@@ -231,6 +319,9 @@ test.describe("Stripe Connect gating — a homeowner's card", () => {
     // touches Stripe — so the covered path is the one that cannot regress into
     // a mis-routed charge. This is the other one: it creates a Stripe Customer
     // and a Stripe Invoice, and the local insert sits AFTER both.
+    const gate = await gateState(signedIn);
+    skipIfChargesEnabled(gate);
+
     const customers = (await restSelect(signedIn, "customers?select=id&limit=1")) as Array<{ id: string }>;
     const customerId = customers[0]?.id;
     if (!customerId) test.skip(true, "No customers on this account");
@@ -242,7 +333,7 @@ test.describe("Stripe Connect gating — a homeowner's card", () => {
       line_items: [{ description: marker, quantity: 1, unit_amount: 1 }],
       description: marker,
     });
-    expectConnectRefusal(res, "manage-invoices create (non-draft)");
+    expectConnectRefusal(res, "manage-invoices create (non-draft)", gate.expected!);
 
     // The second assertion is the one that catches a future reordering: if the
     // insert ever moves above the Stripe calls, the tenant is left holding an
@@ -264,6 +355,9 @@ test.describe("Stripe Connect gating — a homeowner's card", () => {
     // from amount_total, and a zero-value quote throws "Nothing to charge"
     // BEFORE the gate — so running against the tenant's existing quote (which
     // is worth nothing) would report green while asserting nothing at all.
+    const gate = await gateState(signedIn);
+    skipIfChargesEnabled(gate);
+
     const customers = (await restSelect(signedIn, "customers?select=id&limit=1")) as Array<{ id: string }>;
     const customerId = customers[0]?.id;
     if (!customerId) test.skip(true, "No customers on this account");
@@ -280,7 +374,7 @@ test.describe("Stripe Connect gating — a homeowner's card", () => {
         quote_id: quote.id,
         amount_cents: 100,
       });
-      expectConnectRefusal(res, "collect-deposit");
+      expectConnectRefusal(res, "collect-deposit", gate.expected!);
       expect(
         res.body,
         "the refusal still handed back a deposit checkout URL",
@@ -313,6 +407,9 @@ test.describe("Stripe Connect gating — a homeowner's card", () => {
     // through send_portal_email: that action rotates the customer's real token
     // — invalidating any link they already hold — and sends them a branded
     // email. A row insert reaches neither the customer nor their inbox.
+    const gate = await gateState(signedIn);
+    skipIfChargesEnabled(gate);
+
     const customers = (await restSelect(signedIn, "customers?select=id&limit=1")) as Array<{ id: string }>;
     const customerId = customers[0]?.id;
     if (!customerId) test.skip(true, "No customers on this account");
@@ -338,7 +435,10 @@ test.describe("Stripe Connect gating — a homeowner's card", () => {
       const json = JSON.parse(res.body) as { error?: string; code?: string };
 
       expect(res.status, `client-portal answered ${res.status}: ${res.body.slice(0, 300)}`).toBe(409);
-      expect(json.code).toBe("not_connected");
+      // The code travels all the way out to the homeowner's browser even though
+      // the MESSAGE is deliberately vague, because the portal branches on it to
+      // decide whether to offer the pay button at all.
+      expect(json.code, `client-portal answered ${res.body.slice(0, 300)}`).toBe(gate.expected!);
       // The vagueness is the contract, not sloppiness: a homeowner should not
       // be told their vendor has not finished onboarding. A refactor that
       // flattens this into a raw Stripe error breaks a deliberate decision.
@@ -363,6 +463,9 @@ test.describe("Stripe Connect gating — a homeowner's card", () => {
     // property access, the Stripe ids never leave the function — they can be
     // fiction. The row is deleted in a finally: one row per CI run accumulating
     // is a defect.
+    const gate = await gateState(signedIn);
+    skipIfChargesEnabled(gate);
+
     const inv = await invoiceWithBalance(signedIn);
     if (!inv) test.skip(true, "No invoice on this account has an outstanding balance");
 
@@ -381,7 +484,7 @@ test.describe("Stripe Connect gating — a homeowner's card", () => {
         action: "auto_charge",
         invoice_id: inv!.id,
       });
-      expectConnectRefusal(auto, "auto_charge");
+      expectConnectRefusal(auto, "auto_charge", gate.expected!);
 
       const saved = await invokeFunction(signedIn, "manage-invoices", {
         action: "collect_payment",
@@ -389,7 +492,7 @@ test.describe("Stripe Connect gating — a homeowner's card", () => {
         payment_method_id: pm.id,
         allocations: [{ invoice_id: inv!.id, amount_cents: 1 }],
       });
-      expectConnectRefusal(saved, 'collect_payment method="saved"');
+      expectConnectRefusal(saved, 'collect_payment method="saved"', gate.expected!);
 
       const after = await invoiceMoney(signedIn, inv!.id);
       expect(after, "a refused off_session charge still moved the books").toEqual(before);
@@ -457,29 +560,87 @@ test.describe("Stripe Connect gating — reading other tenants' money", () => {
     expect(res.body).toMatch(/not found for this account/i);
   });
 
-  test("connect status reports the tenant as unconnected, and refuses a dashboard link", async ({
-    signedIn,
-  }) => {
-    // The Payments settings screen is built on `status`. billing.spec asserts
-    // that EITHER a Connect button OR an "accepting card payments" string is
-    // visible, which would also pass if status started reporting connected:true
-    // for an unonboarded tenant. This pins the contract underneath it.
+  test("what the Payments screen is told matches what the gate will do", async ({ signedIn }) => {
+    // The Payments settings screen is built on `status`; every money endpoint is
+    // built on connectedStripe(). They read the SAME two columns, and the whole
+    // product depends on them agreeing: a screen that says "Active" over a gate
+    // that refuses is a support call, and a screen that says "Not set up" over a
+    // gate that charges is a misrouted payment.
+    //
+    // This used to assert connected:false outright. That was true of the tenant
+    // on the day it was written and stopped being true the moment somebody
+    // onboarded it — so it failed for a state change rather than a regression.
+    // What actually has to hold is the agreement, in every state.
     const status = await invokeFunction(signedIn, "connect-onboarding", { action: "status" });
-    const json = status.json as { connected?: boolean; charges_enabled?: boolean } | null;
-
+    const json = status.json as {
+      connected?: boolean;
+      account_id?: string;
+      charges_enabled?: boolean;
+    } | null;
     expect(status.status, status.body.slice(0, 300)).toBe(200);
+
+    // Read the row AFTER status, not before: an authoritative status refreshes
+    // these columns from Stripe as a side effect, so reading first would compare
+    // a pre-refresh row against a post-refresh answer and flake exactly once,
+    // right after somebody finished onboarding.
+    const gate = await gateState(signedIn);
+
     expect(
       json?.connected,
-      "the tenant reports a connected Stripe account — every fail-closed assertion in this file is now vacuous",
-    ).toBe(false);
-    expect(json?.charges_enabled).toBe(false);
+      `Payments says connected=${json?.connected} while companies.stripe_connect_account_id is ` +
+        `${gate.accountId ?? "null"} — the screen and the gate disagree about whether there is an account`,
+    ).toBe(gate.accountId !== null);
+    expect(
+      json?.charges_enabled,
+      `Payments says charges_enabled=${json?.charges_enabled} while the column the gate reads says ` +
+        `${gate.chargesEnabled}. connectedStripe() consults the column, so the office would be told ` +
+        `one thing and every charge would do the other.`,
+    ).toBe(gate.chargesEnabled);
+    if (gate.accountId) expect(json?.account_id).toBe(gate.accountId);
 
+    // The dashboard link refuses in all three states, for three different
+    // reasons, and the UI needs the reason. Asserting only "409" would let two
+    // of them collapse into each other unnoticed.
     const dashboard = await invokeFunction(signedIn, "connect-onboarding", { action: "dashboard" });
+    const dash = dashboard.json as { code?: string; dashboard_url?: string } | null;
     expect(dashboard.status, dashboard.body.slice(0, 300)).toBe(409);
-    expect(dashboard.body).toMatch(/no stripe account connected/i);
+
+    if (!gate.accountId) {
+      expect(dashboard.body).toMatch(/no stripe account connected/i);
+    } else if (!gate.chargesEnabled) {
+      // Stripe rejects login links for an account that has not finished
+      // onboarding, so the function answers before calling Stripe at all.
+      expect(dash?.code, dashboard.body.slice(0, 300)).toBe("onboarding_incomplete");
+    } else {
+      // These accounts are created with dashboard:"full", and login links are
+      // an Express-only API — so there is no link to mint and the tenant is
+      // handed the address they sign into with their own Stripe credentials.
+      expect(dash?.code, dashboard.body.slice(0, 300)).toBe("login_link_unsupported");
+      expect(dash?.dashboard_url, "the refusal offered no way to reach Stripe").toMatch(/^https:\/\/dashboard\.stripe\.com/);
+    }
 
     const nonsense = await invokeFunction(signedIn, "connect-onboarding", { action: "wat" });
     expect(nonsense.status, nonsense.body.slice(0, 300)).toBe(400);
+  });
+
+  test("the tenant is in one of the two states where no card can be charged", async ({ signedIn }) => {
+    // The anchor for the whole file, stated once and out loud.
+    //
+    // Every refusal above is derived from this state rather than hardcoded, and
+    // a derived expectation can be satisfied vacuously — if the gate opened,
+    // the charging tests would SKIP rather than fail, and a green run would
+    // mean nothing. This test is the one that cannot be satisfied vacuously: it
+    // names which state the deployment is in, so the reason those tests skipped
+    // is in the output rather than in someone's head.
+    const gate = await gateState(signedIn);
+
+    expect(
+      { accountId: gate.accountId, chargesEnabled: gate.chargesEnabled, refusesWith: gate.expected },
+      `This tenant CAN take card payments. That is a legitimate deployment, but it means the ` +
+        `fail-closed assertions in this file skipped and nothing in the suite is now proving that ` +
+        `a tenant without Connect cannot charge a homeowner. Point the e2e suite at a tenant that ` +
+        `has not completed onboarding, or accept that this coverage is gone.`,
+    ).toMatchObject({ refusesWith: expect.stringMatching(/^(not_connected|charges_disabled)$/) });
   });
 
   test("a dispatcher cannot read or change where the money goes", async ({ signedInAsManager }) => {
@@ -631,20 +792,39 @@ test.describe("webhook authentication", () => {
    * constructEventAsync — so a forged event never reaches storage.
    */
 
-  // Shaped exactly like the event that upgrades a company's plan.
-  const forged = {
+  /**
+   * Shaped exactly like the event that upgrades a company's plan.
+   *
+   * The plan is chosen at run time to be one the tenant is NOT already on. It
+   * used to name "growth" unconditionally, which was a real hole the moment the
+   * tenant was moved onto growth: a webhook that had stopped checking
+   * signatures would have "upgraded" it to the plan it already had, changed
+   * nothing observable, and the test would still have gone green.
+   */
+  const forgedUpgrade = (planId: string) => ({
     id: "evt_e2e_forged",
     type: "checkout.session.completed",
     data: {
       object: {
         id: "cs_e2e_forged",
         client_reference_id: "00000000-0000-0000-0000-000000000000",
-        metadata: { plan_id: "growth", interval: "year" },
+        metadata: { plan_id: planId, interval: "year" },
       },
     },
-  };
+  });
 
   test("neither webhook accepts an unsigned or forged event", async ({ signedIn }) => {
+    const before = (
+      (await restSelect(
+        signedIn,
+        "companies?select=id,plan,status,stripe_subscription_id&limit=1",
+      )) as Array<{ id: string; plan: string; status: string; stripe_subscription_id: string | null }>
+    )[0];
+    expect(before, "no company row to assert against").toBeTruthy();
+
+    const target = before.plan === "growth" ? "starter" : "growth";
+    const forged = forgedUpgrade(target);
+
     for (const fn of ["stripe-platform-webhook", "stripe-webhook"]) {
       const unsigned = await postAnonymously(signedIn, fn, { data: forged });
       // Status, not the string: stripe-webhook answers a missing header with
@@ -668,16 +848,24 @@ test.describe("webhook authentication", () => {
 
     // Stated as state rather than status codes: whatever they answered, the
     // subscription columns are untouched.
-    const [company] = (await restSelect(
+    //
+    // Compared against what was read a moment ago rather than against a
+    // hardcoded "free". The tenant's plan is somebody's configuration and will
+    // change again; what must never change is that an UNSIGNED request changed
+    // it. Pinning the literal turned an ordinary plan change into a red row on
+    // the security assertion, which is the fastest way to teach people that red
+    // here does not mean anything.
+    const [after] = (await restSelect(
       signedIn,
-      "companies?select=plan,status,stripe_subscription_id&limit=1",
+      `companies?select=plan,status,stripe_subscription_id&id=eq.${before.id}`,
     )) as Array<{ plan: string; status: string; stripe_subscription_id: string | null }>;
 
-    expect(company?.stripe_subscription_id, "a forged webhook created a subscription").toBeNull();
+    expect(after?.stripe_subscription_id, "a forged webhook created a subscription").toBeNull();
     expect(
-      company?.plan,
-      `the company is on plan "${company?.plan}" — an unsigned webhook may have upgraded it`,
-    ).toBe("free");
+      { plan: after?.plan, status: after?.status },
+      `an unsigned webhook asking for plan "${target}" moved the company from ` +
+        `${before.plan}/${before.status} to ${after?.plan}/${after?.status}`,
+    ).toEqual({ plan: before.plan, status: before.status });
   });
 });
 
@@ -688,6 +876,9 @@ test.describe("what the office actually sees", () => {
     // code"; CollectPayment reads the `code` and shows a named toast plus a
     // route to the settings that fix it. CollectDeposit does NOT (it shows the
     // raw message), which is why this half is worth pinning.
+    const gate = await gateState(signedIn);
+    skipIfChargesEnabled(gate);
+
     const inv = await invoiceWithBalance(signedIn);
     if (!inv) test.skip(true, "No invoice on this account has an outstanding balance");
 
@@ -710,11 +901,23 @@ test.describe("what the office actually sees", () => {
     await charge.evaluate((el) => el.scrollIntoView({ block: "center" }));
     await charge.click();
 
+    // The two fail-closed states are two different jobs for the office: one
+    // person has to go and connect an account, the other has to wait for Stripe
+    // and possibly hand over a document. CollectPayment branches on the code to
+    // pick the title, so the title is what proves the code survived the trip
+    // out through supabase-js — which renders every 409 as the same useless
+    // "Edge Function returned a non-2xx status code".
+    const expectedTitle =
+      gate.expected === "not_connected"
+        ? /connect a stripe account first/i
+        : /stripe account still verifying/i;
+
     // .first() because the toast text is also mirrored into the aria-live
     // region — two nodes, one message, and the duplicate is a feature.
     await expect(
-      signedIn.getByText(/connect a stripe account first/i).first(),
-      "the office saw a generic edge-function error instead of the reason",
+      signedIn.getByText(expectedTitle).first(),
+      `the office saw a generic edge-function error instead of the reason ` +
+        `(this tenant's gate refuses with "${gate.expected}")`,
     ).toBeVisible({ timeout: 15_000 });
     await expect(
       signedIn.getByRole("button", { name: /set up/i }).first(),

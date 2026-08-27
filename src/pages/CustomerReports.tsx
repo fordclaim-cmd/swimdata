@@ -10,25 +10,36 @@ export default function CustomerReports() {
   const [draftCount, setDraftCount] = useState<number>(0);
 
   const loadCount = async () => {
-    const { count } = await supabase
+    const { count, error } = await supabase
       .from("customer_report_sends")
       .select("id", { count: "exact", head: true })
       .eq("is_draft", true);
+    // A failed count returns count:null, and `count || 0` turned that into a
+    // zero -- which HIDES THE BADGE entirely. "No drafts waiting to be sent"
+    // and "we could not find out" looked identical, and the one that is wrong
+    // is the one that makes unsent reports invisible. Keep the last known count
+    // on screen rather than replacing it with a fabricated zero.
+    if (error) {
+      console.error("CustomerReports: draft count failed", error);
+      return;
+    }
     setDraftCount(count || 0);
   };
 
+  // customer_report_sends is not in the supabase_realtime publication, so the
+  // postgres_changes subscription that used to sit here could never fire — the
+  // badge only ever showed whatever the count was at mount. Drafts are created
+  // and sent from this same screen, so re-counting when the tab regains focus
+  // (and whenever the user switches tabs below) keeps it honest without
+  // publishing another table.
   useEffect(() => {
-    loadCount();
-    const channel = supabase
-      .channel("customer_report_drafts")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "customer_report_sends" },
-        () => loadCount()
-      )
-      .subscribe();
-    return () => { supabase.removeChannel(channel); };
+    const onVisible = () => { if (document.visibilityState === "visible") loadCount(); };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { document.removeEventListener("visibilitychange", onVisible); };
   }, []);
+
+  // Covers the initial mount as well as every tab switch.
+  useEffect(() => { loadCount(); }, [tab]);
 
   return (
     <div className="container w-full px-4 py-6">

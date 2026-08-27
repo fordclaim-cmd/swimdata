@@ -3,6 +3,7 @@ import { useState, useMemo, useRef, useEffect, useCallback } from "react";
 import { logActivity } from "@/lib/activity-log";
 import { productPrice } from "@/hooks/use-products-services";
 import { supabase } from "@/integrations/supabase/client";
+import type { Database } from "@/integrations/supabase/types";
 import { compressImage } from "@/lib/image-compress";
 import { tenantPath } from "@/lib/storage-paths";
 import { fetchRouteTechs } from "@/lib/route-techs";
@@ -154,7 +155,8 @@ export default function QuoteDetail() {
   const { data: companySettings } = useQuery({
     queryKey: ["company-settings"],
     queryFn: async () => {
-      const { data } = await supabase.from("company_settings").select("company_name, email").limit(1).single();
+      const { data, error: companySettingsError } = await supabase.from("company_settings").select("company_name, email").limit(1).single();
+      if (companySettingsError) throw companySettingsError;
       return data;
     },
     staleTime: 1000 * 60 * 5,
@@ -196,7 +198,16 @@ export default function QuoteDetail() {
     queryClient.invalidateQueries({ queryKey: ["quotes"] });
   };
 
-  const updateStatus = async (newStatus: string, extraFields: Record<string, any> = {}) => {
+  // Typed to the DB enum, NOT to `string`. Widening this parameter to `string`
+  // is what let `updateStatus("changes_requested")` ship: PostgREST rejects it
+  // with 22P02 `invalid input value for enum quote_status`, verified against the
+  // live database, because the enum is
+  // ('draft','sent','viewed','approved','declined','expired','converted') and
+  // `changes_requested` was never added to it. See the disabled menu items below.
+  const updateStatus = async (
+    newStatus: Database["public"]["Enums"]["quote_status"],
+    extraFields: Record<string, any> = {},
+  ) => {
     setActing(true);
     try {
       const { error } = await supabase.from("quotes").update({ status: newStatus, ...extraFields }).eq("id", id!);
@@ -602,7 +613,20 @@ export default function QuoteDetail() {
                 <DropdownMenuItem onClick={() => updateStatus("approved", { approved_at: new Date().toISOString() })} disabled={acting}>
                   <CheckCircle2 className="h-4 w-4 mr-2 text-emerald-600" /> Approved
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => updateStatus("changes_requested")} disabled={acting}>
+                {/*
+                  DEAD UNTIL A MIGRATION LANDS. `changes_requested` is not a
+                  member of the `quote_status` enum in the database -- proven
+                  live: `update quotes set status='changes_requested'` returns
+                  22P02 `invalid input value for enum quote_status`. Clicking
+                  this only ever produced an error toast. The rest of the app
+                  already treats the status as real (the chip in Quotes.tsx, the
+                  re-edit gate in `isDraft`, the re-send gates in
+                  send-quote-email and send-document-sms, and the RLS delete
+                  policy in 20260623141112), so the fix is to ADD the enum value,
+                  not to delete this feature. Left visible and disabled so the
+                  gap stays obvious instead of failing at runtime.
+                */}
+                <DropdownMenuItem disabled>
                   <XCircle className="h-4 w-4 mr-2 text-orange-500" /> Changes Requested
                 </DropdownMenuItem>
                 <DropdownMenuItem onClick={() => updateStatus("expired")} disabled={acting}>
@@ -691,7 +715,20 @@ export default function QuoteDetail() {
                 <DropdownMenuItem onClick={() => updateStatus("approved", { approved_at: new Date().toISOString() })} disabled={acting}>
                   <CheckCircle2 className="h-4 w-4 mr-2 text-emerald-600" /> Approved
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => updateStatus("changes_requested")} disabled={acting}>
+                {/*
+                  DEAD UNTIL A MIGRATION LANDS. `changes_requested` is not a
+                  member of the `quote_status` enum in the database -- proven
+                  live: `update quotes set status='changes_requested'` returns
+                  22P02 `invalid input value for enum quote_status`. Clicking
+                  this only ever produced an error toast. The rest of the app
+                  already treats the status as real (the chip in Quotes.tsx, the
+                  re-edit gate in `isDraft`, the re-send gates in
+                  send-quote-email and send-document-sms, and the RLS delete
+                  policy in 20260623141112), so the fix is to ADD the enum value,
+                  not to delete this feature. Left visible and disabled so the
+                  gap stays obvious instead of failing at runtime.
+                */}
+                <DropdownMenuItem disabled>
                   <XCircle className="h-4 w-4 mr-2 text-orange-500" /> Changes Requested
                 </DropdownMenuItem>
                 <DropdownMenuItem onClick={() => updateStatus("expired")} disabled={acting}>

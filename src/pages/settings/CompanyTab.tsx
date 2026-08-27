@@ -60,8 +60,14 @@ function CompanySettingsContent() {
   const [taxIdSecondary, setTaxIdSecondary] = useState("");
   const [taxDescription, setTaxDescription] = useState("");
   const [taxRate, setTaxRate] = useState("0");
-  const [ccSurchargePct, setCcSurchargePct] = useState("3");
+  // cc_surcharge_pct is NOT NULL DEFAULT 0. The schema default is the only
+  // value safe to hold before the tenant's real rate has been read back: a
+  // non-zero seed here is a fee nobody configured, one Save away from persisting.
+  const [ccSurchargePct, setCcSurchargePct] = useState("0");
   const [timezone, setTimezone] = useState("America/New_York");
+  // False until the stored timezone has actually been read back, so a failed
+  // read can't push the default over the tenant's real value on the next save.
+  const [timezoneLoaded, setTimezoneLoaded] = useState(false);
   const [dateFormat, setDateFormat] = useState("MM/DD/YYYY");
   const [timeFormat, setTimeFormat] = useState("12h");
   const [firstDay, setFirstDay] = useState("sunday");
@@ -86,8 +92,19 @@ function CompanySettingsContent() {
     supabase.from("company_settings").select("*").maybeSingle().then(({ data, error }) => {
       // If the load fails, keep Save disabled: upserting the blank defaults
       // would silently overwrite the real company record.
-      if (error) setLoadError(error.message);
-      if (data) {
+      if (error) {
+        setLoadError(error.message);
+      } else if (!data) {
+        // maybeSingle() returns data:null WITH error:null when no row matches
+        // or RLS filtered it out, so testing `error` alone left Save ENABLED
+        // over a record this form had never read. create_company() inserts this
+        // per-tenant singleton at provisioning time, so "no row" never means
+        // "new tenant" — it means this session cannot see its own settings, and
+        // the upsert below would INSERT the form's defaults as if they were
+        // configured. A settings form must not be saveable until it knows what
+        // it is about to overwrite.
+        setLoadError("no company settings row was returned");
+      } else {
         setCompanyName(data.company_name || "");
         setPhone(data.phone || "");
         setWebsite(data.website || "");
@@ -103,7 +120,7 @@ function CompanySettingsContent() {
         setTaxIdSecondary(data.tax_id_secondary || "");
         setTaxDescription(data.tax_description || "");
         setTaxRate(String(data.tax_rate || 0));
-        setCcSurchargePct(String(data.cc_surcharge_pct ?? 3));
+        setCcSurchargePct(String(data.cc_surcharge_pct ?? 0));
         setDateFormat(data.date_format || "MM/DD/YYYY");
         setTimeFormat(data.time_format || "12h");
         setFirstDay(data.first_day || "sunday");
@@ -122,8 +139,25 @@ function CompanySettingsContent() {
       .select("timezone")
       .eq("id", companyId)
       .maybeSingle()
-      .then(({ data }) => {
-        if (data?.timezone) setTimezone(data.timezone);
+      .then(({ data, error }) => {
+        // Save writes this state straight back to companies.timezone. A failed
+        // read left the field on its America/New_York default, so the next Save
+        // overwrote whatever the tenant had actually chosen. Track the failure
+        // and leave the timezone out of the write instead.
+        // `!data` is the same failed read wearing a different hat: maybeSingle()
+        // hands back data:null WITH error:null when RLS filters the row out, and
+        // this select is keyed on the caller's own companyId, so a miss is never
+        // "no such tenant". companies.timezone is NOT NULL DEFAULT
+        // 'America/New_York' -- exactly the value this field is sitting on -- so
+        // treating a filtered read as loaded would push that default over a tenant
+        // that had actually chosen America/Los_Angeles.
+        if (error || !data) {
+          console.error("Couldn't read the company timezone", error ?? "no companies row was returned");
+          setTimezoneLoaded(false);
+          return;
+        }
+        if (data.timezone) setTimezone(data.timezone);
+        setTimezoneLoaded(true);
       });
   }, [companyId]);
 
@@ -142,7 +176,7 @@ function CompanySettingsContent() {
       business_hours: businessHours,
       updated_at: new Date().toISOString(),
     }, { onConflict: "company_id" });
-    const tzError = companyId
+    const tzError = companyId && timezoneLoaded
       ? (await supabase.from("companies").update({ timezone }).eq("id", companyId)).error
       : null;
     setSaving(false);

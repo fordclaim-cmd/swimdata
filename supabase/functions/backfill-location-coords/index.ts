@@ -65,12 +65,29 @@ Deno.serve(async (req) => {
   try { body = await req.json(); } catch { /* allow empty */ }
   const batchSize = Math.min(Math.max(Number(body.batchSize) || 25, 1), 50);
 
-  const { count: remainingBefore } = await admin
+  // These two counts are what the admin UI turns into "N remaining" and into
+  // its loop condition, so a failed count is not cosmetic: it reports ZERO
+  // remaining, the UI shows the backfill as finished and disables the button,
+  // and the locations that still have no coordinates stay that way with nobody
+  // aware of it. Failing the request instead is what the UI already handles —
+  // it toasts the error and says "Backfill paused" — and the work is
+  // idempotent, so a re-run picks up exactly where this one stopped.
+  const { count: remainingBefore, error: beforeErr } = await admin
     .from("locations")
     .select("id", { count: "exact", head: true })
     .eq("company_id", caller.companyId)
     .or("lat.is.null,lng.is.null")
     .eq("active", true);
+
+  if (beforeErr) {
+    console.error("[backfill-location-coords] remaining count failed", {
+      companyId: caller.companyId, error: beforeErr,
+    });
+    return new Response(JSON.stringify({ error: beforeErr.message }), {
+      status: 500,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
+  }
 
   const { data: rows, error: selErr } = await admin
     .from("locations")
@@ -112,12 +129,26 @@ Deno.serve(async (req) => {
     }
   }
 
-  const { count: remainingAfter } = await admin
+  const { count: remainingAfter, error: afterErr } = await admin
     .from("locations")
     .select("id", { count: "exact", head: true })
     .eq("company_id", caller.companyId)
     .or("lat.is.null,lng.is.null")
     .eq("active", true);
+
+  // `remainingAfter ?? 0` below is exactly the coercion that turns a failed
+  // count into "done". The batch's own work is already committed, so nothing is
+  // lost by reporting the failure — it is logged with the counts and the
+  // operator re-runs — but reporting 0 would end the run for good.
+  if (afterErr) {
+    console.error("[backfill-location-coords] post-batch remaining count failed", {
+      companyId: caller.companyId, updated, skipped, failed, error: afterErr,
+    });
+    return new Response(
+      JSON.stringify({ error: `Batch finished (updated ${updated}) but the remaining count failed: ${afterErr.message}` }),
+      { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+    );
+  }
 
   return new Response(
     JSON.stringify({

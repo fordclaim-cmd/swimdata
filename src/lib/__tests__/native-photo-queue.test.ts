@@ -207,7 +207,7 @@ describe("enqueue", () => {
   it("refuses a capture with no tenant rather than queueing bytes that can never ship", async () => {
     const q = await loadQueue();
     await expect(
-      q.enqueueNativePhoto(photo(), { locationId: "loc-1", uploadedBy: "user-1" }),
+      q.enqueueNativePhoto(photo(), { locationId: "loc-1", uploadedBy: "user-1", companyId: "" }),
     ).rejects.toThrow(/sign in/i);
     expect(await q.countNativeQueue()).toBe(0);
   });
@@ -223,7 +223,7 @@ describe("enqueue", () => {
   it("refuses to queue a photo with no owner and no location", async () => {
     const q = await loadQueue();
     await expect(
-      q.enqueueNativePhoto(photo(), { locationId: null, uploadedBy: null }),
+      q.enqueueNativePhoto(photo(), { locationId: null, uploadedBy: null, companyId: "co-1" }),
     ).rejects.toThrow(/sign in/i);
     expect(await q.countNativeQueue()).toBe(0);
   });

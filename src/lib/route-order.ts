@@ -34,10 +34,15 @@ export interface PersistRouteOrderResult {
   propagatedAssignments: number;
 }
 
-const TABLE_BY_KIND: Record<RouteStopKind, "visits" | "jobs" | "requests"> = {
+// The stop KIND is still called "request" throughout the UI, but the table it
+// lives in was renamed to work_orders. Reordering a request stop was writing to
+// a relation that does not exist (PGRST205 on every drag), which real tsc
+// reported as TS2769 — and the repo's typecheck script pointed at a tsconfig
+// with `"files": []`, so nothing was ever checked and the error stayed hidden.
+const TABLE_BY_KIND: Record<RouteStopKind, "visits" | "jobs" | "work_orders"> = {
   visit: "visits",
   job: "jobs",
-  request: "requests",
+  request: "work_orders",
 };
 
 // Each table names the assigned technician differently.

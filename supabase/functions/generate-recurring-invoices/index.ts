@@ -66,8 +66,18 @@ serve(async (req) => {
         status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
-    const { data: roleCheck } = await supabase
+    // This read IS the admin gate on a money path (it generates invoices and
+    // charges against them). A discarded error reads as "not an admin" — the
+    // safe direction, but it reports a permission problem for what is really a
+    // database problem, and the operator retries against the wrong thing.
+    const { data: roleCheck, error: roleCheckErr } = await supabase
       .from("user_roles").select("role").eq("user_id", user.id).eq("role", "admin").maybeSingle();
+    if (roleCheckErr) {
+      console.error("[RECURRING] admin role lookup failed", { userId: user.id, error: roleCheckErr });
+      return new Response(JSON.stringify({ error: "Could not verify permissions" }), {
+        status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
     if (!roleCheck) {
       return new Response(JSON.stringify({ error: "Admin access required" }), {
         status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -173,7 +183,19 @@ serve(async (req) => {
           .from("invoices")
           .insert({
             customer_id: cfg.customer_id,
-            location_id: cfg.location_id || null,
+            // `invoices` has no `location_id` -- the column is `property_id`,
+            // and `recurring_invoice_configs` spells it `property_id` too, so
+            // `cfg.location_id` was always undefined AND the key was rejected:
+            // PostgREST answered 400 PGRST204 "Could not find the 'location_id'
+            // column of 'invoices' in the schema cache" for every recurring
+            // invoice this cron has ever tried to record.
+            property_id: cfg.property_id ?? null,
+            // company_id is NOT NULL and defaults to auth_company_id(), which
+            // is NULL on a service-role client (this runs from cron with no
+            // user JWT). A trigger then raises 22004 "company_id is required:
+            // no tenant session present and none supplied". The config row
+            // already carries the tenant, so carry it across.
+            company_id: cfg.company_id,
             stripe_invoice_id: stripeInvoice.id,
             stripe_customer_id: stripeCustomerId,
             status: "draft",
@@ -188,14 +210,19 @@ serve(async (req) => {
 
         if (insertError) throw insertError;
 
-        // Save line item
-        await supabase.from("invoice_line_items").insert({
+        // Save line item. Same tenant rule as the invoice above: company_id is
+        // NOT NULL on invoice_line_items and the service-role default is NULL.
+        // The error was also thrown away entirely, so a rejected line item left
+        // an invoice with no lines and reported the run as generated.
+        const { error: lineItemError } = await supabase.from("invoice_line_items").insert({
           invoice_id: invoice.id,
+          company_id: cfg.company_id,
           description: cfg.description || "Monthly Pool Service",
           quantity: 1,
           unit_amount: amount,
           amount: amount,
         });
+        if (lineItemError) throw lineItemError;
 
         // Finalize and send via Stripe
         try {

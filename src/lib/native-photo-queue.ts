@@ -391,7 +391,8 @@ function companyIdFromSession(session: Session | null | undefined): string | nul
 async function adoptOrphanStaged() {
   const list = await readStage();
   if (list.length === 0) return;
-  const { data: sess } = await supabase.auth.getSession();
+  const { data: sess, error: sessError } = await supabase.auth.getSession();
+  if (sessError) console.error("Couldn't read session", sessError);
   const uid = sess.session?.user?.id ?? null;
   // The tenant comes off the same session that will authorize the upload — the
   // value RLS reads. Missing means the token predates provisioning; the
@@ -507,7 +508,8 @@ export async function flushNativeQueue(): Promise<void> {
 
     // Mint the JWT at flush time: a photo queued at 8am and sent at 2pm needs
     // a 2pm token.
-    const { data: sess } = await supabase.auth.getSession();
+    const { data: sess, error: sessError } = await supabase.auth.getSession();
+    if (sessError) console.error("Couldn't read session", sessError);
     const token = sess.session?.access_token;
     if (!token) return;
 

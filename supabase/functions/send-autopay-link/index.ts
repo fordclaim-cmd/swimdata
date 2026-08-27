@@ -23,11 +23,16 @@ const generateToken = async (supabase: any): Promise<string> => {
     const arr = new Uint8Array(8);
     crypto.getRandomValues(arr);
     const token = Array.from(arr).map((b) => chars[b % chars.length]).join("");
-    const { data: existing } = await supabase
+    const { data: existing, error: existingErr } = await supabase
       .from("short_links")
       .select("id")
       .eq("token", token)
       .maybeSingle();
+    // A failed probe is not "this token is free". Discarding it made the
+    // collision loop theatre: the first candidate always looked unused and the
+    // 23505 landed on the insert instead, where the caller reads it as "could
+    // not create short link" with no hint that the check never ran.
+    if (existingErr) throw new Error(`short_link collision check failed: ${existingErr.message}`);
     if (!existing) return token;
   }
   throw new Error("Could not generate a unique short link");
@@ -60,12 +65,18 @@ Deno.serve(async (req) => {
     if (!checkoutUrl) return json({ error: "checkout_url required" }, 400);
 
 
-    const { data: customer } = await supabase
+    const { data: customer, error: customerErr } = await supabase
       .from("customers")
       .select("id, name, first_name, email, phone")
       .eq("id", customerId)
       .eq("company_id", caller.companyId)
       .maybeSingle();
+    // "Client not found" for a query that never ran sends whoever is debugging
+    // to look at the customer record instead of the outage.
+    if (customerErr) {
+      console.error("[send-autopay-link] customer lookup failed", customerErr);
+      return json({ error: "Could not load the client record" }, 500);
+    }
     if (!customer) return json({ error: "Client not found" }, 404);
 
     // The column is `email` — `company_email` has never existed, so this select

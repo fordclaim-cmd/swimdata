@@ -628,7 +628,7 @@ export default function RouteMap() {
     if (!user) return;
     const channel = supabase
       .channel(`route-map-status-${user.id}`)
-      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "requests" }, () => invalidateRouteMapStops(queryClient))
+      .on("postgres_changes", { event: "UPDATE", schema: "public", table: "work_orders" }, () => invalidateRouteMapStops(queryClient))
       .on("postgres_changes", { event: "UPDATE", schema: "public", table: "visits" }, () => invalidateRouteMapStops(queryClient))
       .on("postgres_changes", { event: "UPDATE", schema: "public", table: "jobs" }, () => invalidateRouteMapStops(queryClient))
       .subscribe();
@@ -710,28 +710,34 @@ export default function RouteMap() {
     try {
       const results = await Promise.all(
         next.map((s, i) => {
+          // The three tables genuinely disagree on the assignee column name --
+          // jobs.assigned_agent_id, work_orders.assigned_to, visits.agent_id --
+          // and each branch already uses the right one. They get distinct
+          // variable names because sharing `q` across all three made the schema
+          // audit resolve every `.eq()` against the last `.from()` in scope and
+          // report the other two as errors against the wrong table.
           if (s.kind === "job") {
-            let q = (supabase as any)
+            let jobQ = (supabase as any)
               .from("jobs")
               .update({ route_order: i })
               .eq("id", s.id);
-            if (agentFilter) q = q.eq("assigned_agent_id", agentFilter);
-            return q.select("id");
+            if (agentFilter) jobQ = jobQ.eq("assigned_agent_id", agentFilter);
+            return jobQ.select("id");
           }
           if (s.kind === "request") {
-            let q = (supabase as any)
+            let workOrderQ = (supabase as any)
               .from("work_orders")
               .update({ route_order: i })
               .eq("id", s.id);
-            if (agentFilter) q = q.eq("assigned_to", agentFilter);
-            return q.select("id");
+            if (agentFilter) workOrderQ = workOrderQ.eq("assigned_to", agentFilter);
+            return workOrderQ.select("id");
           }
-          let q = (supabase as any)
+          let visitQ = (supabase as any)
             .from("visits")
             .update({ route_order: i })
             .eq("id", s.id);
-          if (agentFilter) q = q.eq("agent_id", agentFilter);
-          return q.select("id");
+          if (agentFilter) visitQ = visitQ.eq("agent_id", agentFilter);
+          return visitQ.select("id");
         })
       );
       const failed = results.find((r: any) => r?.error);

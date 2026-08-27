@@ -16,6 +16,74 @@ import { useToast } from "@/hooks/use-toast";
 import PaymentReceiptEmailDialog from "@/components/PaymentReceiptEmailDialog";
 import { DEFAULT_COMPANY_NAME } from "@/lib/company";
 
+const escapeForRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Does this invoice description record a deposit against THIS quote?
+ *
+ * Four routes record a deposit and each writes its own description:
+ *   office  (this file)                    `Deposit for Quote #<first 8 of the id>`
+ *   portal  (client-portal)                `Deposit for Quote <first 8 of the id>`
+ *   webhook (stripe-webhook, both paths)   `Deposit for Quote #<quote_number> (<first 8 of the id>)`
+ *
+ * The quote-number form is anchored on the right: `#30` is a substring of
+ * `#302`, and the volume tenant's quote numbers run 1..302 today with 100
+ * prefix pairs among them — an unanchored includes() reported a deposit as
+ * already paid on a quote that had never been paid at all.
+ *
+ * THIS IS THE THIRD COPY of this rule (client-portal/index.ts:61 and
+ * collect-deposit/index.ts:98 are the other two). It is duplicated rather than
+ * shared because those two are Deno edge functions and this is the browser
+ * bundle, and there is no module all three import today. They must agree; a
+ * shared source both builds pull from is the right fix and is a separate change.
+ */
+function depositDescriptionMatcher(quoteId: string, quoteNumber: unknown): (d: string | null) => boolean {
+  const idPrefix = String(quoteId).slice(0, 8).toUpperCase();
+  const numberRe =
+    quoteNumber === null || quoteNumber === undefined || String(quoteNumber) === ""
+      ? null
+      : new RegExp(`#${escapeForRegExp(String(quoteNumber))}(?!\\d)`);
+  return (description: string | null) => {
+    const d = (description || "").toUpperCase();
+    return d.includes(idPrefix) || (numberRe !== null && numberRe.test(d));
+  };
+}
+
+/**
+ * A deposit payment that has been DEBITED and has not SETTLED.
+ *
+ * public.quote_deposit_holds is fenced by RLS to the caller's own tenant and
+ * is SELECT-only from the browser: this screen may see a hold, and may not
+ * place, release or delete one. A guard the guarded client can drop is not a
+ * guard.
+ */
+type InFlightDepositHold = {
+  amount_cents: number;
+  stripe_object_id: string;
+  stripe_object_kind: string;
+  source: string;
+  created_at: string;
+  expires_at: string;
+};
+
+/**
+ * src/integrations/supabase/types.ts is GENERATED and does not yet carry the
+ * quote_deposit_holds functions, so the typed client cannot name them. The cast
+ * is narrowed to this one call — argument names, return row and error shape all
+ * spelled out — rather than widened to `any`, so a change to the SQL signature
+ * still has one obvious place to be reflected.
+ */
+function readInFlightDepositHolds(quoteId: string) {
+  const rpc = supabase.rpc as unknown as (
+    fn: "quote_deposit_holds_in_flight",
+    args: { p_quote_id: string },
+  ) => PromiseLike<{ data: InFlightDepositHold[] | null; error: { message: string } | null }>;
+  // p_company_id is deliberately NOT passed. Under the browser's JWT the
+  // function runs SECURITY INVOKER and the table's tenant_select policy applies,
+  // so the fence is the database's rather than this component's.
+  return rpc("quote_deposit_holds_in_flight", { p_quote_id: quoteId });
+}
+
 export default function CollectDeposit() {
   const { id } = useParams<{ id: string }>();
   const { isAdmin, isManager } = useAuth();
@@ -43,7 +111,18 @@ export default function CollectDeposit() {
     enabled: canAccess && !!id,
   });
 
-  const { data: companySettings } = useQuery({
+  // The card surcharge is READ, never assumed. This screen writes money — an
+  // invoice marked paid, a fee line item, and a credit against the quote — so
+  // the settings row is a precondition of the page, not a decoration on it.
+  // Every state flag is bound because the failure this closes is precisely
+  // "the read had not landed and the UI carried on with a guess anyway".
+  const {
+    data: companySettings,
+    isPending: settingsPending,
+    isError: settingsUnavailable,
+    error: settingsError,
+    refetch: refetchSettings,
+  } = useQuery({
     queryKey: ["company-settings"],
     queryFn: async () => {
       const { data, error } = await supabase.from("company_settings").select("*").single();
@@ -54,9 +133,87 @@ export default function CollectDeposit() {
     enabled: canAccess,
   });
 
+  // ── The OTHER record of what has already been collected ──
+  //
+  // Two independent records of the same fact, and either one can be missing on
+  // its own:
+  //   quotes.deposit_paid_cents — the ledger QuoteDetail, JobDetail and
+  //     InvoiceCreate treat as authoritative. Both webhook deposit paths credit
+  //     it LAST, after the deposit invoice is inserted, and both log-and-answer
+  //     200 when that credit fails or matches no rows. So it can read 0 with
+  //     the money genuinely collected and invoiced.
+  //   the deposit invoices themselves — written by all four routes.
+  //
+  // collect-deposit:88-133 and client-portal:800-836 both take the LARGER of
+  // the two for exactly that reason. This screen took the ledger ALONE, so in
+  // the one state where the ledger credit was lost it showed the FULL deposit
+  // outstanding — while collect-deposit, called from the same screen, answered
+  // 409 deposit_already_paid. Proven live on the volume tenant against quote
+  // #294: with a $100.00 deposit invoice present and deposit_paid_cents forced
+  // to 0, the edge functions computed 0 remaining and this screen computed
+  // 10000. handleStripeCharge survived because the edge function refused it;
+  // handleManualPayment calls no edge function and would have taken it again.
+  //
+  // No `.ilike("description", "%Deposit for Quote%")` prefilter, on purpose.
+  // The JS matcher is the authority in the other two routes as well
+  // (collect-deposit says so in as many words: filter in JS "rather than
+  // assembling a PostgREST .or() out of values that could contain its
+  // delimiters"), one customer's invoice list is small, and two columns come
+  // back.
+  const {
+    data: depositInvoices,
+    isPending: depositInvoicesPending,
+    isError: depositInvoicesUnavailable,
+    error: depositInvoicesError,
+    refetch: refetchDepositInvoices,
+  } = useQuery({
+    queryKey: ["quote-deposit-invoices", id, quote?.customer_id],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("invoices")
+        .select("amount_paid, description")
+        .eq("customer_id", quote.customer_id);
+      if (error) throw error;
+      return (data ?? []) as Array<{ amount_paid: number | null; description: string | null }>;
+    },
+    enabled: canAccess && !!quote?.customer_id,
+  });
+
+  // ── The THIRD record: money debited and still clearing ──
+  //
+  // Both records above only exist once the money has SETTLED. An ACH deposit —
+  // this screen's own "Bank payment (ACH)" option asks Stripe for
+  // us_bank_account — leaves the customer's bank immediately and settles days
+  // later, and for that whole window quotes.deposit_paid_cents reads 0 and no
+  // deposit invoice exists. The only trace used to be a line of prose appended
+  // to quotes.notes, which nothing here parses, so this screen showed the FULL
+  // deposit outstanding on a deposit the customer had already paid — and
+  // handleManualPayment would take it again.
+  //
+  // Bound to error and pending like the other two, for the same reason: a read
+  // that has not landed must not be treated as "nothing is clearing".
+  const {
+    data: depositHolds,
+    isPending: depositHoldsPending,
+    isError: depositHoldsUnavailable,
+    error: depositHoldsError,
+    refetch: refetchDepositHolds,
+  } = useQuery({
+    queryKey: ["quote-deposit-holds", id],
+    queryFn: async () => {
+      const { data, error } = await readInFlightDepositHolds(id!);
+      if (error) throw new Error(error.message);
+      return (data ?? []) as InFlightDepositHold[];
+    },
+    enabled: canAccess && !!id,
+  });
+
   if (!canAccess) return <Navigate to="/home" replace />;
 
-  if (isLoading) {
+  // The surcharge rate gates the page as hard as the quote does. Rendering the
+  // payment controls before it lands is what let a pending read be treated as a
+  // loaded one.
+  if (isLoading || settingsPending) {
     return (
       <div className="flex min-h-[50vh] items-center justify-center">
         <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
@@ -64,8 +221,79 @@ export default function CollectDeposit() {
     );
   }
 
+  // The rate could not be read, so we do not know whether this tenant charges
+  // 0% or 3% — and this screen WRITES whatever it believes onto a homeowner's
+  // invoice. It refuses to take a payment rather than substitute a number.
+  // A rate is never allowed a hardcoded non-zero default: zero is a real,
+  // configured answer here, so a fallback of 3 cannot be defended as "sensible".
+  if (settingsUnavailable || !companySettings) {
+    return (
+      <div className="mx-auto max-w-lg px-4 py-20 text-center">
+        <h1 className="text-lg font-bold text-foreground">Payment settings unavailable</h1>
+        <p className="mt-2 text-sm text-muted-foreground">
+          The credit-card surcharge rate for this company could not be loaded, so this deposit
+          cannot be collected right now. Nothing has been charged or recorded.
+        </p>
+        {settingsError instanceof Error && (
+          <p className="mt-2 text-xs text-muted-foreground">{settingsError.message}</p>
+        )}
+        <div className="mt-6 flex items-center justify-center gap-2">
+          <Button variant="outline" onClick={() => navigate(`/quotes/${id}`)}>
+            Back to quote
+          </Button>
+          <Button onClick={() => void refetchSettings()}>Retry</Button>
+        </div>
+      </div>
+    );
+  }
+
   if (!quote) {
     return <div className="text-center py-20 text-muted-foreground">Quote not found</div>;
+  }
+
+  // Still reading what has already been paid. Rendering the payment controls
+  // now would show a full deposit outstanding for a moment — the exact wrong
+  // number, and the one the office would act on.
+  if (depositInvoicesPending || depositHoldsPending) {
+    return (
+      <div className="flex min-h-[50vh] items-center justify-center">
+        <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+      </div>
+    );
+  }
+
+  // The prior-deposit read failed, so we do not know what has already been
+  // collected. There is no safe amount to charge in that state — this is the
+  // same refusal collect-deposit and client-portal already make on the server
+  // ("Could not confirm what has already been paid on this quote"), and it
+  // matters more here because handleManualPayment has no server behind it.
+  if (depositInvoicesUnavailable || depositHoldsUnavailable) {
+    const readError = depositInvoicesUnavailable ? depositInvoicesError : depositHoldsError;
+    return (
+      <div className="mx-auto max-w-lg px-4 py-20 text-center">
+        <h1 className="text-lg font-bold text-foreground">Deposit history unavailable</h1>
+        <p className="mt-2 text-sm text-muted-foreground">
+          What has already been paid against this quote — or what is still clearing — could not be
+          read, so this deposit cannot be collected right now. Nothing has been charged or recorded.
+        </p>
+        {readError instanceof Error && (
+          <p className="mt-2 text-xs text-muted-foreground">{readError.message}</p>
+        )}
+        <div className="mt-6 flex items-center justify-center gap-2">
+          <Button variant="outline" onClick={() => navigate(`/quotes/${id}`)}>
+            Back to quote
+          </Button>
+          <Button
+            onClick={() => {
+              void refetchDepositInvoices();
+              void refetchDepositHolds();
+            }}
+          >
+            Retry
+          </Button>
+        </div>
+      </div>
+    );
   }
 
   const formatCents = (cents: number) =>
@@ -85,17 +313,56 @@ export default function CollectDeposit() {
   // it must not be labelled as a "required deposit".
   const hasConfiguredDeposit = depositAmountCents > 0;
   const displayDepositCents = hasConfiguredDeposit ? depositAmountCents : quote.amount_total;
-  const outstandingCents = displayDepositCents;
-  const chargeAmountCents = enteredAmount !== null ? Math.round(enteredAmount * 100) : displayDepositCents;
 
-  // Credit-card surcharge — configurable in Admin → Settings; applies to card payments only
-  const CC_SURCHARGE_PCT = Number((companySettings as any)?.cc_surcharge_pct ?? 3) / 100;
+  // quotes.deposit_paid_cents is the deposit LEDGER. The client portal and the
+  // Stripe-checkout webhook both credit it; this screen credits it too, at the
+  // bottom of handleManualPayment. Until now it was written here and read
+  // nowhere — "Outstanding Deposit" was a plain alias for the CONFIGURED
+  // deposit, so a homeowner who had already paid through the portal was shown
+  // the full amount still owing and the office took it a second time.
+  const matchesThisQuote = depositDescriptionMatcher(id!, quote.quote_number);
+  const ledgerPaidCents = Number(quote.deposit_paid_cents || 0);
+  const invoicePaidCents = (depositInvoices ?? [])
+    .filter((i) => matchesThisQuote(i.description))
+    .reduce((sum, i) => sum + (Number(i.amount_paid) || 0), 0);
+  // The LARGER of the two, exactly as collect-deposit:133 and
+  // client-portal:836 do it. Taking the larger can only ever REDUCE what is
+  // charged, which is the safe direction for a number that becomes a charge.
+  const depositPaidCents = Math.max(ledgerPaidCents, invoicePaidCents);
+  // NOT added to depositPaidCents. It is not paid — the bank can still return
+  // it — so it must never reach a figure the rest of the app reads as money
+  // received. It only reduces what may be collected right now.
+  const inFlightCents = (depositHolds ?? []).reduce((sum, h) => sum + (Number(h.amount_cents) || 0), 0);
+  const outstandingCents = Math.max(0, displayDepositCents - depositPaidCents - inFlightCents);
+  const alreadyPaidInFull = outstandingCents <= 0;
+  const blockedByInFlight = outstandingCents <= 0 && inFlightCents > 0;
+  // SETTLED money alone. The banner below must not tell the office a deposit
+  // has "been paid in full" on the strength of a debit that can still be
+  // returned by the bank — that is the in-flight banner's job to say, in its
+  // own words.
+  const settledInFull = depositPaidCents >= displayDepositCents;
+  const chargeAmountCents = enteredAmount !== null ? Math.round(enteredAmount * 100) : outstandingCents;
+
+  // Credit-card surcharge — configurable in Admin → Settings; card payments only.
+  // company_settings.cc_surcharge_pct is NOT NULL DEFAULT 0 and the gate above
+  // guarantees the row is loaded, so `?? 0` can only stand in for a column that
+  // is genuinely absent. It must never be a non-zero literal.
+  const CC_SURCHARGE_PCT = Number((companySettings as any).cc_surcharge_pct ?? 0) / 100;
   const surchargePctLabel = (CC_SURCHARGE_PCT * 100).toFixed(2).replace(/\.?0+$/, "");
+  // "(+0% fee)" hung off every card option reads as a bug rather than as
+  // "there is no fee", so the suffix disappears when nothing is charged.
+  const cardFeeSuffix = CC_SURCHARGE_PCT > 0 ? ` (+${surchargePctLabel}% fee)` : "";
   const isCardMethod = paymentMethod === "card" || paymentMethod === "record_card";
   const surchargeCents = isCardMethod ? Math.round(chargeAmountCents * CC_SURCHARGE_PCT) : 0;
   const totalWithSurchargeCents = chargeAmountCents + surchargeCents;
 
-  const quoteNumber = id?.slice(0, 8).toUpperCase() || "";
+  // NOT quotes.quote_number — the first 8 characters of the quote id. It is
+  // named quoteRef because it was named quoteNumber, and three separate
+  // readers of `Deposit for Quote #${...}` (this file's own comments, the
+  // collect-deposit matcher, and a review of all three deposit routes) each
+  // concluded from the name that this screen writes the quote NUMBER. It does
+  // not; the Stripe webhook is the only route that does.
+  const quoteRef = id?.slice(0, 8).toUpperCase() || "";
   const customerName = quote.customers?.name || "Customer";
   const propertyAddress = quote.locations
     ? `${quote.locations.address}${quote.locations.city ? `, ${quote.locations.city}` : ""}${quote.locations.state ? `, ${quote.locations.state}` : ""} ${quote.locations.zip || ""}`
@@ -106,19 +373,67 @@ export default function CollectDeposit() {
 
   const isStripeMethod = (paymentMethod === "card" || paymentMethod === "ach");
 
+  // Belt and braces behind the render gate. React Query can flip a query into
+  // an error state after a first success (a background refetch that 401s), and
+  // this is the last point before money is written or charged.
+  const surchargeRateIsKnown = () => {
+    if (settingsPending || settingsUnavailable || !companySettings) {
+      toast({
+        title: "Card fee setting unavailable",
+        description: "The surcharge rate could not be read. Reload the page before taking a payment.",
+        variant: "destructive",
+      });
+      return false;
+    }
+    return true;
+  };
+
   const validateAmount = () => {
+    // The ledger gate. It comes first because "nothing is outstanding" is a
+    // different answer from "you typed a bad number", and the office needs to
+    // be told which. The edge function enforces the same cap independently —
+    // this screen is the convenience, that function is the boundary.
+    if (blockedByInFlight) {
+      // A DIFFERENT fact from "already paid", and the office must not be told
+      // the money has landed when it has not. It is also recoverable: if the
+      // bank returns the debit the hold is released and this becomes
+      // collectable again.
+      toast({
+        title: "A payment is still clearing",
+        description: `${formatCents(inFlightCents)} has been debited for this deposit and has not settled yet. Nothing further can be collected until it lands or is returned.`,
+        variant: "destructive",
+      });
+      return false;
+    }
+    if (alreadyPaidInFull) {
+      toast({
+        title: "Deposit already paid",
+        description: `${formatCents(depositPaidCents)} has already been collected on this quote. There is nothing outstanding to charge.`,
+        variant: "destructive",
+      });
+      return false;
+    }
     if (chargeAmountCents <= 0) {
       toast({ title: "Invalid amount", description: "Enter a valid payment amount.", variant: "destructive" });
       return false;
     }
-    if (chargeAmountCents > quote.amount_total) {
-      toast({ title: "Amount exceeds total", description: "Payment cannot exceed the quote total.", variant: "destructive" });
+    // Capped on what REMAINS, not on the quote total. Capping on the total is
+    // what let the full deposit be taken again after it had already been paid.
+    if (chargeAmountCents > outstandingCents) {
+      toast({
+        title: "Amount exceeds what is outstanding",
+        description: inFlightCents > 0
+          ? `${formatCents(depositPaidCents)} has been collected and ${formatCents(inFlightCents)} is still clearing, so at most ${formatCents(outstandingCents)} can be taken now.`
+          : `${formatCents(depositPaidCents)} has already been collected on this quote, so at most ${formatCents(outstandingCents)} remains.`,
+        variant: "destructive",
+      });
       return false;
     }
     return true;
   };
 
   const handleStripeCharge = async () => {
+    if (!surchargeRateIsKnown()) return;
     if (!validateAmount()) return;
     setCharging(true);
     try {
@@ -128,11 +443,23 @@ export default function CollectDeposit() {
           amount_cents: chargeAmountCents,
           customer_email: quote.customers?.email || null,
           customer_name: customerName,
-          description: `Deposit for Quote #${quoteNumber}`,
+          description: `Deposit for Quote #${quoteRef}`,
           payment_method_type: paymentMethod === "ach" ? "us_bank_account" : "card",
         },
       });
-      if (error) throw error;
+      // The function refuses an over-collection with a 409 and a specific
+      // message ("deposit already paid", "only N cents remain"). invoke()
+      // flattens every non-2xx into "Edge Function returned a non-2xx status
+      // code", which tells the office nothing and reads as a system fault
+      // rather than as the guard doing its job. Read the body back out.
+      if (error) {
+        const res = (error as { context?: Response }).context;
+        if (res && typeof res.json === "function") {
+          const detail = await res.json().catch(() => null);
+          if (detail?.error) throw new Error(String(detail.error));
+        }
+        throw error;
+      }
       if (data?.url) {
         window.open(data.url, "_blank");
         toast({ title: "Checkout opened", description: `A Stripe ${paymentMethod === "ach" ? "ACH bank payment" : "card payment"} checkout has been opened.` });
@@ -146,70 +473,103 @@ export default function CollectDeposit() {
     }
   };
 
+  /**
+   * Record a payment taken outside Stripe — cash, a cheque, a card run on the
+   * office's own terminal.
+   *
+   * THIS NOW GOES THROUGH THE EDGE FUNCTION, and that is the most important
+   * change on this screen.
+   *
+   * It used to insert the paid invoice, its line items and the quote's deposit
+   * credit straight from the browser through RLS. Every guard on that path ran
+   * in the component that was about to do the writing: validateAmount() judged
+   * the rendered numbers, and a readFreshDepositState() helper re-read the
+   * database first to close the stale-cache window. Both were honest attempts
+   * and neither was a boundary. A client that is out of date, that has been
+   * tampered with, or that simply has React Query cache from before the
+   * customer paid in the portal could write all three rows, and nothing
+   * downstream would notice. handleStripeCharge never had that problem, because
+   * collect-deposit recomputes required / paid / in-flight / remaining itself
+   * and answers 409 whatever the browser believes.
+   *
+   * A client-side guard is a convenience. The server is the boundary. So the
+   * manual path is now answered by the same function, judged by the same
+   * arithmetic, on the same read, in the same request — and the deposit is
+   * written by the service role rather than by whatever the browser could
+   * persuade RLS to accept.
+   *
+   * validateAmount() stays. It gives the office an instant, specific message
+   * instead of a round trip, and it is now purely that: if it and the server
+   * ever disagree, the server wins and the write does not happen.
+   *
+   * readFreshDepositState() is GONE. Its whole purpose was to make the last
+   * client-side read as fresh as possible before an unguarded write; the write
+   * is guarded now, and the server does its own read in the same transaction of
+   * work. Keeping it would have been a fourth place the "what is already paid"
+   * answer lives.
+   */
   const handleManualPayment = async (emailReceipt: boolean) => {
+    if (!surchargeRateIsKnown()) return;
     if (!validateAmount()) return;
     setCharging(true);
     try {
-      // Create an invoice for this deposit
-      const { data: invoice, error: invoiceErr } = await supabase.from("invoices").insert({
-        customer_id: quote.customer_id,
-        property_id: quote.property_id,
-        amount_due: totalWithSurchargeCents,
-        amount_paid: totalWithSurchargeCents,
-        status: "paid",
-        paid_at: new Date().toISOString(),
-        issued_at: new Date().toISOString(),
-        description: `Deposit for Quote #${quoteNumber}`,
-        notes: `Manual payment via ${paymentMethodLabel(paymentMethod)}`,
-        created_by: (await supabase.auth.getUser()).data.user?.id,
-      }).select("id, invoice_number").single();
+      const { data, error } = await supabase.functions.invoke("collect-deposit", {
+        body: {
+          action: "record_manual_deposit",
+          quote_id: id,
+          amount_cents: chargeAmountCents,
+          // The METHOD KEY, not the label. The function derives the label from
+          // a closed set of its own, because the label lands in invoices.notes
+          // and caller-supplied text does not belong on a financial record.
+          payment_method: paymentMethod,
+        },
+      });
+      // The function refuses an over-collection, an already-paid deposit and a
+      // payment that is still clearing with a 409 and a specific message.
+      // invoke() flattens every non-2xx into "Edge Function returned a non-2xx
+      // status code", which tells the office nothing and reads as a system
+      // fault rather than as the guard doing its job. Read the body back out.
+      if (error) {
+        const res = (error as { context?: Response }).context;
+        if (res && typeof res.json === "function") {
+          const detail = await res.json().catch(() => null);
+          if (detail?.error) throw new Error(String(detail.error));
+        }
+        throw error;
+      }
+      if (!data?.recorded || !data?.invoice_id) {
+        throw new Error("The deposit was not recorded; nothing has been charged.");
+      }
+      const invoice = {
+        id: String(data.invoice_id),
+        invoice_number: Number(data.invoice_number),
+      };
+      const recordedCents = Number(data.amount_cents) || chargeAmountCents;
 
-      if (invoiceErr) throw invoiceErr;
+      // Every cached answer to "what has been paid on this quote" is now stale,
+      // including the in-flight holds — refresh all three before anything reads
+      // them again.
+      await queryClient.invalidateQueries({ queryKey: ["quote", id] });
+      await refetchDepositInvoices();
+      await refetchDepositHolds();
 
-      // Add line item
-      await supabase.from("invoice_line_items").insert({
-        invoice_id: invoice.id,
-        description: `Deposit for Quote #${quoteNumber}`,
-        quantity: 1,
-        unit_amount: chargeAmountCents,
-        amount: chargeAmountCents,
+      logActivity({
+        action: "created",
+        entityType: "invoice",
+        entityId: invoice.id,
+        entityLabel: `Deposit Invoice #${invoice.invoice_number}`,
+        metadata: { deposit: true, amount: recordedCents },
       });
 
-      // Add credit-card surcharge as a separate line item when applicable
-      if (surchargeCents > 0) {
-        await supabase.from("invoice_line_items").insert({
-          invoice_id: invoice.id,
-          description: `Credit Card Processing Fee (${surchargePctLabel}%)`,
-          quantity: 1,
-          unit_amount: surchargeCents,
-          amount: surchargeCents,
-        });
-      }
-
-      // Invoices carry no quote_id, so the quote row itself is the ledger for
-      // how much deposit has been collected. Credit it once the invoice is
-      // complete, and fail loudly — a silent miss shows the quote as unpaid.
-      const { error: depositErr } = await supabase
-        .from("quotes")
-        .update({ deposit_paid_cents: Number(quote.deposit_paid_cents || 0) + totalWithSurchargeCents })
-        .eq("id", id!);
-      if (depositErr) throw depositErr;
-
       if (emailReceipt) {
-        // Save invoice reference and open email dialog
         setSavedInvoice(invoice);
         setReceiptDialogOpen(true);
-        toast({ title: "Payment recorded", description: `Payment of ${formatCents(chargeAmountCents)} saved as Invoice #${invoice.invoice_number}.` });
-        logActivity({ action: "created", entityType: "invoice", entityId: invoice.id, entityLabel: `Deposit Invoice #${invoice.invoice_number}`, metadata: { deposit: true, amount: chargeAmountCents } });
+        toast({ title: "Payment recorded", description: `Payment of ${formatCents(recordedCents)} saved as Invoice #${invoice.invoice_number}.` });
       } else {
         toast({
           title: "Payment recorded",
-          description: `Payment of ${formatCents(chargeAmountCents)} saved as Invoice #${invoice.invoice_number}.`,
+          description: `Payment of ${formatCents(recordedCents)} saved as Invoice #${invoice.invoice_number}.`,
         });
-        logActivity({ action: "created", entityType: "invoice", entityId: invoice.id, entityLabel: `Deposit Invoice #${invoice.invoice_number}`, metadata: { deposit: true, amount: chargeAmountCents } });
-        // Refresh deposit data before QuoteDetail renders — otherwise it shows
-        // a stale (pre-payment) deposit balance from the fresh cache entry.
-        await queryClient.invalidateQueries({ queryKey: ["quote", id] });
         navigate(`/quotes/${id}`);
       }
     } catch (err: any) {
@@ -302,8 +662,8 @@ export default function CollectDeposit() {
                     <SelectItem value="__group1" disabled className="text-xs font-semibold text-muted-foreground pointer-events-none opacity-70 py-1">
                       Collect a payment with Stripe
                     </SelectItem>
-                    <SelectItem value="ach">Bank payment (ACH) — No fee</SelectItem>
-                    <SelectItem value="card">Credit/debit card (+{surchargePctLabel}% fee)</SelectItem>
+                    <SelectItem value="ach">Bank payment (ACH){CC_SURCHARGE_PCT > 0 ? " — No fee" : ""}</SelectItem>
+                    <SelectItem value="card">Credit/debit card{cardFeeSuffix}</SelectItem>
 
                     <SelectItem value="__group2" disabled className="text-xs font-semibold text-muted-foreground pointer-events-none opacity-70 py-1 mt-2">
                       Create a payment record
@@ -312,7 +672,7 @@ export default function CollectDeposit() {
                     <SelectItem value="record_ach">Bank payment (ACH)</SelectItem>
                     <SelectItem value="cash">Cash</SelectItem>
                     <SelectItem value="check">Check</SelectItem>
-                    <SelectItem value="record_card">Credit/debit card (+{surchargePctLabel}% fee)</SelectItem>
+                    <SelectItem value="record_card">Credit/debit card{cardFeeSuffix}</SelectItem>
                     <SelectItem value="cashapp">Cash App</SelectItem>
                     <SelectItem value="paypal">PayPal</SelectItem>
                     <SelectItem value="venmo">Venmo</SelectItem>
@@ -403,6 +763,53 @@ export default function CollectDeposit() {
           </p>
         </div>
 
+        {/* The ledger, said out loud. A homeowner can pay through the client
+            portal or a Stripe checkout link, and the office had no way to see
+            it from this screen — every control below read as "still owing". */}
+        {depositPaidCents > 0 && (
+          <div
+            className={`flex items-start gap-3 rounded-lg border px-4 py-3 ${
+              settledInFull ? "border-primary/40 bg-primary/5" : "border-border bg-muted/30"
+            }`}
+          >
+            <FileCheck className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+            <div className="text-sm">
+              <p className="font-medium text-foreground">
+                {settledInFull
+                  ? `This deposit has already been paid in full (${formatCents(depositPaidCents)}).`
+                  : `${formatCents(depositPaidCents)} has already been collected on this quote.`}
+              </p>
+              <p className="text-muted-foreground">
+                {settledInFull
+                  ? "Nothing further can be collected here. Charging it again would take the deposit twice."
+                  : `At most ${formatCents(outstandingCents)} remains to be collected.`}
+              </p>
+            </div>
+          </div>
+        )}
+
+        {/* Money that has LEFT the customer's bank and has not landed.
+            Its own banner, in its own words: this is not "paid", and the office
+            must not be told it is. An ACH debit takes days to settle and the
+            bank can still return it — at which point the hold is released and
+            this quote becomes collectable again, by itself, with nobody having
+            to remember to do anything. */}
+        {inFlightCents > 0 && (
+          <div className="flex items-start gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3">
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+            <div className="text-sm">
+              <p className="font-medium text-amber-900">
+                {formatCents(inFlightCents)} has been debited for this deposit and is still clearing.
+              </p>
+              <p className="text-amber-800">
+                {blockedByInFlight
+                  ? "It has not settled yet, so nothing further can be collected here. If the bank returns it, this deposit becomes collectable again on its own."
+                  : `It has not settled yet, so at most ${formatCents(outstandingCents)} can be taken now.`}
+              </p>
+            </div>
+          </div>
+        )}
+
         <Card>
           <CardContent className="p-0">
             <Table>
@@ -412,6 +819,7 @@ export default function CollectDeposit() {
                   <TableHead>Property Address</TableHead>
                   <TableHead className="text-right">Total</TableHead>
                   <TableHead className="text-right">{hasConfiguredDeposit ? "Required Deposit" : "Full Amount Due"}</TableHead>
+                  <TableHead className="text-right">Already Paid</TableHead>
                   <TableHead className="text-right">Outstanding Deposit</TableHead>
                   <TableHead className="text-right w-36">Enter Payment</TableHead>
                 </TableRow>
@@ -423,20 +831,24 @@ export default function CollectDeposit() {
                       className="text-primary hover:underline font-medium text-sm"
                       onClick={() => navigate(`/quotes/${id}`)}
                     >
-                      #{quoteNumber}
+                      #{quoteRef}
                     </button>
                   </TableCell>
                   <TableCell className="text-sm text-foreground">{propertyAddress}</TableCell>
                   <TableCell className="text-right font-medium">{formatCents(quote.amount_total)}</TableCell>
                   <TableCell className="text-right font-medium">{formatCents(displayDepositCents)}</TableCell>
+                  <TableCell className="text-right font-medium text-muted-foreground">
+                    {formatCents(depositPaidCents)}
+                  </TableCell>
                   <TableCell className="text-right font-semibold">{formatCents(outstandingCents)}</TableCell>
                   <TableCell className="text-right">
                     <Input
                       type="number"
                       step="0.01"
                       min="0"
+                      disabled={alreadyPaidInFull}
                       className="text-right w-28 ml-auto h-8"
-                      placeholder={formatCents(displayDepositCents)}
+                      placeholder={formatCents(outstandingCents)}
                       value={enteredAmount !== null ? enteredAmount : ""}
                       onChange={(e) => {
                         const val = e.target.value;
@@ -460,7 +872,7 @@ export default function CollectDeposit() {
           {isStripeMethod ? (
             <Button
               onClick={handleStripeCharge}
-              disabled={charging || chargeAmountCents <= 0}
+              disabled={charging || alreadyPaidInFull || chargeAmountCents <= 0}
               className="gap-2 bg-primary hover:bg-primary-hover text-white px-6"
             >
               {charging ? (
@@ -477,7 +889,7 @@ export default function CollectDeposit() {
               <Button
                 variant="outline"
                 onClick={() => handleManualPayment(false)}
-                disabled={charging || chargeAmountCents <= 0}
+                disabled={charging || alreadyPaidInFull || chargeAmountCents <= 0}
                 className="gap-2"
               >
                 {charging ? <Loader2 className="h-4 w-4 animate-spin" /> : <Banknote className="h-4 w-4" />}
@@ -485,7 +897,7 @@ export default function CollectDeposit() {
               </Button>
               <Button
                 onClick={() => handleManualPayment(true)}
-                disabled={charging || chargeAmountCents <= 0}
+                disabled={charging || alreadyPaidInFull || chargeAmountCents <= 0}
                 className="gap-2 bg-primary hover:bg-primary-hover text-white"
               >
                 {charging ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}

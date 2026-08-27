@@ -17,6 +17,45 @@ export function getDayName(day: number) {
   return DAYS[day];
 }
 
+/** A `locations` row that may carry its route assignments alongside the view's scalar. */
+export type RouteDayBearing = {
+  day_of_week?: number | null;
+  /** Already flattened by a previous call -- what the offline cache stores. */
+  service_days?: number[] | null;
+  route_assignments?: { day_of_week?: number | null }[] | null;
+};
+
+/**
+ * Every weekday a pool is serviced, ascending.
+ *
+ * The service model is one `route_assignments` row per weekday -- a 3x-weekly
+ * pool is three rows, Mon/Wed/Fri. The `locations` compat view predates that
+ * model: its route lateral is `ORDER BY created_at, id LIMIT 1`, so
+ * `locations.day_of_week` reports only the OLDEST active assignment and the
+ * other days are simply not in the response. MEASURED on the volume tenant,
+ * counting only assignments created before the E2E suite started churning them
+ * (2026-08-26): 169 pools hold more than one active assignment and 274 service
+ * days are invisible through the view -- and one technician alone loses 170 of
+ * their own days, 928 assignments collapsing to 758 rows.
+ *
+ * So the scalar cannot be the source: it is one of the days, never all of them.
+ * Callers that need the truth embed `route_assignments` and pass the row here.
+ * The scalar stays the fallback for a cached row written before that embed
+ * existed, and for a row that genuinely was fetched without it -- one day is a
+ * better answer than none.
+ */
+export function serviceDaysOf(row: RouteDayBearing | null | undefined): number[] {
+  const embedded = Array.isArray(row?.route_assignments) ? row!.route_assignments! : null;
+  if (embedded && embedded.length) {
+    const days = [...new Set(embedded.map((a) => a?.day_of_week).filter((d): d is number => typeof d === "number"))];
+    if (days.length) return days.sort((a, b) => a - b);
+  }
+  if (Array.isArray(row?.service_days) && row!.service_days!.length) {
+    return [...new Set(row!.service_days!.filter((d) => typeof d === "number"))].sort((a, b) => a - b);
+  }
+  return typeof row?.day_of_week === "number" ? [row.day_of_week] : [];
+}
+
 export function isIOSDevice() {
   const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
   // Capacitor native shell reports its platform reliably
@@ -160,16 +199,46 @@ export const AGENT_TYPE_LABELS: Record<string, string> = {
   manager: "Manager",
 };
 
+/**
+ * The signed-in user's id, or null.
+ *
+ * WHY THIS EXISTS. Four functions below opened with
+ *
+ *     const { data: { user } } = await supabase.auth.getUser();
+ *     if (!user) return [];
+ *
+ * `auth.getUser()` returns `{ data: { user, session }, error }` and on FAILURE
+ * it still returns a well-formed `data` with `user: null` -- so the destructure
+ * never throws and the error was simply dropped. A refresh token that has
+ * expired, or a network blip against /auth/v1/user, produced exactly the same
+ * `user: null` as "nobody is signed in", and every one of those four functions
+ * then returned an EMPTY LIST. On the tech app that renders as "no pools
+ * today", which is the same defect class as an empty query result being
+ * subtracted from: the failure is invisible and the wrong answer is actionable.
+ *
+ * The empty-list contract of the callers is unchanged on purpose -- they are
+ * spread across the field app and changing their return shape is a separate
+ * decision -- but the failure now has a name in the console instead of none.
+ */
+async function currentUserId(): Promise<string | null> {
+  const { data, error } = await supabase.auth.getUser();
+  if (error) {
+    console.error("pool-data: auth.getUser() failed; treating as signed out", error);
+    return null;
+  }
+  return data.user?.id ?? null;
+}
+
 // Fetch today's visits for the logged-in agent
 export async function fetchTodayVisits() {
   const today = toDateOnlyString(new Date());
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return [];
+  const userId = await currentUserId();
+  if (!userId) return [];
 
   const { data, error } = await supabase
     .from("visits")
     .select("*, locations(*, customers(*))")
-    .eq("agent_id", user.id)
+    .eq("agent_id", userId)
     .eq("scheduled_date", today)
     // Route position comes from route_order only; scheduled_time is a suggestion.
     .order("route_order", { ascending: true, nullsFirst: false })
@@ -181,13 +250,13 @@ export async function fetchTodayVisits() {
 
 // Fetch all visits for the logged-in agent on a given date
 export async function fetchVisitsByDate(date: string) {
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return [];
+  const userId = await currentUserId();
+  if (!userId) return [];
 
   const { data, error } = await supabase
     .from("visits")
     .select("*, locations(*, customers(*))")
-    .eq("agent_id", user.id)
+    .eq("agent_id", userId)
     .eq("scheduled_date", date)
     .order("route_order", { ascending: true, nullsFirst: false })
     .order("id", { ascending: true });
@@ -205,20 +274,33 @@ export async function fetchVisitsByDate(date: string) {
 // day_of_week is far from unique (seven values over hundreds of rows), so it
 // cannot be the sort key on its own — the primary key breaks the ties.
 export async function fetchMyLocations() {
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return [];
+  const userId = await currentUserId();
+  if (!userId) return [];
 
   try {
-    return await paginateAll<any>((from, to) =>
+    const rows = await paginateAll<any>((from, to) =>
       supabase
+        // The view, not `properties`: the property row carries no route data at
+        // all. But the scoping filter is the EMBED, not the view's
+        // `assigned_agent_id` -- that column is the oldest active assignment's
+        // agent, so filtering on it drops a pool whose oldest assignment belongs
+        // to someone else even when this agent holds one of the other days.
+        // `route_assignments!inner` keeps a pool when ANY active assignment on
+        // it is this agent's, which is what "my pools" means.
         .from("locations")
-        .select("*, customers(*)")
-        .eq("assigned_agent_id", user.id)
+        .select("*, route_assignments!inner(day_of_week, agent_id, active), customers(*)")
+        .eq("route_assignments.agent_id", userId)
+        .eq("route_assignments.active", true)
         .eq("active", true)
+        // Still the view's scalar, and still only a sort key: it groups the
+        // list roughly by day and `id` makes the order total for range paging.
         .order("day_of_week")
         .order("id")
         .range(from, to),
     );
+    // Every day this agent actually services the pool, so a 3x-weekly pool
+    // reads as three days instead of the one the view's scalar admits to.
+    return rows.map((r) => ({ ...r, service_days: serviceDaysOf(r) }));
   } catch (error) {
     console.error(error);
     return [];
@@ -236,6 +318,9 @@ export async function fetchVisit(visitId: string) {
     raced = await raceTimeout(
       supabase
         .from("visits")
+        // Keeps the view: the visit page reads pool_size off this row, and
+        // gates the equipment editor on assigned_agent_id. Neither exists on
+        // `properties` — they come from the view's laterals.
         .select("*, locations(*, customers(*))")
         .eq("id", visitId)
         .single()
@@ -324,13 +409,13 @@ export async function fetchLocationVisits(propertyId: string) {
 
 // Fetch user profile
 export async function fetchProfile() {
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return null;
+  const userId = await currentUserId();
+  if (!userId) return null;
 
   const { data, error } = await supabase
     .from("profiles")
     .select("*")
-    .eq("user_id", user.id)
+    .eq("user_id", userId)
     .single();
 
   if (error) { console.error(error); return null; }

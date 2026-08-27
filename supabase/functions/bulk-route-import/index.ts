@@ -67,10 +67,13 @@ Deno.serve(async (req) => {
     let inserted = 0;
     const payload = rows.map((r) => ({
       company_id: caller.companyId,
-      location_id: r.location_id,
+      // route_assignments keys pools by property_id; `location_id` is only the
+      // caller-supplied DTO field name. Writing it raised 42703, so this bulk
+      // import has never once inserted a row.
+      property_id: r.location_id,
       agent_id: r.agent_id,
       day_of_week: r.day_of_week,
-      visit_frequency: "weekly_maintenance",
+      visit_frequency: "weekly",
       route_order: r.route_order,
       active: true,
       anchor_date: r.anchor_date,
@@ -92,7 +95,7 @@ Deno.serve(async (req) => {
           assigned_agent_id: u.agent_id,
           day_of_week: u.day_of_week,
           monthly_service_client: true,
-          visit_frequency: "weekly_maintenance",
+          visit_frequency: "weekly",
         })
         .eq("id", u.location_id)
         .eq("company_id", caller.companyId);

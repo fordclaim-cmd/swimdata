@@ -224,11 +224,15 @@ export default function Payments() {
       // on a busy account would blow past the URL length limit.
       const ids = rows.map((r: any) => r.id);
       for (let i = 0; i < ids.length; i += 200) {
-        const { data: payRows } = await supabase
+        const { data: payRows, error: payRowsError } = await supabase
           .from("payments")
           .select("invoice_id, received_at, method")
           .in("invoice_id", ids.slice(i, i + 200))
           .order("received_at", { ascending: false });
+        // A dropped chunk doesn't blank the page, it makes the rows it covered
+        // fall back to the invoice's created_at — a plausible-looking wrong
+        // payment date on the money page. Fail the query instead.
+        if (payRowsError) throw payRowsError;
         for (const pay of payRows || []) {
           // Ordered newest-first, so the first hit per invoice is the latest.
           if (pay.invoice_id && !ledger.has(pay.invoice_id)) {
@@ -1735,7 +1739,8 @@ export default function Payments() {
                   </Button>
                   <Button variant="outline" size="sm" className="gap-1" onClick={async () => {
                     try {
-                      const { data: settings } = await supabase.from("company_settings").select("subscription_email_template, company_name").limit(1).single();
+                      const { data: settings, error: settingsError } = await supabase.from("company_settings").select("subscription_email_template, company_name").limit(1).single();
+                      if (settingsError) console.error("Couldn't read company_settings", settingsError);
                       setLinkEmailTemplate((settings as any)?.subscription_email_template || "Here is your subscription link: {checkout_link}");
                       setLinkCompanyName((settings as any)?.company_name || "");
                       setLinkEmailDialogOpen(true);

@@ -56,7 +56,8 @@ Thank you!`;
   const { data: settings } = useQuery({
     queryKey: ["company-settings-email-tpl"],
     queryFn: async () => {
-      const { data } = await supabase.from("company_settings").select("subscription_email_template").maybeSingle();
+      const { data, error: companySettingsError } = await supabase.from("company_settings").select("subscription_email_template").maybeSingle();
+      if (companySettingsError) throw companySettingsError;
       return data;
     },
     staleTime: 1000 * 60 * 30,

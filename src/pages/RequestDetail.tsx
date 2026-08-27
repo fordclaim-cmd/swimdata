@@ -84,12 +84,23 @@ export default function RequestDetail() {
   // Technicians are the only role limited to "reschedule only" — anyone else
   // the work order is assigned to (office, sales, repairman, contractor…) can
   // fully edit it, including linking the property.
-  const { data: myAgentType } = useQuery({
+  const {
+    data: myAgentType,
+    isError: agentTypeFailed,
+    isPending: agentTypePending,
+  } = useQuery({
     queryKey: ["own-agent-type", user?.id],
     enabled: !!user?.id,
     staleTime: 5 * 60 * 1000,
     queryFn: async () => {
-      const { data } = await (supabase as any).rpc("get_own_agent_type", { _user_id: user!.id });
+      // DANGEROUS shape. This RPC decides whether the viewer is limited to
+      // rescheduling. Unbound, a failed call returned data:null, `?? null`
+      // passed it straight through, and `myAgentType === "technician"` came out
+      // FALSE -- so a technician assigned to this work order was handed the
+      // full edit form, including relinking the property to a different
+      // customer. A permission gate must never fall OPEN on a failed read.
+      const { data, error } = await (supabase as any).rpc("get_own_agent_type", { _user_id: user!.id });
+      if (error) throw error;
       return (data as string | null) ?? null;
     },
   });
@@ -132,11 +143,12 @@ export default function RequestDetail() {
   const { data: customerLocations = [] } = useQuery({
     queryKey: ["customer-locations-for-request", request?.customer_id],
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: locationsError } = await supabase
         .from("locations")
         .select("id, name, address, city, state, zip")
         .eq("customer_id", request.customer_id)
         .order("name");
+      if (locationsError) throw locationsError;
       return data || [];
     },
     enabled: !!request?.customer_id,
@@ -145,7 +157,8 @@ export default function RequestDetail() {
   const { data: assignee } = useQuery({
     queryKey: ["profile", request?.assigned_to],
     queryFn: async () => {
-      const { data } = await supabase.from("profiles").select("full_name").eq("user_id", request.assigned_to).single();
+      const { data, error: assigneeError } = await supabase.from("profiles").select("full_name").eq("user_id", request.assigned_to).single();
+      if (assigneeError) throw assigneeError;
       return data;
     },
     enabled: !!request?.assigned_to,
@@ -158,10 +171,11 @@ export default function RequestDetail() {
     enabled: actorIds.length > 0,
     staleTime: 5 * 60 * 1000,
     queryFn: async () => {
-      const { data } = await supabase
+      const { data, error: profilesError } = await supabase
         .from("profiles")
         .select("user_id, full_name")
         .in("user_id", actorIds);
+      if (profilesError) throw profilesError;
       const m = new Map<string, string>();
       (data || []).forEach((p: any) => m.set(p.user_id, p.full_name || "—"));
       return m;
@@ -174,7 +188,12 @@ export default function RequestDetail() {
   // limited to rescheduling (no property linking / reassigning).
   const isAssignee = !!request?.assigned_to && request.assigned_to === user?.id;
   const isTechRole = myAgentType === "technician";
-  const canEdit = isAdmin || isManager || (isAssignee && !isTechRole);
+  // The assignee branch is only trusted once the role is actually KNOWN.
+  // Throwing above stops a failed RPC being cached as `null`, and this stops
+  // "not loaded yet" and "lookup failed" being read as "not a technician".
+  // Admins and managers are unaffected -- their two flags do not depend on it.
+  const agentTypeKnown = !agentTypePending && !agentTypeFailed;
+  const canEdit = isAdmin || isManager || (isAssignee && agentTypeKnown && !isTechRole);
   const canReschedule = canEdit || isAssignee;
 
   const { data: agents = [] } = useQuery({

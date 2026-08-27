@@ -46,8 +46,24 @@ Deno.serve(async (req) => {
     if (tenantErr) throw tenantErr;
     const tenantUserIds = new Set((tenantProfiles ?? []).map((p) => p.id as string));
 
-    // list existing users once
-    const { data: listData } = await admin.auth.admin.listUsers({ perPage: 1000 });
+    // list existing users once.
+    //
+    // This map is an EXCLUSION SET: an email missing from it is treated as
+    // "no such user yet" and sent to createUser. With the error discarded a
+    // failed listUsers produced an EMPTY map, so every allowlisted account
+    // looked new and the loop below tried to create users that already exist —
+    // reporting each one as a per-entry failure while the real cause (one
+    // failed admin call) never appeared anywhere.
+    const { data: listData, error: listErr } = await admin.auth.admin.listUsers({ perPage: 1000 });
+    if (listErr) {
+      console.error("[bootstrap-verified-users] listUsers failed", {
+        companyId: caller.companyId, error: listErr,
+      });
+      return new Response(
+        JSON.stringify({ error: "Could not list existing users; nothing was changed" }),
+        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
     const existingByEmail = new Map<string, string>();
     for (const u of listData?.users ?? []) {
       if (u.email && tenantUserIds.has(u.id)) existingByEmail.set(u.email.toLowerCase(), u.id);
@@ -82,12 +98,30 @@ Deno.serve(async (req) => {
       // company_id in the upsert payload would not constrain it. The boundary
       // has to be checked here instead: confirm the target profile is in the
       // caller's tenant, or an admin of company A rewrites company B's user.
-      const { data: member } = await admin
+      //
+      // The error is bound so the gate can say which of the two things
+      // happened. It still FAILS CLOSED either way — a failed membership read
+      // must never let the writes below through — but the operator was
+      // previously told "User is not a member of this company" when the truth
+      // was a database error, which is the one message that makes them go and
+      // change the user's company.
+      const { data: member, error: memberErr } = await admin
         .from("profiles")
         .select("id")
         .eq("id", userId)
         .eq("company_id", caller.companyId)
         .maybeSingle();
+      if (memberErr) {
+        console.error("[bootstrap-verified-users] membership check failed", {
+          companyId: caller.companyId, userId, email: entry.email, error: memberErr,
+        });
+        results.push({
+          email: entry.email,
+          ok: false,
+          error: "Could not verify company membership; skipped without changes",
+        });
+        continue;
+      }
       if (!member) {
         results.push({
           email: entry.email,

@@ -254,12 +254,17 @@ Deno.serve(async (req) => {
   // 4. JOB linked to quote, status transitions
   // ============================================================
   await run("Convert quote -> job (mirrors handleConvertToJob)", async () => {
-    const { data: quote } = await admin
+    // Every read in this harness throws its own error now. A QA function whose
+    // step fails with "Cannot read properties of null (reading 'subject')"
+    // because `quote!` was null hides the one thing it exists to report: the
+    // PostgREST error that actually happened.
+    const { data: quote, error: quoteErr } = await admin
       .from("quotes")
       .select("*")
       .eq("id", ctx.quoteId)
       .eq("company_id", caller.companyId)
       .single();
+    if (quoteErr) throw quoteErr;
     const { data: job, error } = await admin
       .from("jobs")
       .insert({
@@ -309,7 +314,8 @@ Deno.serve(async (req) => {
         .eq("company_id", caller.companyId);
       if (error) throw new Error(`set ${s}: ${error.message}`);
     }
-    const { data } = await admin.from("jobs").select("status").eq("id", ctx.jobId).eq("company_id", caller.companyId).single();
+    const { data, error: readErr } = await admin.from("jobs").select("status").eq("id", ctx.jobId).eq("company_id", caller.companyId).single();
+    if (readErr) throw readErr;
     assert(data!.status === "complete", "job complete");
     return { status: data!.status };
   });
@@ -318,19 +324,29 @@ Deno.serve(async (req) => {
   // 5. INVOICE — copy line items from quote (mirrors InvoiceCreate)
   // ============================================================
   await run("Create invoice from job (line items copied from quote)", async () => {
-    const { data: job } = await admin
+    const { data: job, error: jobErr } = await admin
       .from("jobs")
       .select("id, customer_id, property_id, quote_id")
       .eq("id", ctx.jobId)
       .eq("company_id", caller.companyId)
       .single();
+    if (jobErr) throw jobErr;
 
-    const { data: qli } = await admin
+    // THE EXPENSIVE SHAPE, in miniature. With the error discarded, a failed
+    // read of the quote's line items came back null, `(qli ?? [])` made it an
+    // empty array, and the invoice below was created with NO line items and
+    // amountDue 0 — while the harness reported the step OK and blamed the
+    // damage on the cross-link assertion several steps later. That is the same
+    // "empty set is indistinguishable from no rows" path this whole guard
+    // exists for, and it is worth catching here precisely because this function
+    // is what the operator trusts to tell them the pipeline is healthy.
+    const { data: qli, error: qliErr } = await admin
       .from("quote_line_items")
       .select("description, quantity, unit_amount, amount, sort_order")
       .eq("quote_id", job!.quote_id)
       .eq("company_id", caller.companyId)
       .order("sort_order");
+    if (qliErr) throw qliErr;
 
     // Mirror UI: exclude [OPTIONAL] items unless user picked them; include here for full matrix coverage.
     const billable = (qli ?? []).filter((i) => !i.description.startsWith("[OPTIONAL]"));
@@ -391,12 +407,13 @@ Deno.serve(async (req) => {
 
   // Partial payment branch
   await run("Invoice: partial payment", async () => {
-    const { data: inv } = await admin
+    const { data: inv, error: invErr } = await admin
       .from("invoices")
       .select("amount_due")
       .eq("id", ctx.invoiceId)
       .eq("company_id", caller.companyId)
       .single();
+    if (invErr) throw invErr;
     const partial = Math.floor(inv!.amount_due / 2);
     const { error } = await admin
       .from("invoices")
@@ -412,12 +429,13 @@ Deno.serve(async (req) => {
   // revenue-share subsystem, so only the invoice transition is checked now.
   // The cross-link step below still depends on this leaving the invoice paid.
   await run("Invoice: partial -> paid", async () => {
-    const { data: inv } = await admin
+    const { data: inv, error: invErr } = await admin
       .from("invoices")
       .select("amount_due")
       .eq("id", ctx.invoiceId)
       .eq("company_id", caller.companyId)
       .single();
+    if (invErr) throw invErr;
     const { error } = await admin
       .from("invoices")
       .update({
@@ -499,11 +517,23 @@ Deno.serve(async (req) => {
   // 8. CROSS-LINK ASSERTIONS
   // ============================================================
   await run("Cross-link integrity: job.quote_id, invoice.job_id, invoice line count", async () => {
-    const [{ data: job }, { data: inv }, { data: liCount }] = await Promise.all([
+    // All three errors are bound. `liCount` is the one that mattered: it feeds
+    // `(liCount ?? []).length === 2`, so a failed count read asserted
+    // "expected 2 invoice line items, got 0" and reported a pipeline defect
+    // that did not exist — the harness accusing the product of the harness's
+    // own broken query.
+    const [
+      { data: job, error: jobErr },
+      { data: inv, error: invErr },
+      { data: liCount, error: liErr },
+    ] = await Promise.all([
       admin.from("jobs").select("quote_id").eq("id", ctx.jobId).eq("company_id", caller.companyId).single(),
       admin.from("invoices").select("job_id, status, amount_paid, amount_due").eq("id", ctx.invoiceId).eq("company_id", caller.companyId).single(),
       admin.from("invoice_line_items").select("id", { count: "exact", head: false }).eq("invoice_id", ctx.invoiceId).eq("company_id", caller.companyId),
     ]);
+    if (jobErr) throw jobErr;
+    if (invErr) throw invErr;
+    if (liErr) throw liErr;
     assert(job!.quote_id === ctx.quoteId, "job→quote link");
     assert(inv!.job_id === ctx.jobId, "invoice→job link");
     assert(inv!.status === "paid", "invoice paid");

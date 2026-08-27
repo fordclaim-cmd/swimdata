@@ -23,7 +23,10 @@ export function logActivity(params: {
     return;
   }
 
-  supabase.auth.getUser().then(({ data }) => {
+  supabase.auth.getUser().then(({ data, error }) => {
+    // The audit trail is the thing that answers "who changed this"; a silent
+    // gap in it is worse than a noisy one.
+    if (error) { console.error("Activity not logged: couldn't identify the user", error); return; }
     const userId = data.user?.id;
     if (!userId) return;
 

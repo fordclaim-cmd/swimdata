@@ -166,10 +166,17 @@ export default function LocationDetail() {
   const { data: techOptions = [] } = useQuery({
     queryKey: ["assignable-techs"],
     queryFn: async () => {
-      const [{ data: roles }, { data: profs }] = await Promise.all([
+      // Promise.all resolves a failed read as { data: null, error }, so an
+      // unbound error here became `roles || []` -- an EMPTY ALLOW-LIST, which
+      // this function then INTERSECTS profiles against. The dropdown does not
+      // show an error, it shows "no technicians available", and the pool cannot
+      // be assigned to anyone until someone thinks to reload.
+      const [{ data: roles, error: rolesErr }, { data: profs, error: profsErr }] = await Promise.all([
         supabase.from("user_roles").select("user_id, role").in("role", ["agent", "manager", "admin"]),
         supabase.from("profiles").select("user_id, full_name"),
       ]);
+      if (rolesErr) throw rolesErr;
+      if (profsErr) throw profsErr;
       const allowed = new Set((roles || []).map((r: any) => r.user_id));
       return (profs || [])
         .filter((p: any) => allowed.has(p.user_id))
@@ -485,7 +492,15 @@ export default function LocationDetail() {
     const notes = readingForm.notes.trim();
     if (entered.length === 0 && !notes) { toast({ title: "Nothing to save", description: "Enter at least one value.", variant: "destructive" }); return; }
 
-    const bodyId = bodyIdFor(activeBody) ?? (await primaryBodyOfWaterId(id));
+    let bodyId = bodyIdFor(activeBody);
+    if (!bodyId) {
+      const lookup = await primaryBodyOfWaterId(id);
+      // "Lookup failed" and "there is nothing to record against" used to render
+      // the same message, which sent the tech looking for a data problem that
+      // wasn't there.
+      if (lookup.error) { toast({ title: "Error", description: `Couldn't look up this pool's body of water: ${lookup.error.message}`, variant: "destructive" }); return; }
+      bodyId = lookup.id;
+    }
     if (!bodyId) { toast({ title: "Error", description: "This pool has no body of water to record against.", variant: "destructive" }); return; }
 
     const recordedAt = new Date().toISOString();
@@ -730,8 +745,12 @@ export default function LocationDetail() {
   };
 
   const deleteGuideMedia = async (mediaId: string) => {
-    // Look up the storage path before deleting the row.
-    const { data: row } = await supabase.from("guide_media").select("media_url").eq("id", mediaId).maybeSingle();
+    // Look up the storage path before deleting the row. The row is the only
+    // record of where the blob lives, so if this read fails the delete must not
+    // proceed — otherwise the pointer is gone and the file is stranded in the
+    // bucket with nothing left that knows its name.
+    const { data: row, error: lookupError } = await supabase.from("guide_media").select("media_url").eq("id", mediaId).maybeSingle();
+    if (lookupError) { toast({ title: "Couldn't delete media", description: `Storage path lookup failed: ${lookupError.message}`, variant: "destructive" }); return; }
     const { error } = await supabase.from("guide_media").delete().eq("id", mediaId);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
     if (row?.media_url) removeStoredPaths([row.media_url]).catch(() => {});

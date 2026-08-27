@@ -135,10 +135,11 @@ export default function Tasks() {
       // Technicians, managers and admins (admins are dual-rolled techs here)
       const { fetchRouteTechs } = await import("@/lib/route-techs");
       const techs = await fetchRouteTechs(true);
-      const { data: mgrs } = await supabase
+      const { data: mgrs, error: mgrsError } = await supabase
         .from("profiles")
         .select("user_id, full_name, agent_type")
         .eq("agent_type", "manager");
+      if (mgrsError) throw mgrsError;
       const map = new Map<string, any>();
       for (const p of [...techs, ...((mgrs as any[]) || [])]) map.set(p.user_id, p);
       return Array.from(map.values()).sort((a, b) =>
@@ -290,11 +291,15 @@ export default function Tasks() {
 
   const deleteMutation = useMutation({
     mutationFn: async (id: string) => {
-      // Collect attachment storage paths before the cascade deletes them.
-      const { data: atts } = await supabase
+      // Collect attachment storage paths before the cascade deletes them. This
+      // is the only chance: after the task row goes, nothing knows the blobs'
+      // names. An unbound failure looked like "no attachments" and the delete
+      // ran anyway, stranding the files, so refuse instead of guessing.
+      const { data: atts, error: attsError } = await supabase
         .from("task_attachments")
         .select("file_url")
         .eq("task_id", id);
+      if (attsError) throw new Error(`Couldn't list this task's attachments (${attsError.message}), so it was not deleted.`);
       const paths = (atts || []).map((a: any) => a.file_url).filter(Boolean);
       const { error } = await supabase.from("tasks").delete().eq("id", id);
       if (error) throw error;

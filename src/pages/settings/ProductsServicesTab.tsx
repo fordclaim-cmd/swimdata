@@ -73,7 +73,14 @@ function ProductsServicesContent() {
       .from("company_settings")
       .select("show_costs")
       .maybeSingle()
-      .then(({ data }) => {
+      .then(({ data, error }) => {
+        // `showCostsLoaded` is what lets the toggle write back, so a failed read
+        // must not mark it loaded — otherwise the on-screen default gets saved
+        // over the stored preference.
+        if (error) {
+          console.error("Couldn't read the show-costs preference", error);
+          return;
+        }
         if (typeof data?.show_costs === "boolean") {
           setShowCosts(data.show_costs);
         }

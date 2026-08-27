@@ -45,7 +45,7 @@ Deno.serve(async (req) => {
   const admin = caller.supabase
 
   // Check if draft already exists
-  const { data: existing } = await admin
+  const { data: existing, error: existingErr } = await admin
     .from('customer_report_sends')
     .select('id, is_draft, status')
     .eq('visit_id', visitId)
@@ -53,39 +53,78 @@ Deno.serve(async (req) => {
     .order('created_at', { ascending: false })
     .limit(1)
     .maybeSingle()
+  // Empty means "no draft yet, make one", so a discarded error makes a second
+  // draft for a visit that already has one — and two drafts for one visit is
+  // two service reports in the customer's inbox once they are approved.
+  if (existingErr) {
+    console.error('[create-visit-report-draft] existing-draft check failed', {
+      companyId: caller.companyId, visitId, error: existingErr,
+    })
+    return json({ error: 'Could not check for an existing draft' }, 500)
+  }
   if (existing) {
     return json({ ok: true, draft_id: existing.id, existed: true })
   }
 
   // Load visit — scoped to the caller's tenant, so a foreign visit_id is
   // indistinguishable from one that does not exist.
-  const { data: visit } = await admin
+  const { data: visit, error: visitErr } = await admin
     .from('visits')
     .select('id, property_id, agent_id')
     .eq('id', visitId)
     .eq('company_id', caller.companyId)
     .maybeSingle()
+  // Without the error bound, a failed read is null, and null takes the same
+  // branch as "this visit is not in your tenant" — the operator is told the
+  // visit does not exist when the truth was a database error.
+  if (visitErr) {
+    console.error('[create-visit-report-draft] visit read failed', {
+      companyId: caller.companyId, visitId, error: visitErr,
+    })
+    return json({ error: 'Could not load the visit' }, 500)
+  }
   if (!visit) return json({ error: 'Visit not found' }, 404)
 
   // Load location & opt-in
-  const { data: location } = await admin
+  const { data: location, error: locationErr } = await admin
     .from('locations')
     .select('id, customer_id, send_visit_reports')
     .eq('id', visit.property_id)
     .eq('company_id', caller.companyId)
     .maybeSingle()
+  // Same shape as the visit read, and this one also gates send_visit_reports:
+  // a discarded error would read as "pool not opted in" on the next line.
+  if (locationErr) {
+    console.error('[create-visit-report-draft] location read failed', {
+      companyId: caller.companyId, visitId, propertyId: visit.property_id, error: locationErr,
+    })
+    return json({ error: 'Could not load the pool for this visit' }, 500)
+  }
   if (!location) return json({ error: 'Location not found' }, 404)
   if (!location.send_visit_reports) {
     return json({ ok: true, skipped: 'pool_not_opted_in' })
   }
 
   // Load customer email
-  const { data: customer } = await admin
+  // THE DANGEROUS ONE. This read was unbound and execution did not stop, so a
+  // transient failure fell straight through to the insert below with
+  // `customer_id: customer?.id ?? null` and
+  // `recipient_email: recipient || 'unknown@pending.local'` — PERSISTING a draft
+  // permanently detached from the customer it is about, with a placeholder
+  // address, and reporting ok:true. Nothing downstream can tell that row apart
+  // from a genuine "this customer has no email on file".
+  const { data: customer, error: customerErr } = await admin
     .from('customers')
     .select('id, email')
     .eq('id', location.customer_id)
     .eq('company_id', caller.companyId)
     .maybeSingle()
+  if (customerErr) {
+    console.error('[create-visit-report-draft] customer read failed', {
+      companyId: caller.companyId, visitId, customerId: location.customer_id, error: customerErr,
+    })
+    return json({ error: 'Could not load the customer for this pool' }, 500)
+  }
 
   const recipient = customer?.email?.trim() || ''
 
