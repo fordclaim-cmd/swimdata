@@ -222,7 +222,14 @@ export async function upsertScannedEquipment(
 
   let query = supabase.from("equipment").select("*").eq("property_id", ctx.locationId).eq("status", "active");
   query = ctx.waterBodyId ? query.eq("body_of_water_id", ctx.waterBodyId) : query;
-  const { data: existingRows } = await query;
+  // This read is the match set. A failed read used to leave `existingRows`
+  // null, `existingByKey` empty, and every scanned item then missed its match
+  // and was CREATED instead of UPDATED -- duplicate equipment rows against the
+  // same pool, with nothing anywhere saying the lookup had failed. Refuse
+  // instead: all three callers already wrap this in try/catch and surface
+  // "Scan failed", and creating nothing is recoverable where duplicating is not.
+  const { data: existingRows, error: existingError } = await query;
+  if (existingError) throw existingError;
   const existingByKey = new Map<string, any>();
   for (const r of existingRows ?? []) {
     const key = slotKeyFor(r.name, r.category, r.brand, r.model);
@@ -255,12 +262,13 @@ export async function upsertScannedEquipment(
 
 /** Merge already-duplicated equipment rows for a pool down to one per device. */
 export async function consolidateEquipment(locationId: string): Promise<number> {
-  const { data: rows } = await supabase
+  const { data: rows, error: rowsError } = await supabase
     .from("equipment")
     .select("*")
     .eq("property_id", locationId)
     .eq("status", "active")
     .order("created_at");
+  if (rowsError) console.error("Couldn't read equipment", rowsError);
   if (!rows?.length) return 0;
 
   const groups = new Map<string, any[]>();
@@ -334,7 +342,8 @@ export async function scanPendingEquipmentPhotos(
     try {
       const parsed = photo.storage_path ? parseStoredPath(photo.storage_path) : null;
       if (!parsed) continue;
-      const { data: blob } = await supabase.storage.from(parsed.bucket).download(parsed.path);
+      const { data: blob, error: blobError } = await supabase.storage.from(parsed.bucket).download(parsed.path);
+      if (blobError) console.error("Couldn't download the equipment photo from storage", blobError);
       if (!blob) continue;
       const items = await scanImage(await blobToDataUrl(blob));
       const res = await upsertScannedEquipment(items, {

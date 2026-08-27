@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+import { checkoutOutcome, failedPaymentNote, inFlightPaymentNote } from "./checkout-outcome.ts";
 
 // Constructed lazily. Stripe v18 throws "Neither apiKey nor config.authenticator
 // provided" when handed an empty string, and at module scope that crash takes the
@@ -21,9 +22,216 @@ const supabase = createClient(
   Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? ""
 );
 
+/**
+ * The allocation list a Collect Payment checkout carries, in integer cents.
+ *
+ * Chunked across alloc_0…alloc_n because a single Stripe metadata VALUE caps at
+ * 500 characters. Extracted so the crediting path and the in-flight/returned
+ * path below cannot disagree about which invoices a batch session covers — a
+ * second copy of this parsing is exactly how one of them would eventually note
+ * a payment on a different set of invoices from the set that gets credited.
+ */
+function parseBatchAllocations(metadata: Record<string, string>): Array<{ invoiceId: string; cents: number }> {
+  const chunkCount = Number(metadata.alloc_count) || 0;
+  return Array.from({ length: chunkCount }, (_, i) => metadata[`alloc_${i}`] || "")
+    .join(",")
+    .split(",")
+    .filter(Boolean)
+    .map((entry) => {
+      const [invoiceId, cents] = entry.split(":");
+      return { invoiceId, cents: Number(cents) };
+    })
+    .filter((a) => a.invoiceId && Number.isFinite(a.cents) && a.cents > 0);
+}
+
+/**
+ * The next value for a `notes` column, or null when the line is already there.
+ *
+ * Idempotent by substring, because this event is redelivered and
+ * payment_intent.processing can write the same line for the same money — both
+ * go through inFlightPaymentNote so the strings are identical.
+ */
+function notesWithLine(prior: string | null | undefined, line: string): string | null {
+  const existing = (prior ?? "").trim();
+  if (existing.includes(line)) return null;
+  return existing ? `${existing}\n${line}` : line;
+}
+
+/**
+ * Append one customer-visible line to an INVOICE's notes, once.
+ *
+ * There are two of these, one per table, with the relation spelled as a LITERAL
+ * in every query — deliberately, and not a single `supabase.from(table)` helper.
+ * scripts/schema-audit can only validate a query whose relation it can read
+ * statically; a dynamic `.from()` drops the query AND its columns out of the
+ * audit entirely (it reports them as U_TABLE, "not checked"), which is how a
+ * column rename reaches production unnoticed. Two short functions that stay
+ * checkable beat one clever one that does not.
+ *
+ * Both check the affected ROW COUNT. A PostgREST UPDATE that matches no row is
+ * a SUCCESS in Postgres, so `if (error)` alone cannot tell a note that landed
+ * from one that went nowhere. Both are fenced on the row's OWN company_id, read
+ * back off the row rather than taken from metadata we wrote at checkout time.
+ */
+async function appendNoteToInvoice(
+  invoiceId: string,
+  companyId: string | null,
+  line: string,
+  context: Record<string, unknown>,
+): Promise<void> {
+  const readQuery = supabase
+    .from("invoices")
+    .select("id, company_id, notes")
+    .eq("id", invoiceId);
+  if (companyId) readQuery.eq("company_id", companyId);
+  const { data: row, error: readErr } = await readQuery.maybeSingle();
+  if (readErr) {
+    console.error(`Could not read invoice ${invoiceId} to record a payment status; the customer will see no trail of it`, { ...context, error: readErr });
+    return;
+  }
+  if (!row) {
+    console.error(`Invoice ${invoiceId} not found${companyId ? ` in company ${companyId}` : ""}; payment status NOT recorded`, context);
+    return;
+  }
+  const next = notesWithLine(row.notes, line);
+  if (next === null) {
+    console.log(`Invoice ${invoiceId} already carries this payment note — not repeating it`);
+    return;
+  }
+  const { data: noted, error: noteErr } = await supabase
+    .from("invoices")
+    .update({ notes: next })
+    .eq("id", invoiceId)
+    .eq("company_id", row.company_id)
+    .select("id");
+  if (noteErr) {
+    console.error(`Could not record the payment status on invoice ${invoiceId}`, { ...context, error: noteErr });
+  } else if (!noted || noted.length === 0) {
+    console.error(`The payment-status note matched NO ROWS on invoice ${invoiceId} in company ${row.company_id}`, context);
+  } else {
+    console.log(`Invoice ${invoiceId}: recorded "${line}"`);
+  }
+}
+
+/** Append one customer-visible line to a QUOTE's notes, once. See above. */
+async function appendNoteToQuote(
+  quoteId: string,
+  companyId: string | null,
+  line: string,
+  context: Record<string, unknown>,
+): Promise<void> {
+  const readQuery = supabase
+    .from("quotes")
+    .select("id, company_id, notes")
+    .eq("id", quoteId);
+  if (companyId) readQuery.eq("company_id", companyId);
+  const { data: row, error: readErr } = await readQuery.maybeSingle();
+  if (readErr) {
+    console.error(`Could not read quote ${quoteId} to record a payment status; the customer will see no trail of it`, { ...context, error: readErr });
+    return;
+  }
+  if (!row) {
+    console.error(`Quote ${quoteId} not found${companyId ? ` in company ${companyId}` : ""}; payment status NOT recorded`, context);
+    return;
+  }
+  const next = notesWithLine(row.notes, line);
+  if (next === null) {
+    console.log(`Quote ${quoteId} already carries this payment note — not repeating it`);
+    return;
+  }
+  const { data: noted, error: noteErr } = await supabase
+    .from("quotes")
+    .update({ notes: next })
+    .eq("id", quoteId)
+    .eq("company_id", row.company_id)
+    .select("id");
+  if (noteErr) {
+    console.error(`Could not record the payment status on quote ${quoteId}`, { ...context, error: noteErr });
+  } else if (!noted || noted.length === 0) {
+    console.error(`The payment-status note matched NO ROWS on quote ${quoteId} in company ${row.company_id}`, context);
+  } else {
+    console.log(`Quote ${quoteId}: recorded "${line}"`);
+  }
+}
+
+/**
+ * A checkout session whose money has NOT settled — either still clearing, or
+ * returned by the bank.
+ *
+ * NOTHING is credited here, in either case, and nothing is reversed for a
+ * failure: an in-flight payment was never credited in the first place, so the
+ * balance the customer is looking at was right all along. What this does is
+ * leave the trail on the row the customer can actually see, per shape:
+ *
+ *   quote_deposit          → quotes.notes  (client-portal's get_quote returns
+ *                            `select("*")`, and QuoteDetail renders notes on
+ *                            screen and in the emailed/printed quote)
+ *   invoice_payment        → invoices.notes on that invoice
+ *   invoice_payment_batch  → invoices.notes on every invoice in the allocation
+ *   lead_autopay           → logged only. There is no conversion to undo — the
+ *                            gate above stops it — and the lead has no
+ *                            customer-facing row of its own to annotate.
+ */
+async function recordUnsettledCheckout(opts: {
+  session: Stripe.Checkout.Session;
+  metadata: Record<string, string>;
+  eventCompanyId: string | null;
+  amountPaidCents: number;
+  outcome: "in_flight" | "failed";
+  eventType: string;
+}): Promise<void> {
+  const { session, metadata, eventCompanyId, amountPaidCents, outcome, eventType } = opts;
+  const isAch = (session.payment_method_types || []).includes("us_bank_account");
+  const line = outcome === "in_flight"
+    ? inFlightPaymentNote(amountPaidCents, isAch)
+    : failedPaymentNote(amountPaidCents, isAch);
+  const context = {
+    sessionId: session.id,
+    paymentIntent: (session.payment_intent as string) || null,
+    paymentStatus: session.payment_status ?? null,
+    amountPaidCents,
+  };
+  console.log(
+    `${eventType} ${session.id}: ${amountPaidCents} cents ${outcome === "in_flight" ? "AUTHORISED AND CLEARING" : "RETURNED BY THE BANK"} — nothing credited`,
+    { type: metadata.type ?? null, isAch },
+  );
+
+  if (metadata.type === "quote_deposit" && metadata.quote_id) {
+    await appendNoteToQuote(metadata.quote_id, eventCompanyId, line, context);
+    return;
+  }
+
+  const invoiceIds = new Set<string>();
+  if (metadata.type === "invoice_payment" && metadata.invoice_id) invoiceIds.add(metadata.invoice_id);
+  if (metadata.type === "invoice_payment_batch") {
+    for (const alloc of parseBatchAllocations(metadata)) invoiceIds.add(alloc.invoiceId);
+    if (metadata.invoice_id) invoiceIds.add(metadata.invoice_id);
+  }
+  if (invoiceIds.size > 0) {
+    for (const invoiceId of invoiceIds) {
+      await appendNoteToInvoice(invoiceId, eventCompanyId, line, context);
+    }
+    return;
+  }
+
+  if (metadata.type === "lead_autopay" && metadata.lead_id) {
+    console.log(
+      `lead_autopay ${metadata.lead_id}: enrollment is ${outcome === "in_flight" ? "still clearing" : "returned unpaid"} — the lead is deliberately NOT converted yet`,
+      context,
+    );
+    return;
+  }
+
+  console.error(
+    `${eventType} ${session.id}: ${amountPaidCents} cents did not settle and this session carries no shape we can annotate (type=${metadata.type ?? "none"}); the customer sees no trail`,
+    context,
+  );
+}
+
 // Best-effort dispatch of payment notification & receipt emails, gated by
 // the toggles in company_settings (payment_notification_email + send_payment_receipts).
 async function dispatchPaymentEmails(opts: {
+  companyId: string | null;
   amountPaidCents: number;
   paymentType: "invoice_payment" | "quote_deposit" | "lead_autopay";
   reference?: string | null;
@@ -31,11 +239,36 @@ async function dispatchPaymentEmails(opts: {
   customerEmailFallback?: string | null;
 }) {
   try {
-    const { data: settings } = await supabase
+    // company_settings is keyed by company_id (uuid) and always has been —
+    // there is no integer `id`. `.eq("id", 1)` therefore returned
+    // 22P02 invalid input syntax for type uuid: "1" on EVERY call, the error
+    // was discarded, `settings` came back null, and the `if (!settings) return`
+    // below read that as "this tenant has notifications switched off". No
+    // payment receipt and no internal payment notification has ever left this
+    // webhook. Nothing logged, because the only symptom was an early return.
+    //
+    // Scoping it to the event's own tenant also stops one company's branding
+    // and notification address being used for another's payment.
+    if (!opts.companyId) {
+      console.error("dispatchPaymentEmails: no company for this event; skipping receipt/notification", {
+        paymentType: opts.paymentType,
+        reference: opts.reference,
+      });
+      return;
+    }
+
+    const { data: settings, error: settingsError } = await supabase
       .from("company_settings")
       .select("company_name, email, payment_notification_email, send_payment_receipts")
-      .eq("id", 1)
+      .eq("company_id", opts.companyId)
       .maybeSingle();
+    if (settingsError) {
+      console.error("dispatchPaymentEmails: company_settings lookup failed", {
+        companyId: opts.companyId,
+        error: settingsError,
+      });
+      return;
+    }
     if (!settings) return;
 
     const amount_formatted = new Intl.NumberFormat("en-US", {
@@ -45,11 +278,19 @@ async function dispatchPaymentEmails(opts: {
     let customerName: string | null = null;
     let customerEmail: string | null = opts.customerEmailFallback ?? null;
     if (opts.customerId) {
-      const { data: cust } = await supabase
+      const { data: cust, error: custError } = await supabase
         .from("customers")
         .select("name, email")
         .eq("id", opts.customerId)
+        .eq("company_id", opts.companyId)
         .maybeSingle();
+      if (custError) {
+        console.error("dispatchPaymentEmails: customer lookup failed", {
+          companyId: opts.companyId,
+          customerId: opts.customerId,
+          error: custError,
+        });
+      }
       if (cust) {
         customerName = cust.name ?? null;
         customerEmail = customerEmail || cust.email || null;
@@ -148,11 +389,28 @@ serve(async (req) => {
   // handled exactly as before via metadata.
   let eventCompanyId: string | null = null;
   if (event.account) {
-    const { data: acctCompany } = await supabase
+    const { data: acctCompany, error: acctCompanyError } = await supabase
       .from("companies")
       .select("id")
       .eq("stripe_connect_account_id", event.account)
       .maybeSingle();
+
+    // "The lookup failed" is not "we do not know this account". Discarding the
+    // error sent a real payment down the unknown_account branch below, which
+    // answers 200 — and a 200 tells Stripe never to redeliver. One transient
+    // database blip would have silently thrown away a customer's payment.
+    // 500 here is safe: this runs BEFORE the dedup row is written, so the
+    // redelivery re-runs the handler from the top.
+    if (acctCompanyError) {
+      console.error(`Event ${event.id}: connected-account lookup failed`, {
+        account: event.account,
+        error: acctCompanyError,
+      });
+      return new Response(
+        JSON.stringify({ error: "tenant lookup unavailable" }),
+        { status: 500, headers: { "Content-Type": "application/json" } },
+      );
+    }
 
     eventCompanyId = (acctCompany?.id as string) ?? null;
 
@@ -192,14 +450,23 @@ serve(async (req) => {
 
   try {
     switch (event.type) {
-      // ── Checkout completed (deposit or invoice payment) ──
-      case "checkout.session.completed": {
+      // ── Checkout: completed, and the two DELAYED outcomes that follow it ──
+      //
+      // All three land in one case on purpose. `checkout.session.completed` is
+      // not a synonym for "paid": for a delayed-notification method it fires
+      // IMMEDIATELY with payment_status "unpaid" and settlement arrives days
+      // later as async_payment_succeeded — or never, as async_payment_failed.
+      // Splitting the settle path into a second copy for the async event is how
+      // the two would drift; checkoutOutcome() decides, and one body credits.
+      case "checkout.session.completed":
+      case "checkout.session.async_payment_succeeded":
+      case "checkout.session.async_payment_failed": {
         const session = event.data.object as Stripe.Checkout.Session;
         let metadata = session.metadata || {};
         // Sessions started from a Payment Link may not carry the link's metadata.
         if (!metadata.type && session.payment_link) {
           try {
-            const link = await stripe.paymentLinks.retrieve(session.payment_link as string);
+            const link = await getStripe().paymentLinks.retrieve(session.payment_link as string);
             metadata = { ...(link.metadata || {}), ...metadata };
           } catch (e) {
             console.error("Could not load payment link metadata", e);
@@ -211,24 +478,66 @@ serve(async (req) => {
         const amountPaidCents =
           Number(metadata.base_amount_cents) || (session.amount_total || 0);
 
+        // ── Has this money actually MOVED? ──
+        //
+        // Everything below this gate books settled money: a paid invoice, a
+        // credited balance, a credited deposit ledger, an approved quote, a
+        // converted lead. Until now none of it asked, because nothing in this
+        // project read session.payment_status — so an ACH deposit taken on the
+        // office's own "ACH bank payment" button (collect-deposit:226-230,
+        // CollectDeposit.tsx:215) was booked as PAID the moment the customer
+        // clicked through, days before the bank moved a cent, and no handler
+        // existed to undo it when the debit was returned.
+        //
+        // Proven live on the volume tenant, quote #294: replaying these writes
+        // for a payment_status="unpaid" session left a paid $100.00 invoice,
+        // deposit_paid_cents=10000, and every deposit guard in the codebase
+        // answering 409 deposit_already_paid on a deposit nobody had paid.
+        const outcome = checkoutOutcome(event.type, session.payment_status);
+        if (outcome !== "settle") {
+          await recordUnsettledCheckout({
+            session, metadata, eventCompanyId, amountPaidCents, outcome, eventType: event.type,
+          });
+          break;
+        }
+
         if (metadata.type === "quote_deposit" && metadata.quote_id) {
-          const { data: quote } = await supabase
+          // Scoped to the tenant Stripe stamped on the event when there is one.
+          // `company_id` is selected because the quote's OWN tenant — not a
+          // company id read out of metadata we wrote at checkout time — is what
+          // the ledger credit below filters on; see the note there.
+          const quoteQuery = supabase
             .from("quotes")
-            .select("quote_number, customer_id, amount_total")
-            .eq("id", metadata.quote_id)
-            .maybeSingle();
+            .select("company_id, quote_number, customer_id, amount_total, deposit_paid_cents")
+            .eq("id", metadata.quote_id);
+          if (eventCompanyId) quoteQuery.eq("company_id", eventCompanyId);
+          const { data: quote, error: quoteError } = await quoteQuery.maybeSingle();
+          // Feeds the receipt's wording, the customer fallback AND the deposit
+          // ledger written further down. The ledger write is guarded on `quote`
+          // being non-null for that reason — a deposit credited from a balance
+          // we could not read is the amount_paid wipe in another costume.
+          if (quoteError) console.error("Error loading quote for deposit:", quoteError);
 
           // Only approve when the payment actually covers the expected deposit.
           const expectedCents = Number(metadata.expected_deposit_cents) || 0;
           if (expectedCents > 0 && amountPaidCents >= expectedCents) {
-            const { error } = await supabase
+            const { data: approved, error } = await supabase
               .from("quotes")
               .update({ status: "approved", approved_at: new Date().toISOString() })
               .eq("id", metadata.quote_id)
-              .eq("status", "sent"); // only if still in sent status
+              .eq("status", "sent") // only if still in sent status
+              .select("id");
 
+            // Zero rows is EXPECTED here (the quote had already moved on from
+            // `sent`) and is not an error — but it is not the success the old
+            // "else console.log(...marked approved)" claimed either, and that
+            // line was printed even when nothing changed.
             if (error) console.error("Error updating quote:", error);
-            else console.log(`Quote ${metadata.quote_id} marked approved via deposit payment`);
+            else if (!approved || approved.length === 0) {
+              console.log(
+                `Quote ${metadata.quote_id} not marked approved: no row in status 'sent' matched (already approved, or moved on)`,
+              );
+            } else console.log(`Quote ${metadata.quote_id} marked approved via deposit payment`);
           } else {
             console.log(
               `Quote ${metadata.quote_id} partial deposit (${amountPaidCents} of ${expectedCents} cents) — not approving`
@@ -236,6 +545,7 @@ serve(async (req) => {
           }
 
           await dispatchPaymentEmails({
+            companyId: eventCompanyId ?? metadata.company_id ?? null,
             amountPaidCents,
             paymentType: "quote_deposit",
             reference: quote?.quote_number ? `Quote #${quote.quote_number}` : null,
@@ -245,92 +555,250 @@ serve(async (req) => {
 
           // Record the deposit as a paid invoice linked to the quote so it shows
           // up in reconciliation (quote detail, job detail, invoice creation).
+          // The quote's own tenant comes FIRST. `metadata.company_id` is a value
+          // we wrote at checkout time, and it is the filter on the ledger credit
+          // further down: if it names any tenant other than the quote's, that
+          // UPDATE matches no rows — which Postgres reports as SUCCESS — and the
+          // deposit is silently never credited. Reading the tenant off the row
+          // being written removes the disagreement instead of detecting it.
+          const depositCompanyId = quote?.company_id ?? eventCompanyId ?? metadata.company_id ?? null;
           const paymentIntentId = (session.payment_intent as string) || null;
-          const { data: alreadyRecorded } = paymentIntentId
+          // One description for the invoice and its line item, and it carries
+          // BOTH keys the already-paid guards search on: `#<quote_number>`
+          // (collect-deposit, CollectDeposit) and the id prefix
+          // (client-portal's `%Deposit for Quote%<IDPREFIX>%` ILIKE). A deposit
+          // banked here is then visible to every route that asks "has this
+          // already been paid?" rather than only to the one that wrote it.
+          const depositIdPrefix = String(metadata.quote_id).slice(0, 8).toUpperCase();
+          const depositDescription = quote?.quote_number
+            ? `Deposit for Quote #${quote.quote_number} (${depositIdPrefix})`
+            : `Deposit for Quote ${depositIdPrefix}`;
+          const { data: alreadyRecorded, error: alreadyRecordedError } = paymentIntentId
             ? await supabase
                 .from("invoices")
                 .select("id")
                 .eq("stripe_invoice_id", paymentIntentId)
                 .maybeSingle()
-            : { data: null };
+            : { data: null, error: null };
 
-          if (!alreadyRecorded) {
+          // This read is the only thing preventing a second paid invoice for a
+          // deposit already banked. A discarded error reads as "not recorded
+          // yet" and inserts the duplicate. Skipping the insert instead leaves
+          // one deposit missing from reconciliation, which a human can add;
+          // a phantom paid invoice quietly overstates revenue.
+          if (alreadyRecordedError) {
+            console.error("Deposit dedup check failed; NOT recording deposit invoice", {
+              quoteId: metadata.quote_id,
+              paymentIntentId,
+              error: alreadyRecordedError,
+            });
+          } else if (!depositCompanyId) {
+            // invoices.company_id is NOT NULL and defaults to auth_company_id(),
+            // which is null under the service role — so there is no such thing
+            // as inserting this row "without" a tenant. Refuse rather than
+            // raise a not-null violation nobody reads.
+            console.error(
+              `quote_deposit: no company for quote ${metadata.quote_id}; ${amountPaidCents} cents collected but NOT recorded`,
+              { sessionId: session.id },
+            );
+          } else if (!alreadyRecorded) {
+            // `invoices` has no quote_id column — proven live against this
+            // project: 42703 "column quote_id of relation invoices does not
+            // exist" — so THIS INSERT HAS NEVER SUCCEEDED. Every deposit taken
+            // through Stripe checkout was charged and then never recorded, and
+            // because nothing here reads the result the webhook still answered
+            // 200. The quote row is the deposit ledger instead
+            // (quotes.deposit_paid_cents), which is what QuoteDetail,
+            // JobDetail and InvoiceCreate already read; it is credited below.
             const { data: depositInvoice, error: depErr } = await supabase
               .from("invoices")
               .insert({
+                company_id: depositCompanyId,
                 customer_id: quote?.customer_id ?? metadata.customer_id ?? null,
-                quote_id: metadata.quote_id,
                 amount_due: amountPaidCents,
                 amount_paid: amountPaidCents,
                 status: "paid",
                 paid_at: new Date().toISOString(),
                 issued_at: new Date().toISOString(),
                 stripe_invoice_id: paymentIntentId,
-                description: `Deposit for Quote #${quote?.quote_number ?? ""}`.trim(),
+                // The real dedup guard. invoices_stripe_pi_uk is UNIQUE on
+                // (company_id, stripe_payment_intent_id) where not null, so a
+                // redelivered webhook cannot produce a second paid deposit
+                // invoice even if it races the `alreadyRecorded` read above.
+                // A constraint the database enforces is worth more than a
+                // read whose failure mode is "insert the duplicate".
+                stripe_payment_intent_id: paymentIntentId,
+                description: depositDescription,
                 notes: "Stripe deposit payment",
               })
               .select("id")
               .maybeSingle();
 
-            if (depErr) console.error("Error recording deposit invoice:", depErr);
-            else if (depositInvoice) {
-              await supabase.from("invoice_line_items").insert({
+            if (depErr && depErr.code === "23505") {
+              // Already recorded by an earlier delivery of this event. Not an
+              // error, and it must not reach the ledger credit below.
+              console.log(`Deposit for payment intent ${paymentIntentId} already recorded — skipping`);
+            } else if (depErr) {
+              console.error(
+                `Error recording deposit invoice; ${amountPaidCents} cents collected for quote ${metadata.quote_id} is NOT in the books`,
+                depErr,
+              );
+            } else if (depositInvoice) {
+              // company_id is EXPLICIT. invoice_line_items.company_id is NOT NULL
+              // DEFAULT auth_company_id(), which is null under the service role,
+              // so this insert raised
+              //   22004 company_id is required: no tenant session present and
+              //         none supplied (table invoice_line_items)
+              // from the set_company_id() trigger on every single delivery —
+              // proven live against this project. Nothing but `console.error`
+              // looked, so the webhook still answered 200 and every
+              // Stripe-checkout deposit invoice has rendered a $0.00 subtotal
+              // against its real total ever since (InvoiceDetail sums
+              // line_items.amount). This is the same omission that was fixed one
+              // level up on the invoice insert and missed one level down.
+              const { error: liErr } = await supabase.from("invoice_line_items").insert({
+                company_id: depositCompanyId,
                 invoice_id: depositInvoice.id,
-                description: `Deposit for Quote #${quote?.quote_number ?? ""}`.trim(),
+                description: depositDescription,
                 quantity: 1,
                 unit_amount: amountPaidCents,
                 amount: amountPaidCents,
               });
+              if (liErr) console.error("Error recording deposit line item:", liErr);
+
+              // Credit the deposit ledger. The deposit invoice above carries no
+              // job_id and no quote_id, so nothing downstream can find it from
+              // the quote — InvoiceCreate falls back to quotes.deposit_paid_cents
+              // precisely because "invoices carry no quote_id". Without this
+              // write the customer is invoiced the FULL job total after already
+              // paying a deposit, which is the same double-charge as M5 arriving
+              // by a different road.
+              //
+              // Read-modify-write, deliberately, and only when the read is
+              // confirmed: there is no increment RPC in this schema, and
+              // deriving a new balance from a read that failed is the exact
+              // defect this file is being repaired for. The dedup on
+              // stripe_invoice_id above is what keeps this to once per payment
+              // intent; a redelivered event finds `alreadyRecorded` and never
+              // reaches here.
+              if (!quote) {
+                console.error(
+                  `Deposit invoice recorded but quote ${metadata.quote_id} could not be read; deposit ledger NOT credited — the next invoice for this job will not deduct the ${amountPaidCents} cents already paid`,
+                  { error: quoteError },
+                );
+              } else {
+                // `if (ledgerErr)` was blind to the failure it existed to catch.
+                // An UPDATE that matches NO rows is a SUCCESS in Postgres:
+                // rows_updated = 0, error null. Proven live on this tenant — the
+                // same UPDATE with a company_id that is not the quote's own
+                // returned 0 rows, changed deposit_paid_cents by nothing, and
+                // raised nothing, so the webhook answered 200 with the ledger
+                // uncredited and the customer set up to be charged the deposit
+                // twice. `.select()` asks PostgREST for the updated rows back,
+                // so the count is a fact rather than an inference.
+                const { data: ledgerRows, error: ledgerErr } = await supabase
+                  .from("quotes")
+                  .update({ deposit_paid_cents: Number(quote.deposit_paid_cents || 0) + amountPaidCents })
+                  .eq("id", metadata.quote_id)
+                  .eq("company_id", depositCompanyId)
+                  .select("id, deposit_paid_cents");
+                if (ledgerErr) {
+                  console.error(
+                    `Deposit invoice recorded but quotes.deposit_paid_cents NOT credited for quote ${metadata.quote_id}; the next invoice will not deduct the ${amountPaidCents} cents already paid`,
+                    ledgerErr,
+                  );
+                } else if (!ledgerRows || ledgerRows.length === 0) {
+                  console.error(
+                    `Deposit invoice recorded but the ledger UPDATE matched NO ROWS for quote ${metadata.quote_id} in company ${depositCompanyId}; ${amountPaidCents} cents are paid and NOT credited — the next invoice will bill the full job total`,
+                    { sessionId: session.id, paymentIntentId },
+                  );
+                } else {
+                  console.log(
+                    `Quote ${metadata.quote_id} deposit ledger credited ${amountPaidCents} cents (now ${ledgerRows[0].deposit_paid_cents})`,
+                  );
+                }
+              }
             }
           }
         }
 
         if (metadata.type === "invoice_payment" && metadata.invoice_id) {
-          const { data: existing } = await supabase
+          // company_id is selected so the UPDATE below can be fenced to the
+          // invoice's OWN tenant and its affected row count can mean something.
+          const existingQuery = supabase
             .from("invoices")
-            .select("invoice_number, customer_id, amount_due, amount_paid")
-            .eq("id", metadata.invoice_id)
-            .maybeSingle();
-
-          const newPaidCents = (existing?.amount_paid || 0) + amountPaidCents;
-          const dueCents = existing?.amount_due || 0;
-
-          const { error } = await supabase
-            .from("invoices")
-            .update({
-              status: newPaidCents >= dueCents ? "paid" : "partial",
-              amount_paid: newPaidCents,
-              paid_at: new Date().toISOString(),
-              stripe_invoice_id: session.payment_intent as string || null,
-            })
+            .select("company_id, invoice_number, customer_id, amount_due, amount_paid, stripe_invoice_id")
             .eq("id", metadata.invoice_id);
+          if (eventCompanyId) existingQuery.eq("company_id", eventCompanyId);
+          const { data: existing, error: existingError } = await existingQuery.maybeSingle();
 
-          if (error) console.error("Error updating invoice:", error);
-          else console.log(`Invoice ${metadata.invoice_id} credited ${amountPaidCents} cents (total ${newPaidCents})`);
+          // The update below OVERWRITES amount_paid with a figure built from
+          // this row, so a read that failed does two kinds of damage at once:
+          // `existing?.amount_paid || 0` erases every payment already credited
+          // to the invoice, and `existing?.amount_due || 0` makes the
+          // `newPaidCents >= dueCents` test trivially true, stamping a
+          // part-paid invoice "paid". Leaving the row untouched and shouting is
+          // strictly better — the payment is still in Stripe and can be
+          // reconciled, whereas a wiped balance cannot be recovered from here.
+          const sessionPaymentIntentId = (session.payment_intent as string) || null;
+          if (existingError || !existing) {
+            console.error(
+              "Refusing to credit invoice payment: could not read the invoice's current balance",
+              { invoiceId: metadata.invoice_id, amountPaidCents, error: existingError ?? "invoice not found" },
+            );
+          } else if (sessionPaymentIntentId && existing.stripe_invoice_id === sessionPaymentIntentId) {
+            // Already credited for THIS payment intent. Two different events can
+            // now reach this body for one session — completed (paid) and
+            // async_payment_succeeded — and `amount_paid + amountPaidCents` is
+            // blind arithmetic that would happily run twice. The column this
+            // path stamps is stripe_invoice_id, so that is the one to compare.
+            console.log(`Invoice ${metadata.invoice_id} already credited for ${sessionPaymentIntentId} — not crediting it twice`);
+          } else {
+            const newPaidCents = (existing.amount_paid || 0) + amountPaidCents;
+            const dueCents = existing.amount_due || 0;
 
-          await dispatchPaymentEmails({
-            amountPaidCents,
-            paymentType: "invoice_payment",
-            reference: existing?.invoice_number ? `Invoice #${existing.invoice_number}` : null,
-            customerId: existing?.customer_id ?? metadata.customer_id ?? null,
-            customerEmailFallback: session.customer_details?.email ?? null,
-          });
+            // Row count CHECKED. A Postgres UPDATE that matches nothing is a
+            // success — `error` is null and not a cent moved — so the old
+            // `if (error)` could not tell a credited invoice from an untouched
+            // one, and the "credited N cents" line was printed either way. That
+            // matters most exactly here: an uncredited invoice keeps showing its
+            // full balance and the customer pays it twice.
+            const { data: credited, error } = await supabase
+              .from("invoices")
+              .update({
+                status: newPaidCents >= dueCents ? "paid" : "partial",
+                amount_paid: newPaidCents,
+                paid_at: new Date().toISOString(),
+                stripe_invoice_id: session.payment_intent as string || null,
+              })
+              .eq("id", metadata.invoice_id)
+              .eq("company_id", existing.company_id)
+              .select("id");
+
+            if (error) console.error("Error updating invoice:", error);
+            else if (!credited || credited.length === 0) {
+              console.error(
+                `PAID BUT NOT CREDITED — the credit UPDATE matched NO ROWS for invoice ${metadata.invoice_id} in company ${existing.company_id}; ${amountPaidCents} cents were collected and the balance is unchanged`,
+                { sessionId: session.id },
+              );
+            } else console.log(`Invoice ${metadata.invoice_id} credited ${amountPaidCents} cents (total ${newPaidCents})`);
+
+            await dispatchPaymentEmails({
+              companyId: eventCompanyId ?? metadata.company_id ?? null,
+              amountPaidCents,
+              paymentType: "invoice_payment",
+              reference: existing.invoice_number ? `Invoice #${existing.invoice_number}` : null,
+              customerId: existing.customer_id ?? metadata.customer_id ?? null,
+              customerEmailFallback: session.customer_details?.email ?? null,
+            });
+          }
         }
 
         // A payment collected on the Collect Payment screen, split across one or
         // more invoices. The allocation list is chunked across alloc_0…alloc_n
         // because a single Stripe metadata value caps at 500 characters.
         if (metadata.type === "invoice_payment_batch") {
-          const chunkCount = Number(metadata.alloc_count) || 0;
-          const allocations = Array.from({ length: chunkCount }, (_, i) => metadata[`alloc_${i}`] || "")
-            .join(",")
-            .split(",")
-            .filter(Boolean)
-            .map((entry) => {
-              const [invoiceId, cents] = entry.split(":");
-              return { invoiceId, cents: Number(cents) };
-            })
-            .filter((a) => a.invoiceId && Number.isFinite(a.cents) && a.cents > 0);
+          const allocations = parseBatchAllocations(metadata);
 
           if (allocations.length === 0) {
             console.error(`invoice_payment_batch ${session.id} carried no usable allocations`);
@@ -340,13 +808,38 @@ serve(async (req) => {
           const surchargeInvoiceId = metadata.surcharge_invoice_id || "";
 
           for (const [index, alloc] of allocations.entries()) {
-            const { data: inv } = await supabase
+            const { data: inv, error: invError } = await supabase
               .from("invoices")
-              .select("id, company_id, invoice_number, customer_id, amount_due, amount_paid")
+              .select("id, company_id, invoice_number, customer_id, amount_due, amount_paid, stripe_payment_intent_id")
               .eq("id", alloc.invoiceId)
               .maybeSingle();
+            // Skipping the allocation is right either way — crediting an
+            // invoice whose current balance we could not read would repeat the
+            // amount_paid wipe fixed above. But "not found" and "the read
+            // failed" need different follow-up from whoever reconciles this,
+            // and money was taken for this allocation in both cases, so the
+            // log has to say which happened and how much is unaccounted for.
+            if (invError) {
+              console.error(
+                `invoice_payment_batch: lookup failed for invoice ${alloc.invoiceId}; ${alloc.cents} cents collected but NOT credited`,
+                { sessionId: session.id, error: invError },
+              );
+              continue;
+            }
             if (!inv) {
-              console.error(`invoice_payment_batch: invoice ${alloc.invoiceId} not found`);
+              console.error(
+                `invoice_payment_batch: invoice ${alloc.invoiceId} not found; ${alloc.cents} cents collected but NOT credited`,
+                { sessionId: session.id },
+              );
+              continue;
+            }
+
+            // Already credited for THIS payment intent — the completed(paid)
+            // delivery and an async_payment_succeeded for the same session both
+            // reach this body, and the arithmetic below is blind.
+            const batchPaymentIntentId = (session.payment_intent as string) || null;
+            if (batchPaymentIntentId && inv.stripe_payment_intent_id === batchPaymentIntentId) {
+              console.log(`invoice_payment_batch: invoice ${inv.id} already credited for ${batchPaymentIntentId} — skipping`);
               continue;
             }
 
@@ -370,17 +863,39 @@ serve(async (req) => {
             const newPaid = (inv.amount_paid || 0) + alloc.cents + fee;
             const fullyPaid = newPaid >= newDue;
 
-            const { error: upErr } = await supabase
+            // Row count CHECKED — see the note on the single-invoice credit
+            // above. Fenced to the invoice's own tenant as well, so the count
+            // answers "did THIS company's invoice move" rather than "did the
+            // statement parse".
+            // COMPARE AND SET on the intent column, the same rule the
+            // PaymentIntent path uses: newPaid was computed from the row read
+            // above, so the write may land only while that row still holds the
+            // stripe_payment_intent_id the read saw. `neq` on a NULL column
+            // matches nothing in SQL, so the null case needs its own filter.
+            const batchCredit = supabase
               .from("invoices")
               .update({
                 amount_due: newDue,
                 amount_paid: newPaid,
                 status: fullyPaid ? "paid" : "partial",
                 paid_at: fullyPaid ? new Date().toISOString() : null,
-                stripe_payment_intent_id: (session.payment_intent as string) || null,
+                stripe_payment_intent_id: batchPaymentIntentId,
               })
-              .eq("id", inv.id);
+              .eq("id", inv.id)
+              .eq("company_id", inv.company_id);
+            if (inv.stripe_payment_intent_id) {
+              batchCredit.eq("stripe_payment_intent_id", inv.stripe_payment_intent_id);
+            } else {
+              batchCredit.is("stripe_payment_intent_id", null);
+            }
+            const { data: batchCredited, error: upErr } = await batchCredit.select("id");
             if (upErr) console.error("Error crediting invoice:", upErr);
+            else if (!batchCredited || batchCredited.length === 0) {
+              console.error(
+                `invoice_payment_batch: the credit UPDATE matched NO ROWS for invoice ${inv.id} in company ${inv.company_id}; ${alloc.cents + fee} cents collected and NOT credited`,
+                { sessionId: session.id },
+              );
+            }
 
             const { error: payErr } = await supabase.from("payments").insert({
               company_id: inv.company_id,
@@ -406,10 +921,10 @@ serve(async (req) => {
           // just kept for us so it shows up on the next Collect Payment screen.
           if (metadata.save_pm === "1" && session.payment_intent && metadata.company_id && metadata.customer_id) {
             try {
-              const pi = await stripe.paymentIntents.retrieve(session.payment_intent as string);
+              const pi = await getStripe().paymentIntents.retrieve(session.payment_intent as string);
               const pmId = typeof pi.payment_method === "string" ? pi.payment_method : pi.payment_method?.id;
               if (pmId) {
-                const pm = await stripe.paymentMethods.retrieve(pmId);
+                const pm = await getStripe().paymentMethods.retrieve(pmId);
                 const { error: pmErr } = await supabase.from("customer_payment_methods").insert({
                   company_id: metadata.company_id,
                   customer_id: metadata.customer_id,
@@ -430,13 +945,16 @@ serve(async (req) => {
             }
           }
 
-          const { data: firstInvoice } = await supabase
+          const { data: firstInvoice, error: firstInvoiceError } = await supabase
             .from("invoices")
             .select("invoice_number, customer_id")
             .eq("id", metadata.invoice_id || allocations[0]?.invoiceId || "")
             .maybeSingle();
+          // Receipt wording only — the crediting above already happened.
+          if (firstInvoiceError) console.error("Error loading invoice for receipt:", firstInvoiceError);
 
           await dispatchPaymentEmails({
+            companyId: eventCompanyId ?? metadata.company_id ?? null,
             amountPaidCents,
             paymentType: "invoice_payment",
             reference: allocations.length > 1
@@ -451,7 +969,8 @@ serve(async (req) => {
 
         // Lead autopay enrollment completed — convert lead to active client
         if (metadata.type === "lead_autopay" && metadata.lead_id) {
-          const { error } = await supabase
+          const leadCompanyId = eventCompanyId ?? metadata.company_id ?? null;
+          const leadUpdate = supabase
             .from("customers")
             .update({
               status: "active",
@@ -459,10 +978,387 @@ serve(async (req) => {
               autopay_enabled: true,
             } as any)
             .eq("id", metadata.lead_id);
+          // Fenced to the event's own tenant when Stripe told us one: this
+          // writes a row addressed only by an id that came out of metadata.
+          if (leadCompanyId) leadUpdate.eq("company_id", leadCompanyId);
+          const { data: converted, error } = await leadUpdate.select("id");
           if (error) console.error("Error converting lead via autopay:", error);
-          else console.log(`Lead ${metadata.lead_id} converted to active client via autopay`);
+          else if (!converted || converted.length === 0) {
+            console.error(
+              `Lead ${metadata.lead_id} NOT converted: the UPDATE matched no rows${leadCompanyId ? ` in company ${leadCompanyId}` : ""} — autopay was enrolled and the lead is still a lead`,
+              { sessionId: session.id },
+            );
+          } else console.log(`Lead ${metadata.lead_id} converted to active client via autopay`);
         }
 
+        break;
+      }
+
+      // ── A PaymentIntent settling: the ACH path, and Elements card payments ──
+      //
+      // The client portal confirms with Stripe ELEMENTS, not Checkout, and
+      // ClientPortal.tsx defaults payMethod to "us_bank_account" — so ACH is the
+      // COMMON path here, not an edge case. A us_bank_account PaymentIntent does
+      // not settle when the customer confirms it: it answers "processing" and
+      // succeeds days later when the bank clears. client-portal's
+      // confirm_payment and confirm_deposit_payment both return early on
+      // anything that is not "succeeded" and record NOTHING, and nothing in this
+      // codebase listened for the event that finishes the job — there was no
+      // payment_intent.succeeded handler anywhere in supabase/functions. Every
+      // ACH payment was therefore debited from the customer's bank and then
+      // lost, in both shapes:
+      //   DEPOSIT  — deposit_paid_cents stayed 0 and no deposit invoice existed,
+      //              so collect-deposit computed paid = 0 and the office charged
+      //              the deposit a SECOND time.
+      //   INVOICE  — amount_paid never advanced, the portal kept showing the
+      //              full balance, and create_payment_intent recomputed
+      //              amount_due - amount_paid off the stale row and charged the
+      //              whole amount again.
+      //
+      // Routing comes from the metadata client-portal attaches at creation time
+      // (create_payment_intent sets invoice_id; create_deposit_payment_intent
+      // sets type=quote_deposit + quote_id), and EVERY write below is gated by
+      // something the database enforces rather than by a read — this event is
+      // redelivered by Stripe, and for an instantly-settling card the same money
+      // is also written by the portal's own confirm action.
+      case "payment_intent.processing":
+      case "payment_intent.succeeded": {
+        const intent = event.data.object as Stripe.PaymentIntent;
+        const md = (intent.metadata || {}) as Record<string, string>;
+        const settled = event.type === "payment_intent.succeeded";
+        // Integer cents end to end. Credit the BASE amount only — the card
+        // surcharge is a processor fee, not invoice credit, the same rule the
+        // checkout path and both portal confirm actions already follow.
+        const baseCents =
+          Number(md.base_amount_cents) ||
+          (settled ? intent.amount_received || 0 : intent.amount || 0);
+        const isAch = (intent.payment_method_types || []).includes("us_bank_account");
+        const chargeId =
+          typeof intent.latest_charge === "string"
+            ? intent.latest_charge
+            : ((intent.latest_charge as Stripe.Charge | null)?.id ?? null);
+
+        if (md.type === "quote_deposit" && md.quote_id) {
+          if (!settled) {
+            // Nothing to credit until the bank clears it, and inventing a
+            // deposit invoice now would let collect-deposit refuse a deposit
+            // that may still fail. The portal already shows the customer
+            // "processing" from confirm_deposit_payment's own response.
+            console.log(
+              `Deposit for quote ${md.quote_id} is in flight (${intent.id}, ${baseCents} cents${isAch ? ", ACH" : ""}) — nothing credited until it settles`,
+            );
+            break;
+          }
+
+          const quoteQuery = supabase
+            .from("quotes")
+            .select("id, company_id, quote_number, customer_id, deposit_paid_cents")
+            .eq("id", md.quote_id);
+          if (eventCompanyId) quoteQuery.eq("company_id", eventCompanyId);
+          const { data: quote, error: quoteErr } = await quoteQuery.maybeSingle();
+          // Nothing has been written yet, so throwing is the SAFE answer here:
+          // the catch at the bottom releases this event's dedup claim and
+          // Stripe's redelivery runs the handler again from the top. Swallowing
+          // it would answer 200 and lose a settled deposit for good.
+          if (quoteErr) {
+            throw new Error(
+              `payment_intent.succeeded: quote ${md.quote_id} lookup failed; ${baseCents} cents have settled and are NOT recorded (${quoteErr.message})`,
+            );
+          }
+          if (!quote) {
+            console.error(
+              `payment_intent.succeeded: quote ${md.quote_id} not found${eventCompanyId ? ` in company ${eventCompanyId}` : ""}; ${baseCents} cents settled and NOT recorded`,
+              { paymentIntent: intent.id },
+            );
+            break;
+          }
+
+          const idPrefix = String(md.quote_id).slice(0, 8).toUpperCase();
+          // Carries BOTH keys the already-paid guards search on: `#<number>`
+          // (collect-deposit / CollectDeposit) and the id prefix
+          // (client-portal's `%Deposit for Quote%<IDPREFIX>%` ILIKE), so a
+          // deposit banked here is visible to every route that asks whether the
+          // deposit has already been paid — not only to the one that wrote it.
+          const description = quote.quote_number
+            ? `Deposit for Quote #${quote.quote_number} (${idPrefix})`
+            : `Deposit for Quote ${idPrefix}`;
+
+          // invoices_stripe_pi_uk — UNIQUE (company_id, stripe_payment_intent_id)
+          // WHERE stripe_payment_intent_id IS NOT NULL — IS the idempotency
+          // guard. Deliberately not a "does one exist?" read: this event is
+          // redelivered, and client-portal's confirm_deposit_payment inserts the
+          // very same row from the browser whenever the method settles
+          // instantly. A read can lose that race; the constraint cannot.
+          const { data: depositInvoice, error: depErr } = await supabase
+            .from("invoices")
+            .insert({
+              company_id: quote.company_id,
+              // `|| null`, not `?? null`: client-portal writes customer_id into
+              // this metadata as a string and an EMPTY one is not a uuid — it
+              // reaches Postgres as 22P02 and takes the whole insert with it.
+              customer_id: quote.customer_id ?? (md.customer_id || null),
+              amount_due: baseCents,
+              amount_paid: baseCents,
+              status: "paid",
+              currency: (intent.currency || "usd").toLowerCase(),
+              paid_at: new Date().toISOString(),
+              issued_at: new Date().toISOString(),
+              stripe_payment_intent_id: intent.id,
+              stripe_customer_id: typeof intent.customer === "string" ? intent.customer : null,
+              description,
+              notes: isAch ? "Stripe deposit payment (bank transfer)" : "Stripe deposit payment",
+            })
+            .select("id")
+            .maybeSingle();
+
+          if (depErr && depErr.code === "23505") {
+            // This exact payment intent is already in the books — an earlier
+            // delivery of this event, or the portal's own confirm. Whoever
+            // inserted it credited the ledger, so this MUST NOT fall through.
+            console.log(`Deposit for payment intent ${intent.id} already recorded — ledger left alone`);
+          } else if (depErr) {
+            console.error(
+              `DEPOSIT SETTLED BUT NOT RECORDED — ${baseCents} cents cleared for quote ${md.quote_id} and no invoice exists for it`,
+              { paymentIntent: intent.id, error: depErr },
+            );
+          } else if (!depositInvoice) {
+            console.error(
+              `DEPOSIT SETTLED BUT NOT RECORDED — the deposit invoice insert for ${intent.id} returned no row; ${baseCents} cents are not in the books`,
+              { quoteId: quote.id },
+            );
+          } else {
+            // company_id EXPLICIT: the column is NOT NULL DEFAULT
+            // auth_company_id(), which is null under the service role, so an
+            // omitted tenant raises 22004 from set_company_id() and the invoice
+            // renders a $0.00 subtotal against its real total.
+            const { error: liErr } = await supabase.from("invoice_line_items").insert({
+              company_id: quote.company_id,
+              invoice_id: depositInvoice.id,
+              description,
+              quantity: 1,
+              unit_amount: baseCents,
+              amount: baseCents,
+            });
+            if (liErr) console.error("Error recording deposit line item:", liErr);
+
+            // The deposit ledger the rest of the app treats as authoritative
+            // (QuoteDetail, JobDetail, InvoiceCreate and collect-deposit all
+            // read quotes.deposit_paid_cents). Filtered on the quote's OWN
+            // company_id, and the affected row count is CHECKED — a zero-row
+            // UPDATE is a success in Postgres, so `if (error)` alone cannot tell
+            // "credited" from "matched nothing".
+            const { data: ledgerRows, error: ledgerErr } = await supabase
+              .from("quotes")
+              .update({ deposit_paid_cents: Number(quote.deposit_paid_cents || 0) + baseCents })
+              .eq("id", quote.id)
+              .eq("company_id", quote.company_id)
+              .select("id, deposit_paid_cents");
+            if (ledgerErr) {
+              console.error(
+                `Deposit invoice recorded but quotes.deposit_paid_cents NOT credited for quote ${quote.id}; the next invoice will not deduct the ${baseCents} cents already paid`,
+                ledgerErr,
+              );
+            } else if (!ledgerRows || ledgerRows.length === 0) {
+              console.error(
+                `Deposit invoice recorded but the ledger UPDATE matched NO ROWS for quote ${quote.id} in company ${quote.company_id}; ${baseCents} cents are paid and NOT credited`,
+                { paymentIntent: intent.id },
+              );
+            } else {
+              console.log(
+                `Quote ${quote.id} deposit ledger credited ${baseCents} cents from ${intent.id} (now ${ledgerRows[0].deposit_paid_cents})`,
+              );
+            }
+
+            // Only on a fresh record: a redelivery that hit 23505 above must not
+            // send the customer a second receipt for one payment.
+            await dispatchPaymentEmails({
+              companyId: quote.company_id,
+              amountPaidCents: baseCents,
+              paymentType: "quote_deposit",
+              reference: quote.quote_number ? `Quote #${quote.quote_number}` : null,
+              customerId: quote.customer_id ?? (md.customer_id || null),
+              customerEmailFallback: null,
+            });
+          }
+        } else if (md.invoice_id) {
+          const invoiceQuery = supabase
+            .from("invoices")
+            .select("id, company_id, customer_id, invoice_number, amount_due, amount_paid, notes, stripe_payment_intent_id")
+            .eq("id", md.invoice_id);
+          if (eventCompanyId) invoiceQuery.eq("company_id", eventCompanyId);
+          const { data: invoice, error: invoiceErr } = await invoiceQuery.maybeSingle();
+          // As above: nothing written yet, so throw and let Stripe redeliver
+          // rather than answer 200 to a payment we failed to look up.
+          if (invoiceErr) {
+            throw new Error(
+              `${event.type}: invoice ${md.invoice_id} lookup failed; ${baseCents} cents are NOT credited (${invoiceErr.message})`,
+            );
+          }
+          if (!invoice) {
+            console.error(
+              `${event.type}: invoice ${md.invoice_id} not found${eventCompanyId ? ` in company ${eventCompanyId}` : ""}; ${baseCents} cents NOT credited`,
+              { paymentIntent: intent.id },
+            );
+            break;
+          }
+
+          if (!settled) {
+            // In flight. There is no invoice_status that means "clearing" —
+            // the enum is (draft, sent, partial, paid, void, bad_debt, refunded,
+            // partially_refunded) and inventing one raises 22P02 — so the
+            // balance is left telling the truth and the customer is told what is
+            // happening in the notes, which the portal renders on the invoice.
+            // Without this an ACH payer sees an untouched balance for days and
+            // pays again.
+            // One spelling, shared with the checkout path — see the note on
+            // inFlightPaymentNote. Two spellings would append the same fact
+            // twice for a payment that arrives by both roads.
+            const line = inFlightPaymentNote(baseCents, isAch);
+            const prior = invoice.notes?.trim();
+            if (prior && prior.includes(line)) {
+              console.log(`Invoice ${invoice.id} already notes the in-flight payment ${intent.id}`);
+            } else {
+              const { data: noted, error: noteErr } = await supabase
+                .from("invoices")
+                .update({ notes: prior ? `${prior}\n${line}` : line })
+                .eq("id", invoice.id)
+                .eq("company_id", invoice.company_id)
+                .select("id");
+              if (noteErr) {
+                console.error(`Could not note the in-flight payment on invoice ${invoice.id}`, noteErr);
+              } else if (!noted || noted.length === 0) {
+                console.error(
+                  `In-flight payment note matched NO ROWS on invoice ${invoice.id} in company ${invoice.company_id}`,
+                  { paymentIntent: intent.id },
+                );
+              } else {
+                console.log(`Invoice ${invoice.id}: ${baseCents} cents in flight (${intent.id})`);
+              }
+            }
+            break;
+          }
+
+          let newlyCredited = false;
+          if (invoice.stripe_payment_intent_id === intent.id) {
+            console.log(`Invoice ${invoice.id} already credited for ${intent.id} — not crediting it twice`);
+          } else {
+            const newPaid = (invoice.amount_paid || 0) + baseCents;
+            const dueCents = invoice.amount_due || 0;
+            // COMPARE AND SET. `newPaid` was computed from the row read above,
+            // so the UPDATE is allowed to land only while that row still holds
+            // the stripe_payment_intent_id the read saw. Two concurrent
+            // deliveries of this event therefore cannot both credit — the second
+            // finds the column stamped with this intent and matches NO rows —
+            // and a genuinely different payment that landed in between cannot be
+            // overwritten by a total computed before it existed.
+            //
+            // Written as two explicit filters rather than one
+            // `.or(is.null,neq)`: `neq` on a NULL column matches nothing in SQL,
+            // so the null case needs its own filter anyway, and a literal column
+            // filter is something schema:audit can actually check.
+            const creditUpdate = supabase
+              .from("invoices")
+              .update({
+                status: newPaid >= dueCents ? "paid" : "partial",
+                amount_paid: newPaid,
+                paid_at: new Date().toISOString(),
+                stripe_payment_intent_id: intent.id,
+              })
+              .eq("id", invoice.id)
+              .eq("company_id", invoice.company_id);
+            if (invoice.stripe_payment_intent_id) {
+              creditUpdate.eq("stripe_payment_intent_id", invoice.stripe_payment_intent_id);
+            } else {
+              creditUpdate.is("stripe_payment_intent_id", null);
+            }
+            const { data: credited, error: creditErr } = await creditUpdate.select("id, amount_paid, status");
+            if (creditErr) {
+              console.error(
+                `PAID BUT NOT CREDITED — invoice ${invoice.id} update failed for ${intent.id}; the balance is stale and the customer can be charged ${baseCents} cents again`,
+                creditErr,
+              );
+            } else if (!credited || credited.length === 0) {
+              console.error(
+                `PAID BUT NOT CREDITED — the credit UPDATE matched NO ROWS for invoice ${invoice.id} in company ${invoice.company_id}; ${baseCents} cents settled and the balance is unchanged`,
+                { paymentIntent: intent.id },
+              );
+            } else {
+              newlyCredited = true;
+              console.log(
+                `Invoice ${invoice.id} credited ${baseCents} cents from ${intent.id} (total ${credited[0].amount_paid}, ${credited[0].status})`,
+              );
+            }
+          }
+
+          // Attempted on EVERY delivery, not only a fresh credit: if a previous
+          // delivery credited the invoice and then died before writing here, the
+          // retry still repairs the ledger. Safe to repeat because it is guarded
+          // both by the read below and by payments_stripe_charge_uk — UNIQUE
+          // (company_id, stripe_charge_id) WHERE NOT NULL — which pins one row
+          // per Stripe charge no matter which event delivers it.
+          if (!invoice.customer_id) {
+            console.error(
+              `payments row NOT written for ${intent.id}: invoice ${invoice.id} has no customer_id (the column is NOT NULL)`,
+            );
+          } else {
+            const { data: booked, error: bookedErr } = await supabase
+              .from("payments")
+              .select("id")
+              .eq("stripe_payment_intent_id", intent.id)
+              .limit(1);
+            // client-portal's confirm_payment writes its payments row with no
+            // stripe_charge_id, so the unique index cannot see it. A discarded
+            // error here would read as "not booked yet" and put a second row in
+            // the cash ledger for one payment; skip instead and say so.
+            if (bookedErr) {
+              console.error(
+                `Could not check the payments ledger for ${intent.id}; NOT inserting a payment row (the invoice balance above is already correct)`,
+                bookedErr,
+              );
+            } else if (booked && booked.length > 0) {
+              console.log(`Payment ${intent.id} already in the payments ledger`);
+            } else {
+              const { error: payErr } = await supabase.from("payments").insert({
+                company_id: invoice.company_id,
+                invoice_id: invoice.id,
+                customer_id: invoice.customer_id,
+                amount_cents: intent.amount_received || baseCents,
+                net_cents: baseCents,
+                fee_cents: Number(md.surcharge_cents) || 0,
+                method: isAch ? "ach" : "card",
+                status: "succeeded",
+                notes: isAch ? "Bank transfer settled (Stripe)" : "Paid by client in the customer portal",
+                stripe_payment_intent_id: intent.id,
+                stripe_charge_id: chargeId,
+              });
+              if (payErr && payErr.code === "23505") {
+                console.log(`Payment for charge ${chargeId} already in the ledger — skipping`);
+              } else if (payErr) {
+                console.error(`Error recording payment row for ${intent.id}:`, payErr);
+              }
+            }
+          }
+
+          if (newlyCredited) {
+            await dispatchPaymentEmails({
+              companyId: invoice.company_id,
+              amountPaidCents: baseCents,
+              paymentType: "invoice_payment",
+              reference: invoice.invoice_number ? `Invoice #${invoice.invoice_number}` : null,
+              customerId: invoice.customer_id ?? (md.customer_id || null),
+              customerEmailFallback: null,
+            });
+          }
+        } else {
+          // A PaymentIntent created by Checkout carries none of our metadata —
+          // no payment_intent_data.metadata is set anywhere in this project — so
+          // its money is credited by checkout.session.completed above and this
+          // event is a no-op. Say so WITH the amount rather than falling through
+          // in silence; silence is how every ACH payment went missing.
+          console.log(
+            `${event.type} ${intent.id}: no portal metadata (${baseCents} cents) — Checkout payments are credited by checkout.session.completed`,
+          );
+        }
         break;
       }
 
@@ -476,30 +1372,61 @@ serve(async (req) => {
 
         if (paymentIntentId) {
           // Find the invoice linked to this Stripe payment
-          const { data: invoices } = await supabase
+          const { data: invoices, error: invoicesError } = await supabase
             .from("invoices")
             .select("id, amount_due, amount_paid")
             .eq("stripe_invoice_id", paymentIntentId)
             .limit(1);
 
-          if (invoices && invoices.length > 0) {
+          // An empty array here is treated as "no invoice is linked to this
+          // charge, nothing to do" — and a discarded error is indistinguishable
+          // from that. The result is an invoice that still reads fully paid in
+          // the CRM after the money went back to the customer, with no trace of
+          // why. Stripe will not redeliver a 200, so the log is the only
+          // recovery path there is; make it say what is out of sync.
+          if (invoicesError) {
+            console.error(
+              `charge.refunded: could not find the invoice for payment intent ${paymentIntentId}; refund of ${cumulativeRefundedCents} cents is NOT reflected in the CRM`,
+              { error: invoicesError },
+            );
+          } else if (invoices && invoices.length > 0) {
             const inv = invoices[0];
             // Recompute from the original charge rather than decrementing repeatedly,
             // so multiple partial refunds never double-count.
             const remainingCents = Math.max(0, chargedCents - cumulativeRefundedCents);
             const newAmountPaid = Math.min(inv.amount_paid, remainingCents);
-            const newStatus = newAmountPaid <= 0 ? "refunded" : "partial_refund";
+            // `partial_refund` is NOT a member of invoice_status. Proven live:
+            //   update invoices set status = 'partial_refund'
+            //     -> 22P02 invalid input value for enum invoice_status
+            // The enum spells it `partially_refunded`. So every PARTIAL refund
+            // had its whole UPDATE rejected — amount_paid included — leaving the
+            // invoice reading fully paid after money went back to the customer,
+            // with nothing but a console line to say so. Full refunds worked,
+            // because "refunded" happens to be a real member; that is why this
+            // survived. (The audit misses it: the value reaches .update()
+            // through a variable, not as a literal in the payload.)
+            const newStatus = newAmountPaid <= 0 ? "refunded" : "partially_refunded";
 
-            const { error } = await supabase
+            const { data: refunded, error } = await supabase
               .from("invoices")
               .update({
                 amount_paid: newAmountPaid,
                 status: newStatus,
               })
-              .eq("id", inv.id);
+              .eq("id", inv.id)
+              .select("id");
 
+            // Row count CHECKED: a zero-row UPDATE raises nothing, and the old
+            // `else` announced the refund as recorded regardless. An invoice
+            // still reading fully paid after the money went back is precisely
+            // what this handler exists to prevent.
             if (error) console.error("Error updating invoice for refund:", error);
-            else console.log(`Invoice ${inv.id} refunded ${cumulativeRefundedCents} cents cumulative, new status: ${newStatus}`);
+            else if (!refunded || refunded.length === 0) {
+              console.error(
+                `charge.refunded: the UPDATE matched NO ROWS for invoice ${inv.id}; a refund of ${cumulativeRefundedCents} cents is NOT reflected in the CRM`,
+                { paymentIntentId },
+              );
+            } else console.log(`Invoice ${inv.id} refunded ${cumulativeRefundedCents} cents cumulative, new status: ${newStatus}`);
           }
         }
         break;
@@ -511,23 +1438,51 @@ serve(async (req) => {
         const failureMessage = paymentIntent.last_payment_error?.message || "Payment failed";
 
         // Find the invoice linked to this payment intent
-        const { data: invoices } = await supabase
+        const { data: invoices, error: invoicesError } = await supabase
           .from("invoices")
-          .select("id")
+          .select("id, notes")
           .eq("stripe_invoice_id", paymentIntent.id)
           .limit(1);
 
-        if (invoices && invoices.length > 0) {
-          const { error } = await supabase
+        // Same shape as the refund handler: empty reads as "not our invoice",
+        // so a swallowed error leaves a failed payment showing as outstanding
+        // with no failure reason recorded against it.
+        if (invoicesError) {
+          console.error(
+            `payment_intent.payment_failed: invoice lookup failed for ${paymentIntent.id}; failure NOT recorded on any invoice`,
+            { error: invoicesError, failureMessage },
+          );
+        } else if (invoices && invoices.length > 0) {
+          // `status: "failed"` is not a member of invoice_status — the enum is
+          // (draft, sent, partial, paid, void, bad_debt, refunded,
+          // partially_refunded) and Postgres answers 22P02, proven live. The
+          // whole UPDATE was rejected, so the failure REASON never landed
+          // either; this is not a cosmetic column problem.
+          //
+          // There is no honest mapping for it. A declined payment attempt does
+          // not change what the invoice is: it is still outstanding, at
+          // whatever draft/sent/partial state it already held, and inventing a
+          // status would be Stripe's vocabulary overwriting this schema's.
+          // Record the reason and leave the status alone. Appending rather than
+          // overwriting `notes` keeps whatever a human wrote there — and the
+          // prior value comes from the read above, which is error-checked.
+          const prior = invoices[0].notes?.trim();
+          const line = `Payment failed: ${failureMessage}`;
+          const { data: noted, error } = await supabase
             .from("invoices")
-            .update({
-              status: "failed",
-              notes: `Payment failed: ${failureMessage}`,
-            })
-            .eq("id", invoices[0].id);
+            .update({ notes: prior ? `${prior}\n${line}` : line })
+            .eq("id", invoices[0].id)
+            .select("id");
 
-          if (error) console.error("Error updating invoice for failure:", error);
-          else console.log(`Invoice ${invoices[0].id} marked failed: ${failureMessage}`);
+          // Row count CHECKED — the note is the ONLY record of this failure, so
+          // "the UPDATE ran and changed nothing" must not print as success.
+          if (error) console.error("Error recording payment failure on invoice:", error);
+          else if (!noted || noted.length === 0) {
+            console.error(
+              `payment_intent.payment_failed: the note UPDATE matched NO ROWS for invoice ${invoices[0].id}; the failure reason is recorded nowhere`,
+              { paymentIntent: paymentIntent.id, failureMessage },
+            );
+          } else console.log(`Invoice ${invoices[0].id} payment failure recorded: ${failureMessage}`);
         }
         break;
       }
@@ -538,27 +1493,54 @@ serve(async (req) => {
         const disputedCharge = dispute.charge as string;
 
         // Look up the charge to find payment_intent
-        const charge = await stripe.charges.retrieve(disputedCharge);
+        const charge = await getStripe().charges.retrieve(disputedCharge);
         const paymentIntentId = charge.payment_intent as string;
 
         if (paymentIntentId) {
-          const { data: invoices } = await supabase
+          const { data: invoices, error: invoicesError } = await supabase
             .from("invoices")
-            .select("id")
+            .select("id, notes")
             .eq("stripe_invoice_id", paymentIntentId)
             .limit(1);
 
-          if (invoices && invoices.length > 0) {
-            const { error } = await supabase
+          // A dispute has a response deadline. Losing it to an empty array that
+          // was really a failed query means nobody in the CRM ever learns the
+          // charge was contested.
+          if (invoicesError) {
+            console.error(
+              `charge.dispute.created: invoice lookup failed for ${paymentIntentId}; dispute NOT recorded on any invoice`,
+              { error: invoicesError, disputeId: dispute.id, reason: dispute.reason },
+            );
+          } else if (invoices && invoices.length > 0) {
+            // Same 22P02 as payment_failed above: `disputed` is not in
+            // invoice_status, so this UPDATE was rejected outright and the
+            // dispute note never reached the row — on an event that carries a
+            // response deadline.
+            //
+            // Nor is there a status to move to. The customer has paid; a bank
+            // is contesting it. Reversing to `void` or `refunded` would state
+            // an outcome that has not happened, and `bad_debt` is a
+            // write-off decision a human makes. The dispute is recorded as a
+            // note against the invoice and the status is left telling the
+            // truth about the money as it stands.
+            const prior = invoices[0].notes?.trim();
+            const line = `Dispute opened: ${dispute.reason || "unknown reason"} (Amount: $${(dispute.amount / 100).toFixed(2)})`;
+            const { data: noted, error } = await supabase
               .from("invoices")
-              .update({
-                status: "disputed",
-                notes: `Dispute opened: ${dispute.reason || "unknown reason"} (Amount: $${(dispute.amount / 100).toFixed(2)})`,
-              })
-              .eq("id", invoices[0].id);
+              .update({ notes: prior ? `${prior}\n${line}` : line })
+              .eq("id", invoices[0].id)
+              .select("id");
 
-            if (error) console.error("Error updating invoice for dispute:", error);
-            else console.log(`Invoice ${invoices[0].id} marked disputed`);
+            // Row count CHECKED: a dispute carries a response deadline, and a
+            // zero-row UPDATE that reports itself as success is how nobody in
+            // the CRM ever learns the charge was contested.
+            if (error) console.error("Error recording dispute on invoice:", error);
+            else if (!noted || noted.length === 0) {
+              console.error(
+                `charge.dispute.created: the note UPDATE matched NO ROWS for invoice ${invoices[0].id}; dispute ${dispute.id} is recorded nowhere and has a response deadline`,
+                { paymentIntentId, reason: dispute.reason },
+              );
+            } else console.log(`Invoice ${invoices[0].id} dispute recorded: ${dispute.id}`);
           }
         }
         break;
@@ -577,13 +1559,22 @@ serve(async (req) => {
       // Our rows store the Stripe Invoice id in stripe_invoice_id (the
       // checkout/PaymentIntent paths store a payment_intent id there, so
       // matching on this column is unambiguous for hosted invoices).
-      const { data: inv } = await supabase
+      const { data: inv, error: invError } = await supabase
         .from("invoices")
         .select("id, amount_due, amount_paid, status")
         .eq("stripe_invoice_id", stripeInv.id)
         .maybeSingle();
 
-      if (!inv) {
+      // Without this branch a failed read printed the reassuring "unknown
+      // Stripe invoice — skipping" at log level LOG, and a real emailed
+      // invoice stayed unpaid in the CRM forever. Stripe has already been
+      // answered 200 by the time anyone notices.
+      if (invError) {
+        console.error(
+          `${event.type}: lookup failed for Stripe invoice ${stripeInv.id}; payment of ${stripeInv.amount_paid || 0} cents NOT applied`,
+          { error: invError },
+        );
+      } else if (!inv) {
         console.log(`invoice.paid for unknown Stripe invoice ${stripeInv.id} — skipping`);
       } else if (inv.status === "paid") {
         console.log(`Invoice ${inv.id} already paid — skipping`);
@@ -591,16 +1582,24 @@ serve(async (req) => {
         const paidCents = stripeInv.amount_paid || 0;
         const newPaid = Math.max(inv.amount_paid || 0, paidCents);
         const newStatus = paidCents >= (stripeInv.amount_due || inv.amount_due || 0) ? "paid" : "partial";
-        const { error } = await supabase
+        const { data: marked, error } = await supabase
           .from("invoices")
           .update({
             status: newStatus,
             amount_paid: newPaid,
             paid_at: new Date().toISOString(),
           })
-          .eq("id", inv.id);
+          .eq("id", inv.id)
+          .select("id");
+        // Row count CHECKED — an emailed invoice that stays unpaid in the CRM
+        // because a zero-row UPDATE reported success is the "someone had to
+        // press Sync" bug this branch was added to remove.
         if (error) console.error(`Error marking invoice ${inv.id} paid from webhook:`, error);
-        else console.log(`Invoice ${inv.id} marked ${newStatus} via Stripe hosted invoice (${paidCents} cents)`);
+        else if (!marked || marked.length === 0) {
+          console.error(
+            `${event.type}: the UPDATE matched NO ROWS for invoice ${inv.id}; ${paidCents} cents paid on Stripe invoice ${stripeInv.id} are NOT applied`,
+          );
+        } else console.log(`Invoice ${inv.id} marked ${newStatus} via Stripe hosted invoice (${paidCents} cents)`);
       }
     }
 
@@ -610,6 +1609,19 @@ serve(async (req) => {
     });
   } catch (error) {
     console.error("Error processing webhook:", error);
+    // The dedup row was claimed BEFORE the handler ran, so a bare 500 here was
+    // a one-way door: Stripe redelivers, the insert hits 23505, and the retry
+    // is answered "duplicate ignored" — a failure that reports itself as a
+    // success and loses the event for good. Release the claim first so the
+    // redelivery re-runs the handler. (stripe-platform-webhook already does
+    // this; the two endpoints share the table.)
+    const { error: releaseError } = await supabase
+      .from("stripe_webhook_events")
+      .delete()
+      .eq("event_id", event.id);
+    if (releaseError) {
+      console.error(`Could not release dedup claim for ${event.id}; Stripe's retry will be dropped as a duplicate`, releaseError);
+    }
     return new Response(JSON.stringify({ error: error.message }), {
       status: 500,
       headers: { "Content-Type": "application/json" },

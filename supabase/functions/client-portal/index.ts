@@ -29,24 +29,66 @@ function json(data: unknown, status = 200) {
   });
 }
 
+// Quote numbers are integers in this schema, but a value that becomes a
+// RegExp is escaped on principle: the day one is not an integer must not be
+// the day this guard starts matching the wrong invoices.
+function escapeForRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Does this invoice description record a deposit against THIS quote?
+ *
+ * Three routes record a deposit and each writes its own description:
+ *   office  (src/pages/CollectDeposit.tsx)  `Deposit for Quote #<first 8 of the id>`
+ *   portal  (this file)                     `Deposit for Quote <first 8 of the id>`
+ *   webhook (stripe-webhook)                `Deposit for Quote #<quote_number>`
+ *
+ * This file used to look for its OWN format only -- an ILIKE of
+ * `%Deposit for Quote%<idPrefix>%`. A deposit the Stripe webhook recorded
+ * carries the quote NUMBER and no id prefix, so it was invisible here: the
+ * homeowner who had already paid was shown the full deposit outstanding and
+ * could be charged it a second time. The quotes.deposit_paid_cents ledger is
+ * supposed to catch that, but its credit can fail SILENTLY -- a PostgREST
+ * UPDATE whose filters match no row reports success -- so this is the belt to
+ * that braces. collect-deposit reconciles all three formats already; this is
+ * deliberately the same rule.
+ *
+ * The quote-number form is anchored on the right: `#30` is a substring of
+ * `#302`, and the volume tenant's quote numbers run 1..302 today with 100
+ * prefix pairs among them.
+ */
+function depositDescriptionMatcher(quoteId: string, quoteNumber: unknown): (d: string | null) => boolean {
+  const idPrefix = String(quoteId).slice(0, 8).toUpperCase();
+  const numberRe =
+    quoteNumber === null || quoteNumber === undefined || String(quoteNumber) === ""
+      ? null
+      : new RegExp(`#${escapeForRegExp(String(quoteNumber))}(?!\\d)`);
+  return (description: string | null) => {
+    const d = (description || "").toUpperCase();
+    return d.includes(idPrefix) || (numberRe !== null && numberRe.test(d));
+  };
+}
+
 /**
  * Stripe client for the company that owns this customer.
  *
  * The portal authenticates a HOMEOWNER by link token, not a staff JWT, so the
  * tenant has to come from the customer record. Every charge raised here is the
  * pool company's revenue and must settle into their connected account.
+ *
+ * It takes the company id that resolveCustomer() already established and
+ * validated against the token — it no longer re-reads customers.company_id.
+ * That second read was its own failure mode, with a bad shape: its error was
+ * discarded, so a transient failure was indistinguishable from "no such
+ * customer", and the `!companyId` branch then threw ConnectNotReadyError. The
+ * outer catch renders that to the homeowner as "This company is not set up to
+ * accept online payments yet" — a false statement about a fully onboarded
+ * tenant, and the one message that stops them from trying again. Resolving the
+ * tenant exactly once, at the token boundary, is both one fewer query and one
+ * fewer way to be wrong about which tenant this is.
  */
-async function getStripe(customerId: string): Promise<Stripe> {
-  const { data } = await supabase
-    .from("customers")
-    .select("company_id")
-    .eq("id", customerId)
-    .maybeSingle();
-
-  const companyId = data?.company_id as string | undefined;
-  if (!companyId) {
-    throw new ConnectNotReadyError("not_connected", "This account cannot take payments yet.");
-  }
+async function getStripe(companyId: string): Promise<Stripe> {
   return await connectedStripe(supabase, companyId);
 }
 
@@ -74,11 +116,24 @@ async function resolveCustomer(
   // company_id too, and the two disagreeing means the row is malformed. Refuse
   // rather than pick one — under the service role a wrong guess reads across a
   // tenant boundary with nothing left to stop it.
-  const { data: cust } = await supabase
+  const { data: cust, error: custErr } = await supabase
     .from("customers")
     .select("company_id")
     .eq("id", data.customer_id)
     .maybeSingle();
+  // Fails CLOSED, which is the right direction — but it has to say so out loud.
+  // Unbound, a transient failure here is served to the homeowner as "Invalid or
+  // expired link", word for word what a revoked token gets, and the support call
+  // that follows has nothing behind it in the logs. This is also the single
+  // point where the tenant for the whole request is decided, so a wrong answer
+  // here is a wrong answer everywhere below it.
+  if (custErr) {
+    console.error("[client-portal] tenant resolution failed; refusing the token", {
+      customerId: data.customer_id,
+      error: custErr,
+    });
+    return null;
+  }
   const companyId = cust?.company_id as string | undefined;
   if (!companyId) return null;
   if (data.company_id && data.company_id !== companyId) return null;
@@ -107,7 +162,10 @@ Deno.serve(async (req) => {
 
     // ── BOOTSTRAP — sidebar + company info ──
     if (action === "bootstrap") {
-      const [{ data: customer }, { data: company }] = await Promise.all([
+      const [
+        { data: customer, error: customerErr },
+        { data: company, error: companyErr },
+      ] = await Promise.all([
         supabase
           .from("customers")
           .select("id, name, business_name, email, phone, customer_type, address, city, state, zip")
@@ -128,6 +186,32 @@ Deno.serve(async (req) => {
           .maybeSingle(),
       ]);
 
+      // The customer row is this session's identity, not decoration. `.single()`
+      // errors on a transient failure AND on the row having gone away, and
+      // neither is a portal worth rendering: an unauthenticated page that shows
+      // a nameless account is also exactly what a wrong-tenant page would look
+      // like, and a homeowner has no way to tell the difference. Refuse and let
+      // the browser retry.
+      if (customerErr) {
+        console.error("[client-portal] bootstrap customer read failed", {
+          companyId: portalCompanyId,
+          customerId,
+          error: customerErr,
+        });
+        return json({ error: "Could not load your account; please try again" }, 503);
+      }
+      // Branding really is optional: a tenant with no company_settings row is a
+      // normal state (maybeSingle returns data null with no error) and the page
+      // renders unbranded either way. Log and carry on — the thing that must
+      // never happen here is substituting SOME OTHER tenant's row, which is what
+      // the `.limit(1)` described above used to do.
+      if (companyErr) {
+        console.error("[client-portal] company_settings read failed; serving the portal unbranded", {
+          companyId: portalCompanyId,
+          error: companyErr,
+        });
+      }
+
       // The portal is unauthenticated, so the browser cannot sign a storage URL
       // itself — the logo has to be signed here, with the service role, or the
       // client sees an unbranded page while their logo sits in the bucket.
@@ -136,9 +220,16 @@ Deno.serve(async (req) => {
         const stored: string = company.logo_path;
         const slash = stored.indexOf("/");
         if (slash > 0) {
-          const { data: signed } = await supabase.storage
+          const { data: signed, error: signErr } = await supabase.storage
             .from(stored.slice(0, slash))
             .createSignedUrl(stored.slice(slash + 1), 3600);
+          // Benign and fail-closed: no URL means no logo, and nothing downstream
+          // reads this value except an <img>. The property that matters is WHICH
+          // bucket path got signed, and that comes from this tenant's own
+          // company_settings row (filtered by company_id above) — an
+          // unauthenticated caller must never be handed a working signed URL
+          // into another tenant's storage.
+          if (signErr) console.warn("[client-portal] logo sign failed", signErr.message);
           logoUrl = signed?.signedUrl ?? null;
         }
       }
@@ -149,11 +240,26 @@ Deno.serve(async (req) => {
       // it was loaded with the matching { stripeAccount }. Without it the
       // customer-pays leg fails with "No such payment_intent" even after Connect
       // onboarding is complete — a second, independent break behind the first.
-      const { data: acct } = await supabase
+      const { data: acct, error: acctErr } = await supabase
         .from("companies")
         .select("stripe_connect_account_id")
         .eq("id", portalCompanyId)
         .maybeSingle();
+      // `stripe_account: null` is a CLAIM — "this tenant is not on Connect" —
+      // and a failed read must not be allowed to make it. ClientPortal.tsx reads
+      // this field directly: null means Stripe.js loads against the bare
+      // platform key, and then every confirm on this page dies with "No such
+      // payment_intent", which a homeowner reads as their card being declined.
+      // _shared/stripe-connect.ts already makes this exact call for this exact
+      // column and throws rather than report a null account id, for this exact
+      // reason. Match it.
+      if (acctErr) {
+        console.error("[client-portal] connect account lookup failed", {
+          companyId: portalCompanyId,
+          error: acctErr,
+        });
+        return json({ error: "Could not load this page; please try again" }, 503);
+      }
 
       return json({
         customer,
@@ -165,7 +271,7 @@ Deno.serve(async (req) => {
 
     // ── INVOICES ──
     if (action === "list_invoices") {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("invoices")
         .select("id, status, amount_due, amount_paid, currency, due_date, issued_at, created_at, description")
         .eq("customer_id", customerId)
@@ -181,18 +287,37 @@ Deno.serve(async (req) => {
         .in("status", ["sent", "partial", "paid", "bad_debt", "refunded", "partially_refunded"])
         .order("created_at", { ascending: false })
         .limit(100);
+      // An empty invoice list is a statement to a homeowner that they owe
+      // nothing, and they act on it by not paying. A failed read makes that
+      // statement wrongly and `|| []` hides which one happened. Say so instead;
+      // the tab can retry, and an error beats a confidently wrong balance.
+      if (error) {
+        console.error("[client-portal] invoice list failed", { companyId: portalCompanyId, customerId, error });
+        return json({ error: "Could not load your invoices; please try again" }, 503);
+      }
       return json({ invoices: data || [] });
     }
 
     if (action === "get_invoice") {
       const { invoice_id } = body as { invoice_id?: string };
       if (!invoice_id) return json({ error: "invoice_id required" }, 400);
-      const { data: invoice } = await supabase
+      const { data: invoice, error: invoiceErr } = await supabase
         .from("invoices")
         .select("*, invoice_line_items(*)")
         .eq("id", invoice_id)
         .eq("customer_id", customerId)
         .maybeSingle();
+      // 404 is a terminal answer — the portal stops asking and the customer is
+      // told an invoice they were emailed a link to does not exist. Only say it
+      // when the row genuinely is not there for this customer. `remaining` and
+      // `is_past_due` below are computed off this row, so a failed read reaching
+      // them would also quote a balance that is not real.
+      if (invoiceErr) {
+        console.error("[client-portal] invoice read failed", {
+          companyId: portalCompanyId, customerId, invoiceId: invoice_id, error: invoiceErr,
+        });
+        return json({ error: "Could not load this invoice; please try again" }, 503);
+      }
       if (!invoice) return json({ error: "Invoice not found" }, 404);
 
       // Get optional location info if linked. The column is `property_id` —
@@ -200,18 +325,32 @@ Deno.serve(async (req) => {
       // skipped and the property address never reached the portal.
       let location: any = null;
       if (invoice.property_id) {
-        const { data: loc } = await supabase
+        const { data: loc, error: locErr } = await supabase
           .from("locations")
           .select("name, address, city, state, zip")
           .eq("id", invoice.property_id)
+          // Belt and braces on a service-role read. property_id comes off this
+          // customer's own invoice and invoices carry a composite
+          // (company_id, property_id) FK, so it is already in-tenant by
+          // construction — but "already in-tenant by construction" is not a
+          // filter, RLS is off here, and a service address is precisely the kind
+          // of field nobody would notice belonged to someone else.
+          .eq("company_id", portalCompanyId)
           .maybeSingle();
+        // Optional enrichment: the invoice renders perfectly well without a
+        // service address, and nothing is computed from it.
+        if (locErr) console.warn("[client-portal] invoice location lookup failed", locErr.message);
         location = loc;
       }
-      const { data: customer } = await supabase
+      const { data: customer, error: customerErr } = await supabase
         .from("customers")
         .select("name, business_name, email, phone, address, city, state, zip")
         .eq("id", customerId)
         .maybeSingle();
+      // Display only — the bill-to block. Every figure below comes off the
+      // invoice row, not this one, so an absent customer costs a header and
+      // nothing else.
+      if (customerErr) console.warn("[client-portal] invoice customer read failed", customerErr.message);
       const remaining = (invoice.amount_due || 0) - (invoice.amount_paid || 0);
       const isPaid = invoice.status === "paid" || remaining <= 0;
       const isPastDue = !isPaid && invoice.due_date && new Date(invoice.due_date).getTime() < Date.now();
@@ -220,15 +359,26 @@ Deno.serve(async (req) => {
 
     // ── CREATE PAYMENT INTENT ──
     if (action === "create_payment_intent") {
-      const stripe = await getStripe(customerId);
+      const stripe = await getStripe(portalCompanyId);
       const { invoice_id, save_method, payment_method_type } = body as { invoice_id?: string; save_method?: boolean; payment_method_type?: string };
       if (!invoice_id) return json({ error: "invoice_id required" }, 400);
-      const { data: invoice } = await supabase
+      const { data: invoice, error: invoiceErr } = await supabase
         .from("invoices")
         .select("id, stripe_invoice_id, stripe_customer_id, customer_id, amount_due, amount_paid, currency, status")
         .eq("id", invoice_id)
         .eq("customer_id", customerId)
         .maybeSingle();
+      // `amount_due - amount_paid` two lines down becomes a card charge, and
+      // `amount_paid` is SUBTRACTED — the same shape as the deposit
+      // double-charge. A failed read must not reach that subtraction, and must
+      // not be dressed up as a 404 either: 404 tells the browser to stop, and
+      // this is retryable.
+      if (invoiceErr) {
+        console.error("[client-portal] invoice read failed; refusing to create a payment intent", {
+          companyId: portalCompanyId, customerId, invoiceId: invoice_id, error: invoiceErr,
+        });
+        return json({ error: "Could not load this invoice; please try again" }, 503);
+      }
       if (!invoice) return json({ error: "Invoice not found" }, 404);
       const remaining = (invoice.amount_due || 0) - (invoice.amount_paid || 0);
       if (remaining <= 0) return json({ error: "Invoice already paid" }, 400);
@@ -236,11 +386,24 @@ Deno.serve(async (req) => {
       // Make sure we have a Stripe customer
       let stripeCustomerId = invoice.stripe_customer_id;
       if (!stripeCustomerId) {
-        const { data: cust } = await supabase
+        const { data: cust, error: custErr } = await supabase
           .from("customers")
           .select("name, email")
           .eq("id", customerId)
           .single();
+        // A failed read here does NOT stop the charge. `cust` is undefined, the
+        // optional chaining swallows it, and the next line creates a Stripe
+        // customer with no name and no email — then writes that customer's id
+        // onto the invoice permanently. With save_method on, the homeowner's
+        // card is then saved against a customer that has no email, and every
+        // wallet action in this file looks customers up BY EMAIL, so the saved
+        // card is unreachable from that moment on. Nothing is lost by retrying.
+        if (custErr) {
+          console.error("[client-portal] customer read failed; refusing to create a Stripe customer", {
+            companyId: portalCompanyId, customerId, invoiceId: invoice_id, error: custErr,
+          });
+          return json({ error: "Could not start this payment; please try again" }, 503);
+        }
         const sc = await stripe.customers.create({ name: cust?.name, email: cust?.email || undefined });
         stripeCustomerId = sc.id;
         await supabase.from("invoices").update({ stripe_customer_id: stripeCustomerId }).eq("id", invoice_id);
@@ -294,28 +457,63 @@ Deno.serve(async (req) => {
 
     // ── MARK PAID after successful Stripe Elements confirm ──
     if (action === "confirm_payment") {
-      const stripe = await getStripe(customerId);
+      const stripe = await getStripe(portalCompanyId);
       const { payment_intent_id } = body as { payment_intent_id?: string };
       if (!payment_intent_id) return json({ error: "payment_intent_id required" }, 400);
       const intent = await stripe.paymentIntents.retrieve(payment_intent_id);
       const invoiceId = intent.metadata?.invoice_id;
       if (!invoiceId) return json({ error: "Unknown payment" }, 400);
-      const { data: invoice } = await supabase
+      const { data: invoice, error: invoiceErr } = await supabase
         .from("invoices")
         .select("id, company_id, customer_id, amount_due, amount_paid")
         .eq("id", invoiceId)
         .eq("customer_id", customerId)
         .maybeSingle();
+      // The money has ALREADY moved by the time this runs: the card was
+      // confirmed in the browser and this action's only job is to write it down.
+      // Unbound, a failed read here answered 404 "Invoice not found" — terminal,
+      // so the browser never retries, and the payment is never credited. The
+      // homeowner has paid, the invoice still shows a balance, and the office
+      // chases them for money already in the tenant's Stripe account. 503 is
+      // retryable and this whole action is idempotent by design (the payments
+      // guard just below), so retrying it is safe.
+      if (invoiceErr) {
+        console.error("[client-portal] PAID BUT NOT CREDITED — invoice read failed after a successful charge", {
+          companyId: portalCompanyId, customerId, invoiceId, paymentIntentId: intent.id, error: invoiceErr,
+        });
+        return json({ error: "Could not confirm this payment; please refresh in a moment" }, 503);
+      }
       if (!invoice) return json({ error: "Invoice not found" }, 404);
       if (intent.status === "succeeded") {
         // This action is re-entrant — a refresh or a double submit calls it
         // again with the same intent. The ledger row is the guard: if this
         // intent is already booked, do nothing rather than credit it twice.
-        const { data: already } = await supabase
+        //
+        // Deliberately NOT filtered by company_id, and that is the safe
+        // direction here. A Stripe payment intent id is globally unique and this
+        // one was retrieved through the tenant's own connected client, so it
+        // cannot belong to another tenant. Adding a company filter could only
+        // HIDE an existing ledger row (say one booked under a different
+        // company_id by an older code path) and turn this guard into a
+        // double-credit. A guard reads wider than it writes.
+        const { data: already, error: alreadyErr } = await supabase
           .from("payments")
           .select("id")
           .eq("stripe_payment_intent_id", intent.id)
           .maybeSingle();
+        // Nothing else stops the double credit. A discarded error here is read
+        // as "not booked yet", and the block below then ADDS the payment to
+        // amount_paid a second time and inserts a second ledger row — off a
+        // page refresh. Answer 503 so the browser can retry the whole
+        // re-entrant action once the read works, rather than credit blind.
+        if (alreadyErr) {
+          console.error("[client-portal] duplicate-credit guard failed; refusing to credit", {
+            paymentIntentId: intent.id,
+            invoiceId: invoice.id,
+            error: alreadyErr,
+          });
+          return json({ error: "Could not confirm this payment; please refresh in a moment" }, 503);
+        }
         if (already) return json({ status: intent.status, already_recorded: true });
 
         // Credit only the base (invoice) amount; the surcharge is a processor
@@ -328,7 +526,19 @@ Deno.serve(async (req) => {
         const newPaid = (invoice.amount_paid || 0) + baseAmount;
         const fullyPaid = newPaid >= (invoice.amount_due || 0);
 
-        await supabase
+        // The result of this write is CHECKED, and it is the one the linter
+        // cannot see: there is no destructured `data` here, so the rule stays
+        // silent while the same bug class sits underneath it.
+        //
+        // If this update fails and nothing looks, `amount_paid` never advances.
+        // The invoice keeps showing its full balance, the homeowner sees an
+        // unpaid bill for money they have already sent, and paying it again is
+        // the obvious thing to do — at which point create_payment_intent
+        // recomputes `amount_due - amount_paid` off the same stale row and
+        // happily charges the whole amount a SECOND time. The duplicate-credit
+        // guard above cannot catch that: it is keyed on the payment intent id,
+        // and the second payment is a different intent.
+        const { error: creditErr } = await supabase
           .from("invoices")
           .update({
             status: fullyPaid ? "paid" : "partial",
@@ -337,6 +547,22 @@ Deno.serve(async (req) => {
             stripe_payment_intent_id: intent.id,
           })
           .eq("id", invoice.id);
+        if (creditErr) {
+          // Same call as confirm_deposit_payment's "DEPOSIT TAKEN BUT NOT
+          // RECORDED": the charge already succeeded at Stripe, so never report
+          // failure to the customer — but be loud, because the money and the
+          // books have diverged and only a human can reconcile it. The payments
+          // row below still goes in, so the cash is at least in the ledger even
+          // when the invoice balance is wrong.
+          console.error("[client-portal] PAID BUT INVOICE NOT CREDITED — balance is stale and re-payable", {
+            companyId: portalCompanyId,
+            customerId,
+            invoiceId: invoice.id,
+            paymentIntentId: intent.id,
+            baseAmount,
+            error: creditErr,
+          });
+        }
 
         // Portal payments belong in the same ledger the office screens read,
         // otherwise they never show up under Payments.
@@ -353,18 +579,32 @@ Deno.serve(async (req) => {
           stripe_payment_intent_id: intent.id,
         });
         if (payErr) console.error("[client-portal] payment row insert failed", payErr);
+        // Tell the caller the truth about what got written. The charge stands
+        // either way, so this is not an error response — but a client that
+        // reports "paid" while the balance is still owed is how a customer ends
+        // up paying twice.
+        if (creditErr || payErr) {
+          return json({ status: intent.status, recorded: false, needs_reconciliation: true });
+        }
       }
       return json({ status: intent.status });
     }
 
     // ── QUOTES ──
     if (action === "list_quotes") {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("quotes")
         .select("id, subject, status, amount_total, created_at, sent_at, location:locations(name, address, city, state, zip)")
         .eq("customer_id", customerId)
         .order("created_at", { ascending: false })
         .limit(100);
+      // An empty list here reads as "you have nothing to decide on", and a quote
+      // the customer never sees is a job that quietly never happens. Report the
+      // failure rather than serve silence that looks like an answer.
+      if (error) {
+        console.error("[client-portal] quote list failed", { companyId: portalCompanyId, customerId, error });
+        return json({ error: "Could not load your quotes; please try again" }, 503);
+      }
       return json({ quotes: data || [] });
     }
 
@@ -376,12 +616,23 @@ Deno.serve(async (req) => {
       const { quote_id, reason } = body as { quote_id?: string; reason?: string };
       if (!quote_id) return json({ error: "quote_id required" }, 400);
 
-      const { data: quote } = await supabase
+      const { data: quote, error: quoteErr } = await supabase
         .from("quotes")
         .select("id, status, company_id")
         .eq("id", quote_id)
         .eq("customer_id", customerId)
         .maybeSingle();
+      // The terminal-state gate below runs off this row. It fails CLOSED — a
+      // null row 404s before the gate is reached, so a failed read can never
+      // decline a converted quote — but a 404 tells the customer the quote they
+      // are looking at does not exist, and the entire point of this action is to
+      // let them answer so the office stops chasing them. Make it retryable.
+      if (quoteErr) {
+        console.error("[client-portal] quote read failed; not recording a decline", {
+          companyId: portalCompanyId, customerId, quoteId: quote_id, error: quoteErr,
+        });
+        return json({ error: "Could not record your response; please try again" }, 503);
+      }
       if (!quote) return json({ error: "Quote not found" }, 404);
 
       // Terminal states stay terminal. Declining an already-converted quote
@@ -414,12 +665,22 @@ Deno.serve(async (req) => {
     if (action === "get_quote") {
       const { quote_id } = body as { quote_id?: string };
       if (!quote_id) return json({ error: "quote_id required" }, 400);
-      const { data: quote } = await supabase
+      const { data: quote, error: quoteErr } = await supabase
         .from("quotes")
         .select("*, quote_line_items(*)")
         .eq("id", quote_id)
         .eq("customer_id", customerId)
         .maybeSingle();
+      // This row feeds the deposit arithmetic at the bottom of this action —
+      // amount_total, deposit_type, deposit_value and deposit_paid_cents all
+      // come off it, and the result is the figure the homeowner is asked to pay.
+      // A failed read must become neither a 404 nor a number.
+      if (quoteErr) {
+        console.error("[client-portal] quote read failed", {
+          companyId: portalCompanyId, customerId, quoteId: quote_id, error: quoteErr,
+        });
+        return json({ error: "Could not load this quote; please try again" }, 503);
+      }
       if (!quote) return json({ error: "Quote not found" }, 404);
 
       // Record that the customer opened it. `viewed` existed in the quote_status
@@ -455,18 +716,45 @@ Deno.serve(async (req) => {
           ? Math.round((quote.amount_total || 0) * Number(quote.deposit_value) / 100)
           : Math.round(Number(quote.deposit_value) * 100);
       }
-      const idPrefix = quote.id.slice(0, 8).toUpperCase();
-      const { data: depInv } = await supabase
+      // Every deposit invoice this customer has, in ANY of the three routes'
+      // description formats; depositDescriptionMatcher decides which belong to
+      // this quote. company_id is explicit because this runs service-role with
+      // RLS off, exactly as the other reads in this file do.
+      const matchesThisQuote = depositDescriptionMatcher(quote.id, quote.quote_number);
+      const { data: depInv, error: depInvErr } = await supabase
         .from("invoices")
-        .select("id, amount_paid, status")
+        .select("id, amount_paid, status, description")
+        .eq("company_id", portalCompanyId)
         .eq("customer_id", customerId)
-        .ilike("description", `%Deposit for Quote%${idPrefix}%`);
-      const depositPaidCents = (depInv || []).reduce((s: number, i: any) => s + (i.amount_paid || 0), 0);
-      const { data: customer } = await supabase
+        .ilike("description", "%Deposit for Quote%");
+      // depositPaidCents is SUBTRACTED from what the quote asks for. An empty
+      // list sums to zero, so a discarded error tells a homeowner who already
+      // paid their deposit that the full amount is still outstanding. Refuse to
+      // quote a figure we cannot stand behind.
+      if (depInvErr) {
+        console.error("[client-portal] deposit-paid lookup failed", { customerId, quoteId: quote.id, error: depInvErr });
+        return json({ error: "Could not load this quote's deposit status; please try again" }, 503);
+      }
+      // Same reconciliation as create_deposit_payment_intent below. Two
+      // independent records of the same fact: the deposit invoices (now read in
+      // all three routes' formats) and quotes.deposit_paid_cents, which is what
+      // QuoteDetail, JobDetail and InvoiceCreate treat as authoritative. Either
+      // one can be missing on its own, so show the LARGER -- the smaller tells a
+      // homeowner who has already paid that they still owe a deposit.
+      const depositPaidCents = Math.max(
+        (depInv || [])
+          .filter((i: { description: string | null }) => matchesThisQuote(i.description))
+          .reduce((s: number, i: any) => s + (i.amount_paid || 0), 0),
+        Number(quote.deposit_paid_cents || 0),
+      );
+      const { data: customer, error: quoteCustomerErr } = await supabase
         .from("customers")
         .select("name, business_name, email, phone, address, city, state, zip")
         .eq("id", customerId)
         .maybeSingle();
+      // Display only — the quote-to block. The deposit figures above are already
+      // computed and none of them touch this row.
+      if (quoteCustomerErr) console.warn("[client-portal] quote customer read failed", quoteCustomerErr.message);
       return json({
         quote,
         customer,
@@ -480,15 +768,24 @@ Deno.serve(async (req) => {
 
     // ── CREATE DEPOSIT PAYMENT INTENT (for a quote) ──
     if (action === "create_deposit_payment_intent") {
-      const stripe = await getStripe(customerId);
+      const stripe = await getStripe(portalCompanyId);
       const { quote_id, save_method, payment_method_type } = body as { quote_id?: string; save_method?: boolean; payment_method_type?: string };
       if (!quote_id) return json({ error: "quote_id required" }, 400);
-      const { data: quote } = await supabase
+      const { data: quote, error: quoteErr } = await supabase
         .from("quotes")
-        .select("id, customer_id, amount_total, deposit_mode, deposit_type, deposit_value")
+        .select("id, quote_number, customer_id, amount_total, deposit_mode, deposit_type, deposit_value, deposit_paid_cents")
         .eq("id", quote_id)
         .eq("customer_id", customerId)
         .maybeSingle();
+      // Everything below turns this row into an amount to charge a card. A
+      // failed read that reads as "Quote not found" is at least harmless; a
+      // failed read that reaches the arithmetic is not. Separate them.
+      if (quoteErr) {
+        console.error("[client-portal] quote lookup failed; refusing to create a payment intent", {
+          customerId, quoteId: quote_id, error: quoteErr,
+        });
+        return json({ error: "Could not load this quote; please try again" }, 503);
+      }
       if (!quote) return json({ error: "Quote not found" }, 404);
       if (quote.deposit_mode !== "deposit" || !quote.deposit_value)
         return json({ error: "No deposit required for this quote" }, 400);
@@ -496,20 +793,67 @@ Deno.serve(async (req) => {
         ? Math.round((quote.amount_total || 0) * Number(quote.deposit_value) / 100)
         : Math.round(Number(quote.deposit_value) * 100);
       const idPrefix = quote.id.slice(0, 8).toUpperCase();
-      const { data: depInv } = await supabase
+      // Read every deposit invoice for this customer and let
+      // depositDescriptionMatcher decide, instead of an ILIKE that could only
+      // ever find this function's own `Deposit for Quote <idPrefix>`.
+      const matchesThisQuote = depositDescriptionMatcher(quote.id, quote.quote_number);
+      const { data: depInv, error: depInvErr } = await supabase
         .from("invoices")
-        .select("amount_paid")
+        .select("amount_paid, description")
+        .eq("company_id", portalCompanyId)
         .eq("customer_id", customerId)
-        .ilike("description", `%Deposit for Quote%${idPrefix}%`);
-      const paid = (depInv || []).reduce((s: number, i: any) => s + (i.amount_paid || 0), 0);
+        .ilike("description", "%Deposit for Quote%");
+      // `paid` is subtracted from `required`, and the difference is the amount
+      // this endpoint is about to charge a card. A discarded error sums to zero,
+      // walks past the "Deposit already paid" guard, and bills the homeowner
+      // their deposit a SECOND time. There is no safe amount to charge when the
+      // prior-payments read failed, so charge nothing.
+      if (depInvErr) {
+        console.error("[client-portal] prior-deposit lookup failed; refusing to create a payment intent", {
+          customerId, quoteId: quote.id, error: depInvErr,
+        });
+        return json({ error: "Could not confirm what has already been paid; please try again" }, 503);
+      }
+      const paidFromInvoices = (depInv || [])
+        .filter((i: { description: string | null }) => matchesThisQuote(i.description))
+        .reduce((s: number, i: any) => s + (i.amount_paid || 0), 0);
+      // That filter is the whole point. This function writes
+      // `Deposit for Quote <idPrefix>`; the office writes
+      // `Deposit for Quote #<idPrefix>` and the Stripe-checkout webhook writes
+      // `Deposit for Quote #<quote_number>`, which shares no substring with the
+      // id at all. The old ILIKE could not see the webhook's, so a homeowner
+      // who had already paid their deposit could open the portal and be charged
+      // it a second time by a guard that was looking in the wrong place. This
+      // is the same double-charge as the failed-read case above, arriving via a
+      // read that succeeded and returned the wrong answer.
+      //
+      // quotes.deposit_paid_cents is the ledger the rest of the app treats as
+      // authoritative (QuoteDetail, JobDetail, InvoiceCreate all read it).
+      // Taking the larger of the two can only ever REDUCE what is charged,
+      // which is the safe direction for a number that becomes a card charge.
+      const paidFromQuote = Number(quote.deposit_paid_cents || 0);
+      const paid = Math.max(paidFromInvoices, paidFromQuote);
       const remaining = Math.max(0, required - paid);
       if (remaining <= 0) return json({ error: "Deposit already paid" }, 400);
 
-      const { data: cust } = await supabase
+      const { data: cust, error: custErr } = await supabase
         .from("customers")
         .select("name, email")
         .eq("id", customerId)
         .single();
+      // Last read in the charge path, and it fails OPEN. Unbound, `cust` is
+      // undefined, the `cust?.email` ternary below skips the lookup of the
+      // customer's existing Stripe record, and the `||` falls straight through
+      // to creating a brand-new nameless one — on the tenant's connected
+      // account, with a real deposit charged against it and, with save_method
+      // on, the homeowner's card saved to it. A failed read choosing the
+      // permissive branch is the whole bug class; refuse instead.
+      if (custErr) {
+        console.error("[client-portal] customer read failed; refusing to create a deposit intent", {
+          companyId: portalCompanyId, customerId, quoteId: quote.id, error: custErr,
+        });
+        return json({ error: "Could not start this payment; please try again" }, 503);
+      }
       const list = cust?.email
         ? await stripe.customers.list({ email: cust.email, limit: 1 })
         : { data: [] as any[] };
@@ -567,7 +911,7 @@ Deno.serve(async (req) => {
 
     // ── CONFIRM DEPOSIT PAYMENT — record as a paid invoice ──
     if (action === "confirm_deposit_payment") {
-      const stripe = await getStripe(customerId);
+      const stripe = await getStripe(portalCompanyId);
       const { payment_intent_id } = body as { payment_intent_id?: string };
       if (!payment_intent_id) return json({ error: "payment_intent_id required" }, 400);
       const intent = await stripe.paymentIntents.retrieve(payment_intent_id);
@@ -584,18 +928,43 @@ Deno.serve(async (req) => {
       // function still answered {status:"succeeded"}. Once Connect is onboarded
       // that means a deposit genuinely charged in Stripe and no invoice in the
       // books: money taken, nothing recorded.
-      const { error: depErr } = await supabase.from("invoices").insert({
+      //
+      // stripe_payment_intent_id is set so the DATABASE enforces idempotence:
+      // invoices_stripe_pi_uk is UNIQUE on (company_id, stripe_payment_intent_id)
+      // where the id is not null. This action is re-entrant — the success page
+      // calls it again on every refresh — and it previously had no guard at
+      // all, so a refresh inserted a second paid deposit invoice and overstated
+      // collected revenue. A unique constraint beats a "does one exist?" read
+      // here: the read can lose a race with a concurrent retry, the constraint
+      // cannot.
+      // ONE description for the invoice AND its line item. The two must not be
+      // allowed to drift: depositDescriptionMatcher (top of this file), the
+      // office's collect-deposit and CollectDeposit.tsx all decide "has this
+      // quote's deposit already been paid?" by reading invoice DESCRIPTIONS.
+      const depositDescription = `Deposit for Quote ${idPrefix}`;
+      // `.select("id")` because the line item below needs the invoice id. This
+      // insert returned nothing at all before, which is part of why it was easy
+      // to miss that nothing downstream of it existed.
+      const { data: depositInvoice, error: depErr } = await supabase.from("invoices").insert({
         company_id: portalCompanyId,
         customer_id: customerId,
         status: "paid",
         amount_due: baseAmount,
         amount_paid: baseAmount,
         currency: "usd",
-        description: `Deposit for Quote ${idPrefix}`,
+        description: depositDescription,
         paid_at: new Date().toISOString(),
         issued_at: new Date().toISOString(),
         stripe_customer_id: typeof intent.customer === "string" ? intent.customer : null,
-      });
+        stripe_payment_intent_id: intent.id,
+      }).select("id").maybeSingle();
+      // 23505 means this exact payment intent is already in the books. That is
+      // the happy path for a refresh, not a failure — and crucially it must NOT
+      // fall through to the ledger credit below, or the refresh would credit the
+      // deposit twice.
+      if (depErr && depErr.code === "23505") {
+        return json({ status: "succeeded", recorded: true, already_recorded: true });
+      }
       if (depErr) {
         // The charge already succeeded at Stripe, so never report failure to the
         // customer — but this MUST be loud, because the money and the books have
@@ -605,16 +974,105 @@ Deno.serve(async (req) => {
         });
         return json({ status: "succeeded", recorded: false });
       }
+
+      // ── The line item. THIS invoice is the homeowner's own receipt. ──
+      //
+      // InvoiceDetail.tsx:314 computes the subtotal by summing
+      // line_items.amount — it does NOT read invoices.amount_due — so a deposit
+      // invoice with no line items renders a $0.00 subtotal against its real
+      // total. MEASURED live on the volume tenant: an invoice written with this
+      // action's exact column list reported amount_due 10000 and
+      // line_items_sum 0, beside a webhook-written deposit invoice reading
+      // 10000 / 10000. It is the same omission that was found and fixed twice
+      // in stripe-webhook and missed in this, the sibling writer.
+      //
+      // company_id is EXPLICIT. invoice_line_items.company_id is NOT NULL
+      // DEFAULT auth_company_id(), which is NULL under the service role this
+      // function runs as, so omitting it raises — measured, verbatim —
+      //   22004 company_id is required: no tenant session present and none
+      //         supplied (table invoice_line_items)
+      // from the set_company_id() trigger, which is exactly how the same insert
+      // failed silently in stripe-webhook on every delivery.
+      //
+      // NOT fatal to the response: the charge has already succeeded at Stripe
+      // and the invoice row itself is correct, so the customer must never be
+      // told the payment failed. It is logged loudly instead — the receipt is
+      // wrong and only a human can put a line item back.
+      if (!depositInvoice) {
+        console.error("[client-portal] deposit invoice recorded but no id came back; its line item was NOT written and the receipt will read $0.00", {
+          companyId: portalCompanyId, customerId, intent: intent.id, baseAmount,
+        });
+      } else {
+        const { error: lineErr } = await supabase.from("invoice_line_items").insert({
+          company_id: portalCompanyId,
+          invoice_id: depositInvoice.id,
+          description: depositDescription,
+          quantity: 1,
+          unit_amount: baseAmount,
+          amount: baseAmount,
+        });
+        if (lineErr) {
+          console.error("[client-portal] deposit invoice recorded but its LINE ITEM was not; the homeowner's receipt will show a $0.00 subtotal against the real total", {
+            companyId: portalCompanyId, customerId, invoiceId: depositInvoice.id, intent: intent.id, baseAmount, error: lineErr,
+          });
+        }
+      }
+
+      // Credit the deposit ledger the rest of the app reads. The invoice above
+      // carries no quote_id (the column does not exist) and no job_id, so
+      // without this the deposit is invisible to InvoiceCreate — and the
+      // customer gets invoiced the full job total for work they have already
+      // part-paid. Read-modify-write, and only from a read that succeeded: a
+      // balance derived from a failed read must never reach a write.
+      if (quoteId) {
+        const { data: q, error: qErr } = await supabase
+          .from("quotes")
+          .select("deposit_paid_cents")
+          .eq("id", quoteId)
+          .eq("customer_id", customerId)
+          .maybeSingle();
+        if (qErr || !q) {
+          console.error("[client-portal] deposit recorded but ledger NOT credited; the next invoice will not deduct it", {
+            companyId: portalCompanyId, customerId, quoteId, baseAmount, error: qErr ?? "quote not found",
+          });
+        } else {
+          const { error: ledgerErr } = await supabase
+            .from("quotes")
+            .update({ deposit_paid_cents: Number(q.deposit_paid_cents || 0) + baseAmount })
+            .eq("id", quoteId)
+            .eq("customer_id", customerId);
+          if (ledgerErr) {
+            console.error("[client-portal] deposit recorded but ledger credit failed", {
+              companyId: portalCompanyId, customerId, quoteId, baseAmount, error: ledgerErr,
+            });
+          }
+        }
+      }
       return json({ status: "succeeded", recorded: true });
     }
 
     // ── APPOINTMENTS / VISITS ──
     if (action === "list_appointments") {
       // Visits live under locations; resolve via this customer's locations
-      const { data: locs } = await supabase
+      const { data: locs, error: locsErr } = await supabase
         .from("locations")
         .select("id, name, address, city, state, zip")
-        .eq("customer_id", customerId);
+        .eq("customer_id", customerId)
+        // Service-role read with RLS off, and the ids it returns are fed
+        // straight into the visits `.in()` below — so anything that got in here
+        // would come back out as somebody else's service schedule. properties
+        // carries a composite (company_id, customer_id) FK so this is already
+        // true by construction; the filter makes it true by instruction as well.
+        .eq("company_id", portalCompanyId);
+      // `!locIds.length` is a legitimate "this customer has no properties", and
+      // an unbound failure is indistinguishable from it — the Appointments tab
+      // shows "nothing scheduled" to a customer who has a visit tomorrow.
+      if (locsErr) {
+        console.error("[client-portal] locations read failed", {
+          companyId: portalCompanyId, customerId, error: locsErr,
+        });
+        return json({ error: "Could not load your appointments; please try again" }, 503);
+      }
       const locIds = (locs || []).map((l: any) => l.id);
       if (!locIds.length) return json({ appointments: [] });
       // visits keys its location as `property_id`; the old `location_id` filter
@@ -623,6 +1081,7 @@ Deno.serve(async (req) => {
         .from("visits")
         .select("id, scheduled_date, scheduled_time, status, notes, property_id, visit_type")
         .in("property_id", locIds)
+        .eq("company_id", portalCompanyId)
         .order("scheduled_date", { ascending: false })
         .limit(100);
       if (visitsErr) return json({ error: visitsErr.message }, 500);
@@ -637,12 +1096,19 @@ Deno.serve(async (req) => {
 
     // ── REQUESTS ──
     if (action === "list_requests") {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from("work_orders")
         .select("id, title, status, created_at, work_order_type, description, location:locations(name, address, city, state, zip)")
         .eq("customer_id", customerId)
         .order("created_at", { ascending: false })
         .limit(100);
+      // An empty list tells a customer their service request was never received,
+      // so they submit it again — and the office gets two work orders for one
+      // problem. Report the failure instead.
+      if (error) {
+        console.error("[client-portal] request list failed", { companyId: portalCompanyId, customerId, error });
+        return json({ error: "Could not load your requests; please try again" }, 503);
+      }
       return json({ requests: data || [] });
     }
 
@@ -678,12 +1144,23 @@ Deno.serve(async (req) => {
       // empty wallet and no explanation. Resolve the tenant's client properly;
       // without Connect it raises ConnectNotReadyError and the outer catch turns
       // that into the honest 409.
-      const stripe = await getStripe(customerId);
-      const { data: cust } = await supabase
+      const stripe = await getStripe(portalCompanyId);
+      const { data: cust, error: custErr } = await supabase
         .from("customers")
         .select("email")
         .eq("id", customerId)
         .single();
+      // `{methods: []}` means "you have no saved cards", and WalletView renders
+      // exactly that. A customer who believes their card is gone re-enters it,
+      // which is how one account ends up with the same card attached three
+      // times. It is also the same silent-empty-wallet symptom the comment above
+      // describes, arriving by a different route.
+      if (custErr) {
+        console.error("[client-portal] wallet customer read failed", {
+          companyId: portalCompanyId, customerId, error: custErr,
+        });
+        return json({ error: "Could not load your saved payment methods; please try again" }, 503);
+      }
       if (!cust?.email) return json({ methods: [] });
       const stripeCustomers = await stripe.customers.list({ email: cust.email, limit: 1 });
       if (!stripeCustomers.data.length) return json({ methods: [] });
@@ -710,12 +1187,21 @@ Deno.serve(async (req) => {
 
     // ── WALLET — create SetupIntent so the client can add a payment method ──
     if (action === "create_setup_intent") {
-      const stripe = await getStripe(customerId);
-      const { data: cust } = await supabase
+      const stripe = await getStripe(portalCompanyId);
+      const { data: cust, error: custErr } = await supabase
         .from("customers")
         .select("name, email")
         .eq("id", customerId)
         .single();
+      // Fails closed into a 400 that blames the customer for a missing email
+      // they may well have on file. Say what actually happened, and make it
+      // retryable rather than a dead end.
+      if (custErr) {
+        console.error("[client-portal] setup-intent customer read failed", {
+          companyId: portalCompanyId, customerId, error: custErr,
+        });
+        return json({ error: "Could not start this; please try again" }, 503);
+      }
       if (!cust?.email) return json({ error: "Customer email required to save a payment method" }, 400);
       const list = await stripe.customers.list({ email: cust.email, limit: 1 });
       const stripeCustomerId = list.data[0]?.id
@@ -731,15 +1217,27 @@ Deno.serve(async (req) => {
 
     // ── WALLET — detach a saved payment method ──
     if (action === "delete_payment_method") {
-      const stripe = await getStripe(customerId);
+      const stripe = await getStripe(portalCompanyId);
       const { payment_method_id } = body as { payment_method_id?: string };
       if (!payment_method_id) return json({ error: "payment_method_id required" }, 400);
       // Verify the PM belongs to this customer's Stripe customer
-      const { data: cust } = await supabase
+      const { data: cust, error: custErr } = await supabase
         .from("customers")
         .select("email")
         .eq("id", customerId)
         .single();
+      // This read IS the ownership check: the Stripe customer resolved from this
+      // email is what `pm.customer` is compared against before the detach. It
+      // fails CLOSED — a missing email 403s well before anything is detached,
+      // which is the correct direction for a gate — but a 403 tells a customer
+      // they are not allowed to remove their own card, and they call the office
+      // about it. 503 says the true thing and invites a retry.
+      if (custErr) {
+        console.error("[client-portal] ownership-check customer read failed; refusing to detach", {
+          companyId: portalCompanyId, customerId, error: custErr,
+        });
+        return json({ error: "Could not remove that payment method; please try again" }, 503);
+      }
       if (!cust?.email) return json({ error: "Not allowed" }, 403);
       const list = await stripe.customers.list({ email: cust.email, limit: 1 });
       const stripeCustomerId = list.data[0]?.id;
@@ -756,11 +1254,21 @@ Deno.serve(async (req) => {
         friend_name?: string; friend_phone?: string; friend_email?: string; notes?: string;
       };
       if (!friend_name) return json({ error: "friend_name required" }, 400);
-      const { data: refCust } = await supabase
+      const { data: refCust, error: refCustErr } = await supabase
         .from("customers")
         .select("name, business_name")
         .eq("id", customerId)
         .single();
+      // Genuinely benign, and the only site in this file where continuing is
+      // clearly right. This row supplies nothing but the attribution text inside
+      // the new lead's notes, and `|| "client portal"` is a real fallback rather
+      // than a failure wearing a default's clothes. The referral is still
+      // created, still on the tenant resolved from the token, still a lead —
+      // it just loses the referrer's name, which a human can recover from the
+      // portal token if they need to.
+      if (refCustErr) {
+        console.warn("[client-portal] referrer lookup failed; recording the lead unattributed", refCustErr.message);
+      }
       const refName = refCust?.business_name || refCust?.name || "client portal";
       const { error } = await supabase.from("customers").insert({
         // Explicit company_id — same reason as the two inserts above: under the
