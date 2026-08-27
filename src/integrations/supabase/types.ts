@@ -4367,6 +4367,69 @@ export type Database = {
           },
         ]
       }
+      quote_deposit_holds: {
+        Row: {
+          amount_cents: number
+          company_id: string
+          created_at: string
+          customer_id: string | null
+          expires_at: string
+          id: string
+          quote_id: string
+          resolution_note: string | null
+          resolved_at: string | null
+          source: string
+          status: string
+          stripe_object_id: string
+          stripe_object_kind: string
+        }
+        Insert: {
+          amount_cents: number
+          company_id: string
+          created_at?: string
+          customer_id?: string | null
+          expires_at: string
+          id?: string
+          quote_id: string
+          resolution_note?: string | null
+          resolved_at?: string | null
+          source: string
+          status?: string
+          stripe_object_id: string
+          stripe_object_kind: string
+        }
+        Update: {
+          amount_cents?: number
+          company_id?: string
+          created_at?: string
+          customer_id?: string | null
+          expires_at?: string
+          id?: string
+          quote_id?: string
+          resolution_note?: string | null
+          resolved_at?: string | null
+          source?: string
+          status?: string
+          stripe_object_id?: string
+          stripe_object_kind?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "quote_deposit_holds_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "quote_deposit_holds_quote_id_fkey"
+            columns: ["quote_id"]
+            isOneToOne: false
+            referencedRelation: "quotes"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       quote_line_items: {
         Row: {
           amount: number | null
@@ -7734,11 +7797,40 @@ export type Database = {
         Returns: number
       }
       norm_phone: { Args: { _p: string }; Returns: string }
+      place_quote_deposit_hold: {
+        Args: {
+          p_amount_cents: number
+          p_company_id: string
+          p_customer_id: string
+          p_hold_days?: number
+          p_quote_id: string
+          p_source: string
+          p_stripe_object_id: string
+          p_stripe_object_kind: string
+        }
+        Returns: string
+      }
       plan_pool_limit: { Args: { p_plan: string }; Returns: number }
       plan_property_limit: { Args: { _plan: string }; Returns: number }
       provision_tenant_defaults: {
         Args: { _company_id: string }
         Returns: undefined
+      }
+      quote_deposit_hold_cents: {
+        Args: { p_company_id?: string; p_quote_id: string }
+        Returns: number
+      }
+      quote_deposit_holds_in_flight: {
+        Args: { p_company_id?: string; p_quote_id: string }
+        Returns: {
+          amount_cents: number
+          created_at: string
+          expires_at: string
+          id: string
+          source: string
+          stripe_object_id: string
+          stripe_object_kind: string
+        }[]
       }
       read_email_batch: {
         Args: { batch_size: number; queue_name: string; vt: number }
@@ -7790,6 +7882,15 @@ export type Database = {
           _ids: string[]
         }
         Returns: undefined
+      }
+      resolve_quote_deposit_hold: {
+        Args: {
+          p_company_id: string
+          p_note?: string
+          p_resolution: string
+          p_stripe_object_id: string
+        }
+        Returns: number
       }
       resolve_short_link: { Args: { p_token: string }; Returns: string }
       route_board_week: {

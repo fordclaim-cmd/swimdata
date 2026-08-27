@@ -45,6 +45,179 @@ function parseBatchAllocations(metadata: Record<string, string>): Array<{ invoic
 }
 
 /**
+ * ── THE IN-FLIGHT DEPOSIT HOLD ──
+ *
+ * A deposit is "paid" to every guard in this project only once it has SETTLED:
+ * quotes.deposit_paid_cents is credited and a paid deposit invoice exists. ACH
+ * puts DAYS between the customer's bank being debited and either of those
+ * happening, and until this existed the only trace of that window was a line of
+ * free text appended to quotes.notes — which no guard reads. So collect-deposit
+ * minted a second checkout, client-portal raised a second charge, and the
+ * office screen recorded a third payment, all for one deposit.
+ *
+ * public.quote_deposit_holds is that missing record, and these three functions
+ * are the only things in this file that touch it. Every one of them is fenced
+ * on the QUOTE'S OWN company_id, read back off the row — never a company id out
+ * of metadata we wrote at checkout time, which is the failure that silently
+ * un-credited deposits elsewhere in this handler.
+ *
+ * A hold is placed when the money actually MOVES (checkout.session.completed
+ * with payment_status "unpaid", or payment_intent.processing) and NOT when a
+ * checkout page is opened — opening a checkout debits nobody, and holding on it
+ * would refuse a legitimate second attempt for no reason.
+ */
+const DEPOSIT_HOLD_DAYS = 14;
+
+async function depositHoldTenant(
+  quoteId: string,
+  eventCompanyId: string | null,
+  purpose: string,
+  context: Record<string, unknown>,
+): Promise<{ companyId: string; customerId: string | null } | null> {
+  const query = supabase
+    .from("quotes")
+    .select("id, company_id, customer_id")
+    .eq("id", quoteId);
+  if (eventCompanyId) query.eq("company_id", eventCompanyId);
+  const { data, error } = await query.maybeSingle();
+  if (error) {
+    console.error(
+      `Deposit hold (${purpose}): quote ${quoteId} lookup failed; the hold was NOT ${purpose}`,
+      { ...context, error },
+    );
+    return null;
+  }
+  if (!data) {
+    console.error(
+      `Deposit hold (${purpose}): quote ${quoteId} not found${eventCompanyId ? ` in company ${eventCompanyId}` : ""}; the hold was NOT ${purpose}`,
+      context,
+    );
+    return null;
+  }
+  return {
+    companyId: data.company_id as string,
+    customerId: (data.customer_id as string | null) ?? null,
+  };
+}
+
+/**
+ * Record that `amountCents` of this quote's deposit has been debited and has
+ * not landed. Idempotent by (company_id, stripe_object_id), so a redelivered
+ * event re-places the same hold rather than a second one — and the SQL side
+ * refuses to re-open a hold that has already settled.
+ */
+async function placeDepositHold(opts: {
+  quoteId: string;
+  eventCompanyId: string | null;
+  amountCents: number;
+  stripeObjectId: string | null;
+  stripeObjectKind: "checkout_session" | "payment_intent";
+  source: "collect_deposit" | "client_portal" | "stripe_webhook";
+  context: Record<string, unknown>;
+}): Promise<void> {
+  const { quoteId, eventCompanyId, amountCents, stripeObjectId, stripeObjectKind, source, context } = opts;
+  // Without a Stripe object id there is nothing for the later succeeded/failed
+  // event to resolve, and an unresolvable hold is a phantom that would only
+  // ever lapse on its expiry. Refuse to create one and say so.
+  if (!stripeObjectId) {
+    console.error(
+      `Deposit hold: no ${stripeObjectKind} id on this event; ${amountCents} cents are in flight for quote ${quoteId} and NOT held — the deposit can be collected again before it settles`,
+      context,
+    );
+    return;
+  }
+  if (!Number.isInteger(amountCents) || amountCents <= 0) {
+    console.error(
+      `Deposit hold: refusing to hold a non-positive amount (${amountCents}) for quote ${quoteId}`,
+      context,
+    );
+    return;
+  }
+  const tenant = await depositHoldTenant(quoteId, eventCompanyId, "placed", context);
+  if (!tenant) return;
+  const { data, error } = await supabase.rpc("place_quote_deposit_hold", {
+    p_company_id: tenant.companyId,
+    p_quote_id: quoteId,
+    p_customer_id: tenant.customerId,
+    p_amount_cents: amountCents,
+    p_stripe_object_id: stripeObjectId,
+    p_stripe_object_kind: stripeObjectKind,
+    p_source: source,
+    p_hold_days: DEPOSIT_HOLD_DAYS,
+  });
+  if (error) {
+    // LOUD. The money is moving and no route knows about it; whichever guard
+    // is consulted next will offer the same deposit again.
+    console.error(
+      `DEPOSIT IN FLIGHT AND NOT HELD — ${amountCents} cents are clearing for quote ${quoteId} (${stripeObjectId}) and no route will see them`,
+      { ...context, error },
+    );
+    return;
+  }
+  if (!data) {
+    // The conflicting row is no longer pending. That is the CORRECT answer for
+    // a late or redelivered in-flight event arriving after settlement, not a
+    // failure — re-opening a settled hold would block the next legitimate
+    // partial deposit for a fortnight.
+    console.log(
+      `Deposit hold for ${stripeObjectId} not re-opened: it has already been resolved (quote ${quoteId})`,
+    );
+    return;
+  }
+  console.log(
+    `Deposit hold placed: ${amountCents} cents in flight on quote ${quoteId} via ${stripeObjectId} (${stripeObjectKind}), expires in ${DEPOSIT_HOLD_DAYS} days`,
+  );
+}
+
+/**
+ * Take the hold back off. `settled` when the money landed and the ledger has
+ * been credited — leaving it pending would double-count the same deposit and
+ * block a legitimate SECOND partial one. `released` when the bank returned it —
+ * nothing was ever credited, so nothing is reversed and the customer is left
+ * exactly where they were before they paid.
+ *
+ * Returning 0 rows is normal (a redelivery, or a card payment that never had a
+ * hold) and is logged as such rather than as an error.
+ */
+async function resolveDepositHold(opts: {
+  quoteId: string;
+  eventCompanyId: string | null;
+  stripeObjectId: string | null;
+  resolution: "settled" | "released";
+  note: string;
+  context: Record<string, unknown>;
+}): Promise<void> {
+  const { quoteId, eventCompanyId, stripeObjectId, resolution, note, context } = opts;
+  if (!stripeObjectId) return;
+  const tenant = await depositHoldTenant(quoteId, eventCompanyId, "resolved", context);
+  if (!tenant) return;
+  const { data, error } = await supabase.rpc("resolve_quote_deposit_hold", {
+    p_company_id: tenant.companyId,
+    p_stripe_object_id: stripeObjectId,
+    p_resolution: resolution,
+    p_note: note,
+  });
+  if (error) {
+    // A hold that fails to settle over-blocks: the office is refused a deposit
+    // it could legitimately take, until the hold expires. That is the safe
+    // direction, but it is still wrong and a human has to know.
+    console.error(
+      `Deposit hold for ${stripeObjectId} could NOT be marked ${resolution}; it will keep blocking deposits on quote ${quoteId} until it expires`,
+      { ...context, error },
+    );
+    return;
+  }
+  const rows = Number(data) || 0;
+  if (rows === 0) {
+    console.log(
+      `Deposit hold for ${stripeObjectId}: nothing pending to mark ${resolution} (already resolved, or never held)`,
+    );
+  } else {
+    console.log(`Deposit hold for ${stripeObjectId} marked ${resolution} on quote ${quoteId}`);
+  }
+}
+
+/**
  * The next value for a `notes` column, or null when the line is already there.
  *
  * Idempotent by substring, because this event is redelivered and
@@ -197,6 +370,33 @@ async function recordUnsettledCheckout(opts: {
   );
 
   if (metadata.type === "quote_deposit" && metadata.quote_id) {
+    // THE RECORD, not the note. quotes.notes is a customer-visible trail and it
+    // stays, but it is prose: no guard parses it, so on its own it left an
+    // authorised-and-clearing ACH deposit completely invisible to
+    // collect-deposit, to client-portal and to the office screen.
+    if (outcome === "in_flight") {
+      await placeDepositHold({
+        quoteId: metadata.quote_id,
+        eventCompanyId,
+        amountCents: amountPaidCents,
+        stripeObjectId: session.id,
+        stripeObjectKind: "checkout_session",
+        source: "collect_deposit",
+        context,
+      });
+    } else {
+      // The bank returned it. Nothing was ever credited, so nothing is
+      // reversed — the hold simply stops blocking, and the customer is left
+      // no worse off than if they had never paid.
+      await resolveDepositHold({
+        quoteId: metadata.quote_id,
+        eventCompanyId,
+        stripeObjectId: session.id,
+        resolution: "released",
+        note: `${eventType}: returned by the bank`,
+        context,
+      });
+    }
     await appendNoteToQuote(metadata.quote_id, eventCompanyId, line, context);
     return;
   }
@@ -573,10 +773,21 @@ serve(async (req) => {
           const depositDescription = quote?.quote_number
             ? `Deposit for Quote #${quote.quote_number} (${depositIdPrefix})`
             : `Deposit for Quote ${depositIdPrefix}`;
-          const { data: alreadyRecorded, error: alreadyRecordedError } = paymentIntentId
+          // SCOPED BY TENANT. This was the one read in this service-role handler
+          // that was not — every sibling query carries company_id and this one
+          // filtered on stripe_invoice_id alone. Stripe ids are globally unique
+          // so it could not in fact return another tenant's row today, but the
+          // failure mode if it ever did is the worst shape available here:
+          // `alreadyRecorded` comes back truthy, the insert AND the ledger
+          // credit are both skipped, and a real deposit is silently dropped on
+          // the strength of a row belonging to somebody else. An unscoped read
+          // in a handler where RLS is off is a defect whether or not today's
+          // key space happens to save it.
+          const { data: alreadyRecorded, error: alreadyRecordedError } = paymentIntentId && depositCompanyId
             ? await supabase
                 .from("invoices")
                 .select("id")
+                .eq("company_id", depositCompanyId)
                 .eq("stripe_invoice_id", paymentIntentId)
                 .maybeSingle()
             : { data: null, error: null };
@@ -720,6 +931,29 @@ serve(async (req) => {
               }
             }
           }
+
+          // The money landed, so the hold stops counting. LAST, deliberately —
+          // after the deposit invoice and after the ledger credit.
+          //
+          // Every guard computes remaining = required - paid - held. Releasing
+          // the hold BEFORE crediting the ledger would open a window in which
+          // neither term covers this deposit and a second one could be taken;
+          // releasing it AFTER means a crash in between leaves the deposit
+          // counted twice, which merely REFUSES a further collection until the
+          // hold expires. Over-blocking is recoverable, double-collecting is
+          // not, so the ordering is chosen to fail that way.
+          //
+          // Runs on every settle, including the `alreadyRecorded` path: a
+          // redelivery means somebody already banked this money, and the hold
+          // must come off then too.
+          await resolveDepositHold({
+            quoteId: metadata.quote_id,
+            eventCompanyId,
+            stripeObjectId: session.id,
+            resolution: "settled",
+            note: `${event.type}: settled and recorded`,
+            context: { sessionId: session.id, paymentIntentId },
+          });
         }
 
         if (metadata.type === "invoice_payment" && metadata.invoice_id) {
@@ -1040,12 +1274,26 @@ serve(async (req) => {
 
         if (md.type === "quote_deposit" && md.quote_id) {
           if (!settled) {
-            // Nothing to credit until the bank clears it, and inventing a
+            // Nothing is CREDITED until the bank clears it — inventing a paid
             // deposit invoice now would let collect-deposit refuse a deposit
-            // that may still fail. The portal already shows the customer
-            // "processing" from confirm_deposit_payment's own response.
+            // that may still fail — but the debit is real and it is recorded.
+            //
+            // This branch used to be a console.log and nothing else. That is
+            // the portal half of the double-collection: the customer's bank had
+            // been debited, quotes.deposit_paid_cents was still 0, no deposit
+            // invoice existed, and every guard therefore offered the whole
+            // deposit again for the days it took to clear.
+            await placeDepositHold({
+              quoteId: md.quote_id,
+              eventCompanyId,
+              amountCents: baseCents,
+              stripeObjectId: intent.id,
+              stripeObjectKind: "payment_intent",
+              source: "client_portal",
+              context: { paymentIntent: intent.id, isAch },
+            });
             console.log(
-              `Deposit for quote ${md.quote_id} is in flight (${intent.id}, ${baseCents} cents${isAch ? ", ACH" : ""}) — nothing credited until it settles`,
+              `Deposit for quote ${md.quote_id} is in flight (${intent.id}, ${baseCents} cents${isAch ? ", ACH" : ""}) — held, nothing credited until it settles`,
             );
             break;
           }
@@ -1180,6 +1428,19 @@ serve(async (req) => {
               customerEmailFallback: null,
             });
           }
+
+          // The money landed. Same ordering argument as the checkout path: the
+          // hold comes off AFTER the invoice and the ledger credit, and it comes
+          // off on the 23505 (already recorded) path too — whoever inserted that
+          // row credited the ledger, so the hold has done its job either way.
+          await resolveDepositHold({
+            quoteId: quote.id,
+            eventCompanyId,
+            stripeObjectId: intent.id,
+            resolution: "settled",
+            note: "payment_intent.succeeded: settled and recorded",
+            context: { paymentIntent: intent.id },
+          });
         } else if (md.invoice_id) {
           const invoiceQuery = supabase
             .from("invoices")
@@ -1436,6 +1697,27 @@ serve(async (req) => {
       case "payment_intent.payment_failed": {
         const paymentIntent = event.data.object as Stripe.PaymentIntent;
         const failureMessage = paymentIntent.last_payment_error?.message || "Payment failed";
+        const failedMd = (paymentIntent.metadata || {}) as Record<string, string>;
+
+        // An ACH debit that the bank returns arrives here, days after
+        // payment_intent.processing put a hold on the quote. Nothing was ever
+        // credited for it, so nothing is reversed — the hold is simply taken
+        // off and the customer is left exactly where they were before they
+        // paid, with the full deposit outstanding and collectable again.
+        //
+        // Without this the hold would still lapse on its own expiry, but it
+        // would block a legitimate re-attempt for a fortnight after a failure
+        // Stripe told us about immediately.
+        if (failedMd.type === "quote_deposit" && failedMd.quote_id) {
+          await resolveDepositHold({
+            quoteId: failedMd.quote_id,
+            eventCompanyId,
+            stripeObjectId: paymentIntent.id,
+            resolution: "released",
+            note: `payment_intent.payment_failed: ${failureMessage}`,
+            context: { paymentIntent: paymentIntent.id },
+          });
+        }
 
         // Find the invoice linked to this payment intent
         const { data: invoices, error: invoicesError } = await supabase

@@ -35,6 +35,8 @@ const state = vi.hoisted(() => {
     lineItemInserts: [] as Row[],
     quoteUpdates: [] as Row[],
     edgeInvocations: [] as Array<{ name: string; body: Record<string, unknown> }>,
+    /** quote_deposit_holds rows still pending for this quote. */
+    holds: [] as Row[],
   };
 });
 
@@ -101,11 +103,31 @@ vi.mock("@/integrations/supabase/client", () => {
       auth: { getUser: () => Promise.resolve({ data: { user: { id: "user-1" } }, error: null }) },
       functions: {
         invoke: (name: string, opts: { body: Record<string, unknown> }) => {
-          state.edgeInvocations.push({ name, body: opts?.body ?? {} });
+          const body = opts?.body ?? {};
+          state.edgeInvocations.push({ name, body });
+          // The manual path now goes through collect-deposit as well, so the
+          // fake has to answer in that action's shape. The row-writing that
+          // used to happen in the browser happens behind this call now.
+          if (body.action === "record_manual_deposit") {
+            return Promise.resolve({
+              data: {
+                recorded: true,
+                invoice_id: "inv-1",
+                invoice_number: 1001,
+                amount_cents: body.amount_cents,
+              },
+              error: null,
+            });
+          }
           return Promise.resolve({ data: { url: "https://stripe.test/checkout" }, error: null });
         },
       },
-      rpc: () => Promise.resolve({ data: null, error: null }),
+      rpc: (fn: string) =>
+        Promise.resolve(
+          fn === "quote_deposit_holds_in_flight"
+            ? { data: state.holds, error: null }
+            : { data: null, error: null },
+        ),
     },
   };
 });
@@ -176,6 +198,7 @@ describe("CollectDeposit — the deposit ledger gates the office route", () => {
     state.lineItemInserts = [];
     state.quoteUpdates = [];
     state.edgeInvocations = [];
+    state.holds = [];
     toasts.calls = [];
   });
 
@@ -209,14 +232,20 @@ describe("CollectDeposit — the deposit ledger gates the office route", () => {
 
     const attempted = await attemptRecordedCardPayment(user);
     expect(attempted).toBe(true);
-    await waitFor(() => expect(state.invoiceInserts.length).toBeGreaterThan(0));
+    await waitFor(() => expect(state.edgeInvocations.length).toBeGreaterThan(0));
 
     // 6000, not the full 10000 the pre-fix screen would have taken again.
-    expect(state.invoiceInserts[0].amount_due).toBe(6000);
-    expect(state.invoiceInserts[0].amount_paid).toBe(6000);
-    await waitFor(() => expect(state.quoteUpdates).toHaveLength(1));
-    // The ledger lands on the full deposit — 4000 already there plus 6000 now.
-    expect(state.quoteUpdates[0].deposit_paid_cents).toBe(10000);
+    expect(state.edgeInvocations[0].name).toBe("collect-deposit");
+    expect(state.edgeInvocations[0].body.action).toBe("record_manual_deposit");
+    expect(state.edgeInvocations[0].body.amount_cents).toBe(6000);
+
+    // THE POINT OF THE MOVE: the browser writes none of it. The paid invoice,
+    // its line item and the deposit credit are all the edge function's now, so
+    // a client with a stale cache — or one that has been tampered with — has
+    // nothing to write to. It can only ask, and be told 409.
+    expect(state.invoiceInserts).toEqual([]);
+    expect(state.lineItemInserts).toEqual([]);
+    expect(state.quoteUpdates).toEqual([]);
   });
 
   it("caps a typed amount on what remains, not on the quote total", async () => {
@@ -237,6 +266,75 @@ describe("CollectDeposit — the deposit ledger gates the office route", () => {
     await waitFor(() =>
       expect(toasts.calls.some((t) => /exceeds what is outstanding/i.test(String(t.title)))).toBe(true),
     );
+    expect(state.invoiceInserts).toEqual([]);
+    expect(state.quoteUpdates).toEqual([]);
+    // The convenience check stopped it before the round trip — but the server
+    // caps on the remainder as well, and that cap is the one that counts.
+    expect(state.edgeInvocations).toEqual([]);
+  });
+
+  it("refuses while a bank payment for the deposit is still clearing", async () => {
+    // NOTHING has settled: deposit_paid_cents is 0 and there is no deposit
+    // invoice. What exists is a quote_deposit_holds row — the customer's bank
+    // has been debited for the full $100 and ACH will not settle it for days.
+    //
+    // Before that record existed, both figures this screen reads were 0, it
+    // showed the FULL deposit outstanding, and Save Payment took it again. The
+    // only trace of the in-flight money was a line of prose on quotes.notes.
+    state.quote = { ...QUOTE, deposit_paid_cents: 0 };
+    state.holds = [
+      {
+        id: "hold-1",
+        amount_cents: 10000,
+        stripe_object_id: "pi_test_inflight",
+        stripe_object_kind: "payment_intent",
+        source: "client_portal",
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 14 * 86400000).toISOString(),
+      },
+    ];
+    const user = userEvent.setup();
+    renderScreen();
+    await screen.findByRole("combobox");
+
+    // Said in its own words. "Already paid" would be a false statement about
+    // money the bank can still return.
+    expect(await screen.findByText(/is still clearing/i)).toBeTruthy();
+    expect(screen.queryByText(/already been paid in full/i)).toBeNull();
+
+    const attempted = await attemptRecordedCardPayment(user);
+    expect(attempted).toBe(false);
+    expect(state.invoiceInserts).toEqual([]);
+    expect(state.quoteUpdates).toEqual([]);
+    expect(state.edgeInvocations).toEqual([]);
+    // The Stripe route is closed too — not just the record-only one.
+    expect(screen.queryByRole("button", { name: /charge/i })).toBeNull();
+  });
+
+  it("offers only what a partial in-flight payment leaves", async () => {
+    // $40 settled, $30 debited and clearing, against a $100 deposit. The
+    // remainder is $30 — the in-flight money is subtracted but is NOT added to
+    // "already paid", because it has not been paid.
+    state.quote = { ...QUOTE, deposit_paid_cents: 4000 };
+    state.holds = [
+      {
+        id: "hold-2",
+        amount_cents: 3000,
+        stripe_object_id: "cs_test_inflight",
+        stripe_object_kind: "checkout_session",
+        source: "collect_deposit",
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 14 * 86400000).toISOString(),
+      },
+    ];
+    const user = userEvent.setup();
+    renderScreen();
+    await screen.findByRole("combobox");
+
+    const attempted = await attemptRecordedCardPayment(user);
+    expect(attempted).toBe(true);
+    await waitFor(() => expect(state.edgeInvocations.length).toBeGreaterThan(0));
+    expect(state.edgeInvocations[0].body.amount_cents).toBe(3000);
     expect(state.invoiceInserts).toEqual([]);
     expect(state.quoteUpdates).toEqual([]);
   });

@@ -71,6 +71,44 @@ function depositDescriptionMatcher(quoteId: string, quoteNumber: unknown): (d: s
 }
 
 /**
+ * How many cents of this quote's deposit are DEBITED BUT NOT SETTLED.
+ *
+ * The two records every guard in this file already reads —
+ * quotes.deposit_paid_cents and the sum of amount_paid over the matching
+ * deposit invoices — only come into existence once the money has LANDED. ACH
+ * puts days between the customer's bank being debited and that happening, and
+ * during that window both records read zero. So a homeowner who had just paid
+ * their deposit by bank transfer could refresh the portal and be charged it
+ * again, and the office could take it a third time from the other side.
+ *
+ * public.quote_deposit_holds is the missing third term, and
+ * quote_deposit_hold_cents() is the ONLY implementation of "which holds still
+ * count" (status pending, not yet expired) in the project. collect-deposit and
+ * the office screen call the same function. That is on purpose: this codebase
+ * already carries depositDescriptionMatcher in three hand-copied versions with
+ * nothing asserting they agree, and the in-flight rule is not going to become
+ * the fourth.
+ *
+ * Returns null when the read FAILED. A failed read must never be flattened to
+ * 0 here: 0 means "nothing is clearing", which is exactly the answer that lets
+ * the deposit be charged a second time.
+ */
+async function depositHoldCents(quoteId: string, companyId: string): Promise<number | null> {
+  // p_company_id is passed explicitly because this function runs under the
+  // SERVICE ROLE, which bypasses RLS entirely — the fence has to be written on
+  // the call, not assumed from the session.
+  const { data, error } = await supabase.rpc("quote_deposit_hold_cents", {
+    p_quote_id: quoteId,
+    p_company_id: companyId,
+  });
+  if (error) {
+    console.error("[client-portal] in-flight deposit read failed", { companyId, quoteId, error });
+    return null;
+  }
+  return Number(data) || 0;
+}
+
+/**
  * Stripe client for the company that owns this customer.
  *
  * The portal authenticates a HOMEOWNER by link token, not a staff JWT, so the
@@ -741,6 +779,13 @@ Deno.serve(async (req) => {
       // QuoteDetail, JobDetail and InvoiceCreate treat as authoritative. Either
       // one can be missing on its own, so show the LARGER -- the smaller tells a
       // homeowner who has already paid that they still owe a deposit.
+      // What is DEBITED BUT NOT SETTLED. Without this the portal shows a
+      // homeowner whose ACH deposit is clearing the full deposit still
+      // outstanding, with a Pay button under it.
+      const depositHeldCents = await depositHoldCents(quote.id, portalCompanyId);
+      if (depositHeldCents === null) {
+        return json({ error: "Could not load this quote's deposit status; please try again" }, 503);
+      }
       const depositPaidCents = Math.max(
         (depInv || [])
           .filter((i: { description: string | null }) => matchesThisQuote(i.description))
@@ -761,14 +806,29 @@ Deno.serve(async (req) => {
         deposit: {
           required_cents: depositRequiredCents,
           paid_cents: depositPaidCents,
-          remaining_cents: Math.max(0, depositRequiredCents - depositPaidCents),
+          // Reported separately from paid_cents on purpose. It is NOT paid —
+          // the bank can still return it — so it must not be added to a figure
+          // the rest of the app treats as money received. It only reduces what
+          // is offered for collection.
+          in_flight_cents: depositHeldCents,
+          remaining_cents: Math.max(0, depositRequiredCents - depositPaidCents - depositHeldCents),
         },
       });
     }
 
     // ── CREATE DEPOSIT PAYMENT INTENT (for a quote) ──
     if (action === "create_deposit_payment_intent") {
-      const stripe = await getStripe(portalCompanyId);
+      // getStripe() used to be the FIRST line of this action, before any guard
+      // ran. It resolves the tenant's Connect account and throws
+      // ConnectNotReadyError when charges are disabled — so on a tenant that has
+      // not finished onboarding, EVERY call died with "This company is not set
+      // up to accept online payments yet" and the deposit guards below were
+      // unreachable. MEASURED on the volume tenant: an in-flight deposit could
+      // not be shown to refuse here, because the refusal never got that far.
+      //
+      // Reaching for a payment processor before deciding whether this payment is
+      // allowed at all is the wrong order regardless of what it hides. The
+      // arithmetic first; Stripe only once there is something to charge.
       const { quote_id, save_method, payment_method_type } = body as { quote_id?: string; save_method?: boolean; payment_method_type?: string };
       if (!quote_id) return json({ error: "quote_id required" }, 400);
       const { data: quote, error: quoteErr } = await supabase
@@ -833,8 +893,44 @@ Deno.serve(async (req) => {
       // which is the safe direction for a number that becomes a card charge.
       const paidFromQuote = Number(quote.deposit_paid_cents || 0);
       const paid = Math.max(paidFromInvoices, paidFromQuote);
-      const remaining = Math.max(0, required - paid);
-      if (remaining <= 0) return json({ error: "Deposit already paid" }, 400);
+
+      // ── The third term: money already DEBITED and still clearing ──
+      //
+      // `paid` above can only ever see SETTLED money. An ACH deposit the same
+      // homeowner authorised ten minutes ago — through this endpoint, or
+      // through a checkout the office sent them — has left their bank and
+      // appears in neither of the two records `paid` is built from. Charging
+      // `required - paid` at that moment charges the deposit a second time.
+      //
+      // A failed read is NOT treated as "nothing is clearing". There is no safe
+      // amount to charge when we could not find out, so charge nothing — the
+      // same refusal this endpoint already makes for the prior-invoice read.
+      const held = await depositHoldCents(quote.id, portalCompanyId);
+      if (held === null) {
+        return json({ error: "Could not confirm what has already been paid; please try again" }, 503);
+      }
+      const remaining = Math.max(0, required - paid - held);
+      if (remaining <= 0) {
+        if (held > 0) {
+          // A distinct message and a distinct code, because this is not the
+          // same fact as "already paid" and the homeowner must not be told
+          // their money has landed when it has not. It is also RECOVERABLE:
+          // if the bank returns the debit the hold is released and this quote
+          // becomes payable again.
+          return json({
+            error: "A bank payment for this deposit is still clearing. Nothing more is owed until it lands — if it is returned, you will be able to pay again.",
+            code: "deposit_payment_in_flight",
+            required_cents: required,
+            paid_cents: paid,
+            in_flight_cents: held,
+          }, 409);
+        }
+        return json({ error: "Deposit already paid" }, 400);
+      }
+
+      // NOW Stripe is needed — there is a real amount to charge, and every
+      // guard above has already had its say.
+      const stripe = await getStripe(portalCompanyId);
 
       const { data: cust, error: custErr } = await supabase
         .from("customers")
@@ -916,7 +1012,42 @@ Deno.serve(async (req) => {
       if (!payment_intent_id) return json({ error: "payment_intent_id required" }, 400);
       const intent = await stripe.paymentIntents.retrieve(payment_intent_id);
       if (intent.metadata?.customer_id !== customerId) return json({ error: "Mismatch" }, 403);
-      if (intent.status !== "succeeded") return json({ status: intent.status });
+      if (intent.status !== "succeeded") {
+        // "processing" is an ACH debit that has LEFT the customer's bank and
+        // will not settle for days. This branch used to be `return
+        // json({status})` and nothing else — the money was moving and no record
+        // of it existed anywhere a guard could read.
+        //
+        // stripe-webhook places the same hold from payment_intent.processing,
+        // keyed on the same intent id, and the (company_id, stripe_object_id)
+        // unique constraint makes the two idempotent with respect to each
+        // other. Both exist because either one can be late: the webhook can be
+        // retried for minutes, and this call happens the instant the customer
+        // confirms — whichever arrives first closes the window.
+        if (intent.status === "processing" && intent.metadata?.quote_id) {
+          const baseCents = Number(intent.metadata?.base_amount_cents) || intent.amount || 0;
+          const { error: holdErr } = await supabase.rpc("place_quote_deposit_hold", {
+            p_company_id: portalCompanyId,
+            p_quote_id: intent.metadata.quote_id,
+            p_customer_id: customerId,
+            p_amount_cents: baseCents,
+            p_stripe_object_id: intent.id,
+            p_stripe_object_kind: "payment_intent",
+            p_source: "client_portal",
+            p_hold_days: 14,
+          });
+          if (holdErr) {
+            // LOUD, and not fatal to the response: the debit has happened
+            // whatever we do here, and telling the customer their payment
+            // failed would be false. But no route can now see this money.
+            console.error("[client-portal] DEPOSIT IN FLIGHT AND NOT HELD — the deposit can be collected again before it settles", {
+              companyId: portalCompanyId, customerId, quoteId: intent.metadata.quote_id,
+              intent: intent.id, baseCents, error: holdErr,
+            });
+          }
+        }
+        return json({ status: intent.status });
+      }
       const quoteId = intent.metadata?.quote_id;
       const idPrefix = (quoteId || "").slice(0, 8).toUpperCase();
       // Record as a paid invoice so existing dashboards pick it up
@@ -1047,6 +1178,27 @@ Deno.serve(async (req) => {
             });
           }
         }
+      }
+
+      // The money landed and the ledger has been credited, so the hold placed
+      // when this intent was `processing` stops counting. LAST, after the
+      // credit: a crash in between leaves the deposit counted twice, which only
+      // REFUSES a further collection until the hold expires, whereas releasing
+      // first would open a window with the deposit in neither term.
+      //
+      // stripe-webhook settles the same hold from payment_intent.succeeded.
+      // Both are idempotent — the SQL only touches a row still `pending` — and
+      // both exist because either event can be the one that is lost.
+      const { error: settleErr } = await supabase.rpc("resolve_quote_deposit_hold", {
+        p_company_id: portalCompanyId,
+        p_stripe_object_id: intent.id,
+        p_resolution: "settled",
+        p_note: "client-portal confirm_deposit_payment: settled and recorded",
+      });
+      if (settleErr) {
+        console.error("[client-portal] deposit recorded but its in-flight hold was NOT settled; it will keep blocking further collection on this quote until it expires", {
+          companyId: portalCompanyId, customerId, quoteId, intent: intent.id, error: settleErr,
+        });
       }
       return json({ status: "succeeded", recorded: true });
     }
