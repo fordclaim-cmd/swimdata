@@ -17,6 +17,8 @@ interface CustomerComboboxProps {
   value: string;
   onValueChange: (value: string) => void;
   placeholder?: string;
+  /** Overrides the accessible name when the placeholder is not descriptive. */
+  ariaLabel?: string;
   className?: string;
   /** True while the customer list is still being fetched. */
   loading?: boolean;
@@ -39,6 +41,7 @@ export default function CustomerCombobox({
   value,
   onValueChange,
   placeholder = "Search or select a customer...",
+  ariaLabel,
   className,
   loading = false,
   error,
@@ -76,6 +79,13 @@ export default function CustomerCombobox({
           variant="outline"
           role="combobox"
           aria-expanded={open}
+          // `combobox` is NOT a name-from-content role, so the placeholder and
+          // the selected customer -- both of which live in the child span below
+          // -- contribute nothing to this control's accessible name. Without
+          // this it announced as an unlabelled combobox, and could not be
+          // addressed by name at all: getByRole("combobox", { name: ... })
+          // matched nothing on the New Job form.
+          aria-label={ariaLabel ?? placeholder}
           className={cn(
             "w-full justify-between font-normal text-left",
             !value && "text-muted-foreground",
