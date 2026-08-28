@@ -42,6 +42,7 @@ import ProductServicePicker from "@/components/ProductServicePicker";
 import MobileHeader from "@/components/MobileHeader";
 import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { parseDateOnly } from "@/lib/date-only";
+import { useCompanyIdentity } from "@/lib/company";
 
 const statusConfig: Record<string, { label: string; color: string }> = {
   draft: { label: "Draft", color: "bg-muted text-muted-foreground border-border" },
@@ -161,6 +162,15 @@ export default function QuoteDetail() {
     },
     staleTime: 1000 * 60 * 5,
   });
+
+  // Who this quote is FROM, for the SMS and email a homeowner receives.
+  // Resolved from the tenant's own record (company_settings -> companies);
+  // if neither can be read we say "us" rather than name a company, because a
+  // quote branded with the wrong company is not a cosmetic defect. Note the
+  // query above uses `.single()`, which THROWS for the 23 of 26 tenants that
+  // have no company_settings row — another reason not to key the name off it.
+  const { name: tenantName } = useCompanyIdentity();
+  const quoteFromName = tenantName || "us";
 
   // Invoices carry no quote_id, so the deposit ledger lives on the quote row
   // itself (quotes.deposit_paid_cents) rather than on a list of invoices.
@@ -1348,7 +1358,7 @@ export default function QuoteDetail() {
         customerPhone={quote.customers?.phone || null}
         quoteNumber={quoteNumber}
         quoteId={quote.id}
-        companyName={companySettings?.company_name || "Florida's Best Pools"}
+        companyName={quoteFromName}
         onSent={async () => {
           if (quote?.status === "draft" || quote?.status === "changes_requested") {
             await updateStatus("sent", { sent_at: new Date().toISOString() });
@@ -1357,6 +1367,14 @@ export default function QuoteDetail() {
       />
 
       <QuoteEmailDialog
+        // QuoteEmailDialog seeds its subject and body with `useState(...)`, so
+        // it latches whatever `companyName` was on its FIRST render and never
+        // updates. The name arrives a beat after mount, so without this remount
+        // the homeowner's email keeps the placeholder forever — which is how
+        // "Florida's Best Pools" used to end up signed at the bottom of another
+        // tenant's quote even after that tenant's own name had loaded. The
+        // dialog is still closed when the name resolves, so nothing typed is lost.
+        key={quoteFromName}
         open={emailDialogOpen}
         onOpenChange={setEmailDialogOpen}
         onSend={async ({ subject, message, sendCopy }) => {
@@ -1380,8 +1398,11 @@ export default function QuoteDetail() {
         customerName={quote.customers?.name || "Customer"}
         customerEmail={quote.customers?.email || null}
         quoteNumber={quoteNumber}
-        companyName={companySettings?.company_name || "Florida's Best Pools"}
-        companyEmail={companySettings?.email || "Info@floridasbestpools.com"}
+        companyName={quoteFromName}
+        // No fallback address: QuoteEmailDialog drops the "get in touch with
+        // us at ..." clause when this is null. Sending a homeowner another
+        // company's inbox is worse than omitting the sentence.
+        companyEmail={companySettings?.email?.trim() || null}
         totalFormatted={formatCents(quote.amount_total || 0)}
       />
 

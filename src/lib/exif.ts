@@ -1,6 +1,27 @@
 import piexif from "piexifjs";
 
 /**
+ * Value for the EXIF `Software` tag.
+ *
+ * Deliberately the PRODUCT, not a company. Three reasons:
+ *
+ * 1. The tag was "Florida's Best Pools CRM" for every photo of every tenant.
+ *    These files go to homeowners in visit reports and are kept as evidence of
+ *    work done, and EXIF travels with the file long after it leaves the app —
+ *    so that string was a durable, false claim of provenance on 25 other
+ *    companies' work.
+ * 2. `Software` is defined as the software that produced the image, not who
+ *    took it. Attribution to a person or company belongs in `Artist` /
+ *    `Copyright`, and `injectExif` is not given the tenant to put there.
+ * 3. It keeps this leaf module dependency-free. Importing `PRODUCT_NAME` from
+ *    `@/lib/company` would pull the supabase client and the auth context into
+ *    `native-photo-queue`, which imports this file. Kept in sync by hand with
+ *    `PRODUCT_NAME` in src/lib/company.ts — safe to duplicate precisely
+ *    because it names no tenant.
+ */
+const EXIF_SOFTWARE = "OnePolerApp";
+
+/**
  * Inject EXIF GPS + DateTimeOriginal into a JPEG blob so that downloaded
  * photos carry the technician's capture location and original timestamp.
  * The canvas re-encode in compressImage() strips EXIF, so this runs after.
@@ -65,7 +86,7 @@ export async function injectExif(
       const ascii = meta.caption.replace(/[^\x20-\x7E]/g, "").slice(0, 200);
       if (ascii) exifObj["0th"][piexif.ImageIFD.ImageDescription] = ascii;
     }
-    exifObj["0th"][piexif.ImageIFD.Software] = "Florida's Best Pools CRM";
+    exifObj["0th"][piexif.ImageIFD.Software] = EXIF_SOFTWARE;
 
     const exifBytes = piexif.dump(exifObj);
     const newDataUrl = piexif.insert(exifBytes, dataUrl);

@@ -5,6 +5,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { Droplets } from "lucide-react";
 import { Helmet } from "react-helmet-async";
+import { PRODUCT_NAME } from "@/lib/company";
 
 type ResetStatus = "checking" | "ready" | "invalid";
 
@@ -192,8 +193,12 @@ export default function ResetPassword() {
 
   return (
     <div className="min-h-screen flex items-start sm:items-center justify-center px-4 py-8">
+      {/* Pre-auth: there is no tenant to name here (the user is not signed in,
+          and a reset link carries no company). The product is the only honest
+          label — the previous title put one tenant's name on every other
+          tenant's password reset. */}
       <Helmet>
-        <title>Reset password — Florida's Best Pools</title>
+        <title>{`Reset password — ${PRODUCT_NAME}`}</title>
         <meta name="robots" content="noindex" />
       </Helmet>
       <div className="w-full max-w-sm">
