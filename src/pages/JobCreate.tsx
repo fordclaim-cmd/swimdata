@@ -97,7 +97,10 @@ export default function JobCreate() {
   const [instructions, setInstructions] = useState("");
   const [customerId, setCustomerId] = useState(preselectedCustomerId);
   const [locationId, setLocationId] = useState(preselectedLocationId);
-  const [jobType, setJobType] = useState<"one-off" | "recurring">("one-off");
+  // Jobs are one-off only, so there is no one-off/recurring switch any more.
+  // `jobSubType` survives because it carries an EXISTING job's job_type through
+  // an edit or a clone; dropping it would silently rewrite a legacy
+  // weekly_maintenance job to "service_call" the first time someone saved it.
   const [jobSubType, setJobSubType] = useState("");
   const [priority, setPriority] = useState("normal");
   const [teamMembers, setTeamMembers] = useState<string[]>([]);
@@ -260,13 +263,9 @@ export default function JobCreate() {
       setStartTime(sourceJob.scheduled_time);
     }
     setAnytime(false);
-    const jt = sourceJob.job_type || "service_call";
-    if (["weekly_maintenance", "biweekly_maintenance", "triweekly_maintenance"].includes(jt)) {
-      setJobType("recurring");
-    } else {
-      setJobType("one-off");
-    }
-    setJobSubType(jt);
+    // Carried through unchanged — including the legacy maintenance types — so
+    // editing an old job does not rewrite what kind of job it was.
+    setJobSubType(sourceJob.job_type || "service_call");
     if (sourceJob.estimated_cost) {
       setLineItems([{
         id: crypto.randomUUID(),
@@ -489,15 +488,10 @@ export default function JobCreate() {
                 <Separator />
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-muted-foreground">Job type</span>
-                  <button
-                    className="text-primary hover:underline text-sm font-medium"
-                    onClick={() => {
-                      const el = document.getElementById("job-type-section");
-                      el?.scrollIntoView({ behavior: "smooth" });
-                    }}
-                  >
-                    {jobType === "one-off" ? "One-off Job" : "Recurring Job"}
-                  </button>
+                  {/* Static now that jobs are one-off only. This used to be a
+                      button that scrolled to a "Job type" section which the
+                      edit layout never rendered anyway. */}
+                  <span className="text-sm font-medium">One-off Job</span>
                 </div>
                 <Separator />
                 <div className="flex items-center justify-between text-sm">
@@ -854,43 +848,10 @@ export default function JobCreate() {
           </div>
         </div>
 
-        {/* Job Type */}
-        <div id="job-type-section" className="bg-card border border-border rounded-lg p-6 mb-6">
-          <h2 className="text-lg font-bold text-foreground mb-3">Job type</h2>
-          <div className="flex gap-1 mb-4">
-            <button
-              onClick={() => setJobType("one-off")}
-              className={`px-4 py-1.5 rounded-full text-sm font-medium border transition-colors ${
-                jobType === "one-off" ? "bg-primary text-primary-foreground border-primary" : "bg-card text-muted-foreground border-border hover:bg-muted"
-              }`}
-            >
-              One-off
-            </button>
-            <button
-              onClick={() => setJobType("recurring")}
-              className={`px-4 py-1.5 rounded-full text-sm font-medium border transition-colors ${
-                jobType === "recurring" ? "bg-primary text-primary-foreground border-primary" : "bg-card text-muted-foreground border-border hover:bg-muted"
-              }`}
-            >
-              Recurring
-            </button>
-          </div>
-          {jobType === "recurring" && (
-            <div>
-              <Label className="text-xs text-muted-foreground">Frequency</Label>
-              <Select value={jobSubType} onValueChange={setJobSubType}>
-                <SelectTrigger className="max-w-xs">
-                  <SelectValue placeholder="Select frequency..." />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="weekly_maintenance">Weekly Maintenance</SelectItem>
-                  <SelectItem value="biweekly_maintenance">Bi-Weekly Maintenance</SelectItem>
-                  <SelectItem value="triweekly_maintenance">Tri-Weekly Maintenance</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          )}
-        </div>
+        {/* Job type used to offer One-off vs Recurring, and a recurring job's
+            Frequency (weekly / bi-weekly / tri-weekly maintenance). Jobs are
+            one-off only — recurring work is a service agreement or a route
+            visit, both of which schedule themselves and are untouched. */}
 
         {/* Schedule */}
         <div className="bg-card border border-border rounded-lg p-6 mb-6">

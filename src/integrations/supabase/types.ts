@@ -3416,6 +3416,58 @@ export type Database = {
           },
         ]
       }
+      job_notes: {
+        Row: {
+          body: string
+          company_id: string
+          created_at: string
+          id: string
+          job_id: string
+          updated_at: string
+          user_id: string | null
+        }
+        Insert: {
+          body: string
+          company_id?: string
+          created_at?: string
+          id?: string
+          job_id: string
+          updated_at?: string
+          user_id?: string | null
+        }
+        Update: {
+          body?: string
+          company_id?: string
+          created_at?: string
+          id?: string
+          job_id?: string
+          updated_at?: string
+          user_id?: string | null
+        }
+        Relationships: [
+          {
+            foreignKeyName: "job_notes_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "job_notes_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+          {
+            foreignKeyName: "job_notes_job_same_tenant"
+            columns: ["company_id", "job_id"]
+            isOneToOne: false
+            referencedRelation: "jobs"
+            referencedColumns: ["company_id", "id"]
+          },
+        ]
+      }
       job_team_members: {
         Row: {
           agent_id: string
@@ -3477,6 +3529,88 @@ export type Database = {
             isOneToOne: false
             referencedRelation: "jobs"
             referencedColumns: ["id"]
+          },
+        ]
+      }
+      job_time_entries: {
+        Row: {
+          agent_id: string
+          company_id: string
+          created_at: string
+          duration_minutes: number | null
+          ended_at: string | null
+          id: string
+          job_id: string
+          note: string | null
+          started_at: string
+          updated_at: string
+        }
+        Insert: {
+          agent_id: string
+          company_id?: string
+          created_at?: string
+          duration_minutes?: number | null
+          ended_at?: string | null
+          id?: string
+          job_id: string
+          note?: string | null
+          started_at?: string
+          updated_at?: string
+        }
+        Update: {
+          agent_id?: string
+          company_id?: string
+          created_at?: string
+          duration_minutes?: number | null
+          ended_at?: string | null
+          id?: string
+          job_id?: string
+          note?: string | null
+          started_at?: string
+          updated_at?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "job_time_entries_agent_same_tenant"
+            columns: ["company_id", "agent_id"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["company_id", "id"]
+          },
+          {
+            foreignKeyName: "job_time_entries_agent_same_tenant"
+            columns: ["company_id", "agent_id"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["company_id", "id"]
+          },
+          {
+            foreignKeyName: "job_time_entries_agent_same_tenant"
+            columns: ["company_id", "agent_id"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["company_id", "user_id"]
+          },
+          {
+            foreignKeyName: "job_time_entries_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "job_time_entries_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+          {
+            foreignKeyName: "job_time_entries_job_same_tenant"
+            columns: ["company_id", "job_id"]
+            isOneToOne: false
+            referencedRelation: "jobs"
+            referencedColumns: ["company_id", "id"]
           },
         ]
       }
@@ -7886,6 +8020,13 @@ export type Database = {
           status: string
           trial_days_remaining: number
           trial_ends_at: string
+        }[]
+      }
+      platform_company_slugs: {
+        Args: { p_actor: string }
+        Returns: {
+          company_id: string
+          slug: string
         }[]
       }
       provision_tenant_defaults: {

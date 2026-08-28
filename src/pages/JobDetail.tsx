@@ -1,69 +1,340 @@
-import { RecordProvenance } from "@/components/RecordProvenance";
-import { useState } from "react";
-import { MobileLineItem } from "@/components/MobileLineItem";
-import { useIsMobile } from "@/hooks/use-mobile";
-import { PhoneLink } from "@/components/PhoneLink";
-import { logActivity } from "@/lib/activity-log";
-
-import ScheduleVisitDialog from "@/components/ScheduleVisitDialog";
-import { useParams, useNavigate, Link } from "react-router-dom";
-import { supabase } from "@/integrations/supabase/client";
-import { sbData } from "@/lib/sb";
-import { useAuth } from "@/hooks/useAuth";
+/**
+ * Job detail — the composition root for the five presentational cards in
+ * src/components/job/*.
+ *
+ * THE DIVISION OF LABOUR. Every Supabase read and every Supabase write lives in
+ * this file; the five components take plain data and callbacks. That is both
+ * the brief's rule and a CI one: scripts/schema-audit/baseline.json pins a
+ * write count against THIS path, and a query in a component file would start
+ * at 0 and fail the audit outright.
+ *
+ * THE RULE THAT SHAPES EVERY QUERY BELOW. An error must never degrade into an
+ * empty list that the UI then presents as "no data". So each query binds and
+ * checks `error`, throws it, and this component destructures `isError` and
+ * hands the components an explicit `...Error` flag. "Nothing here", "the read
+ * broke" and "this table has not been migrated yet" are three different
+ * screens, never one.
+ */
+import { useCallback, useMemo, useState } from "react";
+import { useNavigate, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { format } from "date-fns";
-import {
-  ArrowLeft, MoreHorizontal, Wrench, Pencil, Receipt, MapPin, Phone,
-  Mail, User, CalendarDays, Clock, DollarSign, CheckCircle2, AlertCircle,
-  Pause, XCircle, Plus, Camera, FileText, Loader2, Trash2,
-  Copy, Send, MessageSquare, Download, Printer, Lock, Users, Eye,
-} from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
-import { Separator } from "@/components/ui/separator";
-import { Textarea } from "@/components/ui/textarea";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuItem,
-  DropdownMenuSeparator, DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import {
-  Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
-} from "@/components/ui/table";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { Checkbox } from "@/components/ui/checkbox";
+import { Loader2, MoreHorizontal, Pencil, Play, Square } from "lucide-react";
+import type { Database } from "@/integrations/supabase/types";
+
+import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/hooks/useAuth";
+import { useCompany } from "@/hooks/useCompany";
 import { useToast } from "@/hooks/use-toast";
+import { useKeyboardVisible } from "@/hooks/useKeyboardVisible";
+import { logActivity } from "@/lib/activity-log";
+import { paginateAll } from "@/lib/paginate";
+import { fetchRouteTechs } from "@/lib/route-techs";
+import { reportDbError } from "@/lib/db-errors";
+import { toDollars } from "@/lib/money";
+import { cn } from "@/lib/utils";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+
 import MobileHeader from "@/components/MobileHeader";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
+import { RecordProvenance } from "@/components/RecordProvenance";
 import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
 import { JobPhotos } from "@/components/JobPhotos";
-import { fetchRouteTechs } from "@/lib/route-techs";
+import ScheduleVisitDialog from "@/components/ScheduleVisitDialog";
+import ActivityFeedSheet from "@/components/ActivityFeedSheet";
+import { openTimeEntryKey } from "@/hooks/useOpenJobTimeEntry";
 
-const statusConfig: Record<string, { label: string; color: string; dot: string; icon: any }> = {
-  unscheduled: { label: "Unscheduled", color: "bg-amber-50 text-amber-700 border-amber-200", dot: "bg-amber-500", icon: Clock },
-  scheduled: { label: "Scheduled", color: "bg-blue-50 text-blue-700 border-blue-200", dot: "bg-blue-500", icon: CalendarDays },
-  in_progress: { label: "In Progress", color: "bg-primary/5 text-primary border-primary/20", dot: "bg-primary", icon: Wrench },
-  complete: { label: "Completed", color: "bg-success-surface text-success-on-surface border-success/20", dot: "bg-success", icon: CheckCircle2 },
-  invoiced: { label: "Invoiced", color: "bg-muted text-muted-foreground border-border", dot: "bg-muted-foreground", icon: Pause },
-  cancelled: { label: "Cancelled", color: "bg-muted text-muted-foreground border-border", dot: "bg-muted-foreground", icon: XCircle },
+import JobOverviewHeader, {
+  type JobClientSummary,
+  type JobMoreAction,
+  type JobMoreActionKey,
+  type JobPersonSummary,
+  type JobPropertySummary,
+  type JobQuoteLink,
+  type JobStatus,
+} from "@/components/job/JobOverviewHeader";
+import JobInsightsRail, {
+  type JobCostSource,
+  type JobNote,
+  type JobPlanBadge,
+  type JobProfitMargin,
+  type JobRevenueSource,
+} from "@/components/job/JobInsightsRail";
+import JobProductService, {
+  type JobLineItem,
+  type JobTotals,
+} from "@/components/job/JobProductService";
+import JobCostTracking, {
+  type JobExpenseRow,
+  type JobOpenTimeEntry,
+  type JobTimeEntry,
+} from "@/components/job/JobCostTracking";
+import JobScheduleBilling, {
+  type JobInvoiceRow,
+  type JobVisitRow,
+  type VisitStatusFilter,
+} from "@/components/job/JobScheduleBilling";
+
+/* ──────────────────────────────────────────────────────────────────────────
+ * Constants
+ * ────────────────────────────────────────────────────────────────────────── */
+
+const STATUS_LABELS: Record<JobStatus, string> = {
+  unscheduled: "Unscheduled",
+  scheduled: "Scheduled",
+  in_progress: "In Progress",
+  complete: "Completed",
+  invoiced: "Invoiced",
+  cancelled: "Cancelled",
 };
 
-const jobTypeLabels: Record<string, string> = {
+/**
+ * jobs.job_type is FREE TEXT and means the KIND of work ("filter clean",
+ * "green-to-clean"). This map covers a minority of real values, so the
+ * title-cased fallback is the common path, not the exception.
+ */
+const JOB_TYPE_LABELS: Record<string, string> = {
   repair: "Repair",
   service_call: "Service Call",
   sales_call: "Sales Call",
   pool_startup: "Pool Startup",
-  weekly_maintenance: "Maintenance",
-  biweekly_maintenance: "Bi-Weekly",
-  triweekly_maintenance: "Tri-Weekly",
+  weekly_maintenance: "Weekly Maintenance",
+  biweekly_maintenance: "Bi-Weekly Maintenance",
+  triweekly_maintenance: "Tri-Weekly Maintenance",
 };
 
-const priorityLabels: Record<string, string> = {
-  low: "Low", normal: "Normal", high: "High", urgent: "Urgent",
+const PRIORITY_LABELS: Record<Database["public"]["Enums"]["job_priority"], string> = {
+  low: "Low",
+  normal: "Normal",
+  high: "High",
+  urgent: "Urgent",
 };
+
+/** Nothing stores a margin threshold — see the schema ruling. This is UI-only. */
+const LOW_MARGIN_THRESHOLD_PCT = 20;
+
+/** Owner ruling 4: single bill only. Static copy, no control. */
+const BILLING_FREQUENCY_LABEL = "Single bill";
+/** Static product copy. No automation row carries a job_id. */
+const REMINDER_SENTENCE = "When the job is marked closed";
+/** Checklists are per-visit; no job-level source exists. */
+const CHECKLISTS_LABEL = "Set per visit";
+
+const RAIL_STORAGE_KEY = "job-detail:rail-collapsed";
+
+const EXPENSE_EXCLUDED_STATUSES = new Set(["rejected", "denied", "archived"]);
+
+/* ──────────────────────────────────────────────────────────────────────────
+ * Row shapes. The embeds are named explicitly so nothing in this file needs
+ * `any` — src/components/job/* has no lint baseline and this page's own
+ * `no-explicit-any` count only ever ratchets down.
+ * ────────────────────────────────────────────────────────────────────────── */
+
+type JobsRow = Database["public"]["Tables"]["jobs"]["Row"];
+
+interface JobCustomerEmbed {
+  id: string;
+  name: string;
+  email: string | null;
+  phone: string | null;
+  address: string | null;
+  city: string | null;
+  state: string | null;
+  zip: string | null;
+  customer_type: string | null;
+  business_name: string | null;
+  status: Database["public"]["Enums"]["customer_status"];
+  autopay_enabled: boolean | null;
+}
+
+interface JobLocationEmbed {
+  id: string;
+  name: string | null;
+  address: string | null;
+  city: string | null;
+  state: string | null;
+  zip: string | null;
+  gate_code: string | null;
+  assigned_agent_id: string | null;
+}
+
+type JobDetailRow = JobsRow & {
+  customers: JobCustomerEmbed | null;
+  locations: JobLocationEmbed | null;
+};
+
+interface ProfileRow {
+  id: string;
+  user_id: string | null;
+  full_name: string;
+  avatar_url: string | null;
+}
+
+interface QuoteRow {
+  id: string;
+  quote_number: number | null;
+  subject: string | null;
+  amount_total: number;
+  subtotal_cents: number;
+  deposit_mode: string | null;
+  deposit_type: string | null;
+  deposit_value: number | null;
+  deposit_required_cents: number;
+  deposit_paid_cents: number;
+}
+
+interface QuoteLineItemRow {
+  id: string;
+  description: string;
+  quantity: number;
+  unit_amount: number | null;
+  unit_price_cents: number;
+  amount: number | null;
+  sort_order: number;
+  product_id: string | null;
+}
+
+interface ExpenseQueryRow {
+  id: string;
+  title: string | null;
+  category: string | null;
+  expense_date: string;
+  amount_cents: number;
+  status: string | null;
+}
+
+interface VisitQueryRow {
+  id: string;
+  scheduled_date: string;
+  scheduled_time: string | null;
+  status: Database["public"]["Enums"]["visit_status"];
+  notes: string | null;
+  agent_id: string | null;
+}
+
+interface InvoiceQueryRow {
+  id: string;
+  invoice_number: number | null;
+  status: Database["public"]["Enums"]["invoice_status"];
+  due_date: string | null;
+  description: string | null;
+  amount_due: number;
+  amount_paid: number;
+}
+
+interface JobNoteRow {
+  id: string;
+  body: string;
+  user_id: string | null;
+  created_at: string;
+}
+
+interface TimeEntryRow {
+  id: string;
+  agent_id: string;
+  started_at: string;
+  ended_at: string | null;
+  duration_minutes: number | null;
+  note: string | null;
+}
+
+interface OpenEntryRow {
+  id: string;
+  job_id: string;
+  started_at: string;
+}
+
+/* ──────────────────────────────────────────────────────────────────────────
+ * Helpers
+ * ────────────────────────────────────────────────────────────────────────── */
+
+function readRailCollapsed(): boolean {
+  // There is no per-user UI-preference table (notification_preferences is
+  // unrelated), and a private window can throw on the read itself.
+  try {
+    return window.localStorage.getItem(RAIL_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeRailCollapsed(value: boolean): void {
+  try {
+    window.localStorage.setItem(RAIL_STORAGE_KEY, value ? "1" : "0");
+  } catch {
+    /* Storage blocked. The preference is a nicety; losing it is not an error. */
+  }
+}
+
+/**
+ * "This table has not been migrated into this environment yet" is NOT the same
+ * failure as "the read broke", and the components take separate props for the
+ * two. Postgres answers 42P01 for a missing relation; PostgREST answers
+ * PGRST205 when its schema cache has never seen it.
+ */
+function isMissingRelation(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const e = error as { code?: unknown; message?: unknown };
+  if (e.code === "42P01" || e.code === "PGRST205" || e.code === "PGRST204") return true;
+  return typeof e.message === "string" && /schema cache|does not exist/i.test(e.message);
+}
+
+function titleCase(value: string): string {
+  return value
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+/**
+ * Quote line descriptions encode two or three fields in one text column as
+ * `${optional ? "[OPTIONAL] " : ""}${name}: ${description}`.
+ *
+ * Split on ": " and skip 2 — the canonical reader used by QuoteDetail and
+ * ClientPreviewDialog. The old JobDetail split on a bare ":" and skipped 1, so
+ * "Pump 2:1 Ratio: mounted on pad" was named "Pump 2" here and "Pump 2:1
+ * Ratio" on the quote page: one row, two names, two screens.
+ *
+ * The prefix is removed with slice(), never replace() — replace would also
+ * strip a second "[OPTIONAL] " embedded in the description body.
+ */
+function parseLineDescription(raw: string | null): {
+  name: string;
+  description: string;
+  optional: boolean;
+} {
+  let text = (raw || "").trim();
+  const optional = text.startsWith("[OPTIONAL] ");
+  if (optional) text = text.slice("[OPTIONAL] ".length);
+  const idx = text.indexOf(": ");
+  if (idx < 0) return { name: text || "—", description: "", optional };
+  return {
+    name: text.slice(0, idx).trim() || "—",
+    description: text.slice(idx + 2).trim(),
+    optional,
+  };
+}
+
+function csvCell(value: string | number | null | undefined): string {
+  const s = value === null || value === undefined ? "" : String(value);
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+/* ──────────────────────────────────────────────────────────────────────────
+ * Page
+ * ────────────────────────────────────────────────────────────────────────── */
 
 export default function JobDetail() {
   const { id } = useParams<{ id: string }>();
@@ -72,191 +343,1025 @@ export default function JobDetail() {
   const canEdit = isAdmin || isManager;
   const { toast } = useToast();
   const queryClient = useQueryClient();
-  const isMobile = useIsMobile();
+  const keyboardVisible = useKeyboardVisible();
+  const { company, trialDaysLeft } = useCompany();
+
   const [updating, setUpdating] = useState(false);
+  const [savingTitle, setSavingTitle] = useState(false);
+  const [savingNote, setSavingNote] = useState(false);
+  const [clockBusy, setClockBusy] = useState(false);
   const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
   const [clientPreviewOpen, setClientPreviewOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(readRailCollapsed);
+  const [marginExpanded, setMarginExpanded] = useState(false);
+  const [visitStatusFilter, setVisitStatusFilter] = useState<VisitStatusFilter>("all");
 
-  // Fetch job with customer + location
-  const { data: job, isLoading } = useQuery({
+  /* ── Job ───────────────────────────────────────────────────────────────
+   * `select("*")` and the `locations(...)` alias are both load-bearing.
+   * Narrowing the select breaks RecordProvenance, ClientPreviewDialog and
+   * ScheduleVisitDialog, which read job fields this page never renders.
+   * Renaming the alias to `properties(...)` compiles, typechecks, passes every
+   * e2e test and silently renders "No property assigned": jobs->locations is a
+   * composite FK on (company_id, property_id) that four relationships could
+   * satisfy. Only ADD to the embed — here, customers.status and
+   * customers.autopay_enabled.
+   */
+  const {
+    data: job,
+    isLoading: jobLoading,
+    isError: jobFailed,
+    error: jobError,
+    refetch: refetchJob,
+  } = useQuery({
     queryKey: ["job-detail", id],
-    queryFn: async () => {
+    enabled: !!id,
+    queryFn: async (): Promise<JobDetailRow> => {
       const { data, error } = await supabase
         .from("jobs")
-        .select("*, customers(id, name, email, phone, address, city, state, zip, customer_type, business_name), locations(id, name, address, city, state, zip, gate_code, assigned_agent_id)")
+        .select(
+          "*, customers(id, name, email, phone, address, city, state, zip, customer_type, business_name, status, autopay_enabled), locations(id, name, address, city, state, zip, gate_code, assigned_agent_id)",
+        )
         .eq("id", id!)
         .single();
       if (error) throw error;
-      return data;
+      return data as unknown as JobDetailRow;
     },
-    enabled: !!id,
   });
 
+  const quoteId = job?.quote_id ?? null;
+
+  /* ── Document settings ─────────────────────────────────────────────────── */
   const { data: docSettings } = useQuery({
     queryKey: ["document-settings-for-job"],
+    staleTime: 1000 * 60 * 5,
     queryFn: async () => {
-      const { data, error: documentSettingsError } = await supabase.from("document_settings").select("job_contract_disclaimer, job_show_signature_line").maybeSingle();
-      if (documentSettingsError) throw documentSettingsError;
+      const { data, error } = await supabase
+        .from("document_settings")
+        .select("job_contract_disclaimer, job_show_signature_line")
+        .maybeSingle();
+      if (error) throw error;
       return data;
     },
-    staleTime: 1000 * 60 * 5,
   });
 
-  const { data: visits = [] } = useQuery({
+  /* ── Cost visibility ───────────────────────────────────────────────────── */
+  const { data: showCostsSetting } = useQuery({
+    queryKey: ["company-settings-show-costs"],
+    staleTime: 1000 * 60 * 5,
+    queryFn: async (): Promise<boolean> => {
+      const { data, error } = await supabase
+        .from("company_settings")
+        .select("show_costs")
+        .maybeSingle();
+      if (error) throw error;
+      // A missing row is not "hide the costs" — the setting defaults on.
+      return typeof data?.show_costs === "boolean" ? data.show_costs : true;
+    },
+  });
+  const showCosts = showCostsSetting ?? true;
+
+  /* ── Visits ────────────────────────────────────────────────────────────── */
+  const { data: visits = [], isError: visitsFailed } = useQuery({
     queryKey: ["job-visits", id],
-    queryFn: async () => {
-      const { data, error: visitsError } = await supabase
+    enabled: !!id,
+    queryFn: async (): Promise<VisitQueryRow[]> => {
+      const { data, error } = await supabase
         .from("visits")
-        .select("id, scheduled_date, status, agent_id, started_at, completed_at")
+        .select("id, scheduled_date, scheduled_time, status, notes, agent_id")
         .eq("job_id", id!)
         .order("scheduled_date", { ascending: false });
-      if (visitsError) throw visitsError;
-      return data || [];
+      if (error) throw error;
+      return (data || []) as VisitQueryRow[];
     },
-    enabled: !!id,
   });
 
-  // Fetch linked quote deposit info
-  const { data: linkedQuote } = useQuery({
-    queryKey: ["job-linked-quote", job?.quote_id],
-    queryFn: async () => {
-      const { data, error: quotesError } = await supabase
+  /* ── Linked quote (deposit ledger + totals) ────────────────────────────── */
+  const { data: linkedQuote, isError: quoteFailed } = useQuery({
+    queryKey: ["job-linked-quote", quoteId],
+    enabled: !!quoteId,
+    queryFn: async (): Promise<QuoteRow> => {
+      const { data, error } = await supabase
         .from("quotes")
-        .select("id, amount_total, deposit_mode, deposit_type, deposit_value, discount_amount, tax_rate, deposit_paid_cents")
-        .eq("id", job!.quote_id!)
+        .select(
+          "id, quote_number, subject, amount_total, subtotal_cents, deposit_mode, deposit_type, deposit_value, deposit_required_cents, deposit_paid_cents",
+        )
+        .eq("id", quoteId!)
         .single();
-      if (quotesError) throw quotesError;
-      return data;
+      if (error) throw error;
+      return data as QuoteRow;
     },
-    enabled: !!job?.quote_id,
   });
 
-  // Fetch line items from linked quote
-  const { data: quoteLineItems = [] } = useQuery({
-    queryKey: ["job-quote-line-items", job?.quote_id],
-    queryFn: async () => {
-      const { data, error: quoteLineItemsError } = await supabase
+  /* ── Quote line items ──────────────────────────────────────────────────── */
+  const { data: quoteLineItems = [], isError: lineItemsFailed } = useQuery({
+    queryKey: ["job-quote-line-items", quoteId],
+    enabled: !!quoteId,
+    queryFn: async (): Promise<QuoteLineItemRow[]> => {
+      const { data, error } = await supabase
         .from("quote_line_items")
-        .select("id, description, quantity, unit_amount, amount, sort_order")
-        .eq("quote_id", job!.quote_id!)
+        .select("id, description, quantity, unit_amount, unit_price_cents, amount, sort_order, product_id")
+        .eq("quote_id", quoteId!)
         .order("sort_order");
-      if (quoteLineItemsError) throw quoteLineItemsError;
-      return data || [];
+      if (error) throw error;
+      return (data || []) as QuoteLineItemRow[];
     },
-    enabled: !!job?.quote_id,
   });
 
-  // Invoices carry no quote_id, so the quote row itself is the deposit ledger.
-  const totalDepositPaidCents = Number(linkedQuote?.deposit_paid_cents || 0);
-  const { data: invoices = [] } = useQuery({
+  /* ── Per-line unit cost ────────────────────────────────────────────────
+   * quote_line_items.product_id is NULL on every row in every tenant today and
+   * no writer sets it, so this query is almost always disabled. It is here so
+   * that the day product_id starts being written, per-line cost appears
+   * without another change — and so the coverage line in the margin card can
+   * tell the truth about how many lines have a known cost.
+   */
+  const productIds = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          quoteLineItems
+            .map((li) => li.product_id)
+            .filter((pid): pid is string => typeof pid === "string" && pid.length > 0),
+        ),
+      ).sort(),
+    [quoteLineItems],
+  );
+
+  const { data: productCosts, isError: productCostsFailed } = useQuery({
+    queryKey: ["job-line-item-product-costs", productIds],
+    enabled: productIds.length > 0,
+    queryFn: async (): Promise<Record<string, number>> => {
+      const { data, error } = await supabase
+        .from("products_services")
+        .select("id, unit_cost_cents")
+        .in("id", productIds);
+      if (error) throw error;
+      const map: Record<string, number> = {};
+      for (const row of data || []) map[row.id] = row.unit_cost_cents;
+      return map;
+    },
+  });
+
+  /* ── Invoices ──────────────────────────────────────────────────────────── */
+  const { data: invoices = [], isError: invoicesFailed } = useQuery({
     queryKey: ["job-invoices", id],
-    queryFn: async () => {
-      const { data, error: invoicesError } = await supabase
+    enabled: !!id,
+    queryFn: async (): Promise<InvoiceQueryRow[]> => {
+      const { data, error } = await supabase
         .from("invoices")
-        .select("id, invoice_number, status, amount_due, amount_paid, due_date, description")
+        .select("id, invoice_number, status, due_date, description, amount_due, amount_paid")
         .eq("job_id", id!)
         .order("created_at", { ascending: false });
-      if (invoicesError) throw invoicesError;
-      return data || [];
+      if (error) throw error;
+      return (data || []) as InvoiceQueryRow[];
     },
-    enabled: !!id,
   });
 
-  // Fetch expenses linked to this job
-  const { data: expenses = [] } = useQuery({
+  /* ── Expenses ──────────────────────────────────────────────────────────
+   * amount_cents (integer NOT NULL), not the nullable numeric `amount`.
+   */
+  const { data: expenses = [], isError: expensesFailed } = useQuery({
     queryKey: ["job-expenses", id],
-    queryFn: async () => {
-      const { data, error: expensesError } = await supabase
+    enabled: !!id,
+    queryFn: async (): Promise<ExpenseQueryRow[]> => {
+      const { data, error } = await supabase
         .from("expenses")
-        .select("id, title, amount, category, expense_date, status")
+        .select("id, title, category, expense_date, amount_cents, status")
         .eq("job_id", id!)
         .order("expense_date", { ascending: false });
-      if (expensesError) throw expensesError;
-      return data || [];
+      if (error) throw error;
+      return (data || []) as ExpenseQueryRow[];
     },
-    enabled: !!id,
   });
 
-  // Fetch agents for display
-  const { data: agents = [] } = useQuery({
-    queryKey: ["agents-list"],
-    queryFn: async () => {
-      const data = await sbData<any[]>(supabase.from("profiles").select("user_id, full_name").order("full_name"));
-      return data || [];
-    },
+  /* ── Profiles ──────────────────────────────────────────────────────────
+   * PAGED. The old query was `.select("user_id, full_name")` with no filter
+   * and no pagination; PostgREST caps that at 1000 rows regardless of any
+   * client .limit(), so on a large tenant an assigned tech silently rendered
+   * as "Unassigned" — an error-shaped answer with no error.
+   *
+   * `id` is selected because job_time_entries.agent_id references profiles(id),
+   * NOT profiles.user_id. Those are equal on every row today; the new table
+   * must not inherit that coincidence.
+   */
+  const { data: profiles = [], isError: profilesFailed } = useQuery({
+    queryKey: ["job-detail-profiles"],
     staleTime: 1000 * 60 * 5,
+    queryFn: async (): Promise<ProfileRow[]> =>
+      paginateAll<ProfileRow>((from, to) =>
+        supabase
+          .from("profiles")
+          .select("id, user_id, full_name, avatar_url")
+          .order("id")
+          .range(from, to),
+      ),
   });
 
-  // Techs eligible for scheduling / team assignment (technicians + anyone with an active route)
+  /** Keyed on BOTH ids so a caller need not know which one a column holds. */
+  const profileByAnyId = useMemo(() => {
+    const map = new Map<string, ProfileRow>();
+    for (const p of profiles) {
+      map.set(p.id, p);
+      if (p.user_id) map.set(p.user_id, p);
+    }
+    return map;
+  }, [profiles]);
+
+  const myProfileId = useMemo(() => {
+    if (!user?.id) return null;
+    const mine = profiles.find((p) => p.user_id === user.id);
+    return mine?.id ?? null;
+  }, [profiles, user?.id]);
+
+  /* ── Route techs (scheduling + team assignment) ────────────────────────── */
   const { data: routeTechs = [] } = useQuery({
     queryKey: ["route-techs-for-job"],
     queryFn: () => fetchRouteTechs(),
     staleTime: 1000 * 60 * 5,
   });
 
-  // Fetch team members for this job
+  /* ── Team members ──────────────────────────────────────────────────────
+   * `isError` is destructured on purpose and toggleTeamMember bails on it.
+   * Swallowing this error resolved the query to an empty array, react-query
+   * treated that as "nobody is assigned", and every toggle became an INSERT —
+   * including for people already on the job. Do not remove the guard.
+   */
   const { data: teamMembers = [], isError: teamMembersFailed } = useQuery({
     queryKey: ["job-team-members", id],
-    queryFn: async () => {
-      // toggleTeamMember decides DELETE vs INSERT from this list. Swallowing the
-      // error resolved the query with an empty array, so react-query treated it
-      // as a successful "nobody is assigned" and every toggle became an insert —
-      // including for people already on the job. Throw so it reads as a failure.
+    enabled: !!id,
+    queryFn: async (): Promise<string[]> => {
       const { data, error } = await supabase
         .from("job_team_members")
         .select("agent_id")
         .eq("job_id", id!);
       if (error) throw error;
-      return (data || []).map(r => r.agent_id);
+      return (data || []).map((r) => r.agent_id);
     },
-    enabled: !!id,
   });
 
-  const assignedAgent = agents.find(a => a.user_id === job?.assigned_agent_id);
+  /* ── Notes ─────────────────────────────────────────────────────────────── */
+  const {
+    data: noteRows = [],
+    isError: notesQueryFailed,
+    error: notesQueryError,
+  } = useQuery({
+    queryKey: ["job-notes", id],
+    enabled: !!id,
+    retry: false,
+    queryFn: async (): Promise<JobNoteRow[]> => {
+      const { data, error } = await supabase
+        .from("job_notes")
+        .select("id, body, user_id, created_at")
+        .eq("job_id", id!)
+        .order("created_at", { ascending: false });
+      if (error) throw error;
+      return (data || []) as JobNoteRow[];
+    },
+  });
+  const notesMissing = isMissingRelation(notesQueryError);
+  const notesEnabled = !notesMissing;
+  const notesError = notesQueryFailed && !notesMissing;
 
-  const toggleTeamMember = async (agentId: string) => {
-    if (!id) return;
-    // The default `[]` above is also what a failed load looks like, and the
-    // branch below is DELETE-or-INSERT off exactly that value. Don't write
-    // against a team list we don't actually have.
-    if (teamMembersFailed) {
-      toast({ title: "Team list unavailable", description: "Reload the job before changing its team.", variant: "destructive" });
-      return;
-    }
-    const isAssigned = teamMembers.includes(agentId);
-    // Check errors — the UI used to invalidate regardless, showing a team
-    // state that never actually saved.
-    const { error } = isAssigned
-      ? await supabase.from("job_team_members").delete().eq("job_id", id).eq("agent_id", agentId)
-      : await supabase.from("job_team_members").insert({ job_id: id, agent_id: agentId });
-    if (error) {
-      toast({ title: "Couldn't update team", description: error.message, variant: "destructive" });
-      return;
-    }
-    queryClient.invalidateQueries({ queryKey: ["job-team-members", id] });
+  /* ── Time entries ──────────────────────────────────────────────────────── */
+  const {
+    data: entryRows = [],
+    isError: entriesQueryFailed,
+    error: entriesQueryError,
+  } = useQuery({
+    queryKey: ["job-time-entries", id],
+    enabled: !!id,
+    retry: false,
+    queryFn: async (): Promise<TimeEntryRow[]> => {
+      const { data, error } = await supabase
+        .from("job_time_entries")
+        .select("id, agent_id, started_at, ended_at, duration_minutes, note")
+        .eq("job_id", id!)
+        .order("started_at", { ascending: false });
+      if (error) throw error;
+      return (data || []) as TimeEntryRow[];
+    },
+  });
+  const entriesMissing = isMissingRelation(entriesQueryError);
+  const entriesEnabled = !entriesMissing;
+  const entriesError = entriesQueryFailed && !entriesMissing;
+
+  /**
+   * The signed-in tech's open entry on ANY job. Scoped to their own agent_id:
+   * SELECT is tenant-wide so the office can total everyone's hours, and without
+   * this filter a tech would see a colleague's running clock as their own.
+   * At most one row can exist — the partial unique index guarantees it.
+   */
+  const { data: openEntry = null } = useQuery({
+    queryKey: ["job-time-entry-open", myProfileId],
+    enabled: !!myProfileId && entriesEnabled,
+    retry: false,
+    staleTime: 0,
+    queryFn: async (): Promise<OpenEntryRow | null> => {
+      const { data, error } = await supabase
+        .from("job_time_entries")
+        .select("id, job_id, started_at")
+        .eq("agent_id", myProfileId!)
+        .is("ended_at", null)
+        .order("started_at", { ascending: false })
+        .limit(1);
+      if (error) throw error;
+      return (data?.[0] as OpenEntryRow | undefined) ?? null;
+    },
+  });
+
+  /**
+   * Only when the running clock is on a DIFFERENT job — the component names it
+   * in "You're clocked in on {jobTitle}. Clock out there first." No embed is
+   * used: job_time_entries reaches jobs through a composite FK, and a second
+   * one-row read is cheaper to reason about than an ambiguous embed.
+   */
+  const otherOpenJobId = openEntry && openEntry.job_id !== id ? openEntry.job_id : null;
+  const { data: otherOpenJobTitle } = useQuery({
+    queryKey: ["job-title", otherOpenJobId],
+    enabled: !!otherOpenJobId,
+    queryFn: async (): Promise<string | null> => {
+      const { data, error } = await supabase
+        .from("jobs")
+        .select("title")
+        .eq("id", otherOpenJobId!)
+        .maybeSingle();
+      if (error) throw error;
+      return data?.title ?? null;
+    },
+  });
+
+  /* ── Derived: expenses ─────────────────────────────────────────────────── */
+  const expenseRows = useMemo<JobExpenseRow[]>(
+    () =>
+      expenses.map((e) => ({
+        id: e.id,
+        title: e.title || "Expense",
+        category: e.category,
+        date: e.expense_date,
+        amountCents: e.amount_cents,
+        status: e.status,
+        countsToward: !EXPENSE_EXCLUDED_STATUSES.has(String(e.status || "").toLowerCase()),
+      })),
+    [expenses],
+  );
+  const countedExpenses = useMemo(
+    () => expenseRows.filter((e) => e.countsToward),
+    [expenseRows],
+  );
+  const expenseTotalCents = useMemo(
+    () => countedExpenses.reduce((s, e) => s + e.amountCents, 0),
+    [countedExpenses],
+  );
+
+  /* ── Derived: line items ───────────────────────────────────────────────── */
+  const lineItems = useMemo<JobLineItem[]>(
+    () =>
+      quoteLineItems.map((li) => {
+        const parsed = parseLineDescription(li.description);
+        // `?? 1` not `|| 1`: a stored quantity of 0 is a real value and must
+        // not silently become 1.
+        const quantity = li.quantity ?? 1;
+        const unitPriceCents = li.unit_price_cents ?? li.unit_amount ?? 0;
+        const rawCost = li.product_id ? productCosts?.[li.product_id] : undefined;
+        return {
+          id: li.id,
+          name: parsed.name,
+          // No column stores a meta tier and none is being added.
+          metaLines: [],
+          description: parsed.description,
+          optional: parsed.optional,
+          quantity,
+          // 0 means UNKNOWN here, not free — products_services.unit_cost_cents
+          // is 0 on every row and a rendered $0.00 would be a flattering lie.
+          unitCostCents: rawCost !== undefined && rawCost > 0 ? rawCost : null,
+          unitPriceCents,
+          // `??` not `||` so a legitimate zero total survives.
+          totalCents: li.amount ?? Math.round(quantity * unitPriceCents),
+        };
+      }),
+    [quoteLineItems, productCosts],
+  );
+
+  const nonOptionalSubtotalCents = useMemo(
+    () => lineItems.filter((li) => !li.optional).reduce((s, li) => s + li.totalCents, 0),
+    [lineItems],
+  );
+
+  const lineCostCoverage = useMemo(() => {
+    const total = lineItems.length;
+    const known = lineItems.filter((li) => li.unitCostCents !== null).length;
+    return { known, total };
+  }, [lineItems]);
+
+  /* ── Derived: money ────────────────────────────────────────────────────
+   * Cents first, dollars only as a fallback. Reading only the numeric
+   * jobs.estimated_cost is why the old profitability card reported $0 revenue
+   * on 297 of 298 real jobs.
+   */
+  const estimatedCents = job
+    ? job.estimated_cost_cents || Math.round(Number(job.estimated_cost ?? 0) * 100)
+    : 0;
+  const actualCostCents = job
+    ? job.actual_cost_cents || Math.round(Number(job.actual_cost ?? 0) * 100)
+    : 0;
+
+  let revenueCents = estimatedCents;
+  let revenueSource: JobRevenueSource = estimatedCents > 0 ? "job_estimate" : "none";
+  if (revenueCents === 0 && nonOptionalSubtotalCents > 0) {
+    revenueCents = nonOptionalSubtotalCents;
+    revenueSource = "quote_lines";
+  }
+
+  // NULL means "no cost is tracked". Never 0 — a rendered zero cost is
+  // indistinguishable from a genuinely free job.
+  const hasJobCost = actualCostCents > 0;
+  const hasExpenseCost = countedExpenses.length > 0;
+  const costCents = hasJobCost || hasExpenseCost ? actualCostCents + expenseTotalCents : null;
+  const costSource: JobCostSource =
+    hasJobCost && hasExpenseCost
+      ? "job_actual_and_expenses"
+      : hasJobCost
+        ? "job_actual"
+        : hasExpenseCost
+          ? "expenses"
+          : "none";
+
+  const margin: JobProfitMargin = {
+    revenueCents,
+    revenueSource,
+    costCents,
+    costSource,
+    lineCostCoverage,
   };
-  const handleUpdate = async (updates: Record<string, any>) => {
-    if (!id) return;
-    setUpdating(true);
-    const { error } = await supabase.from("jobs").update(updates as never).eq("id", id);
-    setUpdating(false);
-    if (error) {
-      toast({ title: "Error updating job", description: error.message, variant: "destructive" });
-    } else {
+
+  /* ── Derived: deposit ──────────────────────────────────────────────────
+   * deposit_required_cents is READ DIRECTLY. The old page recomputed it and
+   * DIVIDED a flat deposit by 100 while CollectDeposit, QuoteDetail and
+   * ClientPreviewDialog all MULTIPLY, so a configured $500 flat deposit
+   * rendered here as $5.00. It also gated on `deposit_mode !== "none"`, which
+   * disagreed with every other deposit site in the app.
+   */
+  const depositActive = !!linkedQuote && linkedQuote.deposit_mode === "deposit";
+  const requiredDepositCents =
+    depositActive && linkedQuote.deposit_required_cents > 0
+      ? linkedQuote.deposit_required_cents
+      : null;
+  const depositLabel =
+    requiredDepositCents === null
+      ? null
+      : linkedQuote && linkedQuote.deposit_type === "percent" && linkedQuote.deposit_value
+        ? `Required deposit (${Number(linkedQuote.deposit_value)}%)`
+        : "Required deposit";
+  const outstandingDepositCents =
+    requiredDepositCents === null
+      ? null
+      : Math.max(0, requiredDepositCents - (linkedQuote?.deposit_paid_cents ?? 0));
+
+  const totals: JobTotals = {
+    subtotalCents: linkedQuote ? linkedQuote.subtotal_cents : revenueCents,
+    totalPriceCents: linkedQuote ? linkedQuote.amount_total : estimatedCents,
+    // Job-level, never a line cost.
+    totalCostCents: actualCostCents > 0 ? actualCostCents : null,
+    requiredDepositCents,
+    depositLabel,
+    outstandingDepositCents,
+  };
+
+  const productServiceSource: "quote" | "job_estimate" | "none" = quoteId
+    ? "quote"
+    : estimatedCents > 0
+      ? "job_estimate"
+      : "none";
+
+  /* ── Derived: time entries ─────────────────────────────────────────────── */
+  const timeEntries = useMemo<JobTimeEntry[]>(
+    () =>
+      entryRows.map((row) => ({
+        id: row.id,
+        techId: row.agent_id,
+        techName: profileByAnyId.get(row.agent_id)?.full_name || "Unknown",
+        startedAt: row.started_at,
+        endedAt: row.ended_at,
+        // GENERATED in the database. Never recomputed here — two records of the
+        // same number drift, which is the whole point of the generated column.
+        durationMinutes: row.duration_minutes,
+        note: row.note,
+        isMine: !!myProfileId && row.agent_id === myProfileId,
+      })),
+    [entryRows, profileByAnyId, myProfileId],
+  );
+
+  const totalMinutes = useMemo(
+    () => timeEntries.reduce((s, e) => s + (e.durationMinutes ?? 0), 0),
+    [timeEntries],
+  );
+
+  const myOpenEntry: JobOpenTimeEntry | null = openEntry
+    ? {
+        id: openEntry.id,
+        jobId: openEntry.job_id,
+        jobTitle:
+          openEntry.job_id === id
+            ? job?.title || "this job"
+            : otherOpenJobTitle || "another job",
+        startedAt: openEntry.started_at,
+      }
+    : null;
+
+  /* ── Derived: visits ───────────────────────────────────────────────────── */
+  const visitRows = useMemo<JobVisitRow[]>(
+    () =>
+      visits.map((v) => ({
+        id: v.id,
+        scheduledDate: v.scheduled_date,
+        scheduledTime: v.scheduled_time,
+        // visits has no title column; notes is the instructions field.
+        instructions: v.notes,
+        status: v.status,
+        assignedName: v.agent_id
+          ? profileByAnyId.get(v.agent_id)?.full_name ?? null
+          : null,
+      })),
+    [visits, profileByAnyId],
+  );
+
+  const firstVisitDate = useMemo(() => {
+    const dates = visits.map((v) => v.scheduled_date).filter(Boolean).sort();
+    return dates[0] ?? job?.scheduled_date ?? null;
+  }, [visits, job?.scheduled_date]);
+
+  /* ── Derived: invoices ─────────────────────────────────────────────────── */
+  const invoiceRows = useMemo<JobInvoiceRow[]>(
+    () =>
+      invoices.map((inv) => ({
+        id: inv.id,
+        invoiceNumber: inv.invoice_number,
+        dueDate: inv.due_date,
+        status: inv.status,
+        subject: inv.description,
+        totalCents: inv.amount_due,
+        balanceCents: inv.amount_due - inv.amount_paid,
+      })),
+    [invoices],
+  );
+
+  /* ── Derived: notes ────────────────────────────────────────────────────── */
+  const notes = useMemo<JobNote[]>(
+    () =>
+      noteRows.map((n) => ({
+        id: n.id,
+        body: n.body,
+        authorName: n.user_id
+          ? profileByAnyId.get(n.user_id)?.full_name || "Unknown"
+          : "Unknown",
+        createdAt: n.created_at,
+        canDelete: (!!user?.id && n.user_id === user.id) || canEdit,
+      })),
+    [noteRows, profileByAnyId, user?.id, canEdit],
+  );
+
+  /* ── Writes ────────────────────────────────────────────────────────────
+   * All payloads are OBJECT LITERALS, never a spread variable. The schema
+   * audit resolves a literal's columns; a second dynamic
+   * `.update(updates as never)` would push the pinned unresolved-write count
+   * from 1 to 2 and fail `npm run schema:audit`.
+   */
+
+  const jobLabel = job?.title || (job?.job_number ? `Job #${job.job_number}` : "Job");
+
+  const handleStatusChange = useCallback(
+    async (next: JobStatus) => {
+      if (!id || !job) return;
+      setUpdating(true);
+      const completedAt =
+        next === "complete"
+          ? new Date().toISOString()
+          : job.status === "complete"
+            ? null
+            : job.completed_at;
+      const { error } = await supabase
+        .from("jobs")
+        .update({ status: next, completed_at: completedAt })
+        .eq("id", id);
+      setUpdating(false);
+      if (error) {
+        toast({
+          title: "Error updating job",
+          description: reportDbError("job status", error, {
+            fallback: "The status wasn't saved.",
+          }),
+          variant: "destructive",
+        });
+        return;
+      }
       queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
       toast({ title: "Job updated" });
-      const action = updates.status === "complete" ? "completed" : "updated";
-      logActivity({ action, entityType: "job", entityId: id, entityLabel: job?.title || `Job #${job?.job_number}` });
+      // ActivityFeedSheet and AdminAuditLog deep-link back into this page off
+      // these rows. Dropping the call kills those links with nothing failing.
+      logActivity({
+        action: next === "complete" ? "completed" : "updated",
+        entityType: "job",
+        entityId: id,
+        entityLabel: jobLabel,
+      });
+    },
+    [id, job, queryClient, toast, jobLabel],
+  );
+
+  const handleTitleSave = useCallback(
+    async (nextTitle: string) => {
+      if (!id) return;
+      const trimmed = nextTitle.trim();
+      if (!trimmed) return;
+      setSavingTitle(true);
+      const { error } = await supabase.from("jobs").update({ title: trimmed }).eq("id", id);
+      setSavingTitle(false);
+      if (error) {
+        toast({
+          title: "Couldn't rename the job",
+          description: reportDbError("job title", error, {
+            fallback: "The new name wasn't saved.",
+          }),
+          variant: "destructive",
+        });
+        return;
+      }
+      queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
+      toast({ title: "Job renamed" });
+      logActivity({ action: "updated", entityType: "job", entityId: id, entityLabel: trimmed });
+    },
+    [id, queryClient, toast],
+  );
+
+  const handleReopen = useCallback(async () => {
+    if (!id || !job) return;
+    setUpdating(true);
+    const { error } = await supabase
+      .from("jobs")
+      .update({
+        status: job.scheduled_date ? "scheduled" : "unscheduled",
+        completed_at: null,
+      })
+      .eq("id", id);
+    setUpdating(false);
+    if (error) {
+      toast({
+        title: "Couldn't reopen the job",
+        description: reportDbError("job reopen", error, {
+          fallback: "The job is still closed.",
+        }),
+        variant: "destructive",
+      });
+      return;
     }
-  };
+    queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
+    toast({ title: "Job reopened" });
+    logActivity({ action: "reopened", entityType: "job", entityId: id, entityLabel: jobLabel });
+  }, [id, job, queryClient, toast, jobLabel]);
 
-  const formatCurrency = (val: number) =>
-    `$${val.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const toggleTeamMember = useCallback(
+    async (agentId: string) => {
+      if (!id) return;
+      // The default `[]` above is also what a failed load looks like, and the
+      // branch below is DELETE-or-INSERT off exactly that value. Never write
+      // against a team list we do not actually have.
+      if (teamMembersFailed) {
+        toast({
+          title: "Team list unavailable",
+          description: "Reload the job before changing its team.",
+          variant: "destructive",
+        });
+        return;
+      }
+      const isAssigned = teamMembers.includes(agentId);
+      const { error } = isAssigned
+        ? await supabase.from("job_team_members").delete().eq("job_id", id).eq("agent_id", agentId)
+        : await supabase.from("job_team_members").insert({ job_id: id, agent_id: agentId });
+      if (error) {
+        toast({ title: "Couldn't update team", description: error.message, variant: "destructive" });
+        return;
+      }
+      // Invalidate on SUCCESS only — the UI used to refresh regardless and
+      // show a team state that never actually saved.
+      queryClient.invalidateQueries({ queryKey: ["job-team-members", id] });
+    },
+    [id, teamMembers, teamMembersFailed, queryClient, toast],
+  );
 
-  if (isLoading) {
+  const handleAddNote = useCallback(
+    async (body: string) => {
+      const trimmed = body.trim();
+      if (!id || !trimmed || !user?.id) return;
+      setSavingNote(true);
+      const { error } = await supabase
+        .from("job_notes")
+        .insert({ job_id: id, body: trimmed, user_id: user.id });
+      setSavingNote(false);
+      if (error) {
+        toast({
+          title: "Couldn't save the note",
+          description: reportDbError("job note", error, {
+            fallback: "Your note wasn't saved. Copy it before leaving this page.",
+          }),
+          variant: "destructive",
+        });
+        return;
+      }
+      queryClient.invalidateQueries({ queryKey: ["job-notes", id] });
+      toast({ title: "Note added" });
+    },
+    [id, user?.id, queryClient, toast],
+  );
+
+  const handleDeleteNote = useCallback(
+    async (noteId: string) => {
+      if (!id) return;
+      const { data, error } = await supabase
+        .from("job_notes")
+        .delete()
+        .eq("id", noteId)
+        .select("id");
+      if (error) {
+        toast({
+          title: "Couldn't delete the note",
+          description: reportDbError("job note", error, { fallback: "The note is still there." }),
+          variant: "destructive",
+        });
+        return;
+      }
+      // A DELETE that matched nothing comes back `{ data: [], error: null }` —
+      // which is exactly what an RLS refusal looks like. Do not report success.
+      if (!data || data.length === 0) {
+        toast({
+          title: "Note not deleted",
+          description: "You may not have permission to remove this note.",
+          variant: "destructive",
+        });
+        queryClient.invalidateQueries({ queryKey: ["job-notes", id] });
+        return;
+      }
+      queryClient.invalidateQueries({ queryKey: ["job-notes", id] });
+      toast({ title: "Note deleted" });
+    },
+    [id, queryClient, toast],
+  );
+
+  const invalidateClock = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ["job-time-entries", id] });
+    queryClient.invalidateQueries({ queryKey: ["job-time-entry-open", myProfileId] });
+    // The tech's route screen owns its own open-entry query; keep the two
+    // surfaces from disagreeing about whether a clock is running.
+    queryClient.invalidateQueries({ queryKey: openTimeEntryKey(user?.id) });
+  }, [queryClient, id, myProfileId, user?.id]);
+
+  const handleClockIn = useCallback(async () => {
+    if (!id || !myProfileId) return;
+    setClockBusy(true);
+    const { data, error } = await supabase
+      .from("job_time_entries")
+      .insert({ job_id: id, agent_id: myProfileId })
+      .select("id")
+      .maybeSingle();
+    setClockBusy(false);
+    if (error) {
+      // The database is the real guard: a partial unique index on
+      // (agent_id) where ended_at is null. A double tap on a flaky phone beats
+      // any read-then-insert check, so translate 23505 rather than shouting a
+      // raw Postgres error at a tech.
+      const code = (error as { code?: string }).code;
+      if (code === "23505") {
+        toast({
+          title: "You're already clocked in",
+          description: "Clock out of the job you're on before starting another.",
+          variant: "destructive",
+        });
+        invalidateClock();
+        return;
+      }
+      toast({
+        title: "Couldn't clock in",
+        description: reportDbError("job clock-in", error, {
+          fallback: "Your time wasn't started. Please try again.",
+        }),
+        variant: "destructive",
+      });
+      return;
+    }
+    if (!data) {
+      toast({
+        title: "Couldn't clock in",
+        description: "The clock-in wasn't saved. Please try again.",
+        variant: "destructive",
+      });
+      return;
+    }
+    toast({ title: "Clocked in" });
+    invalidateClock();
+  }, [id, myProfileId, toast, invalidateClock]);
+
+  const handleClockOut = useCallback(
+    async (entryId: string) => {
+      if (!myProfileId) return;
+      setClockBusy(true);
+      const { data, error } = await supabase
+        .from("job_time_entries")
+        .update({ ended_at: new Date().toISOString() })
+        .eq("id", entryId)
+        .eq("agent_id", myProfileId)
+        // Only close an entry that is still open, so a retry after a flaky
+        // response cannot overwrite an ended_at that already landed.
+        .is("ended_at", null)
+        .select("id, duration_minutes");
+      setClockBusy(false);
+      if (error) {
+        toast({
+          title: "Couldn't clock out",
+          description: reportDbError("job clock-out", error, {
+            fallback: "Your hours weren't saved — the clock is still running.",
+          }),
+          variant: "destructive",
+        });
+        invalidateClock();
+        return;
+      }
+      // THE important branch. `data === []` with `error === null` is what an
+      // RLS refusal looks like. Reporting success here would clear the running
+      // timer on screen while the row stayed open in the database — the tech's
+      // hours silently lost, which is the one failure this feature cannot have.
+      if (!data || data.length === 0) {
+        toast({
+          title: "Couldn't clock out",
+          description: "Your hours weren't saved — the clock is still running. Try again.",
+          variant: "destructive",
+        });
+        invalidateClock();
+        return;
+      }
+      const mins = data[0].duration_minutes;
+      toast({
+        title:
+          mins === null || mins === undefined
+            ? "Clocked out"
+            : `Clocked out — ${Math.floor(mins / 60)}h ${mins % 60}m logged`,
+      });
+      invalidateClock();
+    },
+    [myProfileId, toast, invalidateClock],
+  );
+
+  const handleToggleRail = useCallback(() => {
+    setRailCollapsed((prev) => {
+      const next = !prev;
+      writeRailCollapsed(next);
+      return next;
+    });
+  }, []);
+
+  /* ── Job costs CSV ─────────────────────────────────────────────────────── */
+  const downloadCostsCsv = useCallback(() => {
+    const rows: (string | number | null)[][] = [
+      ["Section", "Item", "Detail", "Date", "Quantity", "Unit price", "Amount"],
+    ];
+    for (const li of lineItems) {
+      rows.push([
+        li.optional ? "Line item (optional)" : "Line item",
+        li.name,
+        li.description,
+        "",
+        li.quantity,
+        toDollars(li.unitPriceCents).toFixed(2),
+        toDollars(li.totalCents).toFixed(2),
+      ]);
+    }
+    for (const e of expenseRows) {
+      rows.push([
+        e.countsToward ? "Expense" : `Expense (${e.status || "excluded"})`,
+        e.title,
+        e.category || "",
+        e.date,
+        "",
+        "",
+        toDollars(e.amountCents).toFixed(2),
+      ]);
+    }
+    for (const t of timeEntries) {
+      rows.push([
+        "Time",
+        t.techName,
+        t.note || "",
+        t.startedAt,
+        t.durationMinutes === null ? "" : `${t.durationMinutes} min`,
+        "",
+        // No labour rate exists anywhere in this schema. An amount here would
+        // be fabricated payroll.
+        "",
+      ]);
+    }
+    const csv = rows.map((r) => r.map(csvCell).join(",")).join("\r\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `job-${job?.job_number ?? id}-costs.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [lineItems, expenseRows, timeEntries, job?.job_number, id]);
+
+  /* ── More menu ─────────────────────────────────────────────────────────── */
+  const moreActions = useMemo<JobMoreAction[]>(() => {
+    const closed = job?.status === "complete" || job?.status === "invoiced";
+    return [
+      { key: "reopen", enabled: true, visible: !!canEdit && closed },
+      { key: "create_similar", enabled: true, visible: true },
+      {
+        key: "followup_email",
+        enabled: false,
+        visible: true,
+        disabledReason: "There's no job follow-up email template yet.",
+      },
+      {
+        key: "text_confirmation",
+        enabled: false,
+        visible: true,
+        disabledReason: "This app doesn't send SMS.",
+      },
+      {
+        key: "email_confirmation",
+        enabled: false,
+        visible: true,
+        disabledReason: "There's no booking-confirmation template for jobs yet.",
+      },
+      {
+        key: "collect_signature",
+        enabled: false,
+        visible: true,
+        disabledReason: "Signatures are printed and signed on paper — nothing captures one here.",
+      },
+      { key: "download_costs_csv", enabled: true, visible: true },
+      { key: "print_pdf", enabled: true, visible: true },
+      { key: "view_as_client", enabled: true, visible: true },
+      { key: "edit_job", enabled: true, visible: !!canEdit },
+      { key: "schedule_visit", enabled: true, visible: true },
+    ];
+  }, [job?.status, canEdit]);
+
+  const handleMoreAction = useCallback(
+    (key: JobMoreActionKey) => {
+      if (!job) return;
+      switch (key) {
+        case "reopen":
+          void handleReopen();
+          return;
+        case "create_similar":
+          navigate(`/jobs/new?clone=${job.id}`);
+          return;
+        case "download_costs_csv":
+          downloadCostsCsv();
+          return;
+        case "print_pdf":
+          window.print();
+          return;
+        case "view_as_client":
+          setClientPreviewOpen(true);
+          return;
+        case "edit_job":
+          navigate(`/jobs/new?edit=${job.id}`);
+          return;
+        case "schedule_visit":
+          setScheduleDialogOpen(true);
+          return;
+        default:
+          // followup_email / text_confirmation / email_confirmation /
+          // collect_signature ship disabled with a reason; they never fire.
+          return;
+      }
+    },
+    [job, navigate, handleReopen, downloadCostsCsv],
+  );
+
+  /* ── Loading / not found / failed ─────────────────────────────────────── */
+  if (jobLoading) {
     return (
       <div className="flex items-center justify-center min-h-[60vh]">
         <Loader2 className="h-6 w-6 animate-spin text-primary" />
+      </div>
+    );
+  }
+
+  // A failed read is NOT a missing record. Before this branch existed, an RLS
+  // denial, a network drop and a 400 from a bad column all rendered as "Job not
+  // found", indistinguishable from a job someone deleted.
+  if (jobFailed) {
+    return (
+      <div className="min-h-screen bg-background">
+        <MobileHeader title="Job" showBack />
+        <div className="w-full px-4 md:px-6 py-6">
+          <QueryErrorState
+            title="Couldn't load this job"
+            error={jobError}
+            onRetry={() => void refetchJob()}
+          />
+        </div>
       </div>
     );
   }
@@ -265,644 +1370,448 @@ export default function JobDetail() {
     return (
       <div className="flex flex-col items-center justify-center min-h-[60vh] gap-3">
         <p className="text-muted-foreground">Job not found</p>
-        <Button variant="outline" onClick={() => navigate("/jobs")}>Back to Jobs</Button>
+        <Button variant="outline" onClick={() => navigate("/jobs")}>
+          Back to Jobs
+        </Button>
       </div>
     );
   }
 
-  const sc = statusConfig[job.status] || statusConfig.unscheduled;
-  const StatusIcon = sc.icon;
-  // Only expenses that are actually owed count against job profit.
-  const totalExpenses = expenses
-    .filter((e: any) => !["rejected", "denied", "archived"].includes(String(e.status || "").toLowerCase()))
-    .reduce((s, e) => s + Number(e.amount), 0);
-  const estimatedCost = Number(job.estimated_cost) || 0;
-  const actualCost = Number(job.actual_cost) || 0;
-  const profit = estimatedCost - actualCost - totalExpenses;
+  /* ── Props for the five components ─────────────────────────────────────── */
 
-  // Deposit calculations - use actual paid amount, fall back to quote settings
-  const depositSettingsAmount = (() => {
-    if (!linkedQuote || linkedQuote.deposit_mode === "none" || !linkedQuote.deposit_value) return 0;
-    if (linkedQuote.deposit_type === "percent") {
-      return (linkedQuote.amount_total * Number(linkedQuote.deposit_value)) / 100 / 100;
-    }
-    return Number(linkedQuote.deposit_value) / 100;
-  })();
-  const depositAmount = totalDepositPaidCents > 0 ? totalDepositPaidCents / 100 : depositSettingsAmount;
-  const jobTotal = estimatedCost;
-  const amountRemaining = jobTotal - depositAmount;
+  const customer = job.customers;
+  const location = job.locations;
+
+  const client: JobClientSummary = {
+    id: job.customer_id ?? null,
+    name: customer?.name || "No Client",
+    businessName: customer?.business_name ?? null,
+    isCommercial: customer?.customer_type === "commercial",
+    status: customer?.status ?? null,
+    phone: customer?.phone ?? null,
+    email: customer?.email ?? null,
+    // Owner ruling 5: automatic payments already live on the CUSTOMER. There is
+    // deliberately no job-level column; this row reads and links through.
+    autopayEnabled: customer?.autopay_enabled ?? null,
+  };
+
+  const property: JobPropertySummary = {
+    id: location?.id ?? null,
+    name: location?.name ?? null,
+    address: location?.address ?? null,
+    city: location?.city ?? null,
+    state: location?.state ?? null,
+    zip: location?.zip ?? null,
+  };
+
+  // jobs has NO foreign key to profiles, so `jobs.select("*, profiles(...)")`
+  // is a runtime 400. Resolve client-side. Note jobs.created_by means "who
+  // clicked Save", and it is NULL on every demo-tenant job.
+  const salespersonProfile = job.created_by ? profileByAnyId.get(job.created_by) : undefined;
+  const salesperson: JobPersonSummary | null = salespersonProfile
+    ? {
+        id: salespersonProfile.id,
+        fullName: salespersonProfile.full_name,
+        avatarUrl: salespersonProfile.avatar_url,
+      }
+    : null;
+
+  const quoteLink: JobQuoteLink | null = quoteId
+    ? {
+        id: quoteId,
+        label: linkedQuote?.quote_number
+          ? `Quote #${linkedQuote.quote_number}`
+          : linkedQuote?.subject || "View quote",
+      }
+    : null;
+
+  const derivedStatusLabel =
+    job.status === "complete" && !invoicesFailed && invoices.length === 0
+      ? "Requires Invoicing"
+      : null;
+
+  const jobTypeLabel = job.job_type
+    ? JOB_TYPE_LABELS[job.job_type] || titleCase(job.job_type)
+    : "—";
+
+  const plan: JobPlanBadge | null = company
+    ? { plan: company.plan, status: company.status, trialDaysLeft }
+    : null;
+
+  // A tech clocks in from the job page because the job page IS the field
+  // surface for a job: RouteStopRow navigates job stops to /jobs/:id.
+  const jobOpen = job.status !== "complete" && job.status !== "cancelled";
+  const canClock = jobOpen && !!myProfileId;
+
+  const goToInvoiceCreate = () => navigate(`/invoices/new?jobId=${job.id}`);
+
+  const clockedInHere = !!myOpenEntry && myOpenEntry.jobId === job.id;
 
   return (
-    <div className="min-h-screen bg-background pb-8">
-      {/* Mobile header */}
-      <MobileHeader
-        title="Job"
-        subtitle={job.title}
-        showBack
+    <div className="min-h-screen bg-background pb-24">
+      <MobileHeader title="Job" subtitle={job.title} showBack />
+
+      <JobOverviewHeader
+        jobId={job.id}
+        jobNumber={job.job_number}
+        title={job.title}
+        status={job.status}
+        statusLabel={STATUS_LABELS[job.status]}
+        derivedStatusLabel={derivedStatusLabel}
+        jobTypeLabel={jobTypeLabel}
+        endDate={job.scheduled_date}
+        completedAt={job.completed_at}
+        billingFrequencyLabel={BILLING_FREQUENCY_LABEL}
+        client={client}
+        property={property}
+        salesperson={salesperson}
+        quote={quoteLink}
+        canEdit={canEdit}
+        updating={updating}
+        savingTitle={savingTitle}
+        railCollapsed={railCollapsed}
+        moreActions={moreActions}
+        onStatusChange={(next) => void handleStatusChange(next)}
+        onTitleSave={(next) => void handleTitleSave(next)}
+        onToggleRail={handleToggleRail}
+        onOpenHistory={() => setHistoryOpen(true)}
+        onMoreAction={handleMoreAction}
+        onCreateInvoice={goToInvoiceCreate}
       />
 
-      {/* Desktop header */}
-      <div className="hidden md:block border-b border-border bg-card px-6 py-4">
-        <div className="flex items-center gap-3 text-sm text-muted-foreground mb-3">
-          <button onClick={() => navigate("/jobs")} className="hover:text-foreground transition-colors">Jobs</button>
-          <span>/</span>
-          <span className="text-foreground font-medium truncate">{job.title}</span>
-        </div>
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <Wrench className="h-5 w-5 text-primary" />
-            <h1 className="text-2xl font-bold text-foreground">{job.title}</h1>
-            {canEdit ? (
-              <JobStatusSelect status={job.status} onChange={(v) => handleUpdate({ status: v, completed_at: v === "complete" ? new Date().toISOString() : (job.status === "complete" ? null : job.completed_at) })} disabled={updating} />
-            ) : (
-              <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${sc.color}`}>
-                <span className={`h-1.5 w-1.5 rounded-full ${sc.dot}`} />
-                {sc.label}
-              </span>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            <Button size="sm" onClick={() => setScheduleDialogOpen(true)}>
-              <CalendarDays className="h-4 w-4 mr-1.5" /> Schedule Visit
-            </Button>
-            {canEdit && (
-              <Button variant="outline" size="sm" onClick={() => navigate(`/jobs/new?edit=${job.id}`)}>
-                <Pencil className="h-4 w-4 mr-1.5" /> Edit
-              </Button>
-            )}
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button variant="outline" size="sm">
-                  ··· More Actions
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-56">
-                <MoreActionsContent job={job} navigate={navigate} canEdit={canEdit} handleUpdate={handleUpdate} onViewAsClient={() => setClientPreviewOpen(true)} />
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-        </div>
-      </div>
-
-      <div className="max-w-5xl mx-auto px-4 md:px-6 pt-4 md:pt-6 space-y-6">
-        {/* Mobile status + actions */}
-        <div className="md:hidden flex items-center justify-between gap-2">
-          {canEdit ? (
-            <JobStatusSelect status={job.status} onChange={(v) => handleUpdate({ status: v, completed_at: v === "complete" ? new Date().toISOString() : (job.status === "complete" ? null : job.completed_at) })} disabled={updating} />
-          ) : (
-            <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${sc.color}`}>
-              <span className={`h-1.5 w-1.5 rounded-full ${sc.dot}`} />
-              {sc.label}
-            </span>
-          )}
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="outline" size="sm">
-                ··· More Actions
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-56">
-              <MoreActionsContent job={job} navigate={navigate} canEdit={canEdit} handleUpdate={handleUpdate} onViewAsClient={() => setClientPreviewOpen(true)} />
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-
-        {/* Company header */}
-        <Card>
-          <CardContent className="p-4 md:p-6">
-            <DocumentCompanyHeader />
-          </CardContent>
-        </Card>
-
-        {/* Top section: Property + Contact + Job Details */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {/* Left: Title + Customer + Location */}
-          <div className="md:col-span-2 space-y-4">
-            {/* Customer & Location card */}
+      {/* `minmax(0,1fr)` is not optional: a bare `1fr` lets a wide table blow
+          the grid out and the page body scrolls sideways. */}
+      <div
+        className={cn(
+          "w-full px-4 md:px-6 py-6 grid gap-6",
+          railCollapsed ? "grid-cols-1" : "grid-cols-1 lg:grid-cols-[minmax(0,1fr)_300px]",
+        )}
+      >
+        <div className="min-w-0 space-y-6">
+          {/* Instructions, not notes — jobs.description is written by JobCreate
+              from the line-item descriptions. The whole card is omitted when
+              empty, exactly as before. */}
+          {job.description && (
             <Card>
               <CardContent className="p-4 md:p-6">
-                <div className="flex items-start gap-2 mb-3">
-                  <div>
-                    {(job as any).customers?.customer_type === "commercial" && (job as any).customers?.business_name && (
-                      <p className="text-sm font-medium text-muted-foreground">{(job as any).customers.business_name}</p>
-                    )}
-                    <Link
-                      to={job.customer_id ? `/customer/${job.customer_id}` : "#"}
-                      className="text-lg font-bold text-primary hover:underline"
-                    >
-                      {(job as any).customers?.name || "No Client"}
-                    </Link>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  {/* Property address */}
-                  <div>
-                    <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-1">Property address</p>
-                    {(job as any).locations ? (
-                      <Link to={`/location/${(job as any).locations.id}`} className="text-sm text-foreground hover:text-primary transition-colors">
-                        <div className="flex items-start gap-1.5">
-                          <MapPin className="h-4 w-4 mt-0.5 text-muted-foreground shrink-0" />
-                          <div>
-                            <p>{(job as any).locations.address}</p>
-                            {(job as any).locations.city && (
-                              <p>{(job as any).locations.city}{(job as any).locations.state ? `, ${(job as any).locations.state}` : ""} {(job as any).locations.zip || ""}</p>
-                            )}
-                          </div>
-                        </div>
-                      </Link>
-                    ) : (
-                      <p className="text-sm text-muted-foreground">No property assigned</p>
-                    )}
-                  </div>
-
-                  {/* Contact details */}
-                  <div>
-                    <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-1">Contact details</p>
-                    <div className="space-y-1">
-                      {(job as any).customers?.phone && (
-                        <div className="flex items-center gap-1.5 text-sm">
-                          <Phone className="h-3.5 w-3.5 text-muted-foreground" />
-                          <PhoneLink phone={(job as any).customers.phone} className="text-foreground hover:text-primary">
-                            {(job as any).customers.phone}
-                          </PhoneLink>
-                        </div>
-                      )}
-
-                      {(job as any).customers?.email && (
-                        <div className="flex items-center gap-1.5 text-sm">
-                          <Mail className="h-3.5 w-3.5 text-muted-foreground" />
-                          <a href={`mailto:${(job as any).customers.email}`} className="text-foreground hover:text-primary truncate">
-                            {(job as any).customers.email}
-                          </a>
-                        </div>
-                      )}
-                      {!(job as any).customers?.phone && !(job as any).customers?.email && (
-                        <p className="text-sm text-muted-foreground">No contact info</p>
-                      )}
-                    </div>
-                  </div>
-                </div>
+                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-2">
+                  Description
+                </p>
+                <p className="text-sm text-foreground whitespace-pre-wrap">{job.description}</p>
               </CardContent>
             </Card>
+          )}
 
-            {/* Description */}
-            {job.description && (
-              <Card>
-                <CardContent className="p-4 md:p-6">
-                  <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-2">Description</p>
-                  <p className="text-sm text-foreground whitespace-pre-wrap">{job.description}</p>
-                </CardContent>
-              </Card>
-            )}
-          </div>
-
-          {/* Right: Job details sidebar */}
-          <div>
+          {/* Priority + the team picker. Neither has a home in the reference
+              layout, and both exist on the page this replaces — the team
+              toggle in particular carries the data-corruption guard. */}
+          {(canEdit || teamMembers.length > 0) && (
             <Card>
-              <CardHeader className="pb-2 px-4 pt-4">
-                <CardTitle className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">Job details</CardTitle>
-              </CardHeader>
-              <CardContent className="px-4 pb-4 space-y-3">
-                <DetailRow label="Job #" value={`#${job.job_number}`} />
-                <Separator />
-                <DetailRow label="Job type" value={jobTypeLabels[job.job_type] || job.job_type} />
-                <Separator />
-                <DetailRow label="Priority" value={priorityLabels[job.priority] || job.priority} />
-                <Separator />
-                <DetailRow
-                  label="Scheduled"
-                  value={job.scheduled_date ? format(new Date(job.scheduled_date + "T12:00:00"), "MMM d, yyyy") : "Not scheduled"}
-                />
-                {job.scheduled_time && (
-                  <>
-                    <Separator />
-                    <DetailRow label="Time" value={job.scheduled_time} />
-                  </>
-                )}
-                <Separator />
-                <DetailRow
-                  label="Salesperson"
-                  value={
-                    <div className="flex items-center gap-1.5">
-                      <User className="h-3.5 w-3.5 text-muted-foreground" />
-                      <span>{assignedAgent?.full_name || "Unassigned"}</span>
-                    </div>
-                  }
-                />
-                {(canEdit || teamMembers.length > 0) && (
-                  <>
-                    <Separator />
-                    <div className="text-sm">
-                      <div className="flex items-center justify-between">
-                        <span className="text-muted-foreground">Team</span>
-                        {canEdit && (
-                          <Popover>
-                            <PopoverTrigger asChild>
-                              <Button variant="ghost" size="sm" className="h-6 px-2 text-xs">
-                                <Pencil className="h-3 w-3 mr-1" /> Edit
-                              </Button>
-                            </PopoverTrigger>
-                            <PopoverContent align="end" className="w-64 p-2">
-                              <p className="text-xs font-semibold text-muted-foreground px-2 py-1">Assign team members</p>
-                              <div className="max-h-64 overflow-y-auto">
-                                {routeTechs.length === 0 && <p className="text-xs text-muted-foreground px-2 py-2">No techs available.</p>}
-                                {routeTechs.map((t) => (
-                                  <label key={t.user_id} className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-muted cursor-pointer text-sm">
-                                    <Checkbox
-                                      checked={teamMembers.includes(t.user_id)}
-                                      onCheckedChange={() => toggleTeamMember(t.user_id)}
-                                    />
-                                    <span>{t.full_name || "Unnamed"}</span>
-                                  </label>
-                                ))}
-                              </div>
-                            </PopoverContent>
-                          </Popover>
-                        )}
+              <CardContent className="p-4 md:p-6">
+                <div className="flex items-center justify-between mb-3">
+                  <h2 className="text-base font-bold text-foreground">Assignment</h2>
+                  <Badge variant="outline" className="text-xs">
+                    {PRIORITY_LABELS[job.priority]} priority
+                  </Badge>
+                </div>
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-1.5">
+                      Team
+                    </p>
+                    {teamMembersFailed ? (
+                      <p className="text-sm text-destructive">
+                        Couldn't load the team for this job.
+                      </p>
+                    ) : teamMembers.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {teamMembers.map((agentId) => {
+                          const person =
+                            profileByAnyId.get(agentId) ||
+                            routeTechs.find((t) => t.user_id === agentId);
+                          return (
+                            <Badge key={agentId} variant="secondary" className="text-xs">
+                              {person?.full_name || "Unnamed"}
+                            </Badge>
+                          );
+                        })}
                       </div>
-                      {teamMembers.length > 0 ? (
-                        <div className="flex flex-wrap gap-1 mt-1">
-                          {teamMembers.map(agentId => {
-                            const a = agents.find(ag => ag.user_id === agentId) || routeTechs.find(ag => ag.user_id === agentId);
-                            return a ? (
-                              <Badge key={agentId} variant="secondary" className="text-xs">
-                                {a.full_name}
-                              </Badge>
-                            ) : null;
-                          })}
+                    ) : (
+                      <p className="text-sm text-muted-foreground">None assigned</p>
+                    )}
+                  </div>
+                  {canEdit && (
+                    <Popover>
+                      <PopoverTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-11 w-11 md:h-7 md:w-7 text-muted-foreground hover:text-foreground shrink-0"
+                          aria-label="Edit team"
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent align="end" className="w-64 p-2">
+                        <p className="text-xs font-semibold text-muted-foreground px-2 py-1">
+                          Assign team members
+                        </p>
+                        <div className="max-h-64 overflow-y-auto">
+                          {routeTechs.length === 0 && (
+                            <p className="text-xs text-muted-foreground px-2 py-2">
+                              No techs available.
+                            </p>
+                          )}
+                          {routeTechs.map((t) => (
+                            <label
+                              key={t.user_id}
+                              className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-muted cursor-pointer text-sm"
+                            >
+                              <Checkbox
+                                checked={teamMembers.includes(t.user_id)}
+                                onCheckedChange={() => void toggleTeamMember(t.user_id)}
+                              />
+                              <span>{t.full_name || "Unnamed"}</span>
+                            </label>
+                          ))}
                         </div>
-                      ) : (
-                        <p className="text-xs text-muted-foreground mt-1">None assigned</p>
-                      )}
-                    </div>
-                  </>
-                )}
-                {job.quote_id && (
-                  <>
-                    <Separator />
-                    <DetailRow
-                      label="From quote"
-                      value={
-                        <Link to={`/quotes/${job.quote_id}`} className="text-primary hover:underline text-sm">
-                          View Quote
-                        </Link>
-                      }
-                    />
-                  </>
-                )}
-                {depositAmount > 0 && (
-                  <>
-                    <Separator />
-                    <DetailRow
-                      label="Down payment"
-                      value={
-                        <span className="text-success-on-surface font-semibold">{formatCurrency(depositAmount)}</span>
-                      }
-                    />
-                    <Separator />
-                    <DetailRow
-                      label="Remaining balance"
-                      value={
-                        <span className={`font-semibold ${amountRemaining > 0 ? "text-amber-600" : "text-success-on-surface"}`}>
-                          {formatCurrency(Math.max(0, amountRemaining))}
-                        </span>
-                      }
-                    />
-                  </>
-                )}
-                {job.completed_at && (
-                  <>
-                    <Separator />
-                    <DetailRow label="Completed" value={format(new Date(job.completed_at), "MMM d, yyyy h:mm a")} />
-                  </>
-                )}
-                <Separator />
-                <DetailRow label="Created" value={format(new Date(job.created_at), "MMM d, yyyy")} />
+                      </PopoverContent>
+                    </Popover>
+                  )}
+                </div>
               </CardContent>
             </Card>
+          )}
+
+          {/* The rail is NOT collapsible below lg — margin and notes are useful
+              on a phone. It renders inline here and disappears at lg, where the
+              real rail takes over. */}
+          <div className="lg:hidden">
+            <JobInsightsRail
+              collapsed={false}
+              expanded={marginExpanded}
+              onToggleExpanded={() => setMarginExpanded((v) => !v)}
+              plan={plan}
+              margin={margin}
+              lowMarginThresholdPct={LOW_MARGIN_THRESHOLD_PCT}
+              showCosts={showCosts}
+              notes={notes}
+              notesEnabled={notesEnabled}
+              notesError={notesError}
+              savingNote={savingNote}
+              onAddNote={(body) => void handleAddNote(body)}
+              onDeleteNote={(noteId) => void handleDeleteNote(noteId)}
+            />
           </div>
+
+          <JobProductService
+            items={lineItems}
+            totals={totals}
+            source={productServiceSource}
+            quoteId={quoteId}
+            jobId={job.id}
+            jobTitle={job.title}
+            canEdit={canEdit}
+            showCosts={showCosts}
+            // The quote read and the product-cost read feed the same table; a
+            // failure in either means the rows on screen are not the rows.
+            itemsError={lineItemsFailed || quoteFailed || productCostsFailed}
+            onEdit={() =>
+              quoteId ? navigate(`/quotes/${quoteId}`) : navigate(`/jobs/new?edit=${job.id}`)
+            }
+          />
+
+          <JobCostTracking
+            jobId={job.id}
+            entries={timeEntries}
+            entriesEnabled={entriesEnabled}
+            // Deliberately NOT folded in with profilesFailed, unlike visits
+            // below: an unresolved tech name renders "Unknown", which asserts
+            // nothing false, and the hours and totals are still correct. An
+            // unresolved VISIT tech renders the italic "Unassigned", which
+            // does assert something false, so that one takes the error state.
+            entriesError={entriesError}
+            totalMinutes={totalMinutes}
+            // No labour rate exists in this schema — profiles has no rate
+            // column and company_settings has mileage only. Hours, and say so.
+            laborCostCents={null}
+            myOpenEntry={myOpenEntry}
+            canClock={canClock}
+            // There is no manual time-entry form in this codebase, and shipping
+            // a button that silently does nothing is worse than not shipping
+            // one. See follow-ups.
+            canManageEntries={false}
+            clockBusy={clockBusy}
+            onClockIn={() => void handleClockIn()}
+            onClockOut={(entryId) => void handleClockOut(entryId)}
+            onAddManualEntry={() => undefined}
+            expenses={expenseRows}
+            expensesError={expensesFailed}
+            expenseTotalCents={expenseTotalCents}
+            onAddExpense={() => navigate(`/expenses?new=1&jobId=${job.id}`)}
+          />
+
+          <JobScheduleBilling
+            jobId={job.id}
+            visits={visitRows}
+            visitsError={visitsFailed || profilesFailed}
+            statusFilter={visitStatusFilter}
+            onStatusFilterChange={setVisitStatusFilter}
+            firstVisitDate={firstVisitDate}
+            checklistsLabel={CHECKLISTS_LABEL}
+            checklistsEditable={false}
+            // jobs.scheduled_time is a single TEXT start; no window is stored.
+            arrivalWindowLabel={job.scheduled_time || "Anytime"}
+            arrivalWindowEditable={false}
+            onScheduleVisit={() => setScheduleDialogOpen(true)}
+            onOpenVisit={(visitId) => navigate(`/visit/${visitId}`)}
+            reminderSentence={REMINDER_SENTENCE}
+            invoices={invoiceRows}
+            invoicesError={invoicesFailed}
+            onCreateInvoice={goToInvoiceCreate}
+            onOpenInvoice={(invoiceId) => navigate(`/invoices/${invoiceId}`)}
+          />
+
+          <JobPhotos
+            jobId={job.id}
+            locationId={job.property_id ?? null}
+            location={
+              location
+                ? {
+                    id: location.id,
+                    name: location.name,
+                    address: location.address,
+                    city: location.city,
+                    state: location.state,
+                    zip: location.zip,
+                  }
+                : undefined
+            }
+          />
+
+          {/* Print block: the company header identifies the printout, and the
+              contract and signature lines follow it. */}
+          {(docSettings?.job_contract_disclaimer || docSettings?.job_show_signature_line) && (
+            <Card>
+              <CardContent className="p-4 md:p-6">
+                <DocumentCompanyHeader />
+              </CardContent>
+            </Card>
+          )}
+
+          {docSettings?.job_contract_disclaimer && (
+            <Card>
+              <CardContent className="p-4 md:p-6">
+                <h2 className="text-base font-bold text-foreground mb-2">Contract / Disclaimer</h2>
+                <p className="text-sm text-muted-foreground whitespace-pre-wrap">
+                  {docSettings.job_contract_disclaimer}
+                </p>
+              </CardContent>
+            </Card>
+          )}
+
+          {docSettings?.job_show_signature_line && (
+            <Card>
+              <CardContent className="p-4 md:p-6 space-y-6">
+                <h2 className="text-base font-bold text-foreground">Client Acceptance</h2>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-8 pt-4">
+                  <div>
+                    <div className="border-b border-foreground/40 h-10" />
+                    <p className="text-xs text-muted-foreground mt-1">Client signature</p>
+                  </div>
+                  <div>
+                    <div className="border-b border-foreground/40 h-10" />
+                    <p className="text-xs text-muted-foreground mt-1">Date</p>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
+          <RecordProvenance record={job} className="px-1" />
         </div>
 
-        {/* Profitability bar */}
-        {estimatedCost > 0 && (
-          <Card>
-            <CardContent className="p-4 md:p-6">
-              <div className="flex items-center justify-between mb-3">
-                <p className="text-sm font-semibold text-foreground">Line Profitability</p>
-                <div className="flex items-center gap-4 text-xs">
-                  <span className="text-muted-foreground">Total Price <span className="font-bold text-foreground">{formatCurrency(estimatedCost)}</span></span>
-                  <span className="text-muted-foreground">Expenses <span className="font-bold text-foreground">{formatCurrency(totalExpenses)}</span></span>
-                  <span className="text-muted-foreground">Profit <span className={`font-bold ${profit >= 0 ? "text-success-on-surface" : "text-destructive"}`}>{formatCurrency(profit)}</span></span>
-                </div>
-              </div>
-              <div className="w-full bg-muted rounded-full h-2.5">
-                <div
-                  className={`h-2.5 rounded-full transition-all ${profit >= 0 ? "bg-success" : "bg-destructive"}`}
-                  style={{ width: `${Math.min(100, Math.max(5, estimatedCost > 0 ? ((estimatedCost - actualCost - totalExpenses) / estimatedCost) * 100 : 0))}%` }}
-                />
-              </div>
-            </CardContent>
-          </Card>
+        {/* The lg+ rail. Below lg the copy above renders inline instead, so the
+            two are mutually exclusive and never both mount. */}
+        {!railCollapsed && (
+          <div className="hidden lg:block">
+            <JobInsightsRail
+              collapsed={false}
+              expanded={marginExpanded}
+              onToggleExpanded={() => setMarginExpanded((v) => !v)}
+              plan={plan}
+              margin={margin}
+              lowMarginThresholdPct={LOW_MARGIN_THRESHOLD_PCT}
+              showCosts={showCosts}
+              notes={notes}
+              notesEnabled={notesEnabled}
+              notesError={notesError}
+              savingNote={savingNote}
+              onAddNote={(body) => void handleAddNote(body)}
+              onDeleteNote={(noteId) => void handleDeleteNote(noteId)}
+            />
+          </div>
         )}
-
-        {/* Line Items */}
-        <Card>
-          <CardContent className="p-4 md:p-6">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-base font-bold text-foreground">Line Items</h2>
-            </div>
-            {(() => {
-              // Parse stored "name: description" / "[OPTIONAL] " format from quote lines
-              const parsed = quoteLineItems.map((li) => {
-                let raw = (li.description || "").trim();
-                const optional = raw.startsWith("[OPTIONAL] ");
-                if (optional) raw = raw.slice("[OPTIONAL] ".length);
-                const idx = raw.indexOf(":");
-                const name = idx >= 0 ? raw.slice(0, idx).trim() : raw;
-                const desc = idx >= 0 ? raw.slice(idx + 1).trim() : "";
-                return {
-                  id: li.id,
-                  name: name || "—",
-                  description: desc,
-                  optional,
-                  quantity: li.quantity || 1,
-                  unitAmount: li.unit_amount || 0,
-                  totalAmount: (li.amount ?? (li.quantity || 1) * (li.unit_amount || 0)),
-                };
-              });
-              const hasQuoteItems = parsed.length > 0;
-
-              if (hasQuoteItems) {
-                const totalCents = parsed.filter(p => !p.optional).reduce((s, p) => s + p.totalAmount, 0);
-                return isMobile ? (
-                  <div className="space-y-2">
-                    {parsed.map((p) => (
-                      <MobileLineItem
-                        key={p.id}
-                        name={p.optional ? `[OPTIONAL] ${p.name}` : p.name}
-                        description={p.description || undefined}
-                        quantity={p.quantity}
-                        unitAmount={p.unitAmount}
-                        totalAmount={p.totalAmount}
-                      />
-                    ))}
-                    <div className="flex justify-end pt-2">
-                      <span className="text-sm font-semibold text-foreground">{formatCurrency(totalCents / 100)}</span>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="border border-border rounded-lg overflow-hidden">
-                    <Table>
-                      <TableHeader>
-                        <TableRow className="bg-muted/30">
-                          <TableHead className="text-xs">PRODUCT / SERVICE</TableHead>
-                          <TableHead className="text-xs text-right">QTY</TableHead>
-                          <TableHead className="text-xs text-right">UNIT</TableHead>
-                          <TableHead className="text-xs text-right">TOTAL</TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {parsed.map((p) => (
-                          <TableRow key={p.id}>
-                            <TableCell className="text-sm">
-                              <div className="font-medium text-foreground">{p.optional ? `[OPTIONAL] ${p.name}` : p.name}</div>
-                              {p.description && <div className="text-xs text-muted-foreground mt-0.5 whitespace-pre-wrap">{p.description}</div>}
-                            </TableCell>
-                            <TableCell className="text-sm text-right">{p.quantity}</TableCell>
-                            <TableCell className="text-sm text-right">{formatCurrency(p.unitAmount / 100)}</TableCell>
-                            <TableCell className="text-sm text-right font-medium">{formatCurrency(p.totalAmount / 100)}</TableCell>
-                          </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
-                    <div className="flex justify-end p-3 border-t border-border">
-                      <span className="text-sm font-semibold text-foreground">{formatCurrency(totalCents / 100)}</span>
-                    </div>
-                  </div>
-                );
-              }
-
-              if (estimatedCost > 0 || actualCost > 0) {
-                return isMobile ? (
-                  <div>
-                    <MobileLineItem
-                      name={job.title}
-                      quantity={1}
-                      unitAmount={estimatedCost * 100}
-                      totalAmount={estimatedCost * 100}
-                    />
-                  </div>
-                ) : (
-                  <div className="border border-border rounded-lg overflow-hidden">
-                    <Table>
-                      <TableHeader>
-                        <TableRow className="bg-muted/30">
-                          <TableHead className="text-xs">PRODUCT / SERVICE</TableHead>
-                          <TableHead className="text-xs text-right">COST</TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        <TableRow>
-                          <TableCell className="text-sm">{job.title}</TableCell>
-                          <TableCell className="text-sm text-right font-medium">{formatCurrency(estimatedCost)}</TableCell>
-                        </TableRow>
-                      </TableBody>
-                    </Table>
-                    <div className="flex justify-end p-3 border-t border-border">
-                      <span className="text-sm font-semibold text-foreground">{formatCurrency(estimatedCost)}</span>
-                    </div>
-                  </div>
-                );
-              }
-
-              return <p className="text-sm text-muted-foreground">No line items yet.</p>;
-            })()}
-          </CardContent>
-        </Card>
-
-        {/* Expenses */}
-        <Card>
-          <CardContent className="p-4 md:p-6">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-base font-bold text-foreground">Expenses</h2>
-              <Button variant="outline" size="sm" onClick={() => navigate(`/expenses?jobId=${job.id}`)}>
-                New Expense
-              </Button>
-            </div>
-            {expenses.length > 0 ? (
-              <div className="border border-border rounded-lg overflow-hidden">
-                <Table>
-                  <TableHeader>
-                    <TableRow className="bg-muted/30">
-                      <TableHead className="text-xs">TITLE</TableHead>
-                      <TableHead className="text-xs">CATEGORY</TableHead>
-                      <TableHead className="text-xs">DATE</TableHead>
-                      <TableHead className="text-xs text-right">AMOUNT</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {expenses.map((e) => (
-                      <TableRow key={e.id}>
-                        <TableCell className="text-sm">{e.title}</TableCell>
-                        <TableCell className="text-sm text-muted-foreground">{e.category || "—"}</TableCell>
-                        <TableCell className="text-sm text-muted-foreground">
-                          {format(new Date(e.expense_date + "T12:00:00"), "MMM d, yyyy")}
-                        </TableCell>
-                        <TableCell className="text-sm text-right font-medium">{formatCurrency(Number(e.amount))}</TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-                <div className="flex justify-end p-3 border-t border-border">
-                  <span className="text-sm font-semibold">Total: {formatCurrency(totalExpenses)}</span>
-                </div>
-              </div>
-            ) : (
-              <p className="text-sm text-muted-foreground">Use an expense or vehicle log to track the costs of this job.</p>
-            )}
-          </CardContent>
-        </Card>
-
-        {/* Visits */}
-        <Card>
-          <CardContent className="p-4 md:p-6">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-base font-bold text-foreground">Visits</h2>
-            </div>
-            {visits.length > 0 ? (
-              <div className="space-y-2">
-                {visits.map((v) => {
-                  const agent = agents.find(a => a.user_id === v.agent_id);
-                  return (
-                    <Link
-                      key={v.id}
-                      to={`/visit/${v.id}`}
-                      className="flex items-center justify-between p-3 rounded-lg border border-border hover:bg-muted/30 transition-colors"
-                    >
-                      <div className="flex items-center gap-3">
-                        <CalendarDays className="h-4 w-4 text-muted-foreground" />
-                        <span className="text-sm font-medium text-primary">
-                          {format(new Date(v.scheduled_date + "T12:00:00"), "MMM d, yyyy")}
-                        </span>
-                      </div>
-                      <span className="text-sm text-muted-foreground">{agent?.full_name || "Not assigned yet"}</span>
-                    </Link>
-                  );
-                })}
-              </div>
-            ) : (
-              <p className="text-sm text-muted-foreground">No visits recorded.</p>
-            )}
-          </CardContent>
-        </Card>
-
-        {/* Invoices */}
-        <Card>
-          <CardContent className="p-4 md:p-6">
-            <div className="flex items-center justify-between mb-3">
-              <h2 className="text-base font-bold text-foreground">Invoices</h2>
-              <Button variant="outline" size="sm" onClick={() => navigate(`/invoices/new?jobId=${job.id}`)}>
-                Create Invoice
-              </Button>
-            </div>
-            {invoices.length > 0 ? (
-              <div className="border border-border rounded-lg overflow-hidden">
-                <Table>
-                  <TableHeader>
-                    <TableRow className="bg-muted/30">
-                      <TableHead className="text-xs">INVOICE</TableHead>
-                      <TableHead className="text-xs">DUE DATE</TableHead>
-                      <TableHead className="text-xs">STATUS</TableHead>
-                      <TableHead className="text-xs">SUBJECT</TableHead>
-                      <TableHead className="text-xs text-right">BALANCE</TableHead>
-                      <TableHead className="text-xs text-right">TOTAL</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {invoices.map((inv) => {
-                      const invStatus = inv.status === "paid"
-                        ? "text-success-on-surface"
-                        : inv.status === "void" ? "text-destructive" : "text-amber-600";
-                      return (
-                        <TableRow key={inv.id} className="cursor-pointer hover:bg-muted/30" onClick={() => navigate(`/invoices/${inv.id}`)}>
-                          <TableCell className="text-sm text-primary font-medium">#{inv.invoice_number}</TableCell>
-                          <TableCell className="text-sm text-muted-foreground">
-                            {inv.due_date ? format(new Date(inv.due_date + "T12:00:00"), "MMM d, yyyy") : "—"}
-                          </TableCell>
-                          <TableCell>
-                            <Badge variant="outline" className={`text-xs ${invStatus}`}>
-                              {inv.status.charAt(0).toUpperCase() + inv.status.slice(1)}
-                            </Badge>
-                          </TableCell>
-                          <TableCell className="text-sm text-muted-foreground">{inv.description || "—"}</TableCell>
-                          <TableCell className="text-sm text-right">{formatCurrency((inv.amount_due - inv.amount_paid) / 100)}</TableCell>
-                          <TableCell className="text-sm text-right font-medium">{formatCurrency(inv.amount_due / 100)}</TableCell>
-                        </TableRow>
-                      );
-                    })}
-                  </TableBody>
-                </Table>
-                {invoices.length > 0 && (
-                  <div className="flex justify-end p-3 border-t border-border gap-6">
-                    <span className="text-sm text-muted-foreground">Total</span>
-                    <span className="text-sm font-semibold">{formatCurrency(invoices.reduce((s, i) => s + i.amount_due, 0) / 100)}</span>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <p className="text-sm text-muted-foreground">No invoices linked to this job.</p>
-            )}
-          </CardContent>
-        </Card>
-
-
-        {/* Contract / Disclaimer (from global settings) */}
-        {docSettings?.job_contract_disclaimer && (
-          <Card>
-            <CardContent className="p-4 md:p-6">
-              <h2 className="text-base font-bold text-foreground mb-2">Contract / Disclaimer</h2>
-              <p className="text-sm text-muted-foreground whitespace-pre-wrap">{docSettings.job_contract_disclaimer}</p>
-            </CardContent>
-          </Card>
-        )}
-
-        {/* Signature line (from global settings) */}
-        {docSettings?.job_show_signature_line && (
-          <Card>
-            <CardContent className="p-4 md:p-6 space-y-6">
-              <h2 className="text-base font-bold text-foreground">Client Acceptance</h2>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-8 pt-4">
-                <div>
-                  <div className="border-b border-foreground/40 h-10" />
-                  <p className="text-xs text-muted-foreground mt-1">Client signature</p>
-                </div>
-                <div>
-                  <div className="border-b border-foreground/40 h-10" />
-                  <p className="text-xs text-muted-foreground mt-1">Date</p>
-                </div>
-              </div>
-            </CardContent>
-          </Card>
-        )}
-
-        <RecordProvenance record={job as any} className="px-1" />
-
-        {/* Photos */}
-        <JobPhotos
-          jobId={job.id}
-          locationId={job.property_id ?? null}
-          location={(job as any).locations ? {
-            id: (job as any).locations.id,
-            name: (job as any).locations.name,
-            address: (job as any).locations.address,
-            city: (job as any).locations.city,
-            state: (job as any).locations.state,
-            zip: (job as any).locations.zip,
-          } : undefined}
-        />
       </div>
 
+      {/* Mobile sticky action bar. The page root's pb-24 exists for this. */}
+      <div
+        className={cn(
+          "md:hidden fixed bottom-0 left-0 right-0 z-50 bg-card/95 backdrop-blur-sm border-t border-border px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] flex gap-2 items-stretch",
+          keyboardVisible && "hidden",
+        )}
+      >
+        {canClock && clockedInHere ? (
+          <Button
+            variant="destructive"
+            className="flex-1 h-11 gap-2 text-sm font-semibold"
+            disabled={clockBusy}
+            onClick={() => myOpenEntry && void handleClockOut(myOpenEntry.id)}
+          >
+            <Square className="h-4 w-4" /> Clock Out
+          </Button>
+        ) : canClock && !myOpenEntry ? (
+          <Button
+            className="flex-1 h-11 gap-2 text-sm font-semibold"
+            disabled={clockBusy || !entriesEnabled}
+            onClick={() => void handleClockIn()}
+          >
+            <Play className="h-4 w-4" /> Clock In
+          </Button>
+        ) : (
+          <Button
+            className="flex-1 h-11 gap-2 text-sm font-semibold"
+            onClick={goToInvoiceCreate}
+          >
+            Create Invoice
+          </Button>
+        )}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="outline" size="icon" className="h-11 w-11 shrink-0">
+              <MoreHorizontal className="h-4 w-4" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-56">
+            <DropdownMenuItem onClick={() => setScheduleDialogOpen(true)}>
+              Schedule Visit
+            </DropdownMenuItem>
+            {canEdit && (
+              <DropdownMenuItem onClick={() => navigate(`/jobs/new?edit=${job.id}`)}>
+                Edit Job
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuItem onClick={goToInvoiceCreate}>Create Invoice</DropdownMenuItem>
+            <DropdownMenuItem onClick={() => setClientPreviewOpen(true)}>
+              View as Client
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+
+      {/* Mounted below the early returns on purpose: ScheduleVisitDialog seeds
+          its state from `job` at MOUNT with no re-seeding effect, so hoisting
+          it above the job query would open it with no tech pre-selected. */}
       <ScheduleVisitDialog
         open={scheduleDialogOpen}
         onOpenChange={setScheduleDialogOpen}
@@ -917,66 +1826,8 @@ export default function JobDetail() {
         data={job}
         docSettings={docSettings}
       />
+
+      <ActivityFeedSheet open={historyOpen} onOpenChange={setHistoryOpen} />
     </div>
-  );
-}
-
-function DetailRow({ label, value }: { label: string; value: React.ReactNode }) {
-  return (
-    <div className="flex items-center justify-between text-sm">
-      <span className="text-muted-foreground">{label}</span>
-      <span className="font-medium text-foreground text-right">{value}</span>
-    </div>
-  );
-}
-
-
-function JobStatusSelect({ status, onChange, disabled }: { status: string; onChange: (v: string) => void; disabled?: boolean }) {
-  return (
-    <Select value={status} onValueChange={onChange} disabled={disabled}>
-      <SelectTrigger className="h-8 w-[160px] text-xs font-semibold">
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value="unscheduled">Unscheduled</SelectItem>
-        <SelectItem value="scheduled">Scheduled</SelectItem>
-        <SelectItem value="in_progress">In Progress</SelectItem>
-        <SelectItem value="complete">Completed</SelectItem>
-        <SelectItem value="invoiced">Invoiced</SelectItem>
-        <SelectItem value="cancelled">Cancelled</SelectItem>
-      </SelectContent>
-    </Select>
-  );
-}
-
-function MoreActionsContent({ job, navigate, canEdit, handleUpdate, onViewAsClient }: {
-  job: any;
-  navigate: (path: string) => void;
-  canEdit: boolean;
-  handleUpdate: (updates: Record<string, any>) => Promise<void>;
-  onViewAsClient: () => void;
-}) {
-  return (
-    <>
-      {canEdit && job.status !== "complete" && job.status !== "cancelled" && (
-        <DropdownMenuItem onClick={() => handleUpdate({ status: "complete", completed_at: new Date().toISOString() })}>
-          <Lock className="h-4 w-4 mr-2" /> Close Job
-        </DropdownMenuItem>
-      )}
-      <DropdownMenuItem onClick={() => navigate(`/jobs/new?clone=${job.id}`)}>
-        <Copy className="h-4 w-4 mr-2" /> Create Similar Job
-      </DropdownMenuItem>
-      <DropdownMenuSeparator />
-      <DropdownMenuItem onClick={() => navigate(`/invoices/new?jobId=${job.id}`)}>
-        <Receipt className="h-4 w-4 mr-2" /> Create Invoice
-      </DropdownMenuItem>
-      <DropdownMenuSeparator />
-      <DropdownMenuItem onClick={() => window.print()}>
-        <Printer className="h-4 w-4 mr-2" /> Print
-      </DropdownMenuItem>
-      <DropdownMenuItem onClick={onViewAsClient}>
-        <Eye className="h-4 w-4 mr-2" /> View as Client
-      </DropdownMenuItem>
-    </>
   );
 }
