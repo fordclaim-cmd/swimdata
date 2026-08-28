@@ -155,6 +155,38 @@ function getInitials(name: string) {
     .toUpperCase();
 }
 
+/**
+ * A ZERO-ROW WRITE IS A SUCCESS IN POSTGRES. An UPDATE or DELETE that RLS
+ * refuses returns {data: [], error: null}, so a handler that checks only
+ * `error` announces "5 job(s) deleted" over five rows that never moved.
+ *
+ * Every bulk write on this page therefore `.select("id")`s the affected rows
+ * back and hands the two counts here. `requested` is what the operator picked;
+ * `affected` is what the database actually returned. A partial refusal says so
+ * out loud — "3 of 5 restored" is worth more than a confident, false 5.
+ */
+function bulkOutcomeToast(
+  affected: number,
+  requested: number,
+  pastTense: string,
+): { title: string; description?: string; variant?: "destructive" } {
+  if (affected === 0) {
+    return {
+      title: `No jobs ${pastTense}`,
+      description: `None of the ${requested} selected job(s) could be ${pastTense} — you may not have permission.`,
+      variant: "destructive",
+    };
+  }
+  if (affected < requested) {
+    return {
+      title: `${affected} of ${requested} job(s) ${pastTense}`,
+      description: `The other ${requested - affected} could not be ${pastTense} — you may not have permission.`,
+      variant: "destructive",
+    };
+  }
+  return { title: `${requested} job(s) ${pastTense}` };
+}
+
 export default function Jobs() {
   const navigate = useNavigate();
   const { user, isAdmin, isManager } = useAuth();
@@ -364,8 +396,21 @@ export default function Jobs() {
 
   const handleBulkDeleteJobs = async () => {
     if (showTrash && deleteConfirmText.toLowerCase() !== "delete") return;
-    setBulkDeleting(true);
     const ids = Array.from(selectedIds);
+    // Same guard handleRestoreJobs has. The selection can empty out underneath
+    // an open dialog (the filter-change effect above clears it), and without
+    // this the empty `.in("id", [])` round-tripped for nothing and
+    // bulkOutcomeToast reported "None of the 0 selected job(s) could be
+    // permanently deleted" — a failure message for a delete nobody asked for.
+    // The dialog is dismissed rather than left sitting behind a button that
+    // silently does nothing.
+    if (ids.length === 0) {
+      setShowDeleteConfirm(false);
+      setDeleteConfirmText("");
+      return;
+    }
+    setBulkDeleting(true);
+    let affected = 0;
     if (showTrash) {
       // Collect linked location_photos storage paths before hard-deleting so we can
       // best-effort clean the storage bucket after the DB delete succeeds.
@@ -373,31 +418,56 @@ export default function Jobs() {
       // the last chance to learn those paths. An unbound failure here produced an
       // empty list that looked like "no photos" and the hard delete went ahead
       // anyway, orphaning every blob permanently. Don't delete on an unknown.
+      // job_id rides along so the sweep can be narrowed to the jobs that the
+      // delete below actually removed.
+      /* soft-delete-ok: must include trashed photos or their storage blobs are stranded forever with no row left pointing at them */
       const { data: linkedPhotos, error: photoLookupError } = await supabase
         .from("location_photos")
-        .select("photo_url")
+        .select("photo_url, job_id")
         .in("job_id", ids);
       if (photoLookupError) {
         setBulkDeleting(false);
         toast({ title: "Delete cancelled", description: `Couldn't list the photos attached to these jobs (${photoLookupError.message}), so nothing was deleted.`, variant: "destructive" });
         return;
       }
-      const { error } = await supabase.from("jobs").delete().in("id", ids);
+      // `.select("id")` is what makes an RLS refusal visible: without it this
+      // returns {data: null, error: null} and every id looks deleted.
+      /* soft-delete-ok: this IS empty-the-trash, reached only from the trash view (showTrash) -- it operates on trashed rows by definition */
+      const { data: deletedRows, error } = await supabase
+        .from("jobs")
+        .delete()
+        .in("id", ids)
+        .select("id");
       setBulkDeleting(false);
       if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
-      const paths = (linkedPhotos || []).map((p: any) => p.photo_url).filter(Boolean);
+      const deletedIds = new Set((deletedRows ?? []).map((r) => r.id));
+      affected = deletedIds.size;
+      // Sweep storage only for jobs that are genuinely gone. Sweeping the whole
+      // selection after a partial refusal would strip the photos off jobs that
+      // are still sitting in the trash, and those blobs do not come back.
+      const paths = (linkedPhotos || [])
+        .filter((p) => !!p.job_id && deletedIds.has(p.job_id))
+        .map((p) => p.photo_url)
+        .filter(Boolean);
       if (paths.length) {
         const { removeStoredPaths } = await import("@/lib/storage-utils");
         removeStoredPaths(paths).catch(() => {});
       }
-      toast({ title: `${ids.length} job(s) permanently deleted` });
+      toast(bulkOutcomeToast(affected, ids.length, "permanently deleted"));
     } else {
-      const { error } = await supabase.from("jobs").update({ deleted_at: new Date().toISOString() }).in("id", ids);
+      const { data: trashedRows, error } = await supabase
+        .from("jobs")
+        .update({ deleted_at: new Date().toISOString() })
+        .in("id", ids)
+        .select("id");
       setBulkDeleting(false);
       if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
-      toast({ title: `${ids.length} job(s) moved to trash` });
+      affected = trashedRows?.length ?? 0;
+      toast(bulkOutcomeToast(affected, ids.length, "moved to trash"));
     }
-    setSelectedIds(new Set());
+    // Rows that were refused stay selected so the operator can see which ones
+    // are still there and act on them; clearing would hide the failure.
+    if (affected === ids.length) setSelectedIds(new Set());
     setShowDeleteConfirm(false);
     setDeleteConfirmText("");
     invalidateJobs();
@@ -406,12 +476,21 @@ export default function Jobs() {
   const handleRestoreJobs = async () => {
     if (restoring) return;
     const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
     setRestoring(true);
-    const { error } = await supabase.from("jobs").update({ deleted_at: null }).in("id", ids);
+    // Mirrors JobDetail's handleRestore: an RLS-refused UPDATE is
+    // {data: [], error: null}, so the restored ids have to be read back before
+    // anything is claimed on screen.
+    const { data: restoredRows, error } = await supabase
+      .from("jobs")
+      .update({ deleted_at: null })
+      .in("id", ids)
+      .select("id");
     setRestoring(false);
     if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
-    toast({ title: `${ids.length} job(s) restored` });
-    setSelectedIds(new Set());
+    const restored = restoredRows?.length ?? 0;
+    toast(bulkOutcomeToast(restored, ids.length, "restored"));
+    if (restored === ids.length) setSelectedIds(new Set());
     invalidateJobs();
   };
 

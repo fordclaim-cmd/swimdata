@@ -48,6 +48,21 @@ interface LineItem {
   optional: boolean;
   image_file: File | null;
   image_preview: string | null;
+  /**
+   * The catalogue row this line was priced from, or null for a free-typed line.
+   * Persisted to quote_line_items.product_id, which is the ONLY route by which
+   * the job page can find a line's cost: quote_line_items has no cost column
+   * (its columns are id, quote_id, product_id, description, quantity,
+   * unit_price_cents, taxable, sort_order, company_id, unit_amount, amount), so
+   * JobDetail resolves cost by joining product_id -> products_services.
+   * unit_cost_cents. Left null and the job page can only say "cost not tracked".
+   *
+   * Cleared the moment the user retypes the Name field: at that point the line
+   * is no longer the catalogue item, and a stale id would attribute one
+   * product's cost to another product's price — a fabricated margin, which is
+   * worse than an honest em dash.
+   */
+  product_id: string | null;
 }
 
 export default function QuoteCreate() {
@@ -92,7 +107,7 @@ export default function QuoteCreate() {
     { amount: 0, description: "Payment 2", isDeposit: false },
   ]);
   const [lineItems, setLineItems] = useState<LineItem[]>([
-    { id: makeLineId(), name: "", description: "", quantity: 1, unit_amount: 0, optional: false, image_file: null, image_preview: null },
+    { id: makeLineId(), name: "", description: "", quantity: 1, unit_amount: 0, optional: false, image_file: null, image_preview: null, product_id: null },
   ]);
   const [addLineItemOpen, setAddLineItemOpen] = useState(false);
 
@@ -228,7 +243,7 @@ export default function QuoteCreate() {
 
   if (!canAccess) return <Navigate to="/home" replace />;
 
-  const addLineItem = () => setLineItems(prev => [...prev, { id: makeLineId(), name: "", description: "", quantity: 1, unit_amount: 0, optional: false, image_file: null, image_preview: null }]);
+  const addLineItem = () => setLineItems(prev => [...prev, { id: makeLineId(), name: "", description: "", quantity: 1, unit_amount: 0, optional: false, image_file: null, image_preview: null, product_id: null }]);
 
   const updateLineItem = (idx: number, field: keyof LineItem, value: any) => {
     setLineItems(prev => prev.map((li, i) => i === idx ? { ...li, [field]: value } : li));
@@ -367,6 +382,12 @@ export default function QuoteCreate() {
           unit_amount: Math.round(li.unit_amount * 100),
           amount: Math.round(li.quantity * li.unit_amount * 100),
           sort_order: i,
+          // The catalogue row this line came from. Null for a free-typed line,
+          // which is legitimate — the job page renders an em dash for those
+          // rather than inventing a cost. There is deliberately no cost written
+          // here: quote_line_items carries no cost column, so cost is resolved
+          // downstream by joining this id to products_services.unit_cost_cents.
+          product_id: li.product_id,
         };
       }));
 
@@ -542,6 +563,11 @@ export default function QuoteCreate() {
                       optional: false,
                       image_file: null,
                       image_preview: null,
+                      // The catalogue row the sheet priced this line from, so a
+                      // line added on mobile records its source the same way the
+                      // desktop ProductServicePicker below does. Null only for a
+                      // line typed by hand, which has no catalogue row.
+                      product_id: item.product_id,
                     })),
                   ]);
                 }}
@@ -565,6 +591,8 @@ export default function QuoteCreate() {
                         optional: false,
                         image_file: null,
                         image_preview: null,
+                        // Priced from the catalogue, so record WHICH catalogue row.
+                        product_id: product.id,
                       },
                     ]);
                   }}
@@ -1184,7 +1212,14 @@ function LineItemRow({
           <Label className="text-xs text-muted-foreground">Name ℹ️</Label>
           <Input
             value={item.name}
-            onChange={e => { onUpdate("name", e.target.value); setNameOpen(true); }}
+            onChange={e => {
+              onUpdate("name", e.target.value);
+              // Typing over the name means this is no longer the catalogue row
+              // that was picked, so drop the link rather than let one product's
+              // cost be reported against another product's price.
+              if (item.product_id) onUpdate("product_id", null);
+              setNameOpen(true);
+            }}
             onFocus={() => setNameOpen(true)}
             placeholder="Search or type product/service name"
             className={`mt-1 h-11 ${showNameError ? "border-destructive ring-1 ring-destructive" : ""}`}
@@ -1201,6 +1236,10 @@ function LineItemRow({
                     onUpdate("name", p.name);
                     onUpdate("description", p.description || "");
                     onUpdate("unit_amount", productPrice(p));
+                    // Record WHICH catalogue row was picked. Without this the
+                    // line keeps the catalogue's price and loses every trace of
+                    // where it came from, and the job page can never find a cost.
+                    onUpdate("product_id", p.id);
                     setNameOpen(false);
                   }}
                 >

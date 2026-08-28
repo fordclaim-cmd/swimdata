@@ -64,6 +64,17 @@ interface EditLineItem {
   image_url: string | null;
   image_file: File | null;
   image_preview: string | null;
+  /**
+   * The catalogue row this line was priced from, or null for a free-typed line.
+   * Persisted to quote_line_items.product_id, which is the ONLY route by which
+   * the job page can find a line's cost — quote_line_items carries no cost
+   * column, so JobDetail joins product_id -> products_services.unit_cost_cents.
+   *
+   * Carried through editing on purpose: handleSaveLineItems deletes every row
+   * and re-inserts, so a field that is not read in startEditLineItems and
+   * written back on save is silently destroyed by the first edit.
+   */
+  product_id: string | null;
 }
 
 export default function QuoteDetail() {
@@ -298,6 +309,10 @@ export default function QuoteDetail() {
           unit_amount: Math.round(li.unit_amount * 100),
           amount: Math.round(li.quantity * li.unit_amount * 100),
           sort_order: idx,
+          // Preserved across the delete-and-re-insert above. No cost is written
+          // here — quote_line_items has no cost column; cost is resolved
+          // downstream from products_services via this id.
+          product_id: li.product_id,
         };
       }));
       if (inserts.length > 0) {
@@ -351,6 +366,7 @@ export default function QuoteDetail() {
         image_url: li.image_url || null,
         image_file: null,
         image_preview: null,
+        product_id: li.product_id ?? null,
       };
     }));
     // Set totals editing state from current quote
@@ -369,7 +385,7 @@ export default function QuoteDetail() {
   };
 
   const addEditLineItem = () => {
-    setEditLineItems(prev => [...prev, { id: crypto.randomUUID(), name: "", description: "", quantity: 1, unit_amount: 0, optional: false, image_url: null, image_file: null, image_preview: null }]);
+    setEditLineItems(prev => [...prev, { id: crypto.randomUUID(), name: "", description: "", quantity: 1, unit_amount: 0, optional: false, image_url: null, image_file: null, image_preview: null, product_id: null }]);
   };
 
   const removeEditLineItem = (idx: number) => {
@@ -468,6 +484,10 @@ export default function QuoteDetail() {
           unit_amount: li.unit_amount,
           amount: li.amount,
           sort_order: li.sort_order,
+          // The copy is the same work priced from the same catalogue rows, so it
+          // inherits the links. Dropping them here would make "Create Similar"
+          // quietly produce a quote whose job can never show a cost.
+          product_id: li.product_id ?? null,
         }));
         const { error: liErr } = await supabase.from("quote_line_items").insert(rows);
         if (liErr) throw liErr;
@@ -976,6 +996,8 @@ export default function QuoteDetail() {
                           image_url: null,
                           image_file: null,
                           image_preview: null,
+                          // Priced from the catalogue, so record WHICH catalogue row.
+                          product_id: product.id,
                         }]);
                       }}
                     />
@@ -1543,7 +1565,14 @@ function EditableLineItemRow({
           <Label className="text-xs text-muted-foreground">Name</Label>
           <Input
             value={item.name}
-            onChange={e => { onUpdate("name", e.target.value); setNameOpen(true); }}
+            onChange={e => {
+              onUpdate("name", e.target.value);
+              // Typing over the name means this is no longer the catalogue row
+              // that was picked, so drop the link rather than let one product's
+              // cost be reported against another product's price.
+              if (item.product_id) onUpdate("product_id", null);
+              setNameOpen(true);
+            }}
             onFocus={() => setNameOpen(true)}
             placeholder="Search or type product/service name"
             className="mt-1 h-11"
@@ -1560,6 +1589,9 @@ function EditableLineItemRow({
                     onUpdate("name", p.name);
                     onUpdate("description", p.description || "");
                     onUpdate("unit_amount", productPrice(p));
+                    // Record WHICH catalogue row was picked, so the job page can
+                    // resolve this line's cost from products_services.
+                    onUpdate("product_id", p.id);
                     setNameOpen(false);
                   }}
                 >

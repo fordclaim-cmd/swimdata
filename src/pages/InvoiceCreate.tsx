@@ -10,7 +10,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   Plus, Loader2, X, Trash2, Search, UserPlus, User,
   ChevronDown, ChevronRight, Mail, MessageSquare, CreditCard,
-  MapPin, Phone, ReceiptText as ReceiptTextIcon,
+  MapPin, Phone, ReceiptText as ReceiptTextIcon, AlertTriangle,
 } from "lucide-react";
 import InlineProductPicker from "@/components/InlineProductPicker";
 import { Button } from "@/components/ui/button";
@@ -141,16 +141,28 @@ export default function InvoiceCreate() {
   const [generatingSubLink, setGeneratingSubLink] = useState(false);
 
   // Pre-populate from job
-  const { data: jobData } = useQuery({
+  //
+  // `isError` is destructured and BLOCKS below, it is not decoration. This read
+  // is the only thing that can tell us whether the job is in the trash, so
+  // swallowing its failure (it used to `return null`) meant a job that could
+  // not be read was billed exactly like a healthy one. `deleted_at` arrives
+  // with `select("*")`.
+  const {
+    data: jobData,
+    isLoading: jobLoading,
+    isError: jobReadFailed,
+    refetch: refetchJob,
+  } = useQuery({
     queryKey: ["job-for-invoice", jobId],
     queryFn: async () => {
       if (!jobId) return null;
+      /* soft-delete-ok: reads deleted_at ON PURPOSE -- `trashedJob` blocks prefill and renders the "job is in the trash" screen, which a fence would collapse into a generic not-found */
       const { data: job, error } = await supabase
         .from("jobs")
         .select("*, customers(name, email, phone)")
         .eq("id", jobId)
         .single();
-      if (error) return null;
+      if (error) throw error;
       let items: LineItemInput[] = [];
       let depositPaidCents = 0;
       let quoteTotal = 0;
@@ -216,8 +228,28 @@ export default function InvoiceCreate() {
     enabled: !!jobId && canAccess,
   });
 
+  /* ── THE TRASH FENCE ─────────────────────────────────────────────────────
+   * JobDetail's banner tells the office that a job in the trash "can't be
+   * scheduled, invoiced, edited or clocked against until it's restored", and
+   * that page's own buttons honour it. THE ROUTE DID NOT.
+   * /invoices/new?jobId=<trashed job id> prefilled from the deleted job's
+   * quote, applied its deposit credit, and would create — and finalize, and
+   * email — a real invoice for work that had been deleted. Nothing downstream
+   * re-checks: manage-invoices takes the job_id it is handed.
+   *
+   * The check belongs HERE, where the job id arrives, not on a button
+   * somewhere: a button can be bypassed by typing the URL, this cannot.
+   */
+  const trashedJob = !!jobData?.job?.deleted_at;
+  /** Blocked while the job read is still in doubt — see the render guard. */
+  const jobBlocked = !!jobId && (trashedJob || jobReadFailed);
+
   useEffect(() => {
-    if (jobData && !prepopulated) {
+    // Never prefill from a job that is in the trash. The form is not rendered
+    // in that case, but a form that is merely hidden and still holds a deleted
+    // job's line items and deposit credit is one refactor away from sending
+    // them.
+    if (jobData && !prepopulated && !jobData.job.deleted_at) {
       const { job, items, depositPaidCents, quoteId, quoteTaxRate, quoteDiscountCents } = jobData;
       setSelectedCustomerId(job.customer_id || "");
       setSelectedLocationId(job.property_id || "");
@@ -487,6 +519,103 @@ export default function InvoiceCreate() {
 
   if (!canAccess) return <Navigate to="/home" replace />;
 
+  /* ── The fence, rendered ──────────────────────────────────────────────────
+   * Deliberately NOT a redirect. Bouncing to /invoices looks like the app
+   * dropped the click, loses which job was meant, and teaches nobody why. The
+   * page states the reason, names the job, and offers the one way out.
+   */
+  if (jobId && jobLoading) {
+    return (
+      <div className="flex items-center justify-center min-h-[60vh]">
+        <Loader2 className="h-6 w-6 animate-spin text-primary" />
+      </div>
+    );
+  }
+
+  if (jobId && trashedJob) {
+    const jobLabel = jobData?.job?.job_number ? `Job #${jobData.job.job_number}` : "This job";
+    const deletedOn = (() => {
+      const raw = jobData?.job?.deleted_at;
+      if (!raw) return null;
+      const d = new Date(raw);
+      return isNaN(d.getTime()) ? null : d.toLocaleDateString();
+    })();
+    return (
+      <div className="min-h-screen bg-background">
+        <div className="w-full max-w-2xl px-4 md:px-8 py-8">
+          <div className="rounded-lg border-2 border-destructive/60 bg-destructive/10 p-5 flex flex-col sm:flex-row gap-4">
+            <Trash2 className="h-5 w-5 text-destructive shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1 space-y-3">
+              <div>
+                <p className="text-sm font-bold text-destructive">
+                  {jobLabel} is in the trash
+                </p>
+                <p className="text-sm text-muted-foreground">
+                  {deletedOn ? `It was deleted ${deletedOn}. ` : ""}
+                  An invoice can&apos;t be raised against a deleted job — billing a
+                  customer for work that was deleted is exactly what the trash is
+                  there to prevent. Restore the job first, then create the invoice
+                  from it.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button onClick={() => navigate(`/jobs/${jobId}`)} className="h-10">
+                  Open {jobLabel} to restore it
+                </Button>
+                <Button variant="outline" onClick={() => navigate("/invoices/new")} className="h-10">
+                  Start an invoice with no job
+                </Button>
+                <Button variant="ghost" onClick={() => navigate("/invoices")} className="h-10">
+                  Back to Invoices
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // A failed read is NOT "the job is fine". We cannot see whether it is in the
+  // trash, so we do not bill against it — and we say that rather than
+  // pretending the job simply has nothing to prefill.
+  if (jobId && jobReadFailed) {
+    return (
+      <div className="min-h-screen bg-background">
+        <div className="w-full max-w-2xl px-4 md:px-8 py-8">
+          <div className="rounded-lg border border-border bg-card p-5 flex flex-col sm:flex-row gap-4">
+            <AlertTriangle className="h-5 w-5 text-destructive shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1 space-y-3">
+              <div>
+                <p className="text-sm font-bold text-foreground">
+                  Couldn&apos;t load the job for this invoice
+                </p>
+                <p className="text-sm text-muted-foreground">
+                  The job couldn&apos;t be read, so there&apos;s no way to tell whether
+                  it&apos;s still live or in the trash — and its line items and any
+                  deposit already paid would be missing from the invoice. Nothing has
+                  been created. Try again, or start an invoice that isn&apos;t linked
+                  to a job.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button onClick={() => void refetchJob()} className="h-10">
+                  Try again
+                </Button>
+                <Button variant="outline" onClick={() => navigate("/invoices/new")} className="h-10">
+                  Start an invoice with no job
+                </Button>
+                <Button variant="ghost" onClick={() => navigate("/invoices")} className="h-10">
+                  Back to Invoices
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const addLineItem = () =>
     setLineItems((prev) => [...prev, { description: "", detailDescription: "", quantity: 1, unit_amount: 0 }]);
 
@@ -535,6 +664,20 @@ export default function InvoiceCreate() {
   };
 
   const handleSave = async (andSend = false, stayOnPage = false) => {
+    // Belt and braces. The render guard above means this form is not on screen
+    // for a trashed or unreadable job, but this is the function that spends
+    // money and it must not depend on a `return` several hundred lines away
+    // surviving every future edit.
+    if (jobBlocked) {
+      toast({
+        title: trashedJob ? "This job is in the trash" : "Couldn't check this job",
+        description: trashedJob
+          ? "Restore the job before invoicing against it."
+          : "The job couldn't be read, so nothing was billed. Try again.",
+        variant: "destructive",
+      });
+      return null;
+    }
     if (!selectedCustomerId) {
       toast({ title: "Select a customer", variant: "destructive" });
       return;

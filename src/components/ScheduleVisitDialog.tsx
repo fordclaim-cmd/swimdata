@@ -40,8 +40,23 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
   const customerPhoneHref = useTelHref(job?.customers?.phone);
   const today = format(new Date(), "yyyy-MM-dd");
 
+  // The seeds for the fields that start from `job`, shared by the useState
+  // initializers and by the reset on close so the two can never drift.
+  const seedAgentIds = () => (job?.assigned_agent_id ? [job.assigned_agent_id] : []);
+  const seedLineItems = () => [
+    {
+      description: jobTypeLabels[job?.job_type] || job?.title || "Service",
+      qty: 1,
+      unitPrice: 0,
+    },
+  ];
 
-  const [visitTitle, setVisitTitle] = useState("");
+  // null means "the user has not touched the title", so the field keeps
+  // tracking the computed default. Once they type — INCLUDING typing it empty —
+  // the string they left behind is what the field shows and what we save. The
+  // old `""` seed with a `visitTitle || defaultTitle` fallback made an emptied
+  // field snap back to the default, so a title could not be cleared.
+  const [visitTitle, setVisitTitle] = useState<string | null>(null);
   const [instructions, setInstructions] = useState("");
   const [startDate, setStartDate] = useState(today);
   const [endDate, setEndDate] = useState(today);
@@ -49,22 +64,48 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
   const [endTime, setEndTime] = useState("");
   const [anyTime, setAnyTime] = useState(true);
   const [scheduleLater, setScheduleLater] = useState(false);
-  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>(
-    job?.assigned_agent_id ? [job.assigned_agent_id] : []
-  );
+  const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>(seedAgentIds);
   const [saving, setSaving] = useState(false);
 
-  const [lineItems, setLineItems] = useState<{ description: string; qty: number; unitPrice: number }[]>([
-    {
-      description: jobTypeLabels[job?.job_type] || job?.title || "Service",
-      qty: 1,
-      unitPrice: 0,
-    },
-  ]);
+  const [lineItems, setLineItems] =
+    useState<{ description: string; qty: number; unitPrice: number }[]>(seedLineItems);
+
+  /**
+   * This dialog is mounted PERSISTENTLY by src/pages/JobDetail.tsx, so nothing
+   * unmounts it between visits and no state clears itself. Every close path
+   * therefore has to put the form back to its seeded state: the title is now
+   * PERSISTED to visits.title, so a title (or instructions, or a line item)
+   * left over from one visit would silently ride along on the next visit
+   * scheduled from the same page.
+   */
+  const resetForm = () => {
+    setVisitTitle(null);
+    setInstructions("");
+    setStartDate(today);
+    setEndDate(today);
+    setStartTime("");
+    setEndTime("");
+    setAnyTime(true);
+    setScheduleLater(false);
+    setSelectedAgentIds(seedAgentIds());
+    setLineItems(seedLineItems());
+  };
+
+  // The single close path — the overlay/Escape close Radix drives, Cancel, and
+  // a successful Save all go through here, so none of them can skip the reset.
+  const closeWith = (next: boolean) => {
+    if (!next) resetForm();
+    onOpenChange(next);
+  };
 
   const customerName = job?.customers?.name || "Customer";
   const jobTypeLabel = jobTypeLabels[job?.job_type] || job?.job_type || "";
-  const defaultTitle = `${customerName} - ${jobTypeLabel}`;
+  // Joined from the parts that exist. A job with no job_type used to render —
+  // and would now SAVE — a title ending in a dangling " - ".
+  const defaultTitle = [customerName, jobTypeLabel].filter(Boolean).join(" - ");
+  // What the "Visit title" field is showing, which is what Save must store:
+  // the user is looking at this string and clicking Save on it.
+  const effectiveTitle = visitTitle ?? defaultTitle;
 
   const addLineItem = () => {
     setLineItems([...lineItems, { description: "", qty: 1, unitPrice: 0 }]);
@@ -114,7 +155,15 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
         // on 100% of rows). Jobs are one-off only, so write the constant.
         visit_type: "one_off" as const,
         status: "scheduled" as const,
-        notes: instructions || null,
+        // The title this dialog has always collected finally has somewhere to
+        // land (visits.title, nullable text). Save what the field is SHOWING,
+        // not just what was typed into it: an untouched field is the default
+        // the user read and accepted, and storing nothing for it would make two
+        // visits that looked identical on screen differ in the database. A
+        // whitespace-only title is stored as NULL, not as " " — the job page
+        // must be able to tell "no title" from "a title made of spaces".
+        title: effectiveTitle.trim() || null,
+        notes: instructions.trim() || null,
         scheduled_time: anyTime ? null : (startTime || null),
         job_id: job.id || null,
       }).select("id").single();
@@ -139,7 +188,7 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
       queryClient.invalidateQueries({ queryKey: ["job-detail"] });
       queryClient.invalidateQueries({ queryKey: ["job-team-members"] });
       toast({ title: "Visit scheduled successfully" });
-      onOpenChange(false);
+      closeWith(false);
     } catch (err: any) {
       toast({ title: "Error scheduling visit", description: err.message, variant: "destructive" });
     } finally {
@@ -148,7 +197,7 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={closeWith}>
       <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto p-0">
         <DialogHeader className="p-6 pb-0">
           <DialogTitle className="text-xl font-bold">Schedule a visit</DialogTitle>
@@ -162,7 +211,7 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
               <div>
                 <Label className="text-xs text-muted-foreground">Visit title</Label>
                 <Input
-                  value={visitTitle || defaultTitle}
+                  value={effectiveTitle}
                   onChange={(e) => setVisitTitle(e.target.value)}
                   className="h-9"
                 />
@@ -392,7 +441,7 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
 
           {/* Footer */}
           <div className="flex items-center justify-between pt-2">
-            <Button variant="ghost" onClick={() => onOpenChange(false)}>
+            <Button variant="ghost" onClick={() => closeWith(false)}>
               Cancel
             </Button>
             <Button onClick={handleSave} disabled={saving}>

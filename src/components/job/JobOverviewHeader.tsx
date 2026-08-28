@@ -135,6 +135,14 @@ export interface JobOverviewHeaderProps {
   salesperson: JobPersonSummary | null;
   quote: JobQuoteLink | null;
   canEdit: boolean;
+  /**
+   * The job is soft-deleted (jobs.deleted_at is set). The page still renders it
+   * — Jobs.tsx's trash view links straight here — but the ONE money control
+   * this component owns, "Create Invoice", is withdrawn. Everything else
+   * editable in this header already follows `canEdit`, which the parent turns
+   * off for a trashed job.
+   */
+  trashed: boolean;
   updating: boolean;
   savingTitle: boolean;
   railCollapsed: boolean;
@@ -293,6 +301,7 @@ export default function JobOverviewHeader({
   salesperson,
   quote,
   canEdit,
+  trashed,
   updating,
   savingTitle,
   railCollapsed,
@@ -438,7 +447,14 @@ export default function JobOverviewHeader({
   const statusControl = canEdit ? (
     <div className="flex items-center gap-2">
       <Select value={status} onValueChange={handleStatusChange} disabled={updating}>
-        <SelectTrigger className="h-8 w-[160px] text-xs font-semibold">
+        {/*
+          SelectTrigger renders role="combobox", which is NOT a name-from-content
+          role: neither the selected status inside SelectValue nor the placeholder
+          contributes to this control's accessible name, so it announced as an
+          unlabelled combobox and getByRole("combobox", { name: ... }) matched
+          nothing on this page. Same fix as CustomerCombobox.tsx.
+        */}
+        <SelectTrigger aria-label="Job status" className="h-8 w-[160px] text-xs font-semibold">
           <SelectValue placeholder={statusLabel} />
         </SelectTrigger>
         <SelectContent>
@@ -502,6 +518,11 @@ export default function JobOverviewHeader({
                     if (e.key === "Escape") setEditingTitle(false);
                   }}
                   disabled={savingTitle}
+                  // The other unnamed control in this header: no <label>, no
+                  // placeholder, so the inline rename field announced as a bare
+                  // edit box. It replaces the <h1> when open, so the heading is
+                  // not there to name it either.
+                  aria-label="Job title"
                   className="h-9 text-base font-semibold"
                   autoFocus
                 />
@@ -557,11 +578,18 @@ export default function JobOverviewHeader({
               The ONE primary action. Default solid variant = the brand blue.
               Never `success` — green means paid/complete in this app and the
               brand primary is never used as a status signal.
+
+              Gone entirely on a trashed job rather than disabled: the trash
+              banner directly above already says why, and a greyed primary
+              button next to it would only ask the reader to work that out
+              twice.
             */}
-            <Button size="sm" className="gap-1.5" onClick={onCreateInvoice}>
-              <Receipt className="h-4 w-4" />
-              Create Invoice
-            </Button>
+            {!trashed && (
+              <Button size="sm" className="gap-1.5" onClick={onCreateInvoice}>
+                <Receipt className="h-4 w-4" />
+                Create Invoice
+              </Button>
+            )}
 
             <Button
               variant="ghost"

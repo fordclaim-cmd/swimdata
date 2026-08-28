@@ -8,10 +8,27 @@ import AddLineItemSheet from "@/components/AddLineItemSheet";
 
 type Product = ProductService;
 
+/**
+ * What one picked line hands back to the page that opened the sheet.
+ *
+ * `product_id` is the catalogue row the line came from, or null for a line the
+ * user typed by hand. It used to be dropped here: the sheet flattened the
+ * ProductService down to four display fields, so every line added on MOBILE
+ * reached QuoteCreate/InvoiceCreate/JobCreate with no idea which catalogue row
+ * priced it -- and the cost column on the job page had nothing to look up.
+ */
+export interface PickedLineItem {
+  description: string;
+  detailDescription: string;
+  quantity: number;
+  unit_amount: number;
+  product_id: string | null;
+}
+
 interface LineItemPickerSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onItemsSelected: (items: { description: string; detailDescription: string; quantity: number; unit_amount: number }[]) => void;
+  onItemsSelected: (items: PickedLineItem[]) => void;
 }
 
 export default function LineItemPickerSheet({ open, onOpenChange, onItemsSelected }: LineItemPickerSheetProps) {
@@ -46,6 +63,9 @@ export default function LineItemPickerSheet({ open, onOpenChange, onItemsSelecte
         detailDescription: p.description || "",
         quantity: 1,
         unit_amount: productPrice(p),
+        // The row this line was priced from, carried through instead of thrown
+        // away with the rest of the record.
+        product_id: p.id,
       }));
     onItemsSelected(items);
     handleClose();
@@ -63,6 +83,11 @@ export default function LineItemPickerSheet({ open, onOpenChange, onItemsSelecte
       detailDescription: item.description,
       quantity: item.quantity,
       unit_amount: item.unit_price,
+      // Genuinely null: AddLineItemSheet's onSave hands back the typed values
+      // only. Even when it ticks "save to catalog" it does not return the id of
+      // the row it inserted, so there is nothing truthful to put here. Matching
+      // the new catalogue row back by name would be a guess.
+      product_id: null,
     }]);
     handleClose();
   };
