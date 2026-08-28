@@ -82,14 +82,21 @@ async function fetchDashboardData(dateStr: string, canViewAllRoutes: boolean, us
   const selectedDayOfWeek = new Date(dateStr + "T12:00:00").getDay();
   const profilesQuery = supabase.from("profiles").select("user_id, full_name, agent_type").order("full_name");
   const visitQuery = supabase.from("visits").select("agent_id, status, started_at, completed_at, property_id").eq("scheduled_date", dateStr);
-  const jobQuery = supabase.from("jobs").select("assigned_agent_id, status, completed_at, created_at").eq("scheduled_date", dateStr).not("status", "eq", "cancelled");
+  // `jobs` is soft-deleted. This query already drops cancelled jobs from the
+  // day's numbers, but a DELETED job is further gone than a cancelled one and
+  // was still being counted: it inflated the per-technician job count, the
+  // completed count and therefore the completion percentage on the operator's
+  // home screen. Same fence as the pipeline read at the bottom of this file.
+  const jobQuery = supabase.from("jobs").select("assigned_agent_id, status, completed_at, created_at").is("deleted_at", null).eq("scheduled_date", dateStr).not("status", "eq", "cancelled");
   const requestQuery = supabase.from("work_orders").select("assigned_to, status, updated_at").eq("scheduled_date", dateStr).not("status", "eq", "closed").not("assigned_to", "is", null);
   const locsQuery = supabase
     .from("route_assignments")
     .select("id, property_id, agent_id, visit_frequency, route_order, anchor_date, end_date, day_of_week")
     .eq("day_of_week", selectedDayOfWeek)
     .eq("active", true);
-  const photosQuery = supabase.from("location_photos").select("uploaded_by").gte("created_at", dateStr + "T00:00:00").lt("created_at", dateStr + "T23:59:59.999");
+  // Photos are soft-deleted too, so a photo the company removed was still
+  // credited to the technician who uploaded it in the day's photo count.
+  const photosQuery = supabase.from("location_photos").select("uploaded_by").is("deleted_at", null).gte("created_at", dateStr + "T00:00:00").lt("created_at", dateStr + "T23:59:59.999");
 
   if (!canViewAllRoutes && userId) {
     visitQuery.eq("agent_id", userId);

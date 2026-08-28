@@ -563,7 +563,14 @@ export default function RouteMap() {
     // an infinite spinner even when cached stops are available.
     enabled: !!user,
     queryFn: async () => {
-      const cacheName = `route-map-today-stops-${agentFilter ?? "all"}-${dateStr}`;
+      // The `-v2` segment retires entries written while v_route_map_stops still
+      // unioned `jobs` with no `deleted_at` predicate (fixed in migration
+      // 20260828181012_route_map_stops_excludes_trashed_jobs.sql). Those rows
+      // are read back verbatim on the offline / timeout / error paths below, so
+      // fixing the view alone would leave trashed jobs pinned on the map until
+      // each entry aged out. `refetchOnMount: "always"` refills the viewed
+      // date immediately; other dates simply start empty rather than wrong.
+      const cacheName = `route-map-today-stops-v2-${agentFilter ?? "all"}-${dateStr}`;
       if (typeof navigator !== "undefined" && !navigator.onLine) {
         const cached = cacheGet<StopRow[]>(cacheName, { userId: user!.id });
         return cached?.data ?? [];
@@ -717,9 +724,13 @@ export default function RouteMap() {
           // audit resolve every `.eq()` against the last `.from()` in scope and
           // report the other two as errors against the wrong table.
           if (s.kind === "job") {
+            // `jobs` is soft-deleted and the `as any` cast means tsc sees
+            // nothing here, so the fence is the only thing stopping a
+            // drag-reorder from rewriting a trashed row's route_order.
             let jobQ = (supabase as any)
               .from("jobs")
               .update({ route_order: i })
+              .is("deleted_at", null)
               .eq("id", s.id);
             if (agentFilter) jobQ = jobQ.eq("assigned_agent_id", agentFilter);
             return jobQ.select("id");

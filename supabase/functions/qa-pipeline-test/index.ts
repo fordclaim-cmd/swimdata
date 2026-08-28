@@ -307,6 +307,7 @@ Deno.serve(async (req) => {
   // scheduled -> in_progress -> complete. Both invented values 22P02'd.
   await run("Job status: unscheduled -> scheduled -> in_progress -> complete", async () => {
     for (const s of ["scheduled", "in_progress", "complete"] as const) {
+      /* soft-delete-ok: harness walks ctx.jobId, a job it created seconds earlier and never trashes */
       const { error } = await admin
         .from("jobs")
         .update({ status: s })
@@ -314,6 +315,7 @@ Deno.serve(async (req) => {
         .eq("company_id", caller.companyId);
       if (error) throw new Error(`set ${s}: ${error.message}`);
     }
+    /* soft-delete-ok: harness reads back the status it just wrote on its own job */
     const { data, error: readErr } = await admin.from("jobs").select("status").eq("id", ctx.jobId).eq("company_id", caller.companyId).single();
     if (readErr) throw readErr;
     assert(data!.status === "complete", "job complete");
@@ -324,6 +326,7 @@ Deno.serve(async (req) => {
   // 5. INVOICE — copy line items from quote (mirrors InvoiceCreate)
   // ============================================================
   await run("Create invoice from job (line items copied from quote)", async () => {
+    /* soft-delete-ok: harness reads its own freshly created ctx.jobId, which it never trashes */
     const { data: job, error: jobErr } = await admin
       .from("jobs")
       .select("id, customer_id, property_id, quote_id")
@@ -527,6 +530,7 @@ Deno.serve(async (req) => {
       { data: inv, error: invErr },
       { data: liCount, error: liErr },
     ] = await Promise.all([
+      /* soft-delete-ok: final assertion pass over the harness's own ctx.jobId, never trashed */
       admin.from("jobs").select("quote_id").eq("id", ctx.jobId).eq("company_id", caller.companyId).single(),
       admin.from("invoices").select("job_id, status, amount_paid, amount_due").eq("id", ctx.invoiceId).eq("company_id", caller.companyId).single(),
       admin.from("invoice_line_items").select("id", { count: "exact", head: false }).eq("invoice_id", ctx.invoiceId).eq("company_id", caller.companyId),

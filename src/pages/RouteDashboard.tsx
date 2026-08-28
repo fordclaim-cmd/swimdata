@@ -25,7 +25,11 @@ function raceTimeout<T>(p: PromiseLike<T>, ms = 6000): Promise<T | { __timeout: 
   ]) as any;
 }
 const isOffline = () => typeof navigator !== "undefined" && navigator.onLine === false;
-const ROUTE_CACHE_VERSION = "v7";
+// Bumped to v8 with the `deleted_at` fences added to the route prefetch, to
+// orphan caches written before them. Kept in lockstep with
+// src/lib/week-route-prefetch.ts and src/pages/TechRouteDetail.tsx — see the
+// reasoning on the prefetch's copy.
+const ROUTE_CACHE_VERSION = "v8";
 
 /**
  * Page a query past PostgREST's 1000-row ceiling while keeping the
@@ -844,6 +848,13 @@ export default function RouteDashboard() {
         .from("jobs")
         .select("*, customers(name, address, city, state, zip), " + LOCATION_EMBED)
         .eq("scheduled_date", dateStr)
+        // `jobs` is SOFT-deleted: the row survives with `deleted_at` set, and
+        // status is untouched, so status alone never fences the trash out. This
+        // read IS the day board a dispatcher assigns from and a tech drives, so
+        // a trashed job here is work somebody actually goes and does. The board
+        // has no trash view of its own -- Trash lives on /jobs -- so the filter
+        // is unconditional.
+        .is("deleted_at", null)
         .in("status", ["unscheduled", "scheduled", "in_progress", "complete"])
         .order("id", { ascending: true })
         .range(from, to));
@@ -1120,7 +1131,9 @@ export default function RouteDashboard() {
     // Save one shared order across visits, jobs, and work orders.
     const updates = reordered.map((v, i) => {
       if ((v as any)._isJob) {
-        return supabase.from("jobs").update({ route_order: i }).eq("id", String(v.id).replace(/^job-/, ""));
+        // Trashed jobs no longer reach this list, but a board loaded before the
+        // delete still holds the old row; refuse to write route_order onto it.
+        return supabase.from("jobs").update({ route_order: i }).eq("id", String(v.id).replace(/^job-/, "")).is("deleted_at", null);
       }
       if ((v as any)._isRequest) {
         return supabase.from("work_orders").update({ route_order: i }).eq("id", String(v.id).replace(/^request-/, ""));
@@ -1171,6 +1184,7 @@ export default function RouteDashboard() {
     // that the comment further down says were fixed. An empty list here is
     // indistinguishable from "this stop had no photos", so the delete does not
     // proceed on one we are not sure about.
+    /* soft-delete-ok: soft-deleting an already-trashed photo is idempotent, while excluding them would leave exactly the orphans this block exists to prevent */
     const { data: linkedPhotos, error: linkedPhotosErr } = await supabase
       .from("location_photos")
       .select("id")
@@ -1476,7 +1490,8 @@ export default function RouteDashboard() {
     // matched zero rows silently and the order snapped back after reload.
     const updates = final.map((v, i) => {
       if ((v as any)._isJob) {
-        return supabase.from("jobs").update({ route_order: i }).eq("id", String(v.id).replace(/^job-/, ""));
+        // Same fence as the manual reorder above: never write onto a trashed job.
+        return supabase.from("jobs").update({ route_order: i }).eq("id", String(v.id).replace(/^job-/, "")).is("deleted_at", null);
       }
       if ((v as any)._isRequest) {
         return supabase.from("work_orders").update({ route_order: i }).eq("id", String(v.id).replace(/^request-/, ""));

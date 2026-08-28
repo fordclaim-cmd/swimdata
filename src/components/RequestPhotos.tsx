@@ -54,6 +54,11 @@ export function RequestPhotos({ requestId, locationId, location }: Props) {
         .from("location_photos")
         .select("id, photo_url, caption, category, created_at, property_id:property_id, uploaded_by, media_type, taken_at, lat, lng")
         .eq("property_id", locationId)
+        // Trashed photos are not part of the work order's gallery. The comment
+        // above is about how WIDE this read is (whole property, not this job);
+        // that stays a product call, but a withdrawn photo should not be in it
+        // either way -- techs use this screen daily.
+        .is("deleted_at", null)
         .order("created_at", { ascending: false });
       if (error) throw error;
       return (data || []) as LightboxPhoto[];

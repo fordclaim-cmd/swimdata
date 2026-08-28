@@ -43,7 +43,10 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 
-const ROUTE_CACHE_VERSION = "v7";
+// Bumped to v8 with the `deleted_at` fences below, to orphan caches written
+// before them. Kept in lockstep with src/lib/week-route-prefetch.ts and
+// src/pages/RouteDashboard.tsx — see the reasoning on the prefetch's copy.
+const ROUTE_CACHE_VERSION = "v8";
 
 const pointerFirstCollisionDetection: CollisionDetection = (args) => {
   const pointerCollisions = pointerWithin(args);
@@ -169,9 +172,13 @@ export default function TechRouteDetail() {
           .eq("agent_id", techId)
           .eq("scheduled_date", date)
           .order("route_order", { ascending: true }),
+        // `jobs` is soft-deleted. Without this fence a trashed job comes back
+        // as a stop on the tech's route AND is written into the offline cache
+        // below, where it survives until the entry ages out.
         supabase
           .from("jobs")
           .select("*, customers(name), " + LOCATION_EMBED_NOTES)
+          .is("deleted_at", null)
           .eq("assigned_agent_id", techId)
           .eq("scheduled_date", date)
           .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]),
@@ -387,7 +394,10 @@ export default function TechRouteDetail() {
     // Persist one shared order across pool visits, jobs and work orders.
     const updates = newStops.map((s, i) => {
       if (s.isJob) {
-        return supabase.from("jobs").update({ route_order: i }).eq("id", s.id).eq("assigned_agent_id", techId).eq("scheduled_date", date);
+        // Fenced so a reorder cannot rewrite a job that was trashed while this
+        // route was on screen. A zero-row update is a success in Postgres, so
+        // the miss is silent and correct: the stop is gone on the next load.
+        return supabase.from("jobs").update({ route_order: i }).is("deleted_at", null).eq("id", s.id).eq("assigned_agent_id", techId).eq("scheduled_date", date);
       }
       if (s.isRequest) {
         return supabase.from("work_orders").update({ route_order: i }).eq("id", s.id).eq("assigned_to", techId).eq("scheduled_date", date);
@@ -524,7 +534,10 @@ export default function TechRouteDetail() {
     // snapped back on reload.
     const updates = finalOrder.map((s, i) => {
       if (s.isJob) {
-        return supabase.from("jobs").update({ route_order: i }).eq("id", s.id).eq("assigned_agent_id", techId).eq("scheduled_date", date);
+        // Fenced so a reorder cannot rewrite a job that was trashed while this
+        // route was on screen. A zero-row update is a success in Postgres, so
+        // the miss is silent and correct: the stop is gone on the next load.
+        return supabase.from("jobs").update({ route_order: i }).is("deleted_at", null).eq("id", s.id).eq("assigned_agent_id", techId).eq("scheduled_date", date);
       }
       if (s.isRequest) {
         return supabase.from("work_orders").update({ route_order: i }).eq("id", s.id).eq("assigned_to", techId).eq("scheduled_date", date);

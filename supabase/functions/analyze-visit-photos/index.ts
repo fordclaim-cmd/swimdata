@@ -106,6 +106,10 @@ serve(async (req) => {
       .select("id, photo_url, category, caption")
       .eq("visit_id", visit_id)
       .eq("company_id", companyId)
+      // A trashed photo must not be scored: it spends a vision-model call on an
+      // image the company withdrew, and the QA row written from it then grades
+      // the visit on evidence no longer part of the record.
+      .is("deleted_at", null)
       .order("created_at", { ascending: false })
       .limit(MAX_PHOTOS);
     // A discarded error here is indistinguishable from "the tech took no

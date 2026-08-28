@@ -354,12 +354,28 @@ export function PhotoLightbox({
 
   async function setTag(tag: string | null) {
     if (!photo || readOnly) return;
-    const { error } = await supabase
+    const { data, error } = await supabase
       .from("location_photos")
       .update({ category: tag })
-      .eq("id", photo.id);
+      .eq("id", photo.id)
+      // The lightbox is opened from whatever feed the caller passed in. If that
+      // feed leaked a trashed photo, this would write to a row the operator
+      // believes is gone -- so refuse it here as well, rather than trusting
+      // every present and future caller to have fenced its own query.
+      .is("deleted_at", null)
+      // `.select()` is what makes the fence observable. A filtered-out UPDATE
+      // is a SUCCESS in Postgres -- {data: [], error: null} -- so without this
+      // the tag would appear to save and simply not be there on reload.
+      .select("id");
     if (error) {
       toast({ title: "Error", description: "Failed to update tag", variant: "destructive" });
+    } else if (!data || data.length === 0) {
+      toast({
+        title: "Photo is in the trash",
+        description: "It has to be restored before its tag can be changed.",
+        variant: "destructive",
+      });
+      onChanged?.();
     } else {
       onChanged?.();
     }
@@ -368,12 +384,23 @@ export function PhotoLightbox({
   async function saveCaption() {
     if (!photo || readOnly) return;
     const v = captionDraft.trim();
-    const { error } = await supabase
+    const { data, error } = await supabase
       .from("location_photos")
       .update({ caption: v || null })
-      .eq("id", photo.id);
+      .eq("id", photo.id)
+      // Same reasoning as setTag above: do not caption a trashed photo, and
+      // `.select()` so the filtered-out write is not mistaken for a saved one.
+      .is("deleted_at", null)
+      .select("id");
     if (error) {
       toast({ title: "Error", description: "Failed to save description", variant: "destructive" });
+    } else if (!data || data.length === 0) {
+      toast({
+        title: "Photo is in the trash",
+        description: "It has to be restored before its description can be changed.",
+        variant: "destructive",
+      });
+      onChanged?.();
     } else {
       setEditingCaption(false);
       onChanged?.();

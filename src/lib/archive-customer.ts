@@ -118,8 +118,29 @@ export async function archiveCustomers(
     supabase.from("work_orders").update({ status: "closed" }).in("customer_id", c).in("status", ["new", "triaged", "scheduled"]),
   );
 
+  // The `deleted_at` fence here is deliberate, and it is the one place in this
+  // cascade where skipping rows is the correct answer.
+  //
+  // `jobs` is soft-deleted. Without the fence this UPDATE also rewrote jobs
+  // already in the trash, overwriting the status they were carrying when they
+  // were deleted. That status is the only record of what the job was, and
+  // restoring from the trash is supposed to give the job back as it was — so a
+  // job trashed while in_progress came back "cancelled", with nothing left
+  // anywhere to say otherwise. The archive silently destroyed state belonging
+  // to rows the operator could not see.
+  //
+  // The counter-argument — that an exhaustive cascade should not leave a
+  // customer's job open — does not survive: a trashed job is not open work. It
+  // is not on a route, not on the board, not clockable and not invoiceable. It
+  // has nothing left to close out. The only thing cancelling it can change is
+  // what a future restore hands back, and that change is a loss.
+  //
+  // Contrast the bulk-archive cascade in src/pages/Pools.tsx, which nulls a FK
+  // to a record being archived and is marked `soft-delete-ok` for that reason.
+  // Clearing a pointer to something that is going away is not the same as
+  // rewriting a row's own business state.
   await forEachChunk("cancelling jobs", ids, (c) =>
-    supabase.from("jobs").update({ status: "cancelled" }).in("customer_id", c).in("status", ["unscheduled", "scheduled", "in_progress"]),
+    supabase.from("jobs").update({ status: "cancelled" }).is("deleted_at", null).in("customer_id", c).in("status", ["unscheduled", "scheduled", "in_progress"]),
   );
 
   // Last, so a client is only marked archived once its pools, routes, billing

@@ -438,6 +438,14 @@ async function writeRow(item: NativeQueueItem): Promise<boolean> {
   // Same target as uploadLocationPhoto: the real visit_photos table, because
   // the location_photos compat view neither exposes body_of_water_id nor
   // supports the ON CONFLICT this replay-safe upsert needs.
+  //
+  // There is a residual risk the marker below does not paper over: the id is
+  // client-generated and the upsert is replay-safe, so if the user trashes a
+  // photo while its upload is still queued, a later retry resurrects the row.
+  // The fix for that belongs in the queue's own logic -- it should drop items
+  // whose row has been deleted before replaying them -- not in this statement,
+  // which has no way to express the condition.
+  /* soft-delete-ok: PostgREST cannot attach a filter to an upsert, so there is no fence to add here */
   const { error } = await supabase.from("visit_photos").upsert(
     {
       id: item.id,

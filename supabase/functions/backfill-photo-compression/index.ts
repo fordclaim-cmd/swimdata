@@ -65,6 +65,12 @@ Deno.serve(async (req) => {
     .eq("company_id", caller.companyId)
     .is("compressed_at", null)
     .eq("media_type", "photo")
+    // THE ROOT FENCE for this function. Without it the backfill downloads,
+    // re-encodes and re-uploads storage objects for photos the company has
+    // trashed -- paid work and storage writes on images nobody will ever be
+    // shown. Every `compressed_at` write below is reached only through this
+    // batch, so fencing here is what makes those safe.
+    .is("deleted_at", null)
     .order("created_at", { ascending: true })
     .limit(batchSize);
 
@@ -85,7 +91,12 @@ Deno.serve(async (req) => {
     .select("id", { count: "exact", head: true })
     .eq("company_id", caller.companyId)
     .is("compressed_at", null)
-    .eq("media_type", "photo");
+    .eq("media_type", "photo")
+    // Must match the batch select above exactly, or the two disagree. Counting
+    // trashed photos the batch will never pick up leaves a floor of work that
+    // never gets done, so `remainingAfter` never reaches 0 and the admin
+    // progress UI reports a backfill that can never finish.
+    .is("deleted_at", null);
 
   if (countErr) {
     console.error("[backfill-photo-compression] remaining count failed", {
@@ -110,7 +121,8 @@ Deno.serve(async (req) => {
         await admin.from("location_photos")
           .update({ compressed_at: new Date().toISOString() })
           .eq("id", row.id)
-          .eq("company_id", caller.companyId);
+          .eq("company_id", caller.companyId)
+          .is("deleted_at", null);
         skipped += 1;
         continue;
       }
@@ -125,7 +137,8 @@ Deno.serve(async (req) => {
         await admin.from("location_photos")
           .update({ compressed_at: new Date().toISOString() })
           .eq("id", row.id)
-          .eq("company_id", caller.companyId);
+          .eq("company_id", caller.companyId)
+          .is("deleted_at", null);
         skipped += 1;
         continue;
       }
@@ -140,7 +153,8 @@ Deno.serve(async (req) => {
         await admin.from("location_photos")
           .update({ compressed_at: new Date().toISOString() })
           .eq("id", row.id)
-          .eq("company_id", caller.companyId);
+          .eq("company_id", caller.companyId)
+          .is("deleted_at", null);
         skipped += 1;
         bytesAfter += original.length;
         continue;
@@ -155,7 +169,8 @@ Deno.serve(async (req) => {
         await admin.from("location_photos")
           .update({ compressed_at: new Date().toISOString() })
           .eq("id", row.id)
-          .eq("company_id", caller.companyId);
+          .eq("company_id", caller.companyId)
+          .is("deleted_at", null);
         skipped += 1;
         bytesAfter += original.length;
         continue;
@@ -186,7 +201,8 @@ Deno.serve(async (req) => {
       await admin.from("location_photos")
         .update({ compressed_at: new Date().toISOString() })
         .eq("id", row.id)
-        .eq("company_id", caller.companyId);
+        .eq("company_id", caller.companyId)
+        .is("deleted_at", null);
 
       bytesAfter += finalBytes.length;
       processed += 1;

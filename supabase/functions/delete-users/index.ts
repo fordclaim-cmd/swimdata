@@ -93,13 +93,22 @@ Deno.serve(async (req) => {
       .in("agent_id", user_ids)
       .in("status", ["scheduled", "in_progress"]);
 
-    // Null FK references across public tables
+    // Null FK references across public tables.
+    //
+    // These deliberately reach TRASHED rows as well as live ones. The auth user
+    // is about to stop existing; a soft-deleted job that still carries their id
+    // in `assigned_agent_id` or `created_by` is a dangling reference that
+    // outlives them, and it becomes visible again the moment anyone restores
+    // the row from the trash. Exhaustiveness is the whole point of this block,
+    // so the three soft-deleted relations below are marked, not fenced.
     await Promise.all([
       adminClient.from("locations").update({ assigned_agent_id: null }).eq("company_id", companyId).in("assigned_agent_id", user_ids),
+      /* soft-delete-ok: FK cleanup for a deleted auth user must reach trashed jobs too, or the row keeps a dangling agent id */
       adminClient.from("jobs").update({ assigned_agent_id: null }).eq("company_id", companyId).in("assigned_agent_id", user_ids),
       adminClient.from("tasks").update({ assigned_to: null }).eq("company_id", companyId).in("assigned_to", user_ids),
       adminClient.from("visits").update({ agent_id: null }).eq("company_id", companyId).in("agent_id", user_ids),
       adminClient.from("chemical_readings").update({ recorded_by: null }).eq("company_id", companyId).in("recorded_by", user_ids),
+      /* soft-delete-ok: FK cleanup for a deleted auth user must reach trashed photos too, or the row keeps a dangling uploader id */
       adminClient.from("location_photos").update({ uploaded_by: null }).eq("company_id", companyId).in("uploaded_by", user_ids),
       adminClient.from("checklist_templates").update({ created_by: null }).eq("company_id", companyId).in("created_by", user_ids),
       adminClient.from("expenses").update({ entered_by: null }).eq("company_id", companyId).in("entered_by", user_ids),
@@ -108,6 +117,7 @@ Deno.serve(async (req) => {
       adminClient.from("recommended_upgrades").update({ created_by: null }).eq("company_id", companyId).in("created_by", user_ids),
       adminClient.from("work_orders").update({ assigned_to: null }).eq("company_id", companyId).in("assigned_to", user_ids),
       adminClient.from("work_orders").update({ created_by: null }).eq("company_id", companyId).in("created_by", user_ids),
+      /* soft-delete-ok: FK cleanup for a deleted auth user must reach trashed jobs too, or the row keeps a dangling creator id */
       adminClient.from("jobs").update({ created_by: null }).eq("company_id", companyId).in("created_by", user_ids),
       adminClient.from("tasks").update({ created_by: null }).eq("company_id", companyId).in("created_by", user_ids),
       adminClient.from("invoices").update({ created_by: null }).eq("company_id", companyId).in("created_by", user_ids),

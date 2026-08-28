@@ -340,7 +340,20 @@ export default function Pools() {
           .in("status", ["scheduled"]),
       );
 
-      // Unassign from jobs
+      // Unassign from jobs — trashed jobs INCLUDED, on purpose.
+      //
+      // This clears a foreign key to a pool that is being archived, and it has
+      // to be exhaustive: a trashed job left pointing at an archived pool is the
+      // one row still holding that link, and restoring it later would hand back
+      // a job attached to a pool that no longer serves anyone. Nulling the
+      // pointer puts a trashed job in exactly the same state as its live
+      // siblings, so a restore is not made any worse by it.
+      //
+      // This is not the same shape as the cancel in src/lib/archive-customer.ts,
+      // which was fenced: that one overwrote the job's OWN status — the value a
+      // restore exists to give back. Clearing a link to a record that is itself
+      // going away destroys nothing a restore needed.
+      /* soft-delete-ok: FK cleanup for a pool being archived must be exhaustive, or a trashed job is left pointing at it */
       await eachIdChunk(ids, (c) =>
         supabase.from("jobs").update({ property_id: null }).in("property_id", c),
       );
@@ -527,6 +540,14 @@ export default function Pools() {
     // Collect storage paths for related photos + guide media so we can best-effort
     // clean the storage buckets after the DB cascade delete completes.
     const [{ data: locPhotos, error: locPhotosErr }, { data: guideRows, error: guideRowsErr }] = await Promise.all([
+      // Trashed photos INCLUDED, on purpose. Photos are soft-deleted, but the
+      // properties delete below is a HARD delete and the DB cascade takes the
+      // trashed rows with it. Fencing this read to live photos would leave every
+      // trashed photo's blob in the bucket with no row left pointing at it —
+      // unfindable, undeletable, and still holding customer property imagery.
+      // The fence would silently create exactly the orphan the error handling
+      // below exists to prevent.
+      /* soft-delete-ok: storage sweep before a hard cascade delete must cover trashed photos or their blobs are stranded forever */
       supabase.from("location_photos").select("photo_url").eq("property_id", deleteLoc.id),
       supabase.from("guide_media").select("media_url").eq("property_id", deleteLoc.id),
     ]);

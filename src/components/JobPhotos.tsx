@@ -39,6 +39,10 @@ export function JobPhotos({ jobId, locationId, location }: Props) {
         // kept only because LightboxPhoto is shared with other call sites.
         .select("id, photo_url, caption, category, created_at, property_id:property_id, uploaded_by, media_type, taken_at, lat, lng")
         .eq("job_id", jobId)
+        // Trashed photos are not part of the job's gallery. Without this they
+        // are shown to everyone who opens the job, and the lightbox they open
+        // from here can then retag and recaption them.
+        .is("deleted_at", null)
         .order("created_at", { ascending: false });
       if (error) throw error;
       return (data || []) as LightboxPhoto[];

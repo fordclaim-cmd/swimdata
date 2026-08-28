@@ -97,11 +97,16 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
           .eq("scheduled_date", dateStr)
           .not("status", "eq", "cancelled")
           .order("route_order", { ascending: true }),
+        // Cancelling a job and trashing it are different acts. This board
+        // already hid the cancelled ones; `jobs` is soft-deleted, so without
+        // the `deleted_at` fence a job the operator put in the trash is still
+        // a live stop on the dispatcher's day.
         supabase
           .from("jobs")
           .select(
             "id, assigned_agent_id, status, scheduled_time, route_order, title, created_at, created_by, completed_at, updated_at, customers(name, address), locations(name, address)"
           )
+          .is("deleted_at", null)
           .eq("scheduled_date", dateStr)
           .not("status", "eq", "cancelled"),
         // request_status is (new, PENDING, SUCCESS, triaged, scheduled, ERROR,

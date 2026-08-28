@@ -133,8 +133,15 @@ Deno.serve(async (req) => {
 
           if (existingProfile) {
             const userId = existingUser.id;
+            // Same argument as supabase/functions/delete-users/index.ts: the
+            // auth user is about to be deleted and re-created, so every
+            // reference to the old id has to go, TRASHED ROWS INCLUDED. A
+            // soft-deleted job left pointing at a user that no longer exists is
+            // a dangling FK that surfaces the moment the row is restored.
             await adminClient.from("locations").update({ assigned_agent_id: null }).eq("company_id", caller.companyId).eq("assigned_agent_id", userId);
+            /* soft-delete-ok: FK cleanup before deleting the auth user must reach trashed jobs too */
             await adminClient.from("jobs").update({ assigned_agent_id: null }).eq("company_id", caller.companyId).eq("assigned_agent_id", userId);
+            /* soft-delete-ok: FK cleanup before deleting the auth user must reach trashed jobs too */
             await adminClient.from("jobs").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
             await adminClient.from("tasks").update({ assigned_to: null }).eq("company_id", caller.companyId).eq("assigned_to", userId);
             await adminClient.from("tasks").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
