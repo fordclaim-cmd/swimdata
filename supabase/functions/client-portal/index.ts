@@ -115,6 +115,181 @@ async function depositHoldCents(quoteId: string, companyId: string): Promise<num
 }
 
 /**
+ * ── AN IDEMPOTENCY KEY THAT IS A FUNCTION OF WHAT IT GUARDS ──
+ *
+ * Stripe's contract for an Idempotency-Key is one-directional: the SAME key
+ * with the SAME params replays the first response, and the same key with
+ * DIFFERENT params is a hard 400 — "Keys for idempotent requests can only be
+ * used with the same parameters they were first used with."
+ *
+ * So a key built from a SUBSET of the params it protects is a latent 400. The
+ * deposit intent key was `portal-deposit-pi-<quote>-<remaining>-<method>`,
+ * three values that are stable across a page reload — but the request also
+ * carries a Stripe CUSTOMER id resolved by `customers.list({email})` with a
+ * fall-through to `customers.create()`. A customer with no email on file skips
+ * the lookup entirely and mints a brand-new Stripe customer on EVERY call, so
+ * the second page load sent the same key with a different `customer` and
+ * Stripe refused it. MEASURED live on acct_1U92k1S2gQwvwaW5: first call 200,
+ * second call 500 with that exact text, and the homeowner is left on
+ * "Preparing secure payment..." for ever because the portal only renders the
+ * form once a client_secret arrives.
+ *
+ * Hashing the params makes the key a genuine function of them, which is the
+ * only shape that cannot produce that 400. The protection the key exists for
+ * is unchanged in the normal case: nothing in these params is a timestamp or a
+ * nonce, so a reload with the same quote, amount, method and customer hashes
+ * identically and Stripe returns the FIRST intent rather than minting a second
+ * one. When the customer id genuinely does churn the key now changes with it —
+ * a new intent instead of a dead end — and the capture-side re-validation in
+ * confirm_deposit_payment and stripe-webhook is what catches the double.
+ */
+function canonicalJson(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const obj = value as Record<string, unknown>;
+  // Key order is not part of a request's identity, so it must not be part of
+  // the fingerprint: two objects that differ only in insertion order have to
+  // hash the same or the key stops being stable across a code edit.
+  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
+}
+
+async function paramsFingerprint(params: unknown): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonicalJson(params)));
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+}
+
+/** Stripe's own classification of the 400 above, on either of the two spellings the SDK exposes. */
+function isIdempotencyConflict(e: unknown): boolean {
+  const err = e as { type?: string; rawType?: string; message?: string } | null;
+  return err?.type === "idempotency_error" || err?.rawType === "idempotency_error" ||
+    (typeof err?.message === "string" && err.message.includes("Keys for idempotent requests"));
+}
+
+/**
+ * ── THE CASH-LEDGER ROW FOR A SETTLED DEPOSIT ──
+ *
+ * A portal deposit used to write an invoice and a quote-ledger credit and
+ * NOTHING in public.payments. MEASURED against real Stripe: three successful
+ * portal deposits produced zero payments rows. The deposit branch of
+ * stripe-webhook's payment_intent.succeeded did not write one either — only its
+ * `invoice_id` branch does — so there was no writer at all, not merely a
+ * delayed one.
+ *
+ * That matters for exactly one reason, and it is not reporting: Reports.tsx
+ * takes revenue from invoices.amount_paid, so revenue was never understated.
+ * But `payments.refunded_cents` is the ONLY refund term in the codebase
+ * (Reports.tsx:311-320 and manage-invoices' refund path, which walks the
+ * payments rows for an invoice and decrements them), so a refund issued against
+ * a portal deposit had no row to decrement and left the books reading fully
+ * collected after the money went back.
+ *
+ * WHERE THE ROW BELONGS: in BOTH writers, the same arrangement the deposit
+ * INVOICE already uses. This action is synchronous and fires the moment a card
+ * settles, so it is the one that runs when the webhook is delayed, dropped, or
+ * — as this week — pointed at a signing secret that does not match. The webhook
+ * is the one that runs when the browser never comes back, and it is the only
+ * one that exists for an ACH debit that settles days later. Either can be the
+ * one that is lost, so both write and the database arbitrates.
+ *
+ * WHAT MAKES THEM IDEMPOTENT WITH RESPECT TO EACH OTHER: `stripe_charge_id`.
+ * payments_stripe_charge_uk is UNIQUE (company_id, stripe_charge_id) WHERE the
+ * id is NOT NULL — verified against the live schema — and a PaymentIntent has
+ * exactly one successful charge, so the second writer to arrive takes a 23505
+ * and stops. Note what that constraint does NOT cover: there is no unique index
+ * on stripe_payment_intent_id, and there must not be one, because the batch
+ * checkout path in stripe-webhook deliberately writes one payments row PER
+ * INVOICE all carrying the same session PaymentIntent. So the charge id is the
+ * key that works, and it is why this row now sets it.
+ *
+ * The pre-insert read is the belt to that braces, for the one case the index
+ * cannot see: a settled intent whose latest_charge came back null. It can lose
+ * a race; the constraint cannot; both are cheap.
+ */
+async function recordDepositPaymentRow(args: {
+  companyId: string;
+  customerId: string | null;
+  invoiceId: string | null;
+  intentId: string;
+  chargeId: string | null;
+  amountCents: number;
+  baseCents: number;
+  feeCents: number;
+  isAch: boolean;
+}): Promise<void> {
+  // payments.customer_id is NOT NULL. Nothing is gained by attempting an insert
+  // that Postgres will reject, and a caught 23502 reads like the dedup path.
+  if (!args.customerId) {
+    console.error("[client-portal] deposit NOT written to the cash ledger: no customer_id (the column is NOT NULL)", {
+      companyId: args.companyId, intent: args.intentId,
+    });
+    return;
+  }
+  // A payments row with no invoice_id is invisible to the refund path, which
+  // finds the rows to decrement BY invoice. Still worth writing — the cash is
+  // then at least in the ledger the Payments screen reads — but say so.
+  if (!args.invoiceId) {
+    console.error("[client-portal] deposit cash-ledger row has NO invoice_id; a refund against it will not find it", {
+      companyId: args.companyId, customerId: args.customerId, intent: args.intentId,
+    });
+  }
+  const { data: booked, error: bookedErr } = await supabase
+    .from("payments")
+    .select("id")
+    .eq("company_id", args.companyId)
+    .eq("stripe_payment_intent_id", args.intentId)
+    .limit(1);
+  // A discarded error here would read as "not booked yet" and put a SECOND row
+  // in the cash ledger for one payment, which overstates refundable cash.
+  // Skipping leaves the invoice and the quote ledger correct either way.
+  if (bookedErr) {
+    console.error("[client-portal] could not check the payments ledger for this deposit; NOT inserting a payment row", {
+      companyId: args.companyId, intent: args.intentId, error: bookedErr,
+    });
+    return;
+  }
+  if (booked && booked.length > 0) {
+    console.log(`[client-portal] deposit ${args.intentId} is already in the payments ledger`);
+    return;
+  }
+  const { error: payErr } = await supabase.from("payments").insert({
+    company_id: args.companyId,
+    invoice_id: args.invoiceId,
+    customer_id: args.customerId,
+    amount_cents: args.amountCents,
+    net_cents: args.baseCents,
+    fee_cents: args.feeCents,
+    method: args.isAch ? "ach" : "card",
+    status: "succeeded",
+    notes: args.isAch ? "Deposit paid by bank transfer in the customer portal" : "Deposit paid by client in the customer portal",
+    stripe_payment_intent_id: args.intentId,
+    stripe_charge_id: args.chargeId,
+  });
+  if (payErr && payErr.code === "23505") {
+    console.log(`[client-portal] deposit charge ${args.chargeId} already in the payments ledger — skipping`);
+    return;
+  }
+  if (payErr) {
+    // Loud, and never fatal to the response: the charge succeeded at Stripe and
+    // the invoice is correct, so the customer must not be told it failed. But
+    // this is the row a refund decrements, and without it a refund on this
+    // deposit will silently find nothing.
+    console.error("[client-portal] DEPOSIT RECORDED BUT NOT IN THE CASH LEDGER — a refund against it will have no payments row to decrement", {
+      companyId: args.companyId, customerId: args.customerId, invoiceId: args.invoiceId,
+      intent: args.intentId, chargeId: args.chargeId, error: payErr,
+    });
+  }
+}
+
+/** The charge behind a settled PaymentIntent, however the SDK expanded it. */
+function chargeIdOf(intent: { latest_charge?: unknown }): string | null {
+  const lc = intent.latest_charge;
+  if (typeof lc === "string") return lc;
+  return (lc as { id?: string } | null | undefined)?.id ?? null;
+}
+
+/**
  * Stripe client for the company that owns this customer.
  *
  * The portal authenticates a HOMEOWNER by link token, not a staff JWT, so the
@@ -621,13 +796,28 @@ Deno.serve(async (req) => {
           status: "succeeded",
           notes: "Paid by client in the customer portal",
           stripe_payment_intent_id: intent.id,
+          // stripe-webhook's payment_intent.succeeded writes this same row for
+          // this same money, and its own comment records why the two could
+          // previously both land: "client-portal's confirm_payment writes its
+          // payments row with no stripe_charge_id, so the unique index cannot
+          // see it", leaving nothing but a read between the two. Setting it puts
+          // payments_stripe_charge_uk — UNIQUE (company_id, stripe_charge_id)
+          // WHERE NOT NULL — across this pair as well, so a race that beats the
+          // read is stopped by the database instead of double-counting the cash.
+          stripe_charge_id: chargeIdOf(intent),
         });
-        if (payErr) console.error("[client-portal] payment row insert failed", payErr);
+        // 23505 is the constraint doing its job — the webhook banked this
+        // charge first — so it is NOT a reconciliation failure and must not be
+        // reported as one. Only a real insert failure counts below.
+        const payUnrecorded = Boolean(payErr) && payErr!.code !== "23505";
+        if (payErr && payErr.code === "23505") {
+          console.log(`[client-portal] payment for charge ${chargeIdOf(intent)} already in the ledger — skipping`);
+        } else if (payErr) console.error("[client-portal] payment row insert failed", payErr);
         // Tell the caller the truth about what got written. The charge stands
         // either way, so this is not an error response — but a client that
         // reports "paid" while the balance is still owed is how a customer ends
         // up paying twice.
-        if (creditErr || payErr) {
+        if (creditErr || payUnrecorded) {
           return json({ status: intent.status, recorded: false, needs_reconciliation: true });
         }
       }
@@ -1059,12 +1249,18 @@ Deno.serve(async (req) => {
       // re-validated as well (confirm_deposit_payment below, and
       // stripe-webhook's payment_intent.succeeded). Belt and braces: this stops
       // the second intent existing, and that catches it if one does.
-      const intent = await stripe.paymentIntents.create({
+      //
+      // The key is now a HASH OF THESE PARAMS rather than of the three values
+      // (quote, remaining, method) the params were assumed to be a function of —
+      // see paramsFingerprint for the 500 that assumption produced. The params
+      // object is built first, once, so the thing hashed and the thing sent
+      // cannot drift apart.
+      const intentParams = {
         amount: chargeAmount,
         currency: "usd",
         customer: stripeCustomerId,
         payment_method_types: [method],
-        setup_future_usage: save_method ? "off_session" : undefined,
+        setup_future_usage: save_method ? "off_session" as const : undefined,
         metadata: {
           quote_id: quote.id,
           customer_id: customerId,
@@ -1078,7 +1274,48 @@ Deno.serve(async (req) => {
           outstanding_deposit_cents_at_auth: String(remaining),
         },
         description: `Deposit for Quote #${idPrefix}`,
-      }, { idempotencyKey: `portal-deposit-pi-${quote.id}-${remaining}-${method}` });
+      };
+      const depositIntentKey = `portal-deposit-pi-${quote.id}-${await paramsFingerprint(intentParams)}`;
+
+      // ── THE HOMEOWNER MUST NEVER BE LEFT WITHOUT AN ANSWER ──
+      //
+      // ClientPortal.tsx renders "Preparing secure payment..." for as long as
+      // clientSecret is null and its .catch only fires a toast, so ANY failure
+      // here is an eternal spinner: the customer cannot tell whether their money
+      // moved. That is worse than an error, so this path has two rules.
+      //
+      // 1. An idempotency conflict is retried WITHOUT the key. With the params
+      //    hashed this should now be unreachable, so reaching it means something
+      //    is wrong with the fingerprint itself — log it as an error and still
+      //    hand the customer a working intent. The cost of the retry is a
+      //    possible second intent for one quote, which BOTH capture-side
+      //    re-validations already judge and record; the cost of not retrying is
+      //    a customer who can never pay.
+      // 2. Anything else answers with a message a homeowner can read and a code
+      //    the client can branch on, not Stripe's raw internals. The old
+      //    behaviour leaked "Keys for idempotent requests can only be used with
+      //    the same parameters..." straight to a pool company's customer.
+      let intent: Stripe.PaymentIntent;
+      try {
+        intent = await stripe.paymentIntents.create(intentParams, { idempotencyKey: depositIntentKey });
+      } catch (e) {
+        if (isIdempotencyConflict(e)) {
+          console.error("[client-portal] deposit intent idempotency key collided even though it is derived from the params; retrying without it", {
+            companyId: portalCompanyId, customerId, quoteId: quote.id, key: depositIntentKey,
+            error: e instanceof Error ? e.message : String(e),
+          });
+          intent = await stripe.paymentIntents.create(intentParams);
+        } else {
+          console.error("[client-portal] could not create the deposit payment intent", {
+            companyId: portalCompanyId, customerId, quoteId: quote.id, chargeAmount,
+            error: e instanceof Error ? e.message : String(e),
+          });
+          return json({
+            error: "We could not start this payment. Please try again in a moment.",
+            code: "deposit_intent_failed",
+          }, 502);
+        }
+      }
       return json({
         client_secret: intent.client_secret,
         payment_intent_id: intent.id,
@@ -1275,6 +1512,37 @@ Deno.serve(async (req) => {
       // fall through to the ledger credit below, or the refresh would credit the
       // deposit twice.
       if (depErr && depErr.code === "23505") {
+        // ...but the CASH LEDGER is still attempted. Whoever inserted that
+        // invoice credited the quote ledger, so this must not fall through to
+        // the credit — the payments row is a different record with its own
+        // failure mode, and the writer that got here first may have died between
+        // the two, or (the case this whole fix exists for) may have been a
+        // webhook that never arrived at all. recordDepositPaymentRow is guarded
+        // by a read AND by payments_stripe_charge_uk, so running it on every
+        // re-entry cannot produce a second row.
+        const { data: existingInv, error: existingInvErr } = await supabase
+          .from("invoices")
+          .select("id, customer_id")
+          .eq("company_id", portalCompanyId)
+          .eq("stripe_payment_intent_id", intent.id)
+          .maybeSingle();
+        if (existingInvErr) {
+          console.error("[client-portal] deposit already recorded but its invoice could not be re-read; cash-ledger row not attempted", {
+            companyId: portalCompanyId, customerId, intent: intent.id, error: existingInvErr,
+          });
+        } else {
+          await recordDepositPaymentRow({
+            companyId: portalCompanyId,
+            customerId: existingInv?.customer_id ?? customerId,
+            invoiceId: existingInv?.id ?? null,
+            intentId: intent.id,
+            chargeId: chargeIdOf(intent),
+            amountCents: intent.amount_received || baseAmount,
+            baseCents: baseAmount,
+            feeCents: Number(intent.metadata?.surcharge_cents) || 0,
+            isAch: (intent.payment_method_types || []).includes("us_bank_account"),
+          });
+        }
         return json({ status: "succeeded", recorded: true, already_recorded: true });
       }
       if (depErr) {
@@ -1329,6 +1597,25 @@ Deno.serve(async (req) => {
           });
         }
       }
+
+      // ── AND THE CASH LEDGER. ──
+      //
+      // The row public.payments carries for this deposit — see
+      // recordDepositPaymentRow for why it belongs here as well as in
+      // stripe-webhook, and for what makes the two safe to run in either order.
+      // Written from THIS action because it runs the instant a card settles,
+      // which is the moment the webhook is least likely to have arrived.
+      await recordDepositPaymentRow({
+        companyId: portalCompanyId,
+        customerId,
+        invoiceId: depositInvoice?.id ?? null,
+        intentId: intent.id,
+        chargeId: chargeIdOf(intent),
+        amountCents: intent.amount_received || baseAmount,
+        baseCents: baseAmount,
+        feeCents: Number(intent.metadata?.surcharge_cents) || 0,
+        isAch: (intent.payment_method_types || []).includes("us_bank_account"),
+      });
 
       // Credit the deposit ledger the rest of the app reads. The invoice above
       // carries no quote_id (the column does not exist) and no job_id, so
