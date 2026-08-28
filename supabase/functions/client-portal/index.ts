@@ -11,6 +11,10 @@ import {
   overCaptureNote,
   reconcileDepositPaid,
 } from "../_shared/deposit-reconciliation.ts";
+import {
+  DEPOSIT_DESCRIPTION_PREFILTER,
+  depositDescriptionMatcher,
+} from "../_shared/deposit-matcher.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -35,20 +39,10 @@ function json(data: unknown, status = 200) {
   });
 }
 
-// Quote numbers are integers in this schema, but a value that becomes a
-// RegExp is escaped on principle: the day one is not an integer must not be
-// the day this guard starts matching the wrong invoices.
-function escapeForRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /**
- * Does this invoice description record a deposit against THIS quote?
- *
- * Three routes record a deposit and each writes its own description:
- *   office  (src/pages/CollectDeposit.tsx)  `Deposit for Quote #<first 8 of the id>`
- *   portal  (this file)                     `Deposit for Quote <first 8 of the id>`
- *   webhook (stripe-webhook)                `Deposit for Quote #<quote_number>`
+ * "Does this invoice description record a deposit against THIS quote?" lives in
+ * ../_shared/deposit-matcher.ts now, imported above alongside the PostgREST
+ * prefilter that narrows the read before it decides.
  *
  * This file used to look for its OWN format only -- an ILIKE of
  * `%Deposit for Quote%<idPrefix>%`. A deposit the Stripe webhook recorded
@@ -57,24 +51,14 @@ function escapeForRegExp(value: string): string {
  * could be charged it a second time. The quotes.deposit_paid_cents ledger is
  * supposed to catch that, but its credit can fail SILENTLY -- a PostgREST
  * UPDATE whose filters match no row reports success -- so this is the belt to
- * that braces. collect-deposit reconciles all three formats already; this is
- * deliberately the same rule.
+ * that braces.
  *
- * The quote-number form is anchored on the right: `#30` is a substring of
- * `#302`, and the volume tenant's quote numbers run 1..302 today with 100
- * prefix pairs among them.
+ * The fix after that was a hand-copied matcher here, a second in
+ * collect-deposit and a third in the office screen, with nothing asserting the
+ * three agreed. They are now ONE module that all four deposit routes import.
+ * Do not reintroduce a local copy: the whole defence against double-collection
+ * is that every route reads every other route's spelling.
  */
-function depositDescriptionMatcher(quoteId: string, quoteNumber: unknown): (d: string | null) => boolean {
-  const idPrefix = String(quoteId).slice(0, 8).toUpperCase();
-  const numberRe =
-    quoteNumber === null || quoteNumber === undefined || String(quoteNumber) === ""
-      ? null
-      : new RegExp(`#${escapeForRegExp(String(quoteNumber))}(?!\\d)`);
-  return (description: string | null) => {
-    const d = (description || "").toUpperCase();
-    return d.includes(idPrefix) || (numberRe !== null && numberRe.test(d));
-  };
-}
 
 /**
  * How many cents of this quote's deposit are DEBITED BUT NOT SETTLED.
@@ -960,7 +944,7 @@ Deno.serve(async (req) => {
         .select("id, amount_paid, status, description")
         .eq("company_id", portalCompanyId)
         .eq("customer_id", customerId)
-        .ilike("description", "%Deposit for Quote%");
+        .ilike("description", DEPOSIT_DESCRIPTION_PREFILTER);
       // depositPaidCents is SUBTRACTED from what the quote asks for. An empty
       // list sums to zero, so a discarded error tells a homeowner who already
       // paid their deposit that the full amount is still outstanding. Refuse to
@@ -1076,7 +1060,7 @@ Deno.serve(async (req) => {
         .select("amount_paid, status, description")
         .eq("company_id", portalCompanyId)
         .eq("customer_id", customerId)
-        .ilike("description", "%Deposit for Quote%");
+        .ilike("description", DEPOSIT_DESCRIPTION_PREFILTER);
       // `paid` is subtracted from `required`, and the difference is the amount
       // this endpoint is about to charge a card. A discarded error sums to zero,
       // walks past the "Deposit already paid" guard, and bills the homeowner
@@ -1433,7 +1417,7 @@ Deno.serve(async (req) => {
           .select("amount_paid, status, description, stripe_payment_intent_id")
           .eq("company_id", portalCompanyId)
           .eq("customer_id", customerId)
-          .ilike("description", "%Deposit for Quote%");
+          .ilike("description", DEPOSIT_DESCRIPTION_PREFILTER);
         const capHeldRows = await supabase
           .rpc("quote_deposit_holds_in_flight", { p_quote_id: quoteId, p_company_id: portalCompanyId });
         if (capQuoteErr || capInvErr || capHeldRows.error || !capQuote) {

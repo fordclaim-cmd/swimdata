@@ -324,7 +324,7 @@ export default function PlatformConsole() {
         id: "no-activity-signal",
         label: "No activity has ever been recorded",
         detail:
-          "activity_log holds no row for these tenants, so last_activity_at is null. That is a gap in what we log, not proof the tenant is idle — it is listed here rather than reported as 'quiet'.",
+          "activity_log holds no row for these tenants, so last_activity_at is null. That is a gap in what we log, not proof the tenant is idle — they read as 'No signal' in the roster, and 'Quiet for N days' is reserved for a tenant whose recorded activity actually stopped.",
         tone: "neutral",
         of: rows.filter((r) => r.last_activity_at === null && r.active_user_count > 0),
       },
@@ -617,8 +617,11 @@ export default function PlatformConsole() {
 
               <p className="text-[11px] text-muted-foreground">
                 Sorted by what needs attention: lapsed trials first, then billing problems, then the
-                active-with-no-subscription discrepancy, then trials about to end, then tenants that
-                have gone quiet. Healthy paying accounts sort last.
+                active-with-no-subscription discrepancy, then trials about to end, then tenants we
+                watched go quiet. Healthy paying accounts sort last, and so do the ones marked{" "}
+                <span className="font-medium text-foreground">No signal</span> — those have staff but
+                no <code className="font-mono">activity_log</code> row to judge them by, which is a
+                gap in what we record rather than a tenant that stopped.
               </p>
             </div>
           </>

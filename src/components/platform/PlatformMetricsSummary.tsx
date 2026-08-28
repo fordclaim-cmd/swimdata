@@ -23,8 +23,10 @@ import { cn } from "@/lib/utils";
  *
  *   * MONEY IS LIST PRICE, AND SAYS SO. `companies` stores a plan, an interval
  *     and a subscription id — no amount and no currency. Every dollar here is
- *     what the plan costs, not what Stripe charged, and the MRR tile carries
- *     that sentence rather than leaving it to a code comment.
+ *     what the plan costs, not what Stripe charged. The MRR tile names the gap
+ *     that follows from that — a coupon, a proration or a grandfathered rate is
+ *     invisible to us — in its own secondary line, next to the number, not in a
+ *     tooltip and not in this comment.
  *   * A SEEDED TENANT IS NOT A CUSTOMER. When the fixture split is available,
  *     the money tiles print the non-fixture figure beside the total. When it is
  *     NOT available the tiles say so — they never assume zero fixtures, which
@@ -234,11 +236,14 @@ export function PlatformMetricsSummary({
           icon={CreditCard}
           tone={payingCount > 0 ? "good" : "neutral"}
         />
+        {/* The divergence is named ON the tile, not in a tooltip or a comment.
+            An operator who reads this number and then opens Stripe must already
+            know why the two can disagree, in one line, before they do it. */}
         <Tile
           label="MRR (list price)"
           value={usd(mrrCents)}
           detail={mrrDetailParts.join(" · ")}
-          source="List price from the plan table × paying tenants — not the amount Stripe charged"
+          source="Plan-table list price × paying tenants. A coupon, proration or grandfathered rate is invisible to us, so this can differ from Stripe."
           icon={CircleDollarSign}
           tone={mrrTone}
         />

@@ -4,12 +4,16 @@ import { requireTenant, TenantAuthError, type TenantCaller } from "../_shared/te
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
 import { type DepositInvoiceRow, reconcileDepositPaid } from "../_shared/deposit-reconciliation.ts";
 
-// Quote numbers are integers in this schema, but a value that becomes a
-// RegExp is escaped on principle: the day one is not an integer must not be
-// the day this guard starts matching the wrong invoices.
-function escapeForRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+// "Does this invoice description record a deposit against THIS quote?" — the
+// ONE implementation, shared with client-portal, stripe-webhook and the office
+// screen. This file used to carry it INLINE (two consts and a `.filter()`
+// predicate) while two other routes carried their own function-shaped copies,
+// with nothing asserting the three agreed. That agreement is the entire defence
+// against charging a deposit twice. Do not reintroduce a local copy.
+import {
+  DEPOSIT_DESCRIPTION_PREFILTER,
+  depositDescriptionMatcher,
+} from "../_shared/deposit-matcher.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -211,26 +215,12 @@ async function loadDepositState(
   // is the safe direction for a number that becomes a card charge.
   const ledgerPaidCents = Number(quote.deposit_paid_cents) || 0;
 
-  // Three routes record a deposit and each writes its own description:
-  //   office  (src/pages/CollectDeposit.tsx)  `Deposit for Quote #<first 8 of the id>`
-  //   portal  (client-portal)                 `Deposit for Quote <first 8 of the id>`
-  //   webhook (stripe-webhook)                `Deposit for Quote #<quote_number>`
-  // The office's local is NAMED quoteNumber but holds `id.slice(0,8)`, which
-  // is why that third format is the only one carrying a real quote number.
-  // Match on the common prefix and filter in JS rather than assembling a
-  // PostgREST `.or()` out of values that could contain its delimiters.
-  const idPrefix = String(quote.id).slice(0, 8).toUpperCase();
-  // Anchored on the right, because `#30` is a SUBSTRING of `#302`. This is
-  // not hypothetical: the volume tenant's quote numbers run 1..302 today and
-  // 100 of its pairs are prefixes of each other, so the unanchored
-  // `.includes()` this replaces only needed one customer to hold two of them.
-  // Proven live with quote #30 and an invoice reading
-  // `Deposit for Quote #302`: it reported 10000 cents already paid and
-  // refused a deposit that had never been paid at all. The error direction is
-  // safe for the customer, but blocking a legitimate charge is still wrong.
-  const quoteNumberRe = quote.quote_number == null
-    ? null
-    : new RegExp(`#${escapeForRegExp(String(quote.quote_number))}(?!\\d)`);
+  // Four routes record a deposit and each writes its own description (the
+  // spellings are listed in _shared/deposit-matcher.ts). Narrow the read on the
+  // one substring they all share and let the shared matcher decide, rather than
+  // assembling a PostgREST `.or()` out of values that could contain its
+  // delimiters.
+  const matchesThisQuote = depositDescriptionMatcher(quote.id, quote.quote_number);
   const { data: depInvoices, error: depInvErr } = await supabaseAdmin
     .from("invoices")
     // `status` is new and it is load-bearing. It is the only field on these
@@ -240,7 +230,7 @@ async function loadDepositState(
     .select("amount_paid, status, description")
     .eq("company_id", companyId)
     .eq("customer_id", quote.customer_id)
-    .ilike("description", "%Deposit for Quote%");
+    .ilike("description", DEPOSIT_DESCRIPTION_PREFILTER);
   // A discarded error sums to zero, walks past the "already paid" guard and
   // bills the homeowner their deposit a second time. There is no safe amount
   // to charge when the prior-payments read failed, so charge nothing.
@@ -253,10 +243,7 @@ async function loadDepositState(
     throw new Error("Could not confirm what has already been paid on this quote; no deposit was attempted");
   }
   const matchedDepositInvoices = (depInvoices || [])
-    .filter((i: { description: string | null }) => {
-      const d = (i.description || "").toUpperCase();
-      return d.includes(idPrefix) || (quoteNumberRe !== null && quoteNumberRe.test(d));
-    })
+    .filter((i: { description: string | null }) => matchesThisQuote(i.description))
     .map((i: DepositInvoiceRow) => i);
 
   // ── The reconciliation, and the one direction it used to get wrong ──

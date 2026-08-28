@@ -1,5 +1,13 @@
 import type { Browser, Locator, Page } from "@playwright/test";
-import { test, expect, getCreds, login } from "./fixtures/auth";
+import {
+  test,
+  expect,
+  getCreds,
+  hasCreds,
+  login,
+  roleInfo,
+  type TestRole,
+} from "./fixtures/auth";
 import { NetworkWatcher, settle } from "./fixtures/network";
 import { openFirstRow, detailUrl } from "./fixtures/nav";
 import { restSelect, restWrite } from "./fixtures/api";
@@ -79,6 +87,30 @@ function fieldValue(page: Page, label: string): Locator {
   return vis(page.getByText(label, { exact: true }))
     .first()
     .locator("xpath=following-sibling::span[1]");
+}
+
+/**
+ * The job's status control — the `<Select>` an editor gets in place of the
+ * read-only pill.
+ *
+ * NOT `getByRole("combobox", { name: /Scheduled|Completed|…/ })`. `combobox` is
+ * not a name-from-content role and Radix's SelectTrigger sets no aria-label, so
+ * that query matches NOTHING — for a dispatcher and a technician alike. It was
+ * the technician test's entire "an agent cannot change a job's status"
+ * assertion and it could never have failed, on any build, for any role. (The
+ * missing label is a real accessibility gap in JobOverviewHeader's
+ * statusControl, the same one CustomerCombobox has. Reported, not papered over
+ * by adding an aria-label to make a test line work.)
+ *
+ * The visible value is what a sighted user goes by, and it is also what tells
+ * this control apart from the visits filter beside it — that one IS labelled
+ * ("Filter visits by status") and reads "Status All", which the anchored
+ * alternation below cannot match.
+ */
+const JOB_STATUS_LABEL = /^(Unscheduled|Scheduled|In Progress|Completed|Invoiced|Cancelled)$/;
+
+function jobStatusSelect(page: Page): Locator {
+  return vis(page.getByRole("combobox").filter({ hasText: JOB_STATUS_LABEL }));
 }
 
 /** Integer cents rendered the way src/lib/money.ts renders them. */
@@ -199,31 +231,42 @@ async function invoicedJobIds(page: Page): Promise<Set<string>> {
 }
 
 /**
- * Run something as the owner in a context of its own.
+ * Run something as another role in a context of its own.
  *
  * The technician tests need this: `job_time_entries` DELETE is restricted to
  * owner/dispatcher/office, so a tech genuinely cannot remove the row their own
- * clock-in created. `signedIn` cannot be borrowed for the teardown either —
- * every auth fixture extends the SAME `page`, so asking for both in one test
- * would log the second account in over the first.
+ * clock-in created — and proving that the fence is not simply closed to
+ * EVERYONE means asking as an account that is allowed to. `signedIn` cannot be
+ * borrowed for either job: every auth fixture extends the SAME `page`, so
+ * asking for two in one test would log the second account in over the first.
  *
  * `browser.newContext()` does not inherit the project's `use` options, so
  * baseURL is passed through explicitly or `page.goto("/auth")` has nothing to
  * resolve against.
  */
-async function asOwner<T>(
+async function asRole<T>(
   browser: Browser,
   baseURL: string | undefined,
+  role: TestRole,
   fn: (page: Page) => Promise<T>,
 ): Promise<T> {
   const context = await browser.newContext({ baseURL });
   try {
     const page = await context.newPage();
-    await login(page, getCreds("owner"));
+    await login(page, getCreds(role));
     return await fn(page);
   } finally {
     await context.close();
   }
+}
+
+/** The teardown case, which is always the owner. */
+async function asOwner<T>(
+  browser: Browser,
+  baseURL: string | undefined,
+  fn: (page: Page) => Promise<T>,
+): Promise<T> {
+  return asRole(browser, baseURL, "owner", fn);
 }
 
 /* ── Cleanup ──────────────────────────────────────────────────────────────── */
@@ -367,7 +410,7 @@ test.describe("jobs list", () => {
     for (const j of jobs) counts.set(j.title, (counts.get(j.title) ?? 0) + 1);
     const unique = jobs.find((j) => counts.get(j.title) === 1);
     const other = jobs.find(
-      (j) => j.title !== unique?.title && !j.title.includes(unique?.title ?? " "),
+      (j) => j.title !== unique?.title && !j.title.includes(unique?.title ?? ""),
     );
     if (!unique || !other) test.skip(true, "No two distinctly-titled jobs on this account");
 
@@ -827,6 +870,15 @@ test.describe("creating a job", () => {
  * 5. The payroll clock, as a technician
  * ══════════════════════════════════════════════════════════════════════════ */
 
+/** The signed-in technician's profile row — `agent_id` on every entry below. */
+async function techProfile(page: Page): Promise<{ id: string } | undefined> {
+  const [row] = (await restSelect(
+    page,
+    `profiles?select=id,user_id&email=eq.${encodeURIComponent(getCreds("tech").email)}`,
+  )) as Array<{ id: string; user_id: string | null }>;
+  return row;
+}
+
 test.describe("technician time clock", () => {
   /** Time entries this spec created. A tech cannot delete one; the owner can. */
   let entryIds: string[] = [];
@@ -1023,6 +1075,268 @@ test.describe("technician time clock", () => {
         impersonated.status,
         "a technician booked hours under another person's name — role_fence_insert has regressed",
       ).toBeGreaterThanOrEqual(400);
+    }
+  });
+
+  test("the office and a dispatcher CAN delete the payroll row a technician cannot", async ({
+    signedInAsTech,
+    browser,
+    baseURL,
+  }) => {
+    test.setTimeout(120_000);
+    test.skip(
+      !hasCreds("manager"),
+      "No manager account configured — set E2E_MANAGER_EMAIL / E2E_MANAGER_PASSWORD and run e2e/provision-test-staff.sql",
+    );
+
+    // THE POSITIVE HALF OF THE FENCE, and the reason it is worth a test of its
+    // own: "a tech's DELETE removes nothing" is also true of a policy that
+    // refuses EVERYONE. The test above would stay green if role_fence_delete
+    // were tightened to nobody, or if the table were revoked outright — and
+    // payroll corrections are an office job that has to keep working. Only an
+    // allowed role actually deleting a row tells the two apart.
+    //
+    // owner and dispatcher are asserted because those are the two accounts
+    // e2e/provision-test-staff.sql seeds. `office` is the third role in
+    // role_fence_delete and has no test account; it shares the policy branch.
+    const me = await techProfile(signedInAsTech);
+    if (!me) test.skip(true, "The technician account has no profile in this tenant");
+
+    const open = await fetchJobs(signedInAsTech, "&status=eq.scheduled");
+    if (open.length === 0) test.skip(true, "No open job to book an entry against");
+    const job = open[0];
+
+    // One CLOSED entry per role, booked by the tech to themselves — exactly the
+    // row the tech was refused above, so the two tests are asking about the
+    // same thing from opposite sides. Closed, because an open one would trip
+    // job_time_entries_one_open_per_tech for the rest of the run.
+    const seeded: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const startedAt = new Date(Date.now() - (90 - i * 30) * 60_000).toISOString();
+      const endedAt = new Date(Date.now() - (60 - i * 30) * 60_000).toISOString();
+      const res = await restWrite(signedInAsTech, "POST", "job_time_entries", {
+        job_id: job.id,
+        agent_id: me!.id,
+        started_at: startedAt,
+        ended_at: endedAt,
+      });
+      expect(
+        res.status,
+        `a tech could not record their own hours: ${res.status} ${res.text.slice(0, 200)}`,
+      ).toBeLessThan(300);
+      const row = (res.json as TimeEntryRow[])[0];
+      // Registered for teardown BEFORE anything else can throw. A delete that
+      // succeeds below simply makes the teardown a no-op.
+      entryIds.push(row.id);
+      seeded.push(row.id);
+    }
+
+    const cases: Array<[TestRole, string]> = [
+      ["owner", seeded[0]],
+      ["manager", seeded[1]],
+    ];
+
+    for (const [role, entryId] of cases) {
+      const companyRole = roleInfo(role).companyRole;
+      await asRole(browser, baseURL, role, async (page) => {
+        const res = await restWrite(page, "DELETE", `job_time_entries?id=eq.${entryId}`);
+        expect(
+          res.status,
+          `${companyRole} was refused outright: ${res.status} ${res.text.slice(0, 200)}`,
+        ).toBeLessThan(300);
+
+        // The status code is not the assertion — an RLS refusal is a 200 with
+        // an empty representation, which is the whole reason the tech half of
+        // this fence has to check the row instead. `Prefer: return=representation`
+        // makes a real delete come back carrying the row it removed.
+        const removed = Array.isArray(res.json) ? (res.json as unknown[]).length : 0;
+        expect(
+          removed,
+          `${companyRole} deleted nothing. role_fence_delete on job_time_entries names ` +
+            `owner, dispatcher and office; if it now refuses them too, the fence the ` +
+            `technician test asserts is closed to EVERYONE and the office can no longer ` +
+            `correct a timesheet.`,
+        ).toBe(1);
+
+        const left = (await restSelect(
+          page,
+          `job_time_entries?select=id&id=eq.${entryId}`,
+        )) as unknown[];
+        expect(
+          left.length,
+          `${companyRole}'s DELETE reported a row but the entry is still there`,
+        ).toBe(0);
+      });
+    }
+  });
+
+  test("a clock-out the database refuses is reported as a failure, not as saved hours", async ({
+    signedInAsTech,
+    browser,
+    baseURL,
+  }) => {
+    test.setTimeout(120_000);
+
+    // handleClockOut's `data === [] && error === null` branch. A zero-row
+    // UPDATE is a SUCCESS as far as Postgres and PostgREST are concerned, so
+    // this is the exact shape of the bug class this codebase is built against:
+    // the app must not turn it into "Clocked out". Nothing else in the suite
+    // drives it — the happy path always matches its own row.
+    //
+    // Getting there needs the entry to stop being the tech's while their screen
+    // still shows a running clock, which is a real field case: the office
+    // reassigns a shift, or corrects who was on the job, while the tech is
+    // still standing at the pool.
+    const me = await techProfile(signedInAsTech);
+    if (!me) test.skip(true, "The technician account has no profile in this tenant");
+
+    const open = await fetchJobs(signedInAsTech, "&status=eq.scheduled");
+    if (open.length === 0) test.skip(true, "No open job to clock in on");
+    const job = open[0];
+
+    // Same recovery as the happy path: an entry a crashed run left running
+    // would block Clock In for this account in every spec.
+    const orphans = (await restSelect(
+      signedInAsTech,
+      `job_time_entries?select=id&agent_id=eq.${me!.id}&ended_at=is.null`,
+    )) as Array<{ id: string }>;
+    for (const o of orphans) {
+      await restWrite(signedInAsTech, "PATCH", `job_time_entries?id=eq.${o.id}`, {
+        ended_at: new Date().toISOString(),
+      });
+      entryIds.push(o.id);
+    }
+
+    // The owner context is opened and signed in BEFORE the tech clocks in, and
+    // is only ever used through page.request afterwards. Nothing may navigate
+    // while the tech's Clock Out button is the thing under test.
+    const ownerContext = await browser.newContext({ baseURL });
+    try {
+      const owner = await ownerContext.newPage();
+      await login(owner, getCreds("owner"));
+
+      // Somebody else in the tenant who is not clocked in anywhere. The partial
+      // unique index is UNIQUE (agent_id) WHERE ended_at IS NULL, so handing an
+      // OPEN entry to a person who already has one is impossible.
+      const running = (await restSelect(
+        owner,
+        "job_time_entries?select=agent_id&ended_at=is.null",
+      )) as Array<{ agent_id: string }>;
+      const busy = new Set(running.map((r) => r.agent_id));
+      const others = (await restSelect(
+        owner,
+        `profiles?select=id&id=neq.${me!.id}&limit=50`,
+      )) as Array<{ id: string }>;
+      const target = others.find((p) => !busy.has(p.id));
+      if (!target) test.skip(true, "Every other profile in this tenant is already clocked in");
+
+      await signedInAsTech.goto(`/jobs/${job.id}`);
+      await jobPageReady(signedInAsTech);
+
+      const clockIn = vis(
+        signedInAsTech.getByRole("button", { name: "Clock In", exact: true }),
+      ).first();
+      await expect(clockIn).toBeEnabled();
+      await clockIn.click();
+
+      const clockOut = vis(signedInAsTech.getByRole("button", { name: /^Clock Out ·/ })).first();
+      await expect(clockOut).toBeVisible({ timeout: 20_000 });
+
+      const [entry] = (await restSelect(
+        signedInAsTech,
+        `job_time_entries?select=id,agent_id,job_id,started_at,ended_at,duration_minutes` +
+          `&job_id=eq.${job.id}&agent_id=eq.${me!.id}&ended_at=is.null`,
+      )) as TimeEntryRow[];
+      expect(entry, "clock-in did not write a row").toBeTruthy();
+      entryIds.push(entry.id);
+
+      // The row leaves the tech's hands. From here the UPDATE fence's extra
+      // term — `agent_id = auth.uid()` for a tech — no longer holds for them.
+      const handed = await restWrite(owner, "PATCH", `job_time_entries?id=eq.${entry.id}`, {
+        agent_id: target!.id,
+      });
+      expect(
+        handed.status,
+        `the office could not reassign a time entry: ${handed.status} ${handed.text.slice(0, 200)}`,
+      ).toBeLessThan(300);
+      expect(
+        Array.isArray(handed.json) ? (handed.json as unknown[]).length : 0,
+        "the reassignment matched no row, so the tech still owns the entry and this " +
+          "test would prove nothing",
+      ).toBe(1);
+
+      // ── THE POLICY, UNMEDIATED ────────────────────────────────────────────
+      // handleClockOut also narrows on `agent_id = myProfileId` client-side, so
+      // the UI half below cannot on its own tell an RLS refusal from the
+      // client's own filter. This is the request the client library would send
+      // if that guard were ever dropped: close an entry booked to somebody
+      // else, with nothing but the database in the way. RESTRICTIVE
+      // role_fence_update matches no row, and PostgREST answers 200 with an
+      // empty representation rather than an error — the row surviving OPEN is
+      // the assertion, not the status code.
+      const refused = await restWrite(
+        signedInAsTech,
+        "PATCH",
+        `job_time_entries?id=eq.${entry.id}`,
+        { ended_at: new Date().toISOString() },
+      );
+      expect(refused.status, `unexpected transport failure: ${refused.text.slice(0, 200)}`)
+        .toBeLessThan(300);
+      expect(
+        Array.isArray(refused.json) ? (refused.json as unknown[]).length : 0,
+        "a technician closed a time entry booked to somebody else — " +
+          "job_time_entries role_fence_update has regressed",
+      ).toBe(0);
+      const afterRest = (await restSelect(
+        signedInAsTech,
+        `job_time_entries?select=id,ended_at&id=eq.${entry.id}`,
+      )) as TimeEntryRow[];
+      expect(
+        afterRest[0]?.ended_at,
+        "the refused PATCH closed the entry anyway — somebody else's hours were ended by a tech",
+      ).toBeNull();
+
+      // ── THE SCREEN ────────────────────────────────────────────────────────
+      // The tech taps the Clock Out they are still looking at. The update
+      // matches nothing and reports success; the app must not.
+      await expect(
+        clockOut,
+        "the running clock left the tech's screen before the button could be driven — " +
+          "the zero-row clock-out branch was never reached",
+      ).toBeVisible();
+      await clockOut.click();
+
+      // Radix mirrors a toast into an aria-live region, so both the toast and
+      // its announcement carry role="status" — hence `.first()`.
+      const toasts = signedInAsTech.getByRole("status");
+      await expect(
+        toasts.filter({ hasText: "Couldn't clock out" }).first(),
+        "the clock-out matched no row and the tech was not told — this is the branch that " +
+          "stops a shift being silently lost",
+      ).toBeVisible({ timeout: 20_000 });
+      await expect(
+        toasts.filter({ hasText: /^Clocked out/ }),
+        "the app reported a successful clock-out for hours the database never saved",
+      ).toHaveCount(0);
+
+      // And the screen still shows the shift as running, because it is.
+      await expect(
+        vis(signedInAsTech.getByText(/^Running$|^now$/)).first(),
+        "the entry is still open in the database but the screen stopped saying so",
+      ).toBeVisible();
+
+      const final = (await restSelect(
+        signedInAsTech,
+        `job_time_entries?select=id,ended_at,duration_minutes&id=eq.${entry.id}`,
+      )) as TimeEntryRow[];
+      expect(final.length, "the entry vanished").toBe(1);
+      expect(
+        final[0].ended_at,
+        "the refused clock-out closed the entry after all",
+      ).toBeNull();
+      expect(final[0].duration_minutes, "an open entry has no duration").toBeNull();
+    } finally {
+      await ownerContext.close();
     }
   });
 });
@@ -1228,12 +1542,11 @@ test.describe("technician on a job", () => {
     await jobPageReady(signedInAsTech);
 
     // canEdit is isAdmin || isManager, so an agent gets the read-only pill
-    // instead of the status select. The visits filter is aria-labelled and is
-    // therefore not caught by this name.
+    // instead of the status select. Matched by its visible value — see
+    // jobStatusSelect: the role+name query this used to use matched nothing at
+    // all, so it passed for an editor too.
     await expect(
-      signedInAsTech.getByRole("combobox", {
-        name: /Unscheduled|Scheduled|In Progress|Completed|Invoiced|Cancelled/,
-      }),
+      jobStatusSelect(signedInAsTech),
       "a technician can change a job's status",
     ).toHaveCount(0);
     // The status is still SHOWN — read-only is not the same as hidden.
@@ -1264,5 +1577,519 @@ test.describe("technician on a job", () => {
     // What an agent DOES get: the clock. This is the whole reason the job page
     // is reachable by a tech at all.
     await expect(vis(signedInAsTech.getByRole("heading", { name: "Labor" })).first()).toBeVisible();
+  });
+});
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * 9. Roles — the other side of the same line
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+test.describe("dispatcher on a job", () => {
+  test.afterEach(async ({ signedInAsManager }) => {
+    await drain(signedInAsManager);
+  });
+
+  test("gets the edit surface a technician is refused, and the change lands", async ({
+    signedInAsManager,
+  }) => {
+    test.setTimeout(90_000);
+
+    // The technician test asserts the status control, the title pencil and
+    // "Edit Job" are all ABSENT. On their own those are half a claim: a page
+    // that rendered no edit affordance for anybody would pass every one of
+    // them. `canEdit` is `isAdmin || isManager`, and the manager account
+    // (company_role dispatcher, appRole manager) is the only seeded login that
+    // exercises the isManager half at all — nothing in this file used it.
+    //
+    // A job of its own, because this is the one test here that CHANGES a job's
+    // status and the 298 fixture jobs are read-only for everything else.
+    const job = await seedJob(signedInAsManager, "scheduled", {
+      scheduled_date: new Date().toISOString().slice(0, 10),
+    });
+
+    await signedInAsManager.goto(`/jobs/${job.id}`);
+    await jobPageReady(signedInAsManager);
+
+    // The select, not the read-only pill.
+    const statusSelect = jobStatusSelect(signedInAsManager).first();
+    await expect(
+      statusSelect,
+      "a dispatcher was given the technician's read-only status pill",
+    ).toBeVisible();
+
+    // The title pencil lives ONLY in the `hidden md:block` sticky bar —
+    // JobOverviewHeader's mobile action row has no title editor for anyone, so
+    // asserting it on a phone would be asserting something false.
+    if (!isPhone(signedInAsManager)) {
+      await expect(
+        vis(signedInAsManager.getByRole("button", { name: "Edit job title" })).first(),
+        "a dispatcher cannot rename a job",
+      ).toBeVisible();
+    }
+    await expect(
+      vis(signedInAsManager.getByRole("button", { name: "Edit team" })).first(),
+    ).toBeVisible();
+
+    // The More menu. `edit_job` is `visible: !!canEdit`, and the mobile menu is
+    // the only one that carries it — on the desktop the edit route is reached
+    // from the header bar instead. So the menu is the agent's menu plus exactly
+    // that one entry, on the viewport that has it.
+    await vis(signedInAsManager.getByRole("button", { name: "More" })).first().click();
+    const labels = (await signedInAsManager.getByRole("menuitem").allInnerTexts())
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const expected = isPhone(signedInAsManager)
+      ? ["Edit Job", "Schedule Visit", ...MORE_ITEMS_AFTER_REOPEN]
+      : [...MORE_ITEMS_AFTER_REOPEN];
+    expect(labels, "the dispatcher's More menu is not the editor menu").toEqual(expected);
+    if (isPhone(signedInAsManager)) {
+      expect(labels, "a dispatcher was not offered Edit Job").toContain("Edit Job");
+    }
+    await signedInAsManager.keyboard.press("Escape");
+
+    // And the edit actually lands. This is the half that matters: JobDetail's
+    // handleStatusChange sends the UPDATE with no `.select()`, so a row the
+    // database refused would come back `{ error: null }` and still toast "Job
+    // updated" — the same zero-row-is-success shape the clock-out branch
+    // guards against. The toast is therefore NOT evidence, and the row is read
+    // back to say whether the dispatcher's change reached the database.
+    await statusSelect.click();
+    await signedInAsManager.getByRole("option", { name: "In Progress", exact: true }).click();
+
+    await expect
+      .poll(
+        async () => {
+          const [row] = (await restSelect(
+            signedInAsManager,
+            `jobs?select=status&id=eq.${job.id}`,
+          )) as Array<{ status: string }>;
+          return row?.status ?? null;
+        },
+        {
+          message:
+            "the dispatcher's status change never reached the database — and JobDetail " +
+            "would have said 'Job updated' either way",
+          timeout: 20_000,
+        },
+      )
+      .toBe("in_progress");
+
+    await expect(fieldValue(signedInAsManager, "Job Stage")).toHaveText("In Progress");
+  });
+});
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * 10. The trash fence
+ * ══════════════════════════════════════════════════════════════════════════
+ *
+ * JobDetail's trash banner makes a promise in one sentence: a deleted job
+ * "can't be scheduled, invoiced, edited or clocked against until it's
+ * restored." That sentence was shipped ahead of three of the four fences it
+ * describes, and nothing in this suite had ever set `deleted_at` on a job —
+ * sixteen tests passed while a trashed job could still be edited through
+ * /jobs/new?edit=, still be billed through /invoices/new?jobId=, and still sit
+ * on a technician's route with a live clock under it.
+ *
+ * The route one is the reason this block exists. An invoice raised against a
+ * deleted job is a bad charge someone will notice; a deleted job still printed
+ * on a phone at 7am is a van that drives to a customer's house.
+ *
+ * Every test here creates its OWN job, trashes it, and registers it for
+ * deletion the instant it exists — the 298 fixture jobs are never touched, and
+ * `drain` runs in afterEach whether the assertions passed or not.
+ */
+
+/** Local calendar date, the way MyRoutes and Schedule compute "today". */
+function localDateString(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/**
+ * Put a job in the trash, and prove it actually landed there.
+ *
+ * The row count is not ceremony. An RLS-refused UPDATE in Postgres returns
+ * `{ data: [], error: null }` — a success — so a `deleted_at` write that the
+ * database quietly declined would leave every assertion below testing the
+ * fence against a job that is not deleted, and the whole block would go green
+ * for exactly the wrong reason.
+ */
+async function trashJob(page: Page, id: string): Promise<void> {
+  const res = await restWrite(page, "PATCH", `jobs?id=eq.${id}&select=id`, {
+    deleted_at: new Date().toISOString(),
+  });
+  expect(
+    res.status,
+    `could not trash the job: ${res.status} ${res.text.slice(0, 200)}`,
+  ).toBeLessThan(300);
+  expect(
+    ((res.json as unknown[] | null) ?? []).length,
+    "the trash write matched NO rows — a zero-row UPDATE is a success in Postgres, so " +
+      "every assertion after this would have been made against a job that is still live",
+  ).toBe(1);
+}
+
+/** Is this job in the trash, according to the database rather than the screen? */
+async function deletedAt(page: Page, id: string): Promise<string | null> {
+  const [row] = (await restSelect(page, `jobs?select=deleted_at&id=eq.${id}`)) as Array<{
+    deleted_at: string | null;
+  }>;
+  return row?.deleted_at ?? null;
+}
+
+/** The exact promise the banner makes, whitespace-normalised out of the JSX. */
+const BANNER_PROMISE =
+  /can.t be scheduled, invoiced, edited or clocked against until it.s restored/i;
+
+test.describe("a job in the trash", () => {
+  test.afterEach(async ({ signedIn }) => {
+    await drain(signedIn);
+  });
+
+  test("says so, and withdraws scheduling, editing and invoicing", async ({ signedIn }) => {
+    test.setTimeout(90_000);
+
+    const job = await seedJob(signedIn, "scheduled", { scheduled_date: localDateString() });
+
+    // ── The control. Every absence below is only evidence if the same page
+    //    OFFERED the thing one step earlier. Without this half, a job page that
+    //    had quietly stopped rendering Create Invoice for everybody would pass
+    //    the whole test.
+    await signedIn.goto(`/jobs/${job.id}`);
+    await jobPageReady(signedIn);
+    await expect(
+      signedIn.getByText("This job is in the trash"),
+      "a live job is claiming to be in the trash",
+    ).toHaveCount(0);
+    await expect(
+      vis(signedIn.getByRole("button", { name: "Create Invoice" })).first(),
+      "a live job did not offer Create Invoice, so its later absence proves nothing",
+    ).toBeVisible();
+    await expect(
+      jobStatusSelect(signedIn).first(),
+      "a live job did not give an admin the editable status control",
+    ).toBeVisible();
+
+    await trashJob(signedIn, job.id);
+
+    await signedIn.reload();
+    await jobPageReady(signedIn);
+
+    // ── The banner, and the sentence the rest of this block exists to make true.
+    await expect(vis(signedIn.getByText("This job is in the trash")).first()).toBeVisible();
+    await expect(vis(signedIn.getByText(BANNER_PROMISE)).first()).toBeVisible();
+
+    // ── "invoiced": the one money control on this page is gone, on both
+    //    layouts — not disabled, gone. The banner directly above already says
+    //    why, and the More menu must not smuggle it back either.
+    await expect(
+      vis(signedIn.getByRole("button", { name: "Create Invoice" })),
+      "Create Invoice is still offered on a deleted job",
+    ).toHaveCount(0);
+
+    // ── "edited": the status select drops back to a read-only pill and the
+    //    rename pencil goes with it, because JobDetail turns canEdit off.
+    await expect(
+      jobStatusSelect(signedIn),
+      "a deleted job's status can still be changed",
+    ).toHaveCount(0);
+    await expect(
+      signedIn.getByRole("button", { name: "Edit job title" }),
+      "a deleted job can still be renamed",
+    ).toHaveCount(0);
+
+    // ── The More menu. `edit_job` is gone with canEdit; `schedule_visit`
+    //    survives as a DISABLED entry carrying its reason, which is the whole
+    //    point — an action that vanishes silently reads as a missing feature.
+    await vis(signedIn.getByRole("button", { name: "More" })).first().click();
+    const items = signedIn.getByRole("menuitem");
+    await expect(items.first()).toBeVisible();
+    const labels = (await items.allInnerTexts()).map((t) => t.trim()).filter(Boolean);
+    expect(labels, "Edit Job is still on the More menu of a deleted job").not.toContain("Edit Job");
+    expect(labels, "Reopen Job is still on the More menu of a deleted job").not.toContain(
+      "Reopen Job",
+    );
+    expect(labels, "Create Invoice is still on the More menu of a deleted job").not.toContain(
+      "Create Invoice",
+    );
+    if (isPhone(signedIn)) {
+      // Only the mobile menu carries Schedule Visit; the desktop reaches it
+      // from the Schedule & Billing card instead.
+      await expect(
+        signedIn.getByRole("menuitem", { name: "Schedule Visit" }),
+        "a deleted job can still be scheduled from the More menu",
+      ).toBeDisabled();
+    }
+    await signedIn.keyboard.press("Escape");
+
+    // ── "scheduled": the Schedule & Billing card keeps its button — three
+    //    surfaces call the same handler and JobDetail guards the HANDLER, not
+    //    each button — so pressing it must refuse out loud rather than open the
+    //    dialog. This is the assertion that a hidden control cannot fake.
+    await vis(signedIn.getByRole("button", { name: "Schedule Visit" })).first().click();
+    await expect(
+      vis(
+        signedIn.getByText("Restore it before scheduling work or billing against it."),
+      ).first(),
+      "scheduling a visit on a deleted job was not refused",
+    ).toBeVisible({ timeout: 15_000 });
+
+    // ── And restoring is offered, to an admin, in its place.
+    await expect(vis(signedIn.getByRole("button", { name: /Restore Job/ })).first()).toBeVisible();
+  });
+
+  test("cannot be billed: /invoices/new?jobId= refuses instead of offering a form", async ({
+    signedIn,
+  }) => {
+    test.setTimeout(90_000);
+
+    const job = await seedJob(signedIn, "scheduled", { scheduled_date: localDateString() });
+
+    // The control: with the job live, this URL is a working invoice form.
+    await signedIn.goto(`/invoices/new?jobId=${job.id}`);
+    await settle(signedIn);
+    await expect(
+      vis(signedIn.getByRole("button", { name: "Save Invoice" })).first(),
+      "the invoice form did not load for a LIVE job, so its later absence proves nothing",
+    ).toBeVisible({ timeout: 20_000 });
+
+    await trashJob(signedIn, job.id);
+
+    await signedIn.goto(`/invoices/new?jobId=${job.id}`);
+    await settle(signedIn);
+
+    // A refusal that says which job and why. Typing the URL is exactly how a
+    // button-level guard gets bypassed, so the check has to live here.
+    await expect(vis(signedIn.getByText(/is in the trash/i)).first()).toBeVisible({
+      timeout: 20_000,
+    });
+    await expect(
+      vis(signedIn.getByText(/an invoice can.t be raised against a deleted job/i)).first(),
+    ).toBeVisible();
+
+    // Not a form that is merely hidden: there is nothing here to submit, and
+    // nothing holding the deleted job's line items or its deposit credit.
+    await expect(
+      vis(signedIn.getByRole("button", { name: "Save Invoice" })),
+      "the invoice form is still submittable for a deleted job",
+    ).toHaveCount(0);
+    await expect(
+      vis(signedIn.getByRole("button", { name: "Add Line Item" })),
+      "the invoice form still prefilled line items from a deleted job",
+    ).toHaveCount(0);
+
+    // The refusal offers the two ways out, rather than being a dead end.
+    await expect(
+      vis(signedIn.getByRole("button", { name: /Start an invoice with no job/ })).first(),
+    ).toBeVisible();
+
+    // Nothing was written. An invoice against a deleted job is the failure this
+    // whole fence exists to prevent, so it is asserted, not assumed.
+    const invoices = (await restSelect(
+      signedIn,
+      `invoices?select=id&job_id=eq.${job.id}`,
+    )) as unknown[];
+    expect(invoices, "an invoice exists against a job that is in the trash").toEqual([]);
+  });
+
+  test("cannot be edited: /jobs/new?edit= refuses instead of prefilling the form", async ({
+    signedIn,
+  }) => {
+    test.setTimeout(90_000);
+
+    const job = await seedJob(signedIn, "scheduled", { scheduled_date: localDateString() });
+
+    // The control: the edit route really does prefill for a live job.
+    await signedIn.goto(`/jobs/new?edit=${job.id}`);
+    await settle(signedIn);
+    await expect(
+      vis(signedIn.getByPlaceholder("Title", { exact: true })).first(),
+      "the edit form did not prefill for a LIVE job, so its later absence proves nothing",
+    ).toHaveValue(job.title, { timeout: 20_000 });
+
+    await trashJob(signedIn, job.id);
+
+    await signedIn.goto(`/jobs/new?edit=${job.id}`);
+    await settle(signedIn);
+
+    await expect(vis(signedIn.getByText(/is in the trash/i)).first()).toBeVisible({
+      timeout: 20_000,
+    });
+    await expect(
+      vis(signedIn.getByText(/a deleted job can.t be edited/i)).first(),
+    ).toBeVisible();
+
+    // The two things that make this a *form* rather than a page: a field
+    // holding the trashed job's title, and something to press that would write
+    // it back. The save here is an UPDATE of the trashed row itself, so a form
+    // that merely looks harmless is one click from resurrecting deleted work
+    // while leaving it deleted.
+    await expect(
+      vis(signedIn.getByPlaceholder("Title", { exact: true })),
+      "the edit form still offers a title field holding the deleted job",
+    ).toHaveCount(0);
+    // "Update Job" is the edit footer's label; "Save Job" belongs to the create
+    // and clone layouts. Both are matched because a refusal that only hid one
+    // of them would still leave a way to write the trashed row back.
+    await expect(
+      vis(signedIn.getByRole("button", { name: /^(Update|Save) Job$/ })),
+      "a deleted job can still be saved from the edit form",
+    ).toHaveCount(0);
+    await expect(
+      vis(signedIn.getByRole("button", { name: "Delete", exact: true })),
+      "the edit form still offers to delete a job that is already in the trash",
+    ).toHaveCount(0);
+
+    // Still deleted, and still the job it was. Nothing on this route may
+    // rewrite the row it refused to open.
+    const [row] = (await restSelect(
+      signedIn,
+      `jobs?select=title,deleted_at&id=eq.${job.id}`,
+    )) as Array<{ title: string; deleted_at: string | null }>;
+    expect(row?.deleted_at, "the edit route un-deleted the job").not.toBeNull();
+    expect(row?.title, "the edit route rewrote the trashed job").toBe(job.title);
+  });
+
+  test("drops off the technician's route for today", async ({ signedIn, browser, baseURL }) => {
+    test.setTimeout(180_000);
+    test.skip(!hasCreds("tech"), "No technician account configured");
+
+    // `jobs.assigned_agent_id` references auth.users(id), which is
+    // profiles.user_id — NOT profiles.id, which is what the visits board uses
+    // for its own agent_id. Getting this wrong seeds a job assigned to nobody
+    // and the test then "passes" because the row was never on the route.
+    const [tech] = (await restSelect(
+      signedIn,
+      `profiles?select=id,user_id&email=eq.${encodeURIComponent(getCreds("tech").email)}`,
+    )) as Array<{ id: string; user_id: string | null }>;
+    test.skip(!tech?.user_id, "The technician account has no profile in this tenant");
+
+    // A customer of this test's own, because the route row prints the CUSTOMER's
+    // name, not the job title — sharing a fixture customer would make "the stop
+    // is gone" unprovable.
+    const custTag = tag("E2E-TRASHROUTE");
+    const cust = await restWrite(signedIn, "POST", "customers?select=id,name", {
+      first_name: custTag,
+      last_name: "RouteFence",
+      name: `${custTag} RouteFence`,
+      email: `${custTag.toLowerCase()}@example.test`,
+      status: "active",
+    });
+    expect(cust.status, `seed customer failed: ${cust.text.slice(0, 200)}`).toBeLessThan(300);
+    const customer = (cust.json as Array<{ id: string; name: string }>)[0];
+    // Registered before the job so `drain` (which runs in reverse) removes the
+    // job first and the customer after it.
+    disposeAfter(`customers?id=eq.${customer.id}`);
+
+    const job = await seedJob(signedIn, "scheduled", {
+      scheduled_date: localDateString(),
+      assigned_agent_id: tech.user_id,
+      customer_id: customer.id,
+    });
+
+    const rowName = new RegExp(customer.name);
+
+    await asRole(browser, baseURL, "tech", async (techPage) => {
+      // The control: the stop really is on this technician's board.
+      await techPage.goto("/my-routes");
+      await settle(techPage);
+      await expect(
+        vis(techPage.getByRole("button", { name: rowName })).first(),
+        "the seeded job never reached the technician's route, so its later absence " +
+          "proves nothing about the trash fence",
+      ).toBeVisible({ timeout: 20_000 });
+
+      // A job stop carries a payroll clock. That is the reason this fence
+      // matters more than the invoice one: a tech who taps it books real hours
+      // against deleted work.
+      await expect(
+        vis(techPage.getByRole("button", { name: /clock in/i })),
+        "a job stop with no clock — the control this fence exists to withdraw",
+      ).not.toHaveCount(0);
+
+      await trashJob(signedIn, job.id);
+
+      await techPage.goto("/my-routes");
+      await settle(techPage);
+      await expect(
+        techPage.getByRole("button", { name: rowName }),
+        "a DELETED job is still on the technician's route for today — someone will " +
+          "drive to this customer's house",
+      ).toHaveCount(0, { timeout: 20_000 });
+
+      // And the job page a tech would reach from anywhere else offers no clock
+      // either, so the payroll entry cannot be started by another door.
+      await techPage.goto(`/jobs/${job.id}`);
+      await jobPageReady(techPage);
+      await expect(vis(techPage.getByText("This job is in the trash")).first()).toBeVisible();
+      await expect(
+        vis(techPage.getByRole("button", { name: /clock in/i })),
+        "a technician can still clock payroll time against a deleted job",
+      ).toHaveCount(0);
+
+      // No time entry was created by any of the above.
+      const entries = (await restSelect(
+        techPage,
+        `job_time_entries?select=id&job_id=eq.${job.id}`,
+      )) as unknown[];
+      expect(entries, "payroll time exists against a job that is in the trash").toEqual([]);
+    });
+  });
+
+  test("comes back: Restore lifts every part of the fence", async ({ signedIn }) => {
+    test.setTimeout(90_000);
+
+    const job = await seedJob(signedIn, "scheduled", { scheduled_date: localDateString() });
+    await trashJob(signedIn, job.id);
+
+    await signedIn.goto(`/jobs/${job.id}`);
+    await jobPageReady(signedIn);
+    await expect(vis(signedIn.getByText("This job is in the trash")).first()).toBeVisible();
+
+    await vis(signedIn.getByRole("button", { name: /Restore Job/ })).first().click();
+
+    // The database, not the toast. JobDetail's handleRestore reads the restored
+    // rows back for exactly this reason — an RLS-refused UPDATE would otherwise
+    // toast "Job restored" over a job still sitting in the trash.
+    await expect
+      .poll(() => deletedAt(signedIn, job.id), {
+        message: "Restore never cleared deleted_at — the job is still in the trash",
+        timeout: 20_000,
+      })
+      .toBeNull();
+
+    await expect(signedIn.getByText("This job is in the trash")).toHaveCount(0, {
+      timeout: 20_000,
+    });
+    await expect(signedIn.getByText(BANNER_PROMISE)).toHaveCount(0);
+
+    // Everything the fence withdrew is offered again. A fence that cannot be
+    // lifted is just a broken job.
+    await expect(
+      vis(signedIn.getByRole("button", { name: "Create Invoice" })).first(),
+      "Create Invoice did not come back after Restore",
+    ).toBeVisible();
+    await expect(
+      jobStatusSelect(signedIn).first(),
+      "the status control did not come back after Restore",
+    ).toBeVisible();
+
+    await signedIn.goto(`/jobs/new?edit=${job.id}`);
+    await settle(signedIn);
+    await expect(
+      vis(signedIn.getByPlaceholder("Title", { exact: true })).first(),
+      "the edit form still refuses a job that has been restored",
+    ).toHaveValue(job.title, { timeout: 20_000 });
+    await expect(
+      vis(signedIn.getByRole("button", { name: /^(Update|Save) Job$/ })).first(),
+      "the restored job's edit form has nothing to save it with",
+    ).toBeVisible();
+
+    await signedIn.goto(`/invoices/new?jobId=${job.id}`);
+    await settle(signedIn);
+    await expect(
+      vis(signedIn.getByRole("button", { name: "Save Invoice" })).first(),
+      "the invoice form still refuses a job that has been restored",
+    ).toBeVisible({ timeout: 20_000 });
   });
 });
