@@ -174,9 +174,30 @@ Deno.serve(async (req) => {
   }
 
   // Idempotency: claim the event id first. A duplicate delivery short-circuits.
+  //
+  // `payload` is stored for the same reason the customer webhook stores it
+  // (see stripe-webhook/index.ts): without the body, an event that verified,
+  // returned 200 and changed nothing is undiagnosable afterwards. That is not
+  // hypothetical here -- evt_1U7lyGS2gQNLFGtbKvRe47J7, a
+  // checkout.session.completed for Swimdata Demo Co on 2026-08-24, produced no
+  // subscription and cannot now be explained, because this line discarded it.
+  //
+  // This webhook carries OUR OWN revenue, so it had the weaker evidence of the
+  // two. Storing the body also makes trial-to-paid conversion observable going
+  // forward -- until now the platform kept only current state and no history,
+  // so a conversion rate was not merely unmeasured but unmeasurable.
+  //
+  // Retention is already handled: prune_stripe_webhook_payloads() nulls
+  // payloads older than 30 days on this table while keeping the event id
+  // forever, so the idempotency claim still holds against a late redelivery.
   const { error: dedupError } = await supabase
     .from("stripe_webhook_events")
-    .insert({ event_id: event.id, event_type: event.type, source: "platform" });
+    .insert({
+      event_id: event.id,
+      event_type: event.type,
+      source: "platform",
+      payload: event as unknown as Record<string, unknown>,
+    });
 
   if (dedupError) {
     if (dedupError.code === "23505") {
