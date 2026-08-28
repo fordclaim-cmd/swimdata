@@ -40,9 +40,16 @@
  *
  * WHAT IT RETURNS
  * ---------------
- * Aggregates only — counts, dates, plan names and the SUBSCRIBER company's own
- * name. There is no code path here that can return a tenant's customer, pool,
- * address, phone or email, because the RPC's return type cannot express one.
+ * Aggregates only — counts, dates, plan names, and the SUBSCRIBER company's own
+ * name and slug. There is no code path here that can return a tenant's customer,
+ * pool, address, phone or email, because the RPCs' return types cannot express
+ * one.
+ *
+ * NO MONEY IS COMPUTED HERE. Prices are single-source-of-truth in
+ * src/marketing/plans.ts, a browser module this Deno function cannot import;
+ * mirroring the table here would create the second copy that file forbids by
+ * name. Every cents figure on the console is folded client-side from the roster
+ * rows this function already returns.
  *
  * NOTE ON THE SERVICE ROLE
  * ------------------------
@@ -205,9 +212,10 @@ Deno.serve(async (req) => {
       if (body && typeof body.action === "string") action = body.action;
     } catch {
       // No body, or not JSON. "overview" is the default and the only other
-      // accepted value is "check", so a malformed body cannot widen access.
+      // accepted values are "check" and "fixtures", so a malformed body cannot
+      // widen access.
     }
-    if (action !== "overview" && action !== "check") {
+    if (action !== "overview" && action !== "check" && action !== "fixtures") {
       return json({ error: "Unknown action" }, 400);
     }
 
@@ -250,6 +258,40 @@ Deno.serve(async (req) => {
       });
       // Deliberately does not admit that an allow-list exists.
       return json({ error: "Forbidden" }, 403);
+    }
+
+    // Which tenants are seeded fixtures. Deliberately BEHIND the gate above and
+    // behind the deny-audit write — it is a cross-tenant read like any other,
+    // and it is NOT beside "check", which answers only about the caller.
+    //
+    // NO MONEY IS COMPUTED HERE, or anywhere in this function. Prices live in
+    // src/marketing/plans.ts, which says in as many words that there is exactly
+    // one price per plan and it must not be hardcoded anywhere else. This is a
+    // Deno module and cannot import from src/, so copying the table into here
+    // would create precisely the second copy that file forbids. The client
+    // folds the roster rows against plans.ts instead; see rollUpRevenue() in
+    // src/lib/platform-console.ts. All this action adds to the wire is one
+    // boolean per tenant.
+    if (action === "fixtures") {
+      const { data: slugRows, error: slugError } = await supabase.rpc(
+        "platform_company_slugs",
+        { p_actor: userId },
+      );
+      if (slugError) {
+        console.error("platform_company_slugs failed", slugError);
+        return json({ error: "Could not load platform tenant identity." }, 500);
+      }
+      const rows = (slugRows ?? []) as Array<{ company_id: string; slug: string | null }>;
+      return json({
+        generatedAt: new Date().toISOString(),
+        companies: rows.map((r) => ({
+          company_id: r.company_id,
+          slug: r.slug,
+          // The fixture rule lives HERE and only here. scripts/seed-platform-tenants.sql
+          // prefixes every row it creates with "seed-".
+          is_fixture: typeof r.slug === "string" && r.slug.startsWith("seed-"),
+        })),
+      });
     }
 
     const { data, error } = await supabase.rpc("platform_company_roster", {

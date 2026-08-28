@@ -220,8 +220,18 @@ describe("the console screen tells the truth about revenue", () => {
     };
     wrap(<PlatformConsole />);
 
-    await waitFor(() => expect(screen.getByText("Zephyr Pool Care")).toBeInTheDocument());
-    const names = Array.from(document.querySelectorAll("tbody tr td:first-child")).map(
+    await waitFor(() =>
+      expect(screen.getAllByText("Zephyr Pool Care").length).toBeGreaterThan(0),
+    );
+    // Scoped to the roster on purpose. The claim is about the ROSTER's order,
+    // and a lapsed trial is now legitimately named twice on this screen — once
+    // in the roster and once in the data-quality strip, which lists the tenants
+    // still holding access after their trial ran out. A document-wide selector
+    // would also sweep up the plan-mix and at-risk tables, so it would fail on
+    // page composition rather than on ordering, which is not what this pins.
+    const roster = document.querySelector('table[aria-label="Pool companies on OnePolerApp"]');
+    expect(roster).not.toBeNull();
+    const names = Array.from(roster!.querySelectorAll("tbody tr td:first-child")).map(
       (td) => td.textContent,
     );
     expect(names).toEqual(["Zephyr Pool Care", "Anchor Point Pools"]);
