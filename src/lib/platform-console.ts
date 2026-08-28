@@ -12,10 +12,28 @@
  * 2. Every number the screen shows is grounded in a real column. The mapping
  *    is written next to each derivation below, so a reader can check the claim
  *    without re-deriving it. Nothing here invents a metric the database cannot
- *    answer — notably there is no MRR, because no price or amount is stored on
- *    `companies`; see `REVENUE_NOT_PLUMBED`.
+ *    answer.
+ *
+ * WHERE THE MONEY IS COMPUTED, AND WHY IT IS HERE
+ * ----------------------------------------------
+ * Prices are single-source-of-truth in src/marketing/plans.ts, which states in
+ * as many words that there is exactly one price per plan and it must not be
+ * hardcoded anywhere else. That file is a browser module; the platform-console
+ * edge function is Deno and cannot import from src/, and mirroring the table
+ * into Deno — or into SQL — would create exactly the second copy plans.ts
+ * forbids. So the edge function computes NO money at all, and every cents
+ * figure on this screen is folded here, over the roster rows the "overview"
+ * action already returns. See `rollUpRevenue`.
+ *
+ * WHAT THAT MONEY IS AND IS NOT
+ * -----------------------------
+ * LIST price. `companies` stores plan, interval and a subscription id — no
+ * price, amount or currency — so a coupon, proration or grandfathered rate is
+ * invisible from here. See `REVENUE_NOT_PLUMBED`, which the screen renders
+ * alongside the figures rather than hiding in this comment.
  */
 import { supabase } from "@/integrations/supabase/client";
+import { plans } from "@/marketing/plans";
 
 /**
  * Derived in SQL by public.platform_company_roster. Restated here because the
@@ -82,13 +100,20 @@ export interface PlatformOverview {
  */
 
 /**
- * There is no MRR tile and there will not be one until this is true. `companies`
- * stores plan, interval and a subscription id — no price, amount or currency.
- * Multiplying a plan NAME by a hard-coded number would be a guess wearing a
- * dollar sign, on the one screen where a wrong number is most expensive.
+ * The caveat that travels WITH the revenue figures, rendered on the screen
+ * rather than living in this comment.
+ *
+ * This constant used to say revenue could not be shown at all. Its underlying
+ * point still stands and is unchanged: `companies` stores plan, interval and a
+ * subscription id — no price, amount or currency — so multiplying a plan NAME
+ * by a hard-coded number would be a guess wearing a dollar sign. What changed
+ * is only the conclusion. plans.ts is now the single source of truth for price,
+ * so LIST-price MRR is derivable honestly; what remains underivable is what
+ * Stripe actually charged. That gap is where a revenue dashboard normally
+ * starts lying, so it is stated next to the number instead of assumed away.
  */
 export const REVENUE_NOT_PLUMBED =
-  "Monthly revenue is not shown because no price or amount is stored against a company — only the plan name, the interval, and whether a Stripe subscription exists. Wiring it needs the subscription's amount from Stripe.";
+  "Revenue here is LIST price from the plan table — no price, amount or currency is stored against a company, so a coupon, proration or grandfathered rate would not appear. It is what these plans cost, not necessarily what Stripe charged.";
 
 /** Thrown when the caller is authenticated but not on the platform allow-list. */
 export class PlatformForbiddenError extends Error {
@@ -135,6 +160,59 @@ export async function fetchPlatformOverview(): Promise<PlatformOverview> {
     throw error;
   }
   const payload = data as PlatformOverview | null;
+  return {
+    generatedAt: payload?.generatedAt ?? new Date().toISOString(),
+    companies: payload?.companies ?? [],
+  };
+}
+
+// ── which tenants are ours and which are seeded ──────────────────────────────
+
+/**
+ * One tenant's identity marker.
+ *
+ * `is_fixture` is decided in ONE place — the edge function, from
+ * companies.slug — because scripts/seed-platform-tenants.sql prefixes every row
+ * it creates with "seed-" and deletes exactly `slug like 'seed-%'` on undo. The
+ * seeded names read like real pool companies, so the slug is the marker and the
+ * name is not.
+ */
+export interface PlatformFixtureFlag {
+  company_id: string;
+  /** companies.slug. */
+  slug: string | null;
+  /** slug starts with "seed-". Decided server-side; never re-derived here. */
+  is_fixture: boolean;
+}
+
+export interface PlatformFixtures {
+  generatedAt: string;
+  companies: PlatformFixtureFlag[];
+}
+
+/**
+ * The fixture flags, from the same gated edge function as everything else.
+ *
+ * A separate call rather than a wider roster: adding a column to
+ * platform_company_roster's RETURN TABLE means DROP + CREATE, and widening
+ * `PlatformCompany` with a required field would break the object-literal
+ * fixtures in both platform console test files. One extra round trip is
+ * cheaper than either.
+ *
+ * If this throws, the caller must render the split as UNAVAILABLE. It must
+ * never fall back to "no fixtures", which would silently promote $748 of
+ * seeded fiction to fact.
+ */
+export async function fetchPlatformFixtures(): Promise<PlatformFixtures> {
+  const { data, error } = await supabase.functions.invoke("platform-console", {
+    body: { action: "fixtures" },
+  });
+  if (error) {
+    const status = errorStatus(error);
+    if (status === 401 || status === 403) throw new PlatformForbiddenError();
+    throw error;
+  }
+  const payload = data as PlatformFixtures | null;
   return {
     generatedAt: payload?.generatedAt ?? new Date().toISOString(),
     companies: payload?.companies ?? [],
@@ -192,6 +270,224 @@ export function rollUp(rows: PlatformCompany[], now: Date = new Date()): Platfor
     poolsUnderManagement: rows.reduce((sum, r) => sum + (r.active_pool_count || 0), 0),
     seatsInUse: rows.reduce((sum, r) => sum + (r.active_user_count || 0), 0),
   };
+}
+
+// ── the money layer ──────────────────────────────────────────────────────────
+//
+// Integer cents end to end. Nothing below divides except `formatCents`, which
+// only ever runs at render time.
+
+/**
+ * What one tenant contributes per month at LIST price, in integer cents.
+ *
+ * Returns null — never 0 — when the plan id is not in the plan table. That
+ * distinction is the whole point: `getPlan()` falls back to the FREE plan for
+ * an unrecognised id (plans.ts), which would silently price an unknown plan at
+ * $0 and hide a real tenant inside a correct-looking total. That is this
+ * codebase's defining bug class, so this looks the id up strictly.
+ *
+ * plans.ts `annualPrice` is ALREADY the per-month equivalent of the annual
+ * rate (growth: 79 monthly, 65 annually = $780/yr). It is NOT divided by 12.
+ */
+export function planMonthlyCents(planId: string, interval: string): number | null {
+  const plan = plans.find((p) => p.id === planId);
+  if (!plan) return null;
+  return (interval === "year" ? plan.annualPrice : plan.price) * 100;
+}
+
+/** Display only. Never feed the result of this back into arithmetic. */
+export function formatCents(cents: number): string {
+  return (cents / 100).toLocaleString("en-US", { style: "currency", currency: "USD" });
+}
+
+/**
+ * One plan's share of the book, by tenants AND by revenue.
+ *
+ * Both matter and they disagree: a plan with many tenants and little revenue is
+ * a different problem from the reverse. Today starter has 4 tenants and 0
+ * payers — its only subscriber is past due — which a tenant-count-only mix
+ * would not show.
+ */
+export interface PlanMixRow {
+  planId: string;
+  planLabel: string;
+  monthlyCount: number;
+  yearlyCount: number;
+  payingCount: number;
+  /** Integer cents contributed to MRR by this plan's PAYING tenants. 0 when !priced. */
+  mrrCents: number;
+  /** False when planId is not in the plan table — render "Not priced", never $0. */
+  priced: boolean;
+}
+
+export interface PlatformRevenue {
+  /** Sum of list-price monthly cents over lifecycle_state === 'paying'. */
+  mrrCents: number;
+  /** mrrCents * 12. Nothing else — no annualised trials, no pipeline, no bookings. */
+  arrCents: number;
+  /** null when nobody is paying. Render an em dash, never $0.00. */
+  arpaCents: number | null;
+  payingCount: number;
+
+  /** Live trials, at list price. The forward book. */
+  trialPipelineCents: number;
+  trialsEndingWithin7DaysCents: number;
+  /** Trials that lapsed without converting. Revenue that was in reach. */
+  trialsLostCents: number;
+
+  /** past_due + suspended. Churn that has not happened yet. */
+  atRiskCents: number;
+  atRiskCount: number;
+
+  /** Dollars deliberately EXCLUDED from mrrCents, so the tiles reconcile. */
+  activeWithoutSubscriptionCents: number;
+
+  churn30dCount: number;
+  churn90dCount: number;
+  churnedMrr30dCents: number;
+
+  /**
+   * Tenants whose companies.plan is absent from the plan table. Their
+   * contribution to every figure above is EXCLUDED, not zero, and the count is
+   * surfaced so the omission is stated rather than silent.
+   */
+  unpricedPlanCount: number;
+  unpricedPlanIds: string[];
+
+  planMix: PlanMixRow[];
+}
+
+/**
+ * The money, folded from the roster the edge function already returns.
+ *
+ * PAYING is `lifecycle_state === 'paying'` and nothing else. That state is
+ * defined once, in the CASE inside public.platform_company_roster
+ * (status = 'active' AND stripe_subscription_id IS NOT NULL), and reusing it
+ * here means these figures cannot drift from the SQL. `companies.plan` is not
+ * part of the test: the plan is what a tenant buys, status + subscription is
+ * whether they bought it. Filtering on status alone would today count one extra
+ * $79 tenant that has never touched Stripe.
+ *
+ * Deliberately NOT computed here, because there is no history to compute them
+ * from: trial-to-paid conversion rate, churn RATE, net revenue retention,
+ * expansion/contraction MRR, LTV, CAC, payback. Each needs the paying
+ * population at a point in the PAST; `companies` holds current state only, and
+ * activity_log carries no billing events. A rate invented from today's roster
+ * would be indistinguishable from a measured one at a glance.
+ */
+export function rollUpRevenue(rows: PlatformCompany[], now: Date = new Date()): PlatformRevenue {
+  const cutoff30 = now.getTime() - 30 * DAY_MS;
+  const cutoff90 = now.getTime() - 90 * DAY_MS;
+
+  const centsOf = (r: PlatformCompany) => planMonthlyCents(r.plan, r.plan_interval);
+
+  /** Sums list price over a subset, skipping — never zeroing — unpriced plans. */
+  const sumCents = (predicate: (r: PlatformCompany) => boolean) =>
+    rows.reduce((sum, r) => (predicate(r) ? sum + (centsOf(r) ?? 0) : sum), 0);
+
+  const isPaying = (r: PlatformCompany) => r.lifecycle_state === "paying";
+  const canceledSince = (r: PlatformCompany, at: number) =>
+    r.canceled_at !== null && Date.parse(r.canceled_at) >= at;
+
+  const payingCount = rows.filter(isPaying).length;
+  const mrrCents = sumCents(isPaying);
+
+  const unpricedPlanIds = [
+    ...new Set(rows.filter((r) => centsOf(r) === null).map((r) => r.plan)),
+  ].sort();
+
+  // Plan mix over ALL tenants, in plan-table order, then any plan id the table
+  // does not know. A plan present in plans.ts with zero tenants still gets a
+  // row, so the table's shape does not change as tenants come and go.
+  const mixFor = (planId: string, planLabel: string, priced: boolean): PlanMixRow => {
+    const of = rows.filter((r) => r.plan === planId);
+    return {
+      planId,
+      planLabel,
+      monthlyCount: of.filter((r) => r.plan_interval !== "year").length,
+      yearlyCount: of.filter((r) => r.plan_interval === "year").length,
+      payingCount: of.filter(isPaying).length,
+      mrrCents: priced
+        ? of.reduce((sum, r) => (isPaying(r) ? sum + (centsOf(r) ?? 0) : sum), 0)
+        : 0,
+      priced,
+    };
+  };
+
+  const planMix: PlanMixRow[] = [
+    ...plans.map((p) => mixFor(p.id, p.name, true)),
+    ...unpricedPlanIds.map((id) => mixFor(id, id, false)),
+  ];
+
+  return {
+    mrrCents,
+    arrCents: mrrCents * 12,
+    // An em dash, not $0.00: "no paying tenants" and "paying tenants worth
+    // nothing" are different facts and must not render the same.
+    arpaCents: payingCount === 0 ? null : Math.round(mrrCents / payingCount),
+    payingCount,
+
+    trialPipelineCents: sumCents((r) => r.lifecycle_state === "trialing"),
+    // lifecycle_state, not a raw date comparison, so a just-lapsed trial falls
+    // into trial_expired and is never counted in both buckets.
+    trialsEndingWithin7DaysCents: sumCents(
+      (r) =>
+        r.lifecycle_state === "trialing" &&
+        r.trial_days_remaining !== null &&
+        r.trial_days_remaining <= 7,
+    ),
+    trialsLostCents: sumCents((r) => r.lifecycle_state === "trial_expired"),
+
+    atRiskCents: sumCents(
+      (r) => r.lifecycle_state === "past_due" || r.lifecycle_state === "suspended",
+    ),
+    atRiskCount: rows.filter(
+      (r) => r.lifecycle_state === "past_due" || r.lifecycle_state === "suspended",
+    ).length,
+
+    activeWithoutSubscriptionCents: sumCents(
+      (r) => r.lifecycle_state === "active_without_subscription",
+    ),
+
+    // Counts and dollars only. There is deliberately no churn RATE: the
+    // denominator would be the paying population at the START of the window,
+    // and no history exists to reconstruct it. 1/10 = "10% monthly churn" is
+    // arithmetic, not measurement.
+    churn30dCount: rows.filter((r) => canceledSince(r, cutoff30)).length,
+    churn90dCount: rows.filter((r) => canceledSince(r, cutoff90)).length,
+    churnedMrr30dCents: sumCents((r) => canceledSince(r, cutoff30)),
+
+    unpricedPlanCount: rows.filter((r) => centsOf(r) === null).length,
+    unpricedPlanIds,
+
+    planMix,
+  };
+}
+
+/**
+ * Split the roster into real customers and seeded fixtures.
+ *
+ * `unmatched` is its own bucket rather than being folded into either: a tenant
+ * the fixtures call did not return is a tenant we cannot vouch for, and
+ * guessing in the "real" direction is how a $748 headline of pure fiction gets
+ * presented as revenue.
+ */
+export function splitByFixture(
+  rows: PlatformCompany[],
+  flags: PlatformFixtureFlag[],
+): { real: PlatformCompany[]; fixture: PlatformCompany[]; unmatched: PlatformCompany[] } {
+  const byId = new Map(flags.map((f) => [f.company_id, f.is_fixture]));
+  const real: PlatformCompany[] = [];
+  const fixture: PlatformCompany[] = [];
+  const unmatched: PlatformCompany[] = [];
+
+  for (const row of rows) {
+    const flag = byId.get(row.company_id);
+    if (flag === undefined) unmatched.push(row);
+    else if (flag) fixture.push(row);
+    else real.push(row);
+  }
+  return { real, fixture, unmatched };
 }
 
 // ── ordering: by what needs attention, never alphabetically ──────────────────
