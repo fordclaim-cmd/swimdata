@@ -3982,6 +3982,51 @@ export type Database = {
           },
         ]
       }
+      platform_admin_audit: {
+        Row: {
+          action: string
+          actor_user_id: string
+          at: string
+          id: string
+          params: Json
+          target_company_id: string | null
+        }
+        Insert: {
+          action: string
+          actor_user_id: string
+          at?: string
+          id?: string
+          params?: Json
+          target_company_id?: string | null
+        }
+        Update: {
+          action?: string
+          actor_user_id?: string
+          at?: string
+          id?: string
+          params?: Json
+          target_company_id?: string | null
+        }
+        Relationships: []
+      }
+      platform_admins: {
+        Row: {
+          granted_at: string
+          granted_by: string | null
+          user_id: string
+        }
+        Insert: {
+          granted_at?: string
+          granted_by?: string | null
+          user_id: string
+        }
+        Update: {
+          granted_at?: string
+          granted_by?: string | null
+          user_id?: string
+        }
+        Relationships: []
+      }
       pool_guides: {
         Row: {
           body: string | null
@@ -4056,51 +4101,6 @@ export type Database = {
             referencedColumns: ["property_id"]
           },
         ]
-      }
-      platform_admin_audit: {
-        Row: {
-          action: string
-          actor_user_id: string
-          at: string
-          id: string
-          params: Json
-          target_company_id: string | null
-        }
-        Insert: {
-          action: string
-          actor_user_id: string
-          at?: string
-          id?: string
-          params?: Json
-          target_company_id?: string | null
-        }
-        Update: {
-          action?: string
-          actor_user_id?: string
-          at?: string
-          id?: string
-          params?: Json
-          target_company_id?: string | null
-        }
-        Relationships: []
-      }
-      platform_admins: {
-        Row: {
-          granted_at: string
-          granted_by: string | null
-          user_id: string
-        }
-        Insert: {
-          granted_at?: string
-          granted_by?: string | null
-          user_id: string
-        }
-        Update: {
-          granted_at?: string
-          granted_by?: string | null
-          user_id?: string
-        }
-        Relationships: []
       }
       products_services: {
         Row: {
@@ -4465,6 +4465,13 @@ export type Database = {
             isOneToOne: false
             referencedRelation: "companies"
             referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "quote_deposit_holds_company_id_fkey"
+            columns: ["company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
           },
           {
             foreignKeyName: "quote_deposit_holds_quote_id_fkey"
@@ -7863,8 +7870,8 @@ export type Database = {
           active_customer_count: number
           active_pool_count: number
           active_user_count: number
-          canceled_at: string
           cancel_scheduled: boolean
+          canceled_at: string
           company_id: string
           company_name: string
           current_period_end: string
@@ -7885,6 +7892,7 @@ export type Database = {
         Args: { _company_id: string }
         Returns: undefined
       }
+      prune_stripe_webhook_payloads: { Args: never; Returns: number }
       quote_deposit_hold_cents: {
         Args: { p_company_id?: string; p_quote_id: string }
         Returns: number
@@ -7962,6 +7970,17 @@ export type Database = {
         Returns: number
       }
       resolve_short_link: { Args: { p_token: string }; Returns: string }
+      role_fence: {
+        Args: {
+          _delete_roles: string[]
+          _insert_extra?: string
+          _insert_roles: string[]
+          _table: string
+          _update_extra?: string
+          _update_roles: string[]
+        }
+        Returns: undefined
+      }
       route_board_week: {
         Args: { _end: string; _start: string }
         Returns: {
@@ -7998,6 +8017,14 @@ export type Database = {
           test_name: string
         }[]
       }
+      seed_company_required_settings: {
+        Args: { _company_id: string; _company_name: string }
+        Returns: undefined
+      }
+      seed_company_starter_data: {
+        Args: { _company_id: string }
+        Returns: undefined
+      }
       storage_tenant_buckets: { Args: never; Returns: string[] }
       swap_route_day_techs: {
         Args: {
@@ -8024,6 +8051,7 @@ export type Database = {
         Args: { _agent: string; _day: number }
         Returns: number
       }
+      workflow_pipeline_summary: { Args: never; Returns: Json }
     }
     Enums: {
       agreement_status: "active" | "paused" | "cancelled"
