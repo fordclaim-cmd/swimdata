@@ -30,6 +30,104 @@ const supabase = createClient(
 );
 
 /**
+ * ── THE CASH-LEDGER ROW FOR A SETTLED DEPOSIT ──
+ *
+ * The `md.invoice_id` branch of payment_intent.succeeded has always written a
+ * payments row. The DEPOSIT branch never did, and neither did client-portal's
+ * confirm_deposit_payment — so a portal deposit produced an invoice, a quote
+ * ledger credit, and NOTHING in public.payments. Measured against real Stripe:
+ * three successful portal deposits, zero payments rows.
+ *
+ * It is not a reporting hole — Reports.tsx takes revenue from
+ * invoices.amount_paid — but `payments.refunded_cents` is the only refund term
+ * in the codebase, and manage-invoices' refund path finds the rows to decrement
+ * BY INVOICE. A refund against a deposit with no payments row therefore had
+ * nothing to decrement and left the books reading fully collected.
+ *
+ * Both writers write it now, exactly as they both write the deposit invoice,
+ * because either one can be the one that is lost: this handler is the only
+ * writer that exists for an ACH debit that settles days after the browser has
+ * gone, and the portal's confirm is the only one that runs when a webhook is
+ * delayed, dropped, or pointed at the wrong signing secret.
+ *
+ * What arbitrates between them is `stripe_charge_id` and
+ * payments_stripe_charge_uk — UNIQUE (company_id, stripe_charge_id) WHERE the
+ * id is NOT NULL. A PaymentIntent has exactly one successful charge, so the
+ * second writer to arrive takes a 23505 and stops. There is deliberately NO
+ * unique index on stripe_payment_intent_id and there must not be one: the batch
+ * checkout path above writes one payments row PER INVOICE, all carrying the
+ * same session PaymentIntent. The pre-insert read covers the only case the
+ * index cannot — a settled intent whose latest_charge is null.
+ */
+async function recordDepositPaymentRow(args: {
+  companyId: string;
+  customerId: string | null;
+  invoiceId: string | null;
+  intentId: string;
+  chargeId: string | null;
+  amountCents: number;
+  baseCents: number;
+  feeCents: number;
+  isAch: boolean;
+}): Promise<void> {
+  // payments.customer_id is NOT NULL — the same guard the invoice branch uses.
+  if (!args.customerId) {
+    console.error(
+      `payments row NOT written for deposit ${args.intentId}: no customer_id (the column is NOT NULL)`,
+      { companyId: args.companyId },
+    );
+    return;
+  }
+  if (!args.invoiceId) {
+    console.error(
+      `Deposit cash-ledger row for ${args.intentId} has NO invoice_id; a refund against it will not find it`,
+      { companyId: args.companyId, customerId: args.customerId },
+    );
+  }
+  const { data: booked, error: bookedErr } = await supabase
+    .from("payments")
+    .select("id")
+    .eq("company_id", args.companyId)
+    .eq("stripe_payment_intent_id", args.intentId)
+    .limit(1);
+  // A discarded error would read as "not booked yet" and put a second row in
+  // the cash ledger for one payment. Skip and say so — the invoice and the
+  // quote ledger are already correct.
+  if (bookedErr) {
+    console.error(
+      `Could not check the payments ledger for deposit ${args.intentId}; NOT inserting a payment row`,
+      bookedErr,
+    );
+    return;
+  }
+  if (booked && booked.length > 0) {
+    console.log(`Deposit ${args.intentId} already in the payments ledger`);
+    return;
+  }
+  const { error: payErr } = await supabase.from("payments").insert({
+    company_id: args.companyId,
+    invoice_id: args.invoiceId,
+    customer_id: args.customerId,
+    amount_cents: args.amountCents,
+    net_cents: args.baseCents,
+    fee_cents: args.feeCents,
+    method: args.isAch ? "ach" : "card",
+    status: "succeeded",
+    notes: args.isAch ? "Deposit settled by bank transfer (Stripe)" : "Deposit paid by client in the customer portal",
+    stripe_payment_intent_id: args.intentId,
+    stripe_charge_id: args.chargeId,
+  });
+  if (payErr && payErr.code === "23505") {
+    console.log(`Deposit charge ${args.chargeId} already in the payments ledger — skipping`);
+  } else if (payErr) {
+    console.error(
+      `DEPOSIT SETTLED BUT NOT IN THE CASH LEDGER — a refund against ${args.intentId} will have no payments row to decrement`,
+      payErr,
+    );
+  }
+}
+
+/**
  * The allocation list a Collect Payment checkout carries, in integer cents.
  *
  * Chunked across alloc_0…alloc_n because a single Stripe metadata VALUE caps at
@@ -873,9 +971,21 @@ serve(async (req) => {
 
   // ── Idempotency: record the event first; a duplicate delivery short-circuits ──
   {
+    // `payload` is stored because routing below is driven ENTIRELY by the
+    // metadata Stripe hands us, and without the body a "returned 200 but wrote
+    // nothing" event is undiagnosable after the fact: the no-metadata branch and
+    // a genuinely broken deposit look identical from outside. This column has
+    // existed since the table was created and was never populated — every event
+    // recorded before this line went in has payload NULL and cannot be
+    // explained retroactively.
     const { error: dedupError } = await supabase
       .from("stripe_webhook_events")
-      .insert({ event_id: event.id, event_type: event.type, company_id: eventCompanyId });
+      .insert({
+        event_id: event.id,
+        event_type: event.type,
+        company_id: eventCompanyId,
+        payload: event as unknown as Record<string, unknown>,
+      });
     if (dedupError) {
       if (dedupError.code === "23505") {
         console.log(`Duplicate event ${event.id} ignored`);
@@ -1189,6 +1299,42 @@ serve(async (req) => {
                 amount: amountPaidCents,
               });
               if (liErr) console.error("Error recording deposit line item:", liErr);
+
+              // ── AND THE CASH LEDGER. ──
+              //
+              // The SAME hole as the PaymentIntent deposit branch, on the
+              // office's Stripe Checkout road: an invoice and a ledger credit
+              // and no payments row, so a refund against an office-collected
+              // deposit has nothing to decrement either. Only reached on a
+              // FRESH invoice insert (a redelivery took the 23505 or the
+              // `alreadyRecorded` branch above), and guarded again by
+              // recordDepositPaymentRow's own read.
+              //
+              // chargeId is null here on purpose: a Checkout session does not
+              // carry the charge, and retrieving it would be an extra Stripe
+              // call in a handler that must answer fast. It costs nothing that
+              // matters — payments_stripe_charge_uk exists for the case of TWO
+              // writers, and this road has only one: a PaymentIntent created by
+              // Checkout carries none of our metadata, so
+              // payment_intent.succeeded is explicitly a no-op for it.
+              if (depositCompanyId && paymentIntentId) {
+                await recordDepositPaymentRow({
+                  companyId: depositCompanyId,
+                  customerId: quote?.customer_id ?? metadata.customer_id ?? null,
+                  invoiceId: depositInvoice.id,
+                  intentId: paymentIntentId,
+                  chargeId: null,
+                  amountCents: session.amount_total || amountPaidCents,
+                  baseCents: amountPaidCents,
+                  feeCents: Number(metadata.surcharge_cents) || 0,
+                  isAch: (session.payment_method_types || []).includes("us_bank_account"),
+                });
+              } else {
+                console.error(
+                  `Deposit invoice ${depositInvoice.id} recorded but NOT written to the cash ledger: no ${depositCompanyId ? "payment intent id" : "company_id"} on this session; a refund against it will find no payments row`,
+                  { sessionId: session.id },
+                );
+              }
 
               // Credit the deposit ledger. The deposit invoice above carries no
               // job_id and no quote_id, so nothing downstream can find it from
@@ -1755,6 +1901,35 @@ serve(async (req) => {
             // delivery of this event, or the portal's own confirm. Whoever
             // inserted it credited the ledger, so this MUST NOT fall through.
             console.log(`Deposit for payment intent ${intent.id} already recorded — ledger left alone`);
+            // The CASH LEDGER is still attempted, on the same argument the
+            // invoice branch already makes for its own payments row: a previous
+            // writer may have banked the invoice and died before this, and the
+            // row is guarded by a read AND by payments_stripe_charge_uk, so a
+            // re-entry cannot produce a second one.
+            const { data: existingInv, error: existingInvErr } = await supabase
+              .from("invoices")
+              .select("id, customer_id")
+              .eq("company_id", quote.company_id)
+              .eq("stripe_payment_intent_id", intent.id)
+              .maybeSingle();
+            if (existingInvErr) {
+              console.error(
+                `Deposit ${intent.id} already recorded but its invoice could not be re-read; cash-ledger row not attempted`,
+                existingInvErr,
+              );
+            } else {
+              await recordDepositPaymentRow({
+                companyId: quote.company_id,
+                customerId: existingInv?.customer_id ?? quote.customer_id ?? (md.customer_id || null),
+                invoiceId: existingInv?.id ?? null,
+                intentId: intent.id,
+                chargeId,
+                amountCents: intent.amount_received || baseCents,
+                baseCents,
+                feeCents: Number(md.surcharge_cents) || 0,
+                isAch,
+              });
+            }
           } else if (depErr) {
             console.error(
               `DEPOSIT SETTLED BUT NOT RECORDED — ${baseCents} cents cleared for quote ${md.quote_id} and no invoice exists for it`,
@@ -1779,6 +1954,22 @@ serve(async (req) => {
               amount: baseCents,
             });
             if (liErr) console.error("Error recording deposit line item:", liErr);
+
+            // ── AND THE CASH LEDGER. ──
+            // See recordDepositPaymentRow for why this row belongs here as well
+            // as in client-portal's confirm_deposit_payment, and for what makes
+            // the two safe to run in either order.
+            await recordDepositPaymentRow({
+              companyId: quote.company_id,
+              customerId: quote.customer_id ?? (md.customer_id || null),
+              invoiceId: depositInvoice.id,
+              intentId: intent.id,
+              chargeId,
+              amountCents: intent.amount_received || baseCents,
+              baseCents,
+              feeCents: Number(md.surcharge_cents) || 0,
+              isAch,
+            });
 
             // The deposit ledger the rest of the app treats as authoritative
             // (QuoteDetail, JobDetail, InvoiceCreate and collect-deposit all
