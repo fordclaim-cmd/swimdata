@@ -24,6 +24,54 @@ function json(body: unknown, status = 200): Response {
 }
 
 /**
+ * ── AN IDEMPOTENCY KEY THAT IS A FUNCTION OF WHAT IT GUARDS ──
+ *
+ * Stripe replays a key only when the params match exactly; the same key with
+ * different params is a hard 400, "Keys for idempotent requests can only be
+ * used with the same parameters they were first used with."
+ *
+ * The checkout session key here was `quote-deposit-<quote>-<cents>-<card|ach>`,
+ * three values the request is NOT a pure function of. The session also carries
+ * a Stripe customer id resolved by `customers.list({email})` with a
+ * fall-through to `customers.create()` (a new id on every call for a customer
+ * Stripe has never seen), the request's own Origin header baked into
+ * success_url and cancel_url, and four metadata figures read live off the
+ * ledger — deposit_paid_cents_at_checkout, deposit_in_flight_cents_at_checkout,
+ * expected_deposit_cents, remaining_deposit_cents — any of which can move
+ * between two calls that charge the same amount. Each is a 400 the office user
+ * would see as a failed "Collect Deposit". It is the identical shape that was
+ * MEASURED failing in client-portal's create_deposit_payment_intent; fixed here
+ * before it is measured failing too.
+ *
+ * Hashing the params keeps the protection the key exists for — two clicks with
+ * everything the same still return the FIRST session rather than minting a
+ * second checkout for one deposit — while removing the failure the shortfall
+ * created.
+ */
+function canonicalJson(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  const obj = value as Record<string, unknown>;
+  // Key order is not part of a request's identity, so it must not be part of
+  // the fingerprint.
+  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
+}
+
+async function paramsFingerprint(params: unknown): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonicalJson(params)));
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+}
+
+/** Stripe's own classification of that 400, on either spelling the SDK exposes. */
+function isIdempotencyConflict(e: unknown): boolean {
+  const err = e as { type?: string; rawType?: string; message?: string } | null;
+  return err?.type === "idempotency_error" || err?.rawType === "idempotency_error" ||
+    (typeof err?.message === "string" && err.message.includes("Keys for idempotent requests"));
+}
+
+/**
  * The payment methods a MANUAL deposit record may claim, and their labels.
  *
  * The label is derived HERE, from a closed set, rather than taken from the
@@ -623,8 +671,10 @@ serve(async (req) => {
         ? ["card"]
         : ["card", "us_bank_account"];
 
-    // Create a one-time checkout session for the deposit
-    const session = await stripe.checkout.sessions.create({
+    // Create a one-time checkout session for the deposit.
+    // Params built ONCE into a named object so the thing hashed for the
+    // idempotency key and the thing sent to Stripe cannot drift apart.
+    const sessionParams = {
       customer: customerId,
       customer_email: customerId ? undefined : customer_email,
       line_items: [
@@ -671,7 +721,22 @@ serve(async (req) => {
         remaining_deposit_cents: String(state.remainingCents),
         surcharge_cents: String(surchargeCents),
       },
-    }, { idempotencyKey: `quote-deposit-${quote_id}-${chargeCents}-${isCard ? "card" : "ach"}` });
+    };
+    const depositSessionKey = `quote-deposit-${quote_id}-${await paramsFingerprint(sessionParams)}`;
+    let session: Stripe.Checkout.Session;
+    try {
+      session = await stripe.checkout.sessions.create(sessionParams, { idempotencyKey: depositSessionKey });
+    } catch (e) {
+      // Unreachable once the key is derived from the params, so reaching it
+      // means the fingerprint itself is wrong. Say so loudly and still give the
+      // office user a checkout link rather than a red toast on a deposit they
+      // are trying to collect with the customer on the phone.
+      if (!isIdempotencyConflict(e)) throw e;
+      console.error("[collect-deposit] deposit session idempotency key collided even though it is derived from the params; retrying without it", {
+        quoteId: quote_id, key: depositSessionKey, error: e instanceof Error ? e.message : String(e),
+      });
+      session = await stripe.checkout.sessions.create(sessionParams);
+    }
 
     return json({ url: session.url }, 200);
   } catch (error) {
