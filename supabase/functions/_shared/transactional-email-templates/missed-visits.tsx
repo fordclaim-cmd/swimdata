@@ -14,6 +14,9 @@ interface MissedVisit {
 }
 
 interface Props {
+  // Was the platform operator's name, hardcoded into the footer of an
+  // alert that is sent on behalf of whichever tenant is configured.
+  company_name?: string
   report_date?: string
   total_scheduled?: number
   missed_count?: number
@@ -21,6 +24,7 @@ interface Props {
 }
 
 const MissedVisitsEmail = ({
+  company_name,
   report_date, total_scheduled, missed_count, visits = [],
 }: Props) => (
   <Html lang="en" dir="ltr">
@@ -46,7 +50,9 @@ const MissedVisitsEmail = ({
           </Section>
         ))}
         <Hr style={hr} />
-        <Text style={footer}>Florida's Best Pools — automated internal alert</Text>
+        <Text style={footer}>
+          {company_name ? `${company_name} — ` : ''}automated internal alert
+        </Text>
       </Container>
     </Body>
   </Html>
@@ -58,6 +64,7 @@ export const missedVisitsTemplate = {
     `${d?.missed_count ?? 0} uncompleted stop(s) — ${d?.report_date || ''}`.trim(),
   displayName: 'Internal missed visit alert',
   previewData: {
+    company_name: 'Blue Water Pools',
     report_date: 'Aug 18, 2026',
     total_scheduled: 42,
     missed_count: 2,

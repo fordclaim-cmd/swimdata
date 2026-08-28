@@ -56,13 +56,48 @@ Deno.serve(async (req) => {
 
   const { data: visit, error: visitErr } = await admin
     .from('visits')
-    .select('id, property_id, agent_id, scheduled_date, completed_at, notes, status, visit_type')
+    .select('id, company_id, property_id, agent_id, scheduled_date, completed_at, notes, status, visit_type')
     .eq('id', tok.visit_id)
     .maybeSingle()
   // The token resolved, so the visit exists. "Visit not found" here meant the
   // read broke, and told the customer their service call never happened.
   if (visitErr) return unavailable('visit', visitErr)
   if (!visit) return json({ error: 'Visit not found' }, 404)
+
+  // Whose company this report belongs to. This used to be the string
+  // "Florida's Best Pools", unconditionally, for every tenant -- on a page the
+  // homeowner opens from a link with no login. Read it from the tenant that
+  // actually performed the visit.
+  const [
+    { data: brandSettings, error: brandSettingsErr },
+    { data: brandCompany, error: brandCompanyErr },
+  ] = await Promise.all([
+    admin
+      .from('company_settings')
+      .select('company_name')
+      .eq('company_id', visit.company_id)
+      .limit(1)
+      .maybeSingle(),
+    admin
+      .from('companies')
+      .select('name')
+      .eq('id', visit.company_id)
+      .maybeSingle(),
+  ])
+  // A blank name is better than someone else's name, and better than a 503:
+  // the header band and the thank-you line both read fine without it, and the
+  // homeowner is already looking at this report. So this one degrades rather
+  // than refusing. It still logs, because a failed lookup and a tenant that
+  // genuinely has no name both come out as '' and are otherwise identical.
+  if (brandSettingsErr || brandCompanyErr) {
+    console.error('[get-visit-report] company name lookup failed; report renders unbranded', {
+      companyId: visit.company_id,
+      visitId: visit.id,
+      error: brandSettingsErr ?? brandCompanyErr,
+    })
+  }
+  const companyName =
+    brandSettings?.company_name?.trim() || brandCompany?.name?.trim() || ''
 
   const { data: location, error: locErr } = await admin
     .from('locations')
@@ -192,6 +227,6 @@ Deno.serve(async (req) => {
     technician_name: techName,
     photos: signedPhotos.filter((p) => p.url),
     readings: readings || [],
-    company_name: "Florida's Best Pools",
+    company_name: companyName,
   })
 })

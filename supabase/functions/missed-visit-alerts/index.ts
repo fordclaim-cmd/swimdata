@@ -179,7 +179,36 @@ Deno.serve(async (req) => {
     return json({ ok: true, date, total: all.length, missed: 0, sent: 0 })
   }
 
+  // Whose alert this is. The template used to state the platform
+  // operator's name outright, regardless of which tenant
+  // MISSED_VISIT_ALERT_COMPANY_ID actually points at. This is an internal
+  // alert, so a failed lookup drops the name rather than dropping the alert.
+  const [
+    { data: brandSettings, error: brandSettingsErr },
+    { data: brandCompany, error: brandCompanyErr },
+  ] = await Promise.all([
+    admin
+      .from('company_settings')
+      .select('company_name')
+      .eq('company_id', alertCompanyId)
+      .limit(1)
+      .maybeSingle(),
+    admin.from('companies').select('name').eq('id', alertCompanyId).maybeSingle(),
+  ])
+  // The alert itself matters more than the name on it, so a failed lookup
+  // degrades to an unnamed footer instead of suppressing the alert -- but it
+  // is logged, because otherwise it is indistinguishable from an unnamed tenant.
+  if (brandSettingsErr || brandCompanyErr) {
+    console.error('[missed-visit-alerts] company name lookup failed; alert sent unbranded', {
+      companyId: alertCompanyId,
+      error: brandSettingsErr ?? brandCompanyErr,
+    })
+  }
+  const alertCompanyName =
+    brandSettings?.company_name?.trim() || brandCompany?.name?.trim() || ''
+
   const templateData = {
+    company_name: alertCompanyName,
     report_date: prettyDate(date),
     total_scheduled: all.length,
     missed_count: missed.length,

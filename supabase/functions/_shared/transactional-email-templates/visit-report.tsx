@@ -16,9 +16,11 @@ import {
 } from 'npm:@react-email/components@0.0.22'
 import type { TemplateEntry } from './registry.ts'
 
-const COMPANY_NAME = "Florida's Best Pools"
-
 interface VisitReportProps {
+  // Was a module-level constant hardcoded to the platform operator's name,
+  // rendered into the preview line, the heading and the sign-off of every
+  // tenant's report. It is the sending tenant's name and must be passed in.
+  company_name?: string
   customer_name?: string
   visit_date?: string
   technician_name?: string
@@ -33,6 +35,7 @@ interface VisitReportProps {
 }
 
 const VisitReportEmail = ({
+  company_name,
   customer_name,
   visit_date,
   technician_name,
@@ -78,12 +81,12 @@ const VisitReportEmail = ({
     <Html lang="en" dir="ltr">
       <Head />
       <Preview>
-        Your pool service report from {COMPANY_NAME}
+        Your pool service report from {company_name}
         {visit_date ? ` — ${visit_date}` : ''}
       </Preview>
       <Body style={main}>
         <Container style={container}>
-          <Heading style={h1}>{COMPANY_NAME}</Heading>
+          <Heading style={h1}>{company_name}</Heading>
           <Text style={subhead}>Pool Service Report</Text>
 
           <Hr style={hr} />
@@ -162,7 +165,7 @@ const VisitReportEmail = ({
 
           <Text style={text}>{closing}</Text>
           <Text style={signature}>
-            — The {COMPANY_NAME} Team
+            — The {company_name} Team
           </Text>
         </Container>
       </Body>
@@ -176,6 +179,7 @@ export const template = {
     `Your pool service report${data?.visit_date ? ` — ${data.visit_date}` : ''}`,
   displayName: 'Visit report to customer',
   previewData: {
+    company_name: 'Blue Water Pools',
     customer_name: 'Jane Smith',
     visit_date: 'May 2, 2026',
     technician_name: 'Carlos M.',
