@@ -10,6 +10,7 @@ import { FadeIn } from "@/components/FadeIn";
 import TodaysOperationsPanel from "@/components/TodaysOperationsPanel";
 import QueryErrorState from "@/components/patterns/QueryErrorState";
 import WeeklyRouteBoard from "@/components/WeeklyRouteBoard";
+import WorkflowPipeline from "@/components/WorkflowPipeline";
 import {
   DollarSign,
   Users,
@@ -589,6 +590,15 @@ export default function HomeDashboard() {
             </button>
           </div>
         )}
+
+        {/* ===== WORKFLOW PIPELINE (full-width) ===== */}
+        {/* Work Orders -> Quotes -> Jobs -> Invoices. Sits above the revenue
+            hero deliberately: revenue is what already happened, this is what
+            still needs someone to act on it. Fetches its own aggregate in one
+            RPC rather than counting rows client-side -- the seeded tenant has
+            1090 invoices and PostgREST caps a read at 1000, so counting in the
+            browser would silently under-report. */}
+        <WorkflowPipeline />
 
         {/* ===== REVENUE HERO (full-width) ===== */}
         <button
