@@ -61,7 +61,24 @@ const BASELINE = path.join(ROOT, "scripts", "lint-baseline.json");
 // "this tenant has no rows" -- after which something subtracts from it, deletes
 // based on it, or prices from it. That is not a backlog to be paid down at
 // leisure; it is the defect class this repository keeps paying for.
-const ZERO_TOLERANCE = new Set(["swimdata/no-unchecked-supabase-error"]);
+//
+// `swimdata/no-unfenced-soft-deleted-read` (GUARD 5) IS here now.
+// It was switched on 2026-08-28 with 61 pre-existing violations across 31
+// files -- every one a query that could serve, clock against, cache, or
+// rewrite a trashed row -- and was baselined per file rather than floored,
+// because a permanently red lint:ci is how a guard stops being read and then
+// gets deleted. That note said: when the count reaches zero, move it into
+// this set. The count reached zero the same day, so it moved.
+//
+// The distinction is not academic. A baseline of 0 still lets the next
+// `--allow-growth` rewrite PIN a fresh regression as the new normal; a floor
+// cannot be re-pinned. Those 31 files are exactly the ones that had the bug,
+// so leaving them headroom to regain it is the one thing this guard exists to
+// prevent.
+const ZERO_TOLERANCE = new Set([
+  "swimdata/no-unchecked-supabase-error",
+  "swimdata/no-unfenced-soft-deleted-read",
+]);
 
 const argv = process.argv.slice(2);
 const update = argv.includes("--update");

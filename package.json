@@ -10,7 +10,7 @@
     "lint": "eslint .",
     "lint:ci": "node scripts/lint-ratchet.mjs",
     "lint:baseline": "node scripts/lint-ratchet.mjs --update",
-    "lint:rules:test": "node eslint-rules/no-unchecked-supabase-error.test.mjs",
+    "lint:rules:test": "node eslint-rules/no-unchecked-supabase-error.test.mjs && node eslint-rules/no-unfenced-soft-deleted-read.test.mjs",
     "guards:wired": "node scripts/money-guards-wired.mjs",
     "typecheck": "tsc -b --pretty false",
     "typecheck:functions": "node scripts/typecheck-functions.mjs",

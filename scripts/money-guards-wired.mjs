@@ -71,11 +71,22 @@ const MONEY_GUARDS = [
     test: "src/test/edge-money/deposit-matcher-copies.test.ts",
     module: "supabase/functions/_shared/deposit-matcher.ts",
     covers:
-      "the three independent copies of depositDescriptionMatcher agree with the canonical rule, fixture by fixture. That agreement IS the double-collection defence.",
+      "every deposit route imports the ONE depositDescriptionMatcher and keeps no local copy, and a route that goes back to a copy is caught on behaviour against a fixture table. That agreement IS the double-collection defence.",
+  },
+  {
+    test: "src/test/edge-money/deposit-matcher.test.ts",
+    module: "supabase/functions/_shared/deposit-matcher.ts",
+    covers:
+      "the shared matcher itself, against the real invoice description formats: the #30-does-not-swallow-#302 anchor, the quote with no number, and the prefilter constant the two edge functions pass to PostgREST.",
   },
 ];
 
-/** The three files that still carry their own copy of the matcher. */
+/**
+ * The deposit routes. They no longer carry their own copy of the matcher -- they
+ * import supabase/functions/_shared/deposit-matcher.ts -- but
+ * deposit-matcher-copies.test.ts still reads each of them BY PATH to prove that,
+ * so a rename that left the guard reading a missing file must fail here.
+ */
 const MATCHER_COPIES = [
   "src/pages/CollectDeposit.tsx",
   "supabase/functions/client-portal/index.ts",
@@ -199,9 +210,10 @@ if (!include) {
  * All four entries below are Deno test files. Their live-endpoint assertions
  * need secrets and a deployed function; the MONEY assertions in the first two
  * run against private copies of the logic declared inside the test file itself
- * (`creditedCents`, `refundedPaid`, `deriveCharge`, `matchesQuote`), so even a
- * Deno runner would not be testing the handlers. See ci.yml's `edge-deno-tests`
- * job.
+ * (`creditedCents`, `refundedPaid`, `deriveCharge`), so even a Deno runner would
+ * not be testing the handlers. `matchesQuote` used to be on that list and is
+ * not any more: it now calls the shared module, which is the shape the rest of
+ * this list is waiting for. See ci.yml's `edge-deno-tests` job.
  *
  * THE LIST WAS TWO ENTRIES LONG WHEN IT WAS WRITTEN. This guard's first run
  * found four: generate-recurring-invoices and lead-intake were dead too and
@@ -214,7 +226,7 @@ const DECLARED_UNRUN = new Map([
   ],
   [
     "supabase/functions/collect-deposit/index.test.ts",
-    "Deno. 2 live-endpoint checks + 9 assertions against COPIES of deriveCharge/matchesQuote declared in the test file. The matcher half is now genuinely covered by src/test/edge-money/deposit-matcher-copies.test.ts, which runs the real source.",
+    "Deno. 2 live-endpoint checks + 4 assertions against a COPY of deriveCharge declared in the test file. Its matcher half no longer copies anything -- it calls _shared/deposit-matcher.ts, the module index.ts itself imports -- and that module is covered under vitest by src/test/edge-money/deposit-matcher.test.ts and deposit-matcher-copies.test.ts.",
   ],
   [
     "supabase/functions/generate-recurring-invoices/index.test.ts",

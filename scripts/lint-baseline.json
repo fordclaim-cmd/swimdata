@@ -1,9 +1,9 @@
 {
   "_comment": "Per-file, per-rule violation counts. A key going UP fails `npm run lint:ci`; a key going DOWN never does, so nobody is forced to rewrite this file (each rewrite of the old totals-only baseline could absorb a live defect). Keys carry no line numbers on purpose: line keys would flag every edit above a violation as a regression. Rules in ZERO_TOLERANCE (see scripts/lint-ratchet.mjs) are NEVER listed here -- their floor is 0. Regenerate with `npm run lint:baseline` (shrink-only; add --allow-growth to pin new ones, which prints them).",
   "_totals": {
-    "errors": 146,
-    "warnings": 1447,
-    "keys": 234
+    "errors": 187,
+    "warnings": 1412,
+    "keys": 263
   },
   "counts": {
     "e2e/field.spec.ts::error @typescript-eslint/no-explicit-any": 5,
@@ -136,9 +136,8 @@
     "src/pages/Invoices.tsx::error @typescript-eslint/no-unused-expressions": 1,
     "src/pages/Invoices.tsx::warn @typescript-eslint/no-explicit-any": 43,
     "src/pages/JobCreate.tsx::warn @typescript-eslint/no-explicit-any": 5,
-    "src/pages/JobDetail.tsx::warn @typescript-eslint/no-explicit-any": 34,
     "src/pages/Jobs.tsx::error prefer-const": 1,
-    "src/pages/Jobs.tsx::warn @typescript-eslint/no-explicit-any": 2,
+    "src/pages/Jobs.tsx::warn @typescript-eslint/no-explicit-any": 1,
     "src/pages/LeadDetail.tsx::warn @typescript-eslint/no-explicit-any": 55,
     "src/pages/Leads.tsx::warn @typescript-eslint/no-explicit-any": 9,
     "src/pages/Leads.tsx::warn react-hooks/exhaustive-deps": 1,
@@ -222,13 +221,12 @@
     "supabase/functions/auth-email-hook/index.ts::error @typescript-eslint/no-explicit-any": 1,
     "supabase/functions/backfill-location-coords/index.ts::error @typescript-eslint/no-explicit-any": 1,
     "supabase/functions/bootstrap-verified-users/index.ts::error @typescript-eslint/no-explicit-any": 1,
-    "supabase/functions/client-portal/index.ts::error @typescript-eslint/no-explicit-any": 7,
+    "supabase/functions/client-portal/index.ts::error @typescript-eslint/no-explicit-any": 5,
     "supabase/functions/comms-report/index.ts::error @typescript-eslint/no-explicit-any": 5,
     "supabase/functions/create-visit-report-draft/index.ts::error @typescript-eslint/no-explicit-any": 1,
     "supabase/functions/generate-recurring-invoices/index.ts::error @typescript-eslint/no-explicit-any": 2,
-    "supabase/functions/get-visit-report/index.ts::error @typescript-eslint/no-explicit-any": 1,
     "supabase/functions/invite-user/index.ts::error @typescript-eslint/no-explicit-any": 1,
-    "supabase/functions/manage-invoices/index.ts::error @typescript-eslint/no-explicit-any": 34,
+    "supabase/functions/manage-invoices/index.ts::error @typescript-eslint/no-explicit-any": 33,
     "supabase/functions/maps-api/index.ts::error @typescript-eslint/no-explicit-any": 1,
     "supabase/functions/missed-visit-alerts/index.ts::error @typescript-eslint/no-explicit-any": 5,
     "supabase/functions/openphone-backfill/index.ts::error @typescript-eslint/no-explicit-any": 6,
