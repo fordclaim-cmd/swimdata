@@ -501,7 +501,13 @@ export interface Attention {
   tone: AttentionTone;
 }
 
-/** A tenant with staff but no logged activity for this long reads as gone quiet. */
+/**
+ * A tenant with staff whose LAST RECORDED activity is this old reads as quiet.
+ *
+ * It measures from a recorded activity, so it needs one. A tenant that has
+ * never written an activity_log row has no clock to run — see `attentionOf`,
+ * which reads that as no signal rather than as silence.
+ */
 export const QUIET_AFTER_DAYS = 21;
 
 function daysSince(iso: string | null, now: Date): number | null {
@@ -516,8 +522,9 @@ function daysSince(iso: string | null, now: Date): number | null {
  *
  * The order is the product decision, stated once, here: money already lost,
  * then money about to be lost, then a discrepancy in our own records, then a
- * deadline, then a tenant going quiet. A healthy paying customer sorts last —
- * nobody opens this screen to look at them.
+ * deadline, then a tenant we watched go quiet. A healthy paying customer sorts
+ * last — nobody opens this screen to look at them — and so does a tenant we
+ * have no activity signal for, because not having looked is not a finding.
  */
 export function attentionOf(row: PlatformCompany, now: Date = new Date()): Attention {
   const quietFor = daysSince(row.last_activity_at, now);
@@ -556,12 +563,15 @@ export function attentionOf(row: PlatformCompany, now: Date = new Date()): Atten
 
   // Usage collapse, but only where there is usage to collapse: a tenant with no
   // staff has no activity to miss, and flagging it would bury the real signal.
-  if (row.active_user_count > 0 && (quietFor === null || quietFor >= QUIET_AFTER_DAYS)) {
-    return {
-      rank: 5,
-      reason: quietFor === null ? "No recorded activity yet" : `Quiet for ${quietFor} days`,
-      tone: "warning",
-    };
+  //
+  // MEASURED SILENCE ONLY. `quietFor` is null when activity_log holds no row for
+  // this tenant at all, which today is true of all but two of them — the table
+  // is not written from most of the app. A null therefore means "we recorded
+  // nothing", not "they stopped", and folding the two together is what put a
+  // warning badge on every paying account at rank 5. Rank 5 is reserved for a
+  // tenant we watched go silent; the no-signal case is handled at the bottom.
+  if (row.active_user_count > 0 && quietFor !== null && quietFor >= QUIET_AFTER_DAYS) {
+    return { rank: 5, reason: `Quiet for ${quietFor} days`, tone: "warning" };
   }
 
   if (row.lifecycle_state === "canceled") {
@@ -574,6 +584,17 @@ export function attentionOf(row: PlatformCompany, now: Date = new Date()): Atten
       reason: d === null ? "Trial in progress" : `Trial, ${d} days left`,
       tone: "neutral",
     };
+  }
+
+  // Staff on the account and not one activity_log row behind them. That is a
+  // hole in what we log, so it is named rather than dressed up as a finding.
+  //
+  // It shares rank 8 with a healthy paying tenant ON PURPOSE: an absence of
+  // evidence must not sort above an observed problem, and the ranks between
+  // here and `quiet` above are already spoken for by states we have actually
+  // measured. Neutral tone for the same reason — nothing here is a warning.
+  if (row.active_user_count > 0 && quietFor === null) {
+    return { rank: 8, reason: "No signal", tone: "neutral" };
   }
   return { rank: 8, reason: "Paying", tone: "good" };
 }

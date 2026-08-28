@@ -76,8 +76,14 @@ begin
 
   -- Same ordering as platform_company_roster, so a caller can zip the two
   -- results positionally if it ever wants to, though the client joins on id.
+  -- companies.slug is a DOMAIN, not text. The declared return type is text,
+  -- so this cast is required: without it the body does not match its own
+  -- rowtype and the migration fails to apply. The first attempt at this
+  -- migration did exactly that -- it was committed to the repo while the
+  -- database never got the function, so the console's fixtures action
+  -- would have 404'd in production.
   return query
-  select c.id, c.slug
+  select c.id, c.slug::text
   from public.companies c
   order by c.created_at;
 end;

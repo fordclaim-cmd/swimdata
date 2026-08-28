@@ -9,42 +9,45 @@ import {
 } from "../../../supabase/functions/_shared/deposit-matcher";
 
 /**
- * THE THREE COPIES OF THE DOUBLE-COLLECTION DEFENCE, RUN AGAINST ONE TABLE.
+ * EVERY DEPOSIT ROUTE, RUN AGAINST ONE TABLE OF DESCRIPTIONS.
  *
- * ── The defect this closes ───────────────────────────────────────────────────
+ * -- The defect this closes --------------------------------------------------
  *
- * `depositDescriptionMatcher` exists in three independent copies:
+ * `depositDescriptionMatcher` used to exist in three independent copies:
  *
- *   src/pages/CollectDeposit.tsx:40              (the office screen)
- *   supabase/functions/client-portal/index.ts:61 (the homeowner portal)
- *   supabase/functions/collect-deposit/index.ts:98-130 (inline, no function)
+ *   src/pages/CollectDeposit.tsx                (the office screen)
+ *   supabase/functions/client-portal/index.ts   (the homeowner portal)
+ *   supabase/functions/collect-deposit/index.ts (inline, no function)
  *
  * The ENTIRE defence against charging a deposit twice is that all three
- * recognise each other's invoice descriptions. They are logically identical
- * today and NOTHING anywhere asserted that. A one-line edit to any one of them
- * silently reopens the defect, and the way you find out is a customer being
+ * recognise each other's invoice descriptions. They were logically identical
+ * and NOTHING anywhere asserted that. A one-line edit to any one of them
+ * silently reopened the defect, and the way you find out is a customer being
  * charged their deposit twice.
  *
- * ── Why source extraction rather than a shared import ────────────────────────
+ * -- They are now ONE module, and this is what holds them there ---------------
  *
- * A genuinely shared module is the right fix and it now exists:
- * supabase/functions/_shared/deposit-matcher.ts, importable from both build
- * systems (this file imports it from the Vite side; `../_shared/*.ts` is the
- * proven Deno-side pattern collect-deposit already uses twice). Switching the
- * three routes over to it edits two DEPLOYED edge functions and one page, which
- * is the owning change's to make and not this guard's. So until they migrate,
- * this file lifts each copy out of its own source file, compiles it, and runs it
- * against the same fixtures as the canonical module.
+ * All three import supabase/functions/_shared/deposit-matcher.ts, the one
+ * directory both build systems reach (this file imports it from the Vite side;
+ * `../_shared/*.ts` is the proven Deno-side pattern). So for each route this
+ * suite asserts two things:
  *
- * It compares BEHAVIOUR, not text. Normalised-source comparison would fail on a
- * renamed local and pass on a changed regex — exactly backwards.
+ *   1. It imports the shared module and keeps NO local copy. A route that does
+ *      both FAILS -- a half-migration is how you get four copies instead of
+ *      three. A route that has gone back to a local copy has that copy lifted
+ *      out of its own source, compiled, and run against the fixtures below, so
+ *      the drift is caught on BEHAVIOUR and not merely reported as "changed".
+ *      Normalised-source comparison would fail on a renamed local and pass on
+ *      a changed regex -- exactly backwards.
+ *   2. Its PostgREST prefilter is what it is declared to be.
  *
- * ── It does not block the migration it wants ─────────────────────────────────
+ * The extraction machinery below is therefore dormant while the migration
+ * holds. It is deliberately kept: it is the half of this guard that has teeth
+ * the day somebody pastes the rule back into a route.
  *
- * A route that imports the shared module is detected and skipped: it IS the
- * canonical rule, so there is nothing to compare. A route that imports the
- * shared module while ALSO keeping a local copy fails — a half-migration is how
- * you end up with four copies instead of three.
+ * src/test/edge-money/deposit-matcher.test.ts is the companion. It asserts the
+ * shared module's own behaviour directly, so these fixtures are never the only
+ * thing standing behind the rule.
  *
  * ── If extraction breaks ─────────────────────────────────────────────────────
  *
@@ -163,12 +166,12 @@ const ROUTES: Route[] = [
         block(src, "function depositDescriptionMatcher(", "}", "src/pages/CollectDeposit.tsx"),
       ].join("\n"),
     // KNOWN DIVERGENCE, pinned below. This screen reads every invoice for the
-    // customer and lets the JS matcher decide, with the reasoning at
-    // CollectDeposit.tsx:122. The consequence is that it can count an invoice
+    // customer and lets the JS matcher decide, with the reasoning in the comment
+    // above its depositInvoices query. The consequence is that it can count one
     // the other two never even fetch — see the "Refund for Quote" fixture.
     prefilter: false,
     prefilterWhy:
-      "CollectDeposit.tsx:122 omits it deliberately: 'the JS matcher is the authority in the other two routes as well'.",
+      "CollectDeposit.tsx omits it deliberately: 'the JS matcher is the authority in the other two routes as well'.",
   },
   {
     name: "portal (supabase/functions/client-portal/index.ts)",
@@ -179,7 +182,7 @@ const ROUTES: Route[] = [
         block(src, "function depositDescriptionMatcher(", "}", "client-portal/index.ts"),
       ].join("\n"),
     prefilter: true,
-    prefilterWhy: "client-portal/index.ts:729 and :805.",
+    prefilterWhy: "client-portal/index.ts, on all three of its deposit reads.",
   },
   {
     name: "checkout (supabase/functions/collect-deposit/index.ts, inline)",
@@ -208,7 +211,7 @@ const ROUTES: Route[] = [
       ].join("\n");
     },
     prefilter: true,
-    prefilterWhy: "collect-deposit/index.ts:115.",
+    prefilterWhy: "collect-deposit/index.ts, on its prior-deposit read.",
   },
 ];
 
@@ -456,25 +459,26 @@ describe("all three routes agree with the canonical rule, fixture by fixture", (
 
 describe("known divergence 1: the empty-string quote number", () => {
   /**
-   * collect-deposit guards with `quote.quote_number == null`, which is true for
-   * null and undefined and FALSE for "". The other two, and the canonical rule,
-   * also exclude the empty string.
+   * collect-deposit USED TO guard with `quote.quote_number == null`, which is
+   * true for null and undefined and FALSE for "". The other two, and the
+   * canonical rule, also exclude the empty string.
    *
-   * With quoteNumber === "", collect-deposit builds `new RegExp("#(?!\\d)")` —
-   * a pattern that matches ANY `#` not followed by a digit, in ANY invoice
-   * description on that customer's account. Every such invoice would be counted
-   * as a payment against this quote, and the deposit would be refused.
+   * With quoteNumber === "", that guard built `new RegExp("#(?!\d)")` -- a
+   * pattern matching ANY `#` not followed by a digit, in ANY invoice description
+   * on that customer's account. Every such invoice would have been counted as a
+   * payment against this quote, and the deposit refused.
    *
-   * IT IS UNREACHABLE TODAY, and that is measured, not assumed: quotes.quote_number
+   * IT WAS UNREACHABLE, and that is measured, not assumed: quotes.quote_number
    * is `integer` and nullable in the live schema (information_schema.columns on
    * nehptsmfefgekpbjflqg, 2026-08-26), so PostgREST yields a number or null and
-   * never "".
+   * never "". That is why the divergence could sit there: no input reached it.
    *
-   * This is pinned rather than fixed because collect-deposit/index.ts is not this
-   * guard's file to edit. Pinned means: if anybody changes ANY of the three — the
-   * two that exclude "" or the one that does not — this test fails and they have
-   * to look. It is not a tolerance and it is not a baseline; it is the exact
-   * current behaviour of all three, written down.
+   * Migrating collect-deposit onto the shared module closed it -- the route now
+   * excludes "" like the other two. This block STAYS, and stays two-sided: it
+   * follows whichever side each route is on, so it fails both if a route drifts
+   * back to `== null` and if the canonical rule itself changes. It is not a
+   * tolerance and it is not a baseline; it is the exact behaviour of all three,
+   * written down.
    */
   const EMPTY_NUMBER_CASES: Array<{ description: string; canonical: boolean; collectDeposit: boolean }> = [
     // No id prefix, but a `#` followed by a letter.
@@ -521,8 +525,8 @@ describe("known divergence 1: the empty-string quote number", () => {
 describe("known divergence 2: the PostgREST prefilter", () => {
   /**
    * Two of the three routes narrow the invoice read with
-   * `.ilike("description", "%Deposit for Quote%")` before the JS matcher runs.
-   * The office screen does not (CollectDeposit.tsx:122, deliberately).
+   * `.ilike("description", DEPOSIT_DESCRIPTION_PREFILTER)` before the JS matcher
+   * runs. The office screen does not (deliberately).
    *
    * It is inert in the sense that matters — the matcher, not the ILIKE, is the
    * authority in all three — but it is a real difference in the SET each route
@@ -532,13 +536,22 @@ describe("known divergence 2: the PostgREST prefilter", () => {
    * duplicate one), which is exactly why it can sit here unnoticed. Pinned so
    * that it cannot change unnoticed either.
    */
-  const PREFILTER_CALL = /\.ilike\(\s*["']description["']\s*,\s*["']%Deposit for Quote%["']\s*\)/g;
+  /**
+   * Either spelling of the prefilter call counts as "applies the prefilter":
+   * the bare string literal, or the shared constant the two edge functions pass
+   * now that the matcher lives in a module they both import. Recognising only
+   * the literal would have reported "prefilter absent" the moment the routes
+   * stopped duplicating the string — the opposite of the truth, and exactly the
+   * class of wrong verdict the comment-stripping note below is about.
+   */
+  const PREFILTER_CALL =
+    /\.ilike\(\s*["']description["']\s*,\s*(["']%Deposit for Quote%["']|DEPOSIT_DESCRIPTION_PREFILTER)\s*\)/g;
 
   /**
    * Comments have to come out before counting, and finding that out was the
-   * point: the first run of this test FAILED on CollectDeposit.tsx, because
-   * line 122 is the comment `// No `.ilike("description", "%Deposit for
-   * Quote%")` prefilter, on purpose.` — prose that quotes the call it is
+   * point: the first run of this test FAILED on CollectDeposit.tsx, because it
+   * carries the comment `// No `.ilike("description", "%Deposit for Quote%")`
+   * prefilter, on purpose.` — prose that quotes the call it is
    * explaining. A source scan that cannot tell code from a comment about code
    * reports the opposite of the truth.
    *
@@ -571,7 +584,16 @@ describe("known divergence 2: the PostgREST prefilter", () => {
       const hits = code.match(PREFILTER_CALL) ?? [];
       if (route.prefilter) {
         expect(hits.length).toBeGreaterThanOrEqual(1);
-        for (const hit of hits) expect(hit).toContain(DEPOSIT_DESCRIPTION_PREFILTER);
+        for (const hit of hits) {
+          const literal = hit.includes(DEPOSIT_DESCRIPTION_PREFILTER);
+          const constant = hit.includes("DEPOSIT_DESCRIPTION_PREFILTER");
+          expect(literal || constant).toBe(true);
+          // A local `const DEPOSIT_DESCRIPTION_PREFILTER = "..."` would satisfy
+          // the name while filtering on something else entirely, which is the
+          // duplication this migration removed. The identifier only counts when
+          // it is the shared module's export.
+          if (constant && !literal) expect(code).toMatch(SHARED_IMPORT);
+        }
       } else {
         expect(hits).toHaveLength(0);
       }

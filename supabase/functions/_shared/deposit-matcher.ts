@@ -20,11 +20,13 @@
  *       quote carries no number.
  *
  * Until this file existed the rule that reads those four spellings lived in
- * THREE independent copies -- src/pages/CollectDeposit.tsx:40,
- * client-portal/index.ts:61, and an inline copy at collect-deposit/index.ts:98
- * -- with nothing anywhere asserting they agree. They are logically identical
- * today. A one-line edit to any one of them silently reopens the defect, and
- * the way you would find out is a customer being charged their deposit twice.
+ * THREE independent copies -- src/pages/CollectDeposit.tsx, client-portal, and
+ * an inline copy in collect-deposit -- plus a fourth hand-written mirror in
+ * collect-deposit/index.test.ts, with nothing anywhere asserting they agree. A
+ * one-line edit to any one of them silently reopened the defect, and the way
+ * you would find out is a customer being charged their deposit twice.
+ *
+ * All of them are gone. This module is the only implementation.
  *
  * ── Why it is under supabase/functions/_shared/ ──────────────────────────────
  *
@@ -46,17 +48,22 @@
  * `Deno`, of an https:// URL, or of anything under src/, one of the two sides
  * stops being able to load it.
  *
- * ── Status ───────────────────────────────────────────────────────────────────
+ * ── Who imports this ─────────────────────────────────────────────────────────
  *
- * The three routes have NOT yet been switched over to import this module -- that
- * edit touches two deployed edge functions and one page, and is the owning
- * change's to make. Until then
- * src/test/edge-money/deposit-matcher-copies.test.ts extracts each copy from
- * its source file and runs it against the same fixture table as this module, so
- * a copy that drifts fails `npm run verify`. That guard is written to keep
- * passing after the migration: a route that imports this module is recognised
- * and skipped, and a route that imports it while ALSO keeping a local copy
- * fails.
+ *   src/pages/CollectDeposit.tsx              the office screen (Vite)
+ *   supabase/functions/client-portal          the homeowner portal (Deno)
+ *   supabase/functions/collect-deposit        the office checkout (Deno)
+ *   supabase/functions/stripe-webhook         the settlement path (Deno)
+ *
+ * src/test/edge-money/deposit-matcher-copies.test.ts is the guard. It runs every
+ * route against one fixture table and FAILS a route that imports this module
+ * while also keeping a local copy -- a half-migration is how you get four copies
+ * instead of three. src/test/edge-money/deposit-matcher.test.ts asserts this
+ * module's own behaviour against the real description formats.
+ *
+ * src/pages/InvoiceCreate.tsx does NOT belong on the list above and never did:
+ * it credits a deposit off `invoices.job_id` + `status = paid` and off
+ * quotes.deposit_paid_cents, and reads no description at all.
  */
 
 /**
@@ -65,9 +72,12 @@
  * assembled `.or()`: quote numbers and id prefixes are interpolated values and
  * PostgREST's filter grammar has delimiters they could contain.
  *
- * collect-deposit/index.ts:115 and client-portal/index.ts:729,805 apply it.
- * src/pages/CollectDeposit.tsx:122 deliberately does NOT -- see the guard test,
- * which pins that difference so it cannot change unnoticed.
+ * collect-deposit and client-portal pass THIS CONSTANT to `.ilike("description",
+ * ...)`, so the prefilter and the matcher below cannot drift apart -- a
+ * prefilter that stopped matching a spelling the matcher still knows would make
+ * those deposits invisible to the route, and the route would charge again.
+ * src/pages/CollectDeposit.tsx deliberately applies no prefilter at all -- see
+ * the guard test, which pins that difference so it cannot change unnoticed.
  */
 export const DEPOSIT_DESCRIPTION_PREFILTER = "%Deposit for Quote%";
 

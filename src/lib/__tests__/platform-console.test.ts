@@ -156,6 +156,32 @@ describe("platform console — attention ordering", () => {
     expect(attentionOf(empty, NOW).rank).toBe(8);
   });
 
+  it("reads a missing activity_log row as no signal, not as a tenant that went quiet", () => {
+    // activity_log is written for a fraction of the tenants, so a null
+    // last_activity_at is a gap in what WE record. Treated as silence it put a
+    // warning badge on every paying account on the platform at once.
+    const noSignal = company({
+      lifecycle_state: "paying",
+      active_user_count: 4,
+      last_activity_at: null,
+    });
+    const absent = attentionOf(noSignal, NOW);
+    expect(absent.reason).toBe("No signal");
+    expect(absent.tone).not.toBe("warning");
+
+    const quiet = attentionOf(
+      company({
+        lifecycle_state: "paying",
+        active_user_count: 4,
+        last_activity_at: daysFromNow(-(QUIET_AFTER_DAYS + 5)),
+      }),
+      NOW,
+    );
+    expect(quiet.reason).toBe(`Quiet for ${QUIET_AFTER_DAYS + 5} days`);
+    // A silence we measured outranks an absence of evidence. Never the reverse.
+    expect(quiet.rank).toBeLessThan(absent.rank);
+  });
+
   it("sorts a healthy paying account last — nobody opens this screen for those", () => {
     const rows = [
       company({ company_name: "Healthy", lifecycle_state: "paying", active_user_count: 2, last_activity_at: daysFromNow(-1) }),

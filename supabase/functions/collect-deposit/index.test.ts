@@ -1,5 +1,6 @@
 import "https://deno.land/std@0.224.0/dotenv/load.ts";
 import { assertEquals } from "https://deno.land/std@0.224.0/assert/mod.ts";
+import { depositDescriptionMatcher } from "../_shared/deposit-matcher.ts";
 
 const SUPABASE_URL = Deno.env.get("VITE_SUPABASE_URL")!;
 const ANON = Deno.env.get("VITE_SUPABASE_PUBLISHABLE_KEY")!;
@@ -69,24 +70,18 @@ Deno.test("deposit amount: flat deposit value converts dollars to cents", () => 
 
 // ── "Has this quote's deposit already been paid?" ─────────────────────────────
 //
-// Mirrors the description filter in index.ts. Three routes record a deposit and
-// each writes its own description:
-//   office  (src/pages/CollectDeposit.tsx)  `Deposit for Quote #<first 8 of the id>`
-//   portal  (client-portal)                 `Deposit for Quote <first 8 of the id>`
-//   webhook (stripe-webhook)                `Deposit for Quote #<quote_number>`
-// A description is not a key, and this is what it costs: keep this mirror in
-// step with index.ts and with client-portal's depositDescriptionMatcher.
-function escapeForRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
+// This used to be a hand-written MIRROR of the filter in index.ts, and a mirror
+// asserts nothing about production: index.ts could change and these assertions
+// would stay green. It now calls the same module index.ts calls, so a drift in
+// the rule fails here too.
+//
+// The rule and the four description spellings it has to read are documented in
+// ../_shared/deposit-matcher.ts. The behaviour-vs-fixture-table guard that runs
+// on every `npm run verify` is src/test/edge-money/deposit-matcher-copies.test.ts;
+// these Deno cases stay because they are the ones written from the live
+// incident, in the file that owns the endpoint.
 function matchesQuote(quote: { id: string; quote_number: number | null }, description: string | null) {
-  const idPrefix = String(quote.id).slice(0, 8).toUpperCase();
-  const quoteNumberRe = quote.quote_number == null
-    ? null
-    : new RegExp(`#${escapeForRegExp(String(quote.quote_number))}(?!\\d)`);
-  const d = (description || "").toUpperCase();
-  return d.includes(idPrefix) || (quoteNumberRe !== null && quoteNumberRe.test(d));
+  return depositDescriptionMatcher(quote.id, quote.quote_number)(description);
 }
 
 const Q30 = { id: "6e9c8c35-c3bc-447b-9f4c-f24edd5a126e", quote_number: 30 };
