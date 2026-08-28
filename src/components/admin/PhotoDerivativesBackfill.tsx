@@ -88,7 +88,11 @@ export default function PhotoDerivativesBackfill() {
         await supabase
           .from("location_photos")
           .update({ derivatives_ready: true })
-          .eq("id", row.id);
+          .eq("id", row.id)
+          // Both selects that feed this loop already fence on deleted_at, so
+          // this is unreachable today. Stating it here makes that a local fact
+          // rather than a dependency on two queries 60 lines up staying fenced.
+          .is("deleted_at", null);
         okCount++;
       } catch (e) {
         console.warn("[derivatives-backfill] failed:", row.id, e instanceof Error ? e.message : e);

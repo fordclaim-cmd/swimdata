@@ -611,7 +611,11 @@ export default function LocationDetail() {
             await supabase
               .from("location_photos")
               .update({ equipment_scanned_at: new Date().toISOString() })
-              .eq("id", result.rowId);
+              .eq("id", result.rowId)
+              // `result.rowId` is the photo this screen uploaded moments ago,
+              // so it cannot realistically be in the trash. The fence costs
+              // nothing and states the intent: never stamp a trashed row.
+              .is("deleted_at", null);
           }
           setScanning(false);
         }

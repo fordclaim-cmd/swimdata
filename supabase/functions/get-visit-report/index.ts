@@ -141,6 +141,10 @@ Deno.serve(async (req) => {
     .select('id, photo_url, caption, created_at')
     .eq('property_id', visit.property_id)
     .eq('visit_id', visit.id)
+    // A trashed photo is one the company deliberately removed. This report is
+    // CUSTOMER-FACING, so serving it here republishes exactly what they took
+    // down -- and the customer has no way to tell it was withdrawn.
+    .is('deleted_at', null)
     .order('created_at', { ascending: false })
   // DANGEROUS, and not merely a missing gallery: the emptiness this failure
   // produced was the condition for the fallback below, which drops `visit_id`
@@ -158,6 +162,11 @@ Deno.serve(async (req) => {
       .from('location_photos')
       .select('id, photo_url, caption, created_at')
       .eq('property_id', visit.property_id)
+      // Same fence as the visit-scoped read above, and it matters MORE here:
+      // this fallback has dropped `visit_id`, so it sweeps every photo on the
+      // property for the day. Without the fence, deleting a photo from one
+      // visit could surface it under a different one.
+      .is('deleted_at', null)
       .gte('created_at', dayStart)
       .lte('created_at', dayEnd)
       .order('created_at', { ascending: false })

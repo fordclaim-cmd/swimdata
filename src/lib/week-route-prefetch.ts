@@ -18,7 +18,23 @@ import { VISIT_TYPE_LABELS } from "@/lib/pool-data";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { LOCATION_EMBED, LOCATION_EMBED_NOTES, resolveLocationNames } from "@/lib/location-embed";
 
-const ROUTE_CACHE_VERSION = "v7";
+/**
+ * v7 -> v8 retires every cache entry written before the `deleted_at` fences
+ * below existed.
+ *
+ * Re-warming alone does NOT cover it. This warm only rewrites the CURRENT
+ * week's keys, and `tech-route-*` is read for any date with a seven-day TTL
+ * (src/pages/TechRouteDetail.tsx), so a `tech-route-v7-<tech>-<last week>`
+ * entry written before the fix is never overwritten and keeps serving trashed
+ * jobs until it ages out. Changing the key orphans it on the first load
+ * instead.
+ *
+ * This constant is duplicated, by value, in src/pages/TechRouteDetail.tsx and
+ * src/pages/RouteDashboard.tsx, which read and write the same keys. All three
+ * must move together — bumping a subset points the readers at keys nothing
+ * writes and silently kills offline mode.
+ */
+const ROUTE_CACHE_VERSION = "v8";
 const MIN_INTERVAL_MS = 10 * 60 * 1000; // don't re-warm more than every 10 min
 let lastRun = 0;
 let inFlight: Promise<void> | null = null;
@@ -129,9 +145,15 @@ export async function prefetchCurrentWeekRoutes(techId: string | null | undefine
       ),
       pagedRows(
         (rFrom, rTo) =>
+          // `jobs` is soft-deleted, and this read goes STRAIGHT into the
+          // offline cache that MyRoutes and TechRouteDetail read back verbatim.
+          // Unfenced, trashing a job does not remove it from a phone that has
+          // already synced — fencing only the readers would be undone here on
+          // the next warm.
           supabase
             .from("jobs")
             .select("*, customers(name), " + LOCATION_EMBED_NOTES)
+            .is("deleted_at", null)
             .eq("assigned_agent_id", techId)
             .gte("scheduled_date", from)
             .lte("scheduled_date", to)
@@ -333,9 +355,13 @@ export async function prefetchCurrentWeekDashboard(userId: string | null | undef
       ),
       pagedRows(
         (rFrom, rTo) =>
+          // Same soft-delete fence as the per-tech warm above, over every
+          // technician: this feeds the `route-dash-*-day-*` cache the
+          // dispatcher board reads back.
           supabase
             .from("jobs")
             .select("*, customers(name, address, city, state, zip), " + LOCATION_EMBED)
+            .is("deleted_at", null)
             .gte("scheduled_date", from)
             .lte("scheduled_date", to)
             .in("status", ["unscheduled", "scheduled", "in_progress", "complete"])

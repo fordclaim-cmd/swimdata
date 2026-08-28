@@ -210,6 +210,23 @@ export async function uploadLocationPhoto(
   // view: the view does not expose body_of_water_id (so the pool/spa a photo
   // belongs to would be dropped), and ON CONFLICT — which the photoId upsert
   // depends on for clean retries — needs the real table's primary key.
+  //
+  // NOTE FOR THE SOFT-DELETE GUARD. `swimdata/no-unfenced-soft-deleted-read`
+  // does not report this site and cannot: the builder is handed to
+  // `Promise.resolve(...)` and then to the imported `withTimeout`, so the rule
+  // loses track of the chain and stays silent. Its own census prints this file
+  // by name every run as the single ESCAPED site for exactly that reason. The
+  // marker below is therefore documentation rather than a suppression — it
+  // keeps `grep -rn "soft-delete-ok" src/ supabase/functions/` an honest list
+  // of every query in the product that can touch a trashed row, and it means
+  // this site is already explained if the rule ever learns to see through the
+  // wrapper.
+  //
+  // Same shape and same residual risk as src/lib/native-photo-queue.ts: a
+  // PostgREST upsert takes no filters, so there is no fence to add, and a retry
+  // of a queued upload can resurrect a photo the user trashed in the meantime.
+  // That belongs in the queue's replay logic, not in this statement.
+  /* soft-delete-ok: PostgREST cannot attach a filter to an upsert, so there is no fence to add here */
   const insertRes = await withTimeout<{ data: { id: string } | null; error: any }>(
     Promise.resolve(
       supabase

@@ -256,6 +256,11 @@ export default function MyRoutes() {
           .select("id, title, job_type, scheduled_time, status, route_order, customers(name, address, city, state, zip), " + STOP_LOCATION)
           .eq("assigned_agent_id", user!.id)
           .eq("scheduled_date", todayStr)
+          // A trashed job is not work. Without this the tech's route listed jobs
+          // an office user had already deleted, and the tech would drive to them
+          // and clock payroll against them. `deleted_at` is a soft-delete
+          // tombstone; a live job has it null.
+          .is("deleted_at", null)
           .in("status", ["unscheduled", "scheduled", "in_progress", "complete"]),
         supabase
           .from("work_orders")
@@ -399,7 +404,9 @@ export default function MyRoutes() {
       const results = await Promise.all(
         next.map((s, i) => {
           if (s.kind === "job") {
-            return supabase.from("jobs").update({ route_order: i }).eq("id", s.recordId).eq("assigned_agent_id", user!.id).eq("scheduled_date", todayStr);
+            // `.is("deleted_at", null)` so a stop left over in a stale tab
+            // cannot write route_order back onto a job that is in the trash.
+            return supabase.from("jobs").update({ route_order: i }).eq("id", s.recordId).eq("assigned_agent_id", user!.id).eq("scheduled_date", todayStr).is("deleted_at", null);
           }
           if (s.kind === "request") {
             return supabase.from("work_orders").update({ route_order: i }).eq("id", s.recordId).eq("assigned_to", user!.id).eq("scheduled_date", todayStr);

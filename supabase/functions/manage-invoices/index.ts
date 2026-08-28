@@ -465,7 +465,13 @@ serve(async (req) => {
           .from("jobs")
           .update({ status: "invoiced" })
           .eq("id", job_id)
-          .eq("company_id", companyId);
+          .eq("company_id", companyId)
+          // Do not advance a job the operator has trashed. A zero-row UPDATE is
+          // a success in Postgres, so this stays silent by design: the invoice
+          // is already written and the caller must not be made to retry. The
+          // real fence is in src/pages/InvoiceCreate.tsx, which no longer loads
+          // a trashed job to invoice in the first place.
+          .is("deleted_at", null);
         if (jobStatusError) {
           console.error("[manage-invoices] invoice created but job not marked invoiced", {
             job_id,

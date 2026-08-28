@@ -257,6 +257,11 @@ export default function Schedule() {
         .select(JOB_COLUMNS)
         .gte("scheduled_date", startStr)
         .lte("scheduled_date", endStr)
+        // A trashed job is not scheduled work. `jobs` is soft-deleted -- the row
+        // stays and only `deleted_at` is set -- so without this filter deleting a
+        // job left it sitting on the calendar for the whole office to work from.
+        // This grid never shows trash, so the filter is unconditional here.
+        .is("deleted_at", null)
         .order("id", { ascending: true })
         .range(from, to);
       if (!isAdmin) jobsQ = jobsQ.eq("assigned_agent_id", user!.id);
@@ -310,6 +315,10 @@ export default function Schedule() {
           .in("id", ids)
           .gte("scheduled_date", startStr)
           .lte("scheduled_date", endStr)
+          // Same fence as the primary read above: job_team_members rows outlive
+          // the soft-delete, so a trashed multi-tech job would otherwise come
+          // back through this second path after the first one dropped it.
+          .is("deleted_at", null)
           .order("id", { ascending: true })
           .range(from, to)
       );
@@ -404,6 +413,10 @@ export default function Schedule() {
           .from("jobs")
           .select("id, job_type, property_id, customer_id, scheduled_date, " + BIN_LOCATION)
           .in("status", ["unscheduled", "scheduled"])
+          // The bin is a to-do list -- it is where a dispatcher goes looking for
+          // work nobody has put on the board yet. A trashed job in it is work
+          // someone will pick up and schedule.
+          .is("deleted_at", null)
           .order("scheduled_date"),
         supabase
           .from("work_orders")

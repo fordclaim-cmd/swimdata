@@ -226,6 +226,11 @@ export default function Photos() {
         // kept only because LightboxPhoto is shared with other call sites.
         // Filters below must still name the real column.
         .select("id, photo_url, caption, category, created_at, property_id:property_id, uploaded_by, media_type, job_id, taken_at, lat, lng, derivatives_ready")
+        // The trash fence for the whole gallery. This page's own bulkDelete()
+        // soft-deletes through softDeletePhotos(), so without this the photos
+        // the user just deleted came straight back on the next page fetch --
+        // and every id the tag actions below operate on comes from this feed.
+        .is("deleted_at", null)
         .order("created_at", { ascending: false })
         .order("id", { ascending: false })
         .limit(PAGE_SIZE);
@@ -383,10 +388,23 @@ export default function Photos() {
     });
   }, [groupedPhotos, profileMap]);
 
+  // The three tag writers below all fence on `deleted_at` and all read back the
+  // ids they actually touched. The feed above is fenced, so the only way a
+  // trashed id reaches here is a selection made before a delete landed -- and a
+  // filtered-out UPDATE is a SUCCESS in Postgres ({data: [], error: null}), so
+  // without the read-back the toast would claim it tagged photos it did not.
   async function assignTag(photo: Photo, tag: string) {
-    const { error } = await supabase.from("location_photos").update({ category: tag }).eq("id", photo.id);
+    const { data, error } = await supabase
+      .from("location_photos")
+      .update({ category: tag })
+      .eq("id", photo.id)
+      .is("deleted_at", null)
+      .select("id");
     if (error) {
       toast.error("Error", { description: "Failed to assign tag" });
+    } else if (!data || data.length === 0) {
+      toast.error("Photo is in the trash", { description: "Restore it before changing its tag." });
+      invalidatePhotos();
     } else {
       invalidatePhotos();
       toast.success("Tag assigned", { description: `Tagged as "${tag}"` });
@@ -396,24 +414,46 @@ export default function Photos() {
 
   async function bulkAssignTag(tag: string) {
     const ids = [...selectedIds];
-    const { error } = await supabase.from("location_photos").update({ category: tag }).in("id", ids);
+    const { data, error } = await supabase
+      .from("location_photos")
+      .update({ category: tag })
+      .in("id", ids)
+      .is("deleted_at", null)
+      .select("id");
     if (error) {
       toast.error("Error", { description: "Failed to assign tags" });
     } else {
+      const tagged = data?.length ?? 0;
       invalidatePhotos();
-      toast.success("Tags assigned", { description: `${ids.length} photos tagged as "${tag}"` });
+      toast.success("Tags assigned", {
+        description:
+          tagged === ids.length
+            ? `${tagged} photos tagged as "${tag}"`
+            : `${tagged} of ${ids.length} photos tagged as "${tag}" -- the rest are in the trash`,
+      });
     }
     setBulkTagDialog(false);
   }
 
   async function bulkRemoveTags() {
     const ids = [...selectedIds];
-    const { error } = await supabase.from("location_photos").update({ category: null }).in("id", ids);
+    const { data, error } = await supabase
+      .from("location_photos")
+      .update({ category: null })
+      .in("id", ids)
+      .is("deleted_at", null)
+      .select("id");
     if (error) {
       toast.error("Error", { description: "Failed to remove tags" });
     } else {
+      const cleared = data?.length ?? 0;
       invalidatePhotos();
-      toast.success("Tags removed", { description: `Removed tags from ${ids.length} photos` });
+      toast.success("Tags removed", {
+        description:
+          cleared === ids.length
+            ? `Removed tags from ${cleared} photos`
+            : `Removed tags from ${cleared} of ${ids.length} photos -- the rest are in the trash`,
+      });
     }
   }
 

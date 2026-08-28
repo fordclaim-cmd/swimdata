@@ -42,7 +42,13 @@ export default function PhotoCompressionBackfill() {
       .from("location_photos")
       .select("id", { count: "exact", head: true })
       .is("compressed_at", null)
-      .eq("media_type", "photo");
+      .eq("media_type", "photo")
+      // Must match the fence in supabase/functions/backfill-photo-compression,
+      // which will not pick up a trashed photo. Counting rows the worker never
+      // processes leaves a residue that never clears, so this readout would sit
+      // at some non-zero number forever and the backfill would look stuck.
+      // PhotoDerivativesBackfill already fences its equivalent count this way.
+      .is("deleted_at", null);
     if (locationPhotosError) console.error("Couldn't read location_photos", locationPhotosError);
     setRemaining(count ?? 0);
   }

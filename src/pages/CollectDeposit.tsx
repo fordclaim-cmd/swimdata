@@ -16,38 +16,23 @@ import { useToast } from "@/hooks/use-toast";
 import PaymentReceiptEmailDialog from "@/components/PaymentReceiptEmailDialog";
 import { DEFAULT_COMPANY_NAME } from "@/lib/company";
 
-const escapeForRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
 /**
- * Does this invoice description record a deposit against THIS quote?
+ * "Does this invoice description record a deposit against THIS quote?" — the
+ * ONE implementation, shared with the two Deno edge functions that ask the same
+ * question (client-portal, collect-deposit) and with stripe-webhook.
  *
- * Four routes record a deposit and each writes its own description:
- *   office  (this file)                    `Deposit for Quote #<first 8 of the id>`
- *   portal  (client-portal)                `Deposit for Quote <first 8 of the id>`
- *   webhook (stripe-webhook, both paths)   `Deposit for Quote #<quote_number> (<first 8 of the id>)`
+ * This screen used to carry its own hand-copied version of the rule; so did
+ * client-portal and collect-deposit, with nothing anywhere asserting the three
+ * agreed. That agreement IS the defence against charging a deposit twice, so a
+ * one-line edit to any one copy silently reopened the defect and the way you
+ * found out was a customer being billed again.
  *
- * The quote-number form is anchored on the right: `#30` is a substring of
- * `#302`, and the volume tenant's quote numbers run 1..302 today with 100
- * prefix pairs among them — an unanchored includes() reported a deposit as
- * already paid on a quote that had never been paid at all.
- *
- * THIS IS THE THIRD COPY of this rule (client-portal/index.ts:61 and
- * collect-deposit/index.ts:98 are the other two). It is duplicated rather than
- * shared because those two are Deno edge functions and this is the browser
- * bundle, and there is no module all three import today. They must agree; a
- * shared source both builds pull from is the right fix and is a separate change.
+ * The module lives under supabase/functions/_shared/ because that is the one
+ * directory BOTH build systems can reach — `supabase functions deploy` bundles
+ * `../_shared/*` with a function, and Vite/tsc load it as a plain dependency of
+ * this file. See its header for why it must never grow an import.
  */
-function depositDescriptionMatcher(quoteId: string, quoteNumber: unknown): (d: string | null) => boolean {
-  const idPrefix = String(quoteId).slice(0, 8).toUpperCase();
-  const numberRe =
-    quoteNumber === null || quoteNumber === undefined || String(quoteNumber) === ""
-      ? null
-      : new RegExp(`#${escapeForRegExp(String(quoteNumber))}(?!\\d)`);
-  return (description: string | null) => {
-    const d = (description || "").toUpperCase();
-    return d.includes(idPrefix) || (numberRe !== null && numberRe.test(d));
-  };
-}
+import { depositDescriptionMatcher } from "../../supabase/functions/_shared/deposit-matcher";
 
 /**
  * A deposit payment that has been DEBITED and has not SETTLED.

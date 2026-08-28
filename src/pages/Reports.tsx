@@ -262,10 +262,26 @@ export default function Reports() {
           .from("locations")
           .select("id, name, address, customer_id, active, assigned_agent_id, service_cost, visit_frequency")
           .order("id"), "Pools"),
+        // Trashed jobs are excluded from every sheet and every KPI on this page.
+        //
+        // `jobs` is soft-deleted, so a job the operator deleted is still a row,
+        // and without the fence below it was counted in the job count, added to
+        // pipeline value, averaged into completion time, attributed to a
+        // technician's performance, credited to a lead source, and written into
+        // the Jobs sheet of the CSV export as a live business record. A deleted
+        // job is not work that happened — it is work the company withdrew — so
+        // none of those totals should have included it.
+        //
+        // This DOES move numbers that were previously shown: any KPI or export
+        // covering a window containing deleted jobs will now read lower. That is
+        // the correction, not a side effect; the old figures were counting rows
+        // the operator had already removed. Nothing else about what these
+        // reports mean has changed.
         fetchAllRows(() => applyDate(
           supabase
             .from("jobs")
             .select("id, title, job_type, status, priority, assigned_agent_id, customer_id, scheduled_date, estimated_cost, actual_cost, completed_at, created_at")
+            .is("deleted_at", null)
             .order("id"),
           "created_at"
         ), "Jobs"),
@@ -276,8 +292,11 @@ export default function Reports() {
             .order("id"),
           "reading_date"
         ), "Chemical readings"),
+        // Same fence, same reasoning, for photos: a trashed photo is one the
+        // company deliberately removed, so it should not appear in the Photos
+        // sheet nor be credited to a technician's photo count on the Team tab.
         fetchAllRows(() => applyDate(
-          supabase.from("location_photos").select("created_at, uploaded_by").order("id"),
+          supabase.from("location_photos").select("created_at, uploaded_by").is("deleted_at", null).order("id"),
           "created_at"
         ), "Photos"),
         fetchAllRows(() => applyDate(

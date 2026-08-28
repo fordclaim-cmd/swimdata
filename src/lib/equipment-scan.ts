@@ -332,6 +332,11 @@ export async function scanPendingEquipmentPhotos(
     // matched zero rows, so the scanner silently never ran.
     .eq("property_id", locationId)
     .eq("phase", "equipment")
+    // A trashed photo must not become equipment. This sweep does not just read:
+    // it feeds the vision model and then creates or updates rows in `equipment`
+    // from whatever it finds, so an unfenced read turns a photo the company
+    // withdrew into a permanent record of the customer's hardware.
+    .is("deleted_at", null)
     .limit(10);
   if (error || !photos?.length) return { scanned: 0, created: 0, updated: 0 };
 

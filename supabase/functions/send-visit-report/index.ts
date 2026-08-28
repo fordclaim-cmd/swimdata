@@ -251,6 +251,10 @@ Deno.serve(async (req) => {
     .eq('property_id', visit.property_id)
     .eq('visit_id', visit.id)
     .eq('company_id', companyId)
+    // A trashed photo is one the company deliberately removed, and this report
+    // is EMAILED to the customer. Unlike the hosted report there is no taking
+    // it back once it has been sent.
+    .is('deleted_at', null)
     .order('created_at', { ascending: false })
   // No photos is a legitimate outcome, so a swallowed error reads as "the tech
   // took none" and the customer gets a service report with the evidence
@@ -271,6 +275,10 @@ Deno.serve(async (req) => {
       .select('id, photo_url, created_at')
       .eq('property_id', visit.property_id)
       .eq('company_id', companyId)
+      // Same fence, over a wider set: this fallback drops `visit_id` and takes
+      // every photo on the property that day, so an unfenced read here emails
+      // out a withdrawn photo under an unrelated visit.
+      .is('deleted_at', null)
       .gte('created_at', dayStart)
       .lte('created_at', dayEnd)
       .order('created_at', { ascending: false })
