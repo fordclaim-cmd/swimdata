@@ -70,9 +70,14 @@ export default function Quotes() {
   const [dateOpen, setDateOpen] = useState(false);
   const [customFrom, setCustomFrom] = useState("");
   const [customTo, setCustomTo] = useState("");
-  const [salespersonFilter, setSalespersonFilter] = useState("all");
-  const [salespersonOpen, setSalespersonOpen] = useState(false);
-  const [salespersonSearch, setSalespersonSearch] = useState("");
+  // Named for what it filters on. This control was labelled "Salesperson" and
+  // has only ever matched quotes.created_by -- the id of whoever clicked Save.
+  // Quotes carry no salesperson_id (jobs do), so the screen was attributing a
+  // sale to a person the data never named. Relabelled rather than backfilled:
+  // inventing a salesperson column here is an owner's call, not a bug fix.
+  const [createdByFilter, setCreatedByFilter] = useState("all");
+  const [createdByOpen, setCreatedByOpen] = useState(false);
+  const [createdBySearch, setCreatedBySearch] = useState("");
   const { data: quotes = [], isLoading } = useQuery({
     queryKey: ["quotes"],
     queryFn: async () => {
@@ -108,7 +113,7 @@ export default function Quotes() {
     return map;
   }, [profiles]);
 
-  const salespersonOptions = useMemo(() => {
+  const createdByOptions = useMemo(() => {
     const creators = new Set(quotes.map(q => q.created_by).filter(Boolean));
     return Array.from(creators).map(id => ({
       value: id as string,
@@ -154,14 +159,14 @@ export default function Quotes() {
         quote.customers?.name?.toLowerCase().includes(q) ||
         quote.locations?.address?.toLowerCase().includes(q);
       const matchStatus = statusFilter === "all" || quote.status === statusFilter;
-      const matchSalesperson = salespersonFilter === "all" || quote.created_by === salespersonFilter;
+      const matchCreatedBy = createdByFilter === "all" || quote.created_by === createdByFilter;
       let matchDate = true;
       if (dateFrom || dateTo) {
         const created = new Date(quote.created_at);
         if (dateFrom && created < dateFrom) matchDate = false;
         if (dateTo && created > dateTo) matchDate = false;
       }
-      return matchSearch && matchStatus && matchSalesperson && matchDate;
+      return matchSearch && matchStatus && matchCreatedBy && matchDate;
     });
     result.sort((a, b) => {
       let cmp = 0;
@@ -174,7 +179,7 @@ export default function Quotes() {
       return sortDir === "desc" ? -cmp : cmp;
     });
     return result;
-  }, [quotes, search, statusFilter, salespersonFilter, sortKey, sortDir, dateRange, customFrom, customTo]);
+  }, [quotes, search, statusFilter, createdByFilter, sortKey, sortDir, dateRange, customFrom, customTo]);
 
   const { visibleItems: visibleQuotes, hasMore: quotesHasMore, sentinelRef: quotesSentinel } = useInfiniteScroll(filtered);
 
@@ -442,51 +447,53 @@ export default function Quotes() {
               </PopoverContent>
             </Popover>
 
-            {/* Salesperson Dropdown */}
-            <Popover open={salespersonOpen} onOpenChange={setSalespersonOpen}>
+            {/* Created-by dropdown. Labelled "Salesperson" until it was noticed
+                that it filters quotes.created_by, which is the account that
+                saved the quote and not a claim about who sold it. */}
+            <Popover open={createdByOpen} onOpenChange={setCreatedByOpen}>
               <PopoverTrigger asChild>
                 <button
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-full border transition-colors ${
-                    salespersonFilter !== "all"
+                    createdByFilter !== "all"
                       ? "bg-primary text-primary-foreground border-primary"
                       : "bg-muted text-foreground border-transparent hover:bg-accent"
                   }`}
                 >
-                  Salesperson | {salespersonFilter === "all" ? "All" : (profileMap[salespersonFilter] || "Unknown")}
+                  Created by | {createdByFilter === "all" ? "All" : (profileMap[createdByFilter] || "Unknown")}
                   <ChevronDown className="h-3 w-3" />
                 </button>
               </PopoverTrigger>
               <PopoverContent className="w-56 p-0" align="start">
                 <div className="p-2 border-b border-border">
                   <Input
-                    placeholder="Search salesperson"
-                    value={salespersonSearch}
-                    onChange={e => setSalespersonSearch(e.target.value)}
+                    placeholder="Search people"
+                    value={createdBySearch}
+                    onChange={e => setCreatedBySearch(e.target.value)}
                     className="h-8 text-sm"
                     autoFocus
                   />
                 </div>
                 <div className="max-h-60 overflow-y-auto py-1">
                   <button
-                    onClick={() => { setSalespersonFilter("all"); setSalespersonOpen(false); setSalespersonSearch(""); }}
+                    onClick={() => { setCreatedByFilter("all"); setCreatedByOpen(false); setCreatedBySearch(""); }}
                     className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-muted transition-colors text-left"
                   >
-                    {salespersonFilter === "all" ? (
+                    {createdByFilter === "all" ? (
                       <Check className="h-4 w-4 text-primary shrink-0" />
                     ) : (
                       <span className="h-4 w-4 shrink-0" />
                     )}
                     <span>All</span>
                   </button>
-                  {salespersonOptions
-                    .filter(s => s.label.toLowerCase().includes(salespersonSearch.toLowerCase()))
+                  {createdByOptions
+                    .filter(s => s.label.toLowerCase().includes(createdBySearch.toLowerCase()))
                     .map(s => (
                       <button
                         key={s.value}
-                        onClick={() => { setSalespersonFilter(s.value); setSalespersonOpen(false); setSalespersonSearch(""); }}
+                        onClick={() => { setCreatedByFilter(s.value); setCreatedByOpen(false); setCreatedBySearch(""); }}
                         className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-muted transition-colors text-left"
                       >
-                        {salespersonFilter === s.value ? (
+                        {createdByFilter === s.value ? (
                           <Check className="h-4 w-4 text-primary shrink-0" />
                         ) : (
                           <span className="h-4 w-4 shrink-0" />

@@ -51,7 +51,17 @@ export interface JobVisitRow {
   scheduledDate: string;
   /** Free text, e.g. "9:00 AM". Null means anytime. */
   scheduledTime: string | null;
-  /** From visits.notes. There is NO visits.title column. */
+  /**
+   * From visits.title — the "Visit title" ScheduleVisitDialog collects. The
+   * column is new and nullable, and every visit written before it existed has
+   * NULL here, so this renders as the primary line only when it is present.
+   *
+   * OPTIONAL on purpose: src/pages/JobDetail.tsx owns this query and does not
+   * select `title` yet, and this component is not the file that may change it.
+   * Undefined and null are treated identically — "this visit has no title".
+   */
+  title?: string | null;
+  /** From visits.notes — the "Instructions" the same dialog collects. */
   instructions: string | null;
   status: VisitStatus;
   /** profiles.full_name, or null => render the italic "Unassigned" treatment. */
@@ -165,6 +175,18 @@ function formatVisitTime(value: string | null): string {
   const suffix = raw >= 12 ? "PM" : "AM";
   const hour = raw % 12 || 12;
   return `${hour}:${m[2]} ${suffix}`;
+}
+
+/**
+ * Both halves of the "Title and instructions" cell are free text a human typed
+ * into a dialog. A value of "" or "   " is not content, and rendering it
+ * produces an empty line where the reader expects either text or the explicit
+ * "none" copy. Collapse every not-really-there shape — undefined (the parent
+ * has not selected the column), null (the row predates it), blank — to null.
+ */
+function visitText(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : null;
 }
 
 /**
@@ -358,6 +380,8 @@ export default function JobScheduleBilling({
                     <TableBody>
                       {shownVisits.map((visit) => {
                         const tone = VISIT_STATUS[visit.status];
+                        const title = visitText(visit.title);
+                        const instructions = visitText(visit.instructions);
                         return (
                           <TableRow
                             key={visit.id}
@@ -373,14 +397,36 @@ export default function JobScheduleBilling({
                               </div>
                             </TableCell>
                             <TableCell className="max-w-sm align-top">
-                              {visit.instructions ? (
-                                <p className="line-clamp-2 whitespace-pre-wrap text-sm text-foreground">
-                                  {visit.instructions}
-                                </p>
-                              ) : (
+                              {/* Title leads, instructions sit under it. With
+                                  only one of the two present that one takes the
+                                  foreground treatment, so a visit that has just
+                                  instructions reads exactly as it did before
+                                  titles existed — and neither absence leaves a
+                                  blank cell. */}
+                              {title === null && instructions === null ? (
                                 <span className="text-sm text-muted-foreground">
-                                  No instructions
+                                  No title or instructions
                                 </span>
+                              ) : (
+                                <>
+                                  {title !== null && (
+                                    <p className="line-clamp-2 text-sm font-medium text-foreground">
+                                      {title}
+                                    </p>
+                                  )}
+                                  {instructions !== null && (
+                                    <p
+                                      className={cn(
+                                        "line-clamp-2 whitespace-pre-wrap",
+                                        title === null
+                                          ? "text-sm text-foreground"
+                                          : "mt-0.5 text-xs text-muted-foreground",
+                                      )}
+                                    >
+                                      {instructions}
+                                    </p>
+                                  )}
+                                </>
                               )}
                             </TableCell>
                             <TableCell className="align-top">
@@ -446,6 +492,8 @@ export default function JobScheduleBilling({
                 <div className="space-y-2 p-4 md:hidden">
                   {shownVisits.map((visit) => {
                     const tone = VISIT_STATUS[visit.status];
+                    const title = visitText(visit.title);
+                    const instructions = visitText(visit.instructions);
                     return (
                       <button
                         key={visit.id}
@@ -469,9 +517,19 @@ export default function JobScheduleBilling({
                             {tone.label}
                           </Badge>
                         </div>
-                        {visit.instructions && (
-                          <p className="mt-1.5 line-clamp-2 text-xs text-muted-foreground">
-                            {visit.instructions}
+                        {title !== null && (
+                          <p className="mt-1.5 line-clamp-2 text-sm font-medium text-foreground">
+                            {title}
+                          </p>
+                        )}
+                        {instructions !== null && (
+                          <p
+                            className={cn(
+                              "line-clamp-2 text-xs text-muted-foreground",
+                              title === null ? "mt-1.5" : "mt-0.5",
+                            )}
+                          >
+                            {instructions}
                           </p>
                         )}
                         <div className="mt-2 text-xs">

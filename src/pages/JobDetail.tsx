@@ -18,7 +18,8 @@
 import { useCallback, useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2, MoreHorizontal, Pencil, Play, Square } from "lucide-react";
+import { format } from "date-fns";
+import { Loader2, MoreHorizontal, Pencil, Play, RotateCcw, Square, Trash2 } from "lucide-react";
 import type { Database } from "@/integrations/supabase/types";
 
 import { supabase } from "@/integrations/supabase/client";
@@ -219,6 +220,8 @@ interface VisitQueryRow {
   scheduled_date: string;
   scheduled_time: string | null;
   status: Database["public"]["Enums"]["visit_status"];
+  /** visits.title — what ScheduleVisitDialog's "Visit title" field writes. */
+  title: string | null;
   notes: string | null;
   agent_id: string | null;
 }
@@ -340,7 +343,9 @@ export default function JobDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { user, isAdmin, isManager } = useAuth();
-  const canEdit = isAdmin || isManager;
+  /** The ROLE half of "may edit". The record half — whether this job is in the
+   *  trash — is folded in below, once the job itself has loaded. */
+  const canManage = isAdmin || isManager;
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const keyboardVisible = useKeyboardVisible();
@@ -350,6 +355,7 @@ export default function JobDetail() {
   const [savingTitle, setSavingTitle] = useState(false);
   const [savingNote, setSavingNote] = useState(false);
   const [clockBusy, setClockBusy] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
   const [clientPreviewOpen, setClientPreviewOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -377,6 +383,7 @@ export default function JobDetail() {
     queryKey: ["job-detail", id],
     enabled: !!id,
     queryFn: async (): Promise<JobDetailRow> => {
+      /* soft-delete-ok: the trash view links here to restore; a fence would turn "restore this job" into "Job not found" -- `trashed` below withdraws every write instead */
       const { data, error } = await supabase
         .from("jobs")
         .select(
@@ -388,6 +395,19 @@ export default function JobDetail() {
       return data as unknown as JobDetailRow;
     },
   });
+
+  /* ── Trash ─────────────────────────────────────────────────────────────
+   * The query above deliberately has NO `.is("deleted_at", null)` filter, and
+   * must not grow one: Jobs.tsx's trash view links straight here, so a filter
+   * would turn "restore this job" into "Job not found" with nothing failing.
+   *
+   * The record stays readable; what it stops being is WRITEABLE. Everything
+   * that spends money, dispatches a truck, or changes the job's state is
+   * withdrawn below, and the banner says why — the old page offered the full
+   * set of controls on a deleted job with no indication it was deleted at all.
+   */
+  const trashed = !!job?.deleted_at;
+  const canEdit = canManage && !trashed;
 
   const quoteId = job?.quote_id ?? null;
 
@@ -428,7 +448,7 @@ export default function JobDetail() {
     queryFn: async (): Promise<VisitQueryRow[]> => {
       const { data, error } = await supabase
         .from("visits")
-        .select("id, scheduled_date, scheduled_time, status, notes, agent_id")
+        .select("id, scheduled_date, scheduled_time, status, title, notes, agent_id")
         .eq("job_id", id!)
         .order("scheduled_date", { ascending: false });
       if (error) throw error;
@@ -680,6 +700,11 @@ export default function JobDetail() {
     queryKey: ["job-title", otherOpenJobId],
     enabled: !!otherOpenJobId,
     queryFn: async (): Promise<string | null> => {
+      // A clock can legitimately still be running on a job that was trashed
+      // after clock-in -- `canClock` below allows exactly that so the tech can
+      // clock out. Naming the job is how they find it; fencing this would blank
+      // the name and leave "Clock out there first" pointing at nothing.
+      /* soft-delete-ok: must name a job that was trashed while its clock was running, so the tech can go clock out */
       const { data, error } = await supabase
         .from("jobs")
         .select("title")
@@ -875,7 +900,8 @@ export default function JobDetail() {
         id: v.id,
         scheduledDate: v.scheduled_date,
         scheduledTime: v.scheduled_time,
-        // visits has no title column; notes is the instructions field.
+        // title is the visit's own headline, notes is the instructions field.
+        title: v.title,
         instructions: v.notes,
         status: v.status,
         assignedName: v.agent_id
@@ -939,10 +965,16 @@ export default function JobDetail() {
           : job.status === "complete"
             ? null
             : job.completed_at;
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from("jobs")
         .update({ status: next, completed_at: completedAt })
-        .eq("id", id);
+        .eq("id", id)
+        // The status control is withdrawn while the job is trashed, but this is
+        // the statement that actually writes, and the read that feeds this page
+        // deliberately returns trashed rows (see the Trash note above). Fencing
+        // here means a stale tab cannot advance a job the office deleted.
+        .is("deleted_at", null)
+        .select("id");
       setUpdating(false);
       if (error) {
         toast({
@@ -952,6 +984,24 @@ export default function JobDetail() {
           }),
           variant: "destructive",
         });
+        return;
+      }
+      // A zero-row UPDATE is a SUCCESS in Postgres: an RLS refusal comes back
+      // as `{ data: [], error: null }`. Without this branch a refused status
+      // change said "Job updated" and left the header's select sitting on a
+      // status the row never took — the same defect as the clock-out branch.
+      // Since the statement now also fences `deleted_at`, zero rows has a
+      // second cause, and the message has to cover both rather than assert the
+      // wrong one.
+      if (!data || data.length === 0) {
+        toast({
+          title: "Status not changed",
+          description: job.deleted_at
+            ? "This job is in the trash. Restore it before changing its status."
+            : "You may not have permission to change this job's status.",
+          variant: "destructive",
+        });
+        queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
         return;
       }
       queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
@@ -974,7 +1024,13 @@ export default function JobDetail() {
       const trimmed = nextTitle.trim();
       if (!trimmed) return;
       setSavingTitle(true);
-      const { error } = await supabase.from("jobs").update({ title: trimmed }).eq("id", id);
+      const { data, error } = await supabase
+        .from("jobs")
+        .update({ title: trimmed })
+        .eq("id", id)
+        // Same reasoning as handleStatusChange: do not rename a trashed job.
+        .is("deleted_at", null)
+        .select("id");
       setSavingTitle(false);
       if (error) {
         toast({
@@ -984,6 +1040,22 @@ export default function JobDetail() {
           }),
           variant: "destructive",
         });
+        return;
+      }
+      // `{ data: [], error: null }` is what an RLS refusal looks like, and it
+      // would otherwise be reported as "Job renamed" — and logged to the
+      // activity feed under the new name the row never took. The `deleted_at`
+      // fence on the statement is a second way to land here, so the message
+      // names both instead of asserting the one it cannot distinguish (`job`
+      // is deliberately not a dependency of this callback).
+      if (!data || data.length === 0) {
+        toast({
+          title: "Job not renamed",
+          description:
+            "It may be in the trash, or you may not have permission to rename it.",
+          variant: "destructive",
+        });
+        queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
         return;
       }
       queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
@@ -996,13 +1068,19 @@ export default function JobDetail() {
   const handleReopen = useCallback(async () => {
     if (!id || !job) return;
     setUpdating(true);
-    const { error } = await supabase
+    const { data, error } = await supabase
       .from("jobs")
       .update({
         status: job.scheduled_date ? "scheduled" : "unscheduled",
         completed_at: null,
       })
-      .eq("id", id);
+      .eq("id", id)
+      // Reopening a TRASHED job is the worst of both states: still deleted, but
+      // now "open", so it counts as outstanding work in every roll-up while
+      // being invisible to the lists those roll-ups link to. Restore first --
+      // handleRestore below is the path for that, and it clears deleted_at.
+      .is("deleted_at", null)
+      .select("id");
     setUpdating(false);
     if (error) {
       toast({
@@ -1014,10 +1092,78 @@ export default function JobDetail() {
       });
       return;
     }
+    // Zero rows with no error is an RLS refusal. "Job reopened" on a job that
+    // is still closed is worse than the refusal itself: the More menu hides
+    // Reopen once the status looks open, so the user loses the way to retry.
+    if (!data || data.length === 0) {
+      toast({
+        title: "Job not reopened",
+        description: job.deleted_at
+          ? "This job is in the trash. Restore it before reopening it."
+          : "You may not have permission to reopen this job.",
+        variant: "destructive",
+      });
+      queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
+      return;
+    }
     queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
     toast({ title: "Job reopened" });
     logActivity({ action: "reopened", entityType: "job", entityId: id, entityLabel: jobLabel });
   }, [id, job, queryClient, toast, jobLabel]);
+
+  /**
+   * Restore from the trash. Mirrors Jobs.tsx's bulk restore — the same column,
+   * the same `["jobs"]` invalidation — with one addition: `.select("id")` and
+   * an empty-rows branch. An RLS refusal on an UPDATE comes back as
+   * `{ data: [], error: null }`, so without that branch a tech would be told
+   * "Job restored" while the row stayed in the trash.
+   */
+  const handleRestore = useCallback(async () => {
+    if (!id) return;
+    setRestoring(true);
+    const { data, error } = await supabase
+      .from("jobs")
+      .update({ deleted_at: null })
+      .eq("id", id)
+      .select("id");
+    setRestoring(false);
+    if (error) {
+      toast({
+        title: "Couldn't restore this job",
+        description: reportDbError("job restore", error, {
+          fallback: "The job is still in the trash.",
+        }),
+        variant: "destructive",
+      });
+      return;
+    }
+    if (!data || data.length === 0) {
+      toast({
+        title: "Job not restored",
+        description: "You may not have permission to restore this job.",
+        variant: "destructive",
+      });
+      queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
+      return;
+    }
+    queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
+    queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    toast({ title: "Job restored" });
+    logActivity({ action: "restored", entityType: "job", entityId: id, entityLabel: jobLabel });
+  }, [id, queryClient, toast, jobLabel]);
+
+  /**
+   * The refusal handed to the controls that live INSIDE the child components,
+   * where there is no prop to hide a single button. A trashed job answers the
+   * click with a reason; it never silently does nothing.
+   */
+  const refuseWhileTrashed = useCallback(() => {
+    toast({
+      title: "This job is in the trash",
+      description: "Restore it before scheduling work or billing against it.",
+      variant: "destructive",
+    });
+  }, [toast]);
 
   const toggleTeamMember = useCallback(
     async (agentId: string) => {
@@ -1034,12 +1180,46 @@ export default function JobDetail() {
         return;
       }
       const isAssigned = teamMembers.includes(agentId);
-      const { error } = isAssigned
-        ? await supabase.from("job_team_members").delete().eq("job_id", id).eq("agent_id", agentId)
-        : await supabase.from("job_team_members").insert({ job_id: id, agent_id: agentId });
-      if (error) {
-        toast({ title: "Couldn't update team", description: error.message, variant: "destructive" });
-        return;
+      if (isAssigned) {
+        // The DELETE half needs `.select()`: an INSERT refused by RLS raises
+        // 42501, but a refused DELETE comes back `{ data: [], error: null }`,
+        // so the un-assign would have been silently dropped — the checkbox
+        // flicked off, the refetch put it straight back, and nothing said why.
+        const { data, error } = await supabase
+          .from("job_team_members")
+          .delete()
+          .eq("job_id", id)
+          .eq("agent_id", agentId)
+          .select("agent_id");
+        if (error) {
+          toast({
+            title: "Couldn't update team",
+            description: error.message,
+            variant: "destructive",
+          });
+          return;
+        }
+        if (!data || data.length === 0) {
+          toast({
+            title: "Couldn't remove them from the team",
+            description: "You may not have permission to change this job's team.",
+            variant: "destructive",
+          });
+          queryClient.invalidateQueries({ queryKey: ["job-team-members", id] });
+          return;
+        }
+      } else {
+        const { error } = await supabase
+          .from("job_team_members")
+          .insert({ job_id: id, agent_id: agentId });
+        if (error) {
+          toast({
+            title: "Couldn't update team",
+            description: error.message,
+            variant: "destructive",
+          });
+          return;
+        }
       }
       // Invalidate on SUCCESS only — the UI used to refresh regardless and
       // show a team state that never actually saved.
@@ -1300,10 +1480,18 @@ export default function JobDetail() {
       { key: "download_costs_csv", enabled: true, visible: true },
       { key: "print_pdf", enabled: true, visible: true },
       { key: "view_as_client", enabled: true, visible: true },
+      // `edit_job` and `reopen` are already gone with canEdit while the job is
+      // trashed. Scheduling a visit is the one left that would send someone to
+      // a property for work that has been deleted, so it says so.
       { key: "edit_job", enabled: true, visible: !!canEdit },
-      { key: "schedule_visit", enabled: true, visible: true },
+      {
+        key: "schedule_visit",
+        enabled: !trashed,
+        visible: true,
+        disabledReason: "This job is in the trash. Restore it before scheduling a visit.",
+      },
     ];
-  }, [job?.status, canEdit]);
+  }, [job?.status, canEdit, trashed]);
 
   const handleMoreAction = useCallback(
     (key: JobMoreActionKey) => {
@@ -1324,10 +1512,23 @@ export default function JobDetail() {
         case "view_as_client":
           setClientPreviewOpen(true);
           return;
+        // Both of these are already withdrawn from the menu while the job is
+        // trashed — `edit_job` with canEdit, `schedule_visit` with enabled —
+        // so neither branch fires today. They re-check anyway: this switch is
+        // the last place before a navigation and a dialog that the banner
+        // promises are unavailable, and a visibility flag is not a fence.
         case "edit_job":
+          if (trashed) {
+            refuseWhileTrashed();
+            return;
+          }
           navigate(`/jobs/new?edit=${job.id}`);
           return;
         case "schedule_visit":
+          if (trashed) {
+            refuseWhileTrashed();
+            return;
+          }
           setScheduleDialogOpen(true);
           return;
         default:
@@ -1336,7 +1537,7 @@ export default function JobDetail() {
           return;
       }
     },
-    [job, navigate, handleReopen, downloadCostsCsv],
+    [job, navigate, handleReopen, downloadCostsCsv, trashed, refuseWhileTrashed],
   );
 
   /* ── Loading / not found / failed ─────────────────────────────────────── */
@@ -1404,15 +1605,27 @@ export default function JobDetail() {
     zip: location?.zip ?? null,
   };
 
-  // jobs has NO foreign key to profiles, so `jobs.select("*, profiles(...)")`
-  // is a runtime 400. Resolve client-side. Note jobs.created_by means "who
-  // clicked Save", and it is NULL on every demo-tenant job.
-  const salespersonProfile = job.created_by ? profileByAnyId.get(job.created_by) : undefined;
-  const salesperson: JobPersonSummary | null = salespersonProfile
+  // jobs.salesperson_id — the column JobCreate now writes — NOT created_by.
+  // created_by means "who clicked Save": it named the office manager who typed
+  // the job in as the person who sold it, and on 298 of 304 rows it is NULL, so
+  // the row read "Unassigned" for almost every real job whether or not a
+  // salesperson had been chosen. Never fall back to it.
+  //
+  // Resolved client-side: the embed would need `profiles(...)` on a jobs select
+  // and jobs reaches profiles through a COMPOSITE fk, which PostgREST cannot
+  // disambiguate from the other candidates any more than it can for locations.
+  //
+  // An id that is set but does not resolve renders "Unknown", never
+  // "Unassigned" — the header's empty state means "nobody was chosen", and a
+  // profile this page failed to page in is not that.
+  const salespersonProfile = job.salesperson_id
+    ? profileByAnyId.get(job.salesperson_id)
+    : undefined;
+  const salesperson: JobPersonSummary | null = job.salesperson_id
     ? {
-        id: salespersonProfile.id,
-        fullName: salespersonProfile.full_name,
-        avatarUrl: salespersonProfile.avatar_url,
+        id: salespersonProfile?.id ?? job.salesperson_id,
+        fullName: salespersonProfile?.full_name ?? "Unknown",
+        avatarUrl: salespersonProfile?.avatar_url ?? null,
       }
     : null;
 
@@ -1441,15 +1654,89 @@ export default function JobDetail() {
   // A tech clocks in from the job page because the job page IS the field
   // surface for a job: RouteStopRow navigates job stops to /jobs/:id.
   const jobOpen = job.status !== "complete" && job.status !== "cancelled";
-  const canClock = jobOpen && !!myProfileId;
 
-  const goToInvoiceCreate = () => navigate(`/invoices/new?jobId=${job.id}`);
+  // Guarded HERE rather than at each button, because three surfaces call it:
+  // the header, the mobile bar and the Schedule & Billing card.
+  const goToInvoiceCreate = () => {
+    if (trashed) {
+      refuseWhileTrashed();
+      return;
+    }
+    navigate(`/invoices/new?jobId=${job.id}`);
+  };
+
+  const openScheduleVisit = () => {
+    if (trashed) {
+      refuseWhileTrashed();
+      return;
+    }
+    setScheduleDialogOpen(true);
+  };
+
+  const goToAddExpense = () => {
+    if (trashed) {
+      refuseWhileTrashed();
+      return;
+    }
+    navigate(`/expenses?new=1&jobId=${job.id}`);
+  };
 
   const clockedInHere = !!myOpenEntry && myOpenEntry.jobId === job.id;
+
+  /**
+   * A trashed job takes no NEW time — the entry is payroll and the total feeds
+   * the margin card. But a clock ALREADY running on it must stay stoppable:
+   * `canClock` is the single flag JobCostTracking uses for both directions, so
+   * dropping it outright would leave the tech with a running timer and no
+   * control to end it, which is the one failure the clock cannot have.
+   */
+  const canClock = jobOpen && !!myProfileId && (!trashed || clockedInHere);
+
+  const trashedOnLabel = (() => {
+    if (!job.deleted_at) return null;
+    const d = new Date(job.deleted_at);
+    return isNaN(d.getTime()) ? null : format(d, "MMM d, yyyy");
+  })();
 
   return (
     <div className="min-h-screen bg-background pb-24">
       <MobileHeader title="Job" subtitle={job.title} showBack />
+
+      {/* ── TRASH BANNER ────────────────────────────────────────────────────
+          Above everything, because until this shipped a job in the trash was
+          indistinguishable from a live one: same header, same buttons, same
+          Create Invoice. Restore is admin-only, matching Jobs.tsx, where the
+          restore control is likewise gated on isAdmin — this page must not be
+          a way around that. Not printed: it is a state of the record, not part
+          of the document. */}
+      {trashed && (
+        <div className="w-full px-4 md:px-6 pt-4 print:hidden">
+          <div className="rounded-lg border-2 border-destructive/60 bg-destructive/10 p-4 flex flex-col sm:flex-row sm:items-center gap-3">
+            <Trash2 className="h-5 w-5 text-destructive shrink-0" />
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-bold text-destructive">This job is in the trash</p>
+              <p className="text-sm text-muted-foreground">
+                {trashedOnLabel ? `Deleted ${trashedOnLabel}. ` : ""}
+                It stays readable, but it can&apos;t be scheduled, invoiced, edited or clocked
+                against until it&apos;s restored.
+              </p>
+            </div>
+            {isAdmin ? (
+              <Button
+                variant="destructive"
+                className="shrink-0 gap-1.5 h-11 md:h-9"
+                disabled={restoring}
+                onClick={() => void handleRestore()}
+              >
+                <RotateCcw className="h-4 w-4" />
+                {restoring ? "Restoring…" : "Restore Job"}
+              </Button>
+            ) : (
+              <p className="text-xs text-muted-foreground shrink-0">An admin can restore it.</p>
+            )}
+          </div>
+        </div>
+      )}
 
       <JobOverviewHeader
         jobId={job.id}
@@ -1467,6 +1754,7 @@ export default function JobDetail() {
         salesperson={salesperson}
         quote={quoteLink}
         canEdit={canEdit}
+        trashed={trashed}
         updating={updating}
         savingTitle={savingTitle}
         railCollapsed={railCollapsed}
@@ -1648,7 +1936,7 @@ export default function JobDetail() {
             expenses={expenseRows}
             expensesError={expensesFailed}
             expenseTotalCents={expenseTotalCents}
-            onAddExpense={() => navigate(`/expenses?new=1&jobId=${job.id}`)}
+            onAddExpense={goToAddExpense}
           />
 
           <JobScheduleBilling
@@ -1663,7 +1951,7 @@ export default function JobDetail() {
             // jobs.scheduled_time is a single TEXT start; no window is stored.
             arrivalWindowLabel={job.scheduled_time || "Anytime"}
             arrivalWindowEditable={false}
-            onScheduleVisit={() => setScheduleDialogOpen(true)}
+            onScheduleVisit={openScheduleVisit}
             onOpenVisit={(visitId) => navigate(`/visit/${visitId}`)}
             reminderSentence={REMINDER_SENTENCE}
             invoices={invoiceRows}
@@ -1689,15 +1977,21 @@ export default function JobDetail() {
             }
           />
 
-          {/* Print block: the company header identifies the printout, and the
-              contract and signature lines follow it. */}
-          {(docSettings?.job_contract_disclaimer || docSettings?.job_show_signature_line) && (
-            <Card>
-              <CardContent className="p-4 md:p-6">
-                <DocumentCompanyHeader />
-              </CardContent>
-            </Card>
-          )}
+          {/* PRINT ONLY. This is the letterhead that makes "Print or Save PDF"
+              produce a document with the company's name and logo on it, which
+              is why it must not be deleted — but the reference job page has no
+              company block on screen, and DocumentCompanyHeader returns null
+              until company_settings resolves (and again for a tenant with
+              nothing to show), so on screen it was an empty padded Card sitting
+              at full width waiting for a query.
+
+              A bare div, not a Card: a Card that renders null children prints
+              as an empty bordered box. And no longer gated on the contract /
+              signature settings it used to sit behind — those decide whether a
+              CONTRACT prints, not whose letterhead is on the page. */}
+          <div className="hidden print:block">
+            <DocumentCompanyHeader />
+          </div>
 
           {docSettings?.job_contract_disclaimer && (
             <Card>
@@ -1761,7 +2055,26 @@ export default function JobDetail() {
           keyboardVisible && "hidden",
         )}
       >
-        {canClock && clockedInHere ? (
+        {/* Trash takes over the primary slot: Restore is the only thing worth
+            doing to a deleted job, and "Create Invoice" is the last button that
+            should sit under a thumb on one. A clock already running still wins
+            the slot, for the reason canClock spells out. */}
+        {trashed && !clockedInHere ? (
+          isAdmin ? (
+            <Button
+              variant="destructive"
+              className="flex-1 h-11 gap-2 text-sm font-semibold"
+              disabled={restoring}
+              onClick={() => void handleRestore()}
+            >
+              <RotateCcw className="h-4 w-4" /> {restoring ? "Restoring…" : "Restore Job"}
+            </Button>
+          ) : (
+            <div className="flex-1 flex items-center justify-center text-sm font-semibold text-destructive">
+              In the trash
+            </div>
+          )
+        ) : canClock && clockedInHere ? (
           <Button
             variant="destructive"
             className="flex-1 h-11 gap-2 text-sm font-semibold"
@@ -1793,15 +2106,19 @@ export default function JobDetail() {
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-56">
-            <DropdownMenuItem onClick={() => setScheduleDialogOpen(true)}>
-              Schedule Visit
-            </DropdownMenuItem>
+            {/* Scheduling, editing and invoicing are all withdrawn while the
+                job is in the trash; viewing it is not. */}
+            {!trashed && (
+              <DropdownMenuItem onClick={openScheduleVisit}>Schedule Visit</DropdownMenuItem>
+            )}
             {canEdit && (
               <DropdownMenuItem onClick={() => navigate(`/jobs/new?edit=${job.id}`)}>
                 Edit Job
               </DropdownMenuItem>
             )}
-            <DropdownMenuItem onClick={goToInvoiceCreate}>Create Invoice</DropdownMenuItem>
+            {!trashed && (
+              <DropdownMenuItem onClick={goToInvoiceCreate}>Create Invoice</DropdownMenuItem>
+            )}
             <DropdownMenuItem onClick={() => setClientPreviewOpen(true)}>
               View as Client
             </DropdownMenuItem>

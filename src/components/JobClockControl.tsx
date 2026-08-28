@@ -26,6 +26,14 @@
  * screen and leave the row open in the database — the tech's hours would be
  * silently lost, which is the one failure this feature cannot have. So the
  * mutation requires a returned row and throws when it does not get one.
+ *
+ * ── WHY CLOCK-IN RE-CHECKS THE JOB ──────────────────────────────────────────
+ * A deleted job is soft-deleted (`jobs.deleted_at`), so the row and the foreign
+ * key both survive and `job_time_entries` will happily accept an insert against
+ * it. The route screen no longer offers the button on a trashed job, but that
+ * is a render-time fact on a phone that may have loaded its route before the
+ * office pressed delete. This is the function that writes payroll, so it reads
+ * the job and refuses out loud rather than trusting its caller.
  */
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -62,6 +70,25 @@ function useElapsed(startedAt: string | null | undefined): string {
   return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
+/**
+ * A refusal this component decided on itself, carrying a sentence written for
+ * the tech. `reportDbError` only humanizes SQLSTATE/PostgREST codes and falls
+ * back to generic prose for anything else, so without this marker the specific
+ * reason ("this job is in the trash") would be swallowed by the fallback and
+ * the tech would be told to "try again" at something that can never work.
+ */
+class ClockRefusedError extends Error {
+  readonly refused = true;
+  constructor(message: string) {
+    super(message);
+    this.name = "ClockRefusedError";
+  }
+}
+
+function isRefusal(error: unknown): error is ClockRefusedError {
+  return !!error && (error as { refused?: boolean }).refused === true;
+}
+
 function useClockMutations() {
   const { user } = useAuth();
   const queryClient = useQueryClient();
@@ -70,6 +97,37 @@ function useClockMutations() {
   const clockIn = useMutation({
     mutationFn: async (jobId: string): Promise<OpenTimeEntry> => {
       if (!user?.id) throw new Error("You're signed out. Sign in again to clock in.");
+      // ── THE JOB HAS TO BE LIVE ────────────────────────────────────────────
+      // This is the function that writes PAYROLL, so it refuses on its own
+      // rather than trusting whoever rendered the button. /my-routes no longer
+      // lists trashed jobs, but a phone that loaded its route before the office
+      // deleted the job still holds the old stop on screen, and a tap then
+      // clocked real hours against work nobody is going to be billed for.
+      //
+      // `jobs` is soft-deleted: the row stays and `deleted_at` is set, so the
+      // insert below would have succeeded — the foreign key is still satisfied.
+      // Only an explicit check catches it.
+      /* soft-delete-ok: reads deleted_at ON PURPOSE and refuses on it below, so the tech is told the job is in the trash rather than the generic "not available" */
+      const { data: job, error: jobErr } = await supabase
+        .from("jobs")
+        .select("id, deleted_at")
+        .eq("id", jobId)
+        .maybeSingle();
+      // A read that FAILED is not "the job is fine". Refusing to start a clock
+      // is recoverable; starting one against a deleted job is money.
+      if (jobErr) throw jobErr;
+      if (!job) {
+        // No row: either it is gone, or RLS will not show it to this tech.
+        // Neither is something to accrue hours against.
+        throw new ClockRefusedError(
+          "That job isn't available any more. Pull down to refresh your route.",
+        );
+      }
+      if (job.deleted_at) {
+        throw new ClockRefusedError(
+          "This job is in the trash. It has to be restored before time can be logged against it.",
+        );
+      }
       // company_id is filled by the table's own default/trigger (tenantize());
       // duration_minutes is GENERATED and is never sent.
       const { data, error } = await supabase
@@ -87,6 +145,13 @@ function useClockMutations() {
       void invalidate();
     },
     onError: (error: unknown) => {
+      // A refusal we decided on ourselves already has the sentence to show, and
+      // it must be VISIBLE — a silent no-op would look to the tech exactly like
+      // a clock that started, and they would find out at the end of the day.
+      if (isRefusal(error)) {
+        toast.error("Can't clock in on this job", { description: error.message });
+        return;
+      }
       const code = (error as { code?: string } | null)?.code;
       if (code === "23505") {
         // The database caught what the UI missed: this tech already has an

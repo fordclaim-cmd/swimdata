@@ -11,7 +11,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { format } from "date-fns";
-import { Wrench, Plus, Trash2, Clock, ChevronDown, Mail, MessageSquare, Copy, X, MapPin, Phone as PhoneIcon, Check } from "lucide-react";
+import { Wrench, Plus, Trash2, Clock, ChevronDown, Mail, MessageSquare, Copy, X, MapPin, Phone as PhoneIcon, Check, AlertTriangle, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import ProductServicePicker from "@/components/ProductServicePicker";
 import LineItemPickerSheet from "@/components/LineItemPickerSheet";
@@ -77,6 +77,69 @@ const fetchJobLocations = () =>
 function listSentence(parts: string[]): string {
   if (parts.length <= 1) return parts[0] ?? "";
   return `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}`;
+}
+
+/**
+ * The Salesperson control, shared by the edit and create layouts.
+ *
+ * The two layouts used to render this differently and only one of them was
+ * honest. Edit showed a chip that read "Unknown" when the saved id resolved to
+ * no profile; create showed a bare <Select>, which renders NOTHING for a value
+ * that matches no <SelectItem> while still holding that value. So a ?clone= of
+ * a job whose salesperson is no longer in the picker (left the company, profile
+ * row not returned) looked like "no salesperson chosen" and then saved the id
+ * anyway. One component now, so a screen cannot show blank over a value it is
+ * about to write.
+ *
+ * Clone keeps the id rather than clearing it: on the ordinary clone -- the id
+ * resolves and the name is right there -- clearing would throw away a true fact
+ * about the work being copied. The fix is to make the value visible, not to
+ * delete it.
+ */
+function SalespersonField({
+  value,
+  onChange,
+  options,
+  placeholder,
+  triggerClassName,
+}: {
+  value: string;
+  onChange: (id: string) => void;
+  options: { id: string; fullName: string }[];
+  placeholder: string;
+  triggerClassName?: string;
+}) {
+  const selected = options.find((s) => s.id === value) ?? null;
+
+  if (!value) {
+    return (
+      <Select value="" onValueChange={onChange}>
+        <SelectTrigger className={triggerClassName}>
+          <SelectValue placeholder={placeholder} />
+        </SelectTrigger>
+        <SelectContent>
+          {options.map((s) => (
+            <SelectItem key={s.id} value={s.id}>{s.fullName}</SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    );
+  }
+
+  return (
+    <span className="inline-flex items-center gap-1.5 bg-muted px-2.5 py-1 rounded-full text-xs font-medium">
+      <span className="h-5 w-5 rounded-full bg-primary/20 text-primary flex items-center justify-center text-[10px] font-bold">
+        {(selected?.fullName || "").split(" ").map((n) => n[0]).join("")}
+      </span>
+      {/* A saved salesperson whose profile is not in the picker still has a
+          name to answer for. "Unknown" is the honest one; blank would read as
+          nobody. */}
+      {selected?.fullName || "Unknown"}
+      <button type="button" onClick={() => onChange("")} className="ml-0.5 hover:text-destructive">
+        <X className="h-3 w-3" />
+      </button>
+    </span>
+  );
 }
 
 export default function JobCreate() {
@@ -178,21 +241,65 @@ export default function JobCreate() {
     staleTime: 1000 * 60 * 5,
   });
 
+  // fetchRouteTechs answers with profiles.USER_ID -- the auth id. But
+  // jobs.salesperson_id is FK'd to profiles(company_id, id), and profiles.id is
+  // a different column that merely HAPPENS to equal user_id on all 24 rows in
+  // this database today. Writing the auth id straight into the column works
+  // only for as long as that coincidence holds; the first profile whose two ids
+  // differ turns every save into a foreign-key violation. Resolve, don't assume.
+  const staffIdsQuery = useQuery({
+    queryKey: ["job-create", "profile-ids"],
+    queryFn: (): Promise<{ id: string; user_id: string | null }[]> =>
+      paginateAll<{ id: string; user_id: string | null }>((from, to) =>
+        supabase.from("profiles").select("id, user_id").order("id").range(from, to)
+      ),
+    enabled: !!user,
+    staleTime: 1000 * 60 * 5,
+  });
+
   const customers = customersQuery.data || [];
   const locations = locationsQuery.data || [];
   const agents = agentsQuery.data || [];
+
+  const profileIdByUserId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of staffIdsQuery.data || []) {
+      if (p.user_id) map.set(p.user_id, p.id);
+    }
+    return map;
+  }, [staffIdsQuery.data]);
+
+  // The Salesperson picker's options, keyed on profiles.id -- the space
+  // jobs.salesperson_id lives in. Anyone whose profile row did not come back is
+  // left OUT rather than offered under an id the foreign key would reject: an
+  // absent name is visible, a save that 23503s on submit is not.
+  // Off agentsQuery.data, not the `agents` const above: `x || []` builds a new
+  // array on every render, so depending on it would rebuild this list every
+  // time and re-render the picker for nothing.
+  const salespeople = useMemo(
+    () =>
+      (agentsQuery.data || [])
+        .map((a) => ({ id: profileIdByUserId.get(a.user_id) ?? null, fullName: a.full_name }))
+        .filter((o): o is { id: string; fullName: string } => !!o.id),
+    [agentsQuery.data, profileIdByUserId]
+  );
 
   // The user gets a sentence; whoever has to debug this gets the raw error.
   useEffect(() => {
     if (customersQuery.error) console.error("Couldn't load clients for the job form", customersQuery.error);
     if (locationsQuery.error) console.error("Couldn't load properties for the job form", locationsQuery.error);
     if (agentsQuery.error) console.error("Couldn't load assignable staff for the job form", agentsQuery.error);
-  }, [customersQuery.error, locationsQuery.error, agentsQuery.error]);
+    if (staffIdsQuery.error) console.error("Couldn't resolve staff profile ids for the job form", staffIdsQuery.error);
+  }, [customersQuery.error, locationsQuery.error, agentsQuery.error, staffIdsQuery.error]);
 
   const failedReads: { label: string; refetch: () => void; error: unknown }[] = [];
   if (customersQuery.isError) failedReads.push({ label: "your clients", refetch: () => { void customersQuery.refetch(); }, error: customersQuery.error });
   if (locationsQuery.isError) failedReads.push({ label: "properties", refetch: () => { void locationsQuery.refetch(); }, error: locationsQuery.error });
   if (agentsQuery.isError) failedReads.push({ label: "the team list", refetch: () => { void agentsQuery.refetch(); }, error: agentsQuery.error });
+  // Named separately from "the team list": this read is what makes the
+  // Salesperson picker offer anyone at all, and its failure empties that one
+  // control while the team picker beside it still works.
+  if (staffIdsQuery.isError) failedReads.push({ label: "the salesperson list", refetch: () => { void staffIdsQuery.refetch(); }, error: staffIdsQuery.error });
 
   // Visible, retryable, and specific about which read broke. Without this a
   // thrown fetch was indistinguishable from a tenant that has no clients.
@@ -232,9 +339,21 @@ export default function JobCreate() {
 
   // Load job data for edit/clone mode
   const sourceId = editId || cloneId;
-  const { data: sourceJob } = useQuery({
+  //
+  // `isError` is destructured and BLOCKS below, it is not decoration, and
+  // `deleted_at` arrives with `select("*")`. This read is the only thing on this
+  // route that can say whether the job is in the trash, so throwing either fact
+  // away is what let ?edit=<trashed id> prefill the whole form from a deleted
+  // job and write straight back to it.
+  const {
+    data: sourceJob,
+    isLoading: sourceJobLoading,
+    isError: sourceJobReadFailed,
+    refetch: refetchSourceJob,
+  } = useQuery({
     queryKey: ["job-source", sourceId],
     queryFn: async () => {
+      /* soft-delete-ok: reads deleted_at ON PURPOSE -- `trashedSource` below is what refuses ?edit= and ?clone= on a trashed job, and a fence would leave nothing able to tell */
       const { data, error } = await supabase
         .from("jobs")
         .select("*")
@@ -246,15 +365,47 @@ export default function JobCreate() {
     enabled: !!sourceId,
   });
 
+  /* ── THE TRASH FENCE ──────────────────────────────────────────────────────
+   * JobDetail's banner tells the office that a job in the trash "can't be
+   * scheduled, invoiced, edited or clocked against until it's restored", and
+   * that page's own buttons honour it. THIS ROUTE DID NOT.
+   * /jobs/new?edit=<trashed job id> loaded the deleted job into the form, and
+   * the save below wrote back to that same row — retitling it, rescheduling it
+   * and reassigning it while `deleted_at` stayed set. The job remained deleted
+   * and changed anyway, which is the worst of both.
+   *
+   * ?clone= IS REFUSED TOO, deliberately. A clone never touches the trashed
+   * row, so the write argument does not apply to it — but the reasons a job
+   * lands in the trash (cancelled, duplicated, booked against the wrong client)
+   * are exactly the reasons nobody should be stamping copies of it onto the
+   * live schedule, and the copy carries no mark of where it came from. Whoever
+   * clicks clone has almost always arrived from a stale tab or an old link and
+   * does not know the source is gone. Restoring first costs one click and makes
+   * that a decision somebody took rather than one the app took for them.
+   *
+   * The check lives HERE, where the id arrives, not on the buttons that link
+   * here: a button is bypassed by typing the URL, this is not.
+   */
+  const trashedSource = !!sourceJob?.deleted_at;
+  /** Blocked while the source job is trashed OR its state could not be read. */
+  const sourceBlocked = !!sourceId && (trashedSource || sourceJobReadFailed);
+
   // Pre-fill form when source job loads
   useEffect(() => {
-    if (!sourceJob || loaded) return;
+    // Never prefill from a job that is in the trash. The form is not rendered
+    // in that case, but a form that is merely hidden and already holds a
+    // deleted job's client, price and schedule is one refactor away from
+    // saving them.
+    if (!sourceJob || loaded || sourceJob.deleted_at) return;
     setTitle(sourceJob.title || "");
     setCustomerId(sourceJob.customer_id || "");
     setLocationId(sourceJob.property_id || "");
     setPriority(sourceJob.priority || "normal");
     setTeamMembers(sourceJob.assigned_agent_id ? [sourceJob.assigned_agent_id] : []);
-    setSalespersonId(sourceJob.created_by || "");
+    // jobs.salesperson_id, NOT created_by. created_by means "who clicked Save",
+    // so seeding the picker from it showed whoever opened the form as the
+    // salesperson and re-asserted that guess on the next save.
+    setSalespersonId(sourceJob.salesperson_id || "");
     if (sourceJob.scheduled_date) {
       setScheduledDate(sourceJob.scheduled_date);
     }
@@ -333,7 +484,17 @@ export default function JobCreate() {
     const confirmed = window.confirm("Are you sure you want to delete this job? This action cannot be undone.");
     if (!confirmed) return;
     setDeleting(true);
-    const { error } = await supabase.from("jobs").update({ deleted_at: new Date().toISOString() }).eq("id", editId);
+    // .select() for the same reason the save below has one, and with more at
+    // stake: this is the write that PUTS a job in the trash. An RLS refusal
+    // returns {data: [], error: null}, so without it the office would be told
+    // "Job deleted" about a job that is still live, still on the route, and
+    // still billable — the exact state every trash fence in this app assumes
+    // cannot happen.
+    const { data: deletedRows, error } = await supabase
+      .from("jobs")
+      .update({ deleted_at: new Date().toISOString() })
+      .eq("id", editId)
+      .select("id");
     setDeleting(false);
     if (error) {
       toast({
@@ -341,6 +502,14 @@ export default function JobCreate() {
         description: reportDbError("job delete", error, {
           fallback: "The job wasn't deleted. Please try again.",
         }),
+        variant: "destructive",
+      });
+    } else if ((deletedRows?.length ?? 0) === 0) {
+      console.error("[job delete] soft delete matched no rows", { jobId: editId });
+      toast({
+        title: "Couldn't delete this job",
+        description:
+          "Nothing changed — the job is still there. It may have been deleted already, or you may not have permission to delete it. Reload the job and try again.",
         variant: "destructive",
       });
     } else {
@@ -351,6 +520,21 @@ export default function JobCreate() {
   };
 
   const handleSave = async () => {
+    // Belt and braces. The render guard below means this form is not on screen
+    // for a trashed or unreadable source job, but this is the function that
+    // writes, and it must not depend on a `return` a few hundred lines away
+    // surviving every future edit of this file.
+    if (sourceBlocked) {
+      toast({
+        title: trashedSource ? "This job is in the trash" : "Couldn't check this job",
+        description: trashedSource
+          ? "Restore the job before editing or copying it. Nothing was saved."
+          : "The job couldn't be read, so there's no way to tell whether it's in the trash. Nothing was saved — try again.",
+        variant: "destructive",
+      });
+      return;
+    }
+
     if (!title.trim()) {
       toast({ title: "Title is required", variant: "destructive" });
       return;
@@ -380,6 +564,13 @@ export default function JobCreate() {
       customer_id: customerId,
       property_id: locationId || null,
       assigned_agent_id: teamMembers[0] || null,
+      // The salesperson the form has always collected and always thrown away.
+      // It is its own column now: the job page used to read created_by for
+      // this row, which named whoever clicked Save -- a different person from
+      // the one who sold the work, and on 298 of 304 jobs nobody at all.
+      // Always sent, including as null, so clearing the picker clears the
+      // column instead of leaving the old name in place.
+      salesperson_id: salespersonId || null,
       job_type: mapJobSubType(),
       priority: priority as Database["public"]["Enums"]["job_priority"],
       scheduled_date: finalDate,
@@ -398,9 +589,27 @@ export default function JobCreate() {
     };
 
     let error;
+    // A ZERO-ROW UPDATE IS A SUCCESS IN POSTGRES. An update that RLS refuses —
+    // or one whose row has since disappeared — comes back {data: [], error:
+    // null}, so checking `error` alone announced "Job updated" for a write that
+    // never landed, and the user walked away believing the change was saved.
+    // .select() is what turns that silence into a refusal we can report.
+    let updateRefused = false;
     if (isEditMode) {
-      const result = await supabase.from("jobs").update(jobData).eq("id", editId);
-      error = result.error;
+      const { data: updatedRows, error: updateError } = await supabase
+        .from("jobs")
+        .update(jobData)
+        .eq("id", editId)
+        // THE EDIT-SAVE. `sourceBlocked` stops the form rendering for a trashed
+        // job, but that is a render-time check against the state at load; the
+        // job can be trashed from another screen while this form sits open, and
+        // then this statement rewrites a row the operator believes is gone.
+        // The refusal copy below already names deletion as a cause, so a
+        // filtered-out write reports correctly rather than silently.
+        .is("deleted_at", null)
+        .select("id");
+      error = updateError;
+      updateRefused = !updateError && (updatedRows?.length ?? 0) === 0;
     } else {
       const result = await supabase.from("jobs").insert({
         ...jobData,
@@ -422,13 +631,43 @@ export default function JobCreate() {
       return;
     }
 
+    if (updateRefused) {
+      console.error("[job update] update matched no rows", { jobId: editId });
+      toast({
+        title: "Couldn't update this job",
+        description:
+          "Nothing was saved — the change didn't reach the job. It may have been deleted, or moved out of your access, since you opened this form. Reload the job and try again.",
+        variant: "destructive",
+      });
+      return;
+    }
+
     toast({ title: isEditMode ? "Job updated" : "Job created" });
     logActivity({ action: isEditMode ? "updated" : "created", entityType: "job", entityId: isEditMode ? editId : undefined, entityLabel: title || "Job" });
     await queryClient.invalidateQueries({ queryKey: ["jobs"] });
     if (isEditMode) await queryClient.invalidateQueries({ queryKey: ["job", editId] });
 
     if (!isEditMode && requestId) {
-      await supabase.from("work_orders").update({ status: "converted" as any }).eq("id", requestId);
+      // Bound and row-checked like every other write here. This one was fully
+      // unchecked: a refusal left the request sitting in the open queue with a
+      // job already created against it, so the next person converted it a
+      // second time. The job itself is safely saved by this point, so this
+      // failure must NOT read as "the job wasn't created" — it says the one
+      // thing that is actually still undone.
+      const { data: convertedRows, error: convertError } = await supabase
+        .from("work_orders")
+        .update({ status: "converted" as any })
+        .eq("id", requestId)
+        .select("id");
+      if (convertError || (convertedRows?.length ?? 0) === 0) {
+        toast({
+          title: "Job created, but the request is still open",
+          description: reportDbError("work order convert", convertError, {
+            fallback: "The request couldn't be marked as converted. Close it by hand so nobody converts it twice.",
+          }),
+          variant: "destructive",
+        });
+      }
       invalidateWorkOrderRelated(queryClient, requestId);
     }
     if (isEditMode) {
@@ -437,6 +676,104 @@ export default function JobCreate() {
       navigate("/jobs");
     }
   };
+
+  /* ── The fence, rendered ──────────────────────────────────────────────────
+   * Deliberately NOT a redirect. Bouncing to /jobs looks like the app dropped
+   * the click, loses which job was meant, and teaches nobody why. Each of these
+   * names the job, gives the reason, and offers the way out.
+   *
+   * Placed after every hook in this component, so the early returns cannot
+   * change the hook order between renders.
+   */
+  if (sourceId && sourceJobLoading) {
+    return (
+      <div className="flex items-center justify-center min-h-[60vh]">
+        <Loader2 className="h-6 w-6 animate-spin text-primary" />
+      </div>
+    );
+  }
+
+  if (sourceId && trashedSource) {
+    const jobLabel = sourceJob?.job_number ? `Job #${sourceJob.job_number}` : "This job";
+    const deletedOn = (() => {
+      const raw = sourceJob?.deleted_at;
+      if (!raw) return null;
+      const d = new Date(raw);
+      return isNaN(d.getTime()) ? null : d.toLocaleDateString();
+    })();
+    return (
+      <div className="min-h-screen bg-background">
+        <div className="w-full max-w-2xl px-4 md:px-8 py-8">
+          <div className="rounded-lg border-2 border-destructive/60 bg-destructive/10 p-5 flex flex-col sm:flex-row gap-4">
+            <Trash2 className="h-5 w-5 text-destructive shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1 space-y-3">
+              <div>
+                <p className="text-sm font-bold text-destructive">
+                  {jobLabel} is in the trash
+                </p>
+                <p className="text-sm text-muted-foreground">
+                  {deletedOn ? `It was deleted ${deletedOn}. ` : ""}
+                  {isEditMode
+                    ? "A deleted job can't be edited — saving would rewrite the deleted row, so the job would stay in the trash and change at the same time. Restore it first, then make your changes."
+                    : "A deleted job can't be copied — the copy would put deleted work back on the schedule with nothing to show where it came from. Restore it first if this work is real, then copy it."}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button onClick={() => navigate(`/jobs/${sourceId}`)} className="h-10">
+                  Open {jobLabel} to restore it
+                </Button>
+                <Button variant="outline" onClick={() => navigate("/jobs/new")} className="h-10">
+                  Start a blank job
+                </Button>
+                <Button variant="ghost" onClick={() => navigate("/jobs")} className="h-10">
+                  Back to Jobs
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // A failed read is NOT "the job is fine". We cannot see whether it is in the
+  // trash, so we do not edit or copy it — and we say that, rather than showing
+  // an empty form that looks like the job simply had nothing in it.
+  if (sourceId && sourceJobReadFailed) {
+    return (
+      <div className="min-h-screen bg-background">
+        <div className="w-full max-w-2xl px-4 md:px-8 py-8">
+          <div className="rounded-lg border border-border bg-card p-5 flex flex-col sm:flex-row gap-4">
+            <AlertTriangle className="h-5 w-5 text-destructive shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1 space-y-3">
+              <div>
+                <p className="text-sm font-bold text-foreground">
+                  Couldn&apos;t load {isEditMode ? "the job you're editing" : "the job you're copying"}
+                </p>
+                <p className="text-sm text-muted-foreground">
+                  The job couldn&apos;t be read, so there&apos;s no way to tell whether
+                  it&apos;s still live or in the trash — and its client, schedule and
+                  pricing would be missing from this form. Nothing has been saved. Try
+                  again, or start a blank job.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button onClick={() => void refetchSourceJob()} className="h-10">
+                  Try again
+                </Button>
+                <Button variant="outline" onClick={() => navigate("/jobs/new")} className="h-10">
+                  Start a blank job
+                </Button>
+                <Button variant="ghost" onClick={() => navigate("/jobs")} className="h-10">
+                  Back to Jobs
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   // ─── Edit Mode Layout (Jobber style) ───────────────────────────────
   if (isEditMode) {
@@ -497,28 +834,13 @@ export default function JobCreate() {
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-muted-foreground">Salesperson</span>
                   <div>
-                    {salespersonId ? (
-                      <span className="inline-flex items-center gap-1.5 bg-muted px-2.5 py-1 rounded-full text-xs font-medium">
-                        <span className="h-5 w-5 rounded-full bg-primary/20 text-primary flex items-center justify-center text-[10px] font-bold">
-                          {(agents.find(a => a.user_id === salespersonId)?.full_name || "").split(" ").map(n => n[0]).join("")}
-                        </span>
-                        {agents.find(a => a.user_id === salespersonId)?.full_name}
-                        <button onClick={() => setSalespersonId("")} className="ml-0.5 hover:text-destructive">
-                          <X className="h-3 w-3" />
-                        </button>
-                      </span>
-                    ) : (
-                      <Select value="" onValueChange={setSalespersonId}>
-                        <SelectTrigger className="h-8 w-40 text-xs">
-                          <SelectValue placeholder="Select" />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {agents.map(a => (
-                            <SelectItem key={a.user_id} value={a.user_id}>{a.full_name}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    )}
+                    <SalespersonField
+                      value={salespersonId}
+                      onChange={setSalespersonId}
+                      options={salespeople}
+                      placeholder="Select"
+                      triggerClassName="h-8 w-40 text-xs"
+                    />
                   </div>
                 </div>
               </div>
@@ -818,16 +1140,23 @@ export default function JobCreate() {
             </div>
             <div>
               <Label className="text-xs text-muted-foreground">Salesperson</Label>
-              <Select value={teamMembers[0] || ""} onValueChange={(v) => setTeamMembers(prev => [v, ...prev.slice(1)])}>
-                <SelectTrigger className="h-9">
-                  <SelectValue placeholder="Select salesperson" />
-                </SelectTrigger>
-                <SelectContent>
-                  {agents.map((a) => (
-                    <SelectItem key={a.user_id} value={a.user_id}>{a.full_name}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              {/* This control used to set teamMembers[0] -- i.e. the ASSIGNED
+                  TECH, which the "Assign" picker further down already sets.
+                  Picking a salesperson silently reassigned the job, and the
+                  salesperson itself was never stored. It writes
+                  jobs.salesperson_id now, and assignment stays in "Assign".
+                  Same component as the edit layout, so a ?clone= that carried a
+                  salesperson forward shows who it will save instead of looking
+                  empty. */}
+              <div className="flex h-9 items-center">
+                <SalespersonField
+                  value={salespersonId}
+                  onChange={setSalespersonId}
+                  options={salespeople}
+                  placeholder="Select salesperson"
+                  triggerClassName="h-9 w-full"
+                />
+              </div>
             </div>
           </div>
 
@@ -918,20 +1247,35 @@ export default function JobCreate() {
                     </div>
                   </>
                 )}
-                <div>
-                  <Label className="text-xs text-muted-foreground">Assign</Label>
-                  <Select value={teamMembers[0] || ""} onValueChange={(v) => toggleTeamMember(v)}>
-                    <SelectTrigger><SelectValue placeholder="Assign" /></SelectTrigger>
-                    <SelectContent>
-                      {agents.map((a) => (
-                        <SelectItem key={a.user_id} value={a.user_id}>{a.full_name}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
               </div>
             </>
           )}
+
+          {/* Assignment does not depend on scheduling, but this control used to
+              live INSIDE the branch above — so ticking "Schedule later" left
+              the create form with no way to assign anyone, and the
+              "Salesperson" select in the header was quietly doing that job
+              instead. It no longer is, so the control has to be reachable in
+              both states.
+
+              `setTeamMembers([v])` rather than toggleTeamMember: this is a
+              single-valued Select and only teamMembers[0] is saved (as
+              jobs.assigned_agent_id). Toggling APPENDED, so picking a second
+              name left the first one assigned and the screen showing the
+              second — a wrong assignment presented as a right one. */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
+            <div>
+              <Label className="text-xs text-muted-foreground">Assign</Label>
+              <Select value={teamMembers[0] || ""} onValueChange={(v) => setTeamMembers([v])}>
+                <SelectTrigger><SelectValue placeholder="Assign" /></SelectTrigger>
+                <SelectContent>
+                  {agents.map((a) => (
+                    <SelectItem key={a.user_id} value={a.user_id}>{a.full_name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
 
           <div className="flex flex-wrap gap-6 mb-4">
             <div className="flex items-center gap-2">

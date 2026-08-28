@@ -3635,6 +3635,7 @@ export type Database = {
           property_id: string | null
           quote_id: string | null
           route_order: number | null
+          salesperson_id: string | null
           scheduled_date: string | null
           scheduled_time: string | null
           status: Database["public"]["Enums"]["job_status"]
@@ -3662,6 +3663,7 @@ export type Database = {
           property_id?: string | null
           quote_id?: string | null
           route_order?: number | null
+          salesperson_id?: string | null
           scheduled_date?: string | null
           scheduled_time?: string | null
           status?: Database["public"]["Enums"]["job_status"]
@@ -3689,6 +3691,7 @@ export type Database = {
           property_id?: string | null
           quote_id?: string | null
           route_order?: number | null
+          salesperson_id?: string | null
           scheduled_date?: string | null
           scheduled_time?: string | null
           status?: Database["public"]["Enums"]["job_status"]
@@ -3745,6 +3748,27 @@ export type Database = {
             isOneToOne: false
             referencedRelation: "quotes"
             referencedColumns: ["company_id", "id"]
+          },
+          {
+            foreignKeyName: "jobs_salesperson_same_tenant"
+            columns: ["company_id", "salesperson_id"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["company_id", "id"]
+          },
+          {
+            foreignKeyName: "jobs_salesperson_same_tenant"
+            columns: ["company_id", "salesperson_id"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["company_id", "id"]
+          },
+          {
+            foreignKeyName: "jobs_salesperson_same_tenant"
+            columns: ["company_id", "salesperson_id"]
+            isOneToOne: false
+            referencedRelation: "user_roles"
+            referencedColumns: ["company_id", "user_id"]
           },
           {
             foreignKeyName: "jobs_work_order_same_tenant"
@@ -6701,6 +6725,7 @@ export type Database = {
           started_at: string | null
           status: Database["public"]["Enums"]["visit_status"]
           tech_notes: string | null
+          title: string | null
           updated_at: string
           visit_type: Database["public"]["Enums"]["visit_type"]
         }
@@ -6735,6 +6760,7 @@ export type Database = {
           started_at?: string | null
           status?: Database["public"]["Enums"]["visit_status"]
           tech_notes?: string | null
+          title?: string | null
           updated_at?: string
           visit_type?: Database["public"]["Enums"]["visit_type"]
         }
@@ -6769,6 +6795,7 @@ export type Database = {
           started_at?: string | null
           status?: Database["public"]["Enums"]["visit_status"]
           tech_notes?: string | null
+          title?: string | null
           updated_at?: string
           visit_type?: Database["public"]["Enums"]["visit_type"]
         }
