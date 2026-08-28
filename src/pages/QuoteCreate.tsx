@@ -33,6 +33,7 @@ import { useToast } from "@/hooks/use-toast";
 import { removeStoredPaths } from "@/lib/storage-utils";
 import { tenantPath } from "@/lib/storage-paths";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
+import { useCompanyIdentity } from "@/lib/company";
 import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
 
 let nextLineId = 1;
@@ -153,6 +154,14 @@ export default function QuoteCreate() {
     },
     enabled: canAccess,
   });
+
+  // Who this quote is FROM, for the SMS and email a homeowner receives.
+  // Resolved from the tenant's own record (company_settings -> companies);
+  // if neither can be read we say "us" rather than name a company, because a
+  // quote branded with the wrong company is not a cosmetic defect. The sender
+  // can edit the draft text before it goes out either way.
+  const { name: tenantName } = useCompanyIdentity();
+  const quoteFromName = tenantName || "us";
 
   // Apply the default deposit configuration from company settings on first load.
   const [depositDefaultsApplied, setDepositDefaultsApplied] = useState(false);
@@ -840,10 +849,19 @@ export default function QuoteCreate() {
             customerName={selectedCustomer.name}
             customerPhone={selectedCustomer.phone || null}
             quoteNumber="Auto"
-            companyName={companySettings?.company_name || "Florida's Best Pools"}
+            companyName={quoteFromName}
             quoteId={savedQuoteId}
           />
           <QuoteEmailDialog
+            // QuoteEmailDialog seeds its subject and body with `useState(...)`,
+            // so it latches whatever `companyName` was on its FIRST render and
+            // never updates. The name arrives a beat after mount, so without
+            // this remount the homeowner's email keeps the placeholder forever
+            // — which is how "Florida's Best Pools" used to end up signed at
+            // the bottom of another tenant's quote even after that tenant's own
+            // name had loaded. The dialog is still closed when the name
+            // resolves, so nothing typed is lost.
+            key={quoteFromName}
             open={emailDialogOpen}
             onOpenChange={setEmailDialogOpen}
             onSend={async ({ subject, message, sendCopy }) => {
@@ -871,8 +889,11 @@ export default function QuoteCreate() {
             customerName={selectedCustomer.name}
             customerEmail={selectedCustomer.email || null}
             quoteNumber="Auto"
-            companyName={companySettings?.company_name || "Florida's Best Pools"}
-            companyEmail={companySettings?.email || "Info@floridasbestpools.com"}
+            companyName={quoteFromName}
+            // No fallback address: QuoteEmailDialog drops the "get in touch
+            // with us at ..." clause when this is null. Sending a homeowner
+            // another company's inbox is worse than omitting the sentence.
+            companyEmail={companySettings?.email?.trim() || null}
             totalFormatted={formatDollars(totalCents / 100)}
           />
         </>

@@ -20,6 +20,7 @@ import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useSignedUrl } from "@/hooks/useSignedUrl";
 import { CREATE_ACTION_COLORS } from "@/lib/create-action-colors";
+import { useCompanyIdentity, PRODUCT_NAME } from "@/lib/company";
 
 type SidebarRole = "admin" | "manager" | "agent";
 
@@ -121,6 +122,11 @@ export default function AppSidebar() {
     staleTime: 5 * 60 * 1000,
   });
   const brandLogoUrl = useSignedUrl(brand?.logo_path ?? null);
+  // The name in the sidebar is the TENANT's, resolved settings -> companies.
+  // The query above is left to fetch `logo_path`; its `company_name` is not
+  // used for the label because it is unscoped (`.limit(1)`) and returns
+  // nothing at all for the 23 of 26 tenants with no company_settings row.
+  const { name: tenantName } = useCompanyIdentity();
 
   const toggleGroup = (path: string) => {
     setExpandedGroups((prev) => {
@@ -150,7 +156,7 @@ export default function AppSidebar() {
         {brandLogoUrl ? (
           <img
             src={brandLogoUrl}
-            alt={`${brand?.company_name ?? "Company"} logo`}
+            alt={`${tenantName || "Company"} logo`}
             className="h-8 w-8 rounded-lg object-contain shrink-0"
           />
         ) : (
@@ -159,7 +165,7 @@ export default function AppSidebar() {
           </div>
         )}
         <span className="font-display text-[15px] font-bold text-heading tracking-normal truncate">
-          {brand?.company_name || "Florida's Best Pools"}
+          {tenantName || PRODUCT_NAME}
         </span>
       </div>
 
