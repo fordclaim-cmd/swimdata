@@ -4,6 +4,7 @@ import reactHooks from "eslint-plugin-react-hooks";
 import reactRefresh from "eslint-plugin-react-refresh";
 import tseslint from "typescript-eslint";
 import noUncheckedSupabaseError from "./eslint-rules/no-unchecked-supabase-error.js";
+import noUnfencedSoftDeletedRead from "./eslint-rules/no-unfenced-soft-deleted-read.js";
 
 export default tseslint.config(
   // `.claude` holds agent scratch space and git WORKTREES — full second copies
@@ -140,19 +141,57 @@ export default tseslint.config(
     // scoping the type-aware block to the money paths
     // (supabase/functions/** + src/pages/Invoice*, src/pages/Collect*) and
     // leaving src/ on the syntactic path -- NOT dropping the rule.
+    // GUARD 5, added 2026-08-28 and sharing these two blocks because it needs
+    // exactly the same thing GUARD 2 does: to run on BOTH directories, with a
+    // TYPE SERVICE. `swimdata/no-unfenced-soft-deleted-read` reports a query
+    // against a soft-deleted relation (jobs, visit_photos, location_photos --
+    // DERIVED from the generated types, not listed anywhere) that does not
+    // constrain `deleted_at`. A trashed job that is still served reaches a
+    // technician's route, the dispatcher board, the payroll clock and the
+    // offline cache; an unfenced UPDATE rewrites a row the operator believes is
+    // gone. Three rounds of hand-patching this missed files each time.
+    //
+    // It is BASELINED, not floored, unlike GUARD 2. There were 61 pre-existing
+    // violations across 31 files when it was switched on, and a rule that turns
+    // CI red on a backlog nobody can clear in one sitting is a rule that gets
+    // deleted. scripts/lint-baseline.json therefore carries a per-file ceiling
+    // for it: no file can gain a violation, every file may lose them, and the
+    // ceiling only ever comes down. When it reaches zero the rule belongs in
+    // ZERO_TOLERANCE in scripts/lint-ratchet.mjs alongside GUARD 2 -- the note
+    // there says so.
     files: ["src/**/*.{ts,tsx}"],
     languageOptions: {
       parserOptions: { project: ["./tsconfig.app.json"], tsconfigRootDir: import.meta.dirname },
     },
-    plugins: { swimdata: { rules: { "no-unchecked-supabase-error": noUncheckedSupabaseError } } },
-    rules: { "swimdata/no-unchecked-supabase-error": "error" },
+    plugins: {
+      swimdata: {
+        rules: {
+          "no-unchecked-supabase-error": noUncheckedSupabaseError,
+          "no-unfenced-soft-deleted-read": noUnfencedSoftDeletedRead,
+        },
+      },
+    },
+    rules: {
+      "swimdata/no-unchecked-supabase-error": "error",
+      "swimdata/no-unfenced-soft-deleted-read": "error",
+    },
   },
   {
     files: ["supabase/functions/**/*.{ts,tsx}"],
     languageOptions: {
       parserOptions: { project: ["./tsconfig.functions.json"], tsconfigRootDir: import.meta.dirname },
     },
-    plugins: { swimdata: { rules: { "no-unchecked-supabase-error": noUncheckedSupabaseError } } },
-    rules: { "swimdata/no-unchecked-supabase-error": "error" },
+    plugins: {
+      swimdata: {
+        rules: {
+          "no-unchecked-supabase-error": noUncheckedSupabaseError,
+          "no-unfenced-soft-deleted-read": noUnfencedSoftDeletedRead,
+        },
+      },
+    },
+    rules: {
+      "swimdata/no-unchecked-supabase-error": "error",
+      "swimdata/no-unfenced-soft-deleted-read": "error",
+    },
   },
 )
