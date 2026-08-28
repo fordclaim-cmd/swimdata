@@ -11,7 +11,7 @@ import { useNavigate } from "react-router-dom";
 import { format, subDays, addDays, isAfter, isBefore, startOfDay } from "date-fns";
 import {
   Search, Plus, Wrench, DollarSign, Clock, AlertCircle, CheckCircle2,
-  Pause, XCircle, CalendarDays, MapPin, User, ArrowDown, ArrowUp,
+  XCircle, CalendarDays, MapPin, User, ArrowDown, ArrowUp, FileText,
   CheckSquare, Trash2, Loader2, ArchiveRestore, Trash, Receipt, Check,
   SlidersHorizontal,
 } from "lucide-react";
@@ -35,6 +35,7 @@ import React from "react";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { paginateAll } from "@/lib/paginate";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
+import { type JobStatus } from "@/components/job/JobOverviewHeader";
 
 const EMPTY_JOB_ID_SET: ReadonlySet<string> = new Set<string>();
 
@@ -50,7 +51,7 @@ type Job = {
   customer_id: string | null;
   assigned_agent_id: string | null;
   job_type: string;
-  status: string;
+  status: JobStatus;
   priority: string;
   scheduled_date: string | null;
   scheduled_time: string | null;
@@ -62,14 +63,29 @@ type Job = {
   locations?: { name: string; address: string } | null;
 };
 
-const statusConfig: Record<string, { label: string; color: string; dot: string; icon: any }> = {
-  pending: { label: "Pending", color: STATUS_BADGE.warning, dot: STATUS_DOT.warning, icon: Clock },
+// KEYED ON THE job_status ENUM, and nothing else. This map used to invent its
+// own vocabulary -- `pending`, `completed`, `on_hold` -- none of which the
+// database can ever produce, while omitting `unscheduled`, `complete` and
+// `invoiced`, which it produces constantly. The lookup below falls back to the
+// first entry when a status is missing, so 186 of 304 live jobs (every
+// complete, invoiced and unscheduled one) rendered as "Pending" in warning
+// amber on this page while /jobs/:id showed their real name. One job, two
+// screens, two different answers.
+//
+// The labels deliberately match STATUS_LABELS in JobDetail.tsx. If you add a
+// value to the job_status enum, add it here: Record<JobStatus, ...> makes
+// TypeScript fail the build until you do, which is the point.
+const statusConfig: Record<JobStatus, { label: string; color: string; dot: string; icon: any }> = {
+  unscheduled: { label: "Unscheduled", color: STATUS_BADGE.warning, dot: STATUS_DOT.warning, icon: Clock },
   scheduled: { label: "Scheduled", color: STATUS_BADGE.info, dot: STATUS_DOT.info, icon: CalendarDays },
   in_progress: { label: "In Progress", color: STATUS_BADGE.primary, dot: STATUS_DOT.primary, icon: Wrench },
-  completed: { label: "Completed", color: STATUS_BADGE.success, dot: STATUS_DOT.success, icon: CheckCircle2 },
+  complete: { label: "Completed", color: STATUS_BADGE.success, dot: STATUS_DOT.success, icon: CheckCircle2 },
+  invoiced: { label: "Invoiced", color: STATUS_BADGE.neutral, dot: STATUS_DOT.neutral, icon: FileText },
   cancelled: { label: "Cancelled", color: STATUS_BADGE.neutral, dot: STATUS_DOT.neutral, icon: XCircle },
-  on_hold: { label: "On Hold", color: STATUS_BADGE.neutral, dot: STATUS_DOT.neutral, icon: Pause },
 };
+
+/** Finished work. Neither of these should ever read as late or unscheduled. */
+const CLOSED_STATUSES: JobStatus[] = ["complete", "invoiced", "cancelled"];
 
 const jobTypeLabels: Record<string, string> = {
   repair: "Repair",
@@ -117,12 +133,17 @@ const TIME_OPTIONS = Array.from({ length: 28 }, (_, i) => {
   return { value: time24, label: `${h12}:${min} ${ampm}` };
 });
 
-const MOBILE_STATUS_TABS = [
+// Keys are job_status enum members. "pending" and "completed" used to sit here
+// and matched nothing, so those two chips filtered to an empty list on every
+// tenant. "Unscheduled" replaces "Pending" because that is what the status
+// actually is, and Invoiced is now reachable.
+const MOBILE_STATUS_TABS: { key: JobStatus | "all"; label: string }[] = [
   { key: "all", label: "All" },
-  { key: "pending", label: "Pending" },
+  { key: "unscheduled", label: "Unscheduled" },
   { key: "scheduled", label: "Scheduled" },
   { key: "in_progress", label: "In Progress" },
-  { key: "completed", label: "Completed" },
+  { key: "complete", label: "Completed" },
+  { key: "invoiced", label: "Invoiced" },
 ];
 
 function getInitials(name: string) {
@@ -209,15 +230,24 @@ export default function Jobs() {
 
   // Shared derived-status predicates so filtering and counting stay in sync.
   // Declared after `today` to avoid the earlier TDZ landmine.
+  // Every predicate below used to test for a status the database cannot
+  // produce, so all four were wrong: "Late" counted finished work (because
+  // `complete` is not `completed`), "Action Required" and "Requires Invoicing"
+  // were permanently 0, and "Unscheduled" counted cancelled jobs.
   const isLateJob = useCallback((j: Job) =>
     !!j.scheduled_date &&
     isBefore(new Date(j.scheduled_date + "T23:59:59"), today) &&
-    !["completed", "cancelled"].includes(j.status), [today]);
-  const isActionRequiredJob = useCallback((j: Job) => ["pending", "on_hold"].includes(j.status), []);
+    !CLOSED_STATUSES.includes(j.status), [today]);
+  // A job nobody has scheduled is the one that actually needs a human. There is
+  // no `pending` or `on_hold` in this schema and there never was.
+  const isActionRequiredJob = useCallback((j: Job) => j.status === "unscheduled", []);
   const isUnscheduledJob = useCallback((j: Job) =>
-    !j.scheduled_date && !["completed", "cancelled"].includes(j.status), []);
+    !j.scheduled_date && !CLOSED_STATUSES.includes(j.status), []);
+  // `complete` means the work is done and not yet billed; `invoiced` means it
+  // has been. The invoicedJobs set stays as a second guard for a job invoiced
+  // without its status having caught up.
   const isRequiresInvoicingJob = useCallback((j: Job) =>
-    j.status === "completed" && !invoicedJobs.has(j.id), [invoicedJobs]);
+    j.status === "complete" && !invoicedJobs.has(j.id), [invoicedJobs]);
 
   const overviewStats = useMemo(() => {
     return {
@@ -385,7 +415,7 @@ export default function Jobs() {
     invalidateJobs();
   };
 
-  const isLate = (job: Job) => job.scheduled_date && isBefore(new Date(job.scheduled_date + "T23:59:59"), today) && !["completed", "cancelled"].includes(job.status);
+  const isLate = (job: Job) => job.scheduled_date && isBefore(new Date(job.scheduled_date + "T23:59:59"), today) && !CLOSED_STATUSES.includes(job.status);
 
   // ─── Priority dot colors ───────────────────────────────────────
   const priorityDot: Record<string, string> = {
@@ -551,7 +581,7 @@ export default function Jobs() {
           </div>
         ) : (
           visibleJobs.map((job) => {
-            const sc = statusConfig[job.status] || statusConfig.pending;
+            const sc = statusConfig[job.status] ?? statusConfig.unscheduled;
             const late = isLate(job);
             const assignedAgent = agents.find(a => a.user_id === job.assigned_agent_id);
 
@@ -584,7 +614,7 @@ export default function Jobs() {
                   {/* status pill */}
                   <span className={`shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold border ${
                     late ? "bg-destructive/10 text-destructive border-destructive/30" : (
-                      job.status === "completed"
+                      job.status === "complete"
                         ? "bg-[hsl(var(--success)/0.08)] text-[hsl(var(--success))] border-[hsl(var(--success)/0.2)]"
                         : sc.color
                     )
@@ -890,7 +920,7 @@ export default function Jobs() {
                 </TableCell></TableRow>
               ) : (
                 visibleJobs.map((job) => {
-                  const sc = statusConfig[job.status] || statusConfig.pending;
+                  const sc = statusConfig[job.status] ?? statusConfig.unscheduled;
                   const late = isLate(job);
                   return (
                     <TableRow
