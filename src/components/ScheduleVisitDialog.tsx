@@ -106,7 +106,13 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
         property_id: job.property_id,
         agent_id: primaryAgentId,
         scheduled_date: scheduleLater ? today : startDate,
-        visit_type: job.job_type || "service_call",
+        // visits.visit_type is enum public.visit_type ('recurring' | 'one_off' |
+        // 'callback'). jobs.job_type is FREE TEXT for the KIND of work — 'repair',
+        // 'filter clean', 'green-to-clean', 'service_call' — and NONE of those is
+        // a valid enum literal, so every Schedule Visit from the job page failed
+        // with 22P02 and no visit was ever linked to a job (visits.job_id is NULL
+        // on 100% of rows). Jobs are one-off only, so write the constant.
+        visit_type: "one_off" as const,
         status: "scheduled" as const,
         notes: instructions || null,
         scheduled_time: anyTime ? null : (startTime || null),
@@ -120,8 +126,13 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
           job_id: job.id,
           agent_id: agentId,
         }));
-        // Upsert to avoid duplicates
-        await supabase.from("job_team_members").upsert(teamRows, { onConflict: "job_id,agent_id" });
+        // Upsert to avoid duplicates. The error was unbound here, so a failed
+        // team write still reported "Visit scheduled successfully" and the job
+        // page refreshed to a team that had never saved.
+        const { error: teamError } = await supabase
+          .from("job_team_members")
+          .upsert(teamRows, { onConflict: "job_id,agent_id" });
+        if (teamError) throw teamError;
       }
 
       queryClient.invalidateQueries({ queryKey: ["job-visits"] });

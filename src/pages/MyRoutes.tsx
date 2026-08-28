@@ -18,6 +18,7 @@ import { cacheLocationDetail, cacheVisitDetail } from "@/lib/offline-route-cache
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { resolveLocationNames } from "@/lib/location-embed";
 import PullToRefresh from "@/components/PullToRefresh";
+import { ActiveJobClockBanner, JobClockButton } from "@/components/JobClockControl";
 import { toast } from "sonner";
 import {
   DndContext,
@@ -448,6 +449,12 @@ export default function MyRoutes() {
           </Button>
         </div>
 
+        {/* A running clock has to be visible without scrolling to the job it
+            belongs to, or a tech never notices they left it running. */}
+        <ActiveJobClockBanner
+          jobLabelFor={(jobId) => orderedStops.find((s) => s.kind === "job" && s.recordId === jobId)?.name}
+        />
+
         {/* Today's progress */}
         {orderedStops.length > 0 && (
           <div className="mb-4 rounded-xl border border-border bg-card p-3">
@@ -624,8 +631,9 @@ function SortableStopRow({
     <div
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
-      className={cn("flex items-stretch bg-card", isDragging && "opacity-70 shadow-lg z-10 relative")}
+      className={cn("bg-card", isDragging && "opacity-70 shadow-lg z-10 relative")}
     >
+    <div className="flex items-stretch">
       <button
         {...attributes}
         {...listeners}
@@ -697,6 +705,15 @@ function SortableStopRow({
         >
           <Navigation className="h-4 w-4" />
         </button>
+      )}
+    </div>
+      {/* Repair time is tracked per JOB, so the clock lives on the job stop and
+          nowhere else. Nested inside the row's own <button> would be invalid
+          markup, hence its own line underneath. */}
+      {stop.kind === "job" && !isDone && (
+        <div className="px-4 pb-3 pl-11">
+          <JobClockButton jobId={stop.recordId} />
+        </div>
       )}
     </div>
   );

@@ -45,12 +45,19 @@ export default function Expenses() {
   const [viewExpense, setViewExpense] = useState<any>(null);
   const [saving, setSaving] = useState(false);
 
-  // Auto-open new expense dialog when navigated with ?new=1
+  // Auto-open new expense dialog when navigated with ?new=1.
+  // ?jobId= seeds the job picker. JobDetail's "Add Expense" has always linked
+  // here with that parameter, but nothing read it, so the expense landed with
+  // no job attached and the job's own Expenses card stayed empty — the link
+  // looked wired and was not. The effect body runs after this render, so the
+  // `jobId` state declared below is initialised by the time it fires.
   useEffect(() => {
-    if (searchParams.get("new") === "1") {
-      setDialogOpen(true);
-      setSearchParams({}, { replace: true });
-    }
+    const seededJobId = searchParams.get("jobId");
+    const wantsNew = searchParams.get("new") === "1";
+    if (!wantsNew && !seededJobId) return;
+    if (seededJobId) setJobId(seededJobId);
+    if (wantsNew) setDialogOpen(true);
+    setSearchParams({}, { replace: true });
   }, []);
 
   // New expense form state
