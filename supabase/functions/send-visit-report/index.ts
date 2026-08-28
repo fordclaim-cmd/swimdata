@@ -342,7 +342,45 @@ Deno.serve(async (req) => {
     (customer?.name?.trim()?.split(/\s+/)[0]) ||
     customer?.business_name?.trim() ||
     'there'
-  const companyName = "Florida's Best Pools"
+  // This was the literal "Florida's Best Pools" for every tenant. It is
+  // substituted into the email body, the default subject line, and the sign-off,
+  // so every tenant but one introduced itself to its own customers under
+  // another company's name. customer_report_settings above is a different
+  // table and carries no company name; this is the tenant's name of record.
+  const [{ data: brandSettings, error: brandSettingsErr }, { data: brandCompany, error: brandCompanyErr }] =
+    await Promise.all([
+      admin
+        .from('company_settings')
+        .select('company_name')
+        .eq('company_id', companyId)
+        .limit(1)
+        .maybeSingle(),
+      admin
+        .from('companies')
+        .select('name')
+        .eq('id', companyId)
+        .maybeSingle(),
+    ])
+  // Same standard as every other read in this function: an email is
+  // unrecallable, so a failed lookup refuses rather than guessing. Sending
+  // under the wrong company name is the exact fault being repaired.
+  if (brandSettingsErr || brandCompanyErr) {
+    console.error('[send-visit-report] company name lookup failed; refusing to send', {
+      companyId, visitId: visit.id, error: brandSettingsErr ?? brandCompanyErr,
+    })
+    return json({ error: 'Could not load your company name; nothing was emailed' }, 500)
+  }
+  const companyName =
+    brandSettings?.company_name?.trim() || brandCompany?.name?.trim() || ''
+  if (!companyName) {
+    console.error('[send-visit-report] tenant has no company name; refusing to send', {
+      companyId, visitId: visit.id,
+    })
+    return json(
+      { error: 'Your company profile is missing a name; set it in Company Settings. Nothing was emailed.' },
+      500
+    )
+  }
   const visitDateStr = fmtDate(visit.completed_at || visit.scheduled_date)
 
   // ---- Tense-aware wording (today vs. a past service day) ----
@@ -550,6 +588,9 @@ Deno.serve(async (req) => {
           idempotencyKey: `visit-report-${visit.id}-${Date.now()}`,
           subject, // override
           templateData: {
+            // The template used to hardcode this; it is a prop now, so it has
+            // to be supplied here or the report goes out with no company on it.
+            company_name: companyName,
             customer_name: customerName,
             visit_date: visitDateStr,
             technician_name: techName,
