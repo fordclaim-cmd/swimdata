@@ -501,3 +501,17 @@ begin
 end $$;
 
 rollback;  -- leave no test data behind
+
+-- ---------------------------------------------------------------------------
+-- 46  THE SECURITY DEFINER SURFACE IS THE ONE THE REVIEWERS SIGNED OFF.
+--   Everything above proves the fence holds for a caller going through RLS. A
+--   SECURITY DEFINER function does not go through RLS -- it runs as its owner,
+--   so none of the tenant_all policies apply inside it and the body is the only
+--   fence there is. That shape has produced seven findings here; four of them
+--   on 2026-08-31 alone.
+--
+--   Run outside the transaction above because it is read-only and shares no
+--   state with it. Resolves relative to the CURRENT DIRECTORY, so run this file
+--   from the repository root.
+-- ---------------------------------------------------------------------------
+\i supabase/tests/definer_surface.sql

@@ -566,26 +566,49 @@ export default function CollectDeposit() {
 
   const handleSendReceipt = async (subject: string, body: string) => {
     if (!quote.customers?.email) throw new Error("No customer email");
-    // rpc returns {data, error} rather than throwing — check it, or a failed
-    // queue insert still reports "Receipt email sent".
-    const { error: rpcError } = await supabase.rpc("enqueue_email", {
-      queue_name: "email_queue",
-      payload: {
-        to: quote.customers.email,
+    if (!savedInvoice?.id) throw new Error("No invoice to receipt");
+
+    // This used to call the enqueue_email RPC straight from the browser,
+    // handing `to` and a body through to Resend — an authenticated user could
+    // send anything to anyone from the platform's verified domain. That grant
+    // is revoked. send-payment-receipt resolves the recipient from the
+    // invoice's own customer row and renders a fixed template, so the address
+    // is no longer ours to choose here.
+    //
+    // It also never worked: queue_name "email_queue" is not one the function
+    // accepts, so every send raised 'unknown queue' and this screen reported
+    // success anyway.
+    const { data, error } = await supabase.functions.invoke("send-payment-receipt", {
+      body: {
+        invoice_id: savedInvoice.id,
+        amount_cents: chargeAmountCents,
+        payment_method: paymentMethodLabel(paymentMethod),
         subject,
-        template: "payment_receipt",
-        data: {
-          customer_name: customerName,
-          amount: formatCents(chargeAmountCents),
-          payment_method: paymentMethodLabel(paymentMethod),
-          invoice_number: savedInvoice?.invoice_number,
-          date: new Date().toLocaleDateString(),
-          body,
-        },
+        message: body,
       },
     });
-    if (rpcError) throw new Error(rpcError.message);
-    toast({ title: "Receipt email sent", description: `Receipt emailed to ${quote.customers.email}` });
+    // Same reason as the charge call above: invoke() flattens every non-2xx
+    // into "Edge Function returned a non-2xx status code". The function answers
+    // with a specific message ("That customer has no email address on file",
+    // "That invoice is voided"), so read the body back out.
+    if (error) {
+      const res = (error as { context?: Response }).context;
+      if (res && typeof res.json === "function") {
+        const detail = await res.json().catch(() => null);
+        if (detail?.error) throw new Error(String(detail.error));
+      }
+      throw error;
+    }
+    if (data?.error) throw new Error(String(data.error));
+    if (data?.suppressed) {
+      toast({
+        title: "Receipt not sent",
+        description: `${quote.customers.email} has unsubscribed from these emails.`,
+        variant: "destructive",
+      });
+    } else {
+      toast({ title: "Receipt email sent", description: `Receipt emailed to ${quote.customers.email}` });
+    }
     navigate(`/quotes/${id}`);
   };
 

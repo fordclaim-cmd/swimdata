@@ -15,8 +15,8 @@
 // hand-added visits it either double-booked the pool or -- once
 // visits_one_live_per_property_date existed -- aborted the entire night's run
 // for every other tenant on one tenant's 23505.
-import { createClient } from "npm:@supabase/supabase-js@2";
-import { corsHeaders } from "npm:@supabase/supabase-js@2/cors";
+import { createClient } from "npm:@supabase/supabase-js@2.112.4";
+import { corsHeaders } from "npm:@supabase/supabase-js@2.112.4/cors";
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });

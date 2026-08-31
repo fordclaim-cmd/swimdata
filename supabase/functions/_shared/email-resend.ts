@@ -21,6 +21,8 @@
  *   APP_URL          base for the one-click unsubscribe link
  */
 
+import { appUrl } from "./app-url.ts";
+
 export interface SendEmailInput {
   to: string;
   from: string;
@@ -61,9 +63,8 @@ function safeTag(value: string): string {
   return value.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 256);
 }
 
-function appUrl(): string {
-  return (Deno.env.get("APP_URL") ?? "https://www.onepolerapp.com").replace(/\/+$/, "");
-}
+// Moved to ./app-url.ts unchanged. Nine other call sites had the same base URL
+// written into them as a legacy literal instead; they now read this one.
 
 /** Seconds to wait after a 429, read from whichever header Resend supplied. */
 function retryAfterFrom(headers: Headers): number | null {

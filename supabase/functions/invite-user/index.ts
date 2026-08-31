@@ -1,4 +1,5 @@
 import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { appUrl } from "../_shared/app-url.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -45,7 +46,13 @@ Deno.serve(async (req) => {
       );
     }
 
-    const redirectTo = "https://swimdata-crm.vercel.app/accept-invite";
+    // This was the project's pre-rename Vercel host, written in as a literal.
+    // It is not a cosmetic link: Supabase appends the invite's `token_hash` to
+    // whatever is passed here, so every invite on every tenant mailed a live
+    // auth credential to an origin this product no longer canonically serves.
+    // Anyone who ended up controlling that hostname would have been handed
+    // working account-acceptance tokens by our own mail.
+    const redirectTo = `${appUrl()}/accept-invite`;
 
     // Try to invite user via Supabase Auth admin API
     const { data: inviteData, error: inviteError } = await adminClient.auth.admin.inviteUserByEmail(email, {

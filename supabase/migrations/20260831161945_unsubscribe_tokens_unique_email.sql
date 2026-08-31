@@ -1,0 +1,22 @@
+-- email_unsubscribe_tokens had no unique constraint on `email`.
+--
+-- send-transactional-email mints the token with
+--   .upsert({token, email}, { onConflict: 'email', ignoreDuplicates: true })
+-- which PostgREST turns into ON CONFLICT (email). With no matching unique index
+-- Postgres answers 42P10 -- "no unique or exclusion constraint matching the ON
+-- CONFLICT specification" -- so the insert failed on EVERY call, the function
+-- returned 500 'Failed to prepare email', and no transactional email has ever
+-- been sent by this platform. The table is empty: 0 rows, which is the proof.
+--
+-- Found 2026-08-31 while proving the replacement path for blocker 3. It sat
+-- directly behind the NOT NULL company_id fixed in 20260831161813 -- two
+-- independent faults on the same statement, which is why fixing one did not
+-- move the error message.
+--
+-- NOTE: the index this migration creates is on the EXPRESSION lower(email) and
+-- is WRONG -- see 20260831162010, applied immediately after, which replaces it
+-- with UNIQUE (email). It is kept here rather than rewritten because the ledger
+-- records it as applied, and a repo file that disagrees with the ledger has
+-- bitten this project three times. Read the two together.
+create unique index if not exists email_unsubscribe_tokens_email_uk
+  on public.email_unsubscribe_tokens (lower(email::text));

@@ -1,4 +1,4 @@
-import { createClient } from 'npm:@supabase/supabase-js@2'
+import { createClient } from 'npm:@supabase/supabase-js@2.112.4'
 import { verifyStandardWebhook, WebhookVerificationError } from '../_shared/standard-webhooks.ts'
 
 /**

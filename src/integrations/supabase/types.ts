@@ -4866,6 +4866,27 @@ export type Database = {
           },
         ]
       }
+      rate_limit_counters: {
+        Row: {
+          bucket_key: string
+          expires_at: string
+          hits: number
+          window_start: string
+        }
+        Insert: {
+          bucket_key: string
+          expires_at: string
+          hits?: number
+          window_start: string
+        }
+        Update: {
+          bucket_key?: string
+          expires_at?: string
+          hits?: number
+          window_start?: string
+        }
+        Relationships: []
+      }
       reading_definitions: {
         Row: {
           active: boolean
@@ -7909,7 +7930,7 @@ export type Database = {
     }
     Functions: {
       acquire_route_edit_lock: {
-        Args: { _agent: string; _day: number; _user: string }
+        Args: { _agent: string; _day: number }
         Returns: boolean
       }
       assign_route_day_tech: {
@@ -7969,7 +7990,7 @@ export type Database = {
           last_contacted_at: string
         }[]
       }
-      get_own_agent_type: { Args: { _user_id: string }; Returns: string }
+      get_own_agent_type: { Args: { _user_id?: string }; Returns: string }
       has_company_role: { Args: { _roles: string[] }; Returns: boolean }
       has_entitlement: { Args: { _feature: string }; Returns: boolean }
       has_grant: {
@@ -8075,6 +8096,14 @@ export type Database = {
           source: string
           stripe_object_id: string
           stripe_object_kind: string
+        }[]
+      }
+      rate_limit_hit: {
+        Args: { p_bucket: string; p_max_hits: number; p_window_seconds: number }
+        Returns: {
+          hit_count: number
+          is_allowed: boolean
+          retry_after_seconds: number
         }[]
       }
       read_email_batch: {

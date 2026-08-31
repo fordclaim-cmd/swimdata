@@ -1,4 +1,5 @@
 import { isServiceRoleCaller } from "../_shared/service-role.ts";
+import { appUrl } from "../_shared/app-url.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.98.0";
 import { corsHeaders } from "https://esm.sh/@supabase/supabase-js@2.98.0/cors";
 import Stripe from "https://esm.sh/stripe@18.5.0";
@@ -372,7 +373,11 @@ Deno.serve(async (req) => {
             } catch { /* fall through */ }
           }
           if (!paymentLink) {
-            paymentLink = `https://swimdata-crm.vercel.app/invoices/${invoice.id}`;
+            // Legacy host, hard-coded. This runs when Stripe has no hosted
+            // invoice URL, and the link is substituted into automation mail
+            // sent to the customer -- an unattended path, so nobody clicking
+            // through the app would ever have noticed the wrong domain.
+            paymentLink = `${appUrl()}/invoices/${invoice.id}`;
           }
         }
 

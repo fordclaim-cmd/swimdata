@@ -99,7 +99,14 @@ export default function RequestDetail() {
       // FALSE -- so a technician assigned to this work order was handed the
       // full edit form, including relinking the property to a different
       // customer. A permission gate must never fall OPEN on a failed read.
-      const { data, error } = await (supabase as any).rpc("get_own_agent_type", { _user_id: user!.id });
+      // Called with NO argument on purpose. The RPC reads auth.uid() itself.
+      // It used to take a _user_id and answer for whoever was named -- any user
+      // in any company on the platform -- and this call site was the only thing
+      // making that safe, by happening to pass the caller's own id. The
+      // parameter still exists (defaulted, and it raises if it names anyone but
+      // the caller) purely so the bundle deployed before 2026-08-31 keeps
+      // working; nothing should pass it again.
+      const { data, error } = await (supabase as any).rpc("get_own_agent_type");
       if (error) throw error;
       return (data as string | null) ?? null;
     },

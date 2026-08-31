@@ -1,5 +1,10 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.112.4";
+import {
+  clientIp,
+  enforceRateLimits,
+  rateLimitedResponse,
+} from "../_shared/rate-limit.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -29,6 +34,29 @@ serve(async (req) => {
   }
 
   try {
+    const supabase = createClient(
+      Deno.env.get("SUPABASE_URL")!,
+      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+    );
+    const ip = clientIp(req);
+
+    // ── RATE LIMIT, PART 1: the ceiling on every caller ──
+    //
+    // This endpoint's only authentication is a shared secret compared in
+    // constant time -- good against a timing attack, and no help at all
+    // against simply trying values, which is unmetered today. A landing page
+    // posts ONE request per form submission, from a server or a browser, so
+    // even a campaign converting round the clock is nowhere near a request a
+    // second from one source address. 60/minute leaves an ad platform's retry
+    // storm untouched and turns "unlimited guesses" into 60.
+    const ceiling = await enforceRateLimits(supabase, [
+      { scope: "lead-intake:ip", identity: ip, limit: 60, windowSeconds: 60 },
+    ]);
+    if (!ceiling.allowed) {
+      console.warn("[lead-intake] rate limited", { rule: ceiling.rejectedBy });
+      return rateLimitedResponse(ceiling, corsHeaders);
+    }
+
     // --- Shared-secret authentication (supports multiple keys per landing page) ---
     // Accepts LEAD_INTAKE_SECRET (default) and any LEAD_INTAKE_SECRET_<TAG> env vars.
     // The matching key's <TAG> suffix is captured as `matchedSourceTag` to identify origin.
@@ -54,15 +82,33 @@ serve(async (req) => {
     }
 
     if (!isAuthorized) {
+      // ── RATE LIMIT, PART 2: the budget only a guesser spends ──
+      //
+      // Counted on FAILURE only, so a landing page holding the right secret
+      // never touches it however busy it gets, and the 60/minute ceiling above
+      // stays the only rule a legitimate caller can meet. Ten wrong secrets in
+      // ten minutes from one address is already nothing a correctly configured
+      // form can produce -- it means someone is trying values.
+      //
+      // The response is deliberately a 429 with the same wording every other
+      // limited endpoint uses, NOT "too many failed attempts": telling the
+      // caller the failures are what is being counted confirms the secret is
+      // wrong, which is the one thing 401 and 429 must agree to keep quiet
+      // about.
+      const guessing = await enforceRateLimits(supabase, [
+        { scope: "lead-intake:failed-auth:ip", identity: ip, limit: 10, windowSeconds: 600 },
+      ]);
+      if (!guessing.allowed) {
+        console.warn("[lead-intake] repeated failed authentication; throttling", {
+          rule: guessing.rejectedBy,
+        });
+        return rateLimitedResponse(guessing, corsHeaders);
+      }
       return new Response(JSON.stringify({ error: "Unauthorized" }), {
         status: 401,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
-
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const supabaseKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-    const supabase = createClient(supabaseUrl, supabaseKey);
 
     // WHICH TENANT.
     //

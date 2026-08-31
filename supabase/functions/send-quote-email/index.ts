@@ -1,4 +1,6 @@
 import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { newPortalToken, portalTokenExpiry, portalTokenIsLive } from "../_shared/portal-token.ts";
+import { invokeFunction } from "../_shared/invoke-function.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -16,8 +18,6 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
   try {
-    const authHeader = req.headers.get("Authorization") || "";
-
     // Resolves the caller's tenant from public.profiles and enforces the same
     // admin/manager/office gate this function already required. `supabase` is
     // still a service-role client (RLS off), so every query below carries an
@@ -101,7 +101,7 @@ Deno.serve(async (req) => {
     let token: string;
     const { data: existing, error: existingErr } = await supabase
       .from("client_portal_tokens")
-      .select("token, revoked, expires_at")
+      .select("token, revoked, revoked_at, expires_at")
       .eq("customer_id", quote.customer_id)
       .eq("company_id", caller.companyId)
       .maybeSingle();
@@ -120,28 +120,35 @@ Deno.serve(async (req) => {
       });
       throw new Error("Could not read the client's portal token; quote not sent");
     }
-    const stillValid = existing && !existing.revoked &&
-      (!existing.expires_at || new Date(existing.expires_at).getTime() > Date.now());
+    // `!existing.expires_at ||` used to be part of this condition, so a row with
+    // no expiry was read as PERMANENTLY valid and handed straight back — the
+    // reuse half of the immortal-token finding. A null expiry now counts as
+    // dead and we mint a fresh, dated token instead.
+    const stillValid = portalTokenIsLive(existing);
     if (stillValid) {
       token = existing!.token;
     } else {
-      const bytes = new Uint8Array(32);
-      crypto.getRandomValues(bytes);
-      token = Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+      token = newPortalToken();
       // The write that makes `token` real. Unchecked, a failure here still let
       // the quote go out -- carrying a portal link that resolves against a row
       // that was never written -- and the caller was told it succeeded. The
       // customer clicks through to a dead page and only they ever know.
+      // Both branches state the expiry. The INSERT omitted it, which is how a
+      // link mailed to a homeowner worked forever: the column defaulted to NULL
+      // and the portal's expiry check skipped a null. The database now defaults
+      // and caps it, so this is belt to that braces — but a mint site should
+      // say how long the credential it is minting lives.
       const { error: mintErr } = existing
         ? await supabase
           .from("client_portal_tokens")
-          .update({ token, revoked: false, expires_at: new Date(Date.now() + 365 * 86400000).toISOString() })
+          .update({ token, revoked: false, revoked_at: null, expires_at: portalTokenExpiry() })
           .eq("customer_id", quote.customer_id)
           .eq("company_id", caller.companyId)
         : await supabase.from("client_portal_tokens").insert({
           customer_id: quote.customer_id,
           token,
           company_id: caller.companyId,
+          expires_at: portalTokenExpiry(),
         });
       if (mintErr) {
         console.error("[send-quote-email] portal token write failed; nothing sent", {
@@ -181,33 +188,38 @@ Deno.serve(async (req) => {
       custom_subject: subject,
     };
 
+    // THE BEARER. This used to forward the END USER's Authorization header with
+    // an anon/publishable key as `apikey`. send-transactional-email accepts only a
+    // service-role bearer or the shared secret, so a user JWT (role
+    // `authenticated`) 401s there. Handing the header job to the service-role
+    // client instead was the next failure: from supabase-js 2.112.x
+    // `functions.invoke` refuses to use a new-format (`sb_secret_`) key as the
+    // Bearer and sends NO Authorization header at all, so this hop 401'd on
+    // every quote and `functions.invoke` reported it as one opaque
+    // FunctionsHttpError with no status and no body. No quote email has ever
+    // arrived and nothing in the logs said why.
+    //
+    // invokeFunction sets `Authorization: Bearer <service role key>` itself,
+    // with a raw fetch, and returns the callee's status AND body. No library
+    // version can take that header back off again. See _shared/invoke-function.ts.
+    //
     // A hardcoded anon-JWT fallback used to sit here. It belonged to a
     // DIFFERENT company's Supabase project -- a leftover from the app this
     // one was copied from -- so if every env lookup missed, this function
     // would silently authenticate against someone else's backend. Missing
     // config is an error now: failing loudly beats failing into a foreign
     // project, and this codebase ships to customers.
-    const functionInvokeKey = [
-      Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"),
-      Deno.env.get("SUPABASE_PUBLISHABLE_KEY"),
-      Deno.env.get("SUPABASE_ANON_KEY"),
-    ].find((key) => key && key.split(".").length === 3);
-    if (!functionInvokeKey) {
-      console.error("[send-quote-email] Missing function invoke key");
-      throw new Error("Could not send quote email");
-    }
-
     const sendTo = async (email: string, keySuffix: string) => {
-      const { error } = await supabase.functions.invoke("send-transactional-email", {
-        headers: { Authorization: authHeader, apikey: functionInvokeKey },
-        body: {
-          templateName: "quote-portal-link",
-          recipientEmail: email,
-          idempotencyKey: `quote-${quote.id}-${keySuffix}-${Date.now()}`,
-          templateData,
-        },
-      });
-      return error;
+      const res = await invokeFunction("send-transactional-email", {
+        templateName: "quote-portal-link",
+        recipientEmail: email,
+        // Resolved by requireTenant off `profiles`, never from the request
+        // body — the same id the quote and customer rows were fetched under.
+        companyId: caller.companyId,
+        idempotencyKey: `quote-${quote.id}-${keySuffix}-${Date.now()}`,
+        templateData,
+      }, { label: `send-quote-email quote=${quote.id} ${keySuffix}` });
+      return res.ok ? null : res.error;
     };
 
     const sendErr = await sendTo(recipient, "client");

@@ -90,3 +90,11 @@ project_id = "nehptsmfefgekpbjflqg"
   # signature check could run. The signature verification IS the authentication.
   [functions.stripe-webhook]
     verify_jwt = false
+
+  # --- Customer receipt mail (audit 2026-08-31, blocker 3) ---
+  # Replaces the browser's direct enqueue_email RPC call. verify_jwt at the
+  # gateway is the OUTER check only — it accepts the project's own anon key,
+  # which ships in the bundle. The real check is requireTenant() inside, which
+  # resolves company_id from `profiles` and refuses a token with no user.
+  [functions.send-payment-receipt]
+    verify_jwt = true

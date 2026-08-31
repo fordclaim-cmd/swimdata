@@ -1,5 +1,7 @@
-import { createClient } from 'npm:@supabase/supabase-js@2'
+import { createClient } from 'npm:@supabase/supabase-js@2.112.4'
 import { requireTenant, TenantAuthError, type TenantCaller } from '../_shared/tenant.ts'
+import { appUrl } from '../_shared/app-url.ts'
+import { invokeFunction } from '../_shared/invoke-function.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -338,10 +340,14 @@ Deno.serve(async (req) => {
     }
   }
 
+  // The fallback was the pre-rename Vercel host, hard-coded. It is reached
+  // whenever the caller sends no Origin -- a cron run, a server-to-server
+  // call -- and the link it builds is the one MAILED TO THE HOMEOWNER, so
+  // the automated sends were exactly the ones pointing at the legacy host.
   const origin = req.headers.get('origin') || ''
   const viewAllUrl = origin
     ? `${origin}/r/visit/${token}`
-    : `https://swimdata-crm.vercel.app/r/visit/${token}`
+    : `${appUrl()}/r/visit/${token}`
 
   // Substitution helpers
   const customerName =
@@ -585,45 +591,63 @@ Deno.serve(async (req) => {
     return json({ error: 'Could not record the report send; nothing was emailed' }, 500)
   }
 
-  // Invoke send-transactional-email
+  // Invoke send-transactional-email.
+  //
+  // NOT through `admin.functions.invoke`. `admin` is a service-role client built
+  // from an `sb_secret_` key, and from supabase-js 2.112.x the functions client
+  // refuses to use a new-format key as the Bearer — it sent `apikey` and NO
+  // Authorization header, so send-transactional-email 401'd before its first
+  // email_send_log insert and invoke collapsed that into one opaque
+  // FunctionsHttpError. Not one visit report has ever been delivered.
+  // invokeFunction sets the Authorization header itself with a raw fetch and
+  // hands back the callee's real status and body.
   try {
-    const { error: sendErr } = await admin.functions.invoke(
+    const sendRes = await invokeFunction(
       'send-transactional-email',
       {
-        body: {
-          templateName: 'visit-report',
-          recipientEmail,
-          idempotencyKey: `visit-report-${visit.id}-${Date.now()}`,
-          subject, // override
-          templateData: {
-            // The template used to hardcode this; it is a prop now, so it has
-            // to be supplied here or the report goes out with no company on it.
-            company_name: companyName,
-            customer_name: customerName,
-            visit_date: visitDateStr,
-            technician_name: techName,
-            location_name: location.name,
-            location_address: location.address,
-            intro_text: intro,
-            sign_off: signOff,
-            notes,
-            photos_heading: isToday
-              ? "Photos from Today's Visit"
-              : `Photos from ${visitDayName ? `${visitDayName}, ` : ''}${visitDateStr}`,
-            photo_urls: signedUrls,
-          },
+        templateName: 'visit-report',
+        recipientEmail,
+        // The tenant that owns this visit. Identical to the id every query
+        // above is filtered by: the caller's own company when a user JWT was
+        // presented, otherwise the visit row's company_id (see where
+        // `companyId` is derived). send-transactional-email refuses a send
+        // with no tenant, because it cannot mint the unsubscribe token
+        // without one.
+        companyId,
+        idempotencyKey: `visit-report-${visit.id}-${Date.now()}`,
+        subject, // override
+        templateData: {
+          // The template used to hardcode this; it is a prop now, so it has
+          // to be supplied here or the report goes out with no company on it.
+          company_name: companyName,
+          customer_name: customerName,
+          visit_date: visitDateStr,
+          technician_name: techName,
+          location_name: location.name,
+          location_address: location.address,
+          intro_text: intro,
+          sign_off: signOff,
+          notes,
+          photos_heading: isToday
+            ? "Photos from Today's Visit"
+            : `Photos from ${visitDayName ? `${visitDayName}, ` : ''}${visitDateStr}`,
+          photo_urls: signedUrls,
         },
-      }
+      },
+      { label: `send-visit-report visit=${visit.id}` }
     )
-    if (sendErr) {
+    if (!sendRes.ok) {
+      // The upstream status and body are now on the row and in the response,
+      // not swallowed into "FunctionsHttpError".
+      const failure = sendRes.error ?? 'send failed'
       if (sendRow?.id) {
         await admin
           .from('customer_report_sends')
-          .update({ status: 'failed', error_message: sendErr.message })
+          .update({ status: 'failed', error_message: failure })
           .eq('id', sendRow.id)
           .eq('company_id', companyId)
       }
-      return json({ error: sendErr.message }, 500)
+      return json({ error: failure, upstream_status: sendRes.status }, 500)
     }
 
     if (sendRow?.id) {

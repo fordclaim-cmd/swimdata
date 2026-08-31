@@ -56,10 +56,19 @@ interface ReceiptProps {
   amount_formatted?: string
   reference?: string
   payment_type?: string
+  /**
+   * Optional note composed by the sender on the Collect Payment / Collect
+   * Deposit screen. PLAIN TEXT ONLY, on purpose: it is rendered through
+   * React Email like any other prop, so markup in it is escaped rather than
+   * interpreted. This is the whole reason those screens no longer build their
+   * own HTML and enqueue it themselves.
+   */
+  message?: string
 }
 
 const CustomerReceipt = ({
   company_name, company_email, customer_first_name, amount_formatted, reference, payment_type,
+  message,
 }: ReceiptProps) => (
   <Html lang="en" dir="ltr">
     <Head />
@@ -71,11 +80,17 @@ const CustomerReceipt = ({
           <Text style={amountLabel}>AMOUNT PAID</Text>
           <Text style={amountValue}>{amount_formatted || ''}</Text>
         </Section>
-        <Text style={text}>Hi {customer_first_name || 'there'},</Text>
-        <Text style={text}>
-          We've received your {payment_type || 'payment'}
-          {reference ? ` for ${reference}` : ''}. This email confirms your payment.
-        </Text>
+        {message ? (
+          <Text style={{ ...text, whiteSpace: 'pre-line' }}>{message}</Text>
+        ) : (
+          <>
+            <Text style={text}>Hi {customer_first_name || 'there'},</Text>
+            <Text style={text}>
+              We've received your {payment_type || 'payment'}
+              {reference ? ` for ${reference}` : ''}. This email confirms your payment.
+            </Text>
+          </>
+        )}
         {company_email && (
           <Text style={text}>Questions? Reach us at {company_email}.</Text>
         )}
@@ -88,8 +103,13 @@ const CustomerReceipt = ({
 
 export const receiptTemplate = {
   component: CustomerReceipt,
+  // subject_override lets send-payment-receipt carry the subject the sender
+  // typed on the Collect screen. Already flattened and length-capped there;
+  // capped again here so the template is safe for any caller of it.
   subject: (d: Record<string, any>) =>
-    `Payment receipt${d?.reference ? ` — ${d.reference}` : ''}`,
+    typeof d?.subject_override === 'string' && d.subject_override.trim()
+      ? d.subject_override.trim().slice(0, 200)
+      : `Payment receipt${d?.reference ? ` — ${d.reference}` : ''}`,
   displayName: 'Customer payment receipt',
   previewData: {
     company_name: "Florida's Best Pools",

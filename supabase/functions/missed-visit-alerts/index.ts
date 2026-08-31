@@ -1,4 +1,5 @@
-import { createClient } from 'npm:@supabase/supabase-js@2'
+import { createClient } from 'npm:@supabase/supabase-js@2.112.4'
+import { invokeFunction } from '../_shared/invoke-function.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -231,22 +232,41 @@ Deno.serve(async (req) => {
   const results: Record<string, string> = {}
   for (const recipient of to) {
     try {
-      const { data, error: sendErr } = await admin.functions.invoke(
+      // The `headers: { Authorization: ... }` that used to sit on this
+      // `admin.functions.invoke` call did NOT save it. From supabase-js 2.112.x
+      // the functions client is built with `omitApiKeyAsBearer: true` and, for a
+      // new-format (`sb_secret_`) key, will not put the key on the wire as the
+      // Bearer — so this hop reached send-transactional-email with no usable
+      // Authorization and 401'd before the first email_send_log insert. invoke
+      // then reported it as one opaque FunctionsHttpError with no status and no
+      // body, so `results[recipient]` said "failed: FunctionsHttpError" and the
+      // job looked like a transport problem. invokeFunction owns the header and
+      // returns the callee's real status and body.
+      const sendRes = await invokeFunction(
         'send-transactional-email',
         {
-          body: {
-            templateName: 'missed-visits-internal',
-            recipientEmail: recipient,
-            // one alert per recipient per day, even if the job re-runs
-            idempotencyKey: `missed-visits:${date}:${recipient}`,
-            templateData,
-          },
-          headers: { Authorization: `Bearer ${serviceKey}` },
-        }
+          templateName: 'missed-visits-internal',
+          recipientEmail: recipient,
+          // The tenant this alert is about. Same id every query above is
+          // filtered by, so the alert and the unsubscribe token it mints are
+          // filed under the company whose visits were actually missed. This
+          // is a cron job with no caller JWT, so the tenant comes from
+          // MISSED_VISIT_ALERT_COMPANY_ID, which is checked non-empty at the
+          // top of this function.
+          companyId: alertCompanyId,
+          // one alert per recipient per day, even if the job re-runs
+          idempotencyKey: `missed-visits:${date}:${recipient}`,
+          templateData,
+        },
+        { label: `missed-visit-alerts ${date} -> ${recipient}` }
       )
-      const err = sendErr?.message || (data as any)?.error
-      results[recipient] = err ? `failed: ${err}` : 'sent'
-      if (err) console.error(`missed-visit alert to ${recipient} failed:`, err)
+      results[recipient] = sendRes.ok ? 'sent' : `failed: ${sendRes.error}`
+      if (!sendRes.ok) {
+        console.error(`missed-visit alert to ${recipient} failed:`, {
+          status: sendRes.status,
+          error: sendRes.error,
+        })
+      }
     } catch (e) {
       results[recipient] = `failed: ${(e as Error).message}`
       console.error(`missed-visit alert to ${recipient} threw:`, e)
