@@ -100,7 +100,22 @@ declare namespace Deno {
 // exactly as it is in src/. The versions in the specifiers are pinned by the
 // call sites; they do NOT have to match the node_modules version for the shape
 // to be right, and pretending otherwise would just make this file churn.
-declare module "https://esm.sh/@supabase/supabase-js@2" {
+//
+// THE BARE `@2` SPECIFIERS ARE GONE, AND THEIR ABSENCE IS A GUARD. 23 imports
+// across supabase/functions/ said `@supabase/supabase-js@2` with no version. An
+// unpinned specifier is not pinned by anything else either: deno.lock carries a
+// redirect for it, but production resolved 2.112.4 while that redirect names
+// 2.107.0, so the lockfile demonstrably does not reach the deployed functions.
+// 2.112.x builds the functions client with `omitApiKeyAsBearer: true` and will
+// not use a new-format (`sb_secret_`) key as the Bearer — which silently
+// removed the Authorization header from every function-to-function hop and
+// disabled all outbound transactional email for months. See
+// supabase/functions/_shared/invoke-function.ts.
+//
+// Every one of those is now `@2.112.4`. Re-introducing a bare `@2` import fails
+// here with TS2307 naming the file, because there is deliberately no
+// declaration for it any more. Do not add one back; add the pinned version.
+declare module "https://esm.sh/@supabase/supabase-js@2.112.4" {
   export * from "@supabase/supabase-js";
 }
 declare module "https://esm.sh/@supabase/supabase-js@2.98.0" {
@@ -109,7 +124,7 @@ declare module "https://esm.sh/@supabase/supabase-js@2.98.0" {
 declare module "https://esm.sh/@supabase/supabase-js@2.45.0" {
   export * from "@supabase/supabase-js";
 }
-declare module "npm:@supabase/supabase-js@2" {
+declare module "npm:@supabase/supabase-js@2.112.4" {
   export * from "@supabase/supabase-js";
 }
 declare module "npm:@supabase/supabase-js@2.57.2" {
@@ -121,7 +136,7 @@ declare module "npm:@supabase/supabase-js@2.57.2" {
 declare module "https://esm.sh/@supabase/supabase-js@2.98.0/cors" {
   export * from "@supabase/supabase-js/cors";
 }
-declare module "npm:@supabase/supabase-js@2/cors" {
+declare module "npm:@supabase/supabase-js@2.112.4/cors" {
   export * from "@supabase/supabase-js/cors";
 }
 

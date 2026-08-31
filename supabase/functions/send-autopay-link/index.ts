@@ -1,4 +1,6 @@
 import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { appUrl } from "../_shared/app-url.ts";
+import { invokeFunction } from "../_shared/invoke-function.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -59,7 +61,10 @@ Deno.serve(async (req) => {
       body.ach_total === undefined || body.ach_total === null ? null : Number(body.ach_total);
     const channel: string = body.channel || "email";
     const items: { name: string; unit_amount: number }[] = Array.isArray(body.items) ? body.items : [];
-    const origin: string = body.origin || "https://swimdata-crm.vercel.app";
+    // Legacy host, hard-coded. This origin ends up in the autopay message the
+    // customer receives, so a caller that omits it was sending people to the
+    // pre-rename domain to hand over bank details.
+    const origin: string = body.origin || appUrl();
 
     if (!customerId) return json({ error: "customer_id required" }, 400);
     if (!checkoutUrl) return json({ error: "checkout_url required" }, 400);
@@ -123,36 +128,53 @@ Deno.serve(async (req) => {
     // ---- Email ----
     if (channel === "email" || channel === "both") {
       if (!customer.email) return json({ error: "Client has no email on file" }, 400);
-      const { data: emailRes, error: emailErr } = await supabase.functions.invoke(
+      // Routed through invokeFunction, not `supabase.functions.invoke`. That
+      // client is built with an `sb_secret_` service-role key, and from
+      // supabase-js 2.112.x its functions client refuses to use a new-format key
+      // as the Bearer — so it sent NO Authorization header, send-transactional-email
+      // 401'd before its first email_send_log insert, and invoke reported it as
+      // one opaque FunctionsHttpError. No autopay link has ever been mailed.
+      // invokeFunction sets the header itself and returns the real status/body.
+      const emailRes = await invokeFunction(
         "send-transactional-email",
         {
-          body: {
-            templateName: "autopay-link",
-            recipientEmail: customer.email,
-            templateData: {
-              customer_first_name: firstName,
-              checkout_url: checkoutUrl,
-              card_checkout_url: cardUrl,
-              ach_checkout_url: achUrl,
-              ach_discount_pct: achDiscountPct,
-              ach_total_formatted: money(achTotal),
-              total_formatted: money(total),
-              items: items.map((i) => ({
-                name: i.name,
-                amount_formatted: money(Number(i.unit_amount)),
-              })),
-              company_name: companyName,
-              company_email: companyEmail,
-            },
+          templateName: "autopay-link",
+          recipientEmail: customer.email,
+          // Resolved by requireTenant off `profiles`, never from the request
+          // body — the same id the customer row above was fetched under.
+          // send-transactional-email refuses a send with no tenant, because
+          // it cannot mint the unsubscribe token without one.
+          companyId: caller.companyId,
+          templateData: {
+            customer_first_name: firstName,
+            checkout_url: checkoutUrl,
+            card_checkout_url: cardUrl,
+            ach_checkout_url: achUrl,
+            ach_discount_pct: achDiscountPct,
+            ach_total_formatted: money(achTotal),
+            total_formatted: money(total),
+            items: items.map((i) => ({
+              name: i.name,
+              amount_formatted: money(Number(i.unit_amount)),
+            })),
+            company_name: companyName,
+            company_email: companyEmail,
           },
         },
+        { label: `send-autopay-link customer=${customer.id}` },
       );
 
-      if (emailErr) {
-        console.error("[send-autopay-link] email failed", emailErr);
-        return json({ error: "Email could not be sent", details: String(emailErr.message || emailErr) }, 502);
+      if (!emailRes.ok) {
+        console.error("[send-autopay-link] email failed", {
+          status: emailRes.status,
+          error: emailRes.error,
+        });
+        return json(
+          { error: "Email could not be sent", details: emailRes.error, upstream_status: emailRes.status },
+          502,
+        );
       }
-      results.email = emailRes ?? true;
+      results.email = emailRes.data ?? true;
     }
 
     // ---- SMS ----

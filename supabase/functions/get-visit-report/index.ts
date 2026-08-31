@@ -1,4 +1,9 @@
-import { createClient } from 'npm:@supabase/supabase-js@2'
+import { createClient } from 'npm:@supabase/supabase-js@2.112.4'
+import {
+  clientIp,
+  enforceRateLimits,
+  rateLimitedResponse,
+} from '../_shared/rate-limit.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -39,6 +44,53 @@ Deno.serve(async (req) => {
   const supabaseUrl = Deno.env.get('SUPABASE_URL')!
   const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
   const admin = createClient(supabaseUrl, serviceKey)
+
+  // ── RATE LIMIT ──
+  //
+  // BEFORE the token lookup, on purpose. This endpoint's whole job is to say
+  // whether a token is good, and it says so with a 404 -- the audit walked 25
+  // consecutive guesses and got 25 clean answers and zero 429s. Limiting after
+  // the lookup would leave that oracle intact and merely slow it; limiting
+  // first means a guesser learns nothing beyond "throttled", which is what a
+  // valid token gets too at the same rate.
+  //
+  // The numbers come from what opening a report actually costs:
+  //   * token, 30/minute. One homeowner tapping the link in their email makes
+  //     ONE call; the photos it references are fetched from storage, not from
+  //     here. Thirty covers a shared family link, a couple of reloads on a
+  //     flaky connection, and a preview fetch, with an order of magnitude to
+  //     spare -- while capping what a leaked link can be used to scrape.
+  //   * IP, 60/minute. This is the enumeration ceiling, and it is the rule
+  //     that matters here: every guess is a DIFFERENT token, so the token rule
+  //     alone would never fire against a scanner. Two report opens a minute
+  //     sustained is already an unusual household; an office NAT running four
+  //     at once still fits. Layered, per the audit's note that user/account
+  //     plus IP beats trusting either one.
+  // A BURST window and a SUSTAINED window, because a burst window alone is not
+  // a rate limit. Verified against the deployed function: 37 requests paced one
+  // per ~1.75s produced ZERO 429s, because 60/minute is exactly 1/second and a
+  // patient caller never crosses it. That is 86,400 service-role reads a day
+  // from one address, indefinitely, entirely within the rules.
+  //
+  // Enumerating a report is not the risk being priced here -- visit_report_tokens
+  // are 24 CSPRNG bytes, so guessing one is infeasible no matter how long anyone
+  // is given. The sustained rule exists for COST: this endpoint runs on the
+  // service role and does up to seven reads plus storage signing per call.
+  //
+  // 600/hour per IP is ten opens a minute averaged over an hour. A household
+  // re-reading its report, an office NAT with several customers opening links
+  // after a morning route, and a link shared round a family all fit inside it
+  // comfortably; a paced scraper hits it in ten minutes.
+  const limit = await enforceRateLimits(admin, [
+    { scope: 'get-visit-report:ip', identity: clientIp(req), limit: 60, windowSeconds: 60 },
+    { scope: 'get-visit-report:ip:hour', identity: clientIp(req), limit: 600, windowSeconds: 3600 },
+    { scope: 'get-visit-report:token', identity: token, limit: 30, windowSeconds: 60 },
+    { scope: 'get-visit-report:token:hour', identity: token, limit: 120, windowSeconds: 3600 },
+  ])
+  if (!limit.allowed) {
+    console.warn('[get-visit-report] rate limited', { rule: limit.rejectedBy })
+    return rateLimitedResponse(limit, corsHeaders)
+  }
 
   const { data: tok, error: tokErr } = await admin
     .from('visit_report_tokens')

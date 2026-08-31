@@ -1,5 +1,5 @@
 import { sendViaResend } from '../_shared/email-resend.ts'
-import { createClient } from 'npm:@supabase/supabase-js@2'
+import { createClient } from 'npm:@supabase/supabase-js@2.112.4'
 
 const MAX_RETRIES = 5
 const DEFAULT_BATCH_SIZE = 10

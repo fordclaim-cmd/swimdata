@@ -1,7 +1,7 @@
 /**
  * Tenant-scoped object storage paths.
  *
- * Every object in the seven app buckets lives under its owning company:
+ * Every object in the nine app buckets lives under its owning company:
  *
  *     <bucket>/<company_id>/<...rest>
  *
@@ -24,6 +24,11 @@ export const TENANT_BUCKETS = [
   "task-attachments",
   "training-pdfs",
   "company-branding",
+  // Folded into the fence by 20260831160014 when their un-scoped legacy
+  // policies were dropped. Both buckets are empty and nothing writes them
+  // today; if inspections are ever built, they inherit the same layout.
+  "inspection-photos",
+  "inspection-pdfs",
 ] as const;
 
 export type TenantBucket = (typeof TENANT_BUCKETS)[number];

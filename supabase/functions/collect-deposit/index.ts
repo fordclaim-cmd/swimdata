@@ -2,6 +2,7 @@ import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { requireTenant, TenantAuthError, type TenantCaller } from "../_shared/tenant.ts";
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
+import { appUrl } from "../_shared/app-url.ts";
 import { type DepositInvoiceRow, reconcileDepositPaid } from "../_shared/deposit-reconciliation.ts";
 
 // "Does this invoice description record a deposit against THIS quote?" — the
@@ -649,7 +650,11 @@ serve(async (req) => {
       }
     }
 
-    const origin = req.headers.get("origin") || "https://swimdata-crm.vercel.app";
+    // Legacy host, hard-coded. This is the base for the Stripe Checkout
+    // success_url and cancel_url below: a request without an Origin header
+    // returned the customer to the pre-rename domain immediately after their
+    // deposit was taken.
+    const origin = req.headers.get("origin") || appUrl();
 
     // Determine payment method types based on request
     const paymentMethodTypes = payment_method_type === "us_bank_account"

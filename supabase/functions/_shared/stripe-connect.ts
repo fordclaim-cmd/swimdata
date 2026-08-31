@@ -1,5 +1,5 @@
 import Stripe from "https://esm.sh/stripe@18.5.0?target=deno";
-import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
+import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.112.4";
 
 /**
  * A Stripe client bound to ONE tenant's connected account.

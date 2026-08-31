@@ -552,6 +552,103 @@ test.describe("client portal tokens", () => {
     }
   });
 
+  test("a technician cannot read the token table, and the office still can", async ({
+    signedIn,
+    signedInAsTech,
+  }) => {
+    test.setTimeout(120_000);
+    await signedIn.goto("/home");
+
+    // A portal token is a password for a customer's quotes, invoices and pay
+    // button. Before role_fence_select, SELECT on client_portal_tokens was open
+    // to every role in the tenant: a technician -- or somebody still holding a
+    // session on their last day -- could GET the whole table and walk out with
+    // a live link to every customer's billing surface. The rows are also worth
+    // more than they look because the legacy anon key is public by design.
+    const minted = await mintPortalToken(signedIn);
+    try {
+      // POSITIVE HALF FIRST, because "the tech sees nothing" is also true of a
+      // fence that refuses everyone, and of an empty table. The owner reading
+      // the row it just wrote is what makes the tech's empty answer mean
+      // something. Settings -> Client Hub Preview is this read in the product.
+      const asOwner = (await restSelect(
+        signedIn,
+        `client_portal_tokens?select=id&id=eq.${minted.id}`,
+      )) as Array<{ id: string }>;
+      expect(
+        asOwner.map((r) => r.id),
+        "the owner lost the read that Settings -> Client Hub Preview depends on",
+      ).toContain(minted.id);
+
+      await signedInAsTech.goto("/home");
+      const asTech = (await restSelect(
+        signedInAsTech,
+        "client_portal_tokens?select=id,token",
+      )) as Array<{ id: string }>;
+
+      // A RESTRICTIVE policy filters rows rather than erroring, so the shape of
+      // the pass is an empty array from a 200 -- not a 403.
+      expect(
+        asTech.length,
+        `a technician read ${asTech.length} portal token(s); role_fence_select has regressed`,
+      ).toBe(0);
+    } finally {
+      await dropPortalToken(signedIn, minted.id);
+    }
+  });
+
+  test("a minted token cannot be immortal", async ({ signedIn }) => {
+    await signedIn.goto("/home");
+
+    // Every INSERT mint path omitted expires_at, the column defaulted to NULL,
+    // and client-portal's `if (data.expires_at && ...)` then skipped the expiry
+    // check for exactly those rows. A link mailed to a homeowner worked
+    // forever. The column is now NOT NULL with a 90-day default and
+    // client_portal_token_guard() caps anything longer, so the two ways to ask
+    // for an immortal token -- say nothing, or ask for a decade -- both land on
+    // a date inside three months.
+    const customers = (await restSelect(signedIn, "customers?select=id&limit=50")) as Array<{
+      id: string;
+    }>;
+    const taken = new Set(
+      ((await restSelect(signedIn, "client_portal_tokens?select=customer_id")) as Array<{
+        customer_id: string;
+      }>).map((r) => r.customer_id),
+    );
+    const free = customers.find((c) => !taken.has(c.id));
+    if (!free) test.skip(true, "every customer already holds a portal token");
+
+    const silent = await restWrite(signedIn, "POST", "client_portal_tokens", {
+      customer_id: free!.id,
+      token: `e2e${randomUUID().replace(/-/g, "")}${randomUUID().replace(/-/g, "")}`,
+    });
+    expect(silent.status, `minting without an expiry failed: ${silent.body.slice(0, 300)}`).toBeLessThan(400);
+    const row = (JSON.parse(silent.body) as Array<{ id: string; expires_at: string | null }>)[0];
+
+    try {
+      expect(row.expires_at, "a token was minted with no expiry at all").not.toBeNull();
+      const days = (new Date(row.expires_at!).getTime() - Date.now()) / 86_400_000;
+      expect(days, `a silent mint got a ${Math.round(days)}-day link`).toBeGreaterThan(1);
+      expect(days, `a silent mint got a ${Math.round(days)}-day link`).toBeLessThanOrEqual(91);
+
+      // And the confident caller does not get to override it either.
+      await patchToken(signedIn, row.id, {
+        expires_at: new Date(Date.now() + 3650 * 86_400_000).toISOString(),
+      });
+      const after = (await restSelect(
+        signedIn,
+        `client_portal_tokens?select=expires_at&id=eq.${row.id}`,
+      )) as Array<{ expires_at: string }>;
+      const cappedDays = (new Date(after[0].expires_at).getTime() - Date.now()) / 86_400_000;
+      expect(
+        cappedDays,
+        `a ten-year expiry was accepted as ${Math.round(cappedDays)} days`,
+      ).toBeLessThanOrEqual(91);
+    } finally {
+      await dropPortalToken(signedIn, row.id);
+    }
+  });
+
   test("the portal page says so when the link is dead", async ({ signedIn }) => {
     // A homeowner with a stale link must get an explanation, not a spinner that
     // never resolves or a blank shell that looks like an outage.

@@ -2,6 +2,9 @@ import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
 import { assertRowInTenant, requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { newPortalToken, portalTokenExpiry, portalTokenIsLive } from "../_shared/portal-token.ts";
+import { appUrl } from "../_shared/app-url.ts";
+import { invokeFunction } from "../_shared/invoke-function.ts";
 import {
   getConnectStatus,
   bindStripeToAccount,
@@ -634,7 +637,7 @@ serve(async (req) => {
       let token: string;
       const { data: existing, error: existingErr } = await supabase
         .from("client_portal_tokens")
-        .select("token, revoked, expires_at")
+        .select("token, revoked, revoked_at, expires_at")
         .eq("customer_id", inv.customer_id)
         .eq("company_id", companyId)
         .maybeSingle();
@@ -645,26 +648,40 @@ serve(async (req) => {
         console.error("[manage-invoices] portal token lookup failed", { companyId, customerId: inv.customer_id, error: existingErr });
         throw new Error("Could not read the client's portal token");
       }
-      const stillValid = existing && !existing.revoked &&
-        (!existing.expires_at || new Date(existing.expires_at).getTime() > Date.now());
+      // A null expiry used to read as PERMANENTLY valid here and be reused
+      // forever. It now counts as dead, and we mint a fresh, dated token.
+      const stillValid = portalTokenIsLive(existing);
       if (stillValid) {
         token = existing!.token;
       } else {
-        const bytes = new Uint8Array(32);
-        crypto.getRandomValues(bytes);
-        token = Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
-        if (existing) {
-          await supabase
+        token = newPortalToken();
+        // Both branches state the expiry. The INSERT omitted it, so the column
+        // defaulted to NULL and the invoice link mailed to a homeowner worked
+        // forever. The database now defaults and caps it at 90 days.
+        //
+        // The error was also discarded on both writes — the only one of the
+        // three mint sites where it still was. A failed write left `token`
+        // holding a string that exists nowhere in the database, and the invoice
+        // email went out anyway carrying a link to a row that was never
+        // written. The customer clicks through to "Invalid or expired link" and
+        // is the only person who ever finds out.
+        const { error: mintErr } = existing
+          ? await supabase
             .from("client_portal_tokens")
-            .update({ token, revoked: false, expires_at: new Date(Date.now() + 365 * 86400000).toISOString() })
+            .update({ token, revoked: false, revoked_at: null, expires_at: portalTokenExpiry() })
             .eq("customer_id", inv.customer_id)
-            .eq("company_id", companyId);
-        } else {
-          await supabase.from("client_portal_tokens").insert({
+            .eq("company_id", companyId)
+          : await supabase.from("client_portal_tokens").insert({
             company_id: companyId,
             customer_id: inv.customer_id,
             token,
+            expires_at: portalTokenExpiry(),
           });
+        if (mintErr) {
+          console.error("[manage-invoices] portal token write failed; nothing sent", {
+            companyId, customerId: inv.customer_id, error: mintErr,
+          });
+          throw new Error("Could not issue the customer's portal link; the invoice was not sent");
         }
       }
 
@@ -686,11 +703,26 @@ serve(async (req) => {
         .eq("id", invoice_id)
         .eq("company_id", companyId);
 
-      // Send via internal transactional pipeline. Use the publishable/anon JWT for
-      // the Edge gateway; the email function uses its own service key for DB work.
-      // Prefer the service-role key: send-transactional-email requires either
-      // the shared email secret or a service-role JWT — anon keys are public
-      // and no longer suffice.
+      // Send via internal transactional pipeline.
+      //
+      // THE BEARER. This used to forward the END USER's `authHeader` with an
+      // anon/publishable key as `apikey`. send-transactional-email accepts only
+      // a service-role bearer or the shared secret, so a user JWT (role
+      // `authenticated`) 401s there — and `functions.invoke` reports that as one
+      // opaque FunctionsHttpError, which is why nobody could see it. An
+      // office-user's token also proves nothing to the email function; it cannot
+      // read `profiles` from a JWT it does not validate.
+      //
+      // Letting the service-role client set the header was the SECOND bug, and
+      // this function only escaped it by accident: it imports supabase-js pinned
+      // at 2.57.2, which predates `omitApiKeyAsBearer` and still falls back to
+      // the API key as the Bearer. Every caller on the unpinned `@2` specifier
+      // resolved to 2.112.4, which does not, and sent no Authorization header at
+      // all. This call site was the control that proved the diagnosis — and it
+      // was one `npm:@supabase/supabase-js@2` away from breaking too.
+      // invokeFunction sets the header explicitly on a raw fetch, so the pin is
+      // no longer what is holding this up, and it returns the callee's real
+      // status and body rather than one opaque FunctionsHttpError.
       //
       // A hardcoded anon-JWT fallback used to sit here. It belonged to a
       // DIFFERENT company's Supabase project -- a leftover from the app this
@@ -698,47 +730,40 @@ serve(async (req) => {
       // would silently authenticate against someone else's backend. Missing
       // config is an error now: failing loudly beats failing into a foreign
       // project, and this codebase ships to customers.
-      const functionInvokeKey = [
-        Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"),
-        Deno.env.get("SUPABASE_PUBLISHABLE_KEY"),
-        Deno.env.get("SUPABASE_ANON_KEY"),
-      ].find((key) => key && key.split(".").length === 3);
-      if (!functionInvokeKey) {
-        console.error("[send_portal_email] Missing function invoke key");
-        throw new Error("Could not send email");
-      }
-
-      const { error: sendErr } = await supabase.functions.invoke(
+      const sendRes = await invokeFunction(
         "send-transactional-email",
         {
-          headers: {
-            Authorization: authHeader,
-            apikey: functionInvokeKey,
-          },
-          body: {
-            templateName: "invoice-portal-link",
-            recipientEmail: customer.email,
-            idempotencyKey: `portal-invoice-${invoice_id}-${Date.now()}`,
-            templateData: {
-              customer_first_name: firstName,
-              invoice_number: inv.invoice_number || invoice_id.slice(0, 8),
-              amount_due_formatted: amountFormatted,
-              due_date_formatted: dueDateFormatted,
-              portal_url: portalUrl,
-              pay_url: portalUrl,
-              company_name: company?.company_name || "",
-              company_email: company?.email || "",
-              message: body.custom_message || null,
-              // The send dialog composes both. Neither reached the email before:
-              // the office typed a subject and a note, saw "Invoice sent", and
-              // the customer received the stock template.
-              custom_subject: body.custom_subject || null,
-            },
+          templateName: "invoice-portal-link",
+          recipientEmail: customer.email,
+          // The tenant this invoice belongs to, resolved by requireTenant off
+          // `profiles` — never read from the request body. send-transactional-email
+          // refuses a send with no tenant, because it cannot mint the
+          // unsubscribe token without one.
+          companyId,
+          idempotencyKey: `portal-invoice-${invoice_id}-${Date.now()}`,
+          templateData: {
+            customer_first_name: firstName,
+            invoice_number: inv.invoice_number || invoice_id.slice(0, 8),
+            amount_due_formatted: amountFormatted,
+            due_date_formatted: dueDateFormatted,
+            portal_url: portalUrl,
+            pay_url: portalUrl,
+            company_name: company?.company_name || "",
+            company_email: company?.email || "",
+            message: body.custom_message || null,
+            // The send dialog composes both. Neither reached the email before:
+            // the office typed a subject and a note, saw "Invoice sent", and
+            // the customer received the stock template.
+            custom_subject: body.custom_subject || null,
           },
         },
+        { label: `manage-invoices send_portal_email invoice=${invoice_id}` },
       );
-      if (sendErr) {
-        console.error("[send_portal_email] send failed", sendErr);
+      if (!sendRes.ok) {
+        console.error("[send_portal_email] send failed", {
+          status: sendRes.status,
+          error: sendRes.error,
+        });
         throw new Error("Could not send email");
       }
 
@@ -2207,7 +2232,9 @@ serve(async (req) => {
         });
       } else {
         // No saved payment method — create a Checkout Session in subscription mode
-        const origin = req.headers.get("origin") || "https://swimdata-crm.vercel.app";
+        // Legacy host, hard-coded; see ../_shared/app-url.ts. Base for the
+        // Stripe success_url / cancel_url built just below.
+        const origin = req.headers.get("origin") || appUrl();
         const session = await stripe.checkout.sessions.create({
           customer: stripeCustomerId,
           mode: "subscription",
@@ -2287,7 +2314,9 @@ serve(async (req) => {
         recurring: { interval: "month" },
       });
 
-      const origin = req.headers.get("origin") || "https://swimdata-crm.vercel.app";
+      // Legacy host, hard-coded; see ../_shared/app-url.ts. Base for the
+      // Stripe success_url / cancel_url built just below.
+      const origin = req.headers.get("origin") || appUrl();
       const session = await stripe.checkout.sessions.create({
         customer: stripeCustomerId,
         mode: "subscription",
@@ -2402,7 +2431,9 @@ serve(async (req) => {
         }
       }
 
-      const origin = req.headers.get("origin") || "https://swimdata-crm.vercel.app";
+      // Legacy host, hard-coded; see ../_shared/app-url.ts. Base for the
+      // Stripe success_url / cancel_url built just below.
+      const origin = req.headers.get("origin") || appUrl();
       const hostedConfirmation = {
         type: "hosted_confirmation" as const,
         hosted_confirmation: {
@@ -2712,7 +2743,9 @@ serve(async (req) => {
       // customer_id is caller-supplied and is echoed into the Stripe session.
       await assertRowInTenant(caller, "customers", customer_id);
 
-      const origin = req.headers.get("origin") || "https://swimdata-crm.vercel.app";
+      // Legacy host, hard-coded; see ../_shared/app-url.ts. Base for the
+      // Stripe success_url / cancel_url built just below.
+      const origin = req.headers.get("origin") || appUrl();
       const paymentMethodTypes = payment_type === "us_bank_account"
         ? ["us_bank_account"]
         : ["card"];

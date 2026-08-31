@@ -135,3 +135,55 @@ in `supabase/functions/stripe-webhook/index.ts`.
 
 Read `scripts/typecheck/README.md` for exactly what it types for real (the
 Supabase client, React, zod) and what it does not (Stripe, deno.land std).
+
+---
+
+# The database-side gates — NOT part of `npm run verify`
+
+`npm run verify` never opens a database connection. Everything above reads the
+tree. Three files assert facts that only exist in Postgres, and they are run by
+hand (or by a job with `DATABASE_URL`) against the project:
+
+```
+psql "$DATABASE_URL" -f supabase/tests/role_fence.sql        # roles, grants, policies
+psql "$DATABASE_URL" -f supabase/tests/tenant_isolation.sql  # cross-tenant reads/writes
+psql "$DATABASE_URL" -f supabase/tests/definer_surface.sql   # SECURITY DEFINER reachability
+```
+
+Run them **from the repository root** — `role_fence.sql` ends with
+`\i supabase/tests/definer_surface.sql`, which resolves relative to the current
+directory. Each exits non-zero on the first failed assertion.
+
+## `definer_surface.sql` — the seventh-occurrence catcher
+
+A `SECURITY DEFINER` function runs as its owner, so RLS does not apply inside
+it: the 75 `tenant_all` policies the tenancy rests on are simply not in the
+picture, and the function body is the only fence there is. A body that takes a
+`user_id` / `company_id` / entity id from the request and uses it without
+checking it against `auth.uid()` or `public.auth_company_id()` has no fence at
+all. **That shape has produced seven findings in this repository** — four of
+them on 2026-08-31 in one audit blocker, and three of those four were found by
+re-running the sweep rather than by reading the audit's list.
+
+So the sweep is now a file. It lists every `SECURITY DEFINER` function in
+`public` that `anon` or `authenticated` can `EXECUTE`, with its arguments, and
+**fails when that set grows, when a signature changes, or when an
+authenticated-only function becomes anon-reachable**. Each of the 24 currently
+reachable functions carries a one-line reason in the `EXPECTED` list saying how
+it is fenced.
+
+When it fails, read the body and answer one question: *does it take an id from
+the caller and use it without checking it against `auth.uid()` or
+`auth_company_id()`?* If yes, fix it — drop the parameter and read
+`auth.uid()`/`auth_company_id()` internally (the call sites nearly always pass
+exactly that), or add the tenant predicate, or `revoke execute ... from anon`
+**and** `from authenticated` **by name**. If no, add it to `EXPECTED` with the
+reason, in the same commit as the function.
+
+Adding an entry to silence a failure defeats the file. The list is a record of
+reviews, not a suppression file.
+
+**Cannot see:** whether a body is *correct* — only that it was reviewed. Nor
+functions outside `public`, nor ones reachable only by `service_role` (those are
+fenced by `requireTenant` in `supabase/functions/_shared/tenant.ts`), nor a
+function reached through a view or an RLS policy instead of a direct grant.

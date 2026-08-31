@@ -69,27 +69,53 @@ function ClientHubPreviewContent() {
       // was already live — breaking every hub link the customer had been sent.
       const { data: existing, error: existingError } = await supabase
         .from("client_portal_tokens")
-        .select("token, expires_at, revoked")
+        .select("token, expires_at, revoked, revoked_at")
         .eq("customer_id", customerId)
         .maybeSingle();
       if (existingError) throw existingError;
 
       let token = existing?.token as string | undefined;
+      // revoked_at is read as well as revoked: the schema carries both, and a
+      // revocation written to the timestamp alone used to leave the link live.
+      // A missing expiry counts as NOT valid — this is a bearer credential for
+      // a customer's billing page, and "no stated lifetime" is the bug this
+      // whole surface was just audited for, not a licence to reuse it forever.
       const stillValid =
-        existing && !existing.revoked && new Date(existing.expires_at) > new Date();
+        existing && !existing.revoked && !existing.revoked_at &&
+        !!existing.expires_at && new Date(existing.expires_at) > new Date();
 
       if (!stillValid) {
+        // Two v4 UUIDs, hyphens stripped: 244 bits from the platform CSPRNG.
+        // Comfortably unguessable, and the same shape the edge functions mint.
         const newToken = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
-        const { data: upserted, error } = await supabase
+        // 90 days, matching the DEFAULT on client_portal_tokens.expires_at and
+        // the ceiling enforced by client_portal_token_guard(). This asked for
+        // 365; the database now silently clamps that, so saying 365 here would
+        // only mean the code and the row disagreed.
+        // INSERT, not upsert. This was `.upsert(..., { onConflict: "customer_id" })`
+        // and there is no unique constraint on customer_id -- the only unique
+        // objects on this table are (id), (company_id, id) and (token) -- so
+        // every call raised 42P10 and this screen has never worked in
+        // production.
+        //
+        // The fix is not to add that constraint. A customer legitimately holds
+        // MANY tokens: send-quote-email, send-document-sms and manage-invoices
+        // each mint one per document. A unique on customer_id would break all
+        // three. The reuse case is already handled above by `stillValid`, so
+        // reaching here means we genuinely want a new row.
+        const { data: inserted, error } = await supabase
           .from("client_portal_tokens")
-          .upsert(
-            { customer_id: customerId, token: newToken, revoked: false, expires_at: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString() },
-            { onConflict: "customer_id" }
-          )
+          .insert({
+            customer_id: customerId,
+            token: newToken,
+            revoked: false,
+            revoked_at: null,
+            expires_at: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
+          })
           .select("token")
           .single();
         if (error) throw error;
-        token = upserted.token;
+        token = inserted.token;
       }
 
       setPortalUrl(`${window.location.origin}/portal/${token}`);

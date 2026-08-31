@@ -1,0 +1,22 @@
+-- Reverts 20260831161813, which dropped NOT NULL from
+-- email_unsubscribe_tokens.company_id. That change was made on a WRONG
+-- DIAGNOSIS and is being undone rather than left to rot.
+--
+-- The reasoning was by analogy to 20260823174000, which made
+-- email_send_log.company_id nullable because the service role legitimately
+-- writes platform-scope rows there (a signup confirmation belongs to no tenant).
+-- The analogy does not hold here. The real reason the insert failed is the
+-- BEFORE INSERT trigger `set_company_id`, which is a platform-wide invariant:
+--
+--     if auth_company_id() is null and new.company_id is null
+--       -> raise 22004 'company_id is required: no tenant session present and
+--          none supplied'
+--
+-- It explicitly ALLOWS a service-role caller to supply company_id itself. So a
+-- nullable column buys nothing -- the trigger rejects a null either way -- while
+-- quietly weakening a schema invariant and making the column lie about what the
+-- table will accept. The correct fix is to SUPPLY the tenant, which
+-- send-transactional-email now does; see its `companyId` parameter.
+--
+-- Safe to restore: the table holds 0 rows, so there is no null to trip over.
+alter table public.email_unsubscribe_tokens alter column company_id set not null;

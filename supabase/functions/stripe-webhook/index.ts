@@ -2,6 +2,7 @@ import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
 import { checkoutOutcome, failedPaymentNote, inFlightPaymentNote } from "./checkout-outcome.ts";
+import { invokeFunction } from "../_shared/invoke-function.ts";
 import { depositDescriptionMatcher, DEPOSIT_DESCRIPTION_PREFILTER } from "../_shared/deposit-matcher.ts";
 import {
   type DepositInvoiceRow,
@@ -845,13 +846,31 @@ async function dispatchPaymentEmails(opts: {
         ? "Quote deposit"
         : "Autopay enrollment";
 
-    // Internal notification
+    // Internal notification.
+    //
+    // Through invokeFunction, not `supabase.functions.invoke`. This file imports
+    // supabase-js pinned at 2.57.2, which still falls back to the API key as the
+    // Bearer, so these two hops happened to keep working while every caller on
+    // the unpinned `@2` specifier (resolving to 2.112.4, which does not) sent no
+    // Authorization header and 401'd invisibly. Payment mail should not depend
+    // on which supabase-js version this file happens to name — and a
+    // FunctionsHttpError swallowed by the catch below would have hidden the
+    // failure exactly as it did everywhere else.
     if (settings.payment_notification_email && settings.payment_notification_email.includes("@")) {
       try {
-        await supabase.functions.invoke("send-transactional-email", {
-          body: {
+        await invokeFunction(
+          "send-transactional-email",
+          {
             templateName: "payment-notification-internal",
             recipientEmail: settings.payment_notification_email,
+            // A webhook has no caller and no JWT, so the tenant cannot come
+            // from requireTenant. `opts.companyId` is `eventCompanyId`, resolved
+            // from `event.account` -> companies.stripe_connect_account_id --
+            // the one part of a Stripe event we did not write ourselves. An
+            // event with no company never reaches this line: the guard at the
+            // top of this function logs it and returns, so no email is ever
+            // sent under a guessed or absent tenant.
+            companyId: opts.companyId,
             templateData: {
               company_name: settings.company_name || "",
               customer_name: customerName || "Unknown",
@@ -860,7 +879,8 @@ async function dispatchPaymentEmails(opts: {
               payment_type: readablePaymentType,
             },
           },
-        });
+          { label: `stripe-webhook payment-notification company=${opts.companyId}` },
+        );
       } catch (err) {
         console.error("Failed to send internal payment notification:", err);
       }
@@ -870,10 +890,17 @@ async function dispatchPaymentEmails(opts: {
     if (settings.send_payment_receipts && customerEmail) {
       try {
         const firstName = (customerName || "").split(" ")[0] || undefined;
-        await supabase.functions.invoke("send-transactional-email", {
-          body: {
+        // See the note on the internal notification above for why this no longer
+        // goes through `supabase.functions.invoke`.
+        await invokeFunction(
+          "send-transactional-email",
+          {
             templateName: "payment-receipt",
             recipientEmail: customerEmail,
+            // Same tenant the settings and customer above were read under; see
+            // the note on the internal notification just above for where it
+            // comes from and why an event without one never gets here.
+            companyId: opts.companyId,
             templateData: {
               company_name: settings.company_name || "",
               company_email: settings.email || "",
@@ -883,7 +910,8 @@ async function dispatchPaymentEmails(opts: {
               payment_type: readablePaymentType.toLowerCase(),
             },
           },
-        });
+          { label: `stripe-webhook payment-receipt company=${opts.companyId}` },
+        );
       } catch (err) {
         console.error("Failed to send customer receipt:", err);
       }

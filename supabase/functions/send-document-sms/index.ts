@@ -1,4 +1,5 @@
 import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { newPortalToken, portalTokenExpiry, portalTokenIsLive } from "../_shared/portal-token.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -102,7 +103,7 @@ Deno.serve(async (req) => {
     let token: string;
     const { data: existing, error: existingErr } = await supabase
       .from("client_portal_tokens")
-      .select("token, revoked, expires_at")
+      .select("token, revoked, revoked_at, expires_at")
       .eq("customer_id", customerId)
       .eq("company_id", caller.companyId)
       .maybeSingle();
@@ -117,24 +118,32 @@ Deno.serve(async (req) => {
       });
       throw new Error("Could not read the client's portal token; message not sent");
     }
-    const stillValid = existing && !existing.revoked &&
-      (!existing.expires_at || new Date(existing.expires_at).getTime() > Date.now());
+    // A null expiry used to read as PERMANENTLY valid here and be handed back
+    // unchanged. It now counts as dead, and we mint a fresh, dated token.
+    const stillValid = portalTokenIsLive(existing);
     if (stillValid) {
       token = existing!.token;
     } else {
-      const bytes = new Uint8Array(32);
-      crypto.getRandomValues(bytes);
-      token = Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+      token = newPortalToken();
       // The write that makes `token` real. Unchecked, a failure here still let
       // the text go out -- carrying a portal link that resolves against a row
       // that was never written -- and the caller was told it succeeded. The
       // customer taps a dead link and only they ever know.
+      // Both branches state the expiry. The INSERT omitted it, so the column
+      // defaulted to NULL and the texted link never stopped working. The
+      // database now defaults and caps it; a mint site should still say how
+      // long the credential it is minting lives.
       const { error: mintErr } = existing
         ? await supabase.from("client_portal_tokens")
-          .update({ token, revoked: false, expires_at: new Date(Date.now() + 365 * 86400000).toISOString() })
+          .update({ token, revoked: false, revoked_at: null, expires_at: portalTokenExpiry() })
           .eq("customer_id", customerId)
           .eq("company_id", caller.companyId)
-        : await supabase.from("client_portal_tokens").insert({ customer_id: customerId, token, company_id: caller.companyId });
+        : await supabase.from("client_portal_tokens").insert({
+          customer_id: customerId,
+          token,
+          company_id: caller.companyId,
+          expires_at: portalTokenExpiry(),
+        });
       if (mintErr) {
         console.error("[send-document-sms] portal token write failed; nothing sent", {
           companyId: caller.companyId, customerId, error: mintErr,

@@ -1,0 +1,22 @@
+-- email_unsubscribe_tokens.company_id was NOT NULL DEFAULT auth_company_id().
+--
+-- This is the SAME defect 20260823174000 fixed on email_send_log, in the same
+-- pipeline, one table over. send-transactional-email mints the unsubscribe
+-- token as the SERVICE ROLE, where auth_company_id() is NULL, so the insert
+-- violated the NOT NULL constraint every single time. That error IS checked --
+-- the function returns 500 'Failed to prepare email' and writes a 'failed' row
+-- to email_send_log -- so no mail was lost silently, but no transactional mail
+-- could be sent AT ALL. Found 2026-08-31 while proving the replacement path for
+-- blocker 3 (the enqueue_email relay): the probe reached this line and stopped.
+--
+-- Nullable is correct on the merits, for the same reason it was on
+-- email_send_log: the token is keyed by EMAIL ADDRESS, not by tenant, and it
+-- exists to satisfy CAN-SPAM for a recipient who may be a customer of several
+-- companies on the platform -- or, for auth mail, of none yet.
+--
+-- Safe against the tenant fence. Every policy on this table compares
+-- `company_id = auth_company_id()`, on both USING and WITH CHECK. `NULL = <uuid>`
+-- evaluates to NULL, not true, so a platform-scope row is invisible and
+-- unwritable for every tenant. Widening the column cannot leak one tenant's
+-- rows to another; it can only stop the server writing rows nobody could read.
+alter table public.email_unsubscribe_tokens alter column company_id drop not null;

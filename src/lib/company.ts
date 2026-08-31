@@ -47,8 +47,18 @@ export const PLATFORM_OPERATOR_NAME = "Florida's Best Pools";
  */
 export const DEFAULT_COMPANY_NAME = PLATFORM_OPERATOR_NAME;
 export const DEFAULT_COMPANY_EMAIL = "support@floridasbestpools.com";
-/** Public origin where this standalone CRM is hosted (Vercel). */
-export const DEFAULT_COMPANY_DOMAIN = "swimdata-crm.vercel.app";
+/**
+ * Public origin where this product is hosted.
+ *
+ * Was "swimdata-crm.vercel.app", the pre-rename Vercel host. This is not a
+ * label: it is the ONLY input to the `<link rel="canonical">` and `og:url`
+ * tags on /auth, /privacy and /terms, so every pre-auth page was telling
+ * search engines and link unfurlers that the canonical version of itself
+ * lived on the legacy domain — which then outranks the real one and receives
+ * the traffic. www.onepolerapp.com is the primary custom domain (README,
+ * "Deployment"); the Vercel host still resolves and redirects to it.
+ */
+export const DEFAULT_COMPANY_DOMAIN = "www.onepolerapp.com";
 
 export interface CompanyIdentity {
   /**

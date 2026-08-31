@@ -1,6 +1,7 @@
 import { isServiceRoleCaller } from '../_shared/service-role.ts'
 import { requireTenant, TenantAuthError } from '../_shared/tenant.ts'
-import { createClient } from 'npm:@supabase/supabase-js@2'
+import { invokeFunction } from '../_shared/invoke-function.ts'
+import { createClient } from 'npm:@supabase/supabase-js@2.112.4'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -265,23 +266,27 @@ Deno.serve(async (req) => {
         // visits by a composite (company_id, visit_id) FK — so the visit behind
         // this draft is guaranteed to be in `companyId`, and the branding,
         // template and sender identity it applies are that tenant's own.
-        const { data, error: sendErr } = await admin.functions.invoke(
+        // send-visit-report is pinned `verify_jwt = true`, and it also compares
+        // the bearer against SUPABASE_SERVICE_ROLE_KEY to decide this is the
+        // system caller (which is what lets it adopt the visit's tenant). The
+        // `headers: { Authorization: ... }` that used to sit on
+        // `admin.functions.invoke` here did not survive supabase-js 2.112.x,
+        // whose functions client will not put a new-format (`sb_secret_`) key on
+        // the wire as the Bearer. invokeFunction sets that header itself with a
+        // raw fetch, and surfaces the callee's status and body instead of
+        // collapsing everything into one opaque FunctionsHttpError.
+        const sendRes = await invokeFunction(
           'send-visit-report',
-          {
-            body: { visit_id: d.visit_id, recipient_email: recipient },
-            headers: { Authorization: `Bearer ${serviceKey}` },
-          }
+          { visit_id: d.visit_id, recipient_email: recipient },
+          { label: `auto-send-visit-reports company=${companyId} visit=${d.visit_id}` }
         )
-        if (sendErr || (data as { error?: string } | null)?.error) {
+        if (!sendRes.ok) {
           t.failed++
           await admin
             .from('customer_report_sends')
             .update({
               status: 'failed',
-              error_message:
-                (data as { error?: string } | null)?.error ||
-                sendErr?.message ||
-                'send failed',
+              error_message: sendRes.error ?? 'send failed',
             })
             .eq('id', d.id)
             .eq('company_id', companyId)

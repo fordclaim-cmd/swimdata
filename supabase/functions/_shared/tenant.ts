@@ -43,7 +43,7 @@
  * endpoints. Those have no caller JWT — their tenant comes from the payload or
  * from a signed token, and they must keep resolving it that way.
  */
-import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.112.4";
 
 /**
  * Shared CORS headers. `_shared` did not previously export any, so this is the

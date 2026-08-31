@@ -58,7 +58,7 @@
  * two things — the allow-list, keyed on the caller's own uid, and one RPC
  * whose return type is counts.
  */
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.112.4";
 import { corsHeaders } from "../_shared/tenant.ts";
 
 interface RosterRow {

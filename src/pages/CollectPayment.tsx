@@ -388,23 +388,41 @@ export default function CollectPayment() {
 
   const handleSendReceipt = async (subject: string, body: string) => {
     if (!customer?.email) throw new Error("No customer email");
-    const { error } = await supabase.rpc("enqueue_email", {
-      queue_name: "email_queue",
-      payload: {
-        to: customer.email,
+    if (!id) throw new Error("No invoice to receipt");
+
+    // Was a direct enqueue_email RPC — a browser-chosen recipient and body
+    // handed to Resend from the platform's verified domain. See
+    // supabase/functions/send-payment-receipt/index.ts. The recipient now
+    // comes from the invoice's customer row, server-side.
+    const { data, error } = await supabase.functions.invoke("send-payment-receipt", {
+      body: {
+        invoice_id: id,
+        amount_cents: receiptAmountCents,
+        payment_method: methodLabel,
         subject,
-        template: "payment_receipt",
-        data: {
-          customer_name: customerName,
-          amount: formatCents(receiptAmountCents),
-          payment_method: methodLabel,
-          date: new Date().toLocaleDateString(),
-          body,
-        },
+        message: body,
       },
     });
-    if (error) throw new Error(error.message);
-    toast({ title: "Receipt emailed", description: `Receipt sent to ${customer.email}` });
+    // invoke() flattens every non-2xx into a generic message; the function
+    // answers with a specific one. Read the body back out so the office sees it.
+    if (error) {
+      const res = (error as { context?: Response }).context;
+      if (res && typeof res.json === "function") {
+        const detail = await res.json().catch(() => null);
+        if (detail?.error) throw new Error(String(detail.error));
+      }
+      throw error;
+    }
+    if (data?.error) throw new Error(String(data.error));
+    if (data?.suppressed) {
+      toast({
+        title: "Receipt not sent",
+        description: `${customer.email} has unsubscribed from these emails.`,
+        variant: "destructive",
+      });
+    } else {
+      toast({ title: "Receipt emailed", description: `Receipt sent to ${customer.email}` });
+    }
     navigate(`/invoices/${id}`);
   };
 
