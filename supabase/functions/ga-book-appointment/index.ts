@@ -9,12 +9,55 @@
 // (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are auto-injected).
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
 
+/**
+ * Constant-time string comparison. `!==` on secrets returns as soon as it hits
+ * a differing byte, so response timing narrows the search space one character
+ * at a time -- which matters here because this endpoint is unauthenticated and
+ * anyone can call it as often as they like.
+ *
+ * Compares UTF-8 bytes, and mixes the length into the accumulator rather than
+ * returning early on a length mismatch, so a wrong length is not distinguishable
+ * from wrong content.
+ */
+function timingSafeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const x = enc.encode(a);
+  const y = enc.encode(b);
+  let diff = x.length ^ y.length;
+  const n = Math.max(x.length, y.length);
+  for (let i = 0; i < n; i++) {
+    diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+  }
+  return diff === 0;
+}
+
 Deno.serve(async (req) => {
   if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
 
-  // Shared-secret auth (function deployed with verify_jwt = false).
-  const triggerSecret = Deno.env.get("GA_BOOK_TRIGGER_SECRET") ?? "";
-  if (req.headers.get("x-trigger-secret") !== triggerSecret) {
+  // Shared-secret auth (function deployed with verify_jwt = false), so this
+  // check is the ONLY thing standing in front of a service-role cross-tenant
+  // write. It used to fail OPEN, and was open in production:
+  //
+  //     const triggerSecret = Deno.env.get("GA_BOOK_TRIGGER_SECRET") ?? "";
+  //     if (req.headers.get("x-trigger-secret") !== triggerSecret) { 401 }
+  //
+  // With the secret UNSET, `triggerSecret` was "". A caller sending the header
+  // with an empty value gets "" back from headers.get(), so `"" !== ""` is
+  // false and the request sails through. Verified against production: no
+  // header -> 401, wrong value -> 401, `-H "x-trigger-secret;"` -> reached the
+  // handler. `?? ""` turned a missing secret into a valid one.
+  //
+  // Two changes. Fail CLOSED when the secret is absent -- an unconfigured
+  // gate must refuse, never admit. And compare in constant time, because this
+  // endpoint is unauthenticated and remotely reachable, which is exactly where
+  // a length-and-content-dependent early return leaks the secret byte by byte.
+  const triggerSecret = Deno.env.get("GA_BOOK_TRIGGER_SECRET");
+  if (!triggerSecret) {
+    console.error("[ga-book-appointment] GA_BOOK_TRIGGER_SECRET is not set; refusing every request");
+    return new Response("Not configured", { status: 503 });
+  }
+  const presented = req.headers.get("x-trigger-secret");
+  if (!presented || !timingSafeEqual(presented, triggerSecret)) {
     return new Response("Unauthorized", { status: 401 });
   }
 
