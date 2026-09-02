@@ -454,7 +454,12 @@ export default function Reports() {
     const requestToQuote = requestCount > 0 ? Math.round((requestsConverted / requestCount) * 100) : 0;
     const quotesConverted = quotes.filter(q => q.status === "converted").length;
     const quoteToJob = quoteCount > 0 ? Math.round((quotesConverted / quoteCount) * 100) : 0;
-    const jobsCompleted = jobs.filter(j => j.status === "completed").length;
+    // Done = complete OR invoiced. This file compared against "completed" and
+    // "pending", neither of which job_status can produce, so Job Completion,
+    // Jobs Done, Open Jobs, Forecast and Avg Job Value were all permanently
+    // zero while 137 finished jobs sat in the tenant. Quotes likewise tested
+    // "rejected"; the enum says declined. The `as any[]` casts below let it hide.
+    const jobsCompleted = jobs.filter(j => ["complete", "invoiced"].includes(j.status)).length;
     const jobCompletion = jobCount > 0 ? Math.round((jobsCompleted / jobCount) * 100) : 0;
     const invoicesPaid = invoices.filter(i => i.status === "paid").length;
     const invoiceCollection = invoiceCount > 0 ? Math.round((invoicesPaid / invoiceCount) * 100) : 0;
@@ -473,7 +478,7 @@ export default function Reports() {
       return Math.round(total / converted.length);
     })();
     const avgJobTime = (() => {
-      const completed = jobs.filter(j => j.status === "completed" && j.completed_at && j.created_at);
+      const completed = jobs.filter(j => ["complete", "invoiced"].includes(j.status) && j.completed_at && j.created_at);
       if (completed.length === 0) return 0;
       const total = completed.reduce((s, j) => s + differenceInDays(new Date(j.completed_at!), new Date(j.created_at)), 0);
       return Math.round(total / completed.length);
@@ -539,7 +544,7 @@ export default function Reports() {
     const quotesWon = quotes.filter(q =>
       ["approved", "converted"].includes(q.status) && customersWithPaidInvoice.has(q.customer_id)
     ).length;
-    const quotesLost = quotes.filter(q => q.status === "rejected").length;
+    const quotesLost = quotes.filter(q => q.status === "declined").length;
     const decidedQuotes = quotesWon + quotesLost;
     const winRate = decidedQuotes > 0 ? Math.round((quotesWon / decidedQuotes) * 100) : 0;
 
@@ -610,7 +615,7 @@ export default function Reports() {
       const rep = j.assigned_agent_id || "unassigned";
       if (!repMap.has(rep)) repMap.set(rep, { revenue: 0, deals: 0, quotesCreated: 0, quotesWon: 0, pipelineValue: 0 });
       const d = repMap.get(rep)!;
-      if (j.status === "completed") {
+      if (["complete", "invoiced"].includes(j.status)) {
         d.deals++;
         d.revenue += Number(j.actual_cost || j.estimated_cost || 0);
       }
@@ -660,7 +665,7 @@ export default function Reports() {
       if (!sourceMap.has(src)) sourceMap.set(src, { leads: 0, quotes: 0, jobs: 0, revenue: 0 });
       const d = sourceMap.get(src)!;
       d.jobs++;
-      if (j.status === "completed") d.revenue += Number(j.actual_cost || j.estimated_cost || 0);
+      if (["complete", "invoiced"].includes(j.status)) d.revenue += Number(j.actual_cost || j.estimated_cost || 0);
     });
 
     return Array.from(sourceMap.entries())
@@ -676,7 +681,7 @@ export default function Reports() {
     const weightedQuoteValue = openQuoteValue * winRate;
 
     // Open jobs value
-    const openJobValue = jobs.filter(j => ["pending", "scheduled", "in_progress"].includes(j.status)).reduce((s, j) => s + Number(j.estimated_cost || 0), 0);
+    const openJobValue = jobs.filter(j => ["unscheduled", "scheduled", "in_progress"].includes(j.status)).reduce((s, j) => s + Number(j.estimated_cost || 0), 0);
 
     // MRR projected
     const mrr = subStats.mrr;
@@ -737,7 +742,7 @@ export default function Reports() {
         scheduled: data.scheduled,
         skipped: data.skipped,
         avgMinutes: data.count > 0 ? Math.round(data.totalMinutes / data.count) : 0,
-        jobsCompleted: techJobs.filter(j => j.status === "completed").length,
+        jobsCompleted: techJobs.filter(j => ["complete", "invoiced"].includes(j.status)).length,
         jobsAssigned: techJobs.length,
         photosTaken: techPhotos.length,
         poolsAssigned: techPools.length,
@@ -1081,7 +1086,7 @@ export default function Reports() {
                 <KpiCard label="Clients" value={activeCustomers.length} icon={Users} color="text-emerald-500" />
                 <KpiCard label="Active Pools" value={locations.filter(l => l.active).length} icon={MapPin} color="text-primary" />
                 <KpiCard label="Active Subs" value={subStats.activeSubs} icon={Repeat} color="text-emerald-500" />
-                <KpiCard label="Open Jobs" value={jobs.filter(j => ["pending", "scheduled", "in_progress"].includes(j.status)).length} icon={Wrench} color="text-amber-500" />
+                <KpiCard label="Open Jobs" value={jobs.filter(j => ["unscheduled", "scheduled", "in_progress"].includes(j.status)).length} icon={Wrench} color="text-amber-500" />
                 <KpiCard label="Active Techs" value={techPerformance.length} icon={UserCheck} color="text-primary" />
               </div>
             </>
@@ -1229,7 +1234,7 @@ export default function Reports() {
                         data={[
                           { name: "Won", value: revenueStats.quotesWon },
                           { name: "Lost", value: revenueStats.quotesLost },
-                          { name: "Open", value: quotes.filter(q => !["approved", "converted", "rejected"].includes(q.status)).length },
+                          { name: "Open", value: quotes.filter(q => !["approved", "converted", "declined"].includes(q.status)).length },
                         ].filter(d => d.value > 0)}
                         dataKey="value" nameKey="name" cx="50%" cy="50%" outerRadius={75}
                         label={({ name, percent }) => `${name} ${(percent * 100).toFixed(0)}%`}
@@ -1712,12 +1717,12 @@ export default function Reports() {
               return { week: format(w, "MMM d"), sent: Math.round(sent), converted: Math.round(conv) };
             });
 
-            const scheduledJobValue = allJobs.filter(j => ["pending", "scheduled", "in_progress"].includes(j.status)).reduce((s, j) => s + Number(j.estimated_cost || 0), 0);
+            const scheduledJobValue = allJobs.filter(j => ["unscheduled", "scheduled", "in_progress"].includes(j.status)).reduce((s, j) => s + Number(j.estimated_cost || 0), 0);
             const recurringJobValue = allJobs.filter(j => ["weekly_maintenance", "biweekly_maintenance", "triweekly_maintenance"].includes(j.job_type)).reduce((s, j) => s + Number(j.estimated_cost || 0), 0);
             const oneOffJobValue = allJobs.filter(j => !["weekly_maintenance", "biweekly_maintenance", "triweekly_maintenance"].includes(j.job_type)).reduce((s, j) => s + Number(j.estimated_cost || 0), 0);
             const totalJobValue = recurringJobValue + oneOffJobValue;
 
-            const completedJobsI = allJobs.filter(j => j.status === "completed");
+            const completedJobsI = allJobs.filter(j => ["complete", "invoiced"].includes(j.status));
             const avgJobValue = completedJobsI.length > 0 ? completedJobsI.reduce((s, j) => s + Number(j.actual_cost || j.estimated_cost || 0), 0) / completedJobsI.length : 0;
             const monthlyRecurringJobValue = subStats.mrr;
 

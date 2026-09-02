@@ -101,7 +101,7 @@ async function fetchHomeDashboard() {
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true),
     supabase.from("work_orders").select("id, title, status, requested_date, customers(name)").eq("status", "new").order("requested_date", { ascending: false }).limit(5),
     supabase.from("work_orders").select("id, title, status, requested_date, customers(name)").eq("status", "new").lt("scheduled_date", today).order("requested_date", { ascending: false }).limit(5),
-    supabase.from("quotes").select("id, status, amount_total, subject, customers(name), created_at").in("status", ["draft", "sent"]).order("created_at", { ascending: false }).limit(20),
+    supabase.from("quotes").select("id, status, amount_total, subject, customers(name), created_at").in("status", ["draft", "sent", "viewed"]).order("created_at", { ascending: false }).limit(20),
     supabase.from("jobs").select("id, status, estimated_cost, scheduled_date, title, customers(name), customer_id").is("deleted_at", null).not("status", "eq", "cancelled").gte("scheduled_date", lastMonthStart).limit(500),
     supabase.from("visits").select("id", { count: "exact", head: true }).eq("scheduled_date", today).not("status", "eq", "cancelled"),
     supabase.from("visits").select("id", { count: "exact", head: true }).gte("scheduled_date", weekStart).lte("scheduled_date", weekEnd).not("status", "eq", "cancelled"),
@@ -161,11 +161,17 @@ async function fetchHomeDashboard() {
   if (readError) throw readError;
 
   const thisMonthInvoices = (invoicesAll || []).filter(i => i.created_at >= thisMonthStart && i.created_at <= thisMonthEnd + "T23:59:59");
-  const revenueThisMonth = thisMonthInvoices.filter(i => i.status === "paid").reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
-  const revenueLastMonth = (invoicesLastMonth || []).filter(i => i.status === "paid").reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
+  const revenueThisMonth = thisMonthInvoices.filter(i => (i.amount_paid || 0) > 0).reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
+  const revenueLastMonth = (invoicesLastMonth || []).filter(i => (i.amount_paid || 0) > 0).reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
 
   // Receivables - outstanding balances (amounts stored in cents)
-  const receivableInvoices = (invoicesAll || []).filter(i => i.status === "sent");
+  // OUTSTANDING is sent OR partial -- the same definition workflow_pipeline_summary
+  // uses. Testing `=== "sent"` alone hid 76 partially-paid invoices with $15,374
+  // still owed, every one of them past due, from Receivables, the late badge,
+  // the top-receivable client list and the recent list. Revenue above likewise
+  // counts any invoice that collected money; amount_paid is already net of refunds.
+  const OUTSTANDING = ["sent", "partial"];
+  const receivableInvoices = (invoicesAll || []).filter(i => OUTSTANDING.includes(i.status));
   const receivables = receivableInvoices.reduce((s, i) => s + ((i.amount_due || 0) - (i.amount_paid || 0)), 0) / 100;
   const receivableCount = receivableInvoices.length;
 
@@ -182,7 +188,7 @@ async function fetchHomeDashboard() {
   }
   const topReceivables = Object.values(clientBalances).sort((a, b) => b.balance - a.balance).slice(0, 5);
 
-  const pastDueInvoices = (invoicesAll || []).filter(i => i.status === "sent" && i.due_date && i.due_date < format(new Date(), "yyyy-MM-dd"));
+  const pastDueInvoices = (invoicesAll || []).filter(i => OUTSTANDING.includes(i.status) && i.due_date && i.due_date < format(new Date(), "yyyy-MM-dd"));
   const pastDueAmount = pastDueInvoices.reduce((s, i) => s + ((i.amount_due || 0) - (i.amount_paid || 0)), 0) / 100;
   const pastDueCount = pastDueInvoices.length;
 
@@ -192,11 +198,11 @@ async function fetchHomeDashboard() {
 
   // Recent invoices for drill-down (sent + draft, most recent)
   const recentInvoices = (invoicesAll || [])
-    .filter(i => i.status === "sent" || i.status === "draft")
+    .filter(i => OUTSTANDING.includes(i.status) || i.status === "draft")
     .sort((a, b) => b.created_at.localeCompare(a.created_at))
     .slice(0, 5);
 
-  const pendingQuotesList = (quotesData || []).filter(q => q.status === "draft" || q.status === "sent");
+  const pendingQuotesList = (quotesData || []).filter(q => q.status === "draft" || q.status === "sent" || q.status === "viewed");
   const pendingQuotes = pendingQuotesList.length;
   const pendingQuotesValue = pendingQuotesList.reduce((s, q) => s + (q.amount_total || 0), 0);
 

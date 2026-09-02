@@ -144,14 +144,27 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
         id: j.id,
         kind: "job",
         agent_id: j.assigned_agent_id,
-        status: j.status === "pending" ? "scheduled" : j.status,
+        // NORMALISE INTO THE PANEL'S OWN VOCABULARY. Every counter below tests
+        // for "completed", which is what visits and work orders (line 167)
+        // already speak. Jobs speak the job_status enum -- `complete` and
+        // `invoiced`, never `completed`, and `unscheduled`, never `pending` --
+        // and this mapper passed them through untouched, so a finished job was
+        // never counted done: the Jobs tile read 0/1, the tech row 0/1, no
+        // green check on the stop, and activity_at stayed null so the
+        // day-start estimate ignored the completion stamp.
+        status:
+          j.status === "complete" || j.status === "invoiced"
+            ? "completed"
+            : j.status === "unscheduled" || j.status === "pending"
+            ? "scheduled"
+            : j.status,
         visit_type: null,
         scheduled_time: j.scheduled_time ?? null,
         route_order: j.route_order ?? JOB_ORDER_FALLBACK,
         created_at: j.created_at,
         created_by: j.created_by,
         activity_at:
-          j.status === "completed"
+          j.status === "complete" || j.status === "invoiced"
             ? j.completed_at ?? j.updated_at ?? null
             : j.status === "in_progress"
             ? j.updated_at ?? null
