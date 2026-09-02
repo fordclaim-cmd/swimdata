@@ -22,6 +22,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { injectExif } from "@/lib/exif";
 import { rotateStoredImage } from "@/lib/rotate-image";
 import { saveBlob } from "@/lib/save-file";
+import { PHOTO_TAGS, normalizePhotoPhase, photoPhaseLabel } from "@/lib/photo-tags";
 
 export interface LightboxPhoto {
   id: string;
@@ -57,7 +58,10 @@ interface PhotoComment {
   created_at: string;
 }
 
-const TAG_OPTIONS = ["Before & After", "Equipment", "Water Condition", "Repair", "General", "Issue"];
+// The one tag list (src/lib/photo-tags.ts): values are stored, labels shown.
+// This used to be a private list of title-cased labels written straight into
+// the column, which the CHECK on visit_photos.phase refused every time.
+const TAG_OPTIONS = PHOTO_TAGS;
 
 const localTimeZone = (() => {
   try {
@@ -356,7 +360,7 @@ export function PhotoLightbox({
     if (!photo || readOnly) return;
     const { data, error } = await supabase
       .from("location_photos")
-      .update({ category: tag })
+      .update({ category: normalizePhotoPhase(tag) })
       .eq("id", photo.id)
       // The lightbox is opened from whatever feed the caller passed in. If that
       // feed leaked a trashed photo, this would write to a row the operator
@@ -779,7 +783,7 @@ export function PhotoLightbox({
                 <div className="flex flex-wrap gap-1.5">
                   {photo.category && (
                     <Badge variant="default" className="gap-1 pr-1 bg-primary text-primary-foreground font-semibold text-xs">
-                      {photo.category}
+                      {photoPhaseLabel(photo.category)}
                       <button
                         onClick={() => setTag(null)}
                         className="ml-0.5 p-0.5 rounded hover:bg-primary-foreground/20"
@@ -789,13 +793,13 @@ export function PhotoLightbox({
                       </button>
                     </Badge>
                   )}
-                  {TAG_OPTIONS.filter((t) => t !== photo.category).map((t) => (
+                  {TAG_OPTIONS.filter((t) => t.value !== normalizePhotoPhase(photo.category)).map((t) => (
                     <button
-                      key={t}
-                      onClick={() => setTag(t)}
+                      key={t.value}
+                      onClick={() => setTag(t.value)}
                       className="text-xs px-2.5 py-1 rounded-lg border border-border bg-card hover:bg-muted font-medium transition-colors text-muted-foreground hover:text-foreground"
                     >
-                      + {t}
+                      + {t.label}
                     </button>
                   ))}
                 </div>
