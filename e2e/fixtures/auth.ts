@@ -161,22 +161,36 @@ export const test = base.extend<RoleFixtures>({
     await use(page);
   },
 
-  signedInAsTech: async ({ page }, use, testInfo) => {
+  // The two staff-role fixtures open their OWN browser context, on purpose.
+  // They used to share the one `page` with `signedIn`, so a test that asked
+  // for both -- "the office can read it and the tech cannot" is exactly that
+  // shape -- logged in as the owner first, then sent the tech to /auth. A
+  // signed-in session on /auth is redirected straight back to /home, so
+  // `#username` never rendered and the tech login timed out before a single
+  // assertion ran. Two roles in one test are two sessions; they need two
+  // contexts. A test that uses only one of these fixtures is unaffected.
+  signedInAsTech: async ({ browser }, use, testInfo) => {
     testInfo.skip(
       !hasCreds("tech"),
       "No technician account configured — set E2E_TECH_EMAIL / E2E_TECH_PASSWORD and run e2e/provision-test-staff.sql",
     );
+    const context = await browser.newContext();
+    const page = await context.newPage();
     await loginAs(page, "tech");
     await use(page);
+    await context.close();
   },
 
-  signedInAsManager: async ({ page }, use, testInfo) => {
+  signedInAsManager: async ({ browser }, use, testInfo) => {
     testInfo.skip(
       !hasCreds("manager"),
       "No manager account configured — set E2E_MANAGER_EMAIL / E2E_MANAGER_PASSWORD and run e2e/provision-test-staff.sql",
     );
+    const context = await browser.newContext();
+    const page = await context.newPage();
     await loginAs(page, "manager");
     await use(page);
+    await context.close();
   },
 });
 

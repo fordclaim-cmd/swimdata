@@ -506,6 +506,19 @@ test.describe("Stripe Connect gating — reading other tenants' money", () => {
   test("platform-wide payout and charge reads hand back nothing, not someone else's books", async ({
     signedIn,
   }) => {
+    // This asserts the FAIL-CLOSED branch: a tenant without Connect gets empty
+    // collections and a `connect_required` marker. It was hardcoded to that
+    // branch while every other refusal in this file is derived from gateState,
+    // so when the e2e tenant completed Connect onboarding (2026-08-27) this
+    // one failed with "did not report why it is empty" -- the gate correctly
+    // did NOT fire, and the test read that as a leak. Derive it like the rest.
+    // The canary below ("one of the two states where no card can be charged")
+    // is what keeps this skip from being silent.
+    const gate = await gateState(signedIn);
+    test.skip(
+      gate.chargesEnabled,
+      "Tenant has Connect charges enabled, so the connect_required gate legitimately does not fire; the fail-closed read path is not exercised on this deployment",
+    );
     // These four read the PLATFORM Stripe account, which still holds every
     // tenant's legacy charges — amounts, customer names, payout schedules —
     // with no company_id to filter on. The gate answers 200 with empty

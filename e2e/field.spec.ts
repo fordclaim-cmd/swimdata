@@ -134,14 +134,14 @@ interface Stop {
  * its fixture id by clicking a row would be asserting with the same mechanism
  * it is meant to guard.
  */
-async function techStops(page: Page): Promise<{ techId: string | null; stops: Stop[] }> {
+async function techStops(page: Page): Promise<{ techId: string | null; stops: Stop[]; extrasCount: number }> {
   const email = getCreds("tech").email;
   const profiles = (await restSelect(
     page,
     `profiles?select=id&email=eq.${encodeURIComponent(email)}`,
   )) as Array<{ id: string }>;
   const techId = profiles[0]?.id ?? null;
-  if (!techId) return { techId: null, stops: [] };
+  if (!techId) return { techId: null, stops: [], extrasCount: 0 };
 
   const rows = (await restSelect(
     page,
@@ -150,8 +150,27 @@ async function techStops(page: Page): Promise<{ techId: string | null; stops: St
       `&order=route_order.asc,id.asc`,
   )) as Array<Record<string, any>>;
 
+  // The board's "Today's Stops (N)" is visits PLUS live jobs and open work
+  // orders for this tech today -- MyRoutes.tsx builds orderedStops as
+  // [...visits, ...extras]. This oracle counted visits alone, which was only
+  // ever equal while the tech had no other stops, and the Jobs suite now
+  // creates jobs assigned to this tech. Mirror MyRoutes' two extra queries
+  // exactly, filters included, so the oracle and the board agree by
+  // construction rather than by luck.
+  const jobRows = (await restSelect(
+    page,
+    `jobs?assigned_agent_id=eq.${techId}&scheduled_date=eq.${today()}` +
+      `&deleted_at=is.null&status=in.(unscheduled,scheduled,in_progress,complete)&select=id`,
+  )) as Array<{ id: string }>;
+  const woRows = (await restSelect(
+    page,
+    `work_orders?assigned_to=eq.${techId}&scheduled_date=eq.${today()}` +
+      `&status=not.in.(closed,cancelled)&select=id`,
+  )) as Array<{ id: string }>;
+
   return {
     techId,
+    extrasCount: jobRows.length + woRows.length,
     stops: rows.map((r) => ({
       id: r.id,
       status: r.status,
@@ -213,7 +232,7 @@ function directionsButton(page: Page, street: string) {
 
 test.describe("technician route board", () => {
   test("asks only for this technician's own stops today", async ({ signedInAsTech }) => {
-    const { techId, stops } = await techStops(signedInAsTech);
+    const { techId, stops, extrasCount } = await techStops(signedInAsTech);
     if (!techId) test.skip(true, "The technician account has no profile in this tenant");
 
     const net = NetworkWatcher.attach(signedInAsTech);
@@ -238,9 +257,9 @@ test.describe("technician route board", () => {
     expect(net.failures(), net.failures().join("\n")).toEqual([]);
 
     // And the board rendered the count the server actually returned.
-    if (stops.length > 0) {
+    if (stops.length + extrasCount > 0) {
       await expect(
-        signedInAsTech.getByText(new RegExp(`Today's Stops \\(${stops.length}\\)`, "i")),
+        signedInAsTech.getByText(new RegExp(`Today's Stops \\(${stops.length + extrasCount}\\)`, "i")),
       ).toBeVisible({ timeout: 15_000 });
     }
   });

@@ -233,7 +233,22 @@ function useGoogleMapsScript(apiKey: string): { isLoaded: boolean; loadError: Er
       window.setTimeout(waitForGoogle, 100);
     };
     if (existing) { waitForGoogle(); return; }
-    win.__poolieGoogleMapsReady = () => setIsLoaded(true);
+    // `loading=async` (set on the script URL below) means this callback fires
+    // when the BOOTSTRAP is ready, not when google.maps.Map exists. The Map
+    // class is attached only after importLibrary("maps") resolves. Reporting
+    // "loaded" here directly meant the map effect ran `new maps.Map(...)`
+    // against undefined and threw "maps.Map is not a constructor" on every
+    // page load -- the smoke test caught it. Wait for the library, then report.
+    win.__poolieGoogleMapsReady = () => {
+      const g = win.google?.maps;
+      if (g && typeof g.importLibrary === "function") {
+        g.importLibrary("maps")
+          .then(() => setIsLoaded(true))
+          .catch(() => setLoadError(new Error("Google Maps failed to load")));
+      } else {
+        setIsLoaded(true);
+      }
+    };
     const params = new URLSearchParams({
       key: apiKey,
       loading: "async",

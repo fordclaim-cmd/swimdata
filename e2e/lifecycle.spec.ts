@@ -135,6 +135,13 @@ async function chooseOption(label: string): Promise<boolean> {
       await option.first().click();
       return true;
     }
+    // Close this dropdown before trying the next trigger. Radix treats a click
+    // on another trigger while a menu is open as an OUTSIDE click: it dismisses
+    // the open menu and does NOT open the new one. Without this, whichever
+    // combobox came first on the page (the assignee picker, here) stayed open
+    // and every later trigger -- including the status select this helper was
+    // written for -- was silently skipped, so "Closed" was never on screen.
+    await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
   }
   return false;
