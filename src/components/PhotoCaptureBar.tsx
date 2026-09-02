@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks/useAuth";
 import { uploadPhotoWithOutbox } from "@/lib/photo-outbox";
+import { normalizePhotoPhase, type PhotoTag } from "@/lib/photo-tags";
 import { captureGeotag } from "@/lib/image-compress";
 import {
   isNativeQueueAvailable,
@@ -39,7 +40,7 @@ interface Props {
   locations: CaptureBarLocation[];
   /** Customer (contact) names keyed by id — makes pools searchable by contact. */
   customerNames?: Record<string, string>;
-  tagOptions?: string[];
+  tagOptions?: ReadonlyArray<PhotoTag>;
   onUploaded?: () => void;
 }
 
@@ -151,7 +152,7 @@ export function PhotoCaptureBar({ locations, customerNames = {}, tagOptions = []
           locationId,
           uploadedBy: user?.id ?? null,
           companyId,
-          category: tag === "none" ? null : tag,
+          category: normalizePhotoPhase(tag),
           geo,
         };
         if (p.kind === "staged" && isNativeQueueAvailable()) {
@@ -325,7 +326,7 @@ export function PhotoCaptureBar({ locations, customerNames = {}, tagOptions = []
                   <SelectTrigger><SelectValue placeholder="No tag" /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="none">No tag</SelectItem>
-                    {tagOptions.map((t) => <SelectItem key={t} value={t}>{t}</SelectItem>)}
+                    {tagOptions.map((t) => <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>)}
                   </SelectContent>
                 </Select>
               </div>

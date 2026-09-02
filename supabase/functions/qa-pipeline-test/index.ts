@@ -174,7 +174,7 @@ Deno.serve(async (req) => {
         tax_rate: 0,
         discount_amount: 0,
         amount_total: 0,
-        deposit_mode: "percent",
+        deposit_mode: "deposit",
         deposit_type: "percent",
         deposit_value: 25,
         created_by: caller.userId,

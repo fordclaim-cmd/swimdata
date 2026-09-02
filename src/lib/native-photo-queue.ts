@@ -25,6 +25,7 @@ import { compressImage } from "@/lib/image-compress";
 import { injectExif } from "@/lib/exif";
 import { sha256Hex, findDuplicatePhoto, isDuplicatePhotoError } from "@/lib/photo-hash";
 import type { UploadLocationPhotoOpts } from "@/lib/upload-location-photo";
+import { normalizePhotoPhase } from "@/lib/photo-tags";
 
 const QUEUE_KEY = "ppp_photo_queue_v1";
 const STAGE_KEY = "ppp_photo_staging_v1";
@@ -452,7 +453,7 @@ async function writeRow(item: NativeQueueItem): Promise<boolean> {
       property_id: item.opts.locationId as string,
       storage_path: `${BUCKET}/${item.storagePath}`,
       taken_by: item.opts.uploadedBy,
-      phase: item.opts.category ?? null,
+      phase: normalizePhotoPhase(item.opts.category),
       caption: item.opts.caption ?? null,
       visit_id: item.opts.visitId ?? null,
       job_id: item.opts.jobId ?? null,

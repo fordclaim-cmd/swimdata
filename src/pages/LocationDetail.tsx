@@ -69,6 +69,7 @@ import { saveBlob } from "@/lib/save-file";
 import { EQUIPMENT_SLOTS, scanImage, blobToDataUrl, upsertScannedEquipment, consolidateEquipment, scanPendingEquipmentPhotos } from "@/lib/equipment-scan";
 import { parseDateOnly, toDateOnlyString } from "@/lib/date-only";
 import { displayStatus, MISSED_LABEL } from "@/lib/visit-status";
+import { PHOTO_TAGS, normalizePhotoPhase, photoPhaseLabel } from "@/lib/photo-tags";
 
 /**
  * Sentinel for the technician select when the pool's days are split between
@@ -544,7 +545,6 @@ export default function LocationDetail() {
   };
 
   // Photo upload
-  const PHOTO_TAGS = ["Untagged", "Before and After", "Equipment", "Water Condition"];
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -569,7 +569,7 @@ export default function LocationDetail() {
           locationId: id,
           uploadedBy: user?.id ?? null,
           companyId,
-          category: photoCategory !== "untagged" ? photoCategory : null,
+          category: normalizePhotoPhase(photoCategory),
           waterBodyId: bodyIdFor(activeBody),
         }, geoPromise);
       } catch (e: any) {
@@ -578,7 +578,7 @@ export default function LocationDetail() {
             locationId: id,
             uploadedBy: user?.id ?? null,
             companyId,
-            category: photoCategory !== "untagged" ? photoCategory : null,
+            category: normalizePhotoPhase(photoCategory),
             waterBodyId: bodyIdFor(activeBody),
             geo: await geoPromise,
           });
@@ -591,7 +591,9 @@ export default function LocationDetail() {
       if (!result) { toast({ title: `Upload failed: ${file.name}`, variant: "destructive" }); continue; }
       const storedPath = result.storedPath;
 
-      if (photoCategory === "Equipment") {
+      // Compared to the stored VALUE. This used to compare against the label
+      // "Equipment" while the select stored "equipment", so the scan never ran.
+      if (normalizePhotoPhase(photoCategory) === "equipment") {
         setScanning(true);
         try {
           const items = await scanImage(await blobToDataUrl(file));
@@ -1398,7 +1400,8 @@ export default function LocationDetail() {
                 <Select value={photoCategory} onValueChange={setPhotoCategory}>
                   <SelectTrigger className="w-40 h-8 text-xs"><SelectValue /></SelectTrigger>
                   <SelectContent>
-                    {PHOTO_TAGS.map((t) => <SelectItem key={t} value={t.toLowerCase().replace(/ /g, "_") || "untagged"}>{t}</SelectItem>)}
+                    <SelectItem value="untagged">Untagged</SelectItem>
+                    {PHOTO_TAGS.map((t) => <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>)}
                   </SelectContent>
                 </Select>
                 <Button size="sm" variant="outline" onClick={() => photoRef.current?.click()} disabled={photoUploading || scanning}>
@@ -1408,10 +1411,10 @@ export default function LocationDetail() {
               </>
             )}
             <div className="flex gap-1 ml-auto">
-              {["all", "untagged", ...PHOTO_TAGS.slice(1).map(t => t)].map((tag) => (
+              {["all", "untagged", ...PHOTO_TAGS.map((t) => t.value)].map((tag) => (
                 <button key={tag} onClick={() => setActivePhotoTag(tag)}
                   className={`px-2 py-1 text-[10px] font-medium rounded ${activePhotoTag === tag ? "bg-primary text-primary-foreground" : "bg-muted text-muted-foreground hover:bg-muted/80"}`}>
-                  {tag === "all" ? "All" : tag}
+                  {tag === "all" ? "All" : tag === "untagged" ? "Untagged" : photoPhaseLabel(tag)}
                 </button>
               ))}
             </div>
@@ -1431,7 +1434,7 @@ export default function LocationDetail() {
                         <span className="text-[9px] text-white/90 truncate">{p.uploader_name}</span>
                       </div>
                     </div>
-                    {p.category && <span className="absolute top-1 right-1 text-[8px] font-semibold bg-primary/80 text-white px-1.5 py-0.5 rounded">{p.category}</span>}
+                    {p.category && <span className="absolute top-1 right-1 text-[8px] font-semibold bg-primary/80 text-white px-1.5 py-0.5 rounded">{photoPhaseLabel(p.category)}</span>}
                     <button
                       onClick={() => downloadPhoto(p)}
                       className="absolute top-1 left-1 p-1 rounded bg-black/60 text-white opacity-0 group-hover:opacity-100 transition-opacity hover:bg-black/80"

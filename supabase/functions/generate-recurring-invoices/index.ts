@@ -221,6 +221,8 @@ serve(async (req) => {
             stripe_customer_id: stripeCustomerId,
             status: "draft",
             amount_due: amount,
+            // subtotal_cents is derived by nothing (no trigger, not generated); a writer that leaves it 0 understates the first report that sums it.
+            subtotal_cents: amount,
             currency: "usd",
             due_date: dueDateStr,
             description: cfg.description || "Monthly Pool Service",

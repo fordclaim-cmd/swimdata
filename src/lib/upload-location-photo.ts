@@ -6,6 +6,7 @@ import { generateAndUploadDerivatives } from "@/lib/photo-derivatives";
 import { Capacitor } from "@capacitor/core";
 import { getUploadConditions } from "@/lib/upload-conditions";
 import { sha256Hex, findDuplicatePhoto, isDuplicatePhotoError } from "@/lib/photo-hash";
+import { normalizePhotoPhase } from "@/lib/photo-tags";
 
 export type UploadLocationPhotoOpts = {
   /** Null means "unassigned" — the photo isn't tied to a pool yet. */
@@ -236,7 +237,9 @@ export async function uploadLocationPhoto(
       property_id: opts.locationId as string,
       storage_path: storedPath,
       taken_by: opts.uploadedBy,
-      phase: opts.category ?? null,
+      // Through the ONE vocabulary. The column's CHECK refuses anything else,
+      // and the tag arrives here from three screens and an offline outbox.
+      phase: normalizePhotoPhase(opts.category),
       caption: opts.caption ?? null,
       visit_id: opts.visitId ?? null,
       job_id: opts.jobId ?? null,
