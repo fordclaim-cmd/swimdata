@@ -427,23 +427,16 @@ test.describe("customer reports", () => {
   });
 
   test("the settings tab lists eligible pools and nothing is sent", async ({ signedIn }) => {
-    // Both reads before goto — see the note in the revenue test.
-    const settings = await restSelect(signedIn, "customer_report_settings?select=id&limit=1");
+    // Read before goto — see the note in the revenue test.
     // Same join the tab uses (customers!inner): a pool with no customer row
     // is not listed, so it must not be expected either.
     const active = await restSelectAll<{ id: string }>(signedIn, "locations?select=id,customers!inner(id)&active=eq.true");
 
-    // CustomerReportsTab renders behind `loading || !settings`, and `settings`
-    // is only set when customer_report_settings HAS a row. A tenant that has
-    // never saved a template therefore gets a spinner forever — no Eligible
-    // Pools list, so no way to opt a pool in, so no way to ever need the
-    // template. That is a defect in the tab, not a selector problem here, and
-    // it is what the fixture tenant currently shows. Skipping names it; the
-    // assertions below are the contract once a row exists.
-    test.skip(
-      settings.length === 0,
-      "customer_report_settings has no row for this tenant, and CustomerReportsTab spins forever without one (render gate `loading || !settings`). Save a template once, or fix the gate, to enable this test.",
-    );
+    // CustomerReportsTab used to render behind `loading || !settings`, and a
+    // tenant that had never saved a template -- every new tenant, this fixture
+    // included -- got a spinner forever. It now starts from defaults when the
+    // row is absent, so this runs unconditionally: a fresh tenant must see the
+    // Eligible Pools list, or nobody can ever opt a pool in.
 
     const net = NetworkWatcher.attach(signedIn);
     await signedIn.goto("/reports/customer-reports");
