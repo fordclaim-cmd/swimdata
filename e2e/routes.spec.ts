@@ -1,4 +1,6 @@
-import { test, expect } from "./fixtures/auth";
+import { test, expect, getCreds } from "./fixtures/auth";
+import { NetworkWatcher, settle } from "./fixtures/network";
+import { restSelect } from "./fixtures/api";
 
 /**
  * Route Dashboard — the admin view of the crew.
@@ -106,10 +108,45 @@ test.describe("route dashboard", () => {
 });
 
 test("my-routes shows only the signed-in user's own work", async ({ signedIn }) => {
+  // The owner has no route assignments, so this board is legitimately empty --
+  // which is exactly why "URL is right and body is visible" proved nothing
+  // about whose work it shows. `visits` RLS is tenant-wide, not per-tech; the
+  // only thing keeping the whole crew's day off this page is the client's own
+  // agent_id filter. So assert the filter, the way field.spec does for a
+  // technician: the board's visits GET -- the one dated today -- must name the
+  // signed-in profile. A change that widens that query for admins only -- the
+  // leak the old comment named -- shows up here as today's URL without it.
+  //
+  // Not "every visits GET": the page also warms the offline caches, and for an
+  // admin that includes the crew-wide week that /routes/dashboard shows them
+  // anyway (useWeekRoutePrewarm gates it on the same canViewAllRoutes).
+  //
+  // restSelect BEFORE goto: its first call in a worker learns the project URL
+  // from a live request by visiting /customers.
+  const owner = (await restSelect(
+    signedIn,
+    `profiles?select=id&email=eq.${encodeURIComponent(getCreds().email)}`,
+  )) as Array<{ id: string }>;
+  const ownerId = owner[0]?.id;
+  expect(ownerId, "the owner account has no profile row in this tenant").toBeTruthy();
+
+  const net = NetworkWatcher.attach(signedIn);
   await signedIn.goto("/my-routes");
-  // Not a bug when empty: an owner has no route assignments, and "My Routes"
-  // filtering to the current user is the intended behaviour. Asserted so a
-  // future change that leaks other techs' stops here gets caught.
+  await settle(signedIn);
   await expect(signedIn).toHaveURL(/\/my-routes/);
-  await expect(signedIn.locator("body")).toBeVisible();
+
+  const d = new Date();
+  const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const asked = net.forResource("visits").filter((c) => c.method === "GET");
+  const board = asked.filter((c) => c.url.includes(`scheduled_date=eq.${today}`));
+  expect(
+    board.length,
+    `My Routes never asked for today's visits:\n${asked.map((c) => c.url).join("\n")}`,
+  ).toBeGreaterThan(0);
+  const unscoped = board.filter((c) => !c.url.includes(`agent_id=eq.${ownerId}`));
+  expect(
+    unscoped.map((c) => c.url),
+    "today's visits query on My Routes did not name the signed-in user",
+  ).toEqual([]);
+  expect(net.failures(), net.failures().join("\n")).toEqual([]);
 });

@@ -659,3 +659,35 @@ test.describe("client portal tokens", () => {
     ).toBeVisible({ timeout: 20_000 });
   });
 });
+
+test.describe("platform console", () => {
+  // The only endpoint on the platform that reads across every tenant. Its
+  // refusal of an ordinary tenant account lived in the function alone and was
+  // executed by nothing: the unit test mocks usePlatformAdmin and proves only
+  // that the sidebar entry hides. These drive the real function with real
+  // sessions. Each must be a 403 -- and a 403 whose body carries none of the
+  // roster. If the allow-list read ever fails OPEN, the status is the least of
+  // what leaks.
+  const ROSTER_FIELDS = /"mrr"|"pool_count"|"plan"|"companies"/i;
+
+  test("refuses the tenant owner", async ({ signedIn }) => {
+    await signedIn.goto("/home");
+    const res = await invokeFunction(signedIn, "platform-console", { action: "overview" });
+    expect(res.status, `the tenant owner reached the platform console: ${res.body.slice(0, 200)}`).toBe(403);
+    expect(res.body).not.toMatch(ROSTER_FIELDS);
+  });
+
+  test("refuses the manager seat", async ({ signedInAsManager }) => {
+    await signedInAsManager.goto("/home");
+    const res = await invokeFunction(signedInAsManager, "platform-console", { action: "overview" });
+    expect(res.status, `a manager reached the platform console: ${res.body.slice(0, 200)}`).toBe(403);
+    expect(res.body).not.toMatch(ROSTER_FIELDS);
+  });
+
+  test("refuses a technician", async ({ signedInAsTech }) => {
+    await signedInAsTech.goto("/home");
+    const res = await invokeFunction(signedInAsTech, "platform-console", { action: "overview" });
+    expect(res.status, `a technician reached the platform console: ${res.body.slice(0, 200)}`).toBe(403);
+    expect(res.body).not.toMatch(ROSTER_FIELDS);
+  });
+});

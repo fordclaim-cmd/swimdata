@@ -4,6 +4,7 @@ import { createClient } from "npm:@supabase/supabase-js@2.57.2";
 import { checkoutOutcome, failedPaymentNote, inFlightPaymentNote } from "./checkout-outcome.ts";
 import { invokeFunction } from "../_shared/invoke-function.ts";
 import { depositDescriptionMatcher, DEPOSIT_DESCRIPTION_PREFILTER } from "../_shared/deposit-matcher.ts";
+import { isDepositInvoiceDescription, pickRefundedDepositQuote, type RefundableQuote } from "../_shared/deposit-refund.ts";
 import {
   type DepositInvoiceRow,
   judgeDepositCapture,
@@ -260,7 +261,7 @@ async function uncreditRefundedDeposit(opts: {
   if (refundedCents <= 0) return;
   // Only deposit invoices carry a quote ledger. An ordinary invoice refund has
   // nothing to un-credit and must not go looking.
-  if (!description || !description.toUpperCase().includes("DEPOSIT FOR QUOTE")) return;
+  if (!isDepositInvoiceDescription(description)) return;
   if (!companyId || !customerId) {
     console.error(
       `charge.refunded: a deposit invoice was refunded ${refundedCents} cents but its tenant or customer is unknown, so quotes.deposit_paid_cents was NOT decremented`,
@@ -281,19 +282,20 @@ async function uncreditRefundedDeposit(opts: {
     );
     return;
   }
-  const matches = (quotes || []).filter((q: { id: string; quote_number: number | null }) =>
-    depositDescriptionMatcher(q.id, q.quote_number)(description),
-  );
-  if (matches.length !== 1) {
+  // EXACTLY ONE quote, or nothing is written. The pick and the arithmetic are
+  // _shared/deposit-refund.ts, pinned by src/test/edge-money/deposit-refund.test.ts.
+  const pick = pickRefundedDepositQuote((quotes || []) as RefundableQuote[], description, refundedCents);
+  if (pick.kind !== "match") {
+    const matched = pick.kind === "ambiguous" || pick.kind === "no_match" ? pick.quoteIds : [];
     console.error(
-      `charge.refunded: deposit invoice ${invoiceId} was refunded ${refundedCents} cents but its description matches ${matches.length} quotes, so no deposit ledger was decremented — the quote will keep reporting the refunded deposit as paid`,
-      { invoiceId, description, companyId, customerId, matchedQuoteIds: matches.map((q: { id: string }) => q.id), ...context },
+      `charge.refunded: deposit invoice ${invoiceId} was refunded ${refundedCents} cents but its description matches ${matched.length} quotes, so no deposit ledger was decremented — the quote will keep reporting the refunded deposit as paid`,
+      { invoiceId, description, companyId, customerId, matchedQuoteIds: matched, ...context },
     );
     return;
   }
 
-  const quote = matches[0] as { id: string; deposit_paid_cents: number | null };
-  const next = Math.max(0, (Number(quote.deposit_paid_cents) || 0) - refundedCents);
+  const quote = pick.quote;
+  const next = pick.nextDepositPaidCents;
   // Row count CHECKED. A PostgREST UPDATE that matches no row is a SUCCESS in
   // Postgres, and this is the only write that can make the ledger go down.
   const { data: rows, error: ledgerErr } = await supabase

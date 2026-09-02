@@ -37,8 +37,11 @@ test.describe("settings → billing", () => {
 
     const usage = net.forResource("v_company_usage");
     expect(usage.length, "billing did not query v_company_usage").toBeGreaterThan(0);
-    // The view is fenced to the caller's own tenant. A 4xx would mean the fence
-    // broke; the fence itself is asserted server-side, not here.
+    // The view is fenced to the caller's own tenant by its own WHERE clause --
+    // it is NOT security_invoker, so RLS does not apply to it. A 4xx would mean
+    // the fence broke. The fence itself is asserted server-side by
+    // supabase/tests/tenant_isolation.sql (assertions 10-12), and the
+    // row-count half of it by the next test.
     expect(usage.every((c) => c.status < 400), net.failures().join("\n")).toBe(true);
   });
 
@@ -48,11 +51,19 @@ test.describe("settings → billing", () => {
     // navigating to /customers. Called after the panel was on screen it walked
     // the browser off the page mid-test, and every assertion below then failed
     // looking for a <main> that belongs to a different screen.
-    const [usage] = (await restSelect(
+    const usageRows = (await restSelect(
       signedIn,
       "v_company_usage?select=plan,pool_limit,pool_count",
     )) as Array<{ plan: string; pool_limit: number | null; pool_count: number }>;
-    expect(usage, "v_company_usage returned no row for the signed-in tenant").toBeTruthy();
+    // EXACTLY one. This view runs as its owner, not as the caller, so the only
+    // thing between this tenant and every other tenant's plan is the WHERE in
+    // its body. Taking rows[0] would pass with two rows and never say which
+    // tenant it was looking at.
+    expect(
+      usageRows.length,
+      `v_company_usage must return exactly the signed-in tenant's row, got ${usageRows.length}`,
+    ).toBe(1);
+    const [usage] = usageRows;
 
     await signedIn.goto("/settings?tab=billing");
     await settle(signedIn);

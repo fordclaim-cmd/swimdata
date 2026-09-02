@@ -49,6 +49,14 @@ test.describe("role mapping", () => {
     // the subscription is the owner's call, and both billing edge functions
     // require the owner company_role anyway. If Billing shows up here, the
     // gating regressed and a dispatcher can reach the company card.
+    //
+    // The positive half FIRST. An expired session bounced to /auth, or a
+    // settings page that threw into an error boundary, also shows zero Billing
+    // buttons; without something the manager must see, toHaveCount(0) passes
+    // for the wrong reason.
+    await expect(
+      signedInAsManager.getByRole("button", { name: /^profile$/i }).first(),
+    ).toBeVisible({ timeout: 15_000 });
     await expect(
       signedInAsManager.getByRole("button", { name: /^billing$/i }),
     ).toHaveCount(0);
@@ -82,6 +90,10 @@ test.describe("technician", () => {
   test("is bounced from Leads, which is admin or manager", async ({ signedInAsTech }) => {
     await signedInAsTech.goto("/leads");
     expect(await wasBounced(signedInAsTech, "/leads")).toBe(true);
+    // AdminManagerRoute sends everyone else to /home. Without this line a
+    // session that had dropped to /auth also "was bounced" and the guard
+    // never ran.
+    await expect(signedInAsTech).toHaveURL(/\/home/);
   });
 
   test("is not offered Billing in settings", async ({ signedInAsTech }) => {
@@ -89,7 +101,10 @@ test.describe("technician", () => {
     await settle(signedInAsTech);
 
     // Business Management is admin/manager only, so a technician should see
-    // neither it nor the billing entry inside it.
+    // neither it nor the billing entry inside it. Profile is what every seat
+    // gets; asserting it first is what makes the zero below mean "hidden"
+    // rather than "the page never rendered".
+    await expect(signedInAsTech.getByRole("button", { name: /^profile$/i }).first()).toBeVisible({ timeout: 15_000 });
     await expect(signedInAsTech.getByRole("button", { name: /^billing$/i })).toHaveCount(0);
   });
 

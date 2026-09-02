@@ -11,6 +11,7 @@ import {
   overCaptureNote,
   reconcileDepositPaid,
 } from "../_shared/deposit-reconciliation.ts";
+import { decidePortalCredit } from "../_shared/portal-payment-credit.ts";
 import {
   DEPOSIT_DESCRIPTION_PREFILTER,
   depositDescriptionMatcher,
@@ -825,25 +826,34 @@ Deno.serve(async (req) => {
         // amount_paid a second time and inserts a second ledger row — off a
         // page refresh. Answer 503 so the browser can retry the whole
         // re-entrant action once the read works, rather than credit blind.
-        if (alreadyErr) {
+        //
+        // The decision is made in _shared/portal-payment-credit.ts from plain
+        // values and pinned by src/test/edge-money/portal-payment-credit.test.ts:
+        // a failed guard read is 503 (never "not booked"); an existing ledger
+        // row is a no-op; otherwise credit ONLY the base amount (the surcharge
+        // is a processor fee, not invoice credit) and ADD it to what was
+        // already paid. That last word is the second regression this pins: an
+        // assignment here recorded a $680 invoice part-paid $200 in the office,
+        // then paid off in the portal, as $480 paid and "paid" — $200 gone.
+        const decision = decidePortalCredit({
+          intentStatus: intent.status,
+          baseAmountCents: Number(intent.metadata?.base_amount_cents) || null,
+          invoice,
+          alreadyBooked: alreadyErr ? null : Boolean(already),
+        });
+        if (decision.kind === "guard_unreadable") {
           console.error("[client-portal] duplicate-credit guard failed; refusing to credit", {
             paymentIntentId: intent.id,
             invoiceId: invoice.id,
             error: alreadyErr,
           });
-          return json({ error: "Could not confirm this payment; please refresh in a moment" }, 503);
+          return json({ error: "Could not confirm this payment; please refresh in a moment" }, decision.httpStatus);
         }
-        if (already) return json({ status: intent.status, already_recorded: true });
-
-        // Credit only the base (invoice) amount; the surcharge is a processor
-        // fee, not invoice credit.
-        const baseAmount = Number(intent.metadata?.base_amount_cents) || invoice.amount_due;
-        // ADD to what was already paid. This used to overwrite `amount_paid`,
-        // which silently erased any earlier partial payment: a $680 invoice
-        // part-paid $200 in the office, then paid off here, ended up recorded
-        // as $480 paid and marked "paid" — $200 gone from the books.
-        const newPaid = (invoice.amount_paid || 0) + baseAmount;
-        const fullyPaid = newPaid >= (invoice.amount_due || 0);
+        if (decision.kind === "already_recorded") return json({ status: intent.status, already_recorded: true });
+        if (decision.kind !== "credit") return json({ status: intent.status });
+        const baseAmount = decision.creditCents;
+        const newPaid = decision.newPaidCents;
+        const fullyPaid = decision.fullyPaid;
 
         // The result of this write is CHECKED, and it is the one the linter
         // cannot see: there is no destructured `data` here, so the rule stays
