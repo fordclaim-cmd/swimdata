@@ -537,6 +537,8 @@ serve(async (req) => {
           customer_id: state.quote.customer_id,
           property_id: state.quote.property_id,
           amount_due: chargeCents,
+          // subtotal_cents is derived by nothing (no trigger, not generated); a writer that leaves it 0 understates the first report that sums it.
+          subtotal_cents: chargeCents,
           amount_paid: chargeCents,
           status: "paid",
           paid_at: new Date().toISOString(),

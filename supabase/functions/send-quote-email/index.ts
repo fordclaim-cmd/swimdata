@@ -106,13 +106,12 @@ Deno.serve(async (req) => {
       .eq("customer_id", quote.customer_id)
       .eq("company_id", caller.companyId)
       .maybeSingle();
-    // client_portal_tokens has no unique key on (company_id, customer_id) —
-    // only on token — so `existing` being undefined sends us down the INSERT
-    // branch and gives the customer a SECOND live portal token. That is not a
-    // one-off: this same .maybeSingle() then answers PGRST116 "multiple rows"
-    // for that customer from then on, which discards again and inserts again.
-    // One transient read failure would poison the customer's portal link
-    // permanently, so refuse rather than mint.
+    // client_portal_tokens_customer_uk (migration 20260831192410) makes
+    // (company_id, customer_id) unique, so a duplicate live token is now
+    // structurally impossible: a second INSERT raises 23505 instead of wedging
+    // this customer's sends with PGRST116 for good. Refusing to mint on a read
+    // error stays anyway -- a transient failure should surface as a retryable
+    // error, never as a token minted on a guess.
     if (existingErr) {
       console.error("[send-quote-email] portal token lookup failed", {
         companyId: caller.companyId,

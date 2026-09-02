@@ -1596,6 +1596,8 @@ Deno.serve(async (req) => {
         customer_id: customerId,
         status: "paid",
         amount_due: baseAmount,
+        // subtotal_cents is derived by nothing (no trigger, not generated); a writer that leaves it 0 understates the first report that sums it.
+        subtotal_cents: baseAmount,
         amount_paid: baseAmount,
         currency: "usd",
         description: depositDescription,

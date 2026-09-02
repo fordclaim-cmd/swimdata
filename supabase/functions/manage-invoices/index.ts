@@ -647,9 +647,9 @@ serve(async (req) => {
         .eq("customer_id", inv.customer_id)
         .eq("company_id", companyId)
         .maybeSingle();
-      // See send-quote-email: no unique key on (company_id, customer_id), so a
-      // discarded error mints a duplicate live token and every later read of
-      // this row answers PGRST116 for good.
+      // See send-quote-email: (company_id, customer_id) is unique since
+      // 20260831192410, so a duplicate token is impossible. Refusing on a read
+      // error stays so a transient failure surfaces instead of minting on a guess.
       if (existingErr) {
         console.error("[manage-invoices] portal token lookup failed", { companyId, customerId: inv.customer_id, error: existingErr });
         throw new Error("Could not read the client's portal token");

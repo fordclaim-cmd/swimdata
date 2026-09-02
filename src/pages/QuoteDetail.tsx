@@ -375,7 +375,7 @@ export default function QuoteDetail() {
     setEditTaxRate(Number(quote?.tax_rate) || 0);
     setEditShowTax((Number(quote?.tax_rate) || 0) > 0);
     setEditDepositMode(quote?.deposit_mode === "deposit" ? "deposit" : "none");
-    setEditDepositType(quote?.deposit_type === "flat" ? "flat" : "percent");
+    setEditDepositType(quote?.deposit_type === "percent" ? "percent" : "flat");
     setEditDepositValue(Number(quote?.deposit_value) || 0);
     setEditingLineItems(true);
   };

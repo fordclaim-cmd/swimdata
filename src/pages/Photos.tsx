@@ -26,6 +26,7 @@ import { injectExif } from "@/lib/exif";
 import { useAuth } from "@/hooks/useAuth";
 import { softDeletePhotos, restorePhotos } from "@/lib/photo-trash";
 import { PhotoCaptureBar } from "@/components/PhotoCaptureBar";
+import { PHOTO_TAGS, normalizePhotoPhase, photoPhaseLabel } from "@/lib/photo-tags";
 
 interface Photo {
   id: string;
@@ -70,7 +71,8 @@ interface Job {
   job_number: number;
 }
 
-const TAG_OPTIONS = ["Before & After", "Equipment", "Water Condition", "Repair", "General", "Issue"];
+// Values are stored and filtered on; labels are shown. src/lib/photo-tags.ts is the one list.
+const TAG_OPTIONS = PHOTO_TAGS;
 
 async function prepareDownloadBlob(photo: Photo, blob: Blob): Promise<Blob> {
   if (photo.media_type === "video") return blob;
@@ -396,7 +398,7 @@ export default function Photos() {
   async function assignTag(photo: Photo, tag: string) {
     const { data, error } = await supabase
       .from("location_photos")
-      .update({ category: tag })
+      .update({ category: normalizePhotoPhase(tag) })
       .eq("id", photo.id)
       .is("deleted_at", null)
       .select("id");
@@ -407,7 +409,7 @@ export default function Photos() {
       invalidatePhotos();
     } else {
       invalidatePhotos();
-      toast.success("Tag assigned", { description: `Tagged as "${tag}"` });
+      toast.success("Tag assigned", { description: `Tagged as "${photoPhaseLabel(tag)}"` });
     }
     setTagDialogPhoto(null);
   }
@@ -416,7 +418,7 @@ export default function Photos() {
     const ids = [...selectedIds];
     const { data, error } = await supabase
       .from("location_photos")
-      .update({ category: tag })
+      .update({ category: normalizePhotoPhase(tag) })
       .in("id", ids)
       .is("deleted_at", null)
       .select("id");
@@ -428,8 +430,8 @@ export default function Photos() {
       toast.success("Tags assigned", {
         description:
           tagged === ids.length
-            ? `${tagged} photos tagged as "${tag}"`
-            : `${tagged} of ${ids.length} photos tagged as "${tag}" -- the rest are in the trash`,
+            ? `${tagged} photos tagged as "${photoPhaseLabel(tag)}"`
+            : `${tagged} of ${ids.length} photos tagged as "${photoPhaseLabel(tag)}" -- the rest are in the trash`,
       });
     }
     setBulkTagDialog(false);
@@ -865,7 +867,7 @@ export default function Photos() {
               <SelectContent>
                 <SelectItem value="all">All Tags</SelectItem>
                 {TAG_OPTIONS.map((t) => (
-                  <SelectItem key={t} value={t}>{t}</SelectItem>
+                  <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>
                 ))}
               </SelectContent>
             </Select>
@@ -1048,7 +1050,7 @@ export default function Photos() {
                                       {photo.category && !isSelected && (
                                         <div className="absolute top-1.5 right-1.5">
                                           <Badge variant="secondary" className="text-[9px] px-1.5 py-0 bg-white/90 text-foreground font-semibold shadow-xs backdrop-blur">
-                                            {photo.category}
+                                            {photoPhaseLabel(photo.category)}
                                           </Badge>
                                         </div>
                                       )}
@@ -1111,14 +1113,14 @@ export default function Photos() {
           <div className="grid grid-cols-2 gap-2 pt-2">
             {TAG_OPTIONS.map((tag) => (
               <Button
-                key={tag}
-                variant={tagDialogPhoto?.category === tag ? "default" : "outline"}
+                key={tag.value}
+                variant={tagDialogPhoto?.category === tag.value ? "default" : "outline"}
                 size="sm"
                 className="justify-start text-sm"
-                onClick={() => tagDialogPhoto && assignTag(tagDialogPhoto, tag)}
+                onClick={() => tagDialogPhoto && assignTag(tagDialogPhoto, tag.value)}
               >
                 <Tag className="h-3.5 w-3.5 mr-2" />
-                {tag}
+                {tag.label}
               </Button>
             ))}
           </div>
@@ -1133,9 +1135,9 @@ export default function Photos() {
           </DialogHeader>
           <div className="grid grid-cols-2 gap-2 pt-2">
             {TAG_OPTIONS.map((tag) => (
-              <Button key={tag} variant="outline" size="sm" className="justify-start text-sm" onClick={() => bulkAssignTag(tag)}>
+              <Button key={tag.value} variant="outline" size="sm" className="justify-start text-sm" onClick={() => bulkAssignTag(tag.value)}>
                 <Tag className="h-3.5 w-3.5 mr-2" />
-                {tag}
+                {tag.label}
               </Button>
             ))}
           </div>
