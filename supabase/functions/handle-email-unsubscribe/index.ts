@@ -90,7 +90,44 @@ Deno.serve(async (req) => {
   }
 
   // POST: Process the unsubscribe
-  // Atomic check-and-update to avoid TOCTOU race
+  //
+  // ORDER MATTERS, and it used to be backwards. The token was burned FIRST,
+  // then the suppression upsert ran -- and that upsert could never succeed:
+  // it sent no company_id, suppressed_emails carries a set_company_id BEFORE
+  // INSERT trigger that raises on a null tenant, and its unique key is
+  // (company_id, email), not (email), so `onConflict: 'email'` was a 42P10
+  // even before the trigger got a say. Every unsubscribe click consumed the
+  // token, answered 500, and left the address UN-suppressed; a second click
+  // answered "already_unsubscribed". The customer could not get out, and
+  // the platform kept mailing an address that had asked it to stop.
+  //
+  // Now: suppress first, under the token's own tenant and the real unique
+  // key. Only once that has landed is the token marked used. A failure
+  // leaves the token live so the customer can simply click again.
+  const { error: suppressError } = await supabase
+    .from('suppressed_emails')
+    .upsert(
+      {
+        company_id: tokenRecord.company_id,
+        email: tokenRecord.email.toLowerCase(),
+        reason: 'unsubscribe',
+      },
+      { onConflict: 'company_id,email' },
+    )
+
+  if (suppressError) {
+    console.error('Failed to suppress email', {
+      error: suppressError,
+      email: tokenRecord.email,
+      companyId: tokenRecord.company_id,
+    })
+    return jsonResponse({ error: 'Failed to process unsubscribe' }, 500)
+  }
+
+  // Atomic check-and-update so two clicks on the same link cannot both claim
+  // to have done the work. By this point the address IS suppressed, so a
+  // failure here is bookkeeping, not a customer-facing one, and is logged
+  // rather than turned into a 500 the customer would act on by clicking again.
   const { data: updated, error: updateError } = await supabase
     .from('email_unsubscribe_tokens')
     .update({ used_at: new Date().toISOString() })
@@ -100,31 +137,12 @@ Deno.serve(async (req) => {
     .maybeSingle()
 
   if (updateError) {
-    console.error('Failed to mark token as used', { error: updateError, token })
-    return jsonResponse({ error: 'Failed to process unsubscribe' }, 500)
+    console.error('Suppressed, but failed to mark token as used', { error: updateError, token })
+  } else if (!updated) {
+    return jsonResponse({ success: true, reason: 'already_unsubscribed' })
   }
 
-  if (!updated) {
-    return jsonResponse({ success: false, reason: 'already_unsubscribed' })
-  }
-
-  // Add email to suppressed list (upsert to handle duplicates)
-  const { error: suppressError } = await supabase
-    .from('suppressed_emails')
-    .upsert(
-      { email: tokenRecord.email.toLowerCase(), reason: 'unsubscribe' },
-      { onConflict: 'email' },
-    )
-
-  if (suppressError) {
-    console.error('Failed to suppress email', {
-      error: suppressError,
-      email: tokenRecord.email,
-    })
-    return jsonResponse({ error: 'Failed to process unsubscribe' }, 500)
-  }
-
-  console.log('Email unsubscribed', { email: tokenRecord.email })
+  console.log('Email unsubscribed', { email: tokenRecord.email, companyId: tokenRecord.company_id })
 
   return jsonResponse({ success: true })
 })
