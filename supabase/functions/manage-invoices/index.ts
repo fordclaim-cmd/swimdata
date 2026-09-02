@@ -692,7 +692,14 @@ serve(async (req) => {
       }
 
       // Build portal URL — origin sent by client
-      const origin = body.origin || req.headers.get("origin") || "";
+      // appUrl(), never the request. This was `body.origin || Origin header || ""`,
+      // and the link it builds carries the customer's 90-day portal token -- the
+      // entire authentication for their invoices and card/ACH payment surface.
+      // An office user could post {origin: "https://anything"} and the platform's
+      // own branded email delivered that credential to a host we do not control;
+      // a caller with no Origin header mailed a relative, dead link and the
+      // invoice still flipped to sent. The product has exactly one origin.
+      const origin = appUrl();
       const portalUrl = `${origin}/portal/${token}?invoice=${inv.id}`;
 
       const firstName = (customer.business_name || customer.name || "").split(" ")[0] || "there";
@@ -2045,7 +2052,14 @@ serve(async (req) => {
       }
       const allocMeta = Object.fromEntries(allocChunks.map((c, i) => [`alloc_${i}`, c]));
 
-      const origin = body.origin || req.headers.get("origin") || "";
+      // appUrl(), never the request. This was `body.origin || Origin header || ""`,
+      // and the link it builds carries the customer's 90-day portal token -- the
+      // entire authentication for their invoices and card/ACH payment surface.
+      // An office user could post {origin: "https://anything"} and the platform's
+      // own branded email delivered that credential to a host we do not control;
+      // a caller with no Origin header mailed a relative, dead link and the
+      // invoice still flipped to sent. The product has exactly one origin.
+      const origin = appUrl();
       const firstInvoice = priced[0].invoice;
       const returnPath = `/invoices/${firstInvoice.id}`;
 

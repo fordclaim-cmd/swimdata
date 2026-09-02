@@ -109,7 +109,12 @@ export async function sendViaResend(
   // and it materially helps inbox placement on transactional mail too.
   const mailHeaders: Record<string, string> = {};
   if (input.unsubscribe_token) {
-    const link = `${appUrl()}/functions/v1/handle-email-unsubscribe?token=${encodeURIComponent(input.unsubscribe_token)}`;
+    // The FUNCTIONS host, not the SPA. This pointed at appUrl() -- the Vercel
+    // site -- where /functions/v1/* is served by index.html, so every one-click
+    // unsubscribe Gmail or Yahoo sent landed on the marketing page and
+    // handle-email-unsubscribe was reachable by no link at all.
+    const fnHost = (Deno.env.get("SUPABASE_URL") ?? "").replace(/\/+$/, "");
+    const link = `${fnHost}/functions/v1/handle-email-unsubscribe?token=${encodeURIComponent(input.unsubscribe_token)}`;
     mailHeaders["List-Unsubscribe"] = `<${link}>`;
     mailHeaders["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click";
   }

@@ -1,4 +1,5 @@
 import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { appUrl } from "../_shared/app-url.ts";
 import { newPortalToken, portalTokenExpiry, portalTokenIsLive } from "../_shared/portal-token.ts";
 import { invokeFunction } from "../_shared/invoke-function.ts";
 
@@ -158,7 +159,14 @@ Deno.serve(async (req) => {
       }
     }
 
-    const origin = body.origin || req.headers.get("origin") || "";
+    // appUrl(), never the request. This was `body.origin || Origin header || ""`,
+    // and the link it builds carries the customer's 90-day portal token -- the
+    // entire authentication for their invoices and card/ACH payment surface.
+    // An office user could post {origin: "https://anything"} and the platform's
+    // own branded email delivered that credential to a host we do not control;
+    // a caller with no Origin header mailed a relative, dead link and the
+    // invoice still flipped to sent. The product has exactly one origin.
+    const origin = appUrl();
     const portalUrl = `${origin}/portal/${token}?quote=${quote.id}`;
 
     const totalCents = Number(quote.amount_total) || 0;

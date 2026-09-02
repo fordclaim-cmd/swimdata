@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.112.4";
+import { enforceRateLimits, rateLimitedResponse } from '../_shared/rate-limit.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -34,25 +35,17 @@ Deno.serve(async (req) => {
   // above real app usage (page loads + route screens) and well below anything
   // useful to an abuser.
   const callerId = String((data.claims as { sub?: string }).sub ?? 'unknown');
-  const now = Date.now();
-  const windowMs = 60_000;
-  type Hit = { count: number; resetAt: number };
-  const g = globalThis as typeof globalThis & { __mapsKeyHits?: Map<string, Hit> };
-  if (!g.__mapsKeyHits) g.__mapsKeyHits = new Map();
-  const hit = g.__mapsKeyHits.get(callerId);
-  if (!hit || hit.resetAt <= now) {
-    g.__mapsKeyHits.set(callerId, { count: 1, resetAt: now + windowMs });
-  } else {
-    hit.count += 1;
-    if (hit.count > 60) {
-      return new Response(JSON.stringify({ error: 'Rate limit exceeded' }), { status: 429, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
-    }
-  }
-  // Opportunistic cleanup so the map cannot grow unbounded.
-  if (g.__mapsKeyHits.size > 5000) {
-    for (const [k, v] of g.__mapsKeyHits) if (v.resetAt <= now) g.__mapsKeyHits.delete(k);
-  }
-
+  // TABLE-BACKED, per user, burst AND sustained. The previous limiter was a
+  // Map on globalThis -- the exact shape _shared/rate-limit.ts documents as
+  // counting nothing in production, because every request can land on a
+  // fresh isolate with an empty Map. Every call here reaches Google on the
+  // server key, so an unmetered loop is an unmetered bill.
+  const admin = createClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, { auth: { persistSession: false } });
+  const limit = await enforceRateLimits(admin, [
+    { scope: 'maps-api:user', identity: callerId, limit: 60, windowSeconds: 60 },
+    { scope: 'maps-api:user:hour', identity: callerId, limit: 600, windowSeconds: 3600 },
+  ]);
+  if (!limit.allowed) return rateLimitedResponse(limit, corsHeaders);
   // Prefer the unrestricted server key; fall back to the legacy (browser-restricted) key.
   const key = Deno.env.get('GOOGLE_API_KEY') || Deno.env.get('GOOGLE_MAPS_API_KEY');
   if (!key) {
@@ -185,14 +178,27 @@ Deno.serve(async (req) => {
   }
 
   // Return API key for Maps JS SDK (only to verified authenticated users).
-  // Default: the HTTP-referrer-restricted browser key (GOOGLE_MAPS_API_KEY).
-  // `?fallback=1` is requested only after Google rejects the referrer (native
-  // iOS/Android webview origins are not on the allowlist); in that case we
-  // hand back the unrestricted key so the map still renders. Both branches
-  // require a verified session.
+  //
+  // ONLY EVER THE BROWSER-RESTRICTED KEY. `?fallback=1` used to hand back
+  // GOOGLE_API_KEY -- the unrestricted SERVER key, the one every Places,
+  // Directions and Geocoding call above is made with -- to any session that
+  // asked for it, on the theory that native webviews are not on the referrer
+  // allowlist. Any signed-in technician could copy their JWT out of the app,
+  // GET this endpoint with ?fallback=1, and hold a key usable from any host
+  // until it was rotated. And the throttle in front of it was a per-isolate
+  // Map, which _shared/rate-limit.ts documents as counting nothing.
+  //
+  // A server key must never leave the server. If native webviews need a map,
+  // the answer is a SEPARATE key restricted by iOS bundle id / Android
+  // package + SHA-1, issued in Google Cloud and set as GOOGLE_MAPS_NATIVE_KEY;
+  // until that exists the fallback returns the same referrer-restricted key,
+  // which is honest: a webview Google refuses gets no map, not a master key.
   const wantsFallback = url.searchParams.get('fallback') === '1';
-  const browserKey = wantsFallback
-    ? (Deno.env.get('GOOGLE_API_KEY') || Deno.env.get('GOOGLE_MAPS_API_KEY'))
-    : (Deno.env.get('GOOGLE_MAPS_API_KEY') || Deno.env.get('GOOGLE_API_KEY'));
+  const restrictedBrowserKey = Deno.env.get('GOOGLE_MAPS_API_KEY');
+  const nativeKey = Deno.env.get('GOOGLE_MAPS_NATIVE_KEY');
+  const browserKey = wantsFallback ? (nativeKey || restrictedBrowserKey) : restrictedBrowserKey;
+  if (!browserKey) {
+    return new Response(JSON.stringify({ error: 'Maps key not configured' }), { status: 503, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+  }
   return new Response(JSON.stringify({ key: browserKey }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
 });
