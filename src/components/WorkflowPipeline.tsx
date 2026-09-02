@@ -125,6 +125,10 @@ function parseSummary(raw: unknown): WorkflowPipelineSummary {
  * the operator is looking straight at.
  */
 
+// The THRESHOLD for abbreviating is $10,000; the UNIT of a "k" is $1,000. They
+// used to be the same constant, so every k-figure was ten times too small:
+// $10,000 rendered as "$1k" and $108,000 as "$10.8k".
+const CENTS_PER_THOUSAND_DOLLARS = 100_000;
 const CENTS_PER_10K_DOLLARS = 1_000_000;
 const CENTS_PER_MILLION_DOLLARS = 100_000_000;
 const CENTS_PER_BILLION_DOLLARS = 100_000_000_000;
@@ -153,7 +157,7 @@ function formatCents(cents: number): string {
 
   if (abs >= CENTS_PER_BILLION_DOLLARS) return `${sign}$${abbreviate(abs, CENTS_PER_BILLION_DOLLARS, "B")}`;
   if (abs >= CENTS_PER_MILLION_DOLLARS) return `${sign}$${abbreviate(abs, CENTS_PER_MILLION_DOLLARS, "M")}`;
-  if (abs >= CENTS_PER_10K_DOLLARS) return `${sign}$${abbreviate(abs, CENTS_PER_10K_DOLLARS, "k")}`;
+  if (abs >= CENTS_PER_10K_DOLLARS) return `${sign}$${abbreviate(abs, CENTS_PER_THOUSAND_DOLLARS, "k")}`;
   return `${sign}$${exactDollars(abs)}`;
 }
 
@@ -217,9 +221,11 @@ function buildStages(summary: WorkflowPipelineSummary): PipelineStage[] {
       key: "quotes",
       name: "Quotes",
       icon: FileText,
-      accent: "bg-destructive",
-      iconTile: "bg-destructive/10",
-      iconColor: "text-destructive",
+      // Not destructive red: everywhere else on this page red means late or
+      // past due, and an approved quote is neither.
+      accent: "bg-aqua",
+      iconTile: "bg-aqua/15",
+      iconColor: "text-aqua",
       headlineLabel: "Approved",
       headline: {
         label: "Approved",
