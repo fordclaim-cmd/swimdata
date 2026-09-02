@@ -41,6 +41,22 @@ interface Settings {
   max_inline_photos: number;
 }
 
+// What the tab shows before a tenant has ever saved a template. A new tenant
+// has no customer_report_settings row, and the render gate below is
+// `loading || !settings`, so until this existed every new tenant saw a
+// spinner forever on this tab -- no Eligible Pools list, no way to opt a pool
+// in. id "" means "not saved yet"; saveSettings inserts on first save.
+const DEFAULT_SETTINGS: Settings = {
+  id: "",
+  enabled: false,
+  email_subject: "Your pool service report",
+  intro_text: "",
+  sign_off: "",
+  include_notes: true,
+  include_photos: true,
+  max_inline_photos: 4,
+};
+
 interface LocationRow {
   id: string;
   name: string;
@@ -243,7 +259,7 @@ export default function CustomerReportsTab() {
     ]);
     if (sErr) throw sErr;
     if (sendsErr) throw sendsErr;
-    if (s) setSettings(s as Settings);
+    setSettings(s ? (s as Settings) : { ...DEFAULT_SETTINGS });
     setLocations(
       (locs as any[]).map((l) => ({
         id: l.id,
@@ -266,21 +282,46 @@ export default function CustomerReportsTab() {
   const saveSettings = async () => {
     if (!settings) return;
     setSaving(true);
-    const { error } = await supabase
+    const values = {
+      enabled: settings.enabled,
+      email_subject: settings.email_subject,
+      intro_text: settings.intro_text,
+      sign_off: settings.sign_off,
+      include_notes: settings.include_notes,
+      include_photos: settings.include_photos,
+      max_inline_photos: Math.max(0, Math.min(12, settings.max_inline_photos || 0)),
+    };
+    if (!settings.id) {
+      // First save for this tenant: there is no row to update. company_id is
+      // stamped by set_company_id from the session.
+      const { data: created, error } = await supabase
+        .from("customer_report_settings")
+        .insert(values)
+        .select("id")
+        .single();
+      setSaving(false);
+      if (error || !created) {
+        toast.error("Could not save settings", { description: error?.message });
+        return;
+      }
+      setSettings({ ...settings, id: created.id });
+      toast.success("Template saved");
+      return;
+    }
+    // Row count CHECKED: a zero-row UPDATE is a success in PostgREST, and a
+    // template that silently did not save is a report sent with the old words.
+    const { data: updated, error } = await supabase
       .from("customer_report_settings")
-      .update({
-        enabled: settings.enabled,
-        email_subject: settings.email_subject,
-        intro_text: settings.intro_text,
-        sign_off: settings.sign_off,
-        include_notes: settings.include_notes,
-        include_photos: settings.include_photos,
-        max_inline_photos: Math.max(0, Math.min(12, settings.max_inline_photos || 0)),
-      })
-      .eq("id", settings.id);
+      .update(values)
+      .eq("id", settings.id)
+      .select("id");
     setSaving(false);
     if (error) {
       toast.error("Could not save settings", { description: error.message });
+      return;
+    }
+    if (!updated || updated.length === 0) {
+      toast.error("Could not save settings", { description: "The template row was not found; reload and try again." });
       return;
     }
     toast.success("Template saved");

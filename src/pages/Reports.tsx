@@ -912,6 +912,17 @@ export default function Reports() {
         }
       />
 
+      {/* Desktop header. MobileHeader above is md:hidden, and Export lived only
+          in its rightActions, so on a desktop the report could not be exported
+          at all -- the button simply did not exist at >= 768px. */}
+      <div className="hidden md:flex items-center justify-between px-4 pt-4 pb-2">
+        <h1 className="font-display text-2xl font-bold text-heading">Reports</h1>
+        <Button variant="outline" size="sm" onClick={() => setExportDialogOpen(true)}>
+          <Download className="h-4 w-4 mr-1.5" />
+          Export
+        </Button>
+      </div>
+
       {/* Tab Bar */}
       <div className="bg-card border-b border-border px-2 py-2 flex gap-1 overflow-x-auto sticky top-0 z-20 scrollbar-none">
         {tabs.map((t) => (

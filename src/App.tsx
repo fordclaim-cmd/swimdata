@@ -245,7 +245,10 @@ function AdminOnlyRoute({ children }: { children: React.ReactNode }) {
   const { user, loading, isAdmin } = useAuth();
   if (loading) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Loading...</p></div>;
   if (!user) return <Navigate to="/auth" replace />;
-  if (!isAdmin) return <Navigate to="/" replace />;
+  // /home, like every other guard. This sent a signed-in technician or
+  // dispatcher to "/" -- the public marketing landing page -- which reads as
+  // being logged out; e2e/reports.spec.ts pins the destination.
+  if (!isAdmin) return <Navigate to="/home" replace />;
   return <>{children}</>;
 }
 
