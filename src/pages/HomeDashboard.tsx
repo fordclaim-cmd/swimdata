@@ -91,6 +91,11 @@ async function fetchHomeDashboard() {
   const today = format(now, "yyyy-MM-dd");
   const weekStart = format(startOfWeek(now, { weekStartsOn: 0 }), "yyyy-MM-dd");
   const weekEnd = format(endOfWeek(now, { weekStartsOn: 0 }), "yyyy-MM-dd");
+  // OUTSTANDING is sent OR partial -- the same definition workflow_pipeline_summary
+  // uses. Testing `=== "sent"` alone hid 76 partially-paid invoices with $15,374
+  // still owed, every one of them past due, from Receivables, the late badge,
+  // the top-receivable client list and the recent list.
+  const OUTSTANDING = ["sent", "partial"];
 
   const [
     { data: invoicesAll, error: invoicesAllErr },
@@ -109,12 +114,21 @@ async function fetchHomeDashboard() {
     { count: monthlyPoolCount, error: monthlyPoolCountErr },
     { data: activeSubscriptions, error: activeSubscriptionsErr },
     { data: autopayMethods, error: autopayMethodsErr },
+    { data: outstandingAll, error: outstandingAllErr },
+    { count: draftInvoiceCount, error: draftInvoiceCountErr },
+    { count: requestsNewCount, error: requestsNewCountErr },
+    { count: requestsOverdueCount, error: requestsOverdueCountErr },
   ] = await Promise.all([
     // Only fetch invoices from the last 3 months instead of ALL invoices
     supabase.from("invoices").select("id, status, amount_due, amount_paid, created_at, due_date, customer_id, customers(name)").gte("created_at", lastMonthStart).order("created_at", { ascending: false }).limit(1000),
     supabase.from("invoices").select("id, status, amount_due, amount_paid").gte("created_at", lastMonthStart).lte("created_at", lastMonthEnd + "T23:59:59").limit(1000),
     supabase.from("customers").select("id", { count: "exact", head: true }).eq("status", "active"),
-    supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true),
+    // `properties`, not the `locations` view: the view builds three LATERAL
+    // pick-one subselects per row just to be counted, ~370 ms of database time
+    // per dashboard open for a 1,420-pool tenant. `active` is the table's own
+    // column, so the answer is identical. The two counts further down still
+    // need the view's derived monthly_service_client / assigned_agent_id.
+    supabase.from("properties").select("id", { count: "exact", head: true }).eq("active", true),
     supabase.from("work_orders").select("id, title, status, requested_date, customers(name)").eq("status", "new").order("requested_date", { ascending: false }).limit(5),
     supabase.from("work_orders").select("id, title, status, requested_date, customers(name)").eq("status", "new").lt("scheduled_date", today).order("requested_date", { ascending: false }).limit(5),
     supabase.from("quotes").select("id, status, amount_total, subject, customers(name), created_at").in("status", ["draft", "sent", "viewed"]).order("created_at", { ascending: false }).limit(20),
@@ -145,6 +159,22 @@ async function fetchHomeDashboard() {
     paginateAll<any>((from, to) =>
       supabase.from("customer_payment_methods").select("customer_id, autopay_enabled").eq("autopay_enabled", true).order("id").range(from, to),
     ).then((data) => ({ data, error: null })),
+    // Receivables and past due are ALL outstanding invoices -- the same set the
+    // Workflow pipeline's RPC counts. They used to be derived from invoicesAll,
+    // which is bounded to invoices CREATED since the start of last month, so
+    // the tile said $48.6k / 30 past due while the pipeline directly above it
+    // said $73.8k / 198: two answers to one question on one screen, and the
+    // older an unpaid invoice got, the sooner it fell out of Receivables.
+    // Paged, not capped: a silent .limit(1000) would understate with no sign.
+    paginateAll<any>((from, to) =>
+      supabase.from("invoices").select("id, status, amount_due, amount_paid, due_date, customer_id, customers(name)").in("status", OUTSTANDING as Array<"sent" | "partial">).order("id").range(from, to),
+    ).then((data) => ({ data, error: null })),
+    supabase.from("invoices").select("id", { count: "exact", head: true }).eq("status", "draft"),
+    // The Open items tiles printed newRequests.length -- the length of a list
+    // capped at 5 -- as the count, so "Work Orders 5" sat under a pipeline that
+    // said 49 new. Count in the database; the five rows stay for the list.
+    supabase.from("work_orders").select("id", { count: "exact", head: true }).eq("status", "new"),
+    supabase.from("work_orders").select("id", { count: "exact", head: true }).eq("status", "new").lt("scheduled_date", today),
   ]);
 
   // EVERY leg is checked, not just the ones that feed money tiles. The two that
@@ -173,6 +203,10 @@ async function fetchHomeDashboard() {
     ["monthly pool count", monthlyPoolCountErr],
     ["active subscriptions", activeSubscriptionsErr],
     ["autopay methods", autopayMethodsErr],
+    ["outstanding invoices", outstandingAllErr],
+    ["draft invoices", draftInvoiceCountErr],
+    ["new work orders (count)", requestsNewCountErr],
+    ["overdue work orders (count)", requestsOverdueCountErr],
   ]);
   if (readError) throw readError;
 
@@ -180,14 +214,19 @@ async function fetchHomeDashboard() {
   const revenueThisMonth = thisMonthInvoices.filter(i => (i.amount_paid || 0) > 0).reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
   const revenueLastMonth = (invoicesLastMonth || []).filter(i => (i.amount_paid || 0) > 0).reduce((s, i) => s + (i.amount_paid || 0), 0) / 100;
 
-  // Receivables - outstanding balances (amounts stored in cents)
-  // OUTSTANDING is sent OR partial -- the same definition workflow_pipeline_summary
-  // uses. Testing `=== "sent"` alone hid 76 partially-paid invoices with $15,374
-  // still owed, every one of them past due, from Receivables, the late badge,
-  // the top-receivable client list and the recent list. Revenue above likewise
+  // Receivables - outstanding balances (amounts stored in cents), over EVERY
+  // outstanding invoice (see the outstandingAll read). Revenue above likewise
   // counts any invoice that collected money; amount_paid is already net of refunds.
-  const OUTSTANDING = ["sent", "partial"];
-  const receivableInvoices = (invoicesAll || []).filter(i => OUTSTANDING.includes(i.status));
+  type OutstandingInvoice = {
+    id: string;
+    status: string;
+    amount_due: number | null;
+    amount_paid: number | null;
+    due_date: string | null;
+    customer_id: string | null;
+    customers?: { name: string | null } | null;
+  };
+  const receivableInvoices: OutstandingInvoice[] = outstandingAll || [];
   const receivables = receivableInvoices.reduce((s, i) => s + ((i.amount_due || 0) - (i.amount_paid || 0)), 0) / 100;
   const receivableCount = receivableInvoices.length;
 
@@ -204,12 +243,14 @@ async function fetchHomeDashboard() {
   }
   const topReceivables = Object.values(clientBalances).sort((a, b) => b.balance - a.balance).slice(0, 5);
 
-  const pastDueInvoices = (invoicesAll || []).filter(i => OUTSTANDING.includes(i.status) && i.due_date && i.due_date < format(new Date(), "yyyy-MM-dd"));
+  const pastDueInvoices = receivableInvoices.filter(i => i.due_date && i.due_date < today);
   const pastDueAmount = pastDueInvoices.reduce((s, i) => s + ((i.amount_due || 0) - (i.amount_paid || 0)), 0) / 100;
   const pastDueCount = pastDueInvoices.length;
 
   const awaitingPayment = receivableInvoices.length;
-  const draftInvoices = (invoicesAll || []).filter(i => i.status === "draft").length;
+  // Counted in the database: the recent window used to be the count, so drafts
+  // older than last month vanished from the badge.
+  const draftInvoices = draftInvoiceCount ?? 0;
   const totalInvoiceCount = (invoicesAll || []).length;
 
   // Recent invoices for drill-down (sent + draft, most recent)
@@ -316,8 +357,8 @@ async function fetchHomeDashboard() {
     totalLocations: totalLocations ?? 0,
     monthlyPools: monthlyPoolCount ?? 0,
     nonMonthlyPools: (totalLocations ?? 0) - (monthlyPoolCount ?? 0),
-    requestsNew: newRequests.length,
-    requestsOverdue: overdueRequests.length,
+    requestsNew: requestsNewCount ?? newRequests.length,
+    requestsOverdue: requestsOverdueCount ?? overdueRequests.length,
     newRequestsList: newRequests.slice(0, 5),
     overdueRequestsList: overdueRequests.slice(0, 5),
     pendingQuotes,
