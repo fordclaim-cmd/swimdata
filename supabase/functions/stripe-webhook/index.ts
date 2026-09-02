@@ -1105,13 +1105,28 @@ serve(async (req) => {
           // we could not read is the amount_paid wipe in another costume.
           if (quoteError) console.error("Error loading quote for deposit:", quoteError);
 
-          // Only approve when the payment actually covers the expected deposit.
+          // Only approve when the payment actually covers the expected deposit
+          // -- AND only when the fenced read above actually found the quote.
+          // The read is scoped to the event's tenant; this UPDATE was not, and
+          // it did not check whether the read came back empty. So a connected
+          // account could pay $1 on its own Stripe account with metadata naming
+          // ANOTHER tenant's quote and expected_deposit_cents "1": the fenced
+          // read returned null (logged, not fatal), 1 >= 1 held, and the update
+          // flipped the victim's quote to approved by id alone. Both halves are
+          // attacker-controlled metadata; the quote row is the only fact we
+          // hold, so nothing is written unless we hold it.
           const expectedCents = Number(metadata.expected_deposit_cents) || 0;
-          if (expectedCents > 0 && amountPaidCents >= expectedCents) {
+          if (!quote) {
+            console.error(
+              `quote_deposit: quote ${metadata.quote_id} not found in tenant ${eventCompanyId ?? "(none)"}; approval and ledger credit both skipped`,
+            );
+          }
+          if (quote && expectedCents > 0 && amountPaidCents >= expectedCents) {
             const { data: approved, error } = await supabase
               .from("quotes")
               .update({ status: "approved", approved_at: new Date().toISOString() })
               .eq("id", metadata.quote_id)
+              .eq("company_id", quote.company_id)
               .eq("status", "sent") // only if still in sent status
               .select("id");
 
@@ -1537,11 +1552,22 @@ serve(async (req) => {
           const surchargeInvoiceId = metadata.surcharge_invoice_id || "";
 
           for (const [index, alloc] of allocations.entries()) {
-            const { data: inv, error: invError } = await supabase
+            // FENCED TO THE EVENT'S TENANT, like the single-invoice path above
+            // (existingQuery) and unlike this read used to be. Without the
+            // fence this credited whichever invoice the session METADATA named:
+            // a connected-account owner pays $1 on their own account with
+            // alloc_0 = "<another tenant's invoice id>:500000", Stripe delivers
+            // the event stamped with THEIR account, the read here found the
+            // victim's invoice by id alone, and the UPDATE below -- fenced to
+            // inv.company_id, i.e. the VICTIM's tenant -- marked it paid. A
+            // service-role client sees every tenant, so the only fence that
+            // exists is the one written here.
+            const allocQuery = supabase
               .from("invoices")
               .select("id, company_id, invoice_number, customer_id, amount_due, amount_paid, stripe_payment_intent_id")
-              .eq("id", alloc.invoiceId)
-              .maybeSingle();
+              .eq("id", alloc.invoiceId);
+            if (eventCompanyId) allocQuery.eq("company_id", eventCompanyId);
+            const { data: inv, error: invError } = await allocQuery.maybeSingle();
             // Skipping the allocation is right either way — crediting an
             // invoice whose current balance we could not read would repeat the
             // amount_paid wipe fixed above. But "not found" and "the read
@@ -1618,12 +1644,26 @@ serve(async (req) => {
               batchCredit.is("stripe_payment_intent_id", null);
             }
             const { data: batchCredited, error: upErr } = await batchCredit.select("id");
-            if (upErr) console.error("Error crediting invoice:", upErr);
-            else if (!batchCredited || batchCredited.length === 0) {
+            // A payments row is the cash ledger's claim that this invoice's
+            // balance moved. It used to be written UNCONDITIONALLY below, so
+            // when this credit failed -- and on a two-invoice batch it did, every
+            // time, with 23505 from the old unique index on
+            // (company_id, stripe_payment_intent_id) -- the ledger said invoice B
+            // was paid while B's balance had not moved by a cent. Now the row is
+            // written only when the credit landed on exactly the row it named.
+            // The money IS collected either way; the error log is what
+            // reconciliation works from, and a missing payments row is honest
+            // where a phantom one is not.
+            if (upErr) {
+              console.error("Error crediting invoice:", upErr);
+              continue;
+            }
+            if (!batchCredited || batchCredited.length === 0) {
               console.error(
                 `invoice_payment_batch: the credit UPDATE matched NO ROWS for invoice ${inv.id} in company ${inv.company_id}; ${alloc.cents + fee} cents collected and NOT credited`,
                 { sessionId: session.id },
               );
+              continue;
             }
 
             const { error: payErr } = await supabase.from("payments").insert({
@@ -1648,14 +1688,35 @@ serve(async (req) => {
 
           // "Save card for future use" was ticked — retain the method Stripe
           // just kept for us so it shows up on the next Collect Payment screen.
-          if (metadata.save_pm === "1" && session.payment_intent && metadata.company_id && metadata.customer_id) {
+          // The tenant this row lands in is the EVENT's tenant, never
+          // metadata.company_id. Metadata is written by whoever created the
+          // Checkout Session, and on a Connect endpoint that is any tenant's
+          // owner on their own account -- so a saved-card row could be written
+          // into another company's customer_payment_methods by naming it here.
+          // The customer is also re-read inside that tenant before anything is
+          // stored; a customer id that is not ours is simply not ours.
+          const pmTenant = eventCompanyId ?? metadata.company_id;
+          if (
+            metadata.save_pm === "1" && session.payment_intent && pmTenant && metadata.customer_id &&
+            (!eventCompanyId || !metadata.company_id || metadata.company_id === eventCompanyId)
+          ) {
             try {
+              const { data: pmCustomer, error: pmCustomerErr } = await supabase
+                .from("customers")
+                .select("id")
+                .eq("id", metadata.customer_id)
+                .eq("company_id", pmTenant)
+                .maybeSingle();
+              if (pmCustomerErr) throw pmCustomerErr;
+              if (!pmCustomer) {
+                throw new Error(`customer ${metadata.customer_id} is not in tenant ${pmTenant}; payment method not saved`);
+              }
               const pi = await getStripe().paymentIntents.retrieve(session.payment_intent as string);
               const pmId = typeof pi.payment_method === "string" ? pi.payment_method : pi.payment_method?.id;
               if (pmId) {
                 const pm = await getStripe().paymentMethods.retrieve(pmId);
                 const { error: pmErr } = await supabase.from("customer_payment_methods").insert({
-                  company_id: metadata.company_id,
+                  company_id: pmTenant,
                   customer_id: metadata.customer_id,
                   stripe_customer_id: typeof pi.customer === "string" ? pi.customer : pi.customer?.id,
                   stripe_payment_method_id: pmId,

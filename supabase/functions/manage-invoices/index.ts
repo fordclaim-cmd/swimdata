@@ -491,9 +491,12 @@ serve(async (req) => {
     // ── FINALIZE (SEND) INVOICE ──
     if (action === "finalize") {
       const { invoice_id } = body;
+      // amount_paid is selected so the finalize UPDATE can merge Stripe's figure
+      // with the local ledger instead of overwriting it. See the note at the
+      // write site.
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
-        .select("stripe_invoice_id")
+        .select("stripe_invoice_id, amount_paid")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
@@ -553,7 +556,10 @@ serve(async (req) => {
           status: stripeInv.status === "paid" ? "paid" : "sent",
           issued_at: new Date().toISOString(),
           amount_due: stripeInv.amount_due,
-          amount_paid: stripeInv.amount_paid,
+          // Floor, not overwrite -- same reasoning as `sync`. A freshly
+          // finalized Stripe invoice has collected nothing, but the local row
+          // may already carry a counter payment Stripe never saw.
+          amount_paid: Math.max(Number(inv.amount_paid) || 0, stripeInv.amount_paid),
           paid_at: stripeInv.status === "paid" && (stripeInv as any).status_transitions?.paid_at
             ? new Date((stripeInv as any).status_transitions.paid_at * 1000).toISOString()
             : null,
@@ -775,9 +781,13 @@ serve(async (req) => {
     // ── SYNC STATUS from Stripe ──
     if (action === "sync") {
       const { invoice_id } = body;
+      // amount_paid is selected so the merge below has the LOCAL figure to
+      // compare against. Without it `inv.amount_paid` is undefined, Number()
+      // makes that 0, and Math.max(0, stripe) is exactly the overwrite being
+      // fixed -- the same bug, one layer down and invisible.
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
-        .select("stripe_invoice_id, status")
+        .select("stripe_invoice_id, status, amount_paid")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .maybeSingle();
@@ -802,9 +812,17 @@ serve(async (req) => {
       // written whether or not Stripe's status maps onto ours. Bundling an
       // unmapped status in with them is what made Postgres reject the entire
       // UPDATE and take amount_due/amount_paid down with it.
+      // Stripe's figure is a FLOOR, not the truth. This overwrote amount_paid
+      // with what the hosted Stripe invoice had collected, which erased every
+      // payment recorded locally -- cash, check, Collect Payment -- that Stripe
+      // never saw. Two sources of truth for one balance, and Sync was the
+      // button that picked the wrong one. The local ledger can only ever be
+      // ahead of Stripe (it knows everything Stripe knows plus what was taken
+      // at the counter), so the merged value is the larger of the two.
+      const localPaid = Number(inv.amount_paid) || 0;
       const updateData: Record<string, unknown> = {
         amount_due: stripeInv.amount_due,
-        amount_paid: stripeInv.amount_paid,
+        amount_paid: Math.max(localPaid, stripeInv.amount_paid),
       };
 
       let mappedStatus:
@@ -1029,9 +1047,13 @@ serve(async (req) => {
     if (action === "delete") {
       const { invoice_id } = body;
       if (!invoice_id) throw new Error("invoice_id required");
+      // amount_paid is selected so the merge below has the LOCAL figure to
+      // compare against. Without it `inv.amount_paid` is undefined, Number()
+      // makes that 0, and Math.max(0, stripe) is exactly the overwrite being
+      // fixed -- the same bug, one layer down and invisible.
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
-        .select("stripe_invoice_id, status")
+        .select("stripe_invoice_id, status, amount_paid")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();

@@ -54,13 +54,38 @@ Deno.serve(async (req) => {
     // working account-acceptance tokens by our own mail.
     const redirectTo = `${appUrl()}/accept-invite`;
 
+    // WHICH COMPANY, AND AS WHAT. inviteUserByEmail carries `data` through to
+    // auth.users.raw_user_meta_data, and handle_new_user reads these two keys:
+    // when both are present it INSERTS the invitee's profile into this
+    // company with this role instead of provisioning a brand-new company and
+    // making them its owner -- which is what happened to every invite before
+    // (see migration 20260902121000). The company id is the CALLER's, proven
+    // by requireTenant above, never anything from the request body.
+    //
+    // Role vocabulary: this function speaks the legacy names; profiles.role
+    // is the company_role enum. Mapped here so the trigger's enum cast gets a
+    // real member. "admin" is refused rather than mapped: an invite must not
+    // mint a second owner. Invite them as a manager; promotion is a separate,
+    // owner-only action.
+    if (role === "admin") {
+      return new Response(
+        JSON.stringify({ error: "An invite cannot create an owner. Invite as manager, then promote from Users." }),
+        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
+    const invitedRole =
+      ({ manager: "dispatcher", office: "office", agent: "tech", reporter: "read_only" } as Record<string, string>)[role];
+    const inviteMetadata = {
+      full_name: full_name || "",
+      agent_type: agent_type || "technician",
+      invited_company_id: caller.companyId,
+      invited_role: invitedRole,
+    };
+
     // Try to invite user via Supabase Auth admin API
     const { data: inviteData, error: inviteError } = await adminClient.auth.admin.inviteUserByEmail(email, {
       redirectTo,
-      data: {
-        full_name: full_name || "",
-        agent_type: agent_type || "technician",
-      },
+      data: inviteMetadata,
     });
 
     if (inviteError) {
@@ -171,8 +196,7 @@ Deno.serve(async (req) => {
             const { data: reInvite, error: reInviteErr } = await adminClient.auth.admin.inviteUserByEmail(email, {
               redirectTo,
               data: {
-                full_name: full_name || "",
-                agent_type: agent_type || "technician",
+                ...inviteMetadata,
               },
             });
 

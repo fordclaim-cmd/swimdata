@@ -404,11 +404,18 @@ export default function Reports() {
     return m;
   }, [reportData?.payments]);
 
-  // Net cents kept on one invoice. Clamped at zero: a refund larger than the
-  // recorded payment must not make another invoice's revenue negative.
+  // Net cents kept on one invoice. invoices.amount_paid is ALREADY NET of
+  // refunds: manage-invoices' applyRefundToInvoice decrements it, and
+  // stripe-webhook's charge.refunded recomputes it from the charge. This used
+  // to subtract payments.refunded_cents on top, so every refund the app issued
+  // came off revenue twice -- a $1,000 invoice refunded $200 reported $600.
+  // refundsByInvoice is kept above because the audit trail still wants it;
+  // it is no longer a term in the revenue figure. Clamped at zero: a refund
+  // larger than the recorded payment must not make another invoice's revenue
+  // negative.
   const collectedCents = useCallback(
-    (i: RevenueInvoice) => Math.max(0, (i.amount_paid || 0) - (refundsByInvoice.get(i.id) || 0)),
-    [refundsByInvoice],
+    (i: RevenueInvoice) => Math.max(0, i.amount_paid || 0),
+    [],
   );
   const hasCollection = useCallback((i: RevenueInvoice) => (i.amount_paid || 0) > 0, []);
   const revenueDate = useCallback((i: RevenueInvoice) => i.paid_at || i.issued_at || i.created_at, []);

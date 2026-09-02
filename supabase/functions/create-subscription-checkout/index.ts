@@ -81,9 +81,21 @@ Deno.serve(async (req) => {
     // An account that already has a live subscription belongs in the billing
     // portal (to switch plans), not in a second checkout that would create a
     // duplicate subscription on the same customer.
-    if (company.stripe_subscription_id && company.status === "active") {
+    // This used to fire only when status === "active", so a tenant whose
+    // subscription was past_due, trialing or suspended -- states in which
+    // Stripe still holds a LIVE subscription that will resume billing -- could
+    // open a second Checkout and end up with two subscriptions charging the
+    // same customer. The only status under which a stored subscription id is
+    // genuinely dead is canceled; everything else belongs in the billing
+    // portal, where a plan change or a card update is a change to the ONE
+    // subscription rather than the creation of another.
+    if (company.stripe_subscription_id && company.status !== "canceled") {
       return json(
-        { error: "already_subscribed", message: "This account already has an active subscription." },
+        {
+          error: "already_subscribed",
+          message: "This account already has a subscription. Manage it from the billing portal.",
+          status: company.status,
+        },
         409,
       );
     }

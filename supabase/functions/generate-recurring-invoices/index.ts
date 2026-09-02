@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.190.0/http/server.ts";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { isServiceRoleCaller } from "../_shared/service-role.ts";
+import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
 
 const corsHeaders = {
@@ -86,9 +87,15 @@ serve(async (req) => {
   }
 
   try {
-    const stripeKey = Deno.env.get("STRIPE_SECRET_KEY");
-    if (!stripeKey) throw new Error("STRIPE_SECRET_KEY not configured");
-    const stripe = new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" });
+    // NO platform-account Stripe client here, on purpose. This used to build
+    // one from STRIPE_SECRET_KEY and create every tenant's recurring invoice on
+    // OnePolerApp's OWN account -- so a pool company's customer paid us, the
+    // money sat in our balance, and the tenant's books said "collected"
+    // because the invoice.paid webhook found the row by stripe_invoice_id and
+    // marked it paid. _shared/stripe-connect.ts says customer money must never
+    // touch the platform account, and every other charge path obeys that
+    // through connectedStripe(). The client is now built per config, bound to
+    // that tenant's connected account, inside the loop below.
 
     const now = new Date();
     const todayDay = now.getUTCDate();
@@ -117,6 +124,20 @@ serve(async (req) => {
 
     for (const cfg of configs) {
       try {
+        // Bind to THIS tenant's connected account. A tenant that has not
+        // finished Connect onboarding cannot be invoiced through Stripe at all;
+        // that is a skip with a reason, not an invoice on the wrong account.
+        let stripe: Stripe;
+        try {
+          stripe = await connectedStripe(supabase, cfg.company_id);
+        } catch (e) {
+          if (e instanceof ConnectNotReadyError) {
+            console.log(`[RECURRING] Skipping ${cfg.id} - company ${cfg.company_id} has no charges-enabled Connect account`);
+            skipped++;
+            continue;
+          }
+          throw e;
+        }
         // Skip if already generated this month
         if (cfg.last_generated_at && cfg.last_generated_at >= thisMonthStart) {
           console.log(`[RECURRING] Skipping ${cfg.id} - already generated this month`);
