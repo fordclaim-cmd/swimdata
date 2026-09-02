@@ -17,13 +17,11 @@ import type { Page } from "@playwright/test";
  *
  * ─── FINDINGS, asserted as they are ────────────────────────────────────────
  *
- * 1. AdminOnlyRoute bounces a signed-in non-admin to "/" — the public
- *    MARKETING landing page — not to /home like every other guard in
- *    src/App.tsx. A dispatcher who follows a /reports link they were sent gets
- *    the sales pitch for the product they are already logged into, with no
- *    nav back. The access tests below pin that URL and that h1 deliberately:
- *    when the redirect is fixed to /home they will fail and should be updated,
- *    not weakened. It is a defect, and this spec is where it is written down.
+ * 1. FIXED alongside this spec. AdminOnlyRoute used to bounce a signed-in
+ *    non-admin to "/" — the public MARKETING landing page — not to /home like
+ *    every other guard in src/App.tsx. A dispatcher who followed a /reports
+ *    link got the sales pitch for the product they were already logged into,
+ *    with no nav back. It now goes to /home, and the access tests pin that.
  *
  * 2. The in-page guards never see a staff member. Reports.tsx has
  *    `isAdmin && hasPermission(REPORTS_VIEW)`, CommsReports and
@@ -34,11 +32,12 @@ import type { Page } from "@playwright/test";
  *    a security hole (the wrapper is the stricter of the two), but a dead
  *    control. Nothing here can assert it without a fourth account.
  *
- * 3. Export Report is reachable ONLY from MobileHeader, which is `md:hidden`.
- *    DesktopTopBar renders no page actions, so on a desktop viewport there is
- *    no way to export a CSV at all. The export test resizes to a viewport that
- *    shows the control rather than skipping on desktop — a skip would leave the
- *    dialog untested on the project the verifier runs first.
+ * 3. FIXED alongside this spec. Export Report was reachable ONLY from
+ *    MobileHeader, which is `md:hidden`, so on a desktop viewport there was no
+ *    way to export a CSV at all. Reports.tsx now renders a desktop header with
+ *    the same Export button. The export test still resizes to a phone-width
+ *    viewport and drives the MobileHeader control; the desktop button calls
+ *    the same handler.
  *
  * READ-ONLY. Nothing here writes a row, sends a visit report, an email or an
  * SMS. Send Now and Approve & Send live behind Preview / Review dialogs that
@@ -142,15 +141,18 @@ async function restSelectAll<T>(page: Page, path: string): Promise<T[]> {
   }
 }
 
-/** Where AdminOnlyRoute sends a non-admin, and what they see there. See finding 1. */
-async function expectBouncedToMarketing(page: Page, from: string): Promise<void> {
+/**
+ * Where AdminOnlyRoute sends a non-admin: /home, like every other guard. It
+ * used to be "/", the public marketing landing page, which reads as being
+ * logged out (finding 1, fixed). Paired with the shell nav being visible so a
+ * session that really did drop to /auth cannot pass this.
+ */
+async function expectBouncedHome(page: Page, from: string): Promise<void> {
   await page.goto(from);
   await settle(page);
   expect(page.url().includes(from), `${from} rendered for a non-admin — AdminOnlyRoute is gone`).toBe(false);
-  await expect(page).toHaveURL(/^https?:\/\/[^/]+\/$/, { timeout: 15_000 });
-  // The marketing hero. If this ever fails while the URL assertion above
-  // passes, "/" has become something else — re-read App.tsx before changing it.
-  await expect(page.getByRole("heading", { name: /run your entire pool business/i })).toBeVisible({ timeout: 15_000 });
+  await expect(page).toHaveURL(/\/home/, { timeout: 15_000 });
+  await expect(page.locator("nav:visible").first()).toBeVisible({ timeout: 15_000 });
 }
 
 /**
@@ -181,18 +183,17 @@ test.describe("access", () => {
     expect(net.schemaFailures(), net.schemaFailures().join("\n")).toEqual([]);
   });
 
-  test("a technician is bounced from /reports to the marketing site, and never offered it", async ({ signedInAsTech }) => {
-    await expectBouncedToMarketing(signedInAsTech, "/reports");
-    await expectBouncedToMarketing(signedInAsTech, "/reports/comms");
+  test("a technician is bounced from /reports to /home, and never offered it", async ({ signedInAsTech }) => {
+    await expectBouncedHome(signedInAsTech, "/reports");
+    await expectBouncedHome(signedInAsTech, "/reports/comms");
     await expectNotOfferedReports(signedInAsTech);
   });
 
-  test("the manager seat is bounced from /reports to the marketing site, and never offered it", async ({ signedInAsManager }) => {
+  test("the manager seat is bounced from /reports to /home, and never offered it", async ({ signedInAsManager }) => {
     // Managers can open Leads, Invoices and the crew route board; Reports is
-    // the one screen that stays owner-only. The bounce is the same defective
-    // one a technician gets — see finding 1.
-    await expectBouncedToMarketing(signedInAsManager, "/reports");
-    await expectBouncedToMarketing(signedInAsManager, "/reports/customer-reports");
+    // the one screen that stays owner-only.
+    await expectBouncedHome(signedInAsManager, "/reports");
+    await expectBouncedHome(signedInAsManager, "/reports/customer-reports");
     await expectNotOfferedReports(signedInAsManager);
   });
 });
