@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
@@ -6,11 +6,13 @@ import { paginateAll } from "@/lib/paginate";
 import { useAuth } from "@/hooks/useAuth";
 import { format, startOfMonth, endOfMonth, subMonths, startOfWeek, endOfWeek } from "date-fns";
 import MobileHeader from "@/components/MobileHeader";
-import { FadeIn } from "@/components/FadeIn";
 import TodaysOperationsPanel from "@/components/TodaysOperationsPanel";
 import QueryErrorState from "@/components/patterns/QueryErrorState";
 import WeeklyRouteBoard from "@/components/WeeklyRouteBoard";
 import WorkflowPipeline from "@/components/WorkflowPipeline";
+import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
+import type { LucideIcon } from "lucide-react";
 import {
   DollarSign,
   Users,
@@ -20,7 +22,6 @@ import {
   AlertTriangle,
   Droplets,
   ChevronRight,
-  Loader2,
   ArrowUpRight,
   ArrowDownRight,
   X,
@@ -30,13 +31,28 @@ import {
   Banknote,
 } from "lucide-react";
 
+/** Whole dollars with a thousands separator, sign first: -$1,234. */
 function formatCurrency(n: number) {
-  return "$" + n.toLocaleString("en-US", { minimumFractionDigits: 0, maximumFractionDigits: 0 });
+  const abs = Math.abs(Math.round(n));
+  return (n < 0 ? "-" : "") + "$" + abs.toLocaleString("en-US");
 }
 
+/**
+ * Tile-sized money: exact below $10,000, abbreviated at or above it. That is
+ * the rule WorkflowPipeline's formatCents uses, so "$5,603" never reads
+ * "$5.6k" on one card and "$5,603" on the card beside it.
+ */
 function formatCompact(n: number) {
-  if (n >= 1000) return "$" + (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k";
-  return "$" + n.toLocaleString();
+  const abs = Math.abs(n);
+  if (abs < 10_000) return formatCurrency(n);
+  const k = abs / 1000;
+  const label = k >= 100 ? String(Math.round(k)) : String(Math.round(k * 10) / 10);
+  return (n < 0 ? "-" : "") + "$" + label + "k";
+}
+
+/** Counts get the same thousands separator the pipeline's formatCount uses. */
+function formatCount(n: number) {
+  return n.toLocaleString("en-US");
 }
 
 const SHOW_UNINVOICED_MONTHLY = false; // hidden until payments are collected
@@ -333,6 +349,185 @@ type DrillPanel = "receivables" | "jobs" | "revenue" | "payouts" | "requests" | 
 
 const UNINVOICED_PAGE = 20;
 
+/* ── Presentation primitives ─────────────────────────────────────────────────
+ * One tile, one drill-down panel, one section heading. Every card on this page
+ * shares the anatomy of the WorkflowPipeline stage cards (16px radius, 28px
+ * icon tile, 10px uppercase label, tabular display figure) so the pipeline and
+ * the rest of the dashboard read as one system rather than two.
+ */
+
+const FOCUS_RING =
+  "focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30 focus-visible:ring-offset-1";
+
+const TILE_BUTTON = `w-full h-full rounded-2xl glass-panel p-3.5 text-left transition-[transform,border-color] duration-150 active:scale-[0.98] hover:border-primary/40 ${FOCUS_RING}`;
+
+const ROW_BUTTON = `w-full flex items-center justify-between gap-2 py-1.5 px-2 rounded-lg hover:bg-muted/50 text-left transition-colors ${FOCUS_RING}`;
+
+type TileTone = "primary" | "destructive" | "muted";
+
+const TILE_ICON: Record<TileTone, { tile: string; icon: string }> = {
+  primary: { tile: "bg-primary/10", icon: "text-primary" },
+  destructive: { tile: "bg-destructive/10", icon: "text-destructive" },
+  muted: { tile: "bg-muted", icon: "text-muted-foreground" },
+};
+
+/** Drill-downs opened from the Revenue section: title and where "Create" goes. */
+const HERO_PANELS = {
+  receivables: { title: "Receivables Breakdown", create: "/invoices/new" },
+  jobs: { title: "Upcoming Jobs", create: "/jobs/new" },
+  revenue: { title: "Revenue Breakdown", create: "/invoices/new" },
+  payouts: { title: "Payout Details", create: "/invoices/new" },
+} as const;
+
+/** Drill-downs opened from the per-user Open items tiles. */
+const PIPELINE_PANELS = {
+  requests: { title: "Work Orders", create: "/requests/new" },
+  quotes: { title: "Pending Quotes", create: "/quotes/new" },
+  activejobs: { title: "Active Jobs", create: "/jobs/new" },
+  invoices: { title: "Invoices", create: "/invoices/new" },
+} as const;
+
+type HeroPanelKey = keyof typeof HERO_PANELS;
+type PipelinePanelKey = keyof typeof PIPELINE_PANELS;
+
+const isHeroPanel = (p: DrillPanel): p is HeroPanelKey => !!p && p in HERO_PANELS;
+const isPipelinePanel = (p: DrillPanel): p is PipelinePanelKey => !!p && p in PIPELINE_PANELS;
+
+function SectionHeading({ id, children }: { id: string; children: ReactNode }) {
+  return (
+    <h2 id={id} className="text-[11px] font-bold uppercase tracking-[0.14em] text-muted-foreground">
+      {children}
+    </h2>
+  );
+}
+
+function StatTile({
+  icon: Icon,
+  tone = "primary",
+  label,
+  value,
+  valueClassName,
+  sub,
+  open,
+  onClick,
+}: {
+  icon: LucideIcon;
+  tone?: TileTone;
+  label: string;
+  value: string;
+  /** Replaces the figure's colour, e.g. red when the count is a problem. */
+  valueClassName?: string;
+  sub?: ReactNode;
+  /** Set when the tile toggles a drill-down; leave undefined when it navigates. */
+  open?: boolean;
+  onClick: () => void;
+}) {
+  const t = TILE_ICON[tone];
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-expanded={open === undefined ? undefined : open}
+      className={`${TILE_BUTTON} ${open ? "border-primary ring-1 ring-primary/30" : "border-border"}`}
+    >
+      <div className="flex items-center justify-between mb-2">
+        <div className={`h-7 w-7 rounded-lg ${t.tile} flex items-center justify-center`}>
+          <Icon className={`h-3.5 w-3.5 ${t.icon}`} />
+        </div>
+        <ChevronRight
+          aria-hidden="true"
+          className={`h-3.5 w-3.5 text-muted-foreground/60 transition-transform ${open ? "rotate-90" : ""}`}
+        />
+      </div>
+      <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider leading-tight">{label}</p>
+      <p className={`text-[22px] font-extrabold tracking-tight leading-none mt-1 tabular-nums font-display ${valueClassName ?? "text-foreground"}`}>
+        {value}
+      </p>
+      {sub ? <p className="text-[10px] text-muted-foreground mt-1.5 leading-snug">{sub}</p> : null}
+    </button>
+  );
+}
+
+function DrillPanel({
+  title,
+  onCreate,
+  onClose,
+  children,
+}: {
+  title: string;
+  onCreate: () => void;
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div className="rounded-2xl glass-panel overflow-hidden animate-in slide-in-from-top-2 duration-200">
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-border bg-muted/40">
+        <h3 className="text-xs font-bold text-foreground uppercase tracking-wider">{title}</h3>
+        <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-7 gap-1 px-2 text-xs text-primary hover:text-primary"
+            onClick={onCreate}
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Create
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 text-muted-foreground"
+            onClick={onClose}
+            aria-label="Close"
+          >
+            <X className="h-4 w-4" />
+          </Button>
+        </div>
+      </div>
+      <div className="p-3 space-y-2 max-h-[40vh] overflow-y-auto">{children}</div>
+    </div>
+  );
+}
+
+/** Loading state shaped like the page it precedes, so nothing jumps when data lands. */
+function DashboardSkeleton() {
+  return (
+    <div
+      role="status"
+      aria-label="Loading dashboard"
+      className="px-4 pt-4 pb-24 md:px-6 md:pt-6 md:pb-10 space-y-6"
+    >
+      <div className="space-y-2">
+        <Skeleton className="h-7 w-48" />
+        <Skeleton className="hidden md:block h-4 w-40" />
+      </div>
+      <div className="space-y-3">
+        <Skeleton className="h-3 w-20" />
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 min-[1100px]:grid-cols-4">
+          {[0, 1, 2, 3].map((i) => (
+            <Skeleton key={i} className="h-40 rounded-2xl" />
+          ))}
+        </div>
+      </div>
+      <div className="space-y-3">
+        <Skeleton className="h-3 w-20" />
+        <Skeleton className="h-[120px] rounded-2xl" />
+        <div className="grid grid-cols-3 gap-3">
+          {[0, 1, 2].map((i) => (
+            <Skeleton key={i} className="h-[108px] rounded-2xl" />
+          ))}
+        </div>
+      </div>
+      <div className="space-y-3">
+        <Skeleton className="h-3 w-24" />
+        <Skeleton className="h-48 rounded-2xl" />
+      </div>
+    </div>
+  );
+}
+
 function UninvoicedPanel({ list, totalCount, totalValue, onClose, navigate }: {
   list: any[];
   totalCount: number;
@@ -345,34 +540,42 @@ function UninvoicedPanel({ list, totalCount, totalValue, onClose, navigate }: {
   const remaining = totalCount - visibleCount;
 
   return (
-    <div className="rounded-xl glass-panel overflow-hidden animate-in slide-in-from-top-2 duration-200">
-      <div className="flex items-center justify-between px-3 py-2.5 border-b border-border bg-muted/30">
-        <span className="text-xs font-bold text-foreground uppercase tracking-wider">Uninvoiced Monthly Pools</span>
-        <button onClick={onClose} className="text-muted-foreground">
+    <div className="rounded-2xl glass-panel overflow-hidden animate-in slide-in-from-top-2 duration-200">
+      <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-border bg-muted/40">
+        <h3 className="text-xs font-bold text-foreground uppercase tracking-wider">Uninvoiced Monthly Pools</h3>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="h-7 w-7 text-muted-foreground"
+          onClick={onClose}
+          aria-label="Close"
+        >
           <X className="h-4 w-4" />
-        </button>
+        </Button>
       </div>
       <div className="p-3 space-y-1 max-h-[40vh] overflow-y-auto">
         {visible.map((loc: any) => (
-          <button key={loc.id} onClick={() => navigate(`/customer/${loc.customer_id}`)} className="w-full flex items-center justify-between py-1.5 px-2 rounded-lg hover:bg-muted/50 text-left transition-colors">
+          <button key={loc.id} type="button" onClick={() => navigate(`/customer/${loc.customer_id}`)} className={ROW_BUTTON}>
             <div className="min-w-0 flex-1">
               <p className="text-xs font-semibold text-foreground truncate">{loc.customers?.name || "Unknown"}</p>
               <p className="text-[10px] text-muted-foreground truncate">{loc.address || loc.name}</p>
             </div>
-            <p className="text-xs font-semibold text-foreground shrink-0 ml-2">
+            <p className="text-xs font-semibold text-foreground shrink-0 tabular-nums">
               {loc.service_cost /* stored in cents */ ? formatCurrency(Number(loc.service_cost) / 100) : "—"}
             </p>
           </button>
         ))}
         {remaining > 0 && (
           <button
+            type="button"
             onClick={() => setVisibleCount((c) => Math.min(c + UNINVOICED_PAGE, totalCount))}
-            className="w-full text-[10px] text-muted-foreground text-center pt-2 hover:text-foreground transition-colors"
+            className={`w-full text-[10px] text-muted-foreground text-center pt-2 hover:text-foreground transition-colors rounded ${FOCUS_RING}`}
           >
             +{remaining} more
           </button>
         )}
-        <div className="pt-2 border-t border-border flex justify-between text-xs">
+        <div className="pt-2 border-t border-border flex justify-between text-xs tabular-nums">
           <span className="text-muted-foreground">{totalCount} pools</span>
           <span className="font-semibold text-destructive">{formatCurrency(totalValue)} uncollected</span>
         </div>
@@ -425,6 +628,8 @@ export default function HomeDashboard() {
   }, []);
 
   const userName = user?.user_metadata?.full_name?.split(" ")[0] || "";
+  const todayLabel = format(new Date(), "EEEE, MMMM d");
+  const canManage = isManager || isAdmin;
 
   const revenueTrend = data && data.revenueLastMonth > 0
     ? ((data.revenueThisMonth - data.revenueLastMonth) / data.revenueLastMonth) * 100
@@ -453,149 +658,57 @@ export default function HomeDashboard() {
   if (isLoading || !data) {
     return (
       <div className="min-h-screen bg-background">
-        <MobileHeader title="Home" />
-        <div className="flex items-center justify-center py-20">
-          <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
-        </div>
+        <MobileHeader title="Home" subtitle={todayLabel} />
+        <DashboardSkeleton />
       </div>
     );
   }
 
   const d = data;
   const safeDate = (s: string) => { try { return format(new Date(s + "T12:00:00"), "MMM d"); } catch { return s; } };
-  const weekLabel = `${safeDate(d.weekStart)} - ${safeDate(d.weekEnd)}`;
 
   const panelBorder = (panel: DrillPanel) =>
     activePanel === panel ? "border-primary ring-1 ring-primary/30" : "border-border";
 
+  // Stripe payouts feed one tile and one drill-down; derive them once.
+  const payouts = payoutsData?.payouts || [];
+  const inTransit = payouts.filter(p => p.status === "in_transit");
+  const inTransitTotal = inTransit.reduce((s, p) => s + p.amount, 0);
+  const pendingPayouts = payouts.filter(p => p.status === "pending");
+  const pendingTotal = pendingPayouts.reduce((s, p) => s + p.amount, 0);
+  const paidPayouts = payouts.filter(p => p.status === "paid").slice(0, 3);
+  const nextPayout = [...inTransit].sort((a, b) => a.arrival_date - b.arrival_date)[0];
+  const nextArrival = nextPayout ? format(new Date(nextPayout.arrival_date * 1000), "MMM d") : null;
+
+  const openHero = isHeroPanel(activePanel) ? activePanel : null;
+  const openPipeline = isPipelinePanel(activePanel) ? activePanel : null;
+
   return (
     <div className="min-h-screen bg-background">
-      <MobileHeader 
-        title="Home" 
-        subtitle={format(new Date(), "EEEE, MMMM d")}
-        rightActions={(isManager || isAdmin) ? (
+      <MobileHeader
+        title="Home"
+        subtitle={todayLabel}
+        rightActions={canManage ? (
           <button
+            type="button"
             onClick={() => navigate("/requests/new")}
             aria-label="Create work order"
-            className="text-primary-foreground p-1.5 rounded-lg hover:bg-white/10 active:bg-white/20 transition-colors"
+            className={`text-primary p-1.5 rounded-lg hover:bg-muted active:bg-muted transition-colors ${FOCUS_RING}`}
           >
             <Plus className="h-5 w-5" />
           </button>
         ) : undefined}
       />
 
-      <div className="px-4 pt-4 pb-24 space-y-5 md:space-y-4">
-        {/* ===== GREETING + WORKFLOW BANNER ===== */}
-        <div className="rounded-2xl glass-panel overflow-hidden">
-          <div className="pool-gradient px-4 py-5 relative overflow-hidden">
-            <div className="absolute -top-16 -right-10 h-48 w-48 rounded-full bg-aqua/25 blur-3xl pointer-events-none" />
-            <div className="absolute top-0 right-0 h-[2px] w-32 bg-gradient-to-l from-gold to-transparent" />
-            <div className="relative flex items-end justify-between gap-3">
-              <div className="min-w-0">
-                <h1 className="text-[26px] leading-[1.1] font-extrabold text-white tracking-tight font-display">
-                  {greeting}{userName ? `,` : ""}
-                  {userName && <span className="block text-white/95">{userName}.</span>}
-                </h1>
-              </div>
-              {showPipeline && (
-                <p className="text-[10px] font-bold text-white/80 uppercase tracking-[0.14em] shrink-0 pb-1">Workflow</p>
-              )}
-            </div>
-          </div>
-          {showPipeline && (
-            <div className="p-3 grid grid-cols-2 gap-3">
-              <button onClick={() => togglePanel("requests")} className={`rounded-2xl glass-panel p-3.5 text-left active:scale-[0.97] transition-all shadow-sm ${activePanel === "requests" ? "border-primary ring-1 ring-primary/30" : "border-border"}`}>
-                <div className="flex items-center justify-between mb-2">
-                  <div className="h-8 w-8 rounded-lg bg-primary/10 flex items-center justify-center">
-                    <ClipboardList className="h-4 w-4 text-primary" strokeWidth={2.5} />
-                  </div>
-                  {d.requestsOverdue > 0 && (
-                    <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-md bg-destructive/10 text-destructive">{d.requestsOverdue} late</span>
-                  )}
-                </div>
-                <div className="flex items-baseline gap-1.5">
-                  <p className="text-[26px] font-extrabold leading-none tracking-tight">{d.requestsNew}</p>
-                  <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Work Orders</p>
-                </div>
-              </button>
-
-              <button onClick={() => togglePanel("quotes")} className={`rounded-2xl glass-panel p-3.5 text-left active:scale-[0.97] transition-all shadow-sm ${activePanel === "quotes" ? "border-primary ring-1 ring-primary/30" : "border-border"}`}>
-                <div className="flex items-center justify-between mb-2">
-                  <div className="h-8 w-8 rounded-lg bg-[hsl(42,78%,50%)]/15 flex items-center justify-center">
-                    <FileText className="h-4 w-4 text-[hsl(38,85%,45%)]" strokeWidth={2.5} />
-                  </div>
-                  <span className="text-[10px] font-semibold text-muted-foreground">{formatCompact(d.pendingQuotesValue)}</span>
-                </div>
-                <div className="flex items-baseline gap-1.5">
-                  <p className="text-[26px] font-extrabold leading-none tracking-tight">{d.pendingQuotes}</p>
-                  <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Quotes</p>
-                </div>
-              </button>
-
-              <button onClick={() => togglePanel("activejobs")} className={`rounded-2xl glass-panel p-3.5 text-left active:scale-[0.97] transition-all shadow-sm ${activePanel === "activejobs" ? "border-primary ring-1 ring-primary/30" : "border-border"}`}>
-                <div className="flex items-center justify-between mb-2">
-                  <div className="h-8 w-8 rounded-lg bg-[hsl(152,58%,40%)]/12 flex items-center justify-center">
-                    <Wrench className="h-4 w-4 text-[hsl(var(--success))]" strokeWidth={2.5} />
-                  </div>
-                  {d.completedJobs > 0 && (
-                    <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-md bg-[hsl(152,58%,40%)]/10 text-[hsl(var(--success))]">{d.completedJobs} done</span>
-                  )}
-                </div>
-                <div className="flex items-baseline gap-1.5">
-                  <p className="text-[26px] font-extrabold leading-none tracking-tight">{d.activeJobs}</p>
-                  <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Jobs</p>
-                </div>
-              </button>
-
-              <button onClick={() => togglePanel("invoices")} className={`rounded-2xl glass-panel p-3.5 text-left active:scale-[0.97] transition-all shadow-sm ${activePanel === "invoices" ? "border-primary ring-1 ring-primary/30" : "border-border"}`}>
-                <div className="flex items-center justify-between mb-2">
-                  <div className="h-8 w-8 rounded-lg bg-[hsl(260,55%,55%)]/12 flex items-center justify-center">
-                    <DollarSign className="h-4 w-4 text-[hsl(260,55%,55%)]" strokeWidth={2.5} />
-                  </div>
-                  {d.pastDueCount > 0 && (
-                    <span className="text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-md bg-destructive/10 text-destructive">{d.pastDueCount} late</span>
-                  )}
-                </div>
-                <div className="flex items-baseline gap-1.5">
-                  <p className="text-[26px] font-extrabold leading-none tracking-tight">{d.awaitingPayment}</p>
-                  <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Invoices</p>
-                </div>
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* ===== POOL COUNTERS (admin/manager) ===== */}
-        {(isManager || isAdmin) && (
-          <div className="grid grid-cols-2 gap-3">
-            <button
-              onClick={() => navigate("/pools?status=monthly")}
-              className="rounded-2xl glass-panel p-3.5 text-left active:scale-[0.97] transition-all shadow-sm border-border hover:border-primary/40"
-            >
-              <div className="flex items-center justify-between mb-2">
-                <div className="h-8 w-8 rounded-lg bg-primary/10 flex items-center justify-center">
-                  <Droplets className="h-4 w-4 text-primary" strokeWidth={2.5} />
-                </div>
-                <ChevronRight className="h-3.5 w-3.5 text-muted-foreground/50" />
-              </div>
-              <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Monthly Pools</p>
-              <p className="text-[26px] font-extrabold text-foreground tracking-tight leading-none mt-1 tabular-nums font-display">{d.monthlyPools}</p>
-            </button>
-            <button
-              onClick={() => navigate("/pools?status=non_monthly")}
-              className="rounded-2xl glass-panel p-3.5 text-left active:scale-[0.97] transition-all shadow-sm border-border hover:border-primary/40"
-            >
-              <div className="flex items-center justify-between mb-2">
-                <div className="h-8 w-8 rounded-lg bg-gold/15 flex items-center justify-center">
-                  <Droplets className="h-4 w-4 text-gold" strokeWidth={2.5} />
-                </div>
-                <ChevronRight className="h-3.5 w-3.5 text-muted-foreground/50" />
-              </div>
-              <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">Non-Monthly</p>
-              <p className="text-[26px] font-extrabold text-foreground tracking-tight leading-none mt-1 tabular-nums font-display">{d.nonMonthlyPools}</p>
-            </button>
-          </div>
-        )}
+      <div className="px-4 pt-4 pb-24 md:px-6 md:pt-6 md:pb-10 space-y-6">
+        {/* ===== HEADER ===== */}
+        <header className="min-w-0">
+          <h1 className="font-display text-[22px] md:text-[26px] leading-tight font-bold text-heading">
+            {greeting}{userName ? `, ${userName}.` : ""}
+          </h1>
+          {/* The phone header already carries today's date; only the desktop canvas needs it here. */}
+          <p className="hidden md:block text-sm text-muted-foreground mt-0.5">{todayLabel}</p>
+        </header>
 
         {/* ===== WORKFLOW PIPELINE (full-width) ===== */}
         {/* Work Orders -> Quotes -> Jobs -> Invoices. Sits above the revenue
@@ -606,150 +719,90 @@ export default function HomeDashboard() {
             browser would silently under-report. */}
         <WorkflowPipeline />
 
-        {/* ===== REVENUE HERO (full-width) ===== */}
-        <button
-          onClick={() => togglePanel("revenue")}
-          className={`w-full rounded-2xl p-4 text-left active:scale-[0.985] transition-all relative overflow-hidden text-white pool-gradient shadow-lg shadow-aqua/20 ${activePanel === "revenue" ? "ring-2 ring-aqua/50" : ""}`}
-        >
-          {/* Aqua glow + gold edge */}
-          <div className="absolute -top-16 -right-10 h-48 w-48 rounded-full bg-aqua/35 blur-3xl pointer-events-none" />
-          <div className="absolute -bottom-20 -left-10 h-40 w-40 rounded-full bg-gold/20 blur-3xl pointer-events-none" />
-          <div className="absolute top-0 right-0 h-[2px] w-32 bg-gradient-to-l from-gold to-transparent" />
+        {/* ===== REVENUE ===== */}
+        <section className="space-y-3" aria-labelledby="home-revenue">
+          <SectionHeading id="home-revenue">Revenue</SectionHeading>
 
-          <div className="relative flex items-center justify-between mb-2 gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <div className="h-7 w-7 rounded-lg bg-white/10 backdrop-blur flex items-center justify-center shrink-0">
-                <TrendingUp className="h-3.5 w-3.5 text-white" strokeWidth={2.5} />
-              </div>
-              <span className="text-[11px] font-bold text-white/85 uppercase tracking-[0.12em] whitespace-nowrap">Revenue · MTD</span>
-            </div>
-            <ChevronRight className={`h-4 w-4 text-white/50 transition-transform shrink-0 ${activePanel === "revenue" ? "rotate-90" : ""}`} />
-          </div>
-          <p className="relative text-[36px] font-extrabold text-white tracking-tight leading-none tabular-nums font-display">{formatCompact(d.revenueThisMonth)}</p>
-          <div className="relative flex items-center gap-2 mt-2">
-            {revenueTrend !== 0 ? (
-              <span className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-bold ${revenueTrend > 0 ? "bg-[hsl(152,58%,40%)]/30 text-[hsl(152,80%,80%)]" : "bg-red-500/25 text-red-100"}`}>
-                {revenueTrend > 0 ? <ArrowUpRight className="h-3 w-3" /> : <ArrowDownRight className="h-3 w-3" />}
-                {Math.abs(revenueTrend).toFixed(0)}%
-              </span>
-            ) : (
-              <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-white/10 text-white/70">—</span>
-            )}
-            <span className="text-[11px] text-white/70">vs {formatCompact(d.revenueLastMonth)} last month</span>
-          </div>
-        </button>
-
-        {/* ===== SECONDARY METRICS (3-col) ===== */}
-        <div className="grid grid-cols-3 gap-3">
-          {/* RECEIVABLES */}
-          <FadeIn delay={0.05}><button
-            onClick={() => togglePanel("receivables")}
-            className={`rounded-2xl glass-panel p-3.5 text-left active:scale-[0.97] transition-all shadow-sm ${activePanel === "receivables" ? "border-primary ring-1 ring-primary/30" : "border-border"}`}
+          <button
+            type="button"
+            onClick={() => togglePanel("revenue")}
+            aria-expanded={activePanel === "revenue"}
+            className={`w-full rounded-2xl p-4 text-left text-white pool-gradient shadow-low transition-[transform,box-shadow] duration-150 active:scale-[0.99] focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/40 focus-visible:ring-offset-2 ${
+              activePanel === "revenue" ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : ""
+            }`}
           >
-            <div className="flex items-center justify-between mb-2">
-              <div className="h-7 w-7 rounded-lg bg-primary/10 flex items-center justify-center">
-                <DollarSign className="h-3.5 w-3.5 text-primary" strokeWidth={2.5} />
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="h-7 w-7 rounded-lg bg-white/10 flex items-center justify-center shrink-0">
+                  <TrendingUp className="h-3.5 w-3.5 text-white" />
+                </div>
+                <span className="text-[10px] font-semibold text-white/80 uppercase tracking-wider whitespace-nowrap">Month to date</span>
               </div>
-              <ChevronRight className={`h-3.5 w-3.5 text-muted-foreground/50 transition-transform ${activePanel === "receivables" ? "rotate-90" : ""}`} />
+              <ChevronRight
+                aria-hidden="true"
+                className={`h-4 w-4 text-white/60 transition-transform shrink-0 ${activePanel === "revenue" ? "rotate-90" : ""}`}
+              />
             </div>
-            <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider truncate">Receivables</p>
-            <p className="text-[22px] font-extrabold text-foreground tracking-tight leading-none mt-1 tabular-nums font-display">{formatCompact(d.receivables)}</p>
-            <p className="text-[10px] text-muted-foreground mt-1.5">
-              {d.receivableCount} {d.receivableCount === 1 ? "client" : "clients"}
-              {d.pastDueCount > 0 && <span className="text-destructive font-semibold"> · {d.pastDueCount} past due</span>}
-            </p>
-          </button></FadeIn>
-
-          {/* UPCOMING JOBS */}
-          <FadeIn delay={0.1}><button
-            onClick={() => togglePanel("jobs")}
-            className={`rounded-2xl glass-panel p-3.5 text-left active:scale-[0.97] transition-all shadow-sm ${activePanel === "jobs" ? "border-primary ring-1 ring-primary/30" : "border-border"}`}
-          >
-            <div className="flex items-center justify-between mb-2">
-              <div className="h-7 w-7 rounded-lg bg-gold/15 flex items-center justify-center">
-                <Calendar className="h-3.5 w-3.5 text-gold" strokeWidth={2.5} />
-              </div>
-              <ChevronRight className={`h-3.5 w-3.5 text-muted-foreground/50 transition-transform ${activePanel === "jobs" ? "rotate-90" : ""}`} />
+            <p className="text-[36px] font-extrabold text-white tracking-tight leading-none tabular-nums font-display">{formatCompact(d.revenueThisMonth)}</p>
+            <div className="flex items-center gap-2 mt-2">
+              {revenueTrend !== 0 ? (
+                <span className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${revenueTrend > 0 ? "bg-success/40 text-white" : "bg-destructive/40 text-white"}`}>
+                  {revenueTrend > 0 ? <ArrowUpRight className="h-3 w-3" aria-hidden="true" /> : <ArrowDownRight className="h-3 w-3" aria-hidden="true" />}
+                  {Math.abs(revenueTrend).toFixed(0)}%
+                </span>
+              ) : (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-white/10 text-white/70">—</span>
+              )}
+              <span className="text-[11px] text-white/75 tabular-nums">vs {formatCompact(d.revenueLastMonth)} last month</span>
             </div>
-            <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider truncate">Upcoming</p>
-            <p className="text-[22px] font-extrabold text-foreground tracking-tight leading-none mt-1 tabular-nums font-display">{formatCompact(d.upcomingJobsValue)}</p>
-            <p className="text-[10px] text-muted-foreground mt-1.5">{d.upcomingJobsCount} this week</p>
-          </button></FadeIn>
+          </button>
 
-          {/* UPCOMING PAYOUTS */}
-          {(() => {
-            const payouts = payoutsData?.payouts || [];
-            const inTransit = payouts.filter(p => p.status === "in_transit");
-            const inTransitTotal = inTransit.reduce((s, p) => s + p.amount, 0);
-            const pending = payouts.filter(p => p.status === "pending");
-            const pendingTotal = pending.reduce((s, p) => s + p.amount, 0);
-            const nextPayout = inTransit.sort((a, b) => a.arrival_date - b.arrival_date)[0];
-            const nextArrival = nextPayout ? format(new Date(nextPayout.arrival_date * 1000), "MMM d") : null;
+          <div className="grid grid-cols-3 gap-3">
+            <StatTile
+              icon={DollarSign}
+              label="Receivables"
+              value={formatCompact(d.receivables)}
+              open={activePanel === "receivables"}
+              onClick={() => togglePanel("receivables")}
+              sub={
+                <>
+                  {formatCount(d.receivableCount)} {d.receivableCount === 1 ? "invoice" : "invoices"}
+                  {d.pastDueCount > 0 && <span className="text-destructive font-semibold"> · {formatCount(d.pastDueCount)} past due</span>}
+                </>
+              }
+            />
+            <StatTile
+              icon={Calendar}
+              label="Upcoming"
+              value={formatCompact(d.upcomingJobsValue)}
+              open={activePanel === "jobs"}
+              onClick={() => togglePanel("jobs")}
+              sub={`${formatCount(d.upcomingJobsCount)} this week`}
+            />
+            <StatTile
+              icon={Banknote}
+              label="Payouts"
+              value={formatCurrency(inTransitTotal / 100)}
+              open={activePanel === "payouts"}
+              onClick={() => togglePanel("payouts")}
+              sub={
+                <>
+                  {nextArrival ? `Arrives ${nextArrival}` : "No upcoming payouts"}
+                  {pendingTotal > 0 && <span className="font-semibold text-foreground"> · {formatCurrency(pendingTotal / 100)} processing</span>}
+                </>
+              }
+            />
+          </div>
 
-            return (
-              <FadeIn delay={0.15}>
-                <button
-                  onClick={() => togglePanel("payouts")}
-                  className={`w-full rounded-2xl glass-panel p-3.5 text-left active:scale-[0.97] transition-all shadow-sm ${activePanel === "payouts" ? "border-primary ring-1 ring-primary/30" : "border-border"}`}
-                >
-                  <div className="flex items-center justify-between mb-2">
-                    <div className="h-7 w-7 rounded-lg bg-aqua/15 flex items-center justify-center">
-                      <Banknote className="h-3.5 w-3.5 text-aqua" strokeWidth={2.5} />
-                    </div>
-                    <ChevronRight className={`h-3.5 w-3.5 text-muted-foreground/50 transition-transform ${activePanel === "payouts" ? "rotate-90" : ""}`} />
-                  </div>
-                  <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider truncate">Payouts</p>
-                  <p className="text-[22px] font-extrabold text-foreground tracking-tight leading-none mt-1 tabular-nums font-display">{formatCurrency(inTransitTotal / 100)}</p>
-                  <p className="text-[10px] text-muted-foreground mt-1.5 truncate">
-                    {nextArrival ? `arr. ${nextArrival}` : "No upcoming payouts"}
-                    {pendingTotal > 0 && <span className="font-semibold text-foreground"> · {formatCurrency(pendingTotal / 100)} processing</span>}
-                  </p>
-                </button>
-              </FadeIn>
-            );
-          })()}
-        </div>
-
-        {/* ===== DRILL-DOWN PANEL (hero cards) ===== */}
-        {activePanel && ["receivables", "jobs", "revenue", "payouts"].includes(activePanel) && (
-          <div className="rounded-xl glass-panel overflow-hidden animate-in slide-in-from-top-2 duration-200">
-            {/* Panel Header */}
-            <div className="flex items-center justify-between px-3 py-2.5 border-b border-border bg-muted/30">
-              <span className="text-xs font-bold text-foreground uppercase tracking-wider">
-                {activePanel === "receivables" && "Receivables Breakdown"}
-                {activePanel === "jobs" && "Upcoming Jobs"}
-                {activePanel === "revenue" && "Revenue Breakdown"}
-                {activePanel === "payouts" && "Payout Details"}
-                {activePanel === "requests" && "New Work Orders"}
-                {activePanel === "quotes" && "Pending Quotes"}
-                {activePanel === "activejobs" && "Active Jobs"}
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => {
-                    if (activePanel === "receivables") navigate("/invoices/new");
-                    if (activePanel === "jobs") navigate("/jobs/new");
-                    if (activePanel === "revenue") navigate("/invoices/new");
-                    if (activePanel === "payouts") navigate("/invoices/new");
-                    if (activePanel === "requests") navigate("/requests/new");
-                    if (activePanel === "quotes") navigate("/quotes/new");
-                    if (activePanel === "activejobs") navigate("/jobs/new");
-                  }}
-                  className="text-primary flex items-center gap-1 text-xs font-semibold"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Create</span>
-                </button>
-                <button onClick={() => setActivePanel(null)} className="text-muted-foreground">
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            {/* Panel Content */}
-            <div className="p-3 space-y-2 max-h-[40vh] overflow-y-auto">
+          {/* ===== DRILL-DOWN PANEL (hero cards) ===== */}
+          {openHero && (
+            <DrillPanel
+              title={HERO_PANELS[openHero].title}
+              onCreate={() => navigate(HERO_PANELS[openHero].create)}
+              onClose={() => setActivePanel(null)}
+            >
               {/* RECEIVABLES DRILL */}
-              {activePanel === "receivables" && (
+              {openHero === "receivables" && (
                 <>
                   <div className="flex justify-between text-[11px] text-muted-foreground font-semibold border-b border-border pb-1.5 mb-1">
                     <span>Client</span>
@@ -764,7 +817,7 @@ export default function HomeDashboard() {
                   {d.topReceivables.map((client, i) => (
                     <div key={i} className="flex justify-between items-center py-1.5 text-xs">
                       <span className="font-medium text-foreground truncate max-w-[40%]">{client.name}</span>
-                      <div className="flex gap-4">
+                      <div className="flex gap-4 tabular-nums">
                         <span className="w-16 text-right font-semibold">{formatCurrency(client.balance)}</span>
                         <span className={`w-14 text-right font-semibold ${client.late > 0 ? "text-destructive" : "text-muted-foreground"}`}>
                           {client.late > 0 ? formatCurrency(client.late) : "—"}
@@ -773,12 +826,12 @@ export default function HomeDashboard() {
                     </div>
                   ))}
                   {d.pastDueCount > 0 && (
-                    <div className="mt-2 pt-2 border-t border-border flex justify-between text-xs">
+                    <div className="mt-2 pt-2 border-t border-border flex justify-between text-xs tabular-nums">
                       <span className="text-destructive font-semibold">{d.pastDueCount} past due</span>
                       <span className="text-destructive font-bold">{formatCurrency(d.pastDueAmount)}</span>
                     </div>
                   )}
-                  <div className="flex justify-between text-xs pt-1">
+                  <div className="flex justify-between text-xs pt-1 tabular-nums">
                     <span className="text-muted-foreground">{d.awaitingPayment} awaiting payment</span>
                     <span className="text-muted-foreground">{d.draftInvoices} drafts</span>
                   </div>
@@ -786,22 +839,18 @@ export default function HomeDashboard() {
               )}
 
               {/* JOBS DRILL */}
-              {activePanel === "jobs" && (
+              {openHero === "jobs" && (
                 <>
                   {d.upcomingJobs.length === 0 && (
                     <p className="text-xs text-muted-foreground text-center py-3">No jobs scheduled this week</p>
                   )}
                   {d.upcomingJobs.map((job: any) => (
-                    <button
-                      key={job.id}
-                      onClick={() => navigate(`/jobs`)}
-                      className="w-full flex items-center justify-between py-2 px-2 rounded-lg hover:bg-muted/50 text-left transition-colors"
-                    >
+                    <button key={job.id} type="button" onClick={() => navigate(`/jobs`)} className={ROW_BUTTON}>
                       <div className="min-w-0 flex-1">
                         <p className="text-xs font-semibold text-foreground truncate">{job.title}</p>
-                        <p className="text-[10px] text-muted-foreground truncate">{(job as any).customers?.name || "—"}</p>
+                        <p className="text-[10px] text-muted-foreground truncate">{job.customers?.name || "—"}</p>
                       </div>
-                      <div className="text-right shrink-0 ml-2">
+                      <div className="text-right shrink-0 tabular-nums">
                         {job.scheduled_date && (
                           <p className="text-[10px] text-muted-foreground">{safeDate(job.scheduled_date)}</p>
                         )}
@@ -811,28 +860,28 @@ export default function HomeDashboard() {
                       </div>
                     </button>
                   ))}
-                  <div className="pt-2 border-t border-border flex justify-between text-xs">
+                  <div className="pt-2 border-t border-border flex justify-between text-xs tabular-nums">
                     <span className="text-muted-foreground">{d.activeJobs} active</span>
-                    <span className="text-[hsl(var(--success))] font-semibold">{d.completedJobs} completed</span>
+                    <span className="text-success font-semibold">{d.completedJobs} completed</span>
                   </div>
                 </>
               )}
 
               {/* REVENUE DRILL */}
-              {activePanel === "revenue" && (
+              {openHero === "revenue" && (
                 <>
                   <div className="grid grid-cols-2 gap-2 mb-2">
                     <div className="bg-muted/40 rounded-lg p-2.5 text-center">
-                      <p className="text-lg font-extrabold text-foreground">{formatCompact(d.revenueThisMonth)}</p>
+                      <p className="text-lg font-extrabold text-foreground tabular-nums font-display">{formatCompact(d.revenueThisMonth)}</p>
                       <p className="text-[9px] font-semibold text-muted-foreground uppercase">Revenue</p>
                     </div>
                     <div className="bg-muted/40 rounded-lg p-2.5 text-center">
-                      <p className="text-lg font-extrabold text-foreground">{formatCompact(d.totalExpenses)}</p>
+                      <p className="text-lg font-extrabold text-foreground tabular-nums font-display">{formatCompact(d.totalExpenses)}</p>
                       <p className="text-[9px] font-semibold text-muted-foreground uppercase">Expenses</p>
                     </div>
                   </div>
                   <div className="bg-muted/40 rounded-lg p-2.5 text-center mb-2">
-                    <p className={`text-lg font-extrabold ${d.profit >= 0 ? "text-[hsl(var(--success))]" : "text-destructive"}`}>
+                    <p className={`text-lg font-extrabold tabular-nums font-display ${d.profit >= 0 ? "text-success" : "text-destructive"}`}>
                       {formatCompact(d.profit)}
                     </p>
                     <p className="text-[9px] font-semibold text-muted-foreground uppercase">Net Profit</p>
@@ -843,355 +892,391 @@ export default function HomeDashboard() {
                       {d.topRevenueClients.map((c, i) => (
                         <div key={i} className="flex justify-between items-center py-1 text-xs">
                           <span className="text-foreground truncate max-w-[60%]">{c.name}</span>
-                          <span className="font-semibold text-foreground">{formatCurrency(c.amount)}</span>
+                          <span className="font-semibold text-foreground tabular-nums">{formatCurrency(c.amount)}</span>
                         </div>
                       ))}
                     </>
                   )}
-                  <div className="pt-2 border-t border-border text-xs text-muted-foreground">
+                  <div className="pt-2 border-t border-border text-xs text-muted-foreground tabular-nums">
                     {d.paidInvoiceCount} paid invoices this month
                   </div>
                 </>
               )}
 
               {/* PAYOUTS DRILL */}
-              {activePanel === "payouts" && (
+              {openHero === "payouts" && (
                 <>
-                  {(() => {
-                    const payouts = payoutsData?.payouts || [];
-                    const inTransit = payouts.filter(p => p.status === "in_transit");
-                    const pending = payouts.filter(p => p.status === "pending");
-                    const paid = payouts.filter(p => p.status === "paid").slice(0, 3);
-
-                    return (
-                      <>
-                        {inTransit.length > 0 && (
-                          <>
-                            <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1">In Transit</p>
-                            {inTransit.map(p => (
-                              <div key={p.id} className="flex justify-between items-center py-1.5 text-xs">
-                                <span className="text-foreground">Est. {format(new Date(p.arrival_date * 1000), "MMM d")}</span>
-                                <span className="font-semibold text-foreground">{formatCurrency(p.amount / 100)}</span>
-                              </div>
-                            ))}
-                          </>
-                        )}
-                        {pending.length > 0 && (
-                          <>
-                            <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1 mt-2">Processing</p>
-                            {pending.map(p => (
-                              <div key={p.id} className="flex justify-between items-center py-1.5 text-xs">
-                                <span className="text-muted-foreground">Pending</span>
-                                <span className="font-semibold text-foreground">{formatCurrency(p.amount / 100)}</span>
-                              </div>
-                            ))}
-                          </>
-                        )}
-                        {paid.length > 0 && (
-                          <>
-                            <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1 mt-2">Recent</p>
-                            {paid.map(p => (
-                              <div key={p.id} className="flex justify-between items-center py-1.5 text-xs">
-                                <span className="text-muted-foreground">{format(new Date(p.arrival_date * 1000), "MMM d")}</span>
-                                <span className="font-semibold text-[hsl(var(--success))]">{formatCurrency(p.amount / 100)}</span>
-                              </div>
-                            ))}
-                          </>
-                        )}
-                        {payouts.length === 0 && (
-                          <p className="text-xs text-muted-foreground text-center py-3">No recent payouts</p>
-                        )}
-                        {payoutsData?.balance && (
-                          <div className="pt-2 border-t border-border flex justify-between text-xs mt-1">
-                            <span className="text-muted-foreground">Available balance</span>
-                            <span className="font-bold text-foreground">
-                              {formatCurrency((payoutsData.balance.available?.[0]?.amount || 0) / 100)}
-                            </span>
-                          </div>
-                        )}
-                      </>
-                    );
-                  })()}
+                  {inTransit.length > 0 && (
+                    <>
+                      <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1">In Transit</p>
+                      {inTransit.map(p => (
+                        <div key={p.id} className="flex justify-between items-center py-1.5 text-xs">
+                          <span className="text-foreground">Est. {format(new Date(p.arrival_date * 1000), "MMM d")}</span>
+                          <span className="font-semibold text-foreground tabular-nums">{formatCurrency(p.amount / 100)}</span>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                  {pendingPayouts.length > 0 && (
+                    <>
+                      <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1 mt-2">Processing</p>
+                      {pendingPayouts.map(p => (
+                        <div key={p.id} className="flex justify-between items-center py-1.5 text-xs">
+                          <span className="text-muted-foreground">Pending</span>
+                          <span className="font-semibold text-foreground tabular-nums">{formatCurrency(p.amount / 100)}</span>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                  {paidPayouts.length > 0 && (
+                    <>
+                      <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1 mt-2">Recent</p>
+                      {paidPayouts.map(p => (
+                        <div key={p.id} className="flex justify-between items-center py-1.5 text-xs">
+                          <span className="text-muted-foreground">{format(new Date(p.arrival_date * 1000), "MMM d")}</span>
+                          <span className="font-semibold text-success tabular-nums">{formatCurrency(p.amount / 100)}</span>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                  {payouts.length === 0 && (
+                    <p className="text-xs text-muted-foreground text-center py-3">No recent payouts</p>
+                  )}
+                  {payoutsData?.balance && (
+                    <div className="pt-2 border-t border-border flex justify-between text-xs mt-1">
+                      <span className="text-muted-foreground">Available balance</span>
+                      <span className="font-bold text-foreground tabular-nums">
+                        {formatCurrency((payoutsData.balance.available?.[0]?.amount || 0) / 100)}
+                      </span>
+                    </div>
+                  )}
                 </>
               )}
-            </div>
-          </div>
-        )}
+            </DrillPanel>
+          )}
+        </section>
 
-        {/* ===== PIPELINE SECTION ===== */}
+        {/* ===== OPEN ITEMS (per-user drill-down lists) ===== */}
+        {/* The four tiles and the panel they open now sit together, instead of
+            the tiles living in the greeting banner and the panel appearing
+            three sections further down. */}
         {showPipeline && (
-        <>
-        {/* ===== PIPELINE DRILL-DOWN PANEL ===== */}
-        {activePanel && ["requests", "quotes", "activejobs", "invoices"].includes(activePanel) && (
-          <div className="rounded-xl glass-panel overflow-hidden animate-in slide-in-from-top-2 duration-200">
-            <div className="flex items-center justify-between px-3 py-2.5 border-b border-border bg-muted/30">
-              <span className="text-xs font-bold text-foreground uppercase tracking-wider">
-                {activePanel === "requests" && "Work Orders"}
-                {activePanel === "quotes" && "Pending Quotes"}
-                {activePanel === "activejobs" && "Active Jobs"}
-                {activePanel === "invoices" && "Invoices"}
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => {
-                    if (activePanel === "requests") navigate("/requests/new");
-                    if (activePanel === "quotes") navigate("/quotes/new");
-                    if (activePanel === "activejobs") navigate("/jobs/new");
-                    if (activePanel === "invoices") navigate("/invoices/new");
-                  }}
-                  className="text-primary flex items-center gap-1 text-xs font-semibold"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  <span>Create</span>
-                </button>
-                <button onClick={() => setActivePanel(null)} className="text-muted-foreground">
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
+          <section className="space-y-3" aria-labelledby="home-open-items">
+            <SectionHeading id="home-open-items">Open items</SectionHeading>
+
+            <div className="grid grid-cols-2 gap-3 min-[1100px]:grid-cols-4">
+              <StatTile
+                icon={ClipboardList}
+                label="Work Orders"
+                value={formatCount(d.requestsNew)}
+                open={activePanel === "requests"}
+                onClick={() => togglePanel("requests")}
+                sub={d.requestsOverdue > 0 ? <span className="text-destructive font-semibold">{d.requestsOverdue} late</span> : undefined}
+              />
+              {/* quotes.amount_total is integer cents (Quotes.tsx renders it with
+                  formatCents; the pipeline RPC sums it as *_cents), so it is
+                  converted here at the render site, as the invoice rows are. */}
+              <StatTile
+                icon={FileText}
+                label="Quotes"
+                value={formatCount(d.pendingQuotes)}
+                open={activePanel === "quotes"}
+                onClick={() => togglePanel("quotes")}
+                sub={formatCompact(d.pendingQuotesValue / 100)}
+              />
+              <StatTile
+                icon={Wrench}
+                label="Jobs"
+                value={formatCount(d.activeJobs)}
+                open={activePanel === "activejobs"}
+                onClick={() => togglePanel("activejobs")}
+                sub={d.completedJobs > 0 ? <span className="text-success font-semibold">{d.completedJobs} done</span> : undefined}
+              />
+              <StatTile
+                icon={DollarSign}
+                label="Invoices"
+                value={formatCount(d.awaitingPayment)}
+                open={activePanel === "invoices"}
+                onClick={() => togglePanel("invoices")}
+                sub={d.pastDueCount > 0 ? <span className="text-destructive font-semibold">{d.pastDueCount} late</span> : undefined}
+              />
             </div>
-            <div className="p-3 space-y-2 max-h-[40vh] overflow-y-auto">
-              {activePanel === "requests" && (
-                <>
-                  {d.newRequestsList.length === 0 && d.overdueRequestsList.length === 0 && (
-                    <p className="text-xs text-muted-foreground text-center py-3">No new requests</p>
-                  )}
-                  {d.overdueRequestsList.length > 0 && (
-                    <>
-                      <p className="text-[10px] font-semibold text-destructive uppercase tracking-wider mb-1">Overdue ({d.requestsOverdue})</p>
-                      {d.overdueRequestsList.map((r: any) => (
-                        <button key={r.id} onClick={() => navigate(`/requests/${r.id}`)} className="w-full flex items-center justify-between py-1.5 px-2 rounded-lg hover:bg-muted/50 text-left transition-colors">
-                          <div className="min-w-0 flex-1">
-                            <p className="text-xs font-semibold text-foreground truncate">{r.title || "Untitled"}</p>
-                            <p className="text-[10px] text-muted-foreground truncate">{r.customers?.name || "—"}</p>
-                          </div>
-                          <p className="text-[10px] text-destructive shrink-0 ml-2">{safeDate(r.requested_date)}</p>
-                        </button>
-                      ))}
-                    </>
-                  )}
-                  {d.newRequestsList.length > 0 && (
-                    <>
-                      <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1 mt-1">New ({d.requestsNew})</p>
-                      {d.newRequestsList.map((r: any) => (
-                        <button key={r.id} onClick={() => navigate(`/requests/${r.id}`)} className="w-full flex items-center justify-between py-1.5 px-2 rounded-lg hover:bg-muted/50 text-left transition-colors">
-                          <div className="min-w-0 flex-1">
-                            <p className="text-xs font-semibold text-foreground truncate">{r.title || "Untitled"}</p>
-                            <p className="text-[10px] text-muted-foreground truncate">{r.customers?.name || "—"}</p>
-                          </div>
-                          <p className="text-[10px] text-muted-foreground shrink-0 ml-2">{safeDate(r.requested_date)}</p>
-                        </button>
-                      ))}
-                    </>
-                  )}
-                </>
-              )}
-              {activePanel === "quotes" && (
-                <>
-                  {d.pendingQuotesList.length === 0 && (
-                    <p className="text-xs text-muted-foreground text-center py-3">No pending quotes</p>
-                  )}
-                  {d.pendingQuotesList.map((q: any) => (
-                    <button key={q.id} onClick={() => navigate(`/quotes/${q.id}`)} className="w-full flex items-center justify-between py-1.5 px-2 rounded-lg hover:bg-muted/50 text-left transition-colors">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs font-semibold text-foreground truncate">{q.subject || "Untitled Quote"}</p>
-                        <p className="text-[10px] text-muted-foreground truncate">{q.customers?.name || "—"}</p>
-                      </div>
-                      <div className="text-right shrink-0 ml-2">
-                        <p className="text-xs font-semibold text-foreground">{formatCurrency(q.amount_total || 0)}</p>
-                        <p className="text-[10px] text-muted-foreground capitalize">{q.status}</p>
-                      </div>
-                    </button>
-                  ))}
-                  <div className="pt-2 border-t border-border flex justify-between text-xs">
-                    <span className="text-muted-foreground">{d.pendingQuotes} pending</span>
-                    <span className="font-semibold text-foreground">{formatCompact(d.pendingQuotesValue)} total</span>
-                  </div>
-                </>
-              )}
-              {activePanel === "activejobs" && (
-                <>
-                  {d.activeJobsList.length === 0 && (
-                    <p className="text-xs text-muted-foreground text-center py-3">No active jobs</p>
-                  )}
-                  {d.activeJobsList.map((job: any) => (
-                    <button key={job.id} onClick={() => navigate(`/jobs/${job.id}`)} className="w-full flex items-center justify-between py-1.5 px-2 rounded-lg hover:bg-muted/50 text-left transition-colors">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs font-semibold text-foreground truncate">{job.title}</p>
-                        <p className="text-[10px] text-muted-foreground truncate">{job.customers?.name || "—"}</p>
-                      </div>
-                      <div className="text-right shrink-0 ml-2">
-                        <p className={`text-[10px] font-semibold capitalize ${job.status === "in_progress" ? "text-primary" : "text-muted-foreground"}`}>
-                          {job.status?.replace("_", " ")}
-                        </p>
-                        {job.estimated_cost ? <p className="text-xs font-semibold text-foreground">{formatCurrency(job.estimated_cost)}</p> : null}
-                      </div>
-                    </button>
-                  ))}
-                  <div className="pt-2 border-t border-border flex justify-between text-xs">
-                    <span className="text-muted-foreground">{d.activeJobs} active</span>
-                    <span className="text-[hsl(var(--success))] font-semibold">{d.completedJobs} to invoice</span>
-                  </div>
-                </>
-              )}
-              {activePanel === "invoices" && (
-                <>
-                  {d.recentInvoices.length === 0 && (
-                    <p className="text-xs text-muted-foreground text-center py-3">No outstanding invoices</p>
-                  )}
-                  {d.recentInvoices.map((inv: any) => (
-                    <button key={inv.id} onClick={() => navigate(`/invoices/${inv.id}`)} className="w-full flex items-center justify-between py-1.5 px-2 rounded-lg hover:bg-muted/50 text-left transition-colors">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs font-semibold text-foreground truncate">{inv.customers?.name || "Unknown"}</p>
-                        <p className="text-[10px] text-muted-foreground capitalize">{inv.status}{inv.due_date ? ` · Due ${safeDate(inv.due_date)}` : ""}</p>
-                      </div>
-                      <div className="text-right shrink-0 ml-2">
-                        <p className="text-xs font-semibold text-foreground">{formatCurrency(((inv.amount_due || 0) - (inv.amount_paid || 0)) / 100)}</p>
-                        {inv.due_date && inv.due_date < format(new Date(), "yyyy-MM-dd") && inv.status === "sent" && (
-                          <p className="text-[10px] font-semibold text-destructive">Past due</p>
-                        )}
-                      </div>
-                    </button>
-                  ))}
-                  <div className="pt-2 border-t border-border space-y-1">
-                    <div className="flex justify-between text-xs">
-                      <span className="text-muted-foreground">{d.awaitingPayment} awaiting payment</span>
-                      <span className="font-semibold text-foreground">{formatCurrency(d.receivables)}</span>
-                    </div>
-                    {d.pastDueCount > 0 && (
-                      <div className="flex justify-between text-xs">
-                        <span className="text-destructive font-semibold">{d.pastDueCount} past due</span>
-                        <span className="text-destructive font-bold">{formatCurrency(d.pastDueAmount)}</span>
-                      </div>
+
+            {/* ===== PIPELINE DRILL-DOWN PANEL ===== */}
+            {openPipeline && (
+              <DrillPanel
+                title={PIPELINE_PANELS[openPipeline].title}
+                onCreate={() => navigate(PIPELINE_PANELS[openPipeline].create)}
+                onClose={() => setActivePanel(null)}
+              >
+                {openPipeline === "requests" && (
+                  <>
+                    {d.newRequestsList.length === 0 && d.overdueRequestsList.length === 0 && (
+                      <p className="text-xs text-muted-foreground text-center py-3">No new requests</p>
                     )}
-                    <div className="flex justify-between text-xs">
-                      <span className="text-muted-foreground">{d.draftInvoices} drafts</span>
+                    {d.overdueRequestsList.length > 0 && (
+                      <>
+                        <p className="text-[10px] font-semibold text-destructive uppercase tracking-wider mb-1">Overdue ({d.requestsOverdue})</p>
+                        {d.overdueRequestsList.map((r: any) => (
+                          <button key={r.id} type="button" onClick={() => navigate(`/requests/${r.id}`)} className={ROW_BUTTON}>
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-semibold text-foreground truncate">{r.title || "Untitled"}</p>
+                              <p className="text-[10px] text-muted-foreground truncate">{r.customers?.name || "—"}</p>
+                            </div>
+                            <p className="text-[10px] text-destructive shrink-0 tabular-nums">{safeDate(r.requested_date)}</p>
+                          </button>
+                        ))}
+                      </>
+                    )}
+                    {d.newRequestsList.length > 0 && (
+                      <>
+                        <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1 mt-1">New ({d.requestsNew})</p>
+                        {d.newRequestsList.map((r: any) => (
+                          <button key={r.id} type="button" onClick={() => navigate(`/requests/${r.id}`)} className={ROW_BUTTON}>
+                            <div className="min-w-0 flex-1">
+                              <p className="text-xs font-semibold text-foreground truncate">{r.title || "Untitled"}</p>
+                              <p className="text-[10px] text-muted-foreground truncate">{r.customers?.name || "—"}</p>
+                            </div>
+                            <p className="text-[10px] text-muted-foreground shrink-0 tabular-nums">{safeDate(r.requested_date)}</p>
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </>
+                )}
+                {openPipeline === "quotes" && (
+                  <>
+                    {d.pendingQuotesList.length === 0 && (
+                      <p className="text-xs text-muted-foreground text-center py-3">No pending quotes</p>
+                    )}
+                    {d.pendingQuotesList.map((q: any) => (
+                      <button key={q.id} type="button" onClick={() => navigate(`/quotes/${q.id}`)} className={ROW_BUTTON}>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-semibold text-foreground truncate">{q.subject || "Untitled Quote"}</p>
+                          <p className="text-[10px] text-muted-foreground truncate">{q.customers?.name || "—"}</p>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <p className="text-xs font-semibold text-foreground tabular-nums">{formatCurrency((q.amount_total || 0) / 100)}</p>
+                          <p className="text-[10px] text-muted-foreground capitalize">{q.status}</p>
+                        </div>
+                      </button>
+                    ))}
+                    <div className="pt-2 border-t border-border flex justify-between text-xs tabular-nums">
+                      <span className="text-muted-foreground">{d.pendingQuotes} pending</span>
+                      <span className="font-semibold text-foreground">{formatCompact(d.pendingQuotesValue / 100)} total</span>
                     </div>
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-        )}
-        </>
+                  </>
+                )}
+                {openPipeline === "activejobs" && (
+                  <>
+                    {d.activeJobsList.length === 0 && (
+                      <p className="text-xs text-muted-foreground text-center py-3">No active jobs</p>
+                    )}
+                    {d.activeJobsList.map((job: any) => (
+                      <button key={job.id} type="button" onClick={() => navigate(`/jobs/${job.id}`)} className={ROW_BUTTON}>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-semibold text-foreground truncate">{job.title}</p>
+                          <p className="text-[10px] text-muted-foreground truncate">{job.customers?.name || "—"}</p>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <p className={`text-[10px] font-semibold capitalize ${job.status === "in_progress" ? "text-primary" : "text-muted-foreground"}`}>
+                            {job.status?.replace("_", " ")}
+                          </p>
+                          {job.estimated_cost ? <p className="text-xs font-semibold text-foreground tabular-nums">{formatCurrency(job.estimated_cost)}</p> : null}
+                        </div>
+                      </button>
+                    ))}
+                    <div className="pt-2 border-t border-border flex justify-between text-xs tabular-nums">
+                      <span className="text-muted-foreground">{d.activeJobs} active</span>
+                      <span className="text-success font-semibold">{d.completedJobs} to invoice</span>
+                    </div>
+                  </>
+                )}
+                {openPipeline === "invoices" && (
+                  <>
+                    {d.recentInvoices.length === 0 && (
+                      <p className="text-xs text-muted-foreground text-center py-3">No outstanding invoices</p>
+                    )}
+                    {d.recentInvoices.map((inv: any) => (
+                      <button key={inv.id} type="button" onClick={() => navigate(`/invoices/${inv.id}`)} className={ROW_BUTTON}>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-semibold text-foreground truncate">{inv.customers?.name || "Unknown"}</p>
+                          <p className="text-[10px] text-muted-foreground capitalize">{inv.status}{inv.due_date ? ` · Due ${safeDate(inv.due_date)}` : ""}</p>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <p className="text-xs font-semibold text-foreground tabular-nums">{formatCurrency(((inv.amount_due || 0) - (inv.amount_paid || 0)) / 100)}</p>
+                          {inv.due_date && inv.due_date < format(new Date(), "yyyy-MM-dd") && inv.status === "sent" && (
+                            <p className="text-[10px] font-semibold text-destructive">Past due</p>
+                          )}
+                        </div>
+                      </button>
+                    ))}
+                    <div className="pt-2 border-t border-border space-y-1 tabular-nums">
+                      <div className="flex justify-between text-xs">
+                        <span className="text-muted-foreground">{d.awaitingPayment} awaiting payment</span>
+                        <span className="font-semibold text-foreground">{formatCurrency(d.receivables)}</span>
+                      </div>
+                      {d.pastDueCount > 0 && (
+                        <div className="flex justify-between text-xs">
+                          <span className="text-destructive font-semibold">{d.pastDueCount} past due</span>
+                          <span className="text-destructive font-bold">{formatCurrency(d.pastDueAmount)}</span>
+                        </div>
+                      )}
+                      <div className="flex justify-between text-xs">
+                        <span className="text-muted-foreground">{d.draftInvoices} drafts</span>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </DrillPanel>
+            )}
+          </section>
         )}
 
         {/* ===== OPERATIONS ===== */}
-        <div className="flex items-center justify-between pt-2">
-          <h3 className="text-[11px] font-bold text-muted-foreground uppercase tracking-[0.14em]">Today's Operations</h3>
-          <span className="h-px flex-1 ml-3 bg-border" />
-        </div>
+        <section className="space-y-3" aria-labelledby="home-operations">
+          <SectionHeading id="home-operations">Operations</SectionHeading>
 
-        {(isManager || isAdmin) ? (
-          <>
-            {/* Week at a glance, with prev/next. Cycling forward materialises
-                that week's visits from the route cadence. */}
-            <WeeklyRouteBoard />
-            <TodaysOperationsPanel />
-          </>
-        ) : (
-        <button
-          onClick={() => navigate("/schedule")}
-          className="w-full glass-panel rounded-2xl p-4 text-left active:scale-[0.985] transition-all"
-        >
-          <div className="flex items-center gap-3.5">
-            {/* Circular progress ring */}
-            <div className="relative h-16 w-16 shrink-0">
-              {(() => {
-                const pct = d.visitsToday > 0 ? (d.visitsCompleted / d.visitsToday) * 100 : 0;
-                return (
-                  <>
-                    <svg className="h-full w-full -rotate-90" viewBox="0 0 36 36">
-                      <circle cx="18" cy="18" r="15.5" fill="none" strokeWidth="3" className="stroke-muted" />
-                      <circle
-                        cx="18" cy="18" r="15.5" fill="none" strokeWidth="3"
-                        className="stroke-primary transition-all duration-500"
-                        strokeDasharray={`${pct} 100`}
-                        pathLength={100}
-                        strokeLinecap="round"
-                      />
-                    </svg>
-                    <div className="absolute inset-0 flex flex-col items-center justify-center">
-                      <span className="text-base font-extrabold leading-none tracking-tight">{d.visitsCompleted}</span>
-                      <span className="text-[9px] text-muted-foreground font-semibold leading-none mt-0.5">of {d.visitsToday}</span>
-                    </div>
-                  </>
-                );
-              })()}
-            </div>
-            <div className="flex-1 min-w-0">
-              <p className="text-sm font-bold text-foreground">Today's Visits</p>
-              <p className="text-[11px] text-muted-foreground mt-0.5">
-                {d.visitsToday === 0 ? "Nothing scheduled today" :
-                  d.visitsCompleted === d.visitsToday ? "All done — nice work" :
-                  `${d.visitsToday - d.visitsCompleted} remaining`}
-              </p>
-              <p className="text-[10px] text-muted-foreground mt-1">
-                <span className="font-semibold text-foreground">{d.visitsWeek}</span> scheduled this week
-              </p>
-            </div>
-            <ChevronRight className="h-4 w-4 text-muted-foreground/50 shrink-0" />
-          </div>
-        </button>
-        )}
-
-        {/* Uninvoiced Monthly Alert */}
-        {SHOW_UNINVOICED_MONTHLY && d.uninvoicedMonthlyCount > 0 && (
-          <>
+          {canManage ? (
+            <>
+              {/* Week at a glance, with prev/next. Cycling forward materialises
+                  that week's visits from the route cadence. */}
+              <WeeklyRouteBoard />
+              <TodaysOperationsPanel />
+            </>
+          ) : (
             <button
-              onClick={() => togglePanel("uninvoiced")}
-              className={`w-full bg-card rounded-xl border ${panelBorder("uninvoiced")} p-3.5 text-left active:scale-[0.98] transition-all`}
+              type="button"
+              onClick={() => navigate("/schedule")}
+              className={`w-full glass-panel rounded-2xl p-4 text-left transition-[transform,border-color] duration-150 active:scale-[0.99] hover:border-primary/40 ${FOCUS_RING}`}
             >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <AlertTriangle className="h-4 w-4 text-destructive" />
-                  <div>
-                    <p className="text-xs font-bold text-foreground">Uninvoiced Monthly Pools</p>
-                    <p className="text-[10px] text-muted-foreground">No subscription, no autopay, no invoice this month</p>
-                  </div>
+              <div className="flex items-center gap-3.5">
+                {/* Circular progress ring */}
+                <div className="relative h-16 w-16 shrink-0" aria-hidden="true">
+                  {(() => {
+                    const pct = d.visitsToday > 0 ? (d.visitsCompleted / d.visitsToday) * 100 : 0;
+                    return (
+                      <>
+                        <svg className="h-full w-full -rotate-90" viewBox="0 0 36 36">
+                          <circle cx="18" cy="18" r="15.5" fill="none" strokeWidth="3" className="stroke-muted" />
+                          <circle
+                            cx="18" cy="18" r="15.5" fill="none" strokeWidth="3"
+                            className="stroke-primary transition-all duration-500"
+                            strokeDasharray={`${pct} 100`}
+                            pathLength={100}
+                            strokeLinecap="round"
+                          />
+                        </svg>
+                        <div className="absolute inset-0 flex flex-col items-center justify-center">
+                          <span className="text-base font-extrabold leading-none tracking-tight tabular-nums">{d.visitsCompleted}</span>
+                          <span className="text-[9px] text-muted-foreground font-semibold leading-none mt-0.5 tabular-nums">of {d.visitsToday}</span>
+                        </div>
+                      </>
+                    );
+                  })()}
                 </div>
-                <div className="text-right">
-                  <p className="text-xl font-extrabold text-destructive">{d.uninvoicedMonthlyCount}</p>
-                  <p className="text-[10px] text-muted-foreground">{formatCurrency(d.uninvoicedMonthlyValue)}</p>
+                <div className="flex-1 min-w-0">
+                  <p className="text-sm font-bold text-foreground">Today's Visits</p>
+                  <p className="text-[11px] text-muted-foreground mt-0.5">
+                    {d.visitsToday === 0 ? "Nothing scheduled today" :
+                      d.visitsCompleted === d.visitsToday ? "All done — nice work" :
+                      `${d.visitsToday - d.visitsCompleted} remaining`}
+                  </p>
+                  <p className="text-[10px] text-muted-foreground mt-1">
+                    <span className="font-semibold text-foreground tabular-nums">{d.visitsWeek}</span> scheduled this week
+                  </p>
                 </div>
+                <ChevronRight aria-hidden="true" className="h-4 w-4 text-muted-foreground/60 shrink-0" />
               </div>
             </button>
+          )}
 
-            {activePanel === "uninvoiced" && (
-              <UninvoicedPanel
-                list={d.uninvoicedMonthlyList}
-                totalCount={d.uninvoicedMonthlyCount}
-                totalValue={d.uninvoicedMonthlyValue}
-                onClose={() => setActivePanel(null)}
-                navigate={navigate}
+          {/* Uninvoiced Monthly Alert */}
+          {SHOW_UNINVOICED_MONTHLY && d.uninvoicedMonthlyCount > 0 && (
+            <>
+              <button
+                type="button"
+                onClick={() => togglePanel("uninvoiced")}
+                aria-expanded={activePanel === "uninvoiced"}
+                className={`w-full glass-panel rounded-2xl border ${panelBorder("uninvoiced")} p-3.5 text-left transition-[transform,border-color] duration-150 active:scale-[0.99] ${FOCUS_RING}`}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle className="h-4 w-4 text-destructive shrink-0" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-foreground">Uninvoiced Monthly Pools</p>
+                      <p className="text-[10px] text-muted-foreground">No subscription, no autopay, no invoice this month</p>
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0 tabular-nums">
+                    <p className="text-xl font-extrabold text-destructive font-display">{d.uninvoicedMonthlyCount}</p>
+                    <p className="text-[10px] text-muted-foreground">{formatCurrency(d.uninvoicedMonthlyValue)}</p>
+                  </div>
+                </div>
+              </button>
+
+              {activePanel === "uninvoiced" && (
+                <UninvoicedPanel
+                  list={d.uninvoicedMonthlyList}
+                  totalCount={d.uninvoicedMonthlyCount}
+                  totalValue={d.uninvoicedMonthlyValue}
+                  onClose={() => setActivePanel(null)}
+                  navigate={navigate}
+                />
+              )}
+            </>
+          )}
+        </section>
+
+        {/* ===== CLIENTS & POOLS ===== */}
+        {/* The book of business in one row: the pool total sits beside its
+            monthly / non-monthly split instead of at opposite ends of the page. */}
+        <section className="space-y-3" aria-labelledby="home-accounts">
+          <SectionHeading id="home-accounts">Clients &amp; pools</SectionHeading>
+
+          <div
+            className={`grid gap-3 grid-cols-2 [&>*:last-child:nth-child(odd)]:col-span-2 sm:grid-cols-3 sm:[&>*:last-child:nth-child(odd)]:col-span-1 ${
+              canManage ? "min-[1100px]:grid-cols-5" : ""
+            }`}
+          >
+            <StatTile
+              icon={Users}
+              label="Clients"
+              value={formatCount(d.activeCustomers)}
+              onClick={() => navigate("/search?category=clients")}
+            />
+            <StatTile
+              icon={Droplets}
+              label="Pools"
+              value={formatCount(d.totalLocations)}
+              onClick={() => navigate("/search?category=pools")}
+            />
+            {canManage && (
+              <StatTile
+                icon={Droplets}
+                label="Monthly Pools"
+                value={formatCount(d.monthlyPools)}
+                onClick={() => navigate("/pools?status=monthly")}
               />
             )}
-          </>
-        )}
-
-        {/* ===== QUICK STATS ===== */}
-        <div className="grid grid-cols-3 gap-3">
-          <button onClick={() => navigate("/search?category=clients")} className="glass-panel rounded-2xl p-3 text-left active:scale-[0.97] transition-all">
-            <div className="h-8 w-8 rounded-lg bg-primary/10 flex items-center justify-center mb-2">
-              <Users className="h-4 w-4 text-primary" strokeWidth={2.5} />
-            </div>
-            <p className="text-xl font-extrabold leading-none tracking-tight">{d.activeCustomers}</p>
-            <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mt-1.5">Clients</p>
-          </button>
-          <button onClick={() => navigate("/search?category=pools")} className="glass-panel rounded-2xl p-3 text-left active:scale-[0.97] transition-all">
-            <div className="h-8 w-8 rounded-lg bg-[hsl(195,78%,48%)]/12 flex items-center justify-center mb-2">
-              <Droplets className="h-4 w-4 text-[hsl(195,78%,48%)]" strokeWidth={2.5} />
-            </div>
-            <p className="text-xl font-extrabold leading-none tracking-tight">{d.totalLocations}</p>
-            <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mt-1.5">Pools</p>
-          </button>
-          <button onClick={() => navigate("/routes/builder")} className="glass-panel rounded-2xl p-3 text-left active:scale-[0.97] transition-all">
-            <div className={`h-8 w-8 rounded-lg flex items-center justify-center mb-2 ${d.unassignedLocs > 0 ? "bg-destructive/10" : "bg-muted/40"}`}>
-              <AlertTriangle className={`h-4 w-4 ${d.unassignedLocs > 0 ? "text-destructive" : "text-muted-foreground"}`} strokeWidth={2.5} />
-            </div>
-            <p className={`text-xl font-extrabold leading-none tracking-tight ${d.unassignedLocs > 0 ? "text-destructive" : ""}`}>{d.unassignedLocs}</p>
-            <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mt-1.5">Unassigned</p>
-          </button>
-        </div>
+            {canManage && (
+              <StatTile
+                icon={Droplets}
+                label="Non-Monthly"
+                value={formatCount(d.nonMonthlyPools)}
+                onClick={() => navigate("/pools?status=non_monthly")}
+              />
+            )}
+            <StatTile
+              icon={AlertTriangle}
+              tone={d.unassignedLocs > 0 ? "destructive" : "muted"}
+              label="Unassigned"
+              value={formatCount(d.unassignedLocs)}
+              valueClassName={d.unassignedLocs > 0 ? "text-destructive" : undefined}
+              onClick={() => navigate("/routes/builder")}
+            />
+          </div>
+        </section>
       </div>
     </div>
   );

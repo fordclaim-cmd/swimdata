@@ -2,8 +2,9 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { format } from "date-fns";
-import { CheckCircle2, ChevronRight, ChevronDown, Loader2 } from "lucide-react";
+import { CheckCircle2, ChevronRight, ChevronDown } from "lucide-react";
 import { useTechNames } from "@/hooks/useTechNames";
+import { Skeleton } from "@/components/ui/skeleton";
 
 type Stop = {
   id: string;
@@ -270,54 +271,55 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
 
   return (
     <div className="rounded-2xl glass-panel overflow-hidden">
-      <div className="flex items-center justify-between px-4 pt-4 pb-3">
-        <div className="min-w-0">
-          <div className="flex items-baseline gap-2 flex-wrap">
-            <h2 className="text-base font-bold text-foreground">Today's operations</h2>
-            <span className="text-xs text-muted-foreground">{format(today, "EEEE, MMMM d, yyyy")}</span>
-          </div>
+      <div className="px-4 pt-4 pb-3">
+        <div className="flex items-start justify-between gap-3">
+          <h3 className="text-base font-bold text-foreground">Today's operations</h3>
+          <button
+            type="button"
+            onClick={() => navigate("/schedule")}
+            className="text-xs font-semibold text-primary hover:underline shrink-0 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+          >
+            Manage today's schedule
+          </button>
         </div>
-        <button
-          onClick={() => navigate("/schedule")}
-          className="text-xs font-semibold text-primary hover:underline shrink-0"
-        >
-          Manage today's schedule
-        </button>
+        {/* Full width, so the date never wraps beside the link on a phone. */}
+        <p className="text-xs text-muted-foreground mt-0.5">{format(today, "EEEE, MMMM d, yyyy")}</p>
       </div>
 
-      {/* Summary strip */}
+      {/* Summary strip. While the day is still loading these show a placeholder,
+          not "0/0": a zero that means "nothing yet" is indistinguishable from a
+          zero that means "nobody has a stop today". */}
       <div className="mx-4 mb-3 rounded-xl bg-muted/50 border border-border px-4 py-3 grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <div>
-          <p className="text-[11px] text-muted-foreground">Total stops</p>
-          <p className="text-xl font-extrabold text-foreground tabular-nums">
-            {completedTotal}/{totalStops}
-          </p>
-        </div>
-        <div>
-          <p className="text-[11px] text-muted-foreground">Route stops</p>
-          <p className="text-xl font-extrabold text-foreground tabular-nums">
-            {completedRoute}/{totalRoute}
-          </p>
-        </div>
-        <div>
-          <p className="text-[11px] text-muted-foreground">Work orders</p>
-          <p className="text-xl font-extrabold text-foreground tabular-nums">
-            {completedWork}/{totalWork}
-          </p>
-        </div>
-        <div>
-          <p className="text-[11px] text-muted-foreground">Jobs</p>
-          <p className="text-xl font-extrabold text-foreground tabular-nums">
-            {completedJobs}/{totalJobs}
-          </p>
-        </div>
+        {[
+          { label: "Total stops", done: completedTotal, total: totalStops },
+          { label: "Route stops", done: completedRoute, total: totalRoute },
+          { label: "Work orders", done: completedWork, total: totalWork },
+          { label: "Jobs", done: completedJobs, total: totalJobs },
+        ].map((s) => (
+          <div key={s.label}>
+            <p className="text-[11px] text-muted-foreground">{s.label}</p>
+            {loading ? (
+              <Skeleton className="mt-1 h-6 w-14" />
+            ) : (
+              <p className="text-xl font-extrabold text-foreground tabular-nums">
+                {s.done}/{s.total}
+              </p>
+            )}
+          </div>
+        ))}
       </div>
 
       {/* Tech list */}
       <div className="px-3 pb-3 space-y-2">
         {loading && (
-          <div className="flex items-center justify-center py-6">
-            <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+          <div className="space-y-2" role="status" aria-label="Loading today's stops">
+            {[0, 1].map((i) => (
+              <div key={i} className="rounded-xl border border-border bg-card px-3 py-2.5 flex items-center gap-3">
+                <Skeleton className="h-4 w-4 rounded" />
+                <Skeleton className="h-4 w-32" />
+                <Skeleton className="ml-auto h-3 w-24" />
+              </div>
+            ))}
           </div>
         )}
         {!loading && byTech.length === 0 && (
@@ -333,45 +335,52 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
               key={tech.user_id}
               className="rounded-xl border border-border bg-card overflow-hidden"
             >
+              {/* On a phone the name gets its own line and the start / progress /
+                  estimate group wraps beneath it, instead of squeezing the name
+                  down to "E…" beside three fixed-width columns. */}
               <button
+                type="button"
                 onClick={() => setExpanded(isOpen ? null : tech.user_id)}
-                className="w-full px-3 py-2.5 flex items-center gap-3 text-left hover:bg-muted/40 transition-colors"
+                aria-expanded={isOpen}
+                className="w-full px-3 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-left hover:bg-muted/40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40"
               >
                 {isOpen ? (
-                  <ChevronDown className="h-4 w-4 text-muted-foreground shrink-0" />
+                  <ChevronDown className="h-4 w-4 text-muted-foreground shrink-0" aria-hidden="true" />
                 ) : (
-                  <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
+                  <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" aria-hidden="true" />
                 )}
                 <p className="text-sm font-bold text-foreground flex-1 min-w-0 truncate">
                   {tech.name}
                 </p>
-                <div className="flex items-center gap-1.5 text-xs text-[hsl(var(--success))] shrink-0">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span className={`font-semibold ${tech.startedAt ? "" : "text-muted-foreground"}`}>
-                    {fmtStamp(tech.startedAt)}
+                <div className="flex w-full items-center gap-3 pl-7 sm:w-auto sm:pl-0">
+                  <div className="flex items-center gap-1.5 text-xs text-success shrink-0">
+                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span className={`font-semibold ${tech.startedAt ? "" : "text-muted-foreground"}`}>
+                      {fmtStamp(tech.startedAt)}
+                    </span>
+                  </div>
+                  <div className="hidden sm:block w-32 h-1.5 rounded-full bg-muted overflow-hidden shrink-0" aria-hidden="true">
+                    <div className="h-full bg-success transition-all" style={{ width: `${pct}%` }} />
+                  </div>
+                  <span className="text-xs text-muted-foreground tabular-nums shrink-0 sm:w-12 sm:text-right">
+                    {tech.completed}/{tech.total}
+                  </span>
+                  <span className="text-xs text-muted-foreground shrink-0 sm:w-20 sm:text-right">
+                    {tech.estEnd ? `est ${tech.estEnd}` : "No estimate"}
                   </span>
                 </div>
-                <div className="hidden sm:block w-32 h-1.5 rounded-full bg-muted overflow-hidden shrink-0">
-                  <div
-                    className="h-full bg-[hsl(var(--success))] transition-all"
-                    style={{ width: `${pct}%` }}
-                  />
-                </div>
-                <span className="text-xs text-muted-foreground tabular-nums shrink-0 w-12 text-right">
-                  {tech.completed}/{tech.total}
-                </span>
-                <span className="text-xs text-muted-foreground shrink-0 w-20 text-right">
-                  {tech.estEnd ? `est ${tech.estEnd}` : "No estimate"}
-                </span>
               </button>
 
               {isOpen && (
                 <div className="border-t border-border bg-muted/20 px-3 py-3">
-                  <div className="grid grid-cols-[80px_1fr_1.2fr_190px_100px] gap-3 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider pb-2 border-b border-border/60 mb-2">
+                  {/* Five columns need ~560px. Below md the location stacks
+                      under the customer and "Added" steps aside, so a row fits
+                      a phone instead of clipping at the card edge. */}
+                  <div className="grid grid-cols-[88px_minmax(0,1fr)_auto] md:grid-cols-[80px_1fr_1.2fr_190px_100px] gap-2 md:gap-3 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider pb-2 border-b border-border/60 mb-2">
                     <span>Est time</span>
                     <span>Customer</span>
-                    <span>Service location</span>
-                    <span>Added</span>
+                    <span className="hidden md:block">Service location</span>
+                    <span className="hidden md:block">Added</span>
                     <span className="text-right">Type</span>
                   </div>
                   <div className="space-y-1">
@@ -379,6 +388,7 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
                       return (
                         <button
                           key={v.id}
+                          type="button"
                           onClick={() =>
                             navigate(
                               v.kind === "visit"
@@ -388,13 +398,13 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
                                 : `/requests/${v.id}`
                             )
                           }
-                          className="w-full grid grid-cols-[80px_1fr_1.2fr_190px_100px] gap-3 items-center py-1.5 px-1 rounded-md hover:bg-card text-left transition-colors"
+                          className="w-full grid grid-cols-[88px_minmax(0,1fr)_auto] md:grid-cols-[80px_1fr_1.2fr_190px_100px] gap-2 md:gap-3 items-center py-1.5 px-1 rounded-md hover:bg-card text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
                         >
                           <div className="flex items-center gap-2">
                             <span
-                              className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold ${
+                              className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold tabular-nums ${
                                 v.status === "completed"
-                                  ? "bg-[hsl(var(--success))]/15 text-[hsl(var(--success))]"
+                                  ? "bg-success/15 text-success"
                                   : i === 0
                                   ? "bg-primary/15 text-primary"
                                   : "bg-muted text-muted-foreground"
@@ -406,13 +416,16 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
                               {fmtTime(v.scheduled_time)}
                             </span>
                           </div>
-                          <span className="text-xs text-foreground truncate">
-                            {v.customerName || "—"}
-                          </span>
-                          <span className="text-xs text-muted-foreground truncate">
-                            {v.locationLabel || "—"}
-                          </span>
-                          <span className="text-[10px] text-muted-foreground truncate">
+                          {/* One cell on a phone; two grid columns from md up. */}
+                          <div className="min-w-0 md:contents">
+                            <span className="block min-w-0 text-xs text-foreground truncate">
+                              {v.customerName || "—"}
+                            </span>
+                            <span className="block min-w-0 text-xs text-muted-foreground truncate">
+                              {v.locationLabel || "—"}
+                            </span>
+                          </div>
+                          <span className="hidden md:block min-w-0 text-[10px] text-muted-foreground truncate">
                             {v.created_at ? `${format(new Date(v.created_at), "MMM d, yyyy · h:mm a")} · ${v.created_by ? techNames[v.created_by] || "Unknown user" : "System/import"}` : "—"}
                           </span>
                           <span className="text-[10px] text-right text-muted-foreground truncate">
