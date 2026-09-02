@@ -113,7 +113,10 @@ export async function verifyStandardWebhook(opts: {
 
   const key = await crypto.subtle.importKey(
     "raw",
-    decodeSecret(secret),
+    // A copy, so the type is Uint8Array<ArrayBuffer>: TS 5.7+ types the
+    // generic TypedArray as possibly SharedArrayBuffer-backed, which BufferSource
+    // refuses. decodeSecret always builds a plain ArrayBuffer-backed array.
+    new Uint8Array(decodeSecret(secret)),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],

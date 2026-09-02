@@ -132,7 +132,10 @@ for (const file of report) {
   if (!file.messages.length) continue;
   const bucket = relKey(file.filePath, ROOT);
   for (const m of file.messages) {
-    const rule = m.ruleId ?? "(parse error)";
+    // ruleId is null for two very different things: a genuine parse error (m.fatal)
+    // and an "Unused eslint-disable directive" notice. They used to share one
+    // label, which read as "this file does not parse" on files that parse fine.
+    const rule = m.ruleId ?? (m.fatal ? "(parse error)" : "(unused-directive)");
     if (ZERO_TOLERANCE.has(rule)) {
       flooredHits.push(`  ${bucket}:${m.line}:${m.column}  ${rule}`);
       continue; // never baselined, never tallied

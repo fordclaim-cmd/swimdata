@@ -141,8 +141,11 @@ Supabase client, React, zod) and what it does not (Stripe, deno.land std).
 # The database-side gates — NOT part of `npm run verify`
 
 `npm run verify` never opens a database connection. Everything above reads the
-tree. Three files assert facts that only exist in Postgres, and they are run by
-hand (or by a job with `DATABASE_URL`) against the project:
+tree. Three files assert facts that only exist in Postgres. `npm run db:gates` runs
+all three with `psql` against `DATABASE_URL` (exit 2, loudly, when it is unset:
+a skip is not a pass), and the daily `Schema Oracle Freshness` workflow runs
+the same command against `GATES_DATABASE_URL` -- a branch or staging database,
+never production -- whenever that secret is set. By hand, they are:
 
 ```
 psql "$DATABASE_URL" -f supabase/tests/role_fence.sql        # roles, grants, policies

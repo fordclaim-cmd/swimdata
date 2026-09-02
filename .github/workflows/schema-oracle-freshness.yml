@@ -14,6 +14,11 @@
 # Required repository secrets:
 #   SUPABASE_ACCESS_TOKEN  -- a personal access token with access to the project
 #   SUPABASE_PROJECT_ID    -- the project ref
+#   GATES_DATABASE_URL     -- (optional) a Postgres connection string for a BRANCH
+#                             or staging database, for the database-gates job
+#                             below. Never production: the gate files roll back,
+#                             but they create companies and act as tenants while
+#                             they run. Unset, the job reports itself skipped.
 
 name: Schema Oracle Freshness
 
@@ -61,3 +66,47 @@ jobs:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_PROJECT_ID: ${{ secrets.SUPABASE_PROJECT_ID }}
         run: npm run logs:errors
+
+  # GUARD 4. supabase/tests/{role_fence,tenant_isolation,definer_surface}.sql
+  # assert the role fence, the tenant fence and which SECURITY DEFINER functions
+  # anon can reach -- facts that exist only in Postgres, which is why nothing in
+  # `npm run verify` can check them. Before this job they ran only by hand: a
+  # migration that added a permissive invoices policy for technicians would
+  # have shipped through a green CI. A job cannot `if:` on a secret directly,
+  # so the first step reads it and every later step keys off that; when the
+  # secret is absent the job says SKIPPED in its own words rather than passing
+  # quietly.
+  database-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Is a gates database configured?
+        id: gate
+        env:
+          GATES_DATABASE_URL: ${{ secrets.GATES_DATABASE_URL }}
+        run: |
+          if [ -n "$GATES_DATABASE_URL" ]; then echo "configured=yes" >> "$GITHUB_OUTPUT"; else echo "configured=no" >> "$GITHUB_OUTPUT"; fi
+
+      - name: SKIPPED -- GATES_DATABASE_URL is not set
+        if: steps.gate.outputs.configured == 'no'
+        run: |
+          echo "::warning title=Database gates skipped::GATES_DATABASE_URL is not set, so role_fence.sql, tenant_isolation.sql and definer_surface.sql did NOT run. This is a skip, not a pass."
+
+      - uses: actions/setup-node@v5
+        if: steps.gate.outputs.configured == 'yes'
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        if: steps.gate.outputs.configured == 'yes'
+        run: npm ci
+
+      - name: Run the database gates
+        if: steps.gate.outputs.configured == 'yes'
+        env:
+          DATABASE_URL: ${{ secrets.GATES_DATABASE_URL }}
+        run: |
+          psql --version
+          npm run db:gates

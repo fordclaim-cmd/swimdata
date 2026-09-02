@@ -943,3 +943,89 @@ test.describe("what the office actually sees", () => {
       .toEqual(before);
   });
 });
+
+test.describe("manual refunds move the books, newest payment first", () => {
+  // record_manual_refund is record-only -- no Stripe -- which makes it the one
+  // refund path that can be driven end to end against real rows. It lowers the
+  // invoice, raises payments.refunded_cents newest-first, and refuses to refund
+  // more than was ever collected. None of that had a test, and NO screen calls
+  // it yet either: it is a live, authenticated, tenant-callable endpoint whose
+  // only exercise is this file.
+  //
+  // Everything here is seeded and torn down through the owner's own session,
+  // so every row is stamped into this tenant by set_company_id and nothing can
+  // land anywhere else.
+  test("a partial refund is allocated newest-first and an over-refund is refused", async ({ signedIn }) => {
+    await signedIn.goto("/home");
+    const [customer] = (await restSelect(signedIn, "customers?select=id&limit=1")) as Array<{ id: string }>;
+    if (!customer) test.skip(true, "The fixture tenant has no customers to hang an invoice on");
+
+    const invoice = await restInsert<{ id: string }>(signedIn, "invoices", {
+      customer_id: customer!.id,
+      amount_due: 8000,
+      status: "sent",
+      description: "e2e: manual refund allocation probe",
+      notes: "Seeded by e2e/money.spec.ts; deleted by the same test.",
+    });
+
+    try {
+      // Two cheque payments, older 50.00 then newer 30.00. Method 'check' is
+      // record-only, so these really book: that is the point.
+      for (const cents of [5000, 3000]) {
+        const paid = await invokeFunction(signedIn, "manage-invoices", {
+          action: "collect_payment",
+          method: "check",
+          allocations: [{ invoice_id: invoice.id, amount_cents: cents }],
+        });
+        expect(paid.status, `collect_payment(${cents}) failed: ${paid.body.slice(0, 300)}`).toBeLessThan(400);
+      }
+      expect(await invoiceMoney(signedIn, invoice.id)).toMatchObject({ amount_paid: 8000, status: "paid" });
+
+      // Refund 40.00: the newer 30.00 is consumed in full, the older 50.00
+      // gives up 10.00. Order matters -- newest-first is what the handler
+      // promises -- so the two rows are asserted by amount, not by position.
+      const refund = await invokeFunction(signedIn, "manage-invoices", {
+        action: "record_manual_refund",
+        invoice_id: invoice.id,
+        amount_cents: 4000,
+        note: "e2e partial refund",
+      });
+      expect(refund.status, `record_manual_refund(4000) failed: ${refund.body.slice(0, 300)}`).toBeLessThan(400);
+
+      expect(await invoiceMoney(signedIn, invoice.id)).toMatchObject({ amount_paid: 4000 });
+      const ledger = (await restSelect(
+        signedIn,
+        `payments?select=id,amount_cents,refunded_cents,status&invoice_id=eq.${invoice.id}`,
+      )) as Array<{ id: string; amount_cents: number; refunded_cents: number | null; status: string }>;
+      expect(ledger.length, "collect_payment did not book two ledger rows").toBe(2);
+      const newer = ledger.find((r) => r.amount_cents === 3000);
+      const older = ledger.find((r) => r.amount_cents === 5000);
+      expect(newer, "the 30.00 payment row is missing").toBeTruthy();
+      expect(older, "the 50.00 payment row is missing").toBeTruthy();
+      expect(newer).toMatchObject({ refunded_cents: 3000, status: "refunded" });
+      expect(older).toMatchObject({ refunded_cents: 1000, status: "partially_refunded" });
+
+      // 90.00 back on an invoice that has 40.00 left collected is a typo, not
+      // an intention. The old code clamped it to "fully refunded" and kept no
+      // trace of the difference; it must refuse and leave the books alone.
+      const before = await invoiceMoney(signedIn, invoice.id);
+      const over = await invokeFunction(signedIn, "manage-invoices", {
+        action: "record_manual_refund",
+        invoice_id: invoice.id,
+        amount_cents: 9000,
+      });
+      expect(over.status, `an over-refund was accepted: ${over.body.slice(0, 300)}`).toBeGreaterThanOrEqual(400);
+      expect(over.body).toMatch(/exceeds/i);
+      expect(await invoiceMoney(signedIn, invoice.id), "a refused refund still touched the invoice").toEqual(before);
+    } finally {
+      // Ledger rows first: until 20260902122000 lands, deleting an invoice a
+      // payments row points at trips the bare SET NULL on company_id.
+      const rows = (await restSelect(
+        signedIn,
+        `payments?select=id&invoice_id=eq.${invoice.id}`,
+      )) as Array<{ id: string }>;
+      for (const r of rows) await restDelete(signedIn, "payments", r.id);
+      await restDelete(signedIn, "invoices", invoice.id);
+    }
+  });
+});

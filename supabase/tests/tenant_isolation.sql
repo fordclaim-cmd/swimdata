@@ -15,6 +15,10 @@
 --   6    cross-tenant DELETE
 --   7    a session with no tenant claim sees nothing (fail closed)
 --   8    every tenant table actually went through tenantize()
+--   9    every policy on a company_id table carries the tenant predicate
+--   10   every view anon/authenticated can read is security_invoker or fenced
+--   11-12 v_company_usage answers exactly the caller's tenant, and nothing
+--        at all with no claim -- the fence assertion 10 checks, exercised
 -- ============================================================================
 
 \set ON_ERROR_STOP on
@@ -46,6 +50,12 @@ begin
 
   select count(*) into n from public.companies;
   insert into _t values (2,'alpha sees only its own company','1',n::text);
+
+  -- v_company_usage is NOT security_invoker; its own WHERE is the whole fence.
+  -- Exactly one row, and it is alpha's.
+  select count(*)::text || '|' || coalesce(string_agg((company_id = a)::text, ','), '-')
+    into lbls from public.v_company_usage;
+  insert into _t values (11,'alpha sees exactly its own row through v_company_usage','1|true',lbls);
 
   begin
     insert into public._probe (company_id,label) values (b,'attack');
@@ -81,6 +91,8 @@ begin
   set local role authenticated;
   select count(*) into n from public._probe;
   insert into _t values (8,'session with no claim sees nothing','0',n::text);
+  select count(*) into n from public.v_company_usage;
+  insert into _t values (12,'v_company_usage with no claim returns nothing','0',n::text);
   reset role;
 end $$;
 
@@ -99,6 +111,26 @@ where p.schemaname = 'public'
                 and c.column_name='company_id')
   and coalesce(p.qual,'') !~ 'auth_company_id'
   and coalesce(p.with_check,'') !~ 'auth_company_id';
+
+-- Views are invisible to pg_policies. A view runs as its OWNER unless it is
+-- security_invoker, so RLS on the tables underneath does not protect it. Any
+-- view anon or authenticated may read must therefore be security_invoker, or
+-- carry the tenant predicate in its own body. v_company_usage is the one that
+-- leaked every tenant's plan and pool count on 2026-08-23 (20260823175000);
+-- until this assertion, nothing checked that its fence was still there.
+insert into _t
+select 10,
+       'every view anon/authenticated can read is security_invoker or fenced on auth_company_id',
+       '0 offenders',
+       count(*)::text || ' offenders: ' || coalesce(string_agg(c.relname, ', ' order by c.relname), '-')
+from pg_class c
+join pg_namespace n on n.oid = c.relnamespace
+where n.nspname = 'public'
+  and c.relkind = 'v'
+  and (has_table_privilege('anon', c.oid, 'select')
+       or has_table_privilege('authenticated', c.oid, 'select'))
+  and coalesce(array_to_string(c.reloptions, ','), '') !~ 'security_invoker=(on|true)'
+  and pg_get_viewdef(c.oid) !~ 'auth_company_id';
 
 -- Report, then fail loudly if anything mismatched.
 select seq, name, expected, actual,

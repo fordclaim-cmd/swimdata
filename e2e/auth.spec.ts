@@ -29,7 +29,9 @@ base("keeps protected pages behind auth", async ({ page }) => {
 test("signs in and lands in the app", async ({ signedIn }) => {
   await expect(signedIn).not.toHaveURL(/\/auth/);
   // A real session, not just a redirect: the app shell has to have rendered.
-  await expect(signedIn.locator("body")).toBeVisible();
+  // `body` is visible on every document there is, an error page included, so
+  // it proved nothing; the sidebar nav exists only inside the signed-in shell.
+  await expect(signedIn.locator("nav:visible").first()).toBeVisible({ timeout: 15_000 });
 });
 
 base("survives a reload without asking to log in again", async ({ page }) => {
