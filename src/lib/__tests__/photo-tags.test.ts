@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -86,5 +86,30 @@ describe("photo tag vocabulary", () => {
     }
     expect(normalizePhotoPhase("Pump Room")).toBe("other");
     expect(normalizePhotoPhase("AFTER!!")).toBe("after");
+  });
+});
+
+describe("no screen keeps a private tag list", () => {
+  // PhotoLightbox kept its own title-cased list after the vocabulary was
+  // unified, and wrote those labels straight into the column: the fourth
+  // copy of a bug fixed three times. Any label literal outside the one
+  // module is that bug coming back.
+  it("the label literals live only in src/lib/photo-tags.ts", () => {
+    const root = path.resolve(HERE, "../../");
+    const offenders: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === "node_modules" || entry.name === "__tests__") continue;
+          walk(full);
+        } else if (/\.(ts|tsx)$/.test(entry.name) && !full.endsWith(path.join("lib", "photo-tags.ts"))) {
+          const text = readFileSync(full, "utf8");
+          if (/"(Before & After|Water Condition)"/.test(text)) offenders.push(path.relative(root, full));
+        }
+      }
+    };
+    walk(root);
+    expect(offenders).toEqual([]);
   });
 });
