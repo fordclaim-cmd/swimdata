@@ -979,6 +979,11 @@ export default function LocationDetail() {
   };
 
   const handleToggleMonthly = async (checked: boolean) => {
+    // Monthly Active comes off only when the pool is archived, or by an
+    // owner. Losing every route stop never turns it off, and neither does
+    // this switch for anyone else: the dialog says what to do instead. The
+    // database enforces the same rule for every other path (pool edit form,
+    // imports, REST) -- see migration 20260902155825.
     if (!checked && !isAdmin) {
       setConfirmDisableMonthly(true);
       return;
@@ -996,16 +1001,6 @@ export default function LocationDetail() {
     if (error) { toast({ title: checked ? "Couldn't turn on Monthly" : "Couldn't turn off Monthly", description: humanizeError(error), variant: "destructive" }); return; }
     if (!applied) { toast({ title: "No service agreement", description: "Add a service cost in Details before changing the Monthly status.", variant: "destructive" }); return; }
     toast({ title: checked ? "Monthly on" : "Non-Monthly" });
-    invalidate();
-    queryClient.invalidateQueries({ queryKey: ["route-assignments"] });
-  };
-
-  const confirmDisableMonthlyNow = async () => {
-    const { error, applied } = await setMonthlyBilling(id!, false);
-    setConfirmDisableMonthly(false);
-    if (error) { toast({ title: "Couldn't turn off Monthly", description: humanizeError(error), variant: "destructive" }); return; }
-    if (!applied) { toast({ title: "No service agreement", description: "This pool has no active agreement to bill monthly.", variant: "destructive" }); return; }
-    toast({ title: "Monthly disabled", description: "Removed from all route assignments." });
     invalidate();
     queryClient.invalidateQueries({ queryKey: ["route-assignments"] });
   };
@@ -1996,17 +1991,15 @@ export default function LocationDetail() {
       <AlertDialog open={confirmDisableMonthly} onOpenChange={setConfirmDisableMonthly}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Turn off Monthly Service?</AlertDialogTitle>
+            <AlertDialogTitle>Monthly stays on until the pool is archived</AlertDialogTitle>
             <AlertDialogDescription>
-              This will remove this pool from all tech routes. It will no longer
-              appear on any weekly schedule until Monthly is turned back on.
+              Monthly Active can only be turned off by archiving the pool. Removing
+              it from routes does not change it. Archive the pool from the More
+              menu to end monthly service; an owner can turn it off directly.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={confirmDisableMonthlyNow} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">
-              Yes, remove from routes
-            </AlertDialogAction>
+            <AlertDialogCancel>Got it</AlertDialogCancel>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
