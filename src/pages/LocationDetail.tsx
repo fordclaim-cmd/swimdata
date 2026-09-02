@@ -7,6 +7,7 @@ import DeleteConfirmDialog from "@/components/DeleteConfirmDialog";
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { StorageImage } from "@/components/StorageImage";
+import { PhotoLightbox, type LightboxPhoto } from "@/components/PhotoLightbox";
 import { useParams, useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import {
@@ -63,7 +64,7 @@ import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from "@/components/ui/table";
 import { cacheGet, cacheSet } from "@/lib/offline-cache";
-import { removeStoredPaths, parseStoredPath } from "@/lib/storage-utils";
+import { removeStoredPaths, parseStoredPath, getSignedUrl } from "@/lib/storage-utils";
 import { tenantPath } from "@/lib/storage-paths";
 import { saveBlob } from "@/lib/save-file";
 import { EQUIPMENT_SLOTS, scanImage, blobToDataUrl, upsertScannedEquipment, consolidateEquipment, scanPendingEquipmentPhotos } from "@/lib/equipment-scan";
@@ -77,6 +78,43 @@ import { PHOTO_TAGS, normalizePhotoPhase, photoPhaseLabel } from "@/lib/photo-ta
  * that tech to every serviced day.
  */
 const MULTI_TECH = "multiple";
+
+/**
+ * A location_photos row as this page holds it: select("*") plus the
+ * uploader_name the query stitches on. Only the fields the grid and the
+ * lightbox read are named; the read itself is untouched.
+ */
+interface PoolPhotoRow {
+  id: string;
+  photo_url: string;
+  caption?: string | null;
+  category?: string | null;
+  created_at: string;
+  property_id?: string | null;
+  uploaded_by?: string | null;
+  media_type?: string | null;
+  taken_at?: string | null;
+  lat?: number | null;
+  lng?: number | null;
+  uploader_name?: string | null;
+}
+
+/** The shape PhotoLightbox reads, mapped from the row the page already has. */
+function toLightboxPhoto(p: PoolPhotoRow): LightboxPhoto {
+  return {
+    id: p.id,
+    photo_url: p.photo_url,
+    caption: p.caption ?? null,
+    category: p.category ?? null,
+    created_at: p.created_at,
+    property_id: p.property_id ?? null,
+    uploaded_by: p.uploaded_by ?? null,
+    media_type: p.media_type === "video" ? "video" : "photo",
+    taken_at: p.taken_at ?? null,
+    lat: p.lat ?? null,
+    lng: p.lng ?? null,
+  };
+}
 
 function raceTimeout<T>(p: PromiseLike<T>, ms = 6000): Promise<T | { __timeout: true }> {
   return Promise.race([
@@ -134,7 +172,12 @@ export default function LocationDetail() {
   const [photoUploading, setPhotoUploading] = useState(false);
   const [photoCategory, setPhotoCategory] = useState<string>("untagged");
   const [activePhotoTag, setActivePhotoTag] = useState<string>("all");
-  
+  // The /photos lightbox, opened from a grid tile: the ids the grid was
+  // showing at that moment (so prev/next walks exactly what was on screen)
+  // and which one is up. Rows are resolved live from `photos` below, so a
+  // caption or tag saved inside the lightbox shows there after the refetch.
+  const [lightbox, setLightbox] = useState<{ ids: string[]; current: string } | null>(null);
+
   const photoRef = useRef<HTMLInputElement>(null);
   const equipScanRef = useRef<HTMLInputElement>(null);
   const [scanning, setScanning] = useState(false);
@@ -653,6 +696,42 @@ export default function LocationDetail() {
     }
     return groups;
   }, [photos, activePhotoTag]);
+
+  // The grid's displayed order, flattened: what a tapped tile hands the lightbox.
+  const displayedPhotos: PoolPhotoRow[] = useMemo(() => Object.values(photosByDate).flat(), [photosByDate]);
+  const photoById = useMemo(
+    () => new Map<string, PoolPhotoRow>(photos.map((p: PoolPhotoRow): [string, PoolPhotoRow] => [p.id, p])),
+    [photos],
+  );
+  // A photo trashed since the lightbox opened simply drops out of the walk.
+  const lightboxPhotos = useMemo(
+    () =>
+      lightbox
+        ? lightbox.ids
+            .map((pid) => photoById.get(pid))
+            .filter((p): p is PoolPhotoRow => !!p)
+            .map(toLightboxPhoto)
+        : null,
+    [lightbox, photoById],
+  );
+  const lightboxIndex =
+    lightbox && lightboxPhotos ? Math.max(0, lightboxPhotos.findIndex((p) => p.id === lightbox.current)) : 0;
+  const lightboxPhoto = lightboxPhotos?.[lightboxIndex] ?? null;
+  const lightboxRow = lightboxPhoto ? photoById.get(lightboxPhoto.id) : undefined;
+  const openPhotoLightbox = (p: PoolPhotoRow) =>
+    setLightbox({ ids: displayedPhotos.map((d) => d.id), current: p.id });
+
+  // /photos signs video URLs for its whole feed. This page holds no signed
+  // URLs at all (StorageImage signs each thumbnail itself), so sign only the
+  // one video actually up in the lightbox. Photos need nothing here: the
+  // lightbox fetches its own full-size image.
+  const lightboxVideoPath = lightboxPhoto?.media_type === "video" ? lightboxPhoto.photo_url : null;
+  const { data: lightboxVideoUrl } = useQuery({
+    queryKey: ["location-photo-video-url", lightboxVideoPath],
+    queryFn: async () => (lightboxVideoPath ? getSignedUrl(lightboxVideoPath, 3600) : null),
+    enabled: !!lightboxVideoPath,
+    staleTime: 50 * 60 * 1000,
+  });
 
   const getInitials = (name: string) => {
     if (!name) return "?";
@@ -1427,14 +1506,22 @@ export default function LocationDetail() {
               <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2">
                 {datePhotos.map((p: any) => (
                   <div key={p.id} className="relative group rounded-lg overflow-hidden border border-border">
-                    <StorageImage storedPath={p.photo_url} className="w-full aspect-square object-cover" alt={p.caption || ""} loading="lazy" />
-                    <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/60 to-transparent p-1.5">
+                    {/* The tile is a real button: tappable on a phone, focusable on a desktop, and it opens the same lightbox /photos uses. */}
+                    <button
+                      type="button"
+                      onClick={() => openPhotoLightbox(p)}
+                      aria-label={p.caption ? `Open photo: ${p.caption}` : "Open photo"}
+                      className="block w-full cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
+                    >
+                      <StorageImage storedPath={p.photo_url} className="w-full aspect-square object-cover" alt={p.caption || ""} loading="lazy" />
+                    </button>
+                    <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/60 to-transparent p-1.5 pointer-events-none">
                       <div className="flex items-center gap-1">
                         <div className="h-5 w-5 rounded-full bg-primary/20 text-primary text-[8px] font-bold flex items-center justify-center">{getInitials(p.uploader_name)}</div>
                         <span className="text-[9px] text-white/90 truncate">{p.uploader_name}</span>
                       </div>
                     </div>
-                    {p.category && <span className="absolute top-1 right-1 text-[8px] font-semibold bg-primary/80 text-white px-1.5 py-0.5 rounded">{photoPhaseLabel(p.category)}</span>}
+                    {p.category && <span className="absolute top-1 right-1 text-[8px] font-semibold bg-primary/80 text-white px-1.5 py-0.5 rounded pointer-events-none">{photoPhaseLabel(p.category)}</span>}
                     <button
                       onClick={() => downloadPhoto(p)}
                       className="absolute top-1 left-1 p-1 rounded bg-black/60 text-white opacity-0 group-hover:opacity-100 transition-opacity hover:bg-black/80"
@@ -1769,6 +1856,22 @@ export default function LocationDetail() {
           ) : null}
         </DialogContent>
       </Dialog>
+      {/* A tile opens the same lightbox /photos uses: enlarged image, prev/next through the displayed grid, details panel. */}
+      <PhotoLightbox
+        photos={lightboxPhotos ?? undefined}
+        index={lightboxIndex}
+        onIndexChange={(i) => {
+          const next = lightboxPhotos?.[i];
+          if (next) setLightbox((lb) => (lb ? { ...lb, current: next.id } : lb));
+        }}
+        photo={lightboxPhoto}
+        onClose={() => setLightbox(null)}
+        location={location ? { id: location.id, name: location.name ?? "", address: location.address, city: location.city, state: location.state, zip: location.zip } : undefined}
+        uploaderName={lightboxRow?.uploader_name || "Unknown"}
+        uploaderInitials={getInitials(lightboxRow?.uploader_name || "")}
+        videoUrl={lightboxVideoUrl ?? undefined}
+        onChanged={invalidate}
+      />
       {/* Mobile FAB - add reading / photo */}
       {locFabOpen && (
         <div className="fixed inset-0 z-40 bg-background/60 backdrop-blur-sm md:hidden" onClick={() => setLocFabOpen(false)} />
