@@ -83,19 +83,26 @@ export async function archiveCustomers(
   }
 
   if (propertyIds.length > 0) {
-    // Pull pools off routes first so nothing regenerates behind us. Deactivating
-    // the route assignment is what clears the assigned agent now that the agent
-    // lives on route_assignments rather than on the property row.
+    // Properties FIRST. Monthly Active comes off only when its pool is
+    // archived (migration 20260902155825 enforces that in the database), so
+    // the agreement write below is only allowed once the pool is inactive.
+    // Archiving the pool also pauses its agreements and ends its route
+    // assignments server-side; the two writes after it turn "paused" into
+    // "cancelled", which is what a customer archive means, and are a no-op
+    // wherever the trigger has already run.
+    await forEachChunk("deactivating properties", propertyIds, (c) =>
+      supabase.from("properties").update({ active: false }).in("id", c),
+    );
+    // Deactivating the route assignment is what clears the assigned agent now
+    // that the agent lives on route_assignments rather than on the property row.
     await forEachChunk("removing pools from routes", propertyIds, (c) =>
       supabase.from("route_assignments").update({ active: false }).in("property_id", c),
     );
     // Cancelling the agreement is what stops monthly billing now that the
-    // monthly flag is derived from service_agreements.rate_type.
+    // monthly flag is derived from service_agreements.rate_type. A customer
+    // archive is final, so cancelled rather than paused.
     await forEachChunk("cancelling service agreements", propertyIds, (c) =>
-      supabase.from("service_agreements").update({ status: "cancelled" }).in("property_id", c).eq("status", "active"),
-    );
-    await forEachChunk("deactivating properties", propertyIds, (c) =>
-      supabase.from("properties").update({ active: false }).in("id", c),
+      supabase.from("service_agreements").update({ status: "cancelled" }).in("property_id", c).in("status", ["active", "paused"]),
     );
 
     const today = toDateOnlyString(new Date());
