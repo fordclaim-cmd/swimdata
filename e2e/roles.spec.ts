@@ -186,3 +186,35 @@ test.describe("manager", () => {
     expect(net.schemaFailures(), net.schemaFailures().join("\n")).toEqual([]);
   });
 });
+
+test.describe("platform console", () => {
+  // The console is gated by the platform_admins allow-list, never by a company
+  // role, so every seeded account -- owner included -- is an outsider to it.
+  // The edge function's own refusal is asserted in admin.spec; this is the UI
+  // half: PlatformAdminRoute bounces to /home, and the sidebar box is INVISIBLE
+  // rather than disabled (a greyed-out row would announce the screen exists).
+  // Each absence is paired with the signed-in shell's nav being visible, so a
+  // session that dropped to /auth cannot pass it for the wrong reason.
+  const CONSOLE_BOX = /sign-ups, trials & paying customers/i;
+
+  test("the tenant owner is bounced from /platform and never offered it", async ({ signedIn }) => {
+    await signedIn.goto("/platform");
+    await expect(signedIn).toHaveURL(/\/home/, { timeout: 15_000 });
+    await expect(signedIn.locator("nav:visible").first()).toBeVisible();
+    await expect(signedIn.getByText(CONSOLE_BOX)).toHaveCount(0);
+  });
+
+  test("the manager seat is bounced from /platform and never offered it", async ({ signedInAsManager }) => {
+    await signedInAsManager.goto("/platform");
+    await expect(signedInAsManager).toHaveURL(/\/home/, { timeout: 15_000 });
+    await expect(signedInAsManager.locator("nav:visible").first()).toBeVisible();
+    await expect(signedInAsManager.getByText(CONSOLE_BOX)).toHaveCount(0);
+  });
+
+  test("a technician is bounced from /platform and never offered it", async ({ signedInAsTech }) => {
+    await signedInAsTech.goto("/platform");
+    await expect(signedInAsTech).toHaveURL(/\/home/, { timeout: 15_000 });
+    await expect(signedInAsTech.locator("nav:visible").first()).toBeVisible();
+    await expect(signedInAsTech.getByText(CONSOLE_BOX)).toHaveCount(0);
+  });
+});
