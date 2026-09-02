@@ -505,7 +505,7 @@ export default function QuoteDetail() {
 
   const handleDelete = async () => {
     const isOwner = quote?.created_by && user?.id === quote.created_by;
-    const isQuoteDraft = quote?.status === "draft" || quote?.status === "changes_requested";
+    const isQuoteDraft = quote?.status === "draft";
     const allowed = isAdmin || (isOwner && isQuoteDraft && !quote?.sent_at);
     if (!allowed) {
       toast({
@@ -520,9 +520,28 @@ export default function QuoteDetail() {
     if (!confirm("Are you sure you want to delete this quote?")) return;
     setActing(true);
     try {
-      await supabase.from("quote_line_items").delete().eq("quote_id", id!);
-      const { error } = await supabase.from("quotes").delete().eq("id", id!);
+      // QUOTE FIRST, and prove it went. This used to delete the line items
+      // (unchecked), then the quote (checking only `error`). An RLS-refused
+      // quote delete is a ZERO-ROW SUCCESS -- {data: [], error: null} -- so a
+      // user the fence turns away got "Quote deleted", the quote survived,
+      // and its line items were already gone: a live quote, emptied, with a
+      // green toast. Deleting the parent first with .select() means nothing
+      // is touched unless the row actually came back deleted.
+      const { data: deletedQuote, error } = await supabase
+        .from("quotes")
+        .delete()
+        .eq("id", id!)
+        .select("id");
       if (error) throw error;
+      if (!deletedQuote || deletedQuote.length === 0) {
+        throw new Error("You don't have permission to delete this quote.");
+      }
+      const { error: lineErr } = await supabase.from("quote_line_items").delete().eq("quote_id", id!);
+      if (lineErr) {
+        // The quote is gone; orphaned line items are a cleanup, not a failure
+        // the user can act on. Log it and carry on.
+        console.error("[QuoteDetail] quote deleted but line items remain", { quoteId: id, error: lineErr });
+      }
       toast({ title: "Quote deleted" });
       queryClient.invalidateQueries({ queryKey: ["quotes"] });
       navigate("/quotes");
@@ -588,7 +607,7 @@ export default function QuoteDetail() {
   if (!quote) return <div className="text-center py-20 text-muted-foreground">Quote not found</div>;
 
   const sc = statusConfig[quote.status] || statusConfig.draft;
-  const isDraft = quote.status === "draft" || quote.status === "changes_requested";
+  const isDraft = quote.status === "draft";
   const isQuoteOwner = !!quote.created_by && user?.id === quote.created_by;
   const canDeleteQuote = isAdmin || (isQuoteOwner && isDraft && !quote.sent_at);
   const depositMode = quote.deposit_mode || "none";
@@ -1382,7 +1401,7 @@ export default function QuoteDetail() {
         quoteId={quote.id}
         companyName={quoteFromName}
         onSent={async () => {
-          if (quote?.status === "draft" || quote?.status === "changes_requested") {
+          if (quote?.status === "draft") {
             await updateStatus("sent", { sent_at: new Date().toISOString() });
           }
         }}

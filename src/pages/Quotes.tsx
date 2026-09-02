@@ -35,15 +35,25 @@ const dateRangeOptions: { value: DateRange; label: string }[] = [
   { value: "custom", label: "Custom range" },
 ];
 
-const statusConfig: Record<string, { label: string; dotColor: string }> = {
+// KEYED ON THE quote_status ENUM. This map carried `rejected` and
+// `changes_requested`, which the enum cannot produce, and lacked `viewed` and
+// `declined`, which it produces constantly -- so 41 viewed quotes and 25
+// declined ones fell through the `|| statusConfig.draft` fallback and rendered
+// as "Draft". A quote the homeowner had already opened looked unsent; a quote
+// they had turned down looked like it had never gone out. Record<QuoteStatus>
+// makes the next enum change a compile error instead of a mislabel.
+type QuoteStatus = "draft" | "sent" | "viewed" | "approved" | "declined" | "expired" | "converted";
+const statusConfig: Record<QuoteStatus, { label: string; dotColor: string }> = {
   draft: { label: "Draft", dotColor: STATUS_DOT.neutral },
   sent: { label: "Awaiting response", dotColor: STATUS_DOT.warning },
+  viewed: { label: "Viewed", dotColor: STATUS_DOT.info },
   approved: { label: "Approved", dotColor: STATUS_DOT.success },
   converted: { label: "Converted", dotColor: STATUS_DOT.primary },
-  rejected: { label: "Rejected", dotColor: STATUS_DOT.destructive },
-  changes_requested: { label: "Changes Requested", dotColor: STATUS_DOT.info },
+  declined: { label: "Declined", dotColor: STATUS_DOT.destructive },
   expired: { label: "Archived", dotColor: STATUS_DOT.neutral },
 };
+/** Sent OR viewed: both are "in the customer's hands, no answer yet". */
+const AWAITING: readonly string[] = ["sent", "viewed"];
 
 type SortKey = "customer" | "date" | "status" | "total";
 type SortDir = "asc" | "desc";
@@ -123,17 +133,16 @@ export default function Quotes() {
 
   const stats = useMemo(() => {
     const draft = quotes.filter(q => q.status === "draft").length;
-    const sent = quotes.filter(q => q.status === "sent").length;
+    const sent = quotes.filter(q => AWAITING.includes(q.status)).length;
     const approved = quotes.filter(q => q.status === "approved").length;
     const converted = quotes.filter(q => q.status === "converted").length;
-    const rejected = quotes.filter(q => q.status === "rejected").length;
-    const changes_requested = quotes.filter(q => q.status === "changes_requested").length;
+    const declined = quotes.filter(q => q.status === "declined").length;
     const archived = quotes.filter(q => q.status === "expired").length;
     const total = quotes.length;
     const conversionRate = total > 0 ? Math.round((converted / total) * 100) : 0;
-    const sentTotal = quotes.filter(q => q.status === "sent").reduce((s, q) => s + (q.amount_total || 0), 0);
+    const sentTotal = quotes.filter(q => AWAITING.includes(q.status)).reduce((s, q) => s + (q.amount_total || 0), 0);
     const convertedTotal = quotes.filter(q => q.status === "converted").reduce((s, q) => s + (q.amount_total || 0), 0);
-    return { draft, sent, approved, converted, rejected, changes_requested, archived, conversionRate, sentTotal, convertedTotal, total };
+    return { draft, sent, approved, converted, declined, archived, conversionRate, sentTotal, convertedTotal, total };
   }, [quotes]);
 
   const getDateBounds = (): [Date | null, Date | null] => {
@@ -158,7 +167,10 @@ export default function Quotes() {
         quote.subject?.toLowerCase().includes(q) ||
         quote.customers?.name?.toLowerCase().includes(q) ||
         quote.locations?.address?.toLowerCase().includes(q);
-      const matchStatus = statusFilter === "all" || quote.status === statusFilter;
+      // "sent" is the Awaiting-response chip and must include viewed.
+      const matchStatus =
+        statusFilter === "all" ||
+        (statusFilter === "sent" ? AWAITING.includes(quote.status) : quote.status === statusFilter);
       const matchCreatedBy = createdByFilter === "all" || quote.created_by === createdByFilter;
       let matchDate = true;
       if (dateFrom || dateTo) {
@@ -221,7 +233,7 @@ export default function Quotes() {
     { value: "sent", label: "Awaiting response", count: stats.sent },
     { value: "approved", label: "Approved", count: stats.approved },
     { value: "converted", label: "Converted", count: stats.converted },
-    { value: "rejected", label: "Rejected", count: stats.rejected },
+    { value: "declined", label: "Declined", count: stats.declined },
   ];
 
 
@@ -278,7 +290,7 @@ export default function Quotes() {
               {[
                 { dot: STATUS_DOT.neutral, label: "Draft", count: stats.draft },
                 { dot: STATUS_DOT.warning, label: "Awaiting response", count: stats.sent },
-                { dot: STATUS_DOT.destructive, label: "Rejected", count: stats.rejected },
+                { dot: STATUS_DOT.destructive, label: "Declined", count: stats.declined },
                 { dot: STATUS_DOT.success, label: "Approved", count: stats.approved },
               ].map(item => (
                 <div key={item.label} className="flex items-center gap-2 text-sm text-muted-foreground">

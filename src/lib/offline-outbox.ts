@@ -168,10 +168,31 @@ async function execute(op: OutboxOp): Promise<{ error: any }> {
       .upsert(op.data, { onConflict: "id" });
     return { error };
   }
-  const { error } = await (supabase.from(op.table as any) as any)
+  // .select("id") so a refused update is VISIBLE. An UPDATE that RLS filters
+  // to zero rows is a success in Postgres -- {data: [], error: null} -- and
+  // this used to check only `error`, so drainOutbox() removed the op as
+  // synced and the tech's check-in or completion was silently gone. The
+  // concrete case: the tech taps Check-in offline; meanwhile dispatch moves
+  // the visit to someone else; the replay matches nothing because
+  // visits.role_fence_update requires agent_id = auth.uid() for a tech. That
+  // is a permanent refusal, not a network blip, so it is surfaced as a
+  // non-network error and STAYS in the outbox where the tech can see it.
+  const { data, error } = await (supabase.from(op.table as any) as any)
     .update(op.data)
-    .eq(op.match!.column, op.match!.value);
-  return { error };
+    .eq(op.match!.column, op.match!.value)
+    .select("id");
+  if (error) return { error };
+  if (!Array.isArray(data) || data.length === 0) {
+    return {
+      error: {
+        code: "OUTBOX_ZERO_ROWS",
+        message:
+          `This change could not be saved: the ${op.table} record is no longer yours to update ` +
+          `(it may have been reassigned). Ask the office to apply it.`,
+      },
+    };
+  }
+  return { error: null };
 }
 
 export interface MutateResult {

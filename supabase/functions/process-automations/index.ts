@@ -418,7 +418,15 @@ Deno.serve(async (req) => {
 
         if ((step.channel === "email" || step.channel === "both") && customer.email) {
           try {
-            await supabase.rpc("enqueue_email", {
+            // supabase-js resolves an RPC failure as { error }, it does not
+            // throw. This was a bare `await`, so a rejected enqueue -- unknown
+            // queue, a grant that drifted, pgmq down, a statement timeout --
+            // fell straight through to `sent.push("email")`, the enrollment
+            // advanced a step, the log said "Sent step N (email)", and the
+            // customer received nothing, ever, because nothing retries a step
+            // it believes it sent. Bind the error and throw it into the catch
+            // that was already here waiting for a throw that never came.
+            const { error: enqueueError } = await supabase.rpc("enqueue_email", {
               queue_name: "transactional_emails",
               payload: {
                 to: customer.email,
@@ -429,6 +437,7 @@ Deno.serve(async (req) => {
                 template_name: "automation_reminder",
               },
             });
+            if (enqueueError) throw enqueueError;
             sent.push("email");
           } catch (e) {
             console.error("Email enqueue failed:", e);
@@ -485,7 +494,14 @@ Deno.serve(async (req) => {
           continue;
         }
 
-        await supabase
+        // BOUND AND ROW-COUNTED. This was a bare await: if the advance failed
+        // -- or matched zero rows, which Postgres reports as success -- the
+        // message above had already gone out and the enrollment stayed on the
+        // same step, so the next cron run sent it again, and the one after
+        // that. Nothing can un-send; what this can do is say so loudly, with
+        // the enrollment id, so the double-send is found on the first repeat
+        // rather than the tenth.
+        const { data: advanced, error: advanceError } = await supabase
           .from("automation_enrollments")
           .update({
             current_step_order: nextStepOrder,
@@ -493,7 +509,14 @@ Deno.serve(async (req) => {
             ...(nextStep ? {} : { status: "completed", completed_at: now.toISOString() }),
           })
           .eq("id", enrollment.id)
-          .eq("company_id", companyId);
+          .eq("company_id", companyId)
+          .select("id");
+        if (advanceError || !advanced || advanced.length === 0) {
+          console.error(
+            `enrollment ${enrollment.id} SENT step ${step.step_order} but did NOT advance; it will re-send on the next run until this is fixed`,
+            { companyId, error: advanceError ?? "zero rows matched" },
+          );
+        }
 
         console.log(
           `Sent step ${step.step_order} (${sent.join("+") || "none"}) for enrollment ${enrollment.id} to ${customer.name}`

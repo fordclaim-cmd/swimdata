@@ -310,9 +310,20 @@ export default function RequestDetail() {
       return;
     }
     if (!confirm("Are you sure you want to delete this work order?")) return;
-    const { error } = await supabase.from("work_orders").delete().eq("id", id!);
+    // .select("id") because a refused delete is a zero-row SUCCESS in
+    // Postgres. The UI guard above lets a tech through when they created the
+    // work order, but the RLS role fence can still say no -- and without
+    // reading the rows back this toasted "Work order deleted" and navigated
+    // away from a work order that was still there.
+    const { data: deleted, error } = await supabase
+      .from("work_orders")
+      .delete()
+      .eq("id", id!)
+      .select("id");
     if (error) {
       toast.error("Failed to delete");
+    } else if (!deleted || deleted.length === 0) {
+      toast.error("You don't have permission to delete this work order.");
     } else {
       toast.success("Work order deleted");
       queryClient.removeQueries({ queryKey: ["request", id] });
