@@ -32,8 +32,9 @@ class MemoryStorage {
   removeItem(key: string) { this.map.delete(key); }
   setItem(key: string, value: string) { this.map.set(String(key), String(value)); }
 }
+const storageGlobals = globalThis as unknown as Record<string, { getItem?: unknown } | undefined>;
 for (const name of ["localStorage", "sessionStorage"] as const) {
-  if (typeof (globalThis as any)[name]?.getItem !== "function") {
+  if (typeof storageGlobals[name]?.getItem !== "function") {
     Object.defineProperty(globalThis, name, { value: new MemoryStorage(), configurable: true, writable: true });
   }
 }
