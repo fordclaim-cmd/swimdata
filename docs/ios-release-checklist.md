@@ -14,6 +14,13 @@ the plan; these need a human with the Apple account.
 - [ ] Xcode → General → Version is already `1.0.0`, Build `1` (set in the
       project). Bump Build for every upload.
 
+- [ ] Google Maps on the phone: the web view's origin is `capacitor://localhost`,
+      which the browser-restricted Maps key rejects. The map page then asks the
+      `maps-api` edge function for an unrestricted key, which it only has if the
+      Supabase secret `GOOGLE_API_KEY` is set (Project Settings → Edge Functions →
+      Secrets). Set it to a server key that allows the Maps JavaScript API, or
+      the Map tab shows "Map couldn't load" on every device.
+
 ## Per submission
 
 - [ ] `npm run verify`, then `npm run ios:build`.
