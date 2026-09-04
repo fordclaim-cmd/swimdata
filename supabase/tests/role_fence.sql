@@ -34,6 +34,8 @@
 --   37-40  read_only writes nothing, anywhere
 --   41     no application role holds TRUNCATE
 --   42     every table with a company_id carries the three role_fence policies
+--   43-45  nobody but an owner sets a role
+--   47-54  expense review is a back-office decision (20260902130000)
 -- ============================================================================
 
 \set ON_ERROR_STOP on
@@ -483,6 +485,106 @@ begin
 
   select role into after_ from public.profiles where id = victim;
   insert into _t values (45, 'victim role unchanged by 43-44', before::text, after_::text);
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 47-54  EXPENSE REVIEW IS A BACK-OFFICE DECISION (20260902130000).
+--   Measured 2026-09-02 before the fix: a technician PATCHing their OWN
+--   pending reimbursement to status 'approved' got 200 and the row back. The
+--   ownership term in role_fence_update is the intended typo-fix path; the
+--   guard_expense_review trigger is what keeps it from also being the
+--   approval path. Pairs, as everywhere in this file: 47-48 keep the
+--   technician's real job working, 49-51 refuse the money-moving edits, 52
+--   proves the office still approves, 53 that the filer is then frozen out,
+--   54 that the row holds what the office set.
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  co       uuid;
+  u_tech   uuid;
+  u_office uuid := gen_random_uuid();
+  exp_mine uuid;
+  n        int;
+  v_status text;
+begin
+  -- 43-45 leave their claims behind; clear them so the seeding below runs as
+  -- a plain no-JWT session, the way the first block's seeding does.
+  perform set_config('request.jwt.claims', '', true);
+
+  -- The technician the first block minted, still here inside this transaction.
+  select u.id, p.company_id into u_tech, co
+    from auth.users u
+    join public.profiles p on p.id = u.id
+   where u.email like '\_rolefence\_tech\_%@example.invalid'
+   limit 1;
+  if u_tech is null then
+    raise exception 'role_fence.sql 47-54: the first block''s technician was not found';
+  end if;
+
+  insert into public.expenses (company_id, entered_by, title, amount_cents, expense_date, status)
+    values (co, u_tech, 'Filters', 2500, current_date, 'pending') returning id into exp_mine;
+
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', u_tech::text,
+    'app_metadata', json_build_object('company_id', co::text, 'role', 'tech', 'record_scope', 'all'))::text, true);
+  set local role authenticated;
+
+  update public.expenses set title = 'Filters (2)' where id = exp_mine;
+  get diagnostics n = row_count;
+  insert into _t values (47, 'tech UPDATE own pending expense title works', '1', n::text);
+
+  insert into public.expenses (company_id, entered_by, title, amount_cents, expense_date, status)
+    values (co, u_tech, 'Brush', 1200, current_date, 'pending');
+  get diagnostics n = row_count;
+  insert into _t values (48, 'tech INSERT own pending expense works', '1', n::text);
+
+  -- Refused with 42501 -- an error the client sees -- not a quiet zero rows.
+  begin
+    update public.expenses set status = 'approved' where id = exp_mine;
+    insert into _t values (49, 'tech cannot approve own expense', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (49, 'tech cannot approve own expense', 'rejected', 'rejected');
+  end;
+
+  begin
+    update public.expenses set reimbursed_to = u_tech where id = exp_mine;
+    insert into _t values (50, 'tech cannot set reimbursed_to on own expense', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (50, 'tech cannot set reimbursed_to on own expense', 'rejected', 'rejected');
+  end;
+
+  begin
+    insert into public.expenses (company_id, entered_by, title, amount_cents, expense_date, status)
+      values (co, u_tech, 'Pre-approved', 99900, current_date, 'approved');
+    insert into _t values (51, 'tech cannot file an already-approved expense', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (51, 'tech cannot file an already-approved expense', 'rejected', 'rejected');
+  end;
+  reset role;
+
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', u_office::text,
+    'app_metadata', json_build_object('company_id', co::text, 'role', 'office', 'record_scope', 'all'))::text, true);
+  set local role authenticated;
+  update public.expenses set status = 'approved', reimbursed_to = u_tech where id = exp_mine;
+  get diagnostics n = row_count;
+  insert into _t values (52, 'office approves the expense and routes the reimbursement', '1', n::text);
+  reset role;
+
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', u_tech::text,
+    'app_metadata', json_build_object('company_id', co::text, 'role', 'tech', 'record_scope', 'all'))::text, true);
+  set local role authenticated;
+  begin
+    update public.expenses set amount_cents = 250000 where id = exp_mine;
+    insert into _t values (53, 'tech cannot edit own expense once reviewed', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (53, 'tech cannot edit own expense once reviewed', 'rejected', 'rejected');
+  end;
+  reset role;
+
+  select status into v_status from public.expenses where id = exp_mine;
+  insert into _t values (54, 'the row holds what the office set', 'approved', v_status);
 end $$;
 
 -- Report, then fail loudly if anything mismatched.
