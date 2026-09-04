@@ -2,6 +2,7 @@ import { Link } from "react-router-dom";
 import { Clock, AlertCircle } from "lucide-react";
 import { useCompany } from "@/hooks/useCompany";
 import { useAuth } from "@/hooks/useAuth";
+import { isNative } from "@/lib/native";
 
 /**
  * Slim status strip for a trialing or past-due account.
@@ -34,7 +35,7 @@ export default function TrialBanner() {
           We couldn&rsquo;t take payment for {company.name}.
           {isAdmin ? " Update your card to avoid interruption." : " Ask the owner to update the card."}
         </span>
-        {isAdmin && (
+        {isAdmin && !isNative() && (
           <Link to="/settings?tab=billing" className="underline underline-offset-2">
             Fix now
           </Link>
@@ -60,7 +61,7 @@ export default function TrialBanner() {
     >
       <Clock className="h-3.5 w-3.5" />
       <span>Your free trial ends {dayLabel}.</span>
-      {isAdmin && (
+      {isAdmin && !isNative() && (
         <Link to="/settings?tab=billing" className="underline underline-offset-2">
           Choose a plan
         </Link>
