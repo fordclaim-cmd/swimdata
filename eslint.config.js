@@ -31,7 +31,7 @@ export default tseslint.config(
   // `npm run lint:ci` measured a different codebase locally than on the runner —
   // reporting regressions nobody caused, which is exactly how a guard gets
   // ignored and then removed.
-  { ignores: ["dist", ".claude/**", "tmp/**"] },
+  { ignores: ["dist", ".claude/**", "tmp/**", "ios/**", "android/**"] },
   {
     extends: [js.configs.recommended, ...tseslint.configs.recommended],
     files: ["**/*.{ts,tsx}"],
