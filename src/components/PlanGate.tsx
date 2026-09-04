@@ -6,6 +6,8 @@ import { useCompany } from "@/hooks/useCompany";
 import { supabase } from "@/integrations/supabase/client";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
+import { isNative } from "@/lib/native";
+import NativePlanNotice from "@/components/NativePlanNotice";
 
 /**
  * Access gate for the authenticated app.
@@ -81,7 +83,9 @@ export default function PlanGate({ children }: { children: React.ReactNode }) {
         <h1 className="mt-5 text-xl font-bold text-foreground">{copy.title}</h1>
         <p className="mt-2 text-sm text-muted-foreground">{copy.body}</p>
 
-        {canSelfServe && isAdmin && (
+        {canSelfServe && isAdmin && isNative() && <NativePlanNotice className="mt-6" />}
+
+        {canSelfServe && isAdmin && !isNative() && (
           <div className="mt-6 space-y-2">
             <Button className="w-full h-11" disabled={busy} onClick={() => openCheckout("starter")}>
               {busy ? "Opening Stripe…" : "Continue on Starter — $39/mo"}

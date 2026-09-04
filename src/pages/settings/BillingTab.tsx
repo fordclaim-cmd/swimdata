@@ -16,6 +16,8 @@ import {
   plans, getPlan, priceLabel, priceLabelAnnual, poolLimitLabel,
   ANNUAL_SAVING_PCT, type PlanId,
 } from "@/marketing/plans";
+import { isNative } from "@/lib/native";
+import NativePlanNotice from "@/components/NativePlanNotice";
 
 /**
  * Settings → Billing. The tenant's own view of what they pay for.
@@ -178,6 +180,8 @@ export default function BillingTab() {
   const renewsOn = fmtDate(usage?.current_period_end ?? null);
   const trialEndsOn = fmtDate(usage?.trial_ends_at ?? null);
 
+  const loginOnly = isNative();
+
   if (!isAdmin) {
     return (
       <div className="space-y-2">
@@ -221,7 +225,7 @@ export default function BillingTab() {
                   : `${priceLabel(currentPlan)}/mo · ${poolLimitLabel(currentPlan)}`}
               </CardDescription>
             </div>
-            {usage && (
+            {usage && !loginOnly && (
               <Button
                 variant="outline"
                 size="sm"
@@ -326,6 +330,8 @@ export default function BillingTab() {
           </div>
         </div>
 
+        {loginOnly && <NativePlanNotice className="mb-4" />}
+
         <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {plans.map((p) => {
             const isCurrent = p.id === currentPlanId;
@@ -368,7 +374,7 @@ export default function BillingTab() {
                     <Button variant="outline" size="sm" className="w-full" disabled>
                       Your plan
                     </Button>
-                  ) : isFree ? (
+                  ) : loginOnly ? null : isFree ? (
                     // Downgrading to free is a cancellation, and cancellations
                     // belong in Stripe's portal where the wording and the
                     // end-of-period date are handled properly.
