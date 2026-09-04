@@ -1,6 +1,7 @@
 import { openNavigation, isIOSDevice, getNavigationUrl, getMultiStopNavigationUrl } from "@/lib/pool-data";
 import { openExternal } from "@/lib/open-external";
 import { markVisitNavigated } from "@/lib/visit-start";
+import { isNative, nativePlatform } from "@/lib/native";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Capacitor } from "@capacitor/core";
 import { useNavigate } from "react-router-dom";
@@ -928,7 +929,8 @@ export default function RouteMap() {
 
   const openFullRoute = useCallback(() => {
     if (!directionsUrl) return;
-    if (isIOSDevice() || directionsUrl.startsWith("geo:")) { window.location.href = directionsUrl; return; }
+    // Android hands top-level navigations to the system (ACTION_VIEW), so Google Maps can claim the URL; a Custom Tab would not.
+    if (isIOSDevice() || directionsUrl.startsWith("geo:") || (isNative() && nativePlatform() === "android")) { window.location.href = directionsUrl; return; }
     openExternal(directionsUrl);
   }, [directionsUrl]);
 
