@@ -3,6 +3,7 @@ import PhoneInput from "@/components/PhoneInput";
 import { useAuth } from "@/hooks/useAuth";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { fetchProfile, AGENT_TYPE_LABELS } from "@/lib/pool-data";
+import { openExternal } from "@/lib/open-external";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { StorageImage } from "@/components/StorageImage";
@@ -151,7 +152,7 @@ function ClientHubPreviewContent() {
               {loading ? "Loading..." : "Load Preview"}
             </Button>
             {portalUrl && (
-              <Button variant="outline" onClick={() => window.open(portalUrl, "_blank")}>
+              <Button variant="outline" onClick={() => openExternal(portalUrl)}>
                 <ExternalLink className="h-4 w-4 mr-1.5" /> Open in new tab
               </Button>
             )}

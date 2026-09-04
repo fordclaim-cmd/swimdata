@@ -27,6 +27,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useToast } from "@/hooks/use-toast";
+import { openExternal } from "@/lib/open-external";
 
 const formatCents = (c: number) =>
   `$${(Math.abs(c) / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
@@ -231,7 +232,7 @@ export default function PaymentDetail() {
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
                         {charge.receipt_url && (
-                          <DropdownMenuItem onClick={() => window.open(charge.receipt_url!, "_blank")}>
+                          <DropdownMenuItem onClick={() => openExternal(charge.receipt_url!)}>
                             <FileText className="h-4 w-4 mr-2" />
                             Download PDF
                           </DropdownMenuItem>
@@ -251,7 +252,7 @@ export default function PaymentDetail() {
                       className=""
                       onClick={() => {
                         if (charge.receipt_url) {
-                          window.open(charge.receipt_url, "_blank");
+                          openExternal(charge.receipt_url);
                         } else {
                           toast({ title: "No receipt available" });
                         }

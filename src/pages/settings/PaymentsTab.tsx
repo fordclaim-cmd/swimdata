@@ -11,6 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
+import { openExternal } from "@/lib/open-external";
 
 /**
  * Settings → Payments. Connects the pool company's own Stripe account.
@@ -122,7 +123,7 @@ export default function PaymentsTab() {
       if (!data?.url) throw new Error("Stripe did not return a dashboard link.");
       return data.url as string;
     },
-    onSuccess: (url) => window.open(url, "_blank", "noopener,noreferrer"),
+    onSuccess: (url) => openExternal(url),
     onError: (err) => {
       toast({
         variant: "destructive",

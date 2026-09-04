@@ -3,6 +3,7 @@ import { paginateAll } from "@/lib/paginate";
 import { tenantPath } from "@/lib/storage-paths";
 import { cacheGet, cacheSet } from "@/lib/offline-cache";
 import { toDateOnlyString } from "@/lib/date-only";
+import { openExternal } from "@/lib/open-external";
 
 function raceTimeout<T>(p: PromiseLike<T>, ms = 6000): Promise<T | { __timeout: true }> {
   return Promise.race([
@@ -104,7 +105,7 @@ export function openNavigation(address: string, e?: { preventDefault: () => void
     e.stopPropagation();
     return; // let the anchor/handler do its thing
   }
-  window.open(url, "_blank", "noopener,noreferrer");
+  openExternal(url);
 }
 
 // Multi-stop directions. Apple Maps has no waypoint support, so on iOS we

@@ -26,6 +26,7 @@ import {
 } from "@/lib/property-write";
 import { useAuth } from "@/hooks/useAuth";
 import { tenantPath } from "@/lib/storage-paths";
+import { openExternal } from "@/lib/open-external";
 import { useToast } from "@/hooks/use-toast";
 import { format, formatDistanceToNow } from "date-fns";
 import {
@@ -1599,7 +1600,7 @@ export default function CustomerDetail() {
                                   onClick={async () => {
                                     const { data, error } = await supabase.storage.from("customer-reports").createSignedUrl(r.file_path, 3600);
                                     if (error || !data?.signedUrl) { toast({ title: "Could not open file", variant: "destructive" }); return; }
-                                    window.open(data.signedUrl, "_blank");
+                                    openExternal(data.signedUrl);
                                   }}
                                 >
                                   {r.file_name || "Open attachment"}

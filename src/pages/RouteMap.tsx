@@ -1,4 +1,5 @@
 import { openNavigation, isIOSDevice, getNavigationUrl, getMultiStopNavigationUrl } from "@/lib/pool-data";
+import { openExternal } from "@/lib/open-external";
 import { markVisitNavigated } from "@/lib/visit-start";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Capacitor } from "@capacitor/core";
@@ -928,7 +929,7 @@ export default function RouteMap() {
   const openFullRoute = useCallback(() => {
     if (!directionsUrl) return;
     if (isIOSDevice() || directionsUrl.startsWith("geo:")) { window.location.href = directionsUrl; return; }
-    window.open(directionsUrl, "_blank");
+    openExternal(directionsUrl);
   }, [directionsUrl]);
 
   const loading = visitsLoading || !apiKey;

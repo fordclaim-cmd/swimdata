@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { logActivity } from "@/lib/activity-log";
+import { openExternal } from "@/lib/open-external";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -446,7 +447,7 @@ export default function CollectDeposit() {
         throw error;
       }
       if (data?.url) {
-        window.open(data.url, "_blank");
+        openExternal(data.url);
         toast({ title: "Checkout opened", description: `A Stripe ${paymentMethod === "ach" ? "ACH bank payment" : "card payment"} checkout has been opened.` });
       } else {
         throw new Error("No checkout URL returned");
