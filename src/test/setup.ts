@@ -15,6 +15,29 @@ import { vi } from "vitest";
 if (!import.meta.env.VITE_SUPABASE_URL) vi.stubEnv("VITE_SUPABASE_URL", "http://127.0.0.1:54329");
 if (!import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY) vi.stubEnv("VITE_SUPABASE_PUBLISHABLE_KEY", "test-publishable-key");
 
+// Node 22+ defines `localStorage` / `sessionStorage` on globalThis itself
+// (backed by --localstorage-file, which vitest never passes, so they are bare
+// objects with no getItem). Vitest's jsdom environment only fills globals that
+// are missing, so under Node 25 jsdom's real Storage was never installed and
+// the supabase client (auth.storage = localStorage) failed its refresh tick with
+// "storage.getItem is not a function": four unhandled rejections and a red
+// `npm test` on every run, in suites that never touch storage. Give every test
+// file a working in-memory Storage when the global is the Node stub.
+class MemoryStorage {
+  private map = new Map<string, string>();
+  get length() { return this.map.size; }
+  clear() { this.map.clear(); }
+  getItem(key: string) { return this.map.has(key) ? this.map.get(key)! : null; }
+  key(index: number) { return Array.from(this.map.keys())[index] ?? null; }
+  removeItem(key: string) { this.map.delete(key); }
+  setItem(key: string, value: string) { this.map.set(String(key), String(value)); }
+}
+for (const name of ["localStorage", "sessionStorage"] as const) {
+  if (typeof (globalThis as any)[name]?.getItem !== "function") {
+    Object.defineProperty(globalThis, name, { value: new MemoryStorage(), configurable: true, writable: true });
+  }
+}
+
 // Radix / cmdk need these APIs that jsdom does not implement.
 if (!(globalThis as any).ResizeObserver) {
   (globalThis as any).ResizeObserver = class {
