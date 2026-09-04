@@ -15,11 +15,13 @@ the plan; these need a human with the Apple account.
       project). Bump Build for every upload.
 
 - [ ] Google Maps on the phone: the web view's origin is `capacitor://localhost`,
-      which the browser-restricted Maps key rejects. The map page then asks the
-      `maps-api` edge function for an unrestricted key, which it only has if the
-      Supabase secret `GOOGLE_API_KEY` is set (Project Settings → Edge Functions →
-      Secrets). Set it to a server key that allows the Maps JavaScript API, or
-      the Map tab shows "Map couldn't load" on every device.
+      which the browser-restricted Maps key (`GOOGLE_MAPS_API_KEY`) rejects. The
+      map page then calls `maps-api?fallback=1`, which returns a key only when
+      the Supabase secret `GOOGLE_MAPS_NATIVE_KEY` is set (Edge Functions →
+      Secrets). It never returns `GOOGLE_API_KEY`, the server key. Create a new
+      key in Google Cloud → Credentials: application restriction "None", API
+      restriction "Maps JavaScript API" only, and a daily quota cap; paste it as
+      `GOOGLE_MAPS_NATIVE_KEY`. Until then the Map tab shows "Map couldn't load".
 
 ## Per submission
 
