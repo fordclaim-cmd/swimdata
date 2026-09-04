@@ -28,6 +28,7 @@ import { prefetchRoute } from "@/lib/route-prefetch";
 import { usePlatformAdmin } from "@/hooks/usePlatformAdmin";
 import { isNative } from "@/lib/native";
 import NativeRoot from "@/components/NativeRoot";
+import TopBannerSlot from "@/components/TopBannerSlot";
 
 // Public marketing pages (lazy — keep the authed bundle lean).
 const Landing = lazy(() => import("@/marketing/Landing"));
@@ -420,10 +421,12 @@ function AppLayout({ children }: { children: React.ReactNode }) {
       <AppSidebar />
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <DesktopTopBar />
-        <TrialBanner />
+        <TopBannerSlot>
+          <TrialBanner />
+        </TopBannerSlot>
         <OfflineBanner />
         <main
-          className="flex-1 overflow-y-auto overflow-x-hidden md:pt-0 pb-14 md:pb-0"
+          className="app-main flex-1 overflow-y-auto overflow-x-hidden md:pt-0"
           style={{ WebkitOverflowScrolling: "touch" }}
         >
           <ChunkErrorBoundary key={location.pathname}>
