@@ -38,9 +38,26 @@ the plan; these need a human with the Apple account.
 
 ## After approval
 
-- [ ] Insert the store row so the in-app update prompt works:
+`app_versions` is tenant-scoped: one row per (company, platform), `company_id`
+is NOT NULL, and RLS fences it. Two ways to add the iOS row so the in-app
+update prompt works:
 
-    insert into app_versions (platform, minimum_version, latest_version, store_url, release_notes, is_blocking, enabled)
-    values ('ios', '1.0.0', '1.0.0', 'https://apps.apple.com/app/id<APPLE_ID>', null, false, true);
+- [ ] Per company, in the app: Settings → App Versions (the `app-versions`
+      tab, `src/components/admin/AppVersionManager.tsx`) → add platform `ios`,
+      minimum `1.0.0`, latest `1.0.0`, the store URL, enabled.
+- [ ] All companies at once, from the Supabase SQL editor. It runs as the
+      service role with no tenant session, so `company_id` must be supplied
+      explicitly or the insert trigger raises:
+
+    insert into public.app_versions
+      (company_id, platform, minimum_version, latest_version, store_url, is_blocking, enabled)
+    select c.id, 'ios', '1.0.0', '1.0.0', 'https://apps.apple.com/app/id<APPLE_ID>', false, true
+    from public.companies c
+    on conflict (company_id, platform) do update
+      set latest_version = excluded.latest_version,
+          store_url      = excluded.store_url,
+          enabled        = true;
 
   Replace `<APPLE_ID>` with the numeric Apple ID shown in App Store Connect.
+  Companies created later have no row until one of these steps is repeated
+  for them.
