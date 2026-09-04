@@ -3,6 +3,7 @@ import PhoneInput from "@/components/PhoneInput";
 import { useAuth } from "@/hooks/useAuth";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { fetchProfile, AGENT_TYPE_LABELS } from "@/lib/pool-data";
+import { openExternal } from "@/lib/open-external";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { StorageImage } from "@/components/StorageImage";
@@ -518,7 +519,7 @@ function OnlinePaymentsContent() {
           <Button
             variant="outline"
             size="sm"
-            onClick={() => window.open("https://dashboard.stripe.com/settings/team", "_blank", "noopener")}
+            onClick={() => openExternal("https://dashboard.stripe.com/settings/team")}
           >
             Manage in Stripe
           </Button>
@@ -557,7 +558,7 @@ function OnlinePaymentsContent() {
           <CardDescription className="text-xs">Get paid in person with a Card Reader. Swipe for fees, Tap or Chip transaction. Same low rate at 2.9% + $0.30.</CardDescription>
         </CardHeader>
         <CardContent>
-          <Button variant="outline" size="sm" onClick={() => window.open("https://shop.stripe.com/products/stripe-reader", "_blank", "noopener")}>Buy Card Reader</Button>
+          <Button variant="outline" size="sm" onClick={() => openExternal("https://shop.stripe.com/products/stripe-reader")}>Buy Card Reader</Button>
         </CardContent>
       </Card>
     </div>

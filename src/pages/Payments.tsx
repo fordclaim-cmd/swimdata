@@ -3,6 +3,7 @@ import { useNavigate, Navigate, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { paginateAll } from "@/lib/paginate";
+import { openExternal } from "@/lib/open-external";
 import { toCents } from "@/lib/money";
 import { useAuth } from "@/hooks/useAuth";
 import { format, subDays, differenceInDays } from "date-fns";
@@ -381,7 +382,7 @@ export default function Payments() {
       if (checkoutErr) throw checkoutErr;
       if (checkoutData?.error) throw new Error(checkoutData.error);
       if (checkoutData?.url) {
-        window.open(checkoutData.url, "_blank");
+        openExternal(checkoutData.url);
         toast({ title: "Stripe checkout opened", description: "Complete payment method setup in the new tab, then refresh this page." });
       }
     } catch (err: any) {
@@ -444,7 +445,7 @@ export default function Payments() {
       if (error) throw error;
       if (data?.error) throw new Error(data.error);
       if (data?.checkout_url) {
-        window.open(data.checkout_url, "_blank");
+        openExternal(data.checkout_url);
         toast({ title: "Checkout opened", description: "Client needs to complete payment setup in the new tab." });
       } else {
         toast({ title: "Subscription created!" });

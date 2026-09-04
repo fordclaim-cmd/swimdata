@@ -1,3 +1,5 @@
+import { openExternal } from "@/lib/open-external";
+
 /**
  * Scheme-safe URL helpers for anything that originates from a DB field
  * (company.website, resource.external_url, receipt_url, mailto links...).
@@ -58,6 +60,6 @@ export function safeMailto(emailRaw: unknown, subject?: string): string | undefi
 /** Gate for window.open on DB-sourced URLs. Returns false (and does nothing) when unsafe. */
 export function safeOpenExternal(url: unknown): boolean {
   if (!isSafeExternalUrl(url)) return false;
-  globalThis.open(url as string, "_blank", "noopener,noreferrer");
+  openExternal(url as string);
   return true;
 }

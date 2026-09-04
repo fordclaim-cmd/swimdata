@@ -14,6 +14,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { FileText, Loader2, Pencil, Plus, StickyNote, Trash2, Download } from "lucide-react";
 import { toDateOnlyString } from "@/lib/date-only";
 import { tenantPath } from "@/lib/storage-paths";
+import { openExternal } from "@/lib/open-external";
 
 export const REPORT_TYPE_LABELS: Record<string, string> = {
   pool_inspection: "Pool Inspection",
@@ -94,7 +95,7 @@ export default function LocationReportsTab({ locationId, customerId, canEdit }: 
   const downloadFile = async (path: string, name?: string | null) => {
     const { data, error } = await supabase.storage.from("customer-reports").createSignedUrl(path, 3600);
     if (error || !data?.signedUrl) { toast({ title: "Could not open the file", variant: "destructive" }); return; }
-    window.open(data.signedUrl, "_blank");
+    openExternal(data.signedUrl);
   };
 
   const feed = [
