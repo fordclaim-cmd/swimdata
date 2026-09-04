@@ -3,6 +3,7 @@ import { appUrl } from "../_shared/app-url.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.98.0";
 import { corsHeaders } from "https://esm.sh/@supabase/supabase-js@2.98.0/cors";
 import Stripe from "https://esm.sh/stripe@18.5.0";
+import { publishableKey } from "../_shared/anon-key.ts";
 
 /*
  * process-automations
@@ -45,7 +46,7 @@ Deno.serve(async (req) => {
     }
 
     if (!isServiceRoleCaller(authHeader, serviceRoleKey)) {
-      const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
+      const anonKey = publishableKey();
       const callerClient = createClient(supabaseUrl, anonKey, {
         global: { headers: { Authorization: authHeader! } },
       });

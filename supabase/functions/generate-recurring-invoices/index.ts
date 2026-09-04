@@ -3,6 +3,7 @@ import Stripe from "https://esm.sh/stripe@18.5.0";
 import { isServiceRoleCaller } from "../_shared/service-role.ts";
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
+import { publishableKey } from "../_shared/anon-key.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -57,7 +58,7 @@ serve(async (req) => {
   }
 
   if (!isServiceRoleCaller(authHeader, serviceRoleKey)) {
-    const anonKey = Deno.env.get("SUPABASE_ANON_KEY")!;
+    const anonKey = publishableKey();
     const callerClient = createClient(supabaseUrl, anonKey, {
       global: { headers: { Authorization: authHeader } },
     });
