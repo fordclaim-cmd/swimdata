@@ -30,7 +30,10 @@ the plan; these need a human with the Apple account.
       Ignore it.
 - [ ] TestFlight: install on a physical iPhone. Check camera, GPS geotag,
       airplane-mode photo capture then reconnect and confirm the queue drains,
-      keyboard insets on the visit notes field.
+      keyboard insets on the visit notes field. Photo uploads cannot be verified
+      in the simulator: it has no background URLSession service (nsurlsessiond
+      rejects the process), so the native uploader fails with "unknown error"
+      and the photo stays in Pending photos. Real devices are unaffected.
 - [ ] App Information: privacy policy URL `https://www.onepolerapp.com/privacy`,
       support URL `https://www.onepolerapp.com/`, category Business.
 - [ ] App Privacy: Contact Info (email), Location (precise), Photos or Videos,
