@@ -20,7 +20,12 @@ export default function MobileHeader({ title, subtitle, onBack, showBack, rightA
 
   return (
     <>
-      <div className="md:hidden px-4 pb-1.5 pt-[env(safe-area-inset-top)] flex items-center gap-3 fixed top-0 left-0 right-0 z-50 bg-card border-b border-border isolate">
+      {/* top: whatever sits above <main> (the trial banner) publishes its height as
+          --top-banner-h (TopBannerSlot); the header sits below it, not under it. */}
+      <div
+        className="md:hidden px-4 pb-1.5 pt-[env(safe-area-inset-top)] flex items-center gap-3 fixed left-0 right-0 z-50 bg-card border-b border-border isolate"
+        style={{ top: "var(--top-banner-h, 0px)" }}
+      >
       {showBackBtn && (
         <button
           onClick={onBack || (() => navigate(-1))}
