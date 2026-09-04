@@ -12,6 +12,10 @@ export function usePushTokenRegistration() {
   const { user } = useAuth();
 
   useEffect(() => {
+    // Off by default. There is no push sender on the backend yet, and the iOS
+    // target ships without the push entitlement. Flip VITE_PUSH_ENABLED=true
+    // only after both exist.
+    if (import.meta.env.VITE_PUSH_ENABLED !== "true") return;
     if (!user || !Capacitor.isNativePlatform()) return;
 
     // StrictMode (and any fast unmount) can run the cleanup below before the
