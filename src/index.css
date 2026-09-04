@@ -29,7 +29,21 @@ body:has(#root .app-shell) {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  overscroll-behavior: none;
+  /* Vertical only. `overscroll-behavior: none` on the root also tells WebKit to
+     suppress its horizontal back/forward swipe, which the native shell relies
+     on (ios/App/App/BridgeViewController.swift). */
+  overscroll-behavior-y: none;
+}
+
+/* Mobile: keep scrolled content clear of the fixed tab bar, which is 4.25rem
+   tall plus the home-indicator inset (MobileTabBar pads the same way). */
+.app-main {
+  padding-bottom: calc(4.25rem + max(env(safe-area-inset-bottom), 0.25rem));
+}
+@media (min-width: 768px) {
+  .app-main {
+    padding-bottom: 0;
+  }
 }
 
 #root {
