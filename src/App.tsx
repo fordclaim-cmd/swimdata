@@ -237,7 +237,7 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 function AuthRoute() {
   const { user, loading } = useAuth();
   if (loading) return null;
-  if (user) return <Navigate to="/home" replace />;
+  if (user) return <Navigate to={isNative() ? "/my-routes" : "/home"} replace />;
   return <Auth />;
 }
 
@@ -528,7 +528,13 @@ function AppRoutes() {
         {isNative() ? (
           // Inside the app shell there is no marketing site and no signup:
           // the iOS build is login-only (App Store 3.1.1 / 5.1.1(v)).
-          <Route path="/" element={<NativeRoot />} />
+          <>
+            <Route path="/" element={<NativeRoot />} />
+            {/* No marketing or signup inside the app shell; anything that still
+                links there lands on the app root instead of a blank screen. */}
+            <Route path="/pricing" element={<Navigate to="/" replace />} />
+            <Route path="/signup" element={<Navigate to="/" replace />} />
+          </>
         ) : (
           <>
             <Route path="/" element={<Suspense fallback={<PageLoader />}><Landing /></Suspense>} />
