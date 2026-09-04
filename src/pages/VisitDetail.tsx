@@ -28,6 +28,7 @@ import { cacheGet } from "@/lib/offline-cache";
 import { cacheVisitDetail } from "@/lib/offline-route-cache";
 import { RecommendedUpgrades } from "@/components/RecommendedUpgrades";
 import { captureGeotag } from "@/lib/image-compress";
+import { hapticMedium } from "@/lib/haptics";
 import { Capacitor } from "@capacitor/core";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -701,6 +702,7 @@ export default function VisitDetail() {
         return;
       }
       setVisit((v: any) => ({ ...v, completed_at: now, status: "completed" }));
+      hapticMedium();
       if (res.queued) {
         toast({ title: "Saved offline", description: "Visit completion will sync when you're back in range." });
         return;

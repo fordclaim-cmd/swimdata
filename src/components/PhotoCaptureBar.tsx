@@ -21,6 +21,7 @@ import {
   isDuplicateCaptureError,
   type StagedCapture,
 } from "@/lib/native-photo-queue";
+import { hapticLight } from "@/lib/haptics";
 
 export interface CaptureBarLocation {
   id: string;
@@ -179,6 +180,7 @@ export function PhotoCaptureBar({ locations, customerNames = {}, tagOptions = []
     setUploading(false);
     setPoolOpen(false);
     setPending([]);
+    if (queued > 0 || ok > 0) hapticLight();
     if (queued > 0) {
       toast.success(
         `${queued} photo${queued > 1 ? "s" : ""} saved${selectedLocation ? ` to ${selectedLocation.name}` : ""} — uploading in the background.`
