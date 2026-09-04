@@ -1,6 +1,7 @@
 import { useRef, useState, useCallback, type ReactNode } from "react";
 import { Loader2, ArrowDown } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { hapticLight } from "@/lib/haptics";
 
 interface Props {
   onRefresh: () => Promise<unknown> | void;
@@ -41,6 +42,7 @@ export default function PullToRefresh({ onRefresh, children, className, threshol
     if (startY.current == null) return;
     startY.current = null;
     if (pull >= threshold && !refreshing) {
+      hapticLight();
       setRefreshing(true);
       try { await onRefresh(); } finally {
         setRefreshing(false);
