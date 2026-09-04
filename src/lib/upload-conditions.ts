@@ -99,7 +99,10 @@ async function sampleBattery(): Promise<{ batteryLevel: number | null; charging:
     try {
       const info = await Device.getBatteryInfo();
       return {
-        batteryLevel: typeof info.batteryLevel === "number" ? info.batteryLevel : null,
+        // -1 means "unknown" (the simulator, and a phone whose battery
+        // monitoring is off). Unknown is not low: treating it as low paused
+        // every upload at "-100%".
+        batteryLevel: typeof info.batteryLevel === "number" && info.batteryLevel >= 0 ? info.batteryLevel : null,
         charging: !!info.isCharging,
       };
     } catch { /* fall through */ }
@@ -156,7 +159,8 @@ function evaluate(
   batt: { batteryLevel: number | null; charging: boolean },
 ): UploadConditions {
   const prefs = getUploadPrefs();
-  const lowPower = batt.batteryLevel !== null && batt.batteryLevel <= LOW_BATTERY && !batt.charging;
+  const lowPower =
+    batt.batteryLevel !== null && batt.batteryLevel >= 0 && batt.batteryLevel <= LOW_BATTERY && !batt.charging;
 
   let reason: PauseReason = null;
   if (!net.online) reason = "offline";
