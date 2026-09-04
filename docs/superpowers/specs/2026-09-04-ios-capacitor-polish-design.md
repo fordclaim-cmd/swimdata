@@ -16,8 +16,8 @@ different, unrelated product and must not be used or referenced.
 
 - Keep Capacitor. The "slated for removal" note in `capacitor.config.ts` is
   superseded by this spec; update the comment.
-- Login-only app. No signup, no SaaS subscription purchase, no billing portal on
-  native. Avoids Apple 3.1.1 (IAP) and 5.1.1(v) (account deletion) obligations.
+- Login-only app. No signup, no SaaS subscription purchase, no billing portal, no
+  Google sign-in on native. Avoids Apple 3.1.1 (IAP) and 5.1.1(v) (account deletion) obligations.
 - Push notifications deferred. No sender exists; token registration is turned off
   by default on this build.
 - Android is untouched. Every shared-code change is gated on platform and must keep
@@ -62,7 +62,9 @@ All gating uses `Capacitor.isNativePlatform()`. A single helper
   registered on native.
 - `PhotosRoute` redirect for non-admin/manager on native goes to `/my-routes`
   instead of `/`.
-- `Auth.tsx`: sign-up links hidden on native.
+- `Auth.tsx`: sign-up links hidden on native. The Google sign-in button is also
+  hidden on native: Google rejects OAuth inside embedded web views, and offering
+  any third-party social login triggers Apple 4.8 (Sign in with Apple required).
 - `BillingTab.tsx` and `PlanGate.tsx`: on native, hide upgrade, checkout, and
   billing-portal buttons. Show plain text: "Manage your plan from a computer at
   onepolerapp.com". No hyperlink.
