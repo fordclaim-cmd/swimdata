@@ -940,17 +940,11 @@ Replace the "Manage payment" header button block (`{usage && ( <Button … onCli
 In the plan-card footer, replace the three-way `isCurrent ? … : isFree ? … : …` button expression with:
 
 ```tsx
-                  {loginOnly ? (
-                    isCurrent ? (
-                      <Button variant="outline" size="sm" className="w-full" disabled>
-                        Your plan
-                      </Button>
-                    ) : null
-                  ) : isCurrent ? (
+                  {isCurrent ? (
                     <Button variant="outline" size="sm" className="w-full" disabled>
                       Your plan
                     </Button>
-                  ) : isFree ? (
+                  ) : loginOnly ? null : isFree ? (
                     // Downgrading to free is a cancellation, and cancellations
                     // belong in Stripe's portal where the wording and the
                     // end-of-period date are handled properly.
@@ -1156,7 +1150,7 @@ describe("openExternal", () => {
     native.on = true;
     const open = vi.spyOn(window, "open").mockImplementation(() => null);
     openExternal("https://example.com/receipt");
-    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 0));
     expect(browserOpen).toHaveBeenCalledWith({ url: "https://example.com/receipt" });
     expect(open).not.toHaveBeenCalled();
     open.mockRestore();
@@ -1196,7 +1190,7 @@ export function openExternal(url: string): void {
 }
 ```
 
-Note: the test mocks `@capacitor/browser` statically; the dynamic import above resolves to the mock under Vitest. The `await Promise.resolve()` in the test covers the microtask.
+Note: the test mocks `@capacitor/browser` statically; the dynamic import above resolves to the mock under Vitest. The `setTimeout(0)` flush in the test lets the import and the `then` settle.
 
 In `src/lib/safe-href.ts`, add `import { openExternal } from "@/lib/open-external";` at the top and replace `safeOpenExternal`:
 
