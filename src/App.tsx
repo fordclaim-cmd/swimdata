@@ -26,6 +26,8 @@ import PlanGate from "@/components/PlanGate";
 import { AppUpdatePrompt } from "@/components/AppUpdatePrompt";
 import { prefetchRoute } from "@/lib/route-prefetch";
 import { usePlatformAdmin } from "@/hooks/usePlatformAdmin";
+import { isNative } from "@/lib/native";
+import NativeRoot from "@/components/NativeRoot";
 
 // Public marketing pages (lazy — keep the authed bundle lean).
 const Landing = lazy(() => import("@/marketing/Landing"));
@@ -355,7 +357,7 @@ function PhotosRoute({ children }: { children: React.ReactNode }) {
   const { user, loading, isAdmin, isManager } = useAuth();
   if (loading) return <div className="flex min-h-screen items-center justify-center"><p className="text-muted-foreground">Loading...</p></div>;
   if (!user) return <Navigate to="/auth" replace />;
-  if (!isAdmin && !isManager && Capacitor.isNativePlatform()) return <Navigate to="/" replace />;
+  if (!isAdmin && !isManager && isNative()) return <Navigate to="/my-routes" replace />;
   return <>{children}</>;
 }
 
@@ -523,9 +525,17 @@ function AppRoutes() {
         {/* Public marketing site (OnePolerApp face). Each marketing page owns
             its MarketingLayout chrome; CRM routes stay at their historical
             paths so shipped native builds & bookmarks work. */}
-        <Route path="/" element={<Suspense fallback={<PageLoader />}><Landing /></Suspense>} />
-        <Route path="/pricing" element={<Suspense fallback={<PageLoader />}><Pricing /></Suspense>} />
-        <Route path="/signup" element={<SignupStart />} />
+        {isNative() ? (
+          // Inside the app shell there is no marketing site and no signup:
+          // the iOS build is login-only (App Store 3.1.1 / 5.1.1(v)).
+          <Route path="/" element={<NativeRoot />} />
+        ) : (
+          <>
+            <Route path="/" element={<Suspense fallback={<PageLoader />}><Landing /></Suspense>} />
+            <Route path="/pricing" element={<Suspense fallback={<PageLoader />}><Pricing /></Suspense>} />
+            <Route path="/signup" element={<SignupStart />} />
+          </>
+        )}
         {/* Unknown root-level paths: forward into the CRM so legacy links
             (bookmarks, native deep links, emails) keep working. */}
         <Route path="/*" element={<AppForwarder />} />
