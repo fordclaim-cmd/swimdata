@@ -43,11 +43,18 @@ ios/App/build/
 coverage/
 .tmp_skip
 
-# Native shells are regenerated (npx cap add ...); never commit foreign
-# google-services.json / signing config. Native apps are being rebuilt as
-# true native clients anyway.
+# ios/ is committed: Info.plist usage strings, the privacy manifest, icons,
+# splash and the swipe-back view controller live there and are lost on
+# regeneration. android/ stays uncommitted until it gets the same treatment.
+# Never commit google-services.json or signing config.
 android/
-ios/
+ios/App/App.xcodeproj/xcuserdata/
+ios/App/App.xcodeproj/project.xcworkspace/xcuserdata/
+ios/App/App.xcworkspace/xcuserdata/
+ios/App/DerivedData/
+ios/App/App/public/
+ios/App/App/capacitor.config.json
+ios/App/App/config.xml
 
 # TS build info
 *.tsbuildinfo

@@ -1,7 +1,7 @@
 import type { CapacitorConfig } from "@capacitor/cli";
 
-// NOTE: Capacitor is slated for removal — native iOS/Android will be built as
-// true native clients against the same Supabase backend. Kept building until then.
+// Capacitor is the shipping strategy for iOS and Android. Decided 2026-09-04;
+// see docs/superpowers/specs/2026-09-04-ios-capacitor-polish-design.md.
 //
 // Set CAP_ENV=release before `npx cap sync` / building in Android Studio to
 // produce a release build that loads the bundled web assets instead of a dev server.
