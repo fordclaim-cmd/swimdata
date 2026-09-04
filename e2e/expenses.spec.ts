@@ -31,19 +31,20 @@ import { restSelect, restWrite } from "./fixtures/api";
  * `entered_by=eq.` filter is the only thing keeping one technician's
  * reimbursements off another's phone. That filter is asserted on the wire.
  *
- * Two things this file measured and does NOT assert, because both are how
- * the database is built today and a red row for a known state teaches people
- * to ignore red:
+ * One thing this file measured and does NOT assert, because it is how the
+ * database is built today and a red row for a known state teaches people to
+ * ignore red: a technician CAN read another person's expense by id through
+ * PostgREST (SELECT is the unfenced half above). Only the page's filter hides
+ * it.
  *
- *   - A technician CAN read another person's expense by id through PostgREST
- *     (SELECT is the unfenced half above). Only the page's filter hides it.
- *   - A technician CAN self-approve: PATCH status='approved' on their OWN
- *     pending reimbursement answers 200 with the row. The fence's UPDATE
- *     predicate is row ownership with no guard on `status`, so the approval
- *     flow is enforced only by canManageEverything hiding two buttons.
- *
- * The test below proves the half that holds — a tech cannot approve someone
- * ELSE's — and the self-approval hole is reported, not papered over.
+ * The other thing it measured is closed. A technician COULD self-approve:
+ * PATCH status='approved' on their OWN pending reimbursement answered 200
+ * with the row, because the fence's UPDATE predicate is row ownership with no
+ * guard on `status`. 20260902130000 adds guard_expense_review, a BEFORE
+ * INSERT OR UPDATE trigger: status and reimbursed_to move only for owner /
+ * dispatcher / office, a non-back-office INSERT must be pending, and a
+ * reviewed row is frozen for the person who filed it. The technician block
+ * below asserts both halves — someone else's row, and their own.
  *
  * Every row created here is deleted by the test that created it, newest
  * first — expenses before the job they point at, because until 20260902122000
@@ -502,6 +503,104 @@ test.describe("technician", () => {
 
     const after = await readExpense(signedIn, foreign.id);
     expect(after?.status, "the refused approval still changed the row").toBe("pending");
+  });
+
+  test("can fix their own pending reimbursement, but cannot approve it, route it, or touch it once reviewed", async ({
+    signedIn,
+    signedInAsTech,
+  }) => {
+    // Measured 2026-09-02, before 20260902130000: PATCH status='approved' on
+    // the technician's OWN pending row answered 200 with the row. The fence's
+    // ownership term is the typo-fix path, and nothing kept it from also
+    // being the approval path. guard_expense_review now refuses with 42501,
+    // which PostgREST answers as a 403 — an error the client sees, not a
+    // zero-row 200 it would read as success. The assertions accept either,
+    // because either means the row did not move.
+    const techUid = await uidFor(signedIn, "tech");
+    if (!techUid) test.skip(true, "The technician account has no profile in this tenant — run e2e/provision-test-staff.sql");
+
+    // Filed by the owner on the technician's behalf: the row is the tech's.
+    const mine = await seedExpense(signedIn, {
+      title: tag("E2E-MINE"),
+      status: "pending",
+      entered_by: techUid!,
+      amount_cents: 1875,
+    });
+
+    // The half that must keep working, first: the filer fixes a typo on their
+    // own pending row. Without it a fence that refused everything would pass
+    // every assertion below.
+    const fixed = `${mine.title} (typo fixed)`;
+    const edit = await restWrite(signedInAsTech, "PATCH", `expenses?id=eq.${mine.id}&select=id,title`, {
+      title: fixed,
+    });
+    expect(
+      edit.status < 300 && Array.isArray(edit.json) && (edit.json as unknown[]).length === 1,
+      `a technician could not edit their own pending reimbursement: ${edit.status} ${edit.text.slice(0, 200)}`,
+    ).toBe(true);
+
+    // Self-approval, straight at PostgREST with the technician's own JWT.
+    const approve = await restWrite(signedInAsTech, "PATCH", `expenses?id=eq.${mine.id}`, {
+      status: "approved",
+    });
+    const approved = Array.isArray(approve.json) ? (approve.json as unknown[]) : [];
+    expect(
+      approve.status >= 400 || approved.length === 0,
+      `a technician approved their own expense: ${approve.status} ${approve.text.slice(0, 200)}`,
+    ).toBe(true);
+
+    // Nor may they decide who gets paid.
+    const route = await restWrite(signedInAsTech, "PATCH", `expenses?id=eq.${mine.id}`, {
+      reimbursed_to: techUid,
+    });
+    const routed = Array.isArray(route.json) ? (route.json as unknown[]) : [];
+    expect(
+      route.status >= 400 || routed.length === 0,
+      `a technician set reimbursed_to on their own expense: ${route.status} ${route.text.slice(0, 200)}`,
+    ).toBe(true);
+
+    // Nor file one that is born approved — the same hole spelled as a POST.
+    // A row that lands anyway is still the owner's to delete in afterEach.
+    const born = await restWrite(signedInAsTech, "POST", "expenses?select=id", {
+      title: tag("E2E-BORN-APPROVED"),
+      status: "approved",
+      entered_by: techUid,
+      amount_cents: 99900,
+      amount: 999,
+      category: "Reimbursable",
+      expense_date: new Date().toISOString().slice(0, 10),
+    });
+    const bornRow = (born.json as Array<{ id: string }> | null)?.[0];
+    if (bornRow?.id) disposeAfter(`expenses?id=eq.${bornRow.id}`);
+    expect(
+      born.status >= 400,
+      `a technician filed an already-approved expense: ${born.status} ${born.text.slice(0, 200)}`,
+    ).toBe(true);
+
+    // The owner's read is the proof: the permitted edit landed, nothing else did.
+    const after = await readExpense(signedIn, mine.id);
+    expect(after?.status, "a refused approval still changed the row").toBe("pending");
+    expect(after?.title, "the permitted edit did not land").toBe(fixed);
+
+    // Once the office has decided, the row is frozen for its filer —
+    // otherwise approve $18.75, then edit amount_cents to 187500.
+    const decide = await restWrite(signedIn, "PATCH", `expenses?id=eq.${mine.id}&select=id,status`, {
+      status: "approved",
+    });
+    expect(decide.status, `the owner could not approve: ${decide.text.slice(0, 200)}`).toBeLessThan(300);
+
+    const inflate = await restWrite(signedInAsTech, "PATCH", `expenses?id=eq.${mine.id}`, {
+      amount_cents: 187500,
+    });
+    const inflated = Array.isArray(inflate.json) ? (inflate.json as unknown[]) : [];
+    expect(
+      inflate.status >= 400 || inflated.length === 0,
+      `a technician edited their reimbursement after it was approved: ${inflate.status} ${inflate.text.slice(0, 200)}`,
+    ).toBe(true);
+
+    const settled = await readExpense(signedIn, mine.id);
+    expect(settled?.status).toBe("approved");
+    expect(settled?.amount_cents, "the refused edit still changed the amount").toBe(1875);
   });
 });
 
