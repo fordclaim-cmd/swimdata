@@ -478,3 +478,26 @@ body:has(.marketing-page) {
     background-image: none !important;
   }
 }
+
+/* Native shell only (html.native is set in main.tsx). A WKWebView gives itself
+   away when a long press on a tab label pops the copy/lookup callout or the
+   tap flashes grey. Chrome elements lose selection and callouts; inputs and
+   content keep them so techs can still copy an address. */
+html.native {
+  -webkit-tap-highlight-color: transparent;
+}
+html.native header,
+html.native nav,
+html.native button,
+html.native [role="tab"],
+html.native [role="menuitem"] {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+html.native input,
+html.native textarea,
+html.native [contenteditable="true"] {
+  -webkit-user-select: text;
+  user-select: text;
+}

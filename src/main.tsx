@@ -65,6 +65,8 @@ async function initNativePlugins() {
   const setKeyboardHeight = syncViewportVariables();
 
   if (Capacitor.isNativePlatform()) {
+    // Lets CSS target the shell without JS re-renders (see index.css `html.native`).
+    document.documentElement.classList.add("native");
     const { StatusBar, Style } = await import("@capacitor/status-bar");
     const { SplashScreen } = await import("@capacitor/splash-screen");
     const { Keyboard } = await import("@capacitor/keyboard");
