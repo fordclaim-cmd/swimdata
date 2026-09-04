@@ -6,6 +6,7 @@ import { Eye, EyeOff, WifiOff } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { Helmet } from "react-helmet-async";
 import { Preferences } from "@capacitor/preferences";
+import { isNative } from "@/lib/native";
 import { DEFAULT_COMPANY_NAME as COMPANY_NAME, DEFAULT_COMPANY_DOMAIN } from "@/lib/company";
 import appIcon from "@/assets/logo-lockup.png"; // trimmed/compressed copy of assets/4-wordmark-lockup.png
 
@@ -159,6 +160,11 @@ export default function Auth() {
   const inputClasses =
     "w-full rounded-lg border border-input bg-background px-4 py-2.5 text-sm text-foreground placeholder:text-muted-foreground shadow-[0_1px_2px_rgba(11,42,66,0.04)] transition-colors focus:outline-none focus:border-ring focus:ring-[3px] focus:ring-ring/25";
 
+  // The iOS build is login-only: no in-app account creation (App Store
+  // 5.1.1(v) / 3.1.1) and no Google button (Google blocks OAuth inside
+  // embedded web views, and App Store 4.8 would then require Sign in with Apple).
+  const loginOnly = isNative();
+
   return (
     <div className="relative flex min-h-screen flex-col overflow-y-auto bg-background px-4 pb-[max(1.5rem,env(keyboard-inset-height))]">
       <Helmet>
@@ -183,12 +189,14 @@ export default function Auth() {
 
       <main className="flex w-full flex-1 flex-col items-center">
         <h1 className="mt-6 text-3xl font-bold tracking-tight text-foreground font-display">Sign in</h1>
-        <p className="mt-2 text-sm text-muted-foreground">
-          or{" "}
-          <Link to="/signup" className="font-semibold text-primary hover:underline">
-            create an account
-          </Link>
-        </p>
+        {!loginOnly && (
+          <p className="mt-2 text-sm text-muted-foreground">
+            or{" "}
+            <Link to="/signup" className="font-semibold text-primary hover:underline">
+              create an account
+            </Link>
+          </p>
+        )}
 
         {!isOnline && (
           <div className="mt-6 flex w-full max-w-sm items-center gap-2 rounded-lg border border-warning/30 bg-warning-surface px-3 py-2 text-xs font-semibold text-warning-on-surface">
@@ -290,45 +298,51 @@ export default function Auth() {
           </button>
         </form>
 
-        {/* Google sign-in (desktop web only — native app uses magic-link flow) */}
-        <div className="w-full max-w-sm">
-          <div className="relative my-6 hidden md:block">
-            <div className="absolute inset-0 flex items-center">
-              <span className="w-full border-t border-border" />
+        {/* Google sign-in (desktop web only — hidden on native: Google blocks
+            OAuth inside embedded web views, and App Store 4.8 would then
+            require Sign in with Apple) */}
+        {!loginOnly && (
+          <div className="w-full max-w-sm">
+            <div className="relative my-6 hidden md:block">
+              <div className="absolute inset-0 flex items-center">
+                <span className="w-full border-t border-border" />
+              </div>
+              <div className="relative flex justify-center text-xs uppercase">
+                <span className="bg-background px-2 text-muted-foreground">Or</span>
+              </div>
             </div>
-            <div className="relative flex justify-center text-xs uppercase">
-              <span className="bg-background px-2 text-muted-foreground">Or</span>
-            </div>
-          </div>
 
-          <button
-            type="button"
-            onClick={handleGoogleSignIn}
-            disabled={googleLoading || !isOnline}
-            className="hidden md:flex w-full items-center justify-center gap-2 rounded-lg border border-input bg-background px-4 py-2.5 text-sm font-medium text-foreground transition-colors hover:bg-muted/40 disabled:opacity-50"
-          >
-            <svg className="h-4 w-4" viewBox="0 0 24 24">
-              <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92a5.06 5.06 0 0 1-2.2 3.32v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.1z" fill="#4285F4"/>
-              <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84c3.99 3.45 9.53 2.84 12.38-1.55z" fill="#34A853"/>
-              <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/>
-              <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 2.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/>
-            </svg>
-            {googleLoading ? "Signing in..." : "Sign in with Google"}
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={handleGoogleSignIn}
+              disabled={googleLoading || !isOnline}
+              className="hidden md:flex w-full items-center justify-center gap-2 rounded-lg border border-input bg-background px-4 py-2.5 text-sm font-medium text-foreground transition-colors hover:bg-muted/40 disabled:opacity-50"
+            >
+              <svg className="h-4 w-4" viewBox="0 0 24 24">
+                <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92a5.06 5.06 0 0 1-2.2 3.32v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.1z" fill="#4285F4"/>
+                <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84c3.99 3.45 9.53 2.84 12.38-1.55z" fill="#34A853"/>
+                <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/>
+                <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 2.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/>
+              </svg>
+              {googleLoading ? "Signing in..." : "Sign in with Google"}
+            </button>
+          </div>
+        )}
 
         {/* Value line + CTA, HubSpot-style */}
-        <div className="mt-14 flex flex-col items-center gap-4 sm:flex-row">
-          <p className="text-center text-base font-bold text-heading sm:text-right">
-            See how {COMPANY_NAME} keeps your pool season-ready.
-          </p>
-          <Link
-            to="/signup"
-            className="shrink-0 rounded-lg border border-primary/50 px-5 py-2 text-sm font-medium text-primary transition-colors hover:bg-aqua-light/50"
-          >
-            Get started
-          </Link>
-        </div>
+        {!loginOnly && (
+          <div className="mt-14 flex flex-col items-center gap-4 sm:flex-row">
+            <p className="text-center text-base font-bold text-heading sm:text-right">
+              See how {COMPANY_NAME} keeps your pool season-ready.
+            </p>
+            <Link
+              to="/signup"
+              className="shrink-0 rounded-lg border border-primary/50 px-5 py-2 text-sm font-medium text-primary transition-colors hover:bg-aqua-light/50"
+            >
+              Get started
+            </Link>
+          </div>
+        )}
       </main>
 
       <footer className="pb-6 pt-10 text-center text-xs text-muted-foreground">
