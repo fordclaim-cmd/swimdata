@@ -25,7 +25,9 @@ export default function OfflineBanner() {
           ? "bg-[hsl(210,80%,45%)] text-white"
           : "bg-[hsl(38,92%,50%)] text-white")
       }
-      style={{ top: "env(safe-area-inset-top, 0px)" }}
+      // Sits over the top of the page header (the original intent), below any
+      // banner that TopBannerSlot publishes as --top-banner-h.
+      style={{ top: "calc(env(safe-area-inset-top, 0px) + var(--top-banner-h, 0px))" }}
     >
       {isOnline ? (
         <>
