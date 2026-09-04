@@ -27,4 +27,15 @@ describe("openExternal", () => {
     expect(open).not.toHaveBeenCalled();
     open.mockRestore();
   });
+
+  it("falls back to window.open when the in-app browser fails on native", async () => {
+    native.on = true;
+    browserOpen.mockRejectedValueOnce(new Error("plugin unavailable"));
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    openExternal("https://example.com/receipt");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(browserOpen).toHaveBeenCalledWith({ url: "https://example.com/receipt" });
+    expect(open).toHaveBeenCalledWith("https://example.com/receipt", "_blank", "noopener,noreferrer");
+    open.mockRestore();
+  });
 });
