@@ -31,6 +31,27 @@ import rule from "../../eslint-rules/no-unchecked-supabase-error.js";
 // RuleTester code is a virtual file and typescript-eslint cannot type a file it
 // cannot place in a project, so every case is given the real fixture path
 // eslint-rules/fixtures/file.ts, whose tsconfig.json includes exactly that path.
+// ── AND WHY IT SETS TSESTREE_SINGLE_RUN ─────────────────────────────────────
+//
+// typescript-eslint decides whether it is doing a one-shot lint or serving an
+// editor, and in one-shot mode it builds the program differently. It INFERS
+// that mode, and one of the things it infers it from is `process.env.CI`. So
+// on GitHub Actions, where CI=true is always set, the RuleTester's virtual
+// file stopped being placed in a program at all: no type service, every
+// type-aware case decided on syntax alone, and the `api`-with-no-`error` case
+// below -- valid precisely BECAUSE its type says it is not a Supabase result
+// -- was reported. The suite was green on every developer machine and red on
+// every push, which is the worst shape a guard can have.
+//
+// TSESTREE_SINGLE_RUN is typescript-eslint's own switch for this. Setting it
+// here rather than in the workflow keeps the requirement with the thing that
+// requires it, so running the file any other way behaves the same.
+//
+// The two halves of the `api` case are already the check on this: if the type
+// service is ever missing again, the valid half fails. Do not "fix" that by
+// deleting the case.
+process.env.TSESTREE_SINGLE_RUN = "false";
+
 const FIXTURE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "eslint-rules", "fixtures");
 const FIXTURE_FILE = path.join(FIXTURE_DIR, "file.ts");
 
