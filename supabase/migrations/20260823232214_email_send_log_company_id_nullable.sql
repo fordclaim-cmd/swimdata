@@ -1,0 +1,17 @@
+-- email_send_log.company_id was NOT NULL DEFAULT auth_company_id().
+--
+-- process-email-queue writes this log as the SERVICE ROLE, where
+-- auth_company_id() is NULL, so every insert violated the NOT NULL constraint.
+-- The dispatcher never checked that insert's error, so email sent successfully
+-- and was NEVER logged -- no delivery history, and the duplicate-send guard
+-- (which looks for an existing status='sent' row) could never match, leaving a
+-- visibility-timeout race able to send the same message twice.
+--
+-- Nullable is also correct on the merits, not just convenient: a signup
+-- confirmation is sent BEFORE the user has a company, so a tenant-less email is
+-- a real and permanent case, not an edge case to design out.
+--
+-- Safe against the tenant fence: the policy is `company_id = auth_company_id()`,
+-- and `NULL = <uuid>` evaluates to NULL rather than true, so platform-level rows
+-- stay invisible to every tenant while the service role can still read them.
+alter table public.email_send_log alter column company_id drop not null;;

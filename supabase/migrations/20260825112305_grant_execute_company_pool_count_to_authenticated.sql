@@ -1,0 +1,11 @@
+-- v_company_usage calls company_pool_count(id). A view does NOT run functions
+-- with the view owner's privileges -- only relation access is delegated to the
+-- owner, function EXECUTE is checked against the caller. So the earlier
+-- REVOKE ALL FROM PUBLIC sweep left every authenticated user getting
+-- 42501 "permission denied for function company_pool_count" on Settings -> Billing,
+-- which rendered plan usage as empty.
+--
+-- Safe to grant: the function carries its own cross-tenant guard, raising
+-- insufficient_privilege when p_company differs from auth_company_id(). The
+-- grant restores the read; the guard keeps it fenced even under direct RPC.
+grant execute on function public.company_pool_count(uuid) to authenticated;;
