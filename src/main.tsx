@@ -71,9 +71,9 @@ async function initNativePlugins() {
     const { SplashScreen } = await import("@capacitor/splash-screen");
     const { Keyboard } = await import("@capacitor/keyboard");
 
-    // White icons on the blue pool-gradient header. Must stay in sync with
-    // the StatusBar block in capacitor.config.ts.
-    StatusBar.setStyle({ style: Style.Light }).catch(() => {});
+    // Style.Dark = light (white) icons for a dark background; the enum is named
+    // after the background. Must stay in sync with capacitor.config.ts.
+    StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
     if (Capacitor.getPlatform() === "android") {
       // setBackgroundColor is a no-op on iOS; calling it there logs warnings.
       StatusBar.setBackgroundColor({ color: "#1a7cc1" }).catch(() => {});

@@ -23,7 +23,10 @@ const config: CapacitorConfig = {
         },
       }),
   ios: {
-    contentInset: "automatic",
+    // "never": the web view runs to the bottom edge and the page pads itself
+    // with env(safe-area-inset-bottom) (tab bar, action bars, FABs already do).
+    // "automatic" left a navy band under the tab bar in the home-indicator zone.
+    contentInset: "never",
     allowsLinkPreview: false,
     scrollEnabled: false,
     // Was #ffffff, which produced a visible WHITE FLASH between the navy
@@ -36,12 +39,14 @@ const config: CapacitorConfig = {
   },
   plugins: {
     Camera: { presentationStyle: "fullScreen" },
-    // Light style = white icons (matches the blue pool-gradient header bg
-    // applied at runtime in src/main.tsx). Keep both in sync.
+    // Capacitor's Style enum is named after the BACKGROUND: "DARK" = light
+    // (white) icons for a dark background, which is what the navy launch bar and
+    // the blue in-app bar need. "LIGHT" gave black icons on navy. Keep in sync
+    // with src/main.tsx.
     // LAUNCH value only: navy, matching the splash and app icon, so the status
     // bar does not sit in a different blue while the splash is up. main.tsx
     // switches it to the in-app header colour once the app has painted.
-    StatusBar: { style: "LIGHT", backgroundColor: "#0B346C", overlaysWebView: false },
+    StatusBar: { style: "DARK", backgroundColor: "#0B346C", overlaysWebView: false },
     SplashScreen: {
       launchShowDuration: 1500,
       launchAutoHide: true,
