@@ -80,21 +80,70 @@ cannot scramble a real crew's schedule.
 Until those accounts exist, `roles.spec.ts` skips with instructions rather than
 failing.
 
+### 2c. The un-onboarded tenant (`money.spec.ts` depends on this)
+
+The three accounts above differ by role and share one tenant. This fourth one
+differs by **tenant**, and it exists to keep one specific assertion alive: that
+a pool company with no Stripe Connect account **cannot charge a homeowner's
+card**.
+
+That assertion is the most important thing this suite checks, and it went
+missing once already. `_shared/stripe-connect.ts` refuses to build a Stripe
+client for a tenant with no connected account, so every charge endpoint answers
+409. On 2026-08-27 somebody completed Connect onboarding for the shared test
+tenant, the gate moved into its third state -- charges enabled, money moves --
+and six tests in `money.spec.ts` skipped themselves rather than open real
+Checkout sessions against a live account. The run stayed green while nothing
+proved the fail-closed path worked. A precondition the suite depends on cannot
+be a checkbox in the Stripe dashboard, so it gets its own company.
+
+Create it in **Supabase -> Authentication -> Users -> Add user**, ticking
+*Auto Confirm User*:
+
+| Account | Email | Tenant | company_role |
+|---|---|---|---|
+| Fail-closed owner | `e2e-noconnect@onepolerapp.com` | its own, never onboarded | `owner` |
+
+Signup gives every new account a brand-new company of its own, which is exactly
+what is wanted here. Then run **`e2e/provision-test-no-connect.sql`**. It adopts
+that company, renames it `E2E No Connect Co` so nobody onboards it by accident
+from the companies list, and seeds the one customer and one open invoice the
+money tests need something to refuse against.
+
+The script **refuses** to run against a tenant that already has a Connect
+account, and never clears `stripe_connect_account_id` on anything -- blanking
+that column would orphan a real Stripe account while the tests pretended it did
+not exist, which is green for the wrong reason.
+
+Owner, not technician: `connect-onboarding` pins `roles:['owner']`, so a lesser
+role would be refused by authorization before it ever reached the Connect gate
+these tests are about.
+
+Until this account exists, `money.spec.ts` **fails** one named test --
+"the suite still has a tenant that cannot charge a card" -- rather than skipping
+quietly. That is deliberate. A skip is how the coverage disappeared the first
+time.
+
 ### 3. Local credentials
 
 ```bash
 cp .env.local.example .env.local
 ```
 
-Fill in all three passwords. `.env.local` is gitignored, no password is ever
+Fill in all four passwords. `.env.local` is gitignored, no password is ever
 logged, and `maskCredential()` scrubs **every** configured password from failure
 messages — a failing test's output is the usual way a password reaches a CI log.
 
 ```
-E2E_EMAIL=e2e@onepolerapp.com                  E2E_PASSWORD=...
-E2E_TECH_EMAIL=e2e-tech@onepolerapp.com        E2E_TECH_PASSWORD=...
-E2E_MANAGER_EMAIL=e2e-manager@onepolerapp.com  E2E_MANAGER_PASSWORD=...
+E2E_EMAIL=e2e@onepolerapp.com                      E2E_PASSWORD=...
+E2E_TECH_EMAIL=e2e-tech@onepolerapp.com            E2E_TECH_PASSWORD=...
+E2E_MANAGER_EMAIL=e2e-manager@onepolerapp.com      E2E_MANAGER_PASSWORD=...
+E2E_NOCONNECT_EMAIL=e2e-noconnect@onepolerapp.com  E2E_NOCONNECT_PASSWORD=...
 ```
+
+`.env.local.example` is itself gitignored (`.gitignore` matches `.env*`), so it
+exists only in the main checkout and not in a `git worktree`. The block above is
+the authoritative list.
 
 ## Layout
 
@@ -108,11 +157,13 @@ E2E_MANAGER_EMAIL=e2e-manager@onepolerapp.com  E2E_MANAGER_PASSWORD=...
 | `workflow.spec.ts` | 6 | work order → quote → job → invoice, and the link each conversion carries |
 | `billing.spec.ts` | 7 | Settings → Billing and Settings → Payments, kept distinct |
 | `roles.spec.ts` | 13 | What owner / manager / technician can each actually reach |
-| `fixtures/auth.ts` | — | `signedIn` fixture and credential masking |
+| `money.spec.ts` | 22 | Who can take a homeowner's card and where it lands: the fail-closed Connect gate, platform billing, webhook signatures, manual refunds |
+| `fixtures/auth.ts` | — | `signedIn` / `signedInWithoutConnect` fixtures and credential masking |
 | `fixtures/network.ts` | — | Request/response assertions, incl. `schemaFailures()` |
 | `fixtures/nav.ts` | — | `openFirstRow()` — opens a list row that has no `<a href>` |
 | `fixtures/api.ts` | — | `invokeFunction()` — calls an edge function with the session |
 | `provision-test-staff.sql` | — | Profiles + roles + route stops for tech and manager |
+| `provision-test-no-connect.sql` | — | The second, never-onboarded tenant the fail-closed money tests run against |
 
 64 tests, run against desktop Chrome and a Pixel 7 profile — 128 total.
 
@@ -158,6 +209,14 @@ fewer than two technicians have stops that day, because the control under test i
 deliberately hidden then. A test that fails for a legitimate data state teaches
 people to ignore red.
 
+**...except where the missing precondition IS the finding.** `money.spec.ts`
+fails, loudly and by name, when no un-onboarded tenant is configured. The rule
+above assumes a skip is visible to somebody. It is not: the Connect gate's
+fail-closed coverage was skipped for days after the test tenant was onboarded,
+and the only thing that reported it was a test written to go red on purpose. If
+a skip would mean "the thing this suite exists to prove is no longer being
+proved", make it a failure and say so in the message.
+
 **Serial, single worker.** These share one real database. Parallel workers would
 have one spec's fixtures collide with another's.
 
@@ -167,3 +226,7 @@ have one spec's fixtures collide with another's.
 `process.env.CI`. To run in GitHub Actions, add `E2E_EMAIL` and `E2E_PASSWORD` as
 repository secrets and `npx playwright install --with-deps chromium` before the
 test step.
+
+Add `E2E_NOCONNECT_EMAIL` / `E2E_NOCONNECT_PASSWORD` too. Without them CI runs
+`money.spec.ts` with its fail-closed half skipped, which is the state this
+whole arrangement exists to make impossible to miss.

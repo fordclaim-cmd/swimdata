@@ -1,3 +1,11 @@
+// Playwright's fixture API takes a callback whose second argument is named
+// `use`, and eslint-plugin-react-hooks matches on the NAME: every fixture in
+// this file is reported as a hook called outside a component. There is no
+// React here at all. The three pre-existing false positives were carried in
+// scripts/lint-baseline.json; adding a fourth fixture would have grown that
+// baseline, which is the one thing the ratchet exists to prevent -- so the
+// rule is switched off for this file instead of the noise being pinned.
+/* eslint-disable react-hooks/rules-of-hooks */
 import { test as base, expect, type Page } from "@playwright/test";
 
 /**
@@ -9,18 +17,33 @@ import { test as base, expect, type Page } from "@playwright/test";
  * because a failing test's output is the most common way a password ends up in
  * a CI log.
  *
- * Three accounts, because role is the thing most worth testing and cannot be
- * faked from the client: the app resolves it server-side from the user_roles
- * view. "An admin can see every technician's route" and "a technician cannot
- * reach billing" are only meaningful when a real session of that role asks.
+ * Three of them differ by ROLE, because role is the thing most worth testing
+ * and cannot be faked from the client: the app resolves it server-side from the
+ * user_roles view. "An admin can see every technician's route" and "a
+ * technician cannot reach billing" are only meaningful when a real session of
+ * that role asks. All three live in the same test tenant.
  *
- * All three are scoped to the test tenant. A suite that creates and deletes
- * work orders should never be pointed at the account a real pool company runs
- * its business from.
+ * The fourth differs by TENANT, not by role. `noConnect` is an owner in a
+ * second company that has never completed Stripe Connect onboarding, and it
+ * exists for exactly one reason: to keep proving that a tenant without a
+ * connected account cannot charge a homeowner's card. The main test tenant
+ * finished onboarding on 2026-08-27, which silently retired the whole
+ * fail-closed half of e2e/money.spec.ts -- six tests skipped themselves and the
+ * single most important money assertion in the suite stopped running. A state
+ * the suite depends on cannot be a state somebody can click away in the Stripe
+ * dashboard, so it gets its own tenant. See e2e/provision-test-no-connect.sql.
+ *
+ * Every one of them is scoped to a test tenant. A suite that creates and
+ * deletes work orders should never be pointed at the account a real pool
+ * company runs its business from.
  */
 
-/** The three seeded roles. See e2e/provision-test-staff.sql. */
-export type TestRole = "owner" | "tech" | "manager";
+/**
+ * The seeded accounts. `owner`/`tech`/`manager` share one tenant and differ by
+ * role (e2e/provision-test-staff.sql); `noConnect` is an owner in a SEPARATE,
+ * never-onboarded tenant (e2e/provision-test-no-connect.sql).
+ */
+export type TestRole = "owner" | "tech" | "manager" | "noConnect";
 
 export interface TestCreds {
   email: string;
@@ -57,6 +80,17 @@ const ACCOUNTS: Record<TestRole, {
     passwordVar: "E2E_MANAGER_PASSWORD",
     companyRole: "dispatcher",
     appRole: "manager",
+  },
+  // Same role as `owner`, deliberately. What differs is the company behind it:
+  // one with stripe_connect_account_id still null. Owner, because connecting a
+  // Stripe account is owner-only (connect-onboarding pins roles:['owner']), so
+  // any lesser role would be refused by authorization before it ever reached
+  // the Connect gate the money tests are about.
+  noConnect: {
+    emailVar: "E2E_NOCONNECT_EMAIL",
+    passwordVar: "E2E_NOCONNECT_PASSWORD",
+    companyRole: "owner",
+    appRole: "admin",
   },
 };
 
@@ -148,6 +182,14 @@ interface RoleFixtures {
   signedInAsTech: Page;
   /** Manager / dispatcher — runs the crew. Skips when not set up. */
   signedInAsManager: Page;
+  /**
+   * Owner of a tenant that has NOT completed Stripe Connect onboarding.
+   *
+   * Every fail-closed money assertion runs here. Skips when not set up — and
+   * e2e/money.spec.ts carries a canary that FAILS in that case, because a
+   * silent skip is exactly how this coverage went missing the first time.
+   */
+  signedInWithoutConnect: Page;
 }
 
 /**
@@ -189,6 +231,23 @@ export const test = base.extend<RoleFixtures>({
     const context = await browser.newContext();
     const page = await context.newPage();
     await loginAs(page, "manager");
+    await use(page);
+    await context.close();
+  },
+
+  // Its own context for the same reason the two above have one: money.spec
+  // pairs this session with the owner's in a single test, and two sessions in
+  // one context means the second login lands on /auth already signed in and
+  // never sees the form.
+  signedInWithoutConnect: async ({ browser }, use, testInfo) => {
+    testInfo.skip(
+      !hasCreds("noConnect"),
+      "No un-onboarded tenant configured — set E2E_NOCONNECT_EMAIL / E2E_NOCONNECT_PASSWORD and run e2e/provision-test-no-connect.sql. " +
+        "Until then nothing proves a tenant without Stripe Connect cannot charge a homeowner.",
+    );
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await loginAs(page, "noConnect");
     await use(page);
     await context.close();
   },
