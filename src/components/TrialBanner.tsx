@@ -1,5 +1,6 @@
+import { useState } from "react";
 import { Link } from "react-router-dom";
-import { Clock, AlertCircle } from "lucide-react";
+import { Clock, AlertCircle, X } from "lucide-react";
 import { useCompany } from "@/hooks/useCompany";
 import { useAuth } from "@/hooks/useAuth";
 import { isNative } from "@/lib/native";
@@ -16,9 +17,26 @@ import { isNative } from "@/lib/native";
  */
 const NAG_WITHIN_DAYS = 7;
 
+/**
+ * The trial nag can be dismissed. It stays hidden until the days-left count
+ * changes, so it returns each day the deadline moves closer. The past-due
+ * strip cannot be dismissed: it is the only signal the owner gets that a
+ * payment failed.
+ */
+const DISMISS_KEY = "onepoler.trial-banner.dismissed";
+
+function readDismissed(): string | null {
+  try { return localStorage.getItem(DISMISS_KEY); } catch { return null; }
+}
+
+function writeDismissed(token: string) {
+  try { localStorage.setItem(DISMISS_KEY, token); } catch { /* storage unavailable: hide for this render only */ }
+}
+
 export default function TrialBanner() {
   const { company, trialDaysLeft, blockedReason } = useCompany();
   const { isAdmin } = useAuth();
+  const [dismissedToken, setDismissedToken] = useState<string | null>(() => readDismissed());
 
   if (!company) return null;
 
@@ -47,6 +65,9 @@ export default function TrialBanner() {
   if (company.status !== "trialing" || trialDaysLeft === null) return null;
   if (trialDaysLeft > NAG_WITHIN_DAYS) return null;
 
+  const dismissToken = `${company.id}:${trialDaysLeft}`;
+  if (dismissedToken === dismissToken) return null;
+
   const urgent = trialDaysLeft <= 2;
   const dayLabel =
     trialDaysLeft === 0 ? "today" : trialDaysLeft === 1 ? "tomorrow" : `in ${trialDaysLeft} days`;
@@ -55,7 +76,7 @@ export default function TrialBanner() {
     <div
       role="status"
       className={
-        "flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-semibold " +
+        "relative flex items-center justify-center gap-2 px-3 py-1.5 pr-9 text-xs font-semibold " +
         (urgent ? "bg-destructive text-destructive-foreground" : "bg-primary text-primary-foreground")
       }
     >
@@ -66,6 +87,14 @@ export default function TrialBanner() {
           Choose a plan
         </Link>
       )}
+      <button
+        type="button"
+        aria-label="Dismiss"
+        onClick={() => { writeDismissed(dismissToken); setDismissedToken(dismissToken); }}
+        className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 hover:bg-white/15 active:bg-white/25"
+      >
+        <X className="h-3.5 w-3.5" />
+      </button>
     </div>
   );
 }
