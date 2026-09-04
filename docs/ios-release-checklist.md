@@ -11,12 +11,16 @@ the plan; these need a human with the Apple account.
       `com.onepolerapp.app`, SKU `onepolerapp-ios`, primary language English (US).
 - [ ] Xcode → App target → Signing & Capabilities → Team = your team,
       Automatically manage signing. Confirm no Push Notifications capability.
-- [ ] Xcode → General → Version `1.0.0`, Build `1`.
+- [ ] Xcode → General → Version is already `1.0.0`, Build `1` (set in the
+      project). Bump Build for every upload.
 
 ## Per submission
 
 - [ ] `npm run verify`, then `npm run ios:build`.
 - [ ] Xcode → Product → Archive → Distribute App → App Store Connect → Upload.
+- [ ] Expect an "ITMS-90078: Missing Push Notification Entitlement" email
+      after upload: the push plugin is compiled in but v1 has no entitlement.
+      Ignore it.
 - [ ] TestFlight: install on a physical iPhone. Check camera, GPS geotag,
       airplane-mode photo capture then reconnect and confirm the queue drains,
       keyboard insets on the visit notes field.
@@ -45,8 +49,9 @@ update prompt works:
 - [ ] Per company, in the app: Settings → App Versions (the `app-versions`
       tab, `src/components/admin/AppVersionManager.tsx`) → add platform `ios`,
       minimum `1.0.0`, latest `1.0.0`, the store URL, enabled.
-- [ ] All companies at once, from the Supabase SQL editor. It runs as the
-      service role with no tenant session, so `company_id` must be supplied
+- [ ] All companies at once, from the Supabase SQL editor. The SQL editor
+      runs as the table owner (`postgres`) with no tenant session; RLS is
+      enabled but not forced on this table, so `company_id` must be supplied
       explicitly or the insert trigger raises:
 
     insert into public.app_versions
@@ -61,3 +66,6 @@ update prompt works:
   Replace `<APPLE_ID>` with the numeric Apple ID shown in App Store Connect.
   Companies created later have no row until one of these steps is repeated
   for them.
+
+Push: `VITE_PUSH_ENABLED` gates registration on both platforms. Set it to
+`"true"` for the Android build too once a sender exists.

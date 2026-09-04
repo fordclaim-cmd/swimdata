@@ -70,6 +70,14 @@ npm run ios:build   # vite build + CAP_ENV=release cap sync ios
 npm run ios:open    # open the Xcode project
 ```
 
+Icon and splash come from `assets/icon.png` (full-bleed, navy `#0B346C`);
+`assets/icon-only.png`, `assets/splash.png` and `assets/splash-dark.png` are
+derived from it. Regenerate the asset catalog with:
+
+```sh
+npx capacitor-assets generate --ios --iconBackgroundColor '#0B346C' --iconBackgroundColorDark '#0B346C' --splashBackgroundColor '#0B346C' --splashBackgroundColorDark '#0B346C'
+```
+
 Native package manager: Swift Package Manager (SPM); CocoaPods is not used and
 not installed.
 
