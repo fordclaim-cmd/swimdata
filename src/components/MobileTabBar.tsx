@@ -12,7 +12,9 @@ const baseTabs = [
   { path: "/my-routes", label: "Route", icon: MapPin },
   { path: "/map", label: "Map", icon: Map },
   { path: "/photos", label: "Photos", icon: Image, managerOnly: true },
-  { path: "/notifications", label: "Alerts", icon: Bell },
+  // Notifications.tsx sends every role except admin and manager to /home, so
+  // offering the tab to a tech was a dead end.
+  { path: "/notifications", label: "Alerts", icon: Bell, managerOnly: true },
 ];
 
 const moreOptions = [
