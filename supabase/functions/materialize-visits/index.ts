@@ -36,6 +36,7 @@ import { createClient } from "npm:@supabase/supabase-js@2.112.4";
 import { corsHeaders } from "npm:@supabase/supabase-js@2.112.4/cors";
 import { isServiceRoleCaller } from "../_shared/service-role.ts";
 import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { publishableKey } from "../_shared/anon-key.ts";
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -94,8 +95,7 @@ Deno.serve(async (req) => {
       throw err;
     }
 
-    const anonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? Deno.env.get("SUPABASE_PUBLISHABLE_KEY");
-    if (!anonKey) throw new Error("SUPABASE_ANON_KEY is not configured");
+    const anonKey = publishableKey();
     const userClient = createClient(Deno.env.get("SUPABASE_URL")!, anonKey, {
       auth: { persistSession: false },
       global: { headers: { Authorization: authHeader ?? "" } },

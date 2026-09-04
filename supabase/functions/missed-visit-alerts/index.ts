@@ -1,5 +1,6 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.112.4'
 import { invokeFunction } from '../_shared/invoke-function.ts'
+import { publishableKey } from "../_shared/anon-key.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -83,7 +84,7 @@ Deno.serve(async (req) => {
     authorized = true
   } else if (authHeader.startsWith('Bearer ')) {
     const jwt = authHeader.slice(7).trim()
-    const anon = createClient(supabaseUrl, Deno.env.get('SUPABASE_ANON_KEY') ?? '')
+    const anon = createClient(supabaseUrl, publishableKey())
     const { data: userData, error: userErr } = await anon.auth.getUser(jwt)
     if (!userErr && userData.user) {
       // This read IS the permission gate. Discarding the error would leave
