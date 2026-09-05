@@ -174,8 +174,10 @@ export default function LeadCreatePanel({ onClose, onCreated, allowTypeSelect = 
     onCreated(data);
   };
 
+  // No background of its own: the side panel it lives in paints the rail
+  // colour edge to edge, and the cards below sit on that.
   return (
-    <div className="bg-background pb-6">
+    <div className="pb-6">
       <div className="px-4 pt-3 md:px-6 md:pt-0">
         <div className="flex items-center justify-between mb-4">
           <div className="min-w-0">

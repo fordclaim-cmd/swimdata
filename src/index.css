@@ -198,9 +198,10 @@ body:has(.marketing-page) {
     --duration-slow: 350ms;
 
     /* Sidebar carries the Jobber taupe canvas on desktop */
-    /* Pastel sunshine (#FFF5C7). The product default; a tenant can override it
-       from Settings -> Company -> Appearance (company_settings.sidebar_color). */
-    --sidebar-background: 50 100% 89%;
+    /* Soft grey (#D7DFE5). The product default for the rail and every side
+       panel; a tenant can override it from Settings -> Company -> Appearance
+       (company_settings.sidebar_color). */
+    --sidebar-background: 206 21% 87%;
     /* The rail's colour as a full colour value. The sidebar and every side
        panel paint with it, so a tenant override (AppSidebar sets it inline on
        :root from company_settings.sidebar_color) lands on all of them at once. */

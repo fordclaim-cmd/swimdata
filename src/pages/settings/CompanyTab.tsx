@@ -443,21 +443,21 @@ function CompanySettingsContent() {
             <div>
               <Label className="text-sm font-medium">Sidebar colour</Label>
               <p className="text-xs text-muted-foreground">
-                Leave blank for the OnePolerApp default, a pastel sunshine (#FFF5C7).
+                Leave blank for the OnePolerApp default, a soft grey (#D7DFE5).
               </p>
             </div>
             <div className="flex items-center gap-2">
               <input
                 type="color"
                 aria-label="Pick a sidebar colour"
-                value={/^#[0-9a-f]{6}$/i.test(sidebarColor) ? sidebarColor : "#FFF5C7"}
+                value={/^#[0-9a-f]{6}$/i.test(sidebarColor) ? sidebarColor : "#D7DFE5"}
                 onChange={(e) => setSidebarColor(e.target.value.toUpperCase())}
                 className="h-9 w-12 cursor-pointer rounded-md border border-input bg-card p-1"
               />
               <Input
                 value={sidebarColor}
                 onChange={(e) => setSidebarColor(e.target.value.trim())}
-                placeholder="#FFF5C7"
+                placeholder="#D7DFE5"
                 maxLength={7}
                 className="w-28 font-mono uppercase"
                 aria-label="Sidebar colour hex"
@@ -470,7 +470,7 @@ function CompanySettingsContent() {
             </div>
           </div>
           {sidebarColor && !/^#[0-9a-f]{6}$/i.test(sidebarColor) && (
-            <p className="text-xs text-destructive">Use a six-digit hex colour like #FFF5C7. Anything else is ignored on save.</p>
+            <p className="text-xs text-destructive">Use a six-digit hex colour like #D7DFE5. Anything else is ignored on save.</p>
           )}
         </CardContent>
       </Card>
