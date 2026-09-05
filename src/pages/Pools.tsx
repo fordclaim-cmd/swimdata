@@ -33,6 +33,7 @@ import {
   DialogFooter,
   DialogDescription,
 } from "@/components/ui/dialog";
+import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import {
   Table,
   TableBody,
@@ -1072,13 +1073,13 @@ export default function Pools() {
         </DialogContent>
       </Dialog>
 
-      {/* Edit Dialog */}
-      <Dialog open={!!editLoc} onOpenChange={() => setEditLoc(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Edit Location</DialogTitle>
-            <DialogDescription>Update pool location details</DialogDescription>
-          </DialogHeader>
+      {/* Edit: a side panel, like the create panels on Leads and Clients */}
+      <Sheet open={!!editLoc} onOpenChange={() => setEditLoc(null)}>
+        <SheetContent className="w-full sm:max-w-lg">
+          <SheetHeader>
+            <SheetTitle>Edit Location</SheetTitle>
+            <SheetDescription>Update pool location details</SheetDescription>
+          </SheetHeader>
           <div className="space-y-3 py-2">
             <div>
               <Label>Address *</Label>
@@ -1102,12 +1103,12 @@ export default function Pools() {
             <div><Label>Gate Code</Label><Input value={editForm.gate_code} onChange={(e) => setEditForm(f => ({ ...f, gate_code: e.target.value }))} placeholder="e.g. #1234" /></div>
             <div><Label>Pet Info</Label><Input value={editForm.pet_info} onChange={(e) => setEditForm(f => ({ ...f, pet_info: e.target.value }))} placeholder="e.g. Friendly dog named Max" /></div>
           </div>
-          <DialogFooter>
+          <SheetFooter>
             <Button variant="outline" onClick={() => setEditLoc(null)}>Cancel</Button>
             <Button onClick={saveEdit}>Save</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+          </SheetFooter>
+        </SheetContent>
+      </Sheet>
 
       {/* Delete Dialog */}
       <Dialog open={!!deleteLoc} onOpenChange={(open) => { if (!open) { setDeleteLoc(null); setSingleDeleteText(""); } }}>
