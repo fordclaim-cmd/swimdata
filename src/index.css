@@ -201,6 +201,10 @@ body:has(.marketing-page) {
     /* Pastel sunshine (#FFF5C7). The product default; a tenant can override it
        from Settings -> Company -> Appearance (company_settings.sidebar_color). */
     --sidebar-background: 50 100% 89%;
+    /* The rail's colour as a full colour value. The sidebar and every side
+       panel paint with it, so a tenant override (AppSidebar sets it inline on
+       :root from company_settings.sidebar_color) lands on all of them at once. */
+    --rail-bg: hsl(var(--sidebar-background));
     --sidebar-foreground: 198 35% 21%;
     --sidebar-primary: 207 60% 34%;
     --sidebar-primary-foreground: 0 0% 100%;
@@ -258,6 +262,7 @@ body:has(.marketing-page) {
     --aqua-light: 190 75% 17%;
 
     --sidebar-background: 30 4% 11%;
+    --rail-bg: hsl(var(--sidebar-background));
     --sidebar-foreground: 195 12% 94%;
     --sidebar-primary: 207 40% 55%;
     --sidebar-primary-foreground: 197 90% 12%;

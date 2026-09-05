@@ -8,7 +8,7 @@ import {
   WalletCards, User as UserIcon, GraduationCap, Phone,
   Gauge,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks/useAuth";
 import { Separator } from "@/components/ui/separator";
@@ -111,6 +111,16 @@ export default function AppSidebar() {
     staleTime: 5 * 60 * 1000,
   });
   const brandLogoUrl = useSignedUrl(brand?.logo_path ?? null);
+  // The rail's colour is one CSS variable shared with every side panel, so a
+  // tenant's override from Settings > Appearance lands on all of them at once.
+  useEffect(() => {
+    const root = document.documentElement;
+    if (brand?.sidebar_color) root.style.setProperty("--rail-bg", brand.sidebar_color);
+    else root.style.removeProperty("--rail-bg");
+    return () => {
+      root.style.removeProperty("--rail-bg");
+    };
+  }, [brand?.sidebar_color]);
   // The name in the sidebar is the TENANT's, resolved settings -> companies.
   // The query above is left to fetch `logo_path`; its `company_name` is not
   // used for the label because it is unscoped (`.limit(1)`) and returns
@@ -278,13 +288,9 @@ export default function AppSidebar() {
   return (
     <>
       {/* Desktop Sidebar only — mobile uses MobileTabBar */}
-      {/* The rail's colour is the tenant's when it has chosen one, else the
-          product default from --sidebar-background. Inline so the override
-          needs no stylesheet. */}
-      <aside
-        className="hidden md:flex w-56 flex-col bg-sidebar shrink-0 h-screen sticky top-0 relative"
-        style={brand?.sidebar_color ? { backgroundColor: brand.sidebar_color } : undefined}
-      >
+      {/* Painted with --rail-bg: the product default, or the tenant's colour
+          once the effect above has set it. */}
+      <aside className="hidden md:flex w-56 flex-col bg-[var(--rail-bg)] shrink-0 h-screen sticky top-0 relative">
         {sidebarContent}
       </aside>
     </>
