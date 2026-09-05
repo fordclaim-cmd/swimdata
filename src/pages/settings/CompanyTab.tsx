@@ -194,6 +194,9 @@ function CompanySettingsContent() {
     } else {
       queryClient.invalidateQueries({ queryKey: ["company-settings"] });
       queryClient.invalidateQueries({ queryKey: ["company", companyId] });
+      // The rail reads its colour through its own query; without this it kept
+      // the old colour for up to five minutes after Save.
+      queryClient.invalidateQueries({ queryKey: ["sidebar-brand"] });
       toast({ title: "Settings updated" });
     }
   };
