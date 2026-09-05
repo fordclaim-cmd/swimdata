@@ -307,7 +307,7 @@ export default function DesktopTopBar() {
               type="button"
               aria-label="Create"
               title="Create"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-input bg-card text-foreground transition-[background-color,transform] duration-150 hover:bg-muted active:scale-95 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30 data-[state=open]:bg-muted"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-[var(--card-shadow)] transition-[background-color,transform] duration-150 hover:bg-sofi-blue-hover active:scale-95 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30 data-[state=open]:bg-sofi-blue-hover"
             >
               <Plus className="h-4 w-4" strokeWidth={2.5} />
             </button>
