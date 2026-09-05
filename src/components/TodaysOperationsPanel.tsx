@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
-import { format } from "date-fns";
-import { CheckCircle2, ChevronRight, ChevronDown } from "lucide-react";
+import { format, isToday as isTodayFn } from "date-fns";
+import { CheckCircle2, ChevronRight, ChevronDown, RotateCcw } from "lucide-react";
 import { useTechNames } from "@/hooks/useTechNames";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -72,13 +72,19 @@ function minutesToClock(mins: number): string {
 interface TodaysOperationsPanelProps {
   /** Day to show. Defaults to today. */
   date?: Date;
+  /**
+   * Offered when the panel is showing some other day, so the reader can snap
+   * back without hunting for today's column on the board above.
+   */
+  onBackToToday?: () => void;
 }
 
-export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelProps = {}) {
+export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOperationsPanelProps = {}) {
   const navigate = useNavigate();
   const techNames = useTechNames();
   const today = date ?? new Date();
   const dateStr = format(today, "yyyy-MM-dd");
+  const showingToday = isTodayFn(today);
 
   const [techs, setTechs] = useState<Tech[]>([]);
   const [visits, setVisits] = useState<Stop[]>([]);
@@ -273,40 +279,73 @@ export default function TodaysOperationsPanel({ date }: TodaysOperationsPanelPro
     <div className="rounded-2xl glass-panel overflow-hidden">
       <div className="px-4 pt-4 pb-3">
         <div className="flex items-start justify-between gap-3">
-          <h3 className="text-base font-bold text-foreground">Today's operations</h3>
-          <button
-            type="button"
-            onClick={() => navigate("/schedule")}
-            className="text-xs font-semibold text-primary hover:underline shrink-0 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-          >
-            Manage today's schedule
-          </button>
+          <div className="min-w-0">
+            {/* The title names the day, not "today", once the board above has
+                picked something else -- otherwise a Tuesday panel headed
+                "Today's operations" reads as a bug. */}
+            <h3 className="text-base font-bold text-foreground">
+              {showingToday ? "Today's operations" : `${format(today, "EEEE")}'s operations`}
+            </h3>
+            <p className="text-xs text-muted-foreground mt-0.5">{format(today, "EEEE, MMMM d, yyyy")}</p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {!showingToday && onBackToToday && (
+              <button
+                type="button"
+                onClick={onBackToToday}
+                className="inline-flex items-center gap-1 rounded-full border border-[hsl(var(--aqua)/0.35)] bg-[hsl(var(--aqua)/0.10)] px-2.5 py-1 text-[11px] font-semibold text-[hsl(var(--aqua))] transition-colors hover:bg-[hsl(var(--aqua)/0.18)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+              >
+                <RotateCcw className="h-3 w-3" /> Today
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => navigate("/schedule")}
+              className="text-xs font-semibold text-primary hover:underline rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+            >
+              {showingToday ? "Manage today's schedule" : "Manage schedule"}
+            </button>
+          </div>
         </div>
-        {/* Full width, so the date never wraps beside the link on a phone. */}
-        <p className="text-xs text-muted-foreground mt-0.5">{format(today, "EEEE, MMMM d, yyyy")}</p>
       </div>
 
       {/* Summary strip. While the day is still loading these show a placeholder,
           not "0/0": a zero that means "nothing yet" is indistinguishable from a
           zero that means "nobody has a stop today". */}
-      <div className="mx-4 mb-3 rounded-xl bg-muted/50 border border-border px-4 py-3 grid grid-cols-2 sm:grid-cols-4 gap-3">
+      <div className="mx-4 mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
         {[
           { label: "Total stops", done: completedTotal, total: totalStops },
           { label: "Route stops", done: completedRoute, total: totalRoute },
           { label: "Work orders", done: completedWork, total: totalWork },
           { label: "Jobs", done: completedJobs, total: totalJobs },
-        ].map((s) => (
-          <div key={s.label}>
-            <p className="text-[11px] text-muted-foreground">{s.label}</p>
-            {loading ? (
-              <Skeleton className="mt-1 h-6 w-14" />
-            ) : (
-              <p className="text-xl font-extrabold text-foreground tabular-nums">
-                {s.done}/{s.total}
-              </p>
-            )}
-          </div>
-        ))}
+        ].map((s) => {
+          const pct = s.total > 0 ? Math.round((s.done / s.total) * 100) : 0;
+          return (
+            <div
+              key={s.label}
+              className="rounded-xl border border-border/70 bg-gradient-to-br from-[hsl(var(--aqua)/0.06)] to-transparent px-3.5 py-3 transition-colors"
+            >
+              <p className="text-[11px] text-muted-foreground">{s.label}</p>
+              {loading ? (
+                <Skeleton className="mt-1 h-6 w-14" />
+              ) : (
+                <>
+                  <p className="text-xl font-extrabold text-foreground tabular-nums">
+                    {s.done}
+                    <span className="text-sm font-semibold text-muted-foreground">/{s.total}</span>
+                  </p>
+                  {/* Water-level bar: how far through the day this bucket is. */}
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-muted" aria-hidden="true">
+                    <div
+                      className="h-full rounded-full bg-[hsl(var(--aqua))] transition-[width] duration-500 ease-out"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </>
+              )}
+            </div>
+          );
+        })}
       </div>
 
       {/* Tech list */}
