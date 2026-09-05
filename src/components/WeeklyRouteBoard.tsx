@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   format, startOfWeek, endOfWeek, addWeeks, subWeeks, addDays, isSameDay, isToday,
 } from "date-fns";
-import { ChevronLeft, ChevronRight, RotateCcw, Loader2, Waves } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronRight, RotateCcw, Loader2, Waves } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { Button } from "@/components/ui/button";
@@ -57,6 +57,9 @@ export default function WeeklyRouteBoard({ selectedDate, onSelectDay }: WeeklyRo
   // The anchor follows the selected day, so picking a day and then paging weeks
   // never leaves the highlight on a column that is no longer on screen.
   const [anchor, setAnchor] = useState(() => selectedDate ?? new Date());
+  // Closed by default: the day headers carry the tally, and that is what the
+  // office wants at a glance. The per-tech rows open on demand.
+  const [showTechs, setShowTechs] = useState(false);
 
   const weekStart = useMemo(() => startOfWeek(anchor, { weekStartsOn: 0 }), [anchor]);
   const weekEnd = useMemo(() => endOfWeek(anchor, { weekStartsOn: 0 }), [anchor]);
@@ -176,6 +179,18 @@ export default function WeeklyRouteBoard({ selectedDate, onSelectDay }: WeeklyRo
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          {activeTechs.length > 0 && (
+            <Button
+              variant="ghost" size="sm"
+              className="h-8 gap-1 px-2 text-xs text-muted-foreground"
+              onClick={() => setShowTechs((o) => !o)}
+              aria-expanded={showTechs}
+              aria-controls="route-board-techs"
+            >
+              {activeTechs.length} {activeTechs.length === 1 ? "tech" : "techs"}
+              <ChevronDown className={`h-3.5 w-3.5 transition-transform duration-200 ${showTechs ? "rotate-180" : ""}`} />
+            </Button>
+          )}
           {!isThisWeek && (
             <Button
               variant="ghost" size="sm"
@@ -280,7 +295,9 @@ export default function WeeklyRouteBoard({ selectedDate, onSelectDay }: WeeklyRo
                   })}
                 </tr>
               </thead>
-              <tbody>
+              {/* Tech rows: hidden until asked for. The day headers above stay
+                  clickable either way, so collapsing costs nothing. */}
+              <tbody id="route-board-techs" hidden={!showTechs}>
                 {activeTechs.map((t) => (
                   <tr key={t.id}>
                     <td className="sticky left-0 z-10 max-w-[7.5rem] truncate bg-card py-1.5 pr-2 font-medium text-foreground">

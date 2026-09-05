@@ -943,6 +943,7 @@ export type Database = {
           email_footer_text: string | null
           email_header_text: string | null
           first_day: string | null
+          flag_missing_photos: boolean
           from_name: string | null
           google_ads_webhook_url: string | null
           id: string | null
@@ -958,6 +959,7 @@ export type Database = {
           services_text: string | null
           show_business_hours: boolean | null
           show_costs: boolean | null
+          sidebar_color: string | null
           social_angi: string | null
           social_facebook: string | null
           social_google: string | null
@@ -1001,6 +1003,7 @@ export type Database = {
           email_footer_text?: string | null
           email_header_text?: string | null
           first_day?: string | null
+          flag_missing_photos?: boolean
           from_name?: string | null
           google_ads_webhook_url?: string | null
           id?: string | null
@@ -1016,6 +1019,7 @@ export type Database = {
           services_text?: string | null
           show_business_hours?: boolean | null
           show_costs?: boolean | null
+          sidebar_color?: string | null
           social_angi?: string | null
           social_facebook?: string | null
           social_google?: string | null
@@ -1059,6 +1063,7 @@ export type Database = {
           email_footer_text?: string | null
           email_header_text?: string | null
           first_day?: string | null
+          flag_missing_photos?: boolean
           from_name?: string | null
           google_ads_webhook_url?: string | null
           id?: string | null
@@ -1074,6 +1079,7 @@ export type Database = {
           services_text?: string | null
           show_business_hours?: boolean | null
           show_costs?: boolean | null
+          sidebar_color?: string | null
           social_angi?: string | null
           social_facebook?: string | null
           social_google?: string | null

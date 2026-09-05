@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
-import { Search, Users, Waves, X, User as UserIcon, LogOut, Bell } from "lucide-react";
+import { Search, Users, Waves, X, User as UserIcon, LogOut, Bell, Plus } from "lucide-react";
+import { visibleCreateActions, type CreateRole } from "@/lib/create-actions";
 import { supabase } from "@/integrations/supabase/client";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/useAuth";
@@ -50,7 +51,8 @@ type QuickSearch = { results: QuickResult[]; total: number };
 
 export default function DesktopTopBar() {
   const navigate = useNavigate();
-  const { user, signOut } = useAuth();
+  const { user, signOut, role } = useAuth();
+  const createActions = visibleCreateActions((role || "agent") as CreateRole);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [feedOpen, setFeedOpen] = useState(false);
@@ -203,41 +205,47 @@ export default function DesktopTopBar() {
     .toUpperCase();
 
   return (
-    <div className="hidden md:flex items-center justify-between gap-3 h-12 px-6 bg-card border-b border-border sticky top-0 z-30">
-      {/* Left: signed-in user name (Jobber pattern) */}
-      <div className="text-sm text-muted-foreground truncate">
-        {profile?.full_name || ""}
-      </div>
-      <div className="flex items-center gap-3">
-      <div ref={containerRef} className="relative w-[320px]">
+    <div className="hidden md:flex items-center justify-between gap-4 h-12 px-6 bg-card border-b border-border sticky top-0 z-30">
+      {/* Left: the search pill with the "+" beside it. Finding a record and
+          making one are the two things the office does all day, so they sit
+          together at the front of the bar rather than at opposite ends. */}
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+      <div ref={containerRef} className="relative w-full max-w-[560px]">
         <form onSubmit={handleSubmit}>
-          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground pointer-events-none" />
           <input
             ref={inputRef}
             type="text"
             aria-label="Search clients and locations"
-            placeholder="Search clients, locations..."
+            placeholder="Find a client or pool…"
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
               setOpen(true);
             }}
             onFocus={() => setOpen(true)}
-            className="w-full rounded-lg border border-input bg-card py-1.5 pl-9 pr-8 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:border-primary focus-visible:ring-[3px] focus-visible:ring-ring/20 transition-[border-color,box-shadow] duration-150"
+            className="h-9 w-full rounded-full border border-input bg-card pl-4 pr-16 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:border-primary focus-visible:ring-[3px] focus-visible:ring-ring/20 transition-[border-color,box-shadow] duration-150"
           />
           {query && (
             <button
               type="button"
+              aria-label="Clear search"
               onClick={() => { setQuery(""); setOpen(false); inputRef.current?.focus(); }}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              className="absolute right-10 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
             >
               <X className="h-3.5 w-3.5" />
             </button>
           )}
+          <button
+            type="submit"
+            aria-label="Search"
+            className="absolute right-1.5 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          >
+            <Search className="h-4 w-4" strokeWidth={2.5} />
+          </button>
         </form>
 
         {showDropdown && (
-          <div className="absolute top-full right-0 mt-1 w-[380px] rounded-lg border border-border bg-popover shadow-high overflow-hidden z-50 animate-in fade-in-0 zoom-in-95 duration-150 ease-out">
+          <div className="absolute top-full left-0 mt-2 w-[440px] rounded-xl border border-border bg-popover shadow-high overflow-hidden z-50 animate-in fade-in-0 zoom-in-95 duration-150 ease-out">
             {results.length > 0 ? (
               <div className="max-h-[400px] overflow-y-auto py-1 px-1">
                 {results.map((r) => (
@@ -290,6 +298,37 @@ export default function DesktopTopBar() {
         )}
       </div>
 
+      {/* Create: a round "+" that opens DOWN into the list of things you can
+          make. Role-filtered by the same list the rest of the app uses. */}
+      {createActions.length > 0 && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label="Create"
+              title="Create"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-input bg-card text-foreground transition-[background-color,transform] duration-150 hover:bg-muted active:scale-95 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30 data-[state=open]:bg-muted"
+            >
+              <Plus className="h-4 w-4" strokeWidth={2.5} />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" sideOffset={8} className="w-48 rounded-xl p-1.5">
+            {createActions.map((action) => (
+              <DropdownMenuItem
+                key={action.path}
+                onClick={() => navigate(action.path)}
+                className="cursor-pointer gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium"
+              >
+                <action.icon className={`h-4 w-4 ${action.color}`} strokeWidth={2} />
+                {action.label}
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2">
       {/* Notifications */}
       <button
         onClick={() => setFeedOpen(true)}
