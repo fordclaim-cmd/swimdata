@@ -127,16 +127,26 @@ function forecastEnd(args: {
   return { label: `est ${minutesToClock(endMin)}`, tone: "est" };
 }
 
-/** Count of not-deleted photos on each of these stops, keyed by stop id. */
+/**
+ * Count of not-deleted photos on each of these stops, keyed by stop id.
+ *
+ * Three literal queries rather than one parameterised on the column name:
+ * the schema audit (scripts/schema-audit) validates every select and filter
+ * column against the live schema, and it can only do that when the column is
+ * a string literal at the call site. A `.select(column)` would be skipped as
+ * unchecked, which is the one way a renamed column could reach production
+ * unnoticed.
+ */
 async function countPhotos(column: "visit_id" | "job_id" | "request_id", ids: string[]): Promise<Map<string, number>> {
   const counts = new Map<string, number>();
   for (let i = 0; i < ids.length; i += PHOTO_ID_CHUNK) {
     const chunk = ids.slice(i, i + PHOTO_ID_CHUNK);
-    const { data, error } = await supabase
-      .from("location_photos")
-      .select(column)
-      .in(column, chunk)
-      .is("deleted_at", null);
+    const { data, error } =
+      column === "visit_id"
+        ? await supabase.from("location_photos").select("visit_id").in("visit_id", chunk).is("deleted_at", null)
+        : column === "job_id"
+        ? await supabase.from("location_photos").select("job_id").in("job_id", chunk).is("deleted_at", null)
+        : await supabase.from("location_photos").select("request_id").in("request_id", chunk).is("deleted_at", null);
     if (error) throw error;
     for (const row of (data ?? []) as Array<Record<string, string | null>>) {
       const id = row[column];

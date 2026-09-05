@@ -5,8 +5,8 @@ import {
   AlertTriangle, Loader2, RefreshCw, ArrowLeftRight, Trash2, CheckCircle2,
 } from "lucide-react";
 import {
-  Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription,
-} from "@/components/ui/dialog";
+  Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription,
+} from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { supabase } from "@/integrations/supabase/client";
@@ -144,18 +144,18 @@ export default function RouteSyncIssuesPanel({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-3xl max-h-[85vh] overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent className="w-full sm:max-w-3xl overflow-y-auto">
+        <SheetHeader>
+          <SheetTitle className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4" strokeWidth={2.5} /> Route sync issues
-          </DialogTitle>
-          <DialogDescription>
+          </SheetTitle>
+          <SheetDescription>
             Pools whose upcoming stops disagree with the master route — these show on the Routes
             Dashboard but are missing (or listed under a different tech) in Route Builder and Route
             Assignments. One-off cover days this week are ignored.
-          </DialogDescription>
-        </DialogHeader>
+          </SheetDescription>
+        </SheetHeader>
 
         <div className="flex items-center justify-between gap-2">
           <p className="text-sm text-muted-foreground">
@@ -252,8 +252,8 @@ export default function RouteSyncIssuesPanel({
             </div>
           ))}
         </div>
-      </DialogContent>
-    </Dialog>
+      </SheetContent>
+    </Sheet>
   );
 }
 
