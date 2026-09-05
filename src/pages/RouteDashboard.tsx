@@ -1840,30 +1840,32 @@ export default function RouteDashboard() {
       {/* ─── DESKTOP LAYOUT ───────────────────────────────────── */}
       <div className="hidden md:block">
       <div className="w-full px-4 pb-20 pt-4">
-        {/* Page title */}
-        <div className="flex items-start justify-between flex-wrap gap-2 mb-3">
-          <div>
-            <h1 className="text-2xl font-extrabold text-foreground tracking-tight">Route Dashboard</h1>
-            <p className="text-sm text-muted-foreground mt-0.5">Live view of every technician's day</p>
+        {/* Page title: same card as Schedule and the Lead Pipeline */}
+        <div className="rounded-2xl glass-panel overflow-hidden mb-4">
+          <div className="bg-card px-4 py-5 flex items-center justify-between gap-3 flex-wrap">
+            <div className="min-w-0">
+              <h1 className="font-display text-2xl font-bold text-heading tracking-normal truncate">Route Dashboard</h1>
+              <p className="text-sm text-muted-foreground mt-0.5">Live view of every technician's day</p>
+            </div>
+            {canEditRoute && (
+              <Button onClick={() => navigate("/routes/assignments")} title="Manage route assignments" className="gap-2 shrink-0 font-semibold">
+                <Settings2 className="h-4 w-4" /> Manage assignments
+              </Button>
+            )}
           </div>
-          {canEditRoute && (
-            <Button size="sm" variant="outline" onClick={() => navigate("/routes/assignments")} title="Manage route assignments">
-              <Settings2 className="mr-1 h-3.5 w-3.5" /> Manage
-            </Button>
-          )}
         </div>
 
         {/* Gradient banner card: day nav + calendar */}
-        <div className="pool-gradient rounded-2xl shadow-[0_10px_30px_-10px_hsl(211_60%_20%/0.35)] px-4 py-3">
+        <div className="glass-panel rounded-2xl px-4 py-3">
           {/* Single row: selected date · week nav · actions */}
           <div className="flex items-center gap-3">
-            <span className="text-sm font-semibold text-primary-foreground whitespace-nowrap">
+            <span className="text-sm font-semibold text-foreground whitespace-nowrap">
               {format(selectedDate, "EEE, MMM do, yyyy")}
             </span>
             <div className="flex items-center gap-1.5 mx-auto">
             <button
               onClick={() => setSelectedDate((d) => addDays(d, -7))}
-              className="p-2 rounded-xl bg-primary-foreground/10 border border-primary-foreground/20 text-primary-foreground hover:bg-primary-foreground/15 transition-colors shrink-0"
+              className="p-2 rounded-xl bg-muted border border-border text-foreground hover:bg-accent transition-colors shrink-0"
               title="Previous week"
               aria-label="Previous week"
             >
@@ -1878,8 +1880,8 @@ export default function RouteDashboard() {
                     onClick={() => setSelectedDate(d)}
                     className={`flex flex-col items-center px-3 py-1 rounded-xl text-xs font-semibold transition-all min-w-[48px] border ${
                       active
-                        ? "bg-primary-foreground text-primary border-primary-foreground shadow-md"
-                        : "bg-primary-foreground/10 text-primary-foreground/85 border-primary-foreground/15 hover:bg-primary-foreground/15"
+                        ? "bg-primary text-primary-foreground border-primary shadow-sm"
+                        : "bg-muted text-muted-foreground border-border hover:bg-accent hover:text-foreground"
                     }`}
                   >
                     <span className="opacity-90">{format(d, "EEE")}</span>
@@ -1890,7 +1892,7 @@ export default function RouteDashboard() {
             </div>
             <button
               onClick={() => setSelectedDate((d) => addDays(d, 7))}
-              className="p-2 rounded-xl bg-primary-foreground/10 border border-primary-foreground/20 text-primary-foreground hover:bg-primary-foreground/15 transition-colors shrink-0"
+              className="p-2 rounded-xl bg-muted border border-border text-foreground hover:bg-accent transition-colors shrink-0"
               title="Next week"
               aria-label="Next week"
             >
@@ -1902,7 +1904,7 @@ export default function RouteDashboard() {
             <div className="flex items-center gap-2 shrink-0">
               <button
                 onClick={() => setSelectedDate(new Date())}
-                className="h-8 px-3 rounded-lg text-xs font-semibold bg-primary-foreground text-primary hover:bg-primary-foreground/90 transition-colors"
+                className="h-8 px-3 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-sofi-blue-hover transition-colors"
               >
                 Today
               </button>
@@ -1911,7 +1913,7 @@ export default function RouteDashboard() {
                   <button
                     title="Pick a date"
                     aria-label="Pick a date"
-                    className="h-8 w-9 inline-flex items-center justify-center rounded-lg bg-primary-foreground text-primary hover:bg-primary-foreground/90 transition-colors"
+                    className="h-8 w-9 inline-flex items-center justify-center rounded-lg bg-primary text-primary-foreground hover:bg-sofi-blue-hover transition-colors"
                   >
                     <CalendarIcon className="h-4 w-4" />
                   </button>
@@ -1928,7 +1930,7 @@ export default function RouteDashboard() {
               </Popover>
               <button
                 onClick={() => loadVisits()}
-                className="h-8 px-3 inline-flex items-center gap-1.5 rounded-lg text-xs font-semibold bg-primary-foreground text-primary hover:bg-primary-foreground/90 transition-colors"
+                className="h-8 px-3 inline-flex items-center gap-1.5 rounded-lg text-xs font-semibold bg-primary text-primary-foreground hover:bg-sofi-blue-hover transition-colors"
               >
                 <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} /> Refresh
               </button>
@@ -1938,9 +1940,9 @@ export default function RouteDashboard() {
 
         <div className="mt-4 grid grid-cols-1 lg:grid-cols-[280px_minmax(340px,1fr)_minmax(0,1.6fr)] gap-4 items-start">
           <div className="rounded-2xl glass-panel overflow-hidden">
-            <div className="pool-gradient px-4 py-3 space-y-2">
+            <div className="bg-card border-b border-border px-4 py-3 space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="text-sm font-bold text-primary-foreground flex items-center gap-1.5 tracking-tight">
+                <h2 className="text-sm font-bold text-foreground flex items-center gap-1.5 tracking-tight">
                   <Users className="h-4 w-4" strokeWidth={2.5} /> {canViewAllRoutes ? "Technicians" : "My Route"}
                 </h2>
                 {canViewAllRoutes && (
@@ -1953,14 +1955,14 @@ export default function RouteDashboard() {
                           : new Set(activeTechs.map((t) => t.user_id))
                       )
                     }
-                    className="text-[11px] font-semibold text-primary-foreground/85 bg-primary-foreground/10 border border-primary-foreground/20 rounded-full px-2 py-0.5 hover:bg-primary-foreground/20 transition-colors whitespace-nowrap"
+                    className="text-[11px] font-semibold text-primary bg-sofi-tile border border-transparent rounded-full px-2 py-0.5 hover:bg-accent transition-colors whitespace-nowrap"
                   >
                     {expandedTechIds.size >= activeTechs.length && activeTechs.length > 0 ? "Collapse all" : "Expand all"}
                   </button>
                 )}
               </div>
               {canViewAllRoutes && (
-                <span className="text-[11px] font-semibold text-primary-foreground/85 bg-primary-foreground/10 border border-primary-foreground/20 rounded-full px-2 py-0.5 inline-block">
+                <span className="text-[11px] font-semibold text-muted-foreground bg-muted border border-border rounded-full px-2 py-0.5 inline-block">
                   {activeTechs.length} techs - {allDayVisits.length} stops
                 </span>
               )}
@@ -2242,22 +2244,22 @@ export default function RouteDashboard() {
 
           {/* Middle: Selected Tech Route stops */}
           <div className="rounded-2xl glass-panel overflow-hidden">
-            <div className="pool-gradient px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+            <div className="bg-card border-b border-border px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
               <div className="min-w-0">
-                <h2 className="text-sm font-bold text-primary-foreground truncate tracking-tight">
+                <h2 className="text-sm font-bold text-foreground truncate tracking-tight">
                   {selectedTech ? `${selectedTech.full_name}'s Route` : "Route Stops"}
                 </h2>
                 {selectedTech && (
                   <div className="flex items-center gap-2 mt-1">
-                    <span className="text-[11px] font-medium text-primary-foreground/85">{total} stops</span>
+                    <span className="text-[11px] font-medium text-muted-foreground">{total} stops</span>
                     <div className="flex items-center gap-1.5">
-                      <div className="h-1.5 w-20 rounded-full bg-primary-foreground/15 overflow-hidden">
-                        <div className="h-full rounded-full bg-gold transition-all" style={{ width: `${progressPct}%` }} />
+                      <div className="h-1.5 w-20 rounded-full bg-muted overflow-hidden">
+                        <div className="h-full rounded-full bg-[hsl(var(--aqua))] transition-all" style={{ width: `${progressPct}%` }} />
                       </div>
-                      <span className="text-[11px] font-semibold text-primary-foreground">{progressPct}%</span>
+                      <span className="text-[11px] font-semibold text-foreground">{progressPct}%</span>
                     </div>
                     {inProgress > 0 && (
-                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-primary-foreground/10 border border-primary-foreground/20 text-primary-foreground">
+                      <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-muted border border-border text-foreground">
                         {inProgress} in progress
                       </span>
                     )}
@@ -2268,11 +2270,11 @@ export default function RouteDashboard() {
                 <div className="flex items-center gap-2">
                   {selectMode && (
                     <>
-                      <span className="text-[11px] font-semibold text-primary-foreground/85">{selectedStopIds.size} selected</span>
+                      <span className="text-[11px] font-semibold text-muted-foreground">{selectedStopIds.size} selected</span>
                       <button
                         onClick={() => setBulkMoveOpen(true)}
                         disabled={selectedStopIds.size === 0}
-                        className="h-8 inline-flex items-center gap-1 px-3 rounded-full text-xs font-semibold bg-gold text-primary hover:opacity-90 disabled:opacity-50 transition-opacity"
+                        className="h-8 inline-flex items-center gap-1 px-3 rounded-full text-xs font-semibold bg-primary text-primary-foreground hover:bg-sofi-blue-hover disabled:opacity-50 transition-opacity"
                       >
                         <ArrowRight className="h-3.5 w-3.5" strokeWidth={2.5} /> Move
                       </button>
@@ -2280,7 +2282,7 @@ export default function RouteDashboard() {
                   )}
                   <button
                     onClick={toggleSelectMode}
-                    className="h-8 inline-flex items-center gap-1 px-3 rounded-full text-xs font-semibold bg-primary-foreground/15 border border-primary-foreground/25 text-primary-foreground hover:bg-primary-foreground/25 transition-colors"
+                    className="h-8 inline-flex items-center gap-1 px-3 rounded-full text-xs font-semibold bg-muted border border-border text-foreground hover:bg-accent transition-colors"
                   >
                     {selectMode ? "Cancel" : "Select"}
                   </button>
@@ -2290,7 +2292,7 @@ export default function RouteDashboard() {
                 <button
                   onClick={optimizeRoute}
                   disabled={optimizing || visits.length < 2}
-                  className="h-8 inline-flex items-center gap-1 px-3 rounded-full text-xs font-semibold bg-primary-foreground text-primary hover:bg-primary-foreground/90 disabled:opacity-50 transition-colors"
+                  className="h-8 inline-flex items-center gap-1 px-3 rounded-full text-xs font-semibold bg-primary text-primary-foreground hover:bg-sofi-blue-hover disabled:opacity-50 transition-colors"
                 >
                   <Zap className="h-3.5 w-3.5" strokeWidth={2.5} /> {optimizing ? "Optimizing..." : "Optimize"}
                 </button>

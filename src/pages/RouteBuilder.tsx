@@ -1330,13 +1330,14 @@ export default function RouteBuilder() {
 
   return (
     <div className="p-4 w-full md:h-[calc(100vh-1rem)] md:flex md:flex-col md:overflow-hidden">
-      {/* Header */}
-      <div className="flex items-center justify-between mb-4 shrink-0">
-        <div>
-          <h1 className="text-2xl font-extrabold text-foreground tracking-tight">Route Builder</h1>
+      {/* Header: same card as Schedule and the Lead Pipeline */}
+      <div className="rounded-2xl glass-panel overflow-hidden mb-4 shrink-0">
+      <div className="bg-card px-4 py-5 flex items-center justify-between gap-3 flex-wrap">
+        <div className="min-w-0">
+          <h1 className="font-display text-2xl font-bold text-heading tracking-normal truncate">Route Builder</h1>
           <p className="text-sm text-muted-foreground mt-0.5">Manage technician route assignments</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           {canEditRoute && (
             <SyncIssuesButton onClick={() => setSyncOpen(true)} />
           )}
@@ -1361,7 +1362,7 @@ export default function RouteBuilder() {
           {displayStops.length > 1 && canEditRoute && (
             <Button
               size="sm"
-              className="pool-gradient text-primary-foreground gap-1.5 shadow-md"
+              className="gap-1.5 font-semibold"
               disabled={optimizing}
               onClick={handleOptimizeRoute}
             >
@@ -1370,6 +1371,7 @@ export default function RouteBuilder() {
             </Button>
           )}
         </div>
+      </div>
       </div>
 
       {canEditRoute && (
@@ -1415,10 +1417,10 @@ export default function RouteBuilder() {
         {/* Left Panel: Route List — on mobile, show below assignment form */}
         <div className="rounded-xl border border-border bg-card overflow-hidden shadow-sm order-2 md:order-1 md:h-full md:flex md:flex-col md:min-h-0">
           {/* Tech + Day selectors with dark blue header */}
-          <div className="pool-gradient px-4 py-4 space-y-3">
+          <div className="bg-card border-b border-border px-4 py-4 space-y-3">
             <div className="flex items-center gap-3">
               <Select value={selectedTechId} onValueChange={setSelectedTechId}>
-                <SelectTrigger className="flex-1 h-10 bg-primary-foreground/10 border-primary-foreground/20 text-primary-foreground placeholder:text-primary-foreground/60">
+                <SelectTrigger className="flex-1 h-10">
                   <SelectValue placeholder="Choose Tech" />
                 </SelectTrigger>
                 <SelectContent>
@@ -1429,7 +1431,7 @@ export default function RouteBuilder() {
                 </SelectContent>
               </Select>
               <Select value={selectedDay} onValueChange={setSelectedDay}>
-                <SelectTrigger className="flex-1 h-10 bg-primary-foreground/10 border-primary-foreground/20 text-primary-foreground placeholder:text-primary-foreground/60">
+                <SelectTrigger className="flex-1 h-10">
                   <SelectValue placeholder="Choose Day" />
                 </SelectTrigger>
                 <SelectContent>
@@ -1444,14 +1446,14 @@ export default function RouteBuilder() {
               <button
                 type="button"
                 onClick={() => setWeekView("this")}
-                className={`flex-1 text-xs font-semibold px-2.5 py-1.5 rounded-md border transition-colors ${weekView === "this" ? "bg-primary-foreground text-primary border-primary-foreground" : "bg-primary-foreground/10 text-primary-foreground border-primary-foreground/20 hover:bg-primary-foreground/20"}`}
+                className={`flex-1 text-xs font-semibold px-2.5 py-1.5 rounded-md border transition-colors ${weekView === "this" ? "bg-primary text-primary-foreground border-primary" : "bg-muted text-foreground border-border hover:bg-accent"}`}
               >
                 This week
               </button>
               <button
                 type="button"
                 onClick={() => setWeekView("next")}
-                className={`flex-1 text-xs font-semibold px-2.5 py-1.5 rounded-md border transition-colors ${weekView === "next" ? "bg-primary-foreground text-primary border-primary-foreground" : "bg-primary-foreground/10 text-primary-foreground border-primary-foreground/20 hover:bg-primary-foreground/20"}`}
+                className={`flex-1 text-xs font-semibold px-2.5 py-1.5 rounded-md border transition-colors ${weekView === "next" ? "bg-primary text-primary-foreground border-primary" : "bg-muted text-foreground border-border hover:bg-accent"}`}
               >
                 Next week
               </button>
@@ -1520,7 +1522,7 @@ export default function RouteBuilder() {
                   </SelectContent>
                 </Select>
                 {!showAssignAllConfirm ? (
-                  <Button size="sm" className="h-8 text-xs pool-gradient text-primary-foreground" disabled={!assignAllTechId} onClick={() => setShowAssignAllConfirm(true)}>
+                  <Button size="sm" className="h-8 text-xs" disabled={!assignAllTechId} onClick={() => setShowAssignAllConfirm(true)}>
                     <UserCheck className="mr-1 h-3 w-3" /> Assign All
                   </Button>
                 ) : (
