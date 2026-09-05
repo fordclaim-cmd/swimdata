@@ -16,7 +16,6 @@ import {
 import { Button } from "@/components/ui/button";
 import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { Badge } from "@/components/ui/badge";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
@@ -937,25 +936,24 @@ export default function Schedule() {
     ════════════════════════════════════════════════════════ */}
     <div className="hidden md:flex md:flex-col p-4 w-full h-full">
       {/* Header Banner */}
+      {/* Same shape as the Lead Pipeline header: white card, ink title and a
+          muted subtitle on the left, the one primary action on the right, and
+          the controls in a second row underneath. */}
       <div className="rounded-2xl glass-panel overflow-hidden mb-4">
-        <div className="pool-gradient px-4 py-5 flex items-center justify-between gap-3">
+        <div className="bg-card border-b border-border px-4 py-5 flex items-center justify-between gap-3">
           <div className="min-w-0">
-            <h1 className="text-2xl font-extrabold text-white tracking-tight truncate">Schedule</h1>
-            <p className="text-sm text-white/80 mt-0.5">
+            <h1 className="font-display text-2xl font-bold text-heading tracking-normal truncate">Schedule</h1>
+            <p className="text-sm text-muted-foreground mt-0.5">
               {`Week of ${format(weekDays[0], "MMM d, yyyy")}`}
             </p>
           </div>
-          <Button
-            size="sm"
-            onClick={openAdd}
-            className="gap-2 shrink-0 bg-white/10 text-white border border-white/20 hover:bg-white/20 font-bold shadow-sm transition-colors"
-          >
-            <Plus className="h-4 w-4" /> Add
+          <Button onClick={openAdd} className="gap-2 shrink-0 font-semibold">
+            <Plus className="h-4 w-4" /> Add visit
           </Button>
         </div>
 
         {/* Controls */}
-        <div className="px-4 py-3 flex items-center justify-between flex-wrap gap-3 border-t border-border">
+        <div className="px-4 py-3 flex items-center justify-between flex-wrap gap-3 bg-card">
           <div className="flex items-center gap-3 flex-wrap">
             <div className="flex items-center gap-1">
               <button title="Previous" onClick={goPrev} className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground">
@@ -989,19 +987,27 @@ export default function Schedule() {
             </Select>
           </div>
 
-          <div className="flex items-center gap-4">
-            <label className="flex items-center gap-2 text-sm">
-              <Checkbox checked={showScheduled} onCheckedChange={(c) => setShowScheduled(!!c)} />
-              <span className="text-foreground font-medium">Scheduled</span>
-            </label>
-            <label className="flex items-center gap-2 text-sm">
-              <Checkbox checked={showUnscheduled} onCheckedChange={(c) => setShowUnscheduled(!!c)} />
-              <span className="text-foreground font-medium">Unscheduled</span>
-            </label>
-            <label className="flex items-center gap-2 text-sm">
-              <Checkbox checked={showMap} onCheckedChange={(c) => setShowMap(!!c)} />
-              <span className="text-foreground font-medium">Map</span>
-            </label>
+          {/* The three layers as a segmented control, the way the pipeline
+              page toggles Pipeline / List. Each is independent: any mix of
+              the three can be on. */}
+          <div className="flex items-center gap-1 rounded-lg bg-muted p-1 shrink-0">
+            {[
+              { label: "Scheduled", on: showScheduled, set: setShowScheduled },
+              { label: "Unscheduled", on: showUnscheduled, set: setShowUnscheduled },
+              { label: "Map", on: showMap, set: setShowMap },
+            ].map((layer) => (
+              <button
+                key={layer.label}
+                type="button"
+                aria-pressed={layer.on}
+                onClick={() => layer.set(!layer.on)}
+                className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  layer.on ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {layer.label}
+              </button>
+            ))}
           </div>
         </div>
       </div>

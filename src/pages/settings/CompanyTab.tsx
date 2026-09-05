@@ -55,6 +55,9 @@ function CompanySettingsContent() {
   const [zip, setZip] = useState("");
   const [country, setCountry] = useState("United States");
   const [showBusinessHours, setShowBusinessHours] = useState(true);
+  const [flagMissingPhotos, setFlagMissingPhotos] = useState(false);
+  /** Hex, or "" for the product default. */
+  const [sidebarColor, setSidebarColor] = useState("");
   const [taxName, setTaxName] = useState("Sales Tax");
   const [taxId, setTaxId] = useState("");
   const [taxIdSecondary, setTaxIdSecondary] = useState("");
@@ -125,6 +128,8 @@ function CompanySettingsContent() {
         setTimeFormat(data.time_format || "12h");
         setFirstDay(data.first_day || "sunday");
         setShowBusinessHours(data.show_business_hours ?? true);
+        setFlagMissingPhotos(data.flag_missing_photos ?? false);
+        setSidebarColor(data.sidebar_color ?? "");
         if (data.business_hours) setBusinessHours(data.business_hours as any);
       }
       setLoaded(true);
@@ -173,6 +178,10 @@ function CompanySettingsContent() {
       cc_surcharge_pct: parseFloat(ccSurchargePct) || 0,
       date_format: dateFormat, time_format: timeFormat, first_day: firstDay,
       show_business_hours: showBusinessHours,
+      flag_missing_photos: flagMissingPhotos,
+      // "" means "use the product default"; the column's check only allows a
+      // six-digit hex or null, so blank must become null rather than "".
+      sidebar_color: /^#[0-9a-f]{6}$/i.test(sidebarColor) ? sidebarColor : null,
       business_hours: businessHours,
       updated_at: new Date().toISOString(),
     }, { onConflict: "company_id" });
@@ -397,6 +406,69 @@ function CompanySettingsContent() {
               </SelectContent>
             </Select>
           </div>
+        </CardContent>
+      </Card>
+
+      {/* Operations */}
+      <Card className="border-border">
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base">Operations</CardTitle>
+          <CardDescription>How the office sees the day on the Home screen.</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <Label className="text-sm font-medium">Flag stops with no photos</Label>
+              <p className="text-xs text-muted-foreground">
+                Count finished stops that have no photo attached, and mark them on each tech's day.
+                Off by default; turn it on if a photo at every stop is your policy.
+              </p>
+            </div>
+            <Switch checked={flagMissingPhotos} onCheckedChange={setFlagMissingPhotos} />
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Appearance */}
+      <Card className="border-border">
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base">Appearance</CardTitle>
+          <CardDescription>The colour of the left-hand rail your team sees on every screen.</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <Label className="text-sm font-medium">Sidebar colour</Label>
+              <p className="text-xs text-muted-foreground">
+                Leave blank for the OnePolerApp default, a pastel sunshine (#FFF5C7).
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="color"
+                aria-label="Pick a sidebar colour"
+                value={/^#[0-9a-f]{6}$/i.test(sidebarColor) ? sidebarColor : "#FFF5C7"}
+                onChange={(e) => setSidebarColor(e.target.value.toUpperCase())}
+                className="h-9 w-12 cursor-pointer rounded-md border border-input bg-card p-1"
+              />
+              <Input
+                value={sidebarColor}
+                onChange={(e) => setSidebarColor(e.target.value.trim())}
+                placeholder="#FFF5C7"
+                maxLength={7}
+                className="w-28 font-mono uppercase"
+                aria-label="Sidebar colour hex"
+              />
+              {sidebarColor && (
+                <Button type="button" variant="ghost" size="sm" onClick={() => setSidebarColor("")}>
+                  Reset
+                </Button>
+              )}
+            </div>
+          </div>
+          {sidebarColor && !/^#[0-9a-f]{6}$/i.test(sidebarColor) && (
+            <p className="text-xs text-destructive">Use a six-digit hex colour like #FFF5C7. Anything else is ignored on save.</p>
+          )}
         </CardContent>
       </Card>
 

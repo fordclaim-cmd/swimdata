@@ -198,7 +198,9 @@ body:has(.marketing-page) {
     --duration-slow: 350ms;
 
     /* Sidebar carries the Jobber taupe canvas on desktop */
-    --sidebar-background: 43 18% 92%;
+    /* Pastel sunshine (#FFF5C7). The product default; a tenant can override it
+       from Settings -> Company -> Appearance (company_settings.sidebar_color). */
+    --sidebar-background: 50 100% 89%;
     --sidebar-foreground: 198 35% 21%;
     --sidebar-primary: 207 60% 34%;
     --sidebar-primary-foreground: 0 0% 100%;

@@ -4,22 +4,20 @@ import {
   Home, MapPin, Wrench, Map, Users, Calendar, Settings, Briefcase,
   Hammer, ClipboardList, LayoutDashboard, ChevronRight, FileText,
   BarChart3, ListTodo, Camera, Waves, Inbox,
-  PlusCircle, CreditCard, CircleDollarSign, UserPlus, MessageSquarePlus, Mail,
-  FilePlus2, ReceiptText, WalletCards, User as UserIcon, GraduationCap, Phone,
+  CreditCard, CircleDollarSign, UserPlus, Mail,
+  WalletCards, User as UserIcon, GraduationCap, Phone,
   Gauge,
 } from "lucide-react";
 import { useState } from "react";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks/useAuth";
 import { Separator } from "@/components/ui/separator";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useUnreadLeads } from "@/hooks/useUnreadLeads";
 import { usePlatformAdmin } from "@/hooks/usePlatformAdmin";
 import { prefetchRoute } from "@/lib/route-prefetch";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useSignedUrl } from "@/hooks/useSignedUrl";
-import { CREATE_ACTION_COLORS } from "@/lib/create-action-colors";
 import { useCompanyIdentity, PRODUCT_NAME } from "@/lib/company";
 
 type SidebarRole = "admin" | "manager" | "agent";
@@ -35,17 +33,9 @@ interface NavItem {
   children?: { path: string; label: string; icon: React.ElementType; roles?: SidebarRole[] }[];
 }
 
-const createActions = [
-  { label: "Client", icon: UserPlus, color: CREATE_ACTION_COLORS.customer, path: "/add", roles: undefined as SidebarRole[] | undefined },
-  { label: "Work Order", icon: MessageSquarePlus, color: CREATE_ACTION_COLORS.work_order, path: "/requests/new", roles: undefined as SidebarRole[] | undefined },
-  { label: "Quote", icon: FilePlus2, color: CREATE_ACTION_COLORS.quote, path: "/quotes/new", roles: ["admin", "manager"] as SidebarRole[] },
-  { label: "Job", icon: Wrench, color: CREATE_ACTION_COLORS.job, path: "/jobs/new", roles: ["admin", "manager"] as SidebarRole[] },
-  { label: "Invoice", icon: ReceiptText, color: CREATE_ACTION_COLORS.invoice, path: "/invoices/new", roles: ["admin", "manager"] as SidebarRole[] },
-];
-
+// "Create" moved out of the rail and into the top bar's "+" (see
+// DesktopTopBar and lib/create-actions.ts), next to the search it belongs with.
 const navItems: NavItem[] = [
-  { path: "/create", label: "Create", icon: PlusCircle, isCreate: true, roles: ["admin", "manager"] },
-
   { path: "/home", label: "Home", icon: Home },
   { path: "/schedule", label: "Schedule", icon: Calendar, separator: true },
   {
@@ -106,14 +96,13 @@ export default function AppSidebar() {
     new Set(navItems.filter((n) => n.children && (location.pathname.startsWith(n.path) || n.children.some((c) => location.pathname.startsWith(c.path)))).map((n) => n.path))
   );
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [createOpen, setCreateOpen] = useState(false);
 
   const { data: brand } = useQuery({
     queryKey: ["sidebar-brand"],
     queryFn: async () => {
       const { data, error: companySettingsError } = await supabase
         .from("company_settings")
-        .select("company_name, logo_path")
+        .select("company_name, logo_path, sidebar_color")
         .limit(1)
         .maybeSingle();
       if (companySettingsError) throw companySettingsError;
@@ -167,37 +156,6 @@ export default function AppSidebar() {
         <span className="font-display text-[15px] font-bold text-heading tracking-normal truncate">
           {tenantName || PRODUCT_NAME}
         </span>
-      </div>
-
-      {/* Create — plain nav row with plus-square icon (Jobber pattern) */}
-      <div className="px-2 pb-1">
-        <Popover open={createOpen} onOpenChange={setCreateOpen}>
-          <PopoverTrigger asChild>
-            <button
-              className="w-full flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-foreground transition-colors duration-150 hover:bg-muted focus:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30"
-            >
-              <PlusCircle className="h-4 w-4 shrink-0" strokeWidth={2} />
-              <span>Create</span>
-            </button>
-          </PopoverTrigger>
-          <PopoverContent side="right" align="start" className="w-auto p-1.5" sideOffset={8}>
-            <div className="flex gap-1">
-              {createActions.filter((a) => !a.roles || a.roles.includes(userRole)).map((action) => (
-                <button
-                  key={action.path}
-                  onClick={() => {
-                    setCreateOpen(false);
-                    navigate(action.path);
-                  }}
-                  className="flex flex-col items-center gap-1.5 rounded-lg px-3 py-2.5 hover:bg-muted transition-colors duration-150 active:scale-95 min-w-[56px]"
-                >
-                  <action.icon className={cn("h-5 w-5", action.color)} strokeWidth={2} />
-                  <span className="text-[11px] font-semibold text-foreground">{action.label}</span>
-                </button>
-              ))}
-            </div>
-          </PopoverContent>
-        </Popover>
       </div>
 
       <nav className="flex-1 overflow-y-auto px-2 pb-3 space-y-0.5">
@@ -320,7 +278,13 @@ export default function AppSidebar() {
   return (
     <>
       {/* Desktop Sidebar only — mobile uses MobileTabBar */}
-      <aside className="hidden md:flex w-56 flex-col bg-sidebar shrink-0 h-screen sticky top-0 relative">
+      {/* The rail's colour is the tenant's when it has chosen one, else the
+          product default from --sidebar-background. Inline so the override
+          needs no stylesheet. */}
+      <aside
+        className="hidden md:flex w-56 flex-col bg-sidebar shrink-0 h-screen sticky top-0 relative"
+        style={brand?.sidebar_color ? { backgroundColor: brand.sidebar_color } : undefined}
+      >
         {sidebarContent}
       </aside>
     </>

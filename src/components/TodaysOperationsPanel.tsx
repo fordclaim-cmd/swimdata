@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { format, isToday as isTodayFn } from "date-fns";
-import { CheckCircle2, ChevronRight, ChevronDown, RotateCcw } from "lucide-react";
+import { CheckCircle2, ChevronRight, ChevronDown, RotateCcw, ImageOff } from "lucide-react";
 import { useTechNames } from "@/hooks/useTechNames";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -32,6 +33,19 @@ type Stop = {
 const JOB_ORDER_FALLBACK = 9999;
 const REQUEST_ORDER_FALLBACK = 9998;
 
+/**
+ * Minutes a stop is assumed to take until the tech's own pace says otherwise.
+ * Used for the very first estimate of the day and for the per-stop "est" times
+ * before anyone has checked in.
+ */
+const DEFAULT_STOP_MINUTES = 25;
+/** A measured pace outside this band is a data problem, not a fast tech. */
+const MIN_STOP_MINUTES = 6;
+const MAX_STOP_MINUTES = 90;
+
+/** PostgREST puts the id list in the URL; keep each `in()` comfortably short. */
+const PHOTO_ID_CHUNK = 150;
+
 type Tech = { user_id: string; full_name: string };
 
 const ROUTE_TYPES = new Set([
@@ -50,7 +64,6 @@ function fmtTime(t: string | null): string {
   return `${h}:${mm} ${ampm}`;
 }
 
-
 function fmtStamp(iso: string | null): string {
   if (!iso) return "Not started";
   return new Date(iso).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }).toLowerCase();
@@ -67,6 +80,70 @@ function minutesToClock(mins: number): string {
   const ampm = h24 >= 12 ? "pm" : "am";
   const h = h24 % 12 || 12;
   return `${h}:${m} ${ampm}`;
+}
+
+/**
+ * Where the day should end, from what has actually happened so far.
+ *
+ * The old estimate was `start + total × 25 min`, fixed at the moment the tech
+ * checked in for the first time. On a 501-stop seeded day that came out as
+ * "est 4:05 am", and on a real day it never moved: a tech running an hour
+ * behind at noon still showed the 8 am forecast. This one re-reads the day
+ * each render.
+ *
+ *   nothing started      no estimate
+ *   everything done      the last stamp, labelled done
+ *   two or more done     the tech's own pace over the remaining stops,
+ *                        counted from now or the last stamp, whichever is later
+ *   one done             the default pace over the remaining stops, from now
+ *
+ * A forecast that falls past midnight says so instead of wrapping to a
+ * plausible-looking morning hour.
+ */
+function forecastEnd(args: {
+  startedAt: string | null;
+  lastStampAt: string | null;
+  completed: number;
+  total: number;
+  now: Date;
+}): { label: string; tone: "done" | "est" | "none" } {
+  const { startedAt, lastStampAt, completed, total, now } = args;
+  if (!startedAt) return { label: "No estimate", tone: "none" };
+  const remaining = total - completed;
+  if (remaining <= 0) {
+    return { label: `done ${fmtStamp(lastStampAt ?? startedAt)}`, tone: "done" };
+  }
+  const startMin = stampToMinutes(startedAt);
+  const lastMin = lastStampAt ? stampToMinutes(lastStampAt) : startMin;
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+
+  let perStop = DEFAULT_STOP_MINUTES;
+  if (completed >= 2 && lastMin > startMin) {
+    perStop = Math.min(MAX_STOP_MINUTES, Math.max(MIN_STOP_MINUTES, (lastMin - startMin) / completed));
+  }
+  const from = Math.max(nowMin, lastMin);
+  const endMin = from + remaining * perStop;
+  if (endMin >= 24 * 60) return { label: "est after midnight", tone: "est" };
+  return { label: `est ${minutesToClock(endMin)}`, tone: "est" };
+}
+
+/** Count of not-deleted photos on each of these stops, keyed by stop id. */
+async function countPhotos(column: "visit_id" | "job_id" | "request_id", ids: string[]): Promise<Map<string, number>> {
+  const counts = new Map<string, number>();
+  for (let i = 0; i < ids.length; i += PHOTO_ID_CHUNK) {
+    const chunk = ids.slice(i, i + PHOTO_ID_CHUNK);
+    const { data, error } = await supabase
+      .from("location_photos")
+      .select(column)
+      .in(column, chunk)
+      .is("deleted_at", null);
+    if (error) throw error;
+    for (const row of (data ?? []) as Array<Record<string, string | null>>) {
+      const id = row[column];
+      if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+  }
+  return counts;
 }
 
 interface TodaysOperationsPanelProps {
@@ -90,6 +167,23 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
   const [visits, setVisits] = useState<Stop[]>([]);
   const [loading, setLoading] = useState(true);
   const [expanded, setExpanded] = useState<string | null>(null);
+  /** `${kind}:${id}` → photos on that stop. Only populated when the flag is on. */
+  const [photoCounts, setPhotoCounts] = useState<Map<string, number> | null>(null);
+
+  // The company's call, off by default. The settings tab invalidates
+  // ["company-settings"] on save, which this key sits under.
+  const { data: flagMissingPhotos = false } = useQuery({
+    queryKey: ["company-settings", "flag_missing_photos"],
+    staleTime: 5 * 60 * 1000,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("company_settings")
+        .select("flag_missing_photos")
+        .maybeSingle();
+      if (error) throw error;
+      return data?.flag_missing_photos === true;
+    },
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -152,13 +246,13 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
         kind: "job",
         agent_id: j.assigned_agent_id,
         // NORMALISE INTO THE PANEL'S OWN VOCABULARY. Every counter below tests
-        // for "completed", which is what visits and work orders (line 167)
-        // already speak. Jobs speak the job_status enum -- `complete` and
-        // `invoiced`, never `completed`, and `unscheduled`, never `pending` --
-        // and this mapper passed them through untouched, so a finished job was
-        // never counted done: the Jobs tile read 0/1, the tech row 0/1, no
-        // green check on the stop, and activity_at stayed null so the
-        // day-start estimate ignored the completion stamp.
+        // for "completed", which is what visits and work orders already speak.
+        // Jobs speak the job_status enum -- `complete` and `invoiced`, never
+        // `completed`, and `unscheduled`, never `pending` -- and this mapper
+        // once passed them through untouched, so a finished job was never
+        // counted done: the Jobs tile read 0/1, the tech row 0/1, no green
+        // check on the stop, and activity_at stayed null so the day-start
+        // estimate ignored the completion stamp.
         status:
           j.status === "complete" || j.status === "invoiced"
             ? "completed"
@@ -213,7 +307,57 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
     };
   }, [dateStr]);
 
+  // Photo tallies, only when the company asked for them. A separate effect so
+  // flipping the setting never refetches the day, and a day change never waits
+  // on the photo count.
+  useEffect(() => {
+    if (!flagMissingPhotos) {
+      setPhotoCounts(null);
+      return;
+    }
+    if (visits.length === 0) {
+      setPhotoCounts(new Map());
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const [byVisit, byJob, byRequest] = await Promise.all([
+          countPhotos("visit_id", visits.filter((v) => v.kind === "visit").map((v) => v.id)),
+          countPhotos("job_id", visits.filter((v) => v.kind === "job").map((v) => v.id)),
+          countPhotos("request_id", visits.filter((v) => v.kind === "request").map((v) => v.id)),
+        ]);
+        if (cancelled) return;
+        const merged = new Map<string, number>();
+        byVisit.forEach((n, id) => merged.set(`visit:${id}`, n));
+        byJob.forEach((n, id) => merged.set(`job:${id}`, n));
+        byRequest.forEach((n, id) => merged.set(`request:${id}`, n));
+        setPhotoCounts(merged);
+      } catch (err) {
+        // A failed count must not become "every stop is missing a photo".
+        console.error("Couldn't count stop photos", err);
+        if (!cancelled) setPhotoCounts(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [flagMissingPhotos, visits]);
+
+  /** True only when the flag is on, the count is known, and the stop is finished with none. */
+  const isMissingPhotos = (v: Stop): boolean =>
+    !!photoCounts && v.status === "completed" && (photoCounts.get(`${v.kind}:${v.id}`) ?? 0) === 0;
+
+  /** The stamp that proves the tech was there, or null until they were. */
+  const checkedInAt = (v: Stop): string | null => {
+    for (const s of [v.started_at, v.navigated_at, v.activity_at]) {
+      if (s && format(new Date(s), "yyyy-MM-dd") === dateStr) return s;
+    }
+    return null;
+  };
+
   const byTech = useMemo(() => {
+    const now = new Date();
     const groups = new Map<string, Stop[]>();
     for (const v of visits) {
       if (!v.agent_id) continue;
@@ -239,16 +383,16 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
         // Day start = the first real signal from the tech: a navigation tap or
         // check-in on a route visit, or work/job activity (started or completed).
         // Scheduled times never set the start time.
-        const startStamps = vs
+        const stamps = vs
           .flatMap((v) => [v.navigated_at, v.started_at, v.activity_at])
           .filter((s): s is string => !!s)
           // Ignore stamps that fall outside the day being shown.
           .filter((s) => format(new Date(s), "yyyy-MM-dd") === dateStr)
           .sort();
-        const startedAt = startStamps[0] ?? null;
-        const estEnd = startedAt
-          ? minutesToClock(stampToMinutes(startedAt) + total * 25)
-          : null;
+        const startedAt = stamps[0] ?? null;
+        const lastStampAt = stamps[stamps.length - 1] ?? null;
+        const forecast = forecastEnd({ startedAt, lastStampAt, completed, total, now });
+        const missingPhotos = photoCounts ? vs.filter(isMissingPhotos).length : 0;
         return {
           user_id: id,
           name: techName.get(id) || "Unnamed",
@@ -258,12 +402,15 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
           completed,
           total,
           startedAt,
-          estEnd,
+          forecast,
+          missingPhotos,
         };
       })
       .filter((t) => t.total > 0)
       .sort((a, b) => a.name.localeCompare(b.name));
-  }, [visits, techs, dateStr]);
+    // isMissingPhotos closes over photoCounts, which is in the list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visits, techs, dateStr, photoCounts]);
 
   const totalStops = visits.length;
   const isRouteStop = (v: Stop) => v.kind === "visit" && ROUTE_TYPES.has(v.visit_type || "");
@@ -274,6 +421,15 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
   const completedRoute = visits.filter((v) => v.status === "completed" && isRouteStop(v)).length;
   const completedJobs = visits.filter((v) => v.kind === "job" && v.status === "completed").length;
   const completedWork = completedTotal - completedRoute - completedJobs;
+  const missingPhotosTotal = photoCounts ? visits.filter(isMissingPhotos).length : 0;
+
+  const summary: Array<{ label: string; done: number; total: number } | { label: string; flag: number }> = [
+    { label: "Total stops", done: completedTotal, total: totalStops },
+    { label: "Route stops", done: completedRoute, total: totalRoute },
+    { label: "Work orders", done: completedWork, total: totalWork },
+    { label: "Jobs", done: completedJobs, total: totalJobs },
+  ];
+  if (flagMissingPhotos) summary.push({ label: "Missing photos", flag: missingPhotosTotal });
 
   return (
     <div className="rounded-2xl glass-panel overflow-hidden">
@@ -312,13 +468,30 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
       {/* Summary strip. While the day is still loading these show a placeholder,
           not "0/0": a zero that means "nothing yet" is indistinguishable from a
           zero that means "nobody has a stop today". */}
-      <div className="mx-4 mb-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
-        {[
-          { label: "Total stops", done: completedTotal, total: totalStops },
-          { label: "Route stops", done: completedRoute, total: totalRoute },
-          { label: "Work orders", done: completedWork, total: totalWork },
-          { label: "Jobs", done: completedJobs, total: totalJobs },
-        ].map((s) => {
+      <div className={`mx-4 mb-3 grid grid-cols-2 gap-2 ${flagMissingPhotos ? "sm:grid-cols-5" : "sm:grid-cols-4"}`}>
+        {summary.map((s) => {
+          if ("flag" in s) {
+            const hot = s.flag > 0;
+            return (
+              <div
+                key={s.label}
+                className={`rounded-xl border px-3.5 py-3 transition-colors ${
+                  hot ? "border-destructive/30 bg-destructive/5" : "border-border/70 bg-gradient-to-br from-[hsl(var(--aqua)/0.06)] to-transparent"
+                }`}
+              >
+                <p className="text-[11px] text-muted-foreground">{s.label}</p>
+                {loading || !photoCounts ? (
+                  <Skeleton className="mt-1 h-6 w-14" />
+                ) : (
+                  <p className={`mt-0.5 flex items-center gap-1.5 text-xl font-extrabold tabular-nums ${hot ? "text-destructive" : "text-foreground"}`}>
+                    <ImageOff className="h-4 w-4" aria-hidden="true" />
+                    {s.flag}
+                  </p>
+                )}
+                <p className="mt-1.5 text-[10px] text-muted-foreground">finished, no photo</p>
+              </div>
+            );
+          }
           const pct = s.total > 0 ? Math.round((s.done / s.total) * 100) : 0;
           return (
             <div
@@ -392,6 +565,16 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
                   {tech.name}
                 </p>
                 <div className="flex w-full items-center gap-3 pl-7 sm:w-auto sm:pl-0">
+                  {tech.missingPhotos > 0 && (
+                    <span
+                      className="flex items-center gap-1 text-xs font-bold tabular-nums text-destructive shrink-0"
+                      title={`${tech.missingPhotos} finished ${tech.missingPhotos === 1 ? "stop has" : "stops have"} no photo`}
+                    >
+                      <ImageOff className="h-3.5 w-3.5" aria-hidden="true" />
+                      {tech.missingPhotos}
+                      <span className="sr-only"> stops missing photos</span>
+                    </span>
+                  )}
                   <div className="flex items-center gap-1.5 text-xs text-success shrink-0">
                     <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                     <span className={`font-semibold ${tech.startedAt ? "" : "text-muted-foreground"}`}>
@@ -404,8 +587,12 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
                   <span className="text-xs text-muted-foreground tabular-nums shrink-0 sm:w-12 sm:text-right">
                     {tech.completed}/{tech.total}
                   </span>
-                  <span className="text-xs text-muted-foreground shrink-0 sm:w-20 sm:text-right">
-                    {tech.estEnd ? `est ${tech.estEnd}` : "No estimate"}
+                  <span
+                    className={`text-xs shrink-0 sm:w-24 sm:text-right tabular-nums ${
+                      tech.forecast.tone === "done" ? "font-semibold text-success" : "text-muted-foreground"
+                    }`}
+                  >
+                    {tech.forecast.label}
                   </span>
                 </div>
               </button>
@@ -415,8 +602,8 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
                   {/* Five columns need ~560px. Below md the location stacks
                       under the customer and "Added" steps aside, so a row fits
                       a phone instead of clipping at the card edge. */}
-                  <div className="grid grid-cols-[88px_minmax(0,1fr)_auto] md:grid-cols-[80px_1fr_1.2fr_190px_100px] gap-2 md:gap-3 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider pb-2 border-b border-border/60 mb-2">
-                    <span>Est time</span>
+                  <div className="grid grid-cols-[96px_minmax(0,1fr)_auto] md:grid-cols-[96px_1fr_1.2fr_190px_100px] gap-2 md:gap-3 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider pb-2 border-b border-border/60 mb-2">
+                    <span>Check-in</span>
                     <span>Customer</span>
                     <span className="hidden md:block">Service location</span>
                     <span className="hidden md:block">Added</span>
@@ -424,6 +611,16 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
                   </div>
                   <div className="space-y-1">
                     {tech.visits.map((v, i) => {
+                      const checkedIn = checkedInAt(v);
+                      // Until the tech is there, the cell is a forecast: the
+                      // scheduled time if one was set, otherwise the day start
+                      // walked forward a default stop at a time.
+                      const est = v.scheduled_time
+                        ? fmtTime(v.scheduled_time)
+                        : tech.startedAt
+                        ? minutesToClock(stampToMinutes(tech.startedAt) + i * DEFAULT_STOP_MINUTES)
+                        : null;
+                      const missing = isMissingPhotos(v);
                       return (
                         <button
                           key={v.id}
@@ -437,7 +634,7 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
                                 : `/requests/${v.id}`
                             )
                           }
-                          className="w-full grid grid-cols-[88px_minmax(0,1fr)_auto] md:grid-cols-[80px_1fr_1.2fr_190px_100px] gap-2 md:gap-3 items-center py-1.5 px-1 rounded-md hover:bg-card text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                          className="w-full grid grid-cols-[96px_minmax(0,1fr)_auto] md:grid-cols-[96px_1fr_1.2fr_190px_100px] gap-2 md:gap-3 items-center py-1.5 px-1 rounded-md hover:bg-card text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
                         >
                           <div className="flex items-center gap-2">
                             <span
@@ -451,14 +648,26 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
                             >
                               {i + 1}
                             </span>
-                            <span className="text-xs font-semibold text-foreground tabular-nums">
-                              {fmtTime(v.scheduled_time)}
-                            </span>
+                            {checkedIn ? (
+                              <span className="text-xs font-semibold text-foreground tabular-nums" title="Checked in">
+                                {fmtStamp(checkedIn)}
+                              </span>
+                            ) : (
+                              <span className="text-xs text-muted-foreground tabular-nums" title="Estimated">
+                                {est ? `est ${est}` : "—"}
+                              </span>
+                            )}
                           </div>
                           {/* One cell on a phone; two grid columns from md up. */}
                           <div className="min-w-0 md:contents">
-                            <span className="block min-w-0 text-xs text-foreground truncate">
-                              {v.customerName || "—"}
+                            <span className="flex min-w-0 items-center gap-1.5 text-xs text-foreground">
+                              {missing && (
+                                <ImageOff
+                                  className="h-3.5 w-3.5 shrink-0 text-destructive"
+                                  aria-label="No photo on this stop"
+                                />
+                              )}
+                              <span className="truncate">{v.customerName || "—"}</span>
                             </span>
                             <span className="block min-w-0 text-xs text-muted-foreground truncate">
                               {v.locationLabel || "—"}
