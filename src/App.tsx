@@ -175,12 +175,29 @@ class ChunkErrorBoundary extends Component<
   }
 
   componentDidCatch(error: unknown, info: { componentStack?: string | null }) {
+    const chunk = isChunkLoadError(error);
     // Chunk-load failures are usually connectivity/stale-deploy, not defects.
     reportError(error, {
       boundary: this.props.variant === "root" ? "root" : "route",
-      chunkLoad: isChunkLoadError(error),
+      chunkLoad: chunk,
       componentStack: info?.componentStack ?? undefined,
     });
+    // A tab opened before a deploy still holds the old index.js, whose lazy
+    // chunk hashes no longer exist on the server; the first route it has not
+    // visited yet 404s. That is not "offline", it is a stale tab, and the fix
+    // is one reload. Do it once per URL: if the reload lands on the same error
+    // the cause really is connectivity, and the message below is right.
+    if (chunk && typeof window !== "undefined" && navigator.onLine) {
+      const key = `chunk-reload:${window.location.pathname}`;
+      let already = false;
+      try {
+        already = sessionStorage.getItem(key) === "1";
+        if (!already) sessionStorage.setItem(key, "1");
+      } catch {
+        /* storage blocked: fall through to the message */
+      }
+      if (!already) window.location.reload();
+    }
   }
 
   render() {
@@ -195,8 +212,10 @@ class ChunkErrorBoundary extends Component<
     if (this.state.isChunk) {
       return (
         <div className={wrapperClass}>
-          <p className="text-sm font-semibold text-foreground">This screen is not available offline yet.</p>
-          <p className="max-w-xs text-xs text-muted-foreground">Reconnect once so the app can finish downloading it, then it will open in airplane mode.</p>
+          <p className="text-sm font-semibold text-foreground">This screen could not be loaded.</p>
+          <p className="max-w-xs text-xs text-muted-foreground">
+            You may be offline, or the app was just updated. Reconnect if you need to, then try again.
+          </p>
           <button onClick={() => window.location.reload()} className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">
             Try Again
           </button>
