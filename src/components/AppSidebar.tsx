@@ -22,6 +22,35 @@ import { useCompanyIdentity, PRODUCT_NAME } from "@/lib/company";
 
 type SidebarRole = "admin" | "manager" | "agent";
 
+/**
+ * The tenant's rail colour is applied to :root as --rail-bg. It comes from
+ * company_settings, which is a network round trip away on every load, so the
+ * last value seen is cached here and re-applied before React renders. Without
+ * this the rail painted the product default for a beat and then snapped to the
+ * tenant's colour, which read as "my setting did not save".
+ */
+const RAIL_CACHE_KEY = "onepoler.rail-bg";
+
+function applyRailColor(color: string | null | undefined) {
+  const root = document.documentElement;
+  if (color) root.style.setProperty("--rail-bg", color);
+  else root.style.removeProperty("--rail-bg");
+  try {
+    if (color) localStorage.setItem(RAIL_CACHE_KEY, color);
+    else localStorage.removeItem(RAIL_CACHE_KEY);
+  } catch {
+    /* private mode or blocked storage: the live query still applies it */
+  }
+}
+
+// Module scope on purpose: runs once at import, before the first render.
+try {
+  const cached = localStorage.getItem(RAIL_CACHE_KEY);
+  if (cached) document.documentElement.style.setProperty("--rail-bg", cached);
+} catch {
+  /* see above */
+}
+
 interface NavItem {
   path: string;
   label: string;
@@ -113,14 +142,13 @@ export default function AppSidebar() {
   const brandLogoUrl = useSignedUrl(brand?.logo_path ?? null);
   // The rail's colour is one CSS variable shared with every side panel, so a
   // tenant's override from Settings > Appearance lands on all of them at once.
+  // Only acts once the settings row has actually loaded: `brand` is undefined
+  // while the query is in flight, and clearing the cached colour on that
+  // would bring the flash back.
   useEffect(() => {
-    const root = document.documentElement;
-    if (brand?.sidebar_color) root.style.setProperty("--rail-bg", brand.sidebar_color);
-    else root.style.removeProperty("--rail-bg");
-    return () => {
-      root.style.removeProperty("--rail-bg");
-    };
-  }, [brand?.sidebar_color]);
+    if (brand === undefined) return;
+    applyRailColor(brand?.sidebar_color ?? null);
+  }, [brand]);
   // The name in the sidebar is the TENANT's, resolved settings -> companies.
   // The query above is left to fetch `logo_path`; its `company_name` is not
   // used for the label because it is unscoped (`.limit(1)`) and returns
