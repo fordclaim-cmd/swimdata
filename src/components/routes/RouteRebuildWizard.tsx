@@ -6,8 +6,8 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import {
-  Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
-} from "@/components/ui/dialog";
+  Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle,
+} from "@/components/ui/sheet";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
 
@@ -113,18 +113,18 @@ export function RouteRebuildWizard({
   const dayName = DAYS.find((d) => d.value === day)?.label || "";
 
   return (
-    <Dialog open={open} onOpenChange={close}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
+    <Sheet open={open} onOpenChange={close}>
+      <SheetContent className="w-full sm:max-w-lg overflow-y-auto">
+        <SheetHeader>
+          <SheetTitle className="flex items-center gap-2">
             <Wand2 className="h-4 w-4 text-primary" />
             Rebuild route
-          </DialogTitle>
-          <DialogDescription>
+          </SheetTitle>
+          <SheetDescription>
             Regenerate a technician&apos;s stops for one weekday across a date range, then relink
             visits to their route assignments. Completed work and past dates are never changed.
-          </DialogDescription>
-        </DialogHeader>
+          </SheetDescription>
+        </SheetHeader>
 
         {step === 1 && (
           <div className="space-y-4">
@@ -203,7 +203,7 @@ export function RouteRebuildWizard({
           </div>
         )}
 
-        <DialogFooter className="gap-2">
+        <SheetFooter className="gap-2">
           {step === 1 && (
             <>
               <Button variant="outline" onClick={() => close(false)}>Cancel</Button>
@@ -223,9 +223,9 @@ export function RouteRebuildWizard({
             </>
           )}
           {step === 3 && <Button onClick={() => close(false)}>Done</Button>}
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        </SheetFooter>
+      </SheetContent>
+    </Sheet>
   );
 }
 

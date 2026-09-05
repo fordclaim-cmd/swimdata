@@ -2,8 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { format, addDays, nextDay, startOfDay } from "date-fns";
 import { ArrowRightLeft, Loader2, AlertTriangle } from "lucide-react";
 import {
-  Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter,
-} from "@/components/ui/dialog";
+  Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription, SheetFooter,
+} from "@/components/ui/sheet";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -149,15 +149,15 @@ export function MoveRouteDayDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg max-h-[90vh] overflow-y-auto">
-        <DialogHeader>
-          <DialogTitle>Move an entire day's route</DialogTitle>
-          <DialogDescription>
+    <Sheet open={open} onOpenChange={onOpenChange}>
+      <SheetContent className="w-full sm:max-w-lg overflow-y-auto">
+        <SheetHeader>
+          <SheetTitle>Move an entire day's route</SheetTitle>
+          <SheetDescription>
             Shift every stop for one technician from one weekday to another. Stops merge in after
             any stops that already exist on the target day.
-          </DialogDescription>
-        </DialogHeader>
+          </SheetDescription>
+        </SheetHeader>
 
         <div className="space-y-4">
           <div className="space-y-1.5">
@@ -253,14 +253,14 @@ export function MoveRouteDayDialog({
           )}
         </div>
 
-        <DialogFooter>
+        <SheetFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={running}>Cancel</Button>
           <Button onClick={handleRun} disabled={!ready || running || loading}>
             {running ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRightLeft className="h-4 w-4" strokeWidth={2.5} />}
             <span className="ml-1.5">Move route</span>
           </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        </SheetFooter>
+      </SheetContent>
+    </Sheet>
   );
 }
