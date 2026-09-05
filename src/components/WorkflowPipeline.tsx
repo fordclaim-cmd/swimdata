@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import type { LucideIcon } from "lucide-react";
 import { ChevronRight, ClipboardList, FileText, Receipt, Wrench } from "lucide-react";
+import { AttentionPill, IconChip, SectionHeading } from "@/components/ui/stat-tile";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -183,16 +184,19 @@ interface PipelineRow {
   /** null = this stage carries no money (work orders never do). */
   cents: number | null;
   to: string;
+  /**
+   * A row somebody should act on today. When its count is above zero the
+   * card wears the one sunshine pill this page allows, so an overdue work
+   * order or a past-due invoice is visible from across the room without the
+   * four stages each needing a colour of their own.
+   */
+  attention?: boolean;
 }
 
 interface PipelineStage {
   key: string;
   name: string;
   icon: LucideIcon;
-  /** Coloured rule across the top of the card. Existing tokens only. */
-  accent: string;
-  iconTile: string;
-  iconColor: string;
   headline: PipelineRow;
   /** The bold "what this count MEANS" label under the number. */
   headlineLabel: string;
@@ -207,25 +211,17 @@ function buildStages(summary: WorkflowPipelineSummary): PipelineStage[] {
       key: "work-orders",
       name: "Work Orders",
       icon: ClipboardList,
-      accent: "bg-gold",
-      iconTile: "bg-gold/15",
-      iconColor: "text-gold",
       headlineLabel: "New",
       headline: { label: "New", count: work_orders.new, cents: null, to: "/requests" },
       rows: [
         { label: "Triaged", count: work_orders.triaged, cents: null, to: "/requests" },
-        { label: "Overdue", count: work_orders.overdue, cents: null, to: "/requests" },
+        { label: "Overdue", count: work_orders.overdue, cents: null, to: "/requests", attention: true },
       ],
     },
     {
       key: "quotes",
       name: "Quotes",
       icon: FileText,
-      // Not destructive red: everywhere else on this page red means late or
-      // past due, and an approved quote is neither.
-      accent: "bg-aqua",
-      iconTile: "bg-aqua/15",
-      iconColor: "text-aqua",
       headlineLabel: "Approved",
       headline: {
         label: "Approved",
@@ -247,9 +243,6 @@ function buildStages(summary: WorkflowPipelineSummary): PipelineStage[] {
       key: "jobs",
       name: "Jobs",
       icon: Wrench,
-      accent: "bg-success",
-      iconTile: "bg-success/10",
-      iconColor: "text-success",
       headlineLabel: "Requires invoicing",
       headline: {
         label: "Requires invoicing",
@@ -271,9 +264,6 @@ function buildStages(summary: WorkflowPipelineSummary): PipelineStage[] {
       key: "invoices",
       name: "Invoices",
       icon: Receipt,
-      accent: "bg-primary",
-      iconTile: "bg-primary/10",
-      iconColor: "text-primary",
       headlineLabel: "Awaiting payment",
       headline: {
         label: "Awaiting payment",
@@ -293,6 +283,7 @@ function buildStages(summary: WorkflowPipelineSummary): PipelineStage[] {
           count: invoices.past_due_count,
           cents: invoices.past_due_cents,
           to: "/invoices",
+          attention: true,
         },
       ],
     },
@@ -345,18 +336,23 @@ function SecondaryRow({ row, stageName }: { row: PipelineRow; stageName: string 
 
 function StageCard({ stage }: { stage: PipelineStage }) {
   const Icon = stage.icon;
+  const attention = stage.rows.find((r) => r.attention && r.count > 0);
 
   return (
-    <div className="glass-panel flex h-full flex-col overflow-hidden rounded-2xl">
-      <div className={`h-1.5 w-full shrink-0 ${stage.accent}`} aria-hidden="true" />
+    <div className="glass-panel flex h-full flex-col overflow-hidden rounded-2xl transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/40 hover:shadow-[var(--card-shadow-hover)]">
       <div className="flex flex-1 flex-col p-3.5">
-        <div className="flex items-center gap-2">
-          <div className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${stage.iconTile}`}>
-            <Icon className={`h-3.5 w-3.5 ${stage.iconColor}`} strokeWidth={2.5} />
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <IconChip icon={Icon} />
+            <p className="truncate text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+              {stage.name}
+            </p>
           </div>
-          <p className="truncate text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-            {stage.name}
-          </p>
+          {attention && (
+            <Link to={attention.to} className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
+              <AttentionPill>{formatCount(attention.count)} {attention.label.toLowerCase()}</AttentionPill>
+            </Link>
+          )}
         </div>
 
         <Link
@@ -392,7 +388,6 @@ function StageCard({ stage }: { stage: PipelineStage }) {
 function StageCardSkeleton() {
   return (
     <div className="glass-panel flex h-full flex-col overflow-hidden rounded-2xl">
-      <Skeleton className="h-1.5 w-full rounded-none" />
       <div className="flex flex-1 flex-col p-3.5">
         <div className="flex items-center gap-2">
           <Skeleton className="h-7 w-7 rounded-lg" />
@@ -417,12 +412,8 @@ function StageCardSkeleton() {
   );
 }
 
-function SectionHeading() {
-  return (
-    <h2 className="text-[11px] font-bold uppercase tracking-[0.14em] text-muted-foreground">
-      Workflow
-    </h2>
-  );
+function Heading() {
+  return <SectionHeading id="home-workflow">Workflow</SectionHeading>;
 }
 
 export default function WorkflowPipeline({ className = "" }: { className?: string }) {
@@ -456,8 +447,8 @@ export default function WorkflowPipeline({ className = "" }: { className?: strin
   // past due when the truth is that nobody knows.
   if (isError) {
     return (
-      <section className={`space-y-3 ${className}`}>
-        <SectionHeading />
+      <section className={`space-y-3 ${className}`} aria-labelledby="home-workflow">
+        <Heading />
         <QueryErrorState
           title="Couldn't load your workflow"
           error={error}
@@ -469,8 +460,8 @@ export default function WorkflowPipeline({ className = "" }: { className?: strin
 
   if (!data) {
     return (
-      <section className={`space-y-3 ${className}`}>
-        <SectionHeading />
+      <section className={`space-y-3 ${className}`} aria-labelledby="home-workflow">
+        <Heading />
         <div className={GRID}>
           {[0, 1, 2, 3].map((i) => (
             <StageCardSkeleton key={i} />
@@ -483,8 +474,8 @@ export default function WorkflowPipeline({ className = "" }: { className?: strin
   const stages = buildStages(data);
 
   return (
-    <section className={`space-y-3 ${className}`}>
-      <SectionHeading />
+    <section className={`space-y-3 ${className}`} aria-labelledby="home-workflow">
+      <Heading />
       <div className={GRID}>
         {stages.map((stage, i) => (
           <div key={stage.key} className="relative">

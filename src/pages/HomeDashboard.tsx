@@ -12,7 +12,7 @@ import WeeklyRouteBoard from "@/components/WeeklyRouteBoard";
 import WorkflowPipeline from "@/components/WorkflowPipeline";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import type { LucideIcon } from "lucide-react";
+import { FOCUS_RING, SectionHeading, StatTile } from "@/components/ui/stat-tile";
 import {
   DollarSign,
   Users,
@@ -397,20 +397,9 @@ const UNINVOICED_PAGE = 20;
  * the rest of the dashboard read as one system rather than two.
  */
 
-const FOCUS_RING =
-  "focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30 focus-visible:ring-offset-1";
-
-const TILE_BUTTON = `w-full h-full rounded-2xl glass-panel p-3.5 text-left transition-[transform,border-color] duration-150 active:scale-[0.98] hover:border-primary/40 ${FOCUS_RING}`;
-
+// Tile, chip and heading primitives live in @/components/ui/stat-tile so that
+// Home, the workflow pipeline and the operations board draw from one vocabulary.
 const ROW_BUTTON = `w-full flex items-center justify-between gap-2 py-1.5 px-2 rounded-lg hover:bg-muted/50 text-left transition-colors ${FOCUS_RING}`;
-
-type TileTone = "primary" | "destructive" | "muted";
-
-const TILE_ICON: Record<TileTone, { tile: string; icon: string }> = {
-  primary: { tile: "bg-primary/10", icon: "text-primary" },
-  destructive: { tile: "bg-destructive/10", icon: "text-destructive" },
-  muted: { tile: "bg-muted", icon: "text-muted-foreground" },
-};
 
 /** Drill-downs opened from the Revenue section: title and where "Create" goes. */
 const HERO_PANELS = {
@@ -433,61 +422,6 @@ type PipelinePanelKey = keyof typeof PIPELINE_PANELS;
 
 const isHeroPanel = (p: DrillPanel): p is HeroPanelKey => !!p && p in HERO_PANELS;
 const isPipelinePanel = (p: DrillPanel): p is PipelinePanelKey => !!p && p in PIPELINE_PANELS;
-
-function SectionHeading({ id, children }: { id: string; children: ReactNode }) {
-  return (
-    <h2 id={id} className="text-[11px] font-bold uppercase tracking-[0.14em] text-muted-foreground">
-      {children}
-    </h2>
-  );
-}
-
-function StatTile({
-  icon: Icon,
-  tone = "primary",
-  label,
-  value,
-  valueClassName,
-  sub,
-  open,
-  onClick,
-}: {
-  icon: LucideIcon;
-  tone?: TileTone;
-  label: string;
-  value: string;
-  /** Replaces the figure's colour, e.g. red when the count is a problem. */
-  valueClassName?: string;
-  sub?: ReactNode;
-  /** Set when the tile toggles a drill-down; leave undefined when it navigates. */
-  open?: boolean;
-  onClick: () => void;
-}) {
-  const t = TILE_ICON[tone];
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-expanded={open === undefined ? undefined : open}
-      className={`${TILE_BUTTON} ${open ? "border-primary ring-1 ring-primary/30" : "border-border"}`}
-    >
-      <div className="flex items-center justify-between mb-2">
-        <div className={`h-7 w-7 rounded-lg ${t.tile} flex items-center justify-center`}>
-          <Icon className={`h-3.5 w-3.5 ${t.icon}`} />
-        </div>
-        <ChevronRight
-          aria-hidden="true"
-          className={`h-3.5 w-3.5 text-muted-foreground/60 transition-transform ${open ? "rotate-90" : ""}`}
-        />
-      </div>
-      <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider leading-tight">{label}</p>
-      <p className={`text-[22px] font-extrabold tracking-tight leading-none mt-1 tabular-nums font-display ${valueClassName ?? "text-foreground"}`}>
-        {value}
-      </p>
-      {sub ? <p className="text-[10px] text-muted-foreground mt-1.5 leading-snug">{sub}</p> : null}
-    </button>
-  );
-}
 
 function DrillPanel({
   title,
@@ -745,12 +679,26 @@ export default function HomeDashboard() {
 
       <div className="px-4 pt-4 pb-24 md:px-6 md:pt-6 md:pb-10 space-y-6">
         {/* ===== HEADER ===== */}
-        <header className="min-w-0">
-          <h1 className="font-display text-[22px] md:text-[26px] leading-tight font-bold text-heading">
-            {greeting}{userName ? `, ${userName}.` : ""}
-          </h1>
-          {/* The phone header already carries today's date; only the desktop canvas needs it here. */}
-          <p className="hidden md:block text-sm text-muted-foreground mt-0.5">{todayLabel}</p>
+        <header className="flex min-w-0 items-end justify-between gap-4">
+          <div className="min-w-0">
+            <h1 className="font-display text-[22px] md:text-[28px] leading-tight font-bold text-heading">
+              {greeting}{userName ? `, ${userName}.` : ""}
+            </h1>
+            {/* The phone header already carries today's date; only the desktop canvas needs it here. */}
+            <p className="hidden md:block text-sm text-muted-foreground mt-0.5">{todayLabel}</p>
+          </div>
+          {/* The one primary action on the page, in the shape the marketing site
+              uses for its call to action. Phones get the + in the header bar. */}
+          {canManage && (
+            <Button
+              type="button"
+              onClick={() => navigate("/requests/new")}
+              className="hidden md:inline-flex h-10 shrink-0 gap-1.5 rounded-full px-4 font-semibold shadow-[var(--card-shadow)]"
+            >
+              <Plus className="h-4 w-4" strokeWidth={2.5} />
+              New work order
+            </Button>
+          )}
         </header>
 
         {/* ===== WORKFLOW PIPELINE (full-width) ===== */}
@@ -770,33 +718,64 @@ export default function HomeDashboard() {
             type="button"
             onClick={() => togglePanel("revenue")}
             aria-expanded={activePanel === "revenue"}
-            className={`w-full rounded-2xl p-4 text-left text-white pool-gradient shadow-low transition-[transform,box-shadow] duration-150 active:scale-[0.99] focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/40 focus-visible:ring-offset-2 ${
+            className={`relative w-full overflow-hidden rounded-2xl p-5 text-left text-white shadow-[var(--card-shadow-hover)] transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5 hover:shadow-[var(--card-shadow-lg)] active:translate-y-0 active:scale-[0.995] focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/40 focus-visible:ring-offset-2 bg-[linear-gradient(120deg,#0A1F3F_0%,#0C2E66_58%,#0066FF_150%)] ${
               activePanel === "revenue" ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : ""
             }`}
           >
-            <div className="flex items-center justify-between gap-2 mb-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <div className="h-7 w-7 rounded-lg bg-white/10 flex items-center justify-center shrink-0">
-                  <TrendingUp className="h-3.5 w-3.5 text-white" />
-                </div>
-                <span className="text-[10px] font-semibold text-white/80 uppercase tracking-wider whitespace-nowrap">Month to date</span>
+            {/* Two soft rings in the corner: the pool, not a chart. Decorative only. */}
+            <span aria-hidden="true" className="pointer-events-none absolute -right-16 -top-24 h-64 w-64 rounded-full border-[28px] border-white/[0.05]" />
+            <span aria-hidden="true" className="pointer-events-none absolute -right-2 -top-8 h-32 w-32 rounded-full border-[18px] border-white/[0.06]" />
+
+            <div className="relative flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/10">
+                  <TrendingUp className="h-3.5 w-3.5 text-white" strokeWidth={2.5} />
+                </span>
+                <span className="whitespace-nowrap text-[10px] font-semibold uppercase tracking-wider text-white/80">Month to date</span>
               </div>
               <ChevronRight
                 aria-hidden="true"
-                className={`h-4 w-4 text-white/60 transition-transform shrink-0 ${activePanel === "revenue" ? "rotate-90" : ""}`}
+                className={`h-4 w-4 shrink-0 text-white/60 transition-transform ${activePanel === "revenue" ? "rotate-90" : ""}`}
               />
             </div>
-            <p className="text-[36px] font-extrabold text-white tracking-tight leading-none tabular-nums font-display">{formatCompact(d.revenueThisMonth)}</p>
-            <div className="flex items-center gap-2 mt-2">
-              {revenueTrend !== 0 ? (
-                <span className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${revenueTrend > 0 ? "bg-success/40 text-white" : "bg-destructive/40 text-white"}`}>
-                  {revenueTrend > 0 ? <ArrowUpRight className="h-3 w-3" aria-hidden="true" /> : <ArrowDownRight className="h-3 w-3" aria-hidden="true" />}
-                  {Math.abs(revenueTrend).toFixed(0)}%
-                </span>
-              ) : (
-                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-white/10 text-white/70">—</span>
+
+            <div className="relative mt-3 flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+              <div className="min-w-0">
+                <p className="font-display text-[40px] font-extrabold leading-none tracking-tight tabular-nums text-white">{formatCompact(d.revenueThisMonth)}</p>
+                <div className="mt-2 flex items-center gap-2">
+                  {revenueTrend !== 0 ? (
+                    <span className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${revenueTrend > 0 ? "bg-sofi-yellow text-sofi-navy" : "bg-white/15 text-white"}`}>
+                      {revenueTrend > 0 ? <ArrowUpRight className="h-3 w-3" aria-hidden="true" /> : <ArrowDownRight className="h-3 w-3" aria-hidden="true" />}
+                      {Math.abs(revenueTrend).toFixed(0)}%
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-white/70">—</span>
+                  )}
+                  <span className="text-[11px] tabular-nums text-white/75">vs {formatCompact(d.revenueLastMonth)} last month</span>
+                </div>
+              </div>
+
+              {/* How far this month has come against last month, in the bar
+                  the marketing site draws under "month billed". Capped so a
+                  record month reads as full, not as an overflow. */}
+              {d.revenueLastMonth > 0 && (
+                <div className="w-full sm:w-64" aria-hidden="true">
+                  <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-white/60">
+                    <span>Pace</span>
+                    <span className="tabular-nums">{Math.min(999, Math.round((d.revenueThisMonth / d.revenueLastMonth) * 100))}% of last month</span>
+                  </div>
+                  <div className="relative mt-1.5 h-2 w-full rounded-full bg-white/15">
+                    <div
+                      className="h-full rounded-full bg-sofi-yellow transition-[width] duration-700 ease-out"
+                      style={{ width: `${Math.min(100, (d.revenueThisMonth / d.revenueLastMonth) * 100)}%` }}
+                    />
+                    <span
+                      className="absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-sofi-navy bg-sofi-yellow shadow-sm transition-[left] duration-700 ease-out"
+                      style={{ left: `${Math.min(100, (d.revenueThisMonth / d.revenueLastMonth) * 100)}%` }}
+                    />
+                  </div>
+                </div>
               )}
-              <span className="text-[11px] text-white/75 tabular-nums">vs {formatCompact(d.revenueLastMonth)} last month</span>
             </div>
           </button>
 
@@ -807,12 +786,8 @@ export default function HomeDashboard() {
               value={formatCompact(d.receivables)}
               open={activePanel === "receivables"}
               onClick={() => togglePanel("receivables")}
-              sub={
-                <>
-                  {formatCount(d.receivableCount)} {d.receivableCount === 1 ? "invoice" : "invoices"}
-                  {d.pastDueCount > 0 && <span className="text-destructive font-semibold"> · {formatCount(d.pastDueCount)} past due</span>}
-                </>
-              }
+              sub={`${formatCount(d.receivableCount)} ${d.receivableCount === 1 ? "invoice" : "invoices"}`}
+              pill={d.pastDueCount > 0 ? `${formatCount(d.pastDueCount)} past due` : undefined}
             />
             <StatTile
               icon={Calendar}
@@ -1312,12 +1287,13 @@ export default function HomeDashboard() {
                 onClick={() => navigate("/pools?status=non_monthly")}
               />
             )}
+            {/* Unassigned is attention, not damage: yellow pill, not a red figure. */}
             <StatTile
               icon={AlertTriangle}
-              tone={d.unassignedLocs > 0 ? "destructive" : "muted"}
+              tone={d.unassignedLocs > 0 ? "aqua" : "muted"}
               label="Unassigned"
               value={formatCount(d.unassignedLocs)}
-              valueClassName={d.unassignedLocs > 0 ? "text-destructive" : undefined}
+              pill={d.unassignedLocs > 0 ? "Needs a route" : undefined}
               onClick={() => navigate("/routes/builder")}
             />
           </div>
