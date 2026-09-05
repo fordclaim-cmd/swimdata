@@ -6,6 +6,7 @@ import { fetchMyLocations, getDayName, openNavigation, getNavigationUrl, VISIT_T
 import { geocodeAddress, coordsFor } from "@/lib/geocode";
 import { formatZip, formatState } from "@/lib/address-utils";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import LeadCreatePanel from "@/components/LeadCreatePanel";
 import { supabase } from "@/integrations/supabase/client";
 import { paginateAll } from "@/lib/paginate";
 import { updatePrimaryBodyOfWater, upsertServiceAgreement } from "@/lib/property-write";
@@ -88,6 +89,9 @@ export default function Pools() {
   const viewMode = "table";
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkArchiveOpen, setBulkArchiveOpen] = useState(false);
+  // "+ New Location" opens the same side panel Clients uses, as a client with
+  // an address, instead of leaving the page for /add.
+  const [showAdd, setShowAdd] = useState(false);
   const [bulkUnarchiveOpen, setBulkUnarchiveOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [archiveLoc, setArchiveLoc] = useState<any | null>(null);
@@ -595,7 +599,7 @@ export default function Pools() {
         title={`Pools (${filtered.length})`}
         rightActions={canEdit ? (
           <button
-            onClick={() => navigate("/add")}
+            onClick={() => setShowAdd(true)}
             className="text-foreground p-1.5 rounded-lg hover:bg-muted transition-colors"
           >
             <Plus className="h-5 w-5" />
@@ -610,7 +614,7 @@ export default function Pools() {
           subtitle="Every serviceable pool location"
           className="hidden md:flex mb-0"
           actions={canEdit ? (
-            <Button onClick={() => navigate("/add")} className="gap-2">
+            <Button onClick={() => setShowAdd(true)} className="gap-2">
               <Plus className="h-4 w-4" /> New Location
             </Button>
           ) : undefined}
@@ -1031,12 +1035,30 @@ export default function Pools() {
       {/* Gold FAB — mobile only */}
       {canEdit && (
         <button
-          onClick={() => navigate("/add")}
+          onClick={() => setShowAdd(true)}
           className="md:hidden fixed bottom-20 right-4 h-14 w-14 rounded-full bg-amber-400 hover:bg-amber-500 active:scale-95 shadow-lg flex items-center justify-center z-40 transition-all"
           aria-label="Add new location"
         >
           <Plus className="h-6 w-6 text-white" />
         </button>
+      )}
+
+      {/* New Location side panel: rail-coloured, content safe-centred, same as Clients */}
+      {showAdd && (
+        <div className="fixed inset-y-0 right-0 z-50 w-full sm:w-[520px] max-w-full border-l border-border bg-[var(--rail-bg)] shadow-[var(--elevation-3)] flex flex-col animate-in slide-in-from-right duration-200">
+          <div className="flex flex-1 flex-col overflow-y-auto [justify-content:safe_center]">
+            <LeadCreatePanel
+              allowTypeSelect
+              defaultType="client"
+              onClose={() => setShowAdd(false)}
+              onCreated={() => {
+                setShowAdd(false);
+                queryClient.invalidateQueries({ queryKey: ["pools-locations"] });
+                queryClient.invalidateQueries({ queryKey: ["pools-counts"] });
+              }}
+            />
+          </div>
+        </div>
       )}
 
       {/* Bulk Archive Dialog */}
