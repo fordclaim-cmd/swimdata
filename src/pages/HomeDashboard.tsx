@@ -679,26 +679,15 @@ export default function HomeDashboard() {
 
       <div className="px-4 pt-4 pb-24 md:px-6 md:pt-6 md:pb-10 space-y-6">
         {/* ===== HEADER ===== */}
-        <header className="flex min-w-0 items-end justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="font-display text-[22px] md:text-[28px] leading-tight font-bold text-heading">
-              {greeting}{userName ? `, ${userName}.` : ""}
-            </h1>
-            {/* The phone header already carries today's date; only the desktop canvas needs it here. */}
-            <p className="hidden md:block text-sm text-muted-foreground mt-0.5">{todayLabel}</p>
-          </div>
-          {/* The one primary action on the page, in the shape the marketing site
-              uses for its call to action. Phones get the + in the header bar. */}
-          {canManage && (
-            <Button
-              type="button"
-              onClick={() => navigate("/requests/new")}
-              className="hidden md:inline-flex h-10 shrink-0 gap-1.5 rounded-full px-4 font-semibold shadow-[var(--card-shadow)]"
-            >
-              <Plus className="h-4 w-4" strokeWidth={2.5} />
-              New work order
-            </Button>
-          )}
+        {/* Creating things lives in the top bar's "+", beside search, on every
+            page; the greeting does not repeat it. Phones keep the + in their
+            own header bar. */}
+        <header className="min-w-0">
+          <h1 className="font-display text-[22px] md:text-[28px] leading-tight font-bold text-heading">
+            {greeting}{userName ? `, ${userName}.` : ""}
+          </h1>
+          {/* The phone header already carries today's date; only the desktop canvas needs it here. */}
+          <p className="hidden md:block text-sm text-muted-foreground mt-0.5">{todayLabel}</p>
         </header>
 
         {/* ===== WORKFLOW PIPELINE (full-width) ===== */}
