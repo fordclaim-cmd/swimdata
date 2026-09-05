@@ -949,7 +949,7 @@ export default function Customers() {
 
       {/* Add Lead / Client side panel */}
       {showAdd && (
-        <div className="fixed inset-y-0 right-0 z-50 w-full sm:w-[520px] max-w-full border-l border-border bg-background shadow-[var(--elevation-3)] flex flex-col animate-in slide-in-from-right duration-200">
+        <div className="fixed inset-y-0 right-0 z-50 w-full sm:w-[520px] max-w-full border-l border-border bg-[var(--rail-bg)] shadow-[var(--elevation-3)] flex flex-col animate-in slide-in-from-right duration-200">
           <div className="flex-1 overflow-y-auto">
             <LeadCreatePanel
               allowTypeSelect

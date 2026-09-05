@@ -280,7 +280,7 @@ function StaticLeadCard({ lead }: { lead: Lead }) {
 function LeadPreviewSheet({ lead, open, onOpenChange }: { lead: Lead | null; open: boolean; onOpenChange: (v: boolean) => void }) {
   if (!open || !lead) return null;
   return (
-    <div className="fixed inset-y-0 right-0 z-50 w-full sm:w-[520px] max-w-full border-l border-border bg-background shadow-[var(--elevation-3)] flex flex-col animate-in slide-in-from-right duration-200">
+    <div className="fixed inset-y-0 right-0 z-50 w-full sm:w-[520px] max-w-full border-l border-border bg-[var(--rail-bg)] shadow-[var(--elevation-3)] flex flex-col animate-in slide-in-from-right duration-200">
       <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3 shrink-0">
         <div className="min-w-0">
           <div className="text-base font-semibold text-foreground truncate">{lead.name}</div>
@@ -1177,7 +1177,7 @@ export default function Leads() {
         onOpenChange={(v) => { if (!v) setPreviewLead(null); }}
       />
       {creatingLead && (
-        <div className="fixed inset-y-0 right-0 z-50 w-full sm:w-[520px] max-w-full border-l border-border bg-background shadow-[var(--elevation-3)] flex flex-col animate-in slide-in-from-right duration-200">
+        <div className="fixed inset-y-0 right-0 z-50 w-full sm:w-[520px] max-w-full border-l border-border bg-[var(--rail-bg)] shadow-[var(--elevation-3)] flex flex-col animate-in slide-in-from-right duration-200">
           <div className="flex-1 overflow-y-auto">
             <LeadCreatePanel
               onClose={() => setCreatingLead(false)}

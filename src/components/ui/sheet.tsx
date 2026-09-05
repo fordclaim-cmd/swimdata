@@ -19,7 +19,10 @@ const SheetOverlay = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <SheetPrimitive.Overlay
     className={cn(
-      "fixed inset-0 z-50 bg-[hsl(212_60%_10%/0.55)] backdrop-blur-sm data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
+      // Transparent on purpose: the page behind a side panel stays readable and
+      // un-blurred, the way the clients panel behaves. The overlay still exists so
+      // a click outside closes the panel.
+      "fixed inset-0 z-50 bg-transparent",
       className,
     )}
     {...props}
@@ -29,7 +32,9 @@ const SheetOverlay = React.forwardRef<
 SheetOverlay.displayName = SheetPrimitive.Overlay.displayName;
 
 const sheetVariants = cva(
-  "fixed z-50 gap-4 bg-background/85 supports-[backdrop-filter]:bg-background/75 backdrop-blur-2xl backdrop-saturate-150 border-white/40 dark:border-white/10 p-6 shadow-[var(--elevation-3)] transition ease-[cubic-bezier(0.32,0.72,0,1)] data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:duration-[350ms] data-[state=open]:duration-[350ms]",
+  // Same skin as the clients panel and the left rail: opaque, painted with
+  // --rail-bg, a hairline edge, 200ms slide. No glass.
+  "fixed z-50 gap-4 bg-[var(--rail-bg)] border-border p-6 shadow-[var(--elevation-3)] transition ease-[cubic-bezier(0.32,0.72,0,1)] data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:duration-200 data-[state=open]:duration-200",
   {
     variants: {
       side: {
