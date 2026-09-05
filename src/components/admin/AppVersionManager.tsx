@@ -28,6 +28,36 @@ const PLATFORM_LABELS: Record<string, string> = {
   web: "Web",
 };
 
+const PLATFORMS: AppVersionRow["platform"][] = ["ios", "android", "web"];
+
+// app_versions is not in the generated Database type yet, so the table is
+// reached through one untyped accessor rather than a cast at every call site.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const appVersions = () => (supabase as any).from("app_versions");
+
+/**
+ * One editable row per platform, whether or not the tenant has saved one yet.
+ * A fresh tenant has no app_versions rows at all, and this screen used to
+ * render nothing but its heading and a Save button for them: nothing to edit,
+ * nothing to create. Missing platforms are synthesised with the column
+ * defaults and an empty id; Save inserts those and updates the rest.
+ */
+function withAllPlatforms(existing: AppVersionRow[]): AppVersionRow[] {
+  return PLATFORMS.map(
+    (platform) =>
+      existing.find((r) => r.platform === platform) ?? {
+        id: "",
+        platform,
+        minimum_version: "0.0.0",
+        latest_version: "0.0.0",
+        store_url: null,
+        release_notes: null,
+        is_blocking: false,
+        enabled: true,
+      },
+  );
+}
+
 export default function AppVersionManager() {
   const { isAdmin } = useAuth();
   const { toast } = useToast();
@@ -37,8 +67,7 @@ export default function AppVersionManager() {
 
   useEffect(() => {
     if (!isAdmin) return;
-    (supabase as any)
-      .from("app_versions")
+    appVersions()
       .select("*")
       .order("platform")
       .then(({ data, error }: { data: AppVersionRow[] | null; error: Error | null }) => {
@@ -49,15 +78,16 @@ export default function AppVersionManager() {
             variant: "destructive",
           });
         } else if (data) {
-          setRows(data);
+          setRows(withAllPlatforms(data));
         }
         setLoading(false);
       });
   }, [isAdmin, toast]);
 
-  const updateRow = (id: string, patch: Partial<AppVersionRow>) => {
+  // Keyed on platform, not id: a synthesised row has no id until it is saved.
+  const updateRow = (platform: string, patch: Partial<AppVersionRow>) => {
     setRows((prev) =>
-      prev.map((row) => (row.id === id ? { ...row, ...patch } : row))
+      prev.map((row) => (row.platform === platform ? { ...row, ...patch } : row))
     );
   };
 
@@ -65,20 +95,35 @@ export default function AppVersionManager() {
     if (!isAdmin) return;
     setSaving(true);
     try {
+      const values = (row: AppVersionRow) => ({
+        minimum_version: row.minimum_version,
+        latest_version: row.latest_version,
+        store_url: row.store_url,
+        release_notes: row.release_notes,
+        is_blocking: row.is_blocking,
+        enabled: row.enabled,
+      });
+      const saved: AppVersionRow[] = [];
       for (const row of rows) {
-        const { error } = await (supabase as any)
-          .from("app_versions")
-          .update({
-            minimum_version: row.minimum_version,
-            latest_version: row.latest_version,
-            store_url: row.store_url,
-            release_notes: row.release_notes,
-            is_blocking: row.is_blocking,
-            enabled: row.enabled,
-          })
-          .eq("id", row.id);
-        if (error) throw error;
+        if (row.id) {
+          const { error } = await appVersions()
+            .update({ ...values(row), updated_at: new Date().toISOString() })
+            .eq("id", row.id);
+          if (error) throw error;
+          saved.push(row);
+        } else {
+          // First save for this platform. company_id defaults to the caller's
+          // tenant; (company_id, platform) is unique, so a second concurrent
+          // save cannot create a duplicate.
+          const { data, error } = await appVersions()
+            .insert({ platform: row.platform, ...values(row) })
+            .select("*")
+            .single();
+          if (error) throw error;
+          saved.push(data as AppVersionRow);
+        }
       }
+      setRows(withAllPlatforms(saved));
       toast({ title: "App versions saved" });
     } catch (err) {
       toast({
@@ -125,7 +170,7 @@ export default function AppVersionManager() {
 
       <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
         {rows.map((row) => (
-          <Card key={row.id} className="border-border">
+          <Card key={row.platform} className="border-border">
             <CardHeader className="pb-3">
               <div className="flex items-center justify-between">
                 <CardTitle className="flex items-center gap-2 text-base">
@@ -157,7 +202,7 @@ export default function AppVersionManager() {
                     id={`${row.id}-min`}
                     value={row.minimum_version}
                     onChange={(e) =>
-                      updateRow(row.id, { minimum_version: e.target.value })
+                      updateRow(row.platform, { minimum_version: e.target.value })
                     }
                     placeholder="1.0.0"
                   />
@@ -170,7 +215,7 @@ export default function AppVersionManager() {
                     id={`${row.id}-latest`}
                     value={row.latest_version}
                     onChange={(e) =>
-                      updateRow(row.id, { latest_version: e.target.value })
+                      updateRow(row.platform, { latest_version: e.target.value })
                     }
                     placeholder="1.1.0"
                   />
@@ -184,7 +229,7 @@ export default function AppVersionManager() {
                 <Input
                   id={`${row.id}-url`}
                   value={row.store_url || ""}
-                  onChange={(e) => updateRow(row.id, { store_url: e.target.value })}
+                  onChange={(e) => updateRow(row.platform, { store_url: e.target.value })}
                   placeholder="https://..."
                 />
               </div>
@@ -197,7 +242,7 @@ export default function AppVersionManager() {
                   id={`${row.id}-notes`}
                   value={row.release_notes || ""}
                   onChange={(e) =>
-                    updateRow(row.id, { release_notes: e.target.value })
+                    updateRow(row.platform, { release_notes: e.target.value })
                   }
                   rows={3}
                   placeholder="What's new in this version..."
@@ -214,7 +259,7 @@ export default function AppVersionManager() {
                 <Switch
                   checked={row.is_blocking}
                   onCheckedChange={(checked) =>
-                    updateRow(row.id, { is_blocking: checked })
+                    updateRow(row.platform, { is_blocking: checked })
                   }
                 />
               </div>
@@ -229,7 +274,7 @@ export default function AppVersionManager() {
                 <Switch
                   checked={row.enabled}
                   onCheckedChange={(checked) =>
-                    updateRow(row.id, { enabled: checked })
+                    updateRow(row.platform, { enabled: checked })
                   }
                 />
               </div>

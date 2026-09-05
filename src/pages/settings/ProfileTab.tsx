@@ -107,7 +107,9 @@ function ProfileContent() {
               <UserCircle className="h-6 w-6 text-primary-foreground" />
             </div>
             <div>
-              <h3 className="text-base font-bold text-foreground">{profile?.full_name || "Loading..."}</h3>
+              {/* `profile` is null only while loading; a loaded profile with no name
+                  is a person who has not filled it in yet, not a spinner. */}
+              <h3 className="text-base font-bold text-foreground">{profile ? (profile.full_name || "Add your name below") : "Loading..."}</h3>
               <p className="text-sm text-muted-foreground">{roleLabel}</p>
             </div>
           </div>

@@ -219,9 +219,9 @@ export default function Settings() {
       <div className="w-full flex gap-4 p-4 pb-24">
         <aside className="w-64 shrink-0 hidden md:block">
           <div className="rounded-2xl glass-panel overflow-hidden sticky top-4">
-            <div className="pool-gradient px-4 py-3">
-              <div className="text-sm font-bold tracking-wide text-primary-foreground">Settings</div>
-              <div className="text-[11px] text-primary-foreground/80">Configure your workspace</div>
+            <div className="bg-card border-b border-border px-4 py-3">
+              <div className="font-display text-sm font-bold text-heading">Settings</div>
+              <div className="text-[11px] text-muted-foreground">Configure your workspace</div>
             </div>
             <div className="p-3 space-y-4">
               {businessItems.length > 0 && <div>
@@ -343,8 +343,8 @@ export default function Settings() {
 
         <main className={`flex-1 hidden md:block ${effectiveSection === "users" || effectiveSection === "data" || effectiveSection === "audit-log" ? "w-full" : "max-w-3xl"}`}>
           <div className="rounded-2xl glass-panel overflow-hidden">
-            <div className="pool-gradient px-4 py-3">
-              <div className="text-sm font-bold tracking-wide text-primary-foreground">
+            <div className="bg-card border-b border-border px-4 py-3">
+              <div className="font-display text-sm font-bold text-heading">
                 {currentItem?.label ?? "Company Settings"}
               </div>
             </div>
