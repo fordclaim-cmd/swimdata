@@ -1178,7 +1178,8 @@ export default function Leads() {
       />
       {creatingLead && (
         <div className="fixed inset-y-0 right-0 z-50 w-full sm:w-[520px] max-w-full border-l border-border bg-[var(--rail-bg)] shadow-[var(--elevation-3)] flex flex-col animate-in slide-in-from-right duration-200">
-          <div className="flex-1 overflow-y-auto">
+          {/* safe center: a short form floats mid-panel; a tall one top-aligns and scrolls. */}
+          <div className="flex flex-1 flex-col overflow-y-auto [justify-content:safe_center]">
             <LeadCreatePanel
               onClose={() => setCreatingLead(false)}
               onCreated={handleCreated}
