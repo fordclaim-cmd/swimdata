@@ -2,7 +2,7 @@ import { lazy, Suspense, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useAuth } from "@/hooks/useAuth";
 import {
-  LogOut, Users, SlidersHorizontal, Bell, DatabaseBackup, UserCircle, Plug,
+  LogOut, Users, SlidersHorizontal, DatabaseBackup, UserCircle, Plug,
   Building2, Palette, Briefcase, Package, CreditCard, Receipt, Bot,
   ChevronRight, History, Eye, Mail, Smartphone, Wallet,
 } from "lucide-react";
@@ -23,7 +23,6 @@ const BrandingTab = lazy(() => import("@/pages/settings/BrandingTab"));
 const ExpenseTrackingTab = lazy(() => import("@/pages/settings/ExpenseTrackingTab"));
 const CompanyTab = lazy(() => import("@/pages/settings/CompanyTab"));
 const ProfileTab = lazy(() => import("@/pages/settings/ProfileTab"));
-const NotificationsTab = lazy(() => import("@/pages/settings/NotificationsTab"));
 const IntegrationsTab = lazy(() => import("@/pages/settings/IntegrationsTab"));
 const BusinessProfilesTab = lazy(() => import("@/pages/settings/BusinessProfilesTab"));
 const ProductsServicesTab = lazy(() => import("@/pages/settings/ProductsServicesTab"));
@@ -50,7 +49,6 @@ const TAB_IMPORTS: Partial<Record<SettingsSection, () => Promise<unknown>>> = {
   "expense-tracking": () => import("@/pages/settings/ExpenseTrackingTab"),
   "company-settings": () => import("@/pages/settings/CompanyTab"),
   profile: () => import("@/pages/settings/ProfileTab"),
-  notifications: () => import("@/pages/settings/NotificationsTab"),
   integrations: () => import("@/pages/settings/IntegrationsTab"),
   "business-profiles": () => import("@/pages/settings/BusinessProfilesTab"),
   "products-services": () => import("@/pages/settings/ProductsServicesTab"),
@@ -117,7 +115,6 @@ export default function Settings() {
   const accountItems = [
     { id: "profile", label: "Profile", icon: UserCircle },
     ...(isAdmin || isManager ? [{ id: "users", label: "Manage Team", icon: Users }] : []),
-    ...(showAdminSection ? [{ id: "notifications", label: "Notifications", icon: Bell }] : []),
     ...(isAdmin ? [{ id: "data", label: "Import / Export", icon: DatabaseBackup }] : []),
     ...(isAdmin ? [{ id: "duplicates", label: "Duplicate Cleanup", icon: Users }] : []),
     ...(isAdmin ? [{ id: "integrations", label: "Integrations", icon: Plug }] : []),
@@ -177,7 +174,6 @@ export default function Settings() {
       case "billing": return isAdmin ? <BillingTab /> : <ProfileTab />;
       case "profile": return <ProfileTab />;
       case "users": return <ManageTeamTab />;
-      case "notifications": return <NotificationsTab />;
       case "data": return (
         <div className="space-y-6">
           <h2 className="text-xl font-bold text-foreground">Import / Export</h2>

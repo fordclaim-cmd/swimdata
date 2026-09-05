@@ -200,11 +200,9 @@ function UserDetailView({
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
   const [username, setUsername] = useState("");
-  const [mobileNumber, setMobileNumber] = useState("");
-  const [postalCode, setPostalCode] = useState("");
-  const [province, setProvince] = useState("");
-  const [laborRate, setLaborRate] = useState("");
-  const [payType, setPayType] = useState("hourly");
+  // Mobile number, postal code, province, labor cost and pay type used to be collected here
+  // and sent nowhere: invite-user and update-user take email, name, type and
+  // role. Fields that vanish on save are worse than no fields.
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [role, setRole] = useState<AccessLevel>("agent");
@@ -324,10 +322,6 @@ function UserDetailView({
               <Label className="text-xs text-muted-foreground">Last name</Label>
               <Input value={lastName} onChange={(e) => setLastName(e.target.value)} />
             </div>
-            <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">Mobile number</Label>
-              <PhoneInput value={mobileNumber} onChange={setMobileNumber} />
-            </div>
             {!isNew && (
               <div className="space-y-1.5">
                 <Label className="text-xs text-muted-foreground">New Password</Label>
@@ -369,44 +363,6 @@ function UserDetailView({
             <div className="space-y-1.5">
               <Label className="text-xs text-muted-foreground">Email address</Label>
               <Input type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
-            </div>
-            <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">Postal code</Label>
-              <Input value={postalCode} onChange={(e) => setPostalCode(e.target.value)} />
-            </div>
-            <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">Multidevice number or alias email</Label>
-              <Input placeholder="Optional" />
-            </div>
-            <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">Province</Label>
-              <Input value={province} onChange={(e) => setProvince(e.target.value)} />
-            </div>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* Labor Cost */}
-      <Card className="border-border">
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base font-semibold">Labor cost</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="grid grid-cols-2 gap-4">
-            <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">Cost rate</Label>
-              <Input type="number" value={laborRate} onChange={(e) => setLaborRate(e.target.value)} placeholder="$0.00" />
-            </div>
-            <div className="space-y-1.5">
-              <Label className="text-xs text-muted-foreground">Pay type</Label>
-              <Select value={payType} onValueChange={setPayType}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="hourly">Hourly</SelectItem>
-                  <SelectItem value="salary">Salary</SelectItem>
-                  <SelectItem value="flat_rate">Flat Rate</SelectItem>
-                </SelectContent>
-              </Select>
             </div>
           </div>
         </CardContent>
