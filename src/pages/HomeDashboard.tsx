@@ -635,6 +635,8 @@ export default function HomeDashboard() {
   const showPipeline = !!user?.id && PIPELINE_ENABLED_USER_IDS.includes(user.id);
   const navigate = useNavigate();
   const [activePanel, setActivePanel] = useState<DrillPanel>(null);
+  /** Day the route board has picked; the operations panel follows it. */
+  const [opsDay, setOpsDay] = useState(() => new Date());
 
   const togglePanel = (panel: DrillPanel) => {
     setActivePanel(prev => prev === panel ? null : panel);
@@ -1181,9 +1183,11 @@ export default function HomeDashboard() {
           {canManage ? (
             <>
               {/* Week at a glance, with prev/next. Cycling forward materialises
-                  that week's visits from the route cadence. */}
-              <WeeklyRouteBoard />
-              <TodaysOperationsPanel />
+                  that week's visits from the route cadence. Picking a day column
+                  drives the operations panel underneath, so the two read as one
+                  instrument rather than a week table above an unrelated today. */}
+              <WeeklyRouteBoard selectedDate={opsDay} onSelectDay={setOpsDay} />
+              <TodaysOperationsPanel date={opsDay} onBackToToday={() => setOpsDay(new Date())} />
             </>
           ) : (
             <button
