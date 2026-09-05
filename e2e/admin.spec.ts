@@ -85,7 +85,6 @@ const TABS: Tab[] = [
   // Deliberately query-less: the notification toggles were removed because none
   // of the preferences had an emission point. Kept in the table so that if
   // somebody re-adds a query here, it gets the same treatment as the rest.
-  { id: "notifications", heading: /^notifications$/i, resource: null },
 ];
 
 /**

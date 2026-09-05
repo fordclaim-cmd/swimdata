@@ -413,7 +413,7 @@ test("the screens this suite opens fire no mount-time query the database rejects
     ...[
       "company-settings", "branding", "business-profiles", "products-services",
       "custom-fields", "online-payments", "expense-tracking", "client-hub",
-      "payments", "billing", "profile", "users", "notifications", "data",
+      "payments", "billing", "profile", "users", "data",
       "duplicates", "integrations", "app-versions", "audit-log", "email-log",
     ].map((t) => `/settings?tab=${t}`),
     // Detail screens, which is where a select string gets long enough to drift.

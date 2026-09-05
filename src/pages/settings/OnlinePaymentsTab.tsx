@@ -402,13 +402,13 @@ function OnlinePaymentsContent() {
             </div>
           </div>
           <Separator />
-          <button className="flex items-center justify-between w-full text-left py-2" onClick={() => toast({ title: "ACH bank payment limits", description: "Configure limits for ACH bank transfers in your Stripe dashboard." })}>
+          <button className="flex items-center justify-between w-full text-left py-2" onClick={() => openExternal("https://dashboard.stripe.com/settings/payment_methods")}>
             <span className="text-sm text-foreground">ACH bank payment limits</span>
-            <ChevronRight className="h-4 w-4 text-muted-foreground" />
+            <ExternalLink className="h-4 w-4 text-muted-foreground" />
           </button>
-          <button className="flex items-center justify-between w-full text-left py-2" onClick={() => toast({ title: "Card payment limits", description: "Configure limits for card payments in your Stripe dashboard." })}>
+          <button className="flex items-center justify-between w-full text-left py-2" onClick={() => openExternal("https://dashboard.stripe.com/settings/payment_methods")}>
             <span className="text-sm text-foreground">Card payment limits</span>
-            <ChevronRight className="h-4 w-4 text-muted-foreground" />
+            <ExternalLink className="h-4 w-4 text-muted-foreground" />
           </button>
         </CardContent>
       </Card>
