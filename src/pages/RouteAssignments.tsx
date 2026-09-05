@@ -337,27 +337,30 @@ export default function RouteAssignments() {
 
   return (
     <div className="p-4 w-full">
-      <div className="flex items-start justify-between mb-4 flex-wrap gap-2">
-        <div>
-          <h1 className="text-2xl font-extrabold text-foreground tracking-tight">Route Assignments</h1>
-          <p className="text-sm text-muted-foreground mt-0.5">Assign pools to technicians by day of week</p>
+      {/* Header: same card as Schedule and the Lead Pipeline */}
+      <div className="rounded-2xl glass-panel overflow-hidden mb-4">
+        <div className="bg-card px-4 py-5 flex items-center justify-between gap-3 flex-wrap">
+          <div className="min-w-0">
+            <h1 className="font-display text-2xl font-bold text-heading tracking-normal truncate">Route Assignments</h1>
+            <p className="text-sm text-muted-foreground mt-0.5">Assign pools to technicians by day of week</p>
+          </div>
         </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-[380px_1fr] gap-4">
         <div className="rounded-2xl glass-panel overflow-hidden min-w-0">
-          <div className="pool-gradient px-4 py-3 space-y-2.5">
+          <div className="bg-card border-b border-border px-4 py-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-bold text-primary-foreground tracking-tight">Weekly Assignments</h2>
+              <h2 className="text-sm font-bold text-foreground tracking-tight">Weekly Assignments</h2>
               <div className="flex gap-2 text-[11px] font-semibold">
-                <button onClick={expandAll} className="text-primary-foreground hover:text-primary-foreground/80 transition-colors">+ Expand all</button>
-                <span className="text-primary-foreground/40">·</span>
-                <button onClick={collapseAll} className="text-primary-foreground hover:text-primary-foreground/80 transition-colors">— Collapse all</button>
+                <button onClick={expandAll} className="text-foreground hover:text-primary/80 transition-colors">+ Expand all</button>
+                <span className="text-muted-foreground/50">·</span>
+                <button onClick={collapseAll} className="text-foreground hover:text-primary/80 transition-colors">— Collapse all</button>
               </div>
             </div>
             <div className="flex gap-2">
               <Select value={filterTech} onValueChange={setFilterTech}>
-                <SelectTrigger className="h-9 flex-1 bg-primary-foreground/10 border-primary-foreground/20 text-primary-foreground text-xs [&>svg]:text-primary-foreground/70">
+                <SelectTrigger className="h-9 flex-1 text-xs">
                   <SelectValue placeholder="All Techs" />
                 </SelectTrigger>
                 <SelectContent>
@@ -368,7 +371,7 @@ export default function RouteAssignments() {
                 </SelectContent>
               </Select>
               <Select value={filterDay} onValueChange={setFilterDay}>
-                <SelectTrigger className="h-9 flex-1 bg-primary-foreground/10 border-primary-foreground/20 text-primary-foreground text-xs [&>svg]:text-primary-foreground/70">
+                <SelectTrigger className="h-9 flex-1 text-xs">
                   <SelectValue placeholder="All Days" />
                 </SelectTrigger>
                 <SelectContent>
