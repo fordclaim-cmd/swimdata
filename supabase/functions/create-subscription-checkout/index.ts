@@ -32,6 +32,16 @@ function priceIdFor(plan: PlanId, interval: Interval): string {
   const key = `STRIPE_PRICE_${plan.toUpperCase()}_${interval.toUpperCase()}`;
   const price = Deno.env.get(key);
   if (!price) throw new Error(`${key} is not configured`);
+  // A product id is the mistake that was live on 2026-09-11:
+  // STRIPE_PRICE_STARTER_MONTH held a prod_ id, so every Starter checkout
+  // died inside Stripe with "No such price" and the office saw a bare 500.
+  // Name the mistake at the source instead.
+  if (!price.startsWith("price_")) {
+    throw new Error(
+      `${key} must be a Stripe price id (price_...), not "${price.slice(0, 5)}...". ` +
+        "Copy the price id from the product's pricing table in the Stripe dashboard.",
+    );
+  }
   return price;
 }
 

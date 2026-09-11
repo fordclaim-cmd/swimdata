@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { supabase } from "@/integrations/supabase/client";
+import { useAuth } from "@/hooks/useAuth";
 
 /* ------------------------------------------------------------------ */
 /* Self-serve signup. The B1 provisioning trigger creates the company  */
@@ -33,6 +34,12 @@ type Step = (typeof STEPS)[number];
 
 export default function SignupStart() {
   const navigate = useNavigate();
+  // A browser that still holds a session (a test account, an old login) must
+  // not quietly sign up a second user underneath it: signUp would swap the
+  // session and the person would land on the wrong company's paywall with no
+  // idea why. Say who is signed in and offer the two honest exits.
+  const { user: signedInUser, loading: authLoading, signOut } = useAuth();
+  const alreadySignedIn = !authLoading && !!signedInUser;
   const [step, setStep] = useState<Step>("Your plan");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -156,7 +163,7 @@ export default function SignupStart() {
       <section className="py-16 md:py-24">
         <div className="mx-auto max-w-3xl px-4">
           {/* Progress header */}
-          <div className="mb-8">
+          {!alreadySignedIn && <div className="mb-8">
             <div className="flex items-center justify-between text-sm text-slate-500">
               <span>Step {currentStepIdx + 1} of {STEPS.length}</span>
               <span className="font-medium text-sky-700">{STEPS[currentStepIdx]}</span>
@@ -167,9 +174,26 @@ export default function SignupStart() {
                 style={{ width: `${((currentStepIdx + 1) / STEPS.length) * 100}%` }}
               />
             </div>
-          </div>
+          </div>}
 
-          {done ? (
+          {alreadySignedIn ? (
+            <div className="rounded-2xl border bg-white p-8 text-center shadow-sm">
+              <User className="mx-auto size-10 text-sky-600" />
+              <h1 className="mt-4 text-xl font-bold">You&apos;re already signed in</h1>
+              <p className="mt-2 text-sm text-slate-600">
+                This browser is signed in as <strong>{signedInUser?.email}</strong>. To create a
+                separate company, sign out first. To keep using that account, go to your dashboard.
+              </p>
+              <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:justify-center">
+                <Button type="button" variant="outline" onClick={() => void signOut()}>
+                  Sign out and start fresh
+                </Button>
+                <Button type="button" onClick={() => navigate("/home")}>
+                  Go to my dashboard
+                </Button>
+              </div>
+            </div>
+          ) : done ? (
             <div className="rounded-2xl border bg-white p-8 text-center shadow-sm">
               <MailCheck className="mx-auto size-10 text-green-600" />
               <h1 className="mt-4 text-xl font-bold">Check your inbox</h1>
