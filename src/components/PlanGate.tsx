@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { Lock, CreditCard, AlertTriangle, Clock } from "lucide-react";
+import { Lock, CreditCard, AlertTriangle, Clock, LogOut } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 import { useCompany } from "@/hooks/useCompany";
 import { supabase } from "@/integrations/supabase/client";
 import { Button } from "@/components/ui/button";
+import { functionErrorMessage } from "@/lib/function-error";
 import { toast } from "sonner";
 import { isNative } from "@/lib/native";
 import NativePlanNotice from "@/components/NativePlanNotice";
@@ -50,7 +51,7 @@ const COPY: Record<string, { title: string; body: string; icon: typeof Lock }> =
 
 export default function PlanGate({ children }: { children: React.ReactNode }) {
   const { hasAccess, blockedReason, company } = useCompany();
-  const { isAdmin } = useAuth();
+  const { isAdmin, user, signOut } = useAuth();
   const [busy, setBusy] = useState(false);
 
   if (hasAccess || !blockedReason) return <>{children}</>;
@@ -69,7 +70,7 @@ export default function PlanGate({ children }: { children: React.ReactNode }) {
       if (!data?.url) throw new Error("Stripe did not return a checkout URL.");
       window.location.assign(data.url as string);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Couldn't open checkout.");
+      toast.error(await functionErrorMessage(err, "Couldn't open checkout."));
       setBusy(false);
     }
   }
@@ -123,6 +124,24 @@ export default function PlanGate({ children }: { children: React.ReactNode }) {
             Contact support
           </a>
         )}
+
+        {/* Whose door this is, and a way out. This gate replaces the whole
+            shell, so the avatar menu's Sign out is not on screen: a person
+            whose browser still held a test or old account had no way to reach
+            the login page, and "Sign up" bounced straight back here. */}
+        <div className="mt-6 border-t border-border pt-4">
+          <p className="text-xs text-muted-foreground">
+            Signed in as <span className="font-medium text-foreground">{user?.email ?? "…"}</span>
+            {company?.name ? <> · {company.name}</> : null}
+          </p>
+          <button
+            type="button"
+            onClick={() => void signOut()}
+            className="mt-2 inline-flex items-center gap-1.5 text-sm font-medium text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 rounded"
+          >
+            <LogOut className="h-4 w-4" aria-hidden="true" /> Not you? Sign out
+          </button>
+        </div>
       </div>
     </div>
   );
