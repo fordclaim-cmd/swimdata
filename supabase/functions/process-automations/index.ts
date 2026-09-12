@@ -3,6 +3,7 @@ import { appUrl } from "../_shared/app-url.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.98.0";
 import { corsHeaders } from "https://esm.sh/@supabase/supabase-js@2.98.0/cors";
 import Stripe from "https://esm.sh/stripe@18.5.0";
+import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
 import { publishableKey } from "../_shared/anon-key.ts";
 
 /*
@@ -77,11 +78,28 @@ Deno.serve(async (req) => {
     const now = new Date();
     const todayStr = now.toISOString().split("T")[0];
 
-    // Lazy-init Stripe (once for the whole sweep, not once per tenant)
-    let stripe: any = null;
-    const getStripe = () => {
-      if (!stripe) stripe = new Stripe(Deno.env.get("STRIPE_SECRET_KEY") || "", { apiVersion: "2025-08-27.basil" });
-      return stripe;
+    // One Stripe client PER TENANT, bound to that tenant's connected account.
+    // Tenant invoices live on the connected account (direct charges), so the
+    // old platform-key retrieve with no Stripe-Account header answered "No
+    // such invoice" on every run: the hosted invoice URL never reached a
+    // reminder and the app link quietly took over. It also built the client
+    // from `STRIPE_SECRET_KEY || ""`, which hid a missing key behind an opaque
+    // "Neither apiKey nor config.authenticator provided". null = this tenant
+    // cannot be bound (not connected, charges not enabled, no key); remembered
+    // so a tenant is resolved once per sweep, not once per enrollment.
+    const tenantStripe = new Map<string, Stripe | null>();
+    const stripeFor = async (tenantId: string): Promise<Stripe | null> => {
+      if (tenantStripe.has(tenantId)) return tenantStripe.get(tenantId)!;
+      let client: Stripe | null = null;
+      try {
+        client = await connectedStripe(supabase, tenantId);
+      } catch (err) {
+        if (!(err instanceof ConnectNotReadyError)) {
+          console.error("process-automations: could not resolve the tenant's Stripe account", { tenantId, error: String(err) });
+        }
+      }
+      tenantStripe.set(tenantId, client);
+      return client;
     };
 
     // This is a platform-wide cron on a SERVICE-ROLE client, so RLS is off and
@@ -369,9 +387,16 @@ Deno.serve(async (req) => {
         if (invoice) {
           if (invoice.stripe_invoice_id) {
             try {
-              const stripeInv = await getStripe().invoices.retrieve(invoice.stripe_invoice_id);
-              if (stripeInv.hosted_invoice_url) paymentLink = stripeInv.hosted_invoice_url;
-            } catch { /* fall through */ }
+              const tenant = await stripeFor(companyId);
+              if (tenant) {
+                const stripeInv = await tenant.invoices.retrieve(invoice.stripe_invoice_id);
+                if (stripeInv.hosted_invoice_url) paymentLink = stripeInv.hosted_invoice_url;
+              }
+            } catch (err) {
+              console.error("hosted invoice URL lookup failed; using the app link instead", {
+                companyId, invoiceId: invoice.id, error: String(err),
+              });
+            }
           }
           if (!paymentLink) {
             // Legacy host, hard-coded. This runs when Stripe has no hosted
