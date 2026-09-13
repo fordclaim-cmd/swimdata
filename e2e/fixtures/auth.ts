@@ -6,7 +6,7 @@
 // baseline, which is the one thing the ratchet exists to prevent -- so the
 // rule is switched off for this file instead of the noise being pinned.
 /* eslint-disable react-hooks/rules-of-hooks */
-import { test as base, expect, type Page } from "@playwright/test";
+import { test as base, expect, type Page, type BrowserContext } from "@playwright/test";
 
 /**
  * Signed-in fixtures for the E2E suite.
@@ -197,7 +197,66 @@ interface RoleFixtures {
  * credentials. Those two accounts are optional setup, and a suite that goes red
  * because someone has not created them yet teaches people to ignore red.
  */
+/**
+ * OFF BY DEFAULT. Set E2E_EXTEND_EXPIRED_TRIAL=1 to use it.
+ *
+ * The e2e tenant is a trialing company. When its trial lapses, PlanGate
+ * replaces the whole app with the paywall and every spec fails on it, which
+ * says nothing about the feature under test. PlanGate is a client-only gate:
+ * no RLS policy reads trial state. So this rewrites the tenant's `companies`
+ * row IN THE TEST BROWSER ONLY, pushing an already-lapsed trial_ends_at 30
+ * days out. Nothing in the database changes, and a run without the flag still
+ * fails loudly on the paywall, which is the signal that the tenant needs
+ * extending (see e2e/README.md).
+ */
+const trialStubbed = new WeakSet<BrowserContext>();
+export async function extendExpiredTrial(context: BrowserContext): Promise<void> {
+  if (process.env.E2E_EXTEND_EXPIRED_TRIAL !== "1" || trialStubbed.has(context)) return;
+  trialStubbed.add(context);
+  await context.route(/\/rest\/v1\/companies(\?|$)/, async (route) => {
+    if (route.request().method() !== "GET") return route.fallback();
+    // A page that navigates or closes mid-fetch disposes the request; that is
+    // the test moving on, not a failure, so the handler just stops.
+    const response = await route.fetch().catch(() => null);
+    if (!response) return;
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      return route.fulfill({ response }).catch(() => undefined);
+    }
+    const extend = (row: Record<string, unknown> | null) =>
+      row &&
+      row.status === "trialing" &&
+      typeof row.trial_ends_at === "string" &&
+      Date.parse(row.trial_ends_at) <= Date.now()
+        ? { ...row, trial_ends_at: new Date(Date.now() + 30 * 86_400_000).toISOString() }
+        : row;
+    const patched = Array.isArray(body)
+      ? body.map((r) => extend(r as Record<string, unknown>))
+      : extend(body as Record<string, unknown> | null);
+    return route.fulfill({ response, json: patched }).catch(() => undefined);
+  });
+}
+
 export const test = base.extend<RoleFixtures>({
+  // Every context -- the default one and the ones specs open themselves --
+  // comes from browser.newContext, so the trial stub is applied there once.
+  browser: [
+    async ({ browser }, use) => {
+      if (process.env.E2E_EXTEND_EXPIRED_TRIAL === "1") {
+        const original = browser.newContext.bind(browser);
+        browser.newContext = async (options) => {
+          const context = await original(options);
+          await extendExpiredTrial(context);
+          return context;
+        };
+      }
+      await use(browser);
+    },
+    { scope: "worker" },
+  ],
+
   signedIn: async ({ page }, use) => {
     await login(page, getCreds("owner"));
     await use(page);
