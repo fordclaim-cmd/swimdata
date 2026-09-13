@@ -1032,16 +1032,9 @@ export default function Pools() {
         <ScrollSentinel sentinelRef={sentinelRef} hasMore={hasMore} visibleCount={visibleItems.length} totalCount={totalCount} />
       </div>
 
-      {/* Gold FAB — mobile only */}
-      {canEdit && (
-        <button
-          onClick={() => setShowAdd(true)}
-          className="md:hidden fixed bottom-20 right-4 h-14 w-14 rounded-full bg-amber-400 hover:bg-amber-500 active:scale-95 shadow-lg flex items-center justify-center z-40 transition-all"
-          aria-label="Add new location"
-        >
-          <Plus className="h-6 w-6 text-white" />
-        </button>
-      )}
+      {/* The global create button (MobileCreateFab) owns this corner on a phone,
+          and the header's + already opens this panel. A second, gold button
+          here sat underneath the blue one and could not be tapped. */}
 
       {/* New Location side panel: rail-coloured, content safe-centred, same as Clients */}
       {showAdd && (

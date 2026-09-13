@@ -228,13 +228,39 @@ function useGoogleMapsScript(apiKey: string): { isLoaded: boolean; loadError: Er
     if (!apiKey) return;
     setIsLoaded(false);
     const win = window as any;
-    if (win.google?.maps) { setIsLoaded(true); return; }
+    let cancelled = false;
+    // "Loaded" means google.maps.Map exists, never just that `google.maps`
+    // does. With `loading=async` the bootstrap defines google.maps (with
+    // importLibrary) well before the Map class is attached, and this effect
+    // reaches that state three ways: a script another page already injected
+    // (RouteDashboard uses the same bootstrap), the script left in the DOM
+    // after navigating away and back, and React StrictMode's second effect
+    // run finding the tag the first run appended. Each of those used to report
+    // loaded on sight, so `new maps.Map` threw "not a constructor", the throw
+    // was routed to gm_authFailure, and the tech's Map tab ended on a panel
+    // blaming the API key. Checked on web and in the iOS shell 2026-09-13.
+    const whenMapsReady = (): boolean => {
+      const g = win.google?.maps;
+      if (!g) return false;
+      if (typeof g.Map === "function") {
+        if (!cancelled) setIsLoaded(true);
+        return true;
+      }
+      if (typeof g.importLibrary === "function") {
+        g.importLibrary("maps")
+          .then(() => { if (!cancelled) setIsLoaded(true); })
+          .catch(() => { if (!cancelled) setLoadError(new Error("Google Maps failed to load")); });
+        return true;
+      }
+      return false;
+    };
+    if (whenMapsReady()) return () => { cancelled = true; };
     const existing = document.getElementById("google-maps-script") as HTMLScriptElement | null;
     const waitForGoogle = () => {
-      if (win.google?.maps) { setIsLoaded(true); return; }
+      if (cancelled || whenMapsReady()) return;
       window.setTimeout(waitForGoogle, 100);
     };
-    if (existing) { waitForGoogle(); return; }
+    if (existing) { waitForGoogle(); return () => { cancelled = true; }; }
     // `loading=async` (set on the script URL below) means this callback fires
     // when the BOOTSTRAP is ready, not when google.maps.Map exists. The Map
     // class is attached only after importLibrary("maps") resolves. Reporting
@@ -242,14 +268,7 @@ function useGoogleMapsScript(apiKey: string): { isLoaded: boolean; loadError: Er
     // against undefined and threw "maps.Map is not a constructor" on every
     // page load -- the smoke test caught it. Wait for the library, then report.
     win.__poolieGoogleMapsReady = () => {
-      const g = win.google?.maps;
-      if (g && typeof g.importLibrary === "function") {
-        g.importLibrary("maps")
-          .then(() => setIsLoaded(true))
-          .catch(() => setLoadError(new Error("Google Maps failed to load")));
-      } else {
-        setIsLoaded(true);
-      }
+      if (!whenMapsReady() && !cancelled) setLoadError(new Error("Google Maps failed to load"));
     };
     const params = new URLSearchParams({
       key: apiKey,
@@ -260,8 +279,9 @@ function useGoogleMapsScript(apiKey: string): { isLoaded: boolean; loadError: Er
     script.id = "google-maps-script";
     script.src = `https://maps.googleapis.com/maps/api/js?${params.toString()}`;
     script.async = true;
-    script.onerror = () => setLoadError(new Error("Google Maps failed to load"));
+    script.onerror = () => { if (!cancelled) setLoadError(new Error("Google Maps failed to load")); };
     document.head.appendChild(script);
+    return () => { cancelled = true; };
   }, [apiKey]);
   return { isLoaded, loadError };
 }
