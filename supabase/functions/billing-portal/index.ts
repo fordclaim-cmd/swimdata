@@ -33,7 +33,7 @@ Deno.serve(async (req) => {
 
     const { data: company, error } = await caller.supabase
       .from("companies")
-      .select("stripe_platform_customer_id")
+      .select("stripe_platform_customer_id, stripe_subscription_id")
       .eq("id", caller.companyId)
       .maybeSingle();
 
@@ -43,7 +43,13 @@ Deno.serve(async (req) => {
     }
 
     const customerId = company?.stripe_platform_customer_id as string | null;
-    if (!customerId) {
+    // A Stripe customer is not a subscription. create-subscription-checkout
+    // creates the customer before Stripe Checkout opens, so an owner who
+    // started checkout and walked away (or whose checkout failed) has a
+    // customer id and nothing else. Sending that account into the portal
+    // showed an empty page with nothing to manage; the Billing tab needs the
+    // 409 to offer checkout instead.
+    if (!customerId || !company?.stripe_subscription_id) {
       // Never subscribed — there is nothing for the portal to show. The caller
       // should be sent to checkout instead.
       return json(
