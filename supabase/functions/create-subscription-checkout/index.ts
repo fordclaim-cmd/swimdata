@@ -73,6 +73,13 @@ Deno.serve(async (req) => {
       return json({ error: `Unknown billing interval "${interval}".` }, 400);
     }
 
+    // Resolve the price before anything touches Stripe. It used to be read
+    // inside sessions.create, AFTER a Stripe customer had been created and
+    // saved, so a misconfigured price secret left a customer on the company
+    // for every failed attempt -- which in turn sent a never-subscribed account
+    // into an empty billing portal.
+    const priceId = priceIdFor(planId, interval);
+
     const stripeKey = Deno.env.get("STRIPE_SECRET_KEY");
     if (!stripeKey) return json({ error: "Billing is not configured yet." }, 503);
     const stripe = new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" });
@@ -161,7 +168,7 @@ Deno.serve(async (req) => {
     const session = await stripe.checkout.sessions.create({
       mode: "subscription",
       customer: customerId,
-      line_items: [{ price: priceIdFor(planId, interval), quantity: 1 }],
+      line_items: [{ price: priceId, quantity: 1 }],
       client_reference_id: caller.companyId,
       allow_promotion_codes: true,
       billing_address_collection: "auto",

@@ -855,6 +855,13 @@ test.describe("platform billing — the pool company's own subscription", () => 
     // and the company's payment method. A VALID plan is used, so this proves
     // the role check rather than the validation — and because the role check
     // runs first, no Stripe Customer is created by the attempt.
+    // Compared before and after, not against null: an owner who once opened
+    // checkout legitimately leaves a customer id behind, and that says
+    // nothing about what a dispatcher can do.
+    const customerBefore = ((await restSelect(
+      signedInAsManager,
+      "companies?select=stripe_platform_customer_id&limit=1",
+    )) as Array<{ stripe_platform_customer_id: string | null }>)[0]?.stripe_platform_customer_id ?? null;
     const checkout = await invokeFunction(signedInAsManager, "create-subscription-checkout", {
       plan_id: "starter",
       interval: "month",
@@ -869,9 +876,9 @@ test.describe("platform billing — the pool company's own subscription", () => 
       "companies?select=stripe_platform_customer_id,stripe_subscription_id&limit=1",
     )) as Array<{ stripe_platform_customer_id: string | null; stripe_subscription_id: string | null }>;
     expect(
-      company?.stripe_platform_customer_id,
-      "a refused checkout still created a Stripe customer",
-    ).toBeNull();
+      company?.stripe_platform_customer_id ?? null,
+      "a refused checkout created or changed the Stripe customer",
+    ).toBe(customerBefore);
   });
 });
 
