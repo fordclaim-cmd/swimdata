@@ -158,6 +158,7 @@ the authoritative list.
 | `billing.spec.ts` | 7 | Settings → Billing and Settings → Payments, kept distinct |
 | `roles.spec.ts` | 13 | What owner / manager / technician can each actually reach |
 | `money.spec.ts` | 22 | Who can take a homeowner's card and where it lands: the fail-closed Connect gate, platform billing, webhook signatures, manual refunds |
+| `ios-shell.spec.ts` | 8 | The iOS app shell only (`ios` project): login-only entry, no signup or purchase anywhere, the tech tab bar, the paywall's sign-out, no sideways scroll at 375px, offline banner, Stripe links through the in-app browser |
 | `fixtures/auth.ts` | — | `signedIn` / `signedInWithoutConnect` fixtures and credential masking |
 | `fixtures/network.ts` | — | Request/response assertions, incl. `schemaFailures()` |
 | `fixtures/nav.ts` | — | `openFirstRow()` — opens a list row that has no `<a href>` |
@@ -166,6 +167,34 @@ the authoritative list.
 | `provision-test-no-connect.sql` | — | The second, never-onboarded tenant the fail-closed money tests run against |
 
 64 tests, run against desktop Chrome and a Pixel 7 profile — 128 total.
+
+## When the test tenant's trial runs out
+
+*My Pool Company* is a trialing tenant. When `trial_ends_at` passes, PlanGate
+replaces the whole app with the paywall and nearly every spec fails on it. The
+real fix is to push the trial out (or comp the tenant) in the Supabase SQL
+editor:
+
+```sql
+update public.companies set trial_ends_at = now() + interval '10 years'
+ where name = 'My Pool Company' and status = 'trialing' and stripe_subscription_id is null;
+```
+
+Until that is done, `E2E_EXTEND_EXPIRED_TRIAL=1` runs the suite anyway. It
+rewrites the tenant's `companies` row **in the test browser only** (PlanGate is a
+client-side gate; no RLS policy reads trial state), so nothing in the database
+changes. It is off by default on purpose: a run without it still fails loudly on
+the paywall. A spec that opens its own page outside the fixtures opts in with
+`extendExpiredTrial(page.context())`, as `lifecycle.spec.ts` does.
+
+## The iOS project
+
+`ios` runs `ios-shell.spec.ts` in WebKit on an iPhone 15 profile, with
+`window.CapacitorCustomPlatform = { name: "ios" }` set before the app loads.
+Capacitor then reports the iOS platform, so every `isNative()` branch takes its
+iOS side while plugins fall back to their web implementations. It proves what the
+shell shows and where it routes; it cannot prove a camera, a background upload
+or a push token on a device. One-time setup: `npx playwright install webkit`.
 
 ## Two things worth knowing about the fixtures
 

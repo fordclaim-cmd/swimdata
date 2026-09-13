@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { getCreds, login } from "./fixtures/auth";
+import { extendExpiredTrial, getCreds, login } from "./fixtures/auth";
 import { invokeFunction, restSelect, restWrite } from "./fixtures/api";
 import { NetworkWatcher, settle } from "./fixtures/network";
 
@@ -189,6 +189,8 @@ test.beforeAll(async ({ browser }) => {
   // catalog-picker sheet, which is a different flow deserving its own spec
   // rather than a fork in this one.
   page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  // This spec opens its own page outside the auth fixture, so it opts in here.
+  await extendExpiredTrial(page.context());
   await login(page, getCreds("owner"));
 
   // Sweep anything a previous run could not clean up after itself. Without

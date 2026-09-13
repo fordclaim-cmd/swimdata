@@ -29,10 +29,14 @@ export default defineConfig({
   },
 
   projects: [
-    { name: "chromium", use: { ...devices["Desktop Chrome"] } },
+    { name: "chromium", testIgnore: /ios-shell\.spec\.ts/, use: { ...devices["Desktop Chrome"] } },
     // A tech's actual device. Route and visit screens are phone-first, so
     // desktop-only coverage would miss the layout they really use.
-    { name: "mobile", use: { ...devices["Pixel 7"] } },
+    { name: "mobile", testIgnore: /ios-shell\.spec\.ts/, use: { ...devices["Pixel 7"] } },
+    // The iOS app shell: WebKit on an iPhone profile, with Capacitor told it is
+    // running on iOS (see e2e/ios-shell.spec.ts). Only that spec runs here.
+    // One-time setup: `npx playwright install webkit`.
+    { name: "ios", testMatch: /ios-shell\.spec\.ts/, use: { ...devices["iPhone 15"] } },
   ],
 
   // Reuse a dev server if one is already up; otherwise start one.
