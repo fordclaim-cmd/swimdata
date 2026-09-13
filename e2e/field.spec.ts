@@ -224,10 +224,15 @@ const toasts = (page: Page) => page.getByRole("status");
  * to tap one record and then assert against another.
  */
 function directionsButton(page: Page, street: string) {
+  // Start from the street text and climb one XPath step to its row. The
+  // earlier `div:has(> button[...]).filter({ hasText })` asked Playwright to
+  // measure the inner text of every row on a 400-stop board; in WebKit that
+  // took longer than the click timeout, so the iPhone project could never tap
+  // the button even though the app rendered it at once.
   return page
-    .locator('div:has(> button[aria-label="Get directions"])')
-    .filter({ hasText: street })
-    .getByRole("button", { name: /get directions/i });
+    .getByText(street, { exact: false })
+    .locator('xpath=ancestor::div[button[@aria-label="Get directions"]][1]')
+    .locator('button[aria-label="Get directions"]');
 }
 
 test.describe("technician route board", () => {

@@ -77,6 +77,25 @@ function isPhone(page: Page): boolean {
 }
 
 /**
+ * Whether this job page offers Create Invoice, wherever the layout puts it.
+ * Desktop: a header button. Phone: the bottom bar's main button, unless Clock
+ * In holds that slot (an owner can clock in), in which case Create Invoice is
+ * an item on that bar's More actions menu. See the bottom bar in JobDetail.tsx.
+ */
+async function createInvoiceOffered(page: Page): Promise<boolean> {
+  if ((await vis(page.getByRole("button", { name: "Create Invoice" })).count()) > 0) return true;
+  if (!isPhone(page)) return false;
+  await vis(page.getByRole("button", { name: "More actions" })).first().click();
+  await page.getByRole("menuitem").first().waitFor();
+  const offered = (await page.getByRole("menuitem", { name: "Create Invoice" }).count()) > 0;
+  await page.keyboard.press("Escape");
+  return offered;
+}
+
+/** The invoice form's submit: "Save Invoice" on desktop, "Review and Send" on a phone. */
+const INVOICE_SUBMIT = /^(Save Invoice|Review and Send)$/;
+
+/**
  * The value half of a label/value pair.
  *
  * Both `DetailRow` (JobOverviewHeader) and `TotalsRow` (JobProductService)
@@ -157,7 +176,10 @@ async function searchJobs(page: Page, text: string): Promise<void> {
     await desktop.first().fill(text);
     return;
   }
-  await vis(page.getByRole("button", { name: "Search" })).first().click();
+  // Inside <main>: the tab bar has a "Search" tab too, and it is on screen
+  // before the Jobs header renders, so an unscoped lookup could tap the tab and
+  // leave the page.
+  await vis(page.locator("main").getByRole("button", { name: "Search", exact: true })).first().click();
   await vis(page.getByPlaceholder("Search jobs…", { exact: true })).first().fill(text);
 }
 
@@ -1761,10 +1783,10 @@ test.describe("a job in the trash", () => {
       signedIn.getByText("This job is in the trash"),
       "a live job is claiming to be in the trash",
     ).toHaveCount(0);
-    await expect(
-      vis(signedIn.getByRole("button", { name: "Create Invoice" })).first(),
+    expect(
+      await createInvoiceOffered(signedIn),
       "a live job did not offer Create Invoice, so its later absence proves nothing",
-    ).toBeVisible();
+    ).toBe(true);
     await expect(
       jobStatusSelect(signedIn).first(),
       "a live job did not give an admin the editable status control",
@@ -1849,7 +1871,7 @@ test.describe("a job in the trash", () => {
     await signedIn.goto(`/invoices/new?jobId=${job.id}`);
     await settle(signedIn);
     await expect(
-      vis(signedIn.getByRole("button", { name: "Save Invoice" })).first(),
+      vis(signedIn.getByRole("button", { name: INVOICE_SUBMIT })).first(),
       "the invoice form did not load for a LIVE job, so its later absence proves nothing",
     ).toBeVisible({ timeout: 20_000 });
 
@@ -1870,7 +1892,7 @@ test.describe("a job in the trash", () => {
     // Not a form that is merely hidden: there is nothing here to submit, and
     // nothing holding the deleted job's line items or its deposit credit.
     await expect(
-      vis(signedIn.getByRole("button", { name: "Save Invoice" })),
+      vis(signedIn.getByRole("button", { name: INVOICE_SUBMIT })),
       "the invoice form is still submittable for a deleted job",
     ).toHaveCount(0);
     await expect(
@@ -2065,10 +2087,7 @@ test.describe("a job in the trash", () => {
 
     // Everything the fence withdrew is offered again. A fence that cannot be
     // lifted is just a broken job.
-    await expect(
-      vis(signedIn.getByRole("button", { name: "Create Invoice" })).first(),
-      "Create Invoice did not come back after Restore",
-    ).toBeVisible();
+    expect(await createInvoiceOffered(signedIn), "Create Invoice did not come back after Restore").toBe(true);
     await expect(
       jobStatusSelect(signedIn).first(),
       "the status control did not come back after Restore",
@@ -2088,7 +2107,7 @@ test.describe("a job in the trash", () => {
     await signedIn.goto(`/invoices/new?jobId=${job.id}`);
     await settle(signedIn);
     await expect(
-      vis(signedIn.getByRole("button", { name: "Save Invoice" })).first(),
+      vis(signedIn.getByRole("button", { name: INVOICE_SUBMIT })).first(),
       "the invoice form still refuses a job that has been restored",
     ).toBeVisible({ timeout: 20_000 });
   });

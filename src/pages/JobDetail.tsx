@@ -2101,7 +2101,7 @@ export default function JobDetail() {
         )}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="outline" size="icon" className="h-11 w-11 shrink-0">
+            <Button variant="outline" size="icon" className="h-11 w-11 shrink-0" aria-label="More actions">
               <MoreHorizontal className="h-4 w-4" />
             </Button>
           </DropdownMenuTrigger>
