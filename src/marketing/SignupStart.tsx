@@ -89,7 +89,7 @@ export default function SignupStart() {
         password,
         options: {
           data: { company_name: companyName.trim(), full_name: fullName || undefined },
-          emailRedirectTo: `${window.location.origin}/auth`,
+          emailRedirectTo: `${window.location.origin}/email-confirmed`,
         },
       });
       if (error) throw error;

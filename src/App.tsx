@@ -48,6 +48,8 @@ function AppForwarder() {
 // Eager-load only what's needed for first paint (auth + landing redirect)
 import Auth from "./pages/Auth";
 import AcceptInvite from "./pages/AcceptInvite";
+import EmailConfirmed from "./pages/EmailConfirmed";
+import { CONFIRMATION_LINK_TYPES } from "@/lib/confirmation-links";
 
 // Lazy-load everything else (smaller initial bundle = faster TTI)
 const HomeDashboard = lazy(() => import("./pages/HomeDashboard"));
@@ -472,12 +474,34 @@ function ScrollToTop() {
   return null;
 }
 
+/**
+ * Confirmation emails sent before /email-confirmed existed point at the site
+ * root, /auth or /profile with ?token_hash=…&type=signup|email|email_change.
+ * Nothing on those pages reads the token, so the link confirmed nothing. Send
+ * any such link to the page that does, keeping the query intact.
+ */
+function confirmationLinkTarget(pathname: string, search: string): string | null {
+  if (pathname === "/email-confirmed" || !search) return null;
+  const params = new URLSearchParams(search);
+  const type = params.get("type");
+  if (!params.get("token_hash") || !type || !CONFIRMATION_LINK_TYPES.has(type)) return null;
+  return `/email-confirmed${search}`;
+}
+
 function AppRoutes() {
+  const { pathname, search } = useLocation();
+  // Rendered INSTEAD of the routes, not beside them. As a sibling, a signed-in
+  // visitor's AuthRoute redirect to /home committed in the same pass, ran its
+  // navigate after this one, and won: the token was dropped unverified.
+  const confirmationTarget = confirmationLinkTarget(pathname, search);
+  if (confirmationTarget) return <Navigate to={confirmationTarget} replace />;
+
   return (
     <>
       <ScrollToTop />
       <Routes>
         <Route path="/auth" element={<AuthRoute />} />
+        <Route path="/email-confirmed" element={<EmailConfirmed />} />
         <Route path="/accept-invite" element={<AcceptInvite />} />
         {/* Public marketing site (OnePolerApp face). CRM routes stay at their
             historical paths below so shipped native builds & bookmarks work;

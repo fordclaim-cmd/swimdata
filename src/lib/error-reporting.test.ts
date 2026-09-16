@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { isChunkLoadError } from "./error-reporting";
+import { isChunkLoadError, scrubSecretUrl } from "./error-reporting";
 
 describe("isChunkLoadError", () => {
   it("detects vite dynamic import failures", () => {
@@ -11,5 +11,18 @@ describe("isChunkLoadError", () => {
     expect(isChunkLoadError(new TypeError("Cannot read properties of undefined (reading 'id')"))).toBe(false);
     expect(isChunkLoadError(new Error("Rendered more hooks than during the previous render."))).toBe(false);
     expect(isChunkLoadError(null)).toBe(false);
+  });
+});
+
+describe("scrubSecretUrl", () => {
+  it("redacts auth link credentials in the query and the hash, and leaves everything else", () => {
+    expect(scrubSecretUrl("/email-confirmed?token_hash=abc123&type=signup")).toBe(
+      "/email-confirmed?token_hash=[redacted]&type=signup",
+    );
+    expect(scrubSecretUrl("https://x.test/accept-invite#access_token=aaa&refresh_token=bbb&type=invite")).toBe(
+      "https://x.test/accept-invite#access_token=[redacted]&refresh_token=[redacted]&type=invite",
+    );
+    expect(scrubSecretUrl("/auth?code=xyz")).toBe("/auth?code=[redacted]");
+    expect(scrubSecretUrl("/customers?tab=active&my_token_hash=keep")).toBe("/customers?tab=active&my_token_hash=keep");
   });
 });

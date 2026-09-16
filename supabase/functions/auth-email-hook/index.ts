@@ -8,6 +8,12 @@ import { MagicLinkEmail } from '../_shared/email-templates/magic-link.tsx'
 import { RecoveryEmail } from '../_shared/email-templates/recovery.tsx'
 import { EmailChangeEmail } from '../_shared/email-templates/email-change.tsx'
 import { ReauthenticationEmail } from '../_shared/email-templates/reauthentication.tsx'
+import {
+  AuthEmailPayloadError,
+  buildAuthEmailMessages,
+  type AuthEmailMessage,
+  type AuthEmailPayload,
+} from '../_shared/auth-email-messages.ts'
 
 /**
  * Supabase Auth "Send Email" hook — confirmations, password resets, invites,
@@ -156,30 +162,14 @@ async function handleWebhook(req: Request): Promise<Response> {
     return hookError('Invalid webhook', 400)
   }
 
-  let payload: {
-    user?: { email?: string; new_email?: string }
-    email_data?: {
-      token?: string
-      token_hash?: string
-      redirect_to?: string
-      email_action_type?: string
-      site_url?: string
-    }
-  }
+  let payload: AuthEmailPayload
   try {
     payload = JSON.parse(rawBody)
   } catch {
     return hookError('Invalid JSON payload', 400)
   }
 
-  const emailData = payload.email_data ?? {}
-  const emailType = emailData.email_action_type ?? ''
-  const recipient = payload.user?.email ?? ''
-
-  if (!recipient) {
-    console.error('Auth hook payload has no user email', { emailType })
-    return hookError('Payload is missing the recipient', 400)
-  }
+  const emailType = payload.email_data?.email_action_type ?? ''
 
   const EmailTemplate = EMAIL_TEMPLATES[emailType]
   if (!EmailTemplate) {
@@ -187,86 +177,81 @@ async function handleWebhook(req: Request): Promise<Response> {
     return hookError(`Unknown email type: ${emailType}`, 400)
   }
 
-  // Build a direct link using token_hash rather than Supabase's one-time
-  // /verify URL. Mail scanners (Gmail, Outlook) pre-fetch links and would
-  // silently consume a single-use verify token before the recipient clicks.
-  const tokenHash = emailData.token_hash
-  const redirectTo = emailData.redirect_to
-  const appBase = (redirectTo && redirectTo.replace(/\?.*$/, '').replace(/\/$/, '')) || APP_URL
-
-  const directUrl = tokenHash
-    ? (() => {
-        const path =
-          emailType === 'recovery' ? '/reset-password'
-          : emailType === 'invite' ? '/accept-invite'
-          : '/'
-        const base = redirectTo && /\/(reset-password|accept-invite)/.test(redirectTo)
-          ? redirectTo.replace(/\?.*$/, '')
-          : `${appBase.replace(/\/+$/, '')}${path}`
-        const next = redirectTo ? `&next=${encodeURIComponent(redirectTo)}` : ''
-        return `${base}?token_hash=${encodeURIComponent(tokenHash)}&type=${encodeURIComponent(emailType)}${next}`
-      })()
-    : `${APP_URL}/auth`
-
-  const templateProps = {
-    siteName: SITE_NAME,
-    siteUrl: APP_URL,
-    recipient,
-    confirmationUrl: directUrl,
-    token: emailData.token,
-    email: recipient,
-    newEmail: payload.user?.new_email,
+  // One message for most types; two for an email change with Secure email
+  // change on, one to each address. The recipients and links are worked out
+  // in ../_shared/auth-email-messages.ts, which has unit tests.
+  let messages: AuthEmailMessage[]
+  try {
+    messages = buildAuthEmailMessages(payload, APP_URL)
+  } catch (error) {
+    if (error instanceof AuthEmailPayloadError) {
+      console.error('Auth hook payload rejected', { emailType, reason: error.message })
+      return hookError(error.message, 400)
+    }
+    throw error
   }
-
-  const html = await renderAsync(React.createElement(EmailTemplate, templateProps))
-  const text = await renderAsync(React.createElement(EmailTemplate, templateProps), {
-    plainText: true,
-  })
 
   const supabase = createClient(
     Deno.env.get('SUPABASE_URL')!,
     Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
   )
 
-  const messageId = crypto.randomUUID()
+  for (const message of messages) {
+    const templateProps = {
+      siteName: SITE_NAME,
+      siteUrl: APP_URL,
+      recipient: message.recipient,
+      confirmationUrl: message.confirmationUrl,
+      token: message.token,
+      email: message.email,
+      newEmail: message.newEmail,
+    }
 
-  // Log pending BEFORE enqueue so a crash still leaves a trace.
-  await supabase.from('email_send_log').insert({
-    message_id: messageId,
-    template_name: emailType,
-    recipient_email: recipient,
-    status: 'pending',
-  })
+    const html = await renderAsync(React.createElement(EmailTemplate, templateProps))
+    const text = await renderAsync(React.createElement(EmailTemplate, templateProps), {
+      plainText: true,
+    })
 
-  const { error: enqueueError } = await supabase.rpc('enqueue_email', {
-    queue_name: 'auth_emails',
-    payload: {
-      message_id: messageId,
-      to: recipient,
-      from: `${SITE_NAME} <noreply@${FROM_DOMAIN}>`,
-      subject: EMAIL_SUBJECTS[emailType] || 'Notification',
-      html,
-      text,
-      purpose: 'transactional',
-      label: emailType,
-      idempotency_key: messageId,
-      queued_at: new Date().toISOString(),
-    },
-  })
+    const messageId = crypto.randomUUID()
 
-  if (enqueueError) {
-    console.error('Failed to enqueue auth email', { error: enqueueError, emailType })
+    // Log pending BEFORE enqueue so a crash still leaves a trace.
     await supabase.from('email_send_log').insert({
       message_id: messageId,
       template_name: emailType,
-      recipient_email: recipient,
-      status: 'failed',
-      error_message: 'Failed to enqueue email',
+      recipient_email: message.recipient,
+      status: 'pending',
     })
-    return hookError('Could not queue the email', 500)
-  }
 
-  console.log('Auth email enqueued', { emailType, recipient })
+    const { error: enqueueError } = await supabase.rpc('enqueue_email', {
+      queue_name: 'auth_emails',
+      payload: {
+        message_id: messageId,
+        to: message.recipient,
+        from: `${SITE_NAME} <noreply@${FROM_DOMAIN}>`,
+        subject: EMAIL_SUBJECTS[emailType] || 'Notification',
+        html,
+        text,
+        purpose: 'transactional',
+        label: emailType,
+        idempotency_key: messageId,
+        queued_at: new Date().toISOString(),
+      },
+    })
+
+    if (enqueueError) {
+      console.error('Failed to enqueue auth email', { error: enqueueError, emailType })
+      await supabase.from('email_send_log').insert({
+        message_id: messageId,
+        template_name: emailType,
+        recipient_email: message.recipient,
+        status: 'failed',
+        error_message: 'Failed to enqueue email',
+      })
+      return hookError('Could not queue the email', 500)
+    }
+
+    console.log('Auth email enqueued', { emailType, recipient: message.recipient })
+  }
 
   // Supabase Auth treats an empty object as success.
   return new Response('{}', {

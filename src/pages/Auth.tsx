@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
+import { Link, useLocation } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { signInWithGoogle } from "@/lib/oauth";
 import { Eye, EyeOff, WifiOff } from "lucide-react";
@@ -30,6 +30,10 @@ export default function Auth() {
   const [forgotEmail, setForgotEmail] = useState("");
   const [forgotLoading, setForgotLoading] = useState(false);
   const { toast } = useToast();
+  // /email-confirmed hands over the address it just confirmed, in router state
+  // rather than the URL, so the person only has to type their password.
+  const locationState = useLocation().state as { email?: unknown } | null;
+  const handedOverEmail = useRef(typeof locationState?.email === "string" ? locationState.email : "");
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
@@ -39,9 +43,13 @@ export default function Auth() {
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
 
+    if (handedOverEmail.current) {
+      setIdentifier(handedOverEmail.current);
+    }
+
     // Load remembered email from device storage
     Preferences.get({ key: REMEMBER_ME_KEY }).then((result) => {
-      if (result.value) {
+      if (result.value && !handedOverEmail.current) {
         setIdentifier(result.value);
         setRememberMe(true);
       }
