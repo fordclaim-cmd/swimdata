@@ -4087,6 +4087,51 @@ export type Database = {
           },
         ]
       }
+      pending_invites: {
+        Row: {
+          created_at: string
+          email: string
+          expires_at: string
+          id: string
+          invited_by: string | null
+          invited_company_id: string
+          invited_role: Database["public"]["Enums"]["company_role"]
+        }
+        Insert: {
+          created_at?: string
+          email: string
+          expires_at?: string
+          id?: string
+          invited_by?: string | null
+          invited_company_id: string
+          invited_role: Database["public"]["Enums"]["company_role"]
+        }
+        Update: {
+          created_at?: string
+          email?: string
+          expires_at?: string
+          id?: string
+          invited_by?: string | null
+          invited_company_id?: string
+          invited_role?: Database["public"]["Enums"]["company_role"]
+        }
+        Relationships: [
+          {
+            foreignKeyName: "pending_invites_invited_company_id_fkey"
+            columns: ["invited_company_id"]
+            isOneToOne: false
+            referencedRelation: "companies"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "pending_invites_invited_company_id_fkey"
+            columns: ["invited_company_id"]
+            isOneToOne: false
+            referencedRelation: "v_company_usage"
+            referencedColumns: ["company_id"]
+          },
+        ]
+      }
       photo_comments: {
         Row: {
           body: string | null
