@@ -609,6 +609,10 @@ declare
   v_role   text;
   v_co     uuid;
 begin
+  -- The block above leaves request.jwt.claims set for the rest of the
+  -- transaction. GoTrue inserts auth.users with no JWT at all, and with one set
+  -- set_company_id rejects the new company's settings row as cross-tenant.
+  perform set_config('request.jwt.claims', '', true);
   insert into auth.users (id, instance_id, aud, role, email, encrypted_password,
                           created_at, updated_at, raw_app_meta_data, raw_user_meta_data)
   values (u_owner, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
@@ -644,6 +648,7 @@ begin
     insert into _t values (57, 'authenticated cannot write pending_invites', 'rejected', 'rejected');
   end;
   reset role;
+  perform set_config('request.jwt.claims', '', true);
 
   -- 58-60  The real invite still works: a staged row joins the company with
   --        the row's role, whatever the metadata says, and is used up.
