@@ -54,13 +54,20 @@ Deno.serve(async (req) => {
     // working account-acceptance tokens by our own mail.
     const redirectTo = `${appUrl()}/accept-invite`;
 
-    // WHICH COMPANY, AND AS WHAT. inviteUserByEmail carries `data` through to
-    // auth.users.raw_user_meta_data, and handle_new_user reads these two keys:
-    // when both are present it INSERTS the invitee's profile into this
-    // company with this role instead of provisioning a brand-new company and
-    // making them its owner -- which is what happened to every invite before
-    // (see migration 20260902121000). The company id is the CALLER's, proven
-    // by requireTenant above, never anything from the request body.
+    // WHICH COMPANY, AND AS WHAT. handle_new_user fires inside
+    // inviteUserByEmail and joins the invitee to a company only when it finds
+    // a public.pending_invites row for their address; otherwise it would
+    // provision a brand-new company and make them its owner, which is what
+    // happened to every invite before 20260902121000. The row is written just
+    // before each invite call (stageInvite, below) and consumed by the
+    // trigger. The company id is the CALLER's, proven by requireTenant above,
+    // never anything from the request body.
+    //
+    // This used to travel as invited_company_id / invited_role in user
+    // metadata. A browser writes user metadata on its own signUp, so anyone
+    // could name a company and join it as a dispatcher
+    // (20260916200000_signup_metadata_cannot_join_a_company). The trigger now
+    // refuses a signup carrying those keys, so they must not be sent.
     //
     // Role vocabulary: this function speaks the legacy names; profiles.role
     // is the company_role enum. Mapped here so the trigger's enum cast gets a
@@ -78,15 +85,47 @@ Deno.serve(async (req) => {
     const inviteMetadata = {
       full_name: full_name || "",
       agent_type: agent_type || "technician",
-      invited_company_id: caller.companyId,
-      invited_role: invitedRole,
     };
+    const inviteEmail = String(email).trim().toLowerCase();
+
+    // Replaces any earlier row for the address, so a re-invite from another
+    // company cannot be answered with a stale one.
+    const stageInvite = async (): Promise<Response | null> => {
+      const { error: clearErr } = await adminClient.from("pending_invites").delete().eq("email", inviteEmail);
+      const { error: stageErr } = clearErr
+        ? { error: clearErr }
+        : await adminClient.from("pending_invites").insert({
+            email: inviteEmail,
+            invited_company_id: caller.companyId,
+            invited_role: invitedRole,
+            invited_by: caller.userId,
+          });
+      if (stageErr) {
+        console.error("[invite-user] could not stage the invite", stageErr);
+        return new Response(
+          JSON.stringify({ error: "Could not prepare the invite; invite not sent" }),
+          { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+      return null;
+    };
+    // The trigger deletes the row when it uses it. Whatever is left after the
+    // call (the invite failed, or matched an existing account) must not sit
+    // there for someone else's signup with that address to pick up.
+    const clearStagedInvite = async () => {
+      const { error: clearErr } = await adminClient.from("pending_invites").delete().eq("email", inviteEmail);
+      if (clearErr) console.error("[invite-user] could not clear a staged invite", clearErr);
+    };
+
+    const stageFailure = await stageInvite();
+    if (stageFailure) return stageFailure;
 
     // Try to invite user via Supabase Auth admin API
     const { data: inviteData, error: inviteError } = await adminClient.auth.admin.inviteUserByEmail(email, {
       redirectTo,
       data: inviteMetadata,
     });
+    await clearStagedInvite();
 
     if (inviteError) {
       // If user already exists, generate a new invite link to resend
@@ -193,12 +232,15 @@ Deno.serve(async (req) => {
             }
 
             // Re-invite — this triggers the auth email hook to send a fresh invite
+            const restageFailure = await stageInvite();
+            if (restageFailure) return restageFailure;
             const { data: reInvite, error: reInviteErr } = await adminClient.auth.admin.inviteUserByEmail(email, {
               redirectTo,
               data: {
                 ...inviteMetadata,
               },
             });
+            await clearStagedInvite();
 
             if (reInviteErr || !reInvite?.user) {
               return new Response(

@@ -36,6 +36,7 @@
 --   42     every table with a company_id carries the three role_fence policies
 --   43-45  nobody but an owner sets a role
 --   47-54  expense review is a back-office decision (20260902130000)
+--   55-60  a signup cannot name the company it joins (20260916200000)
 -- ============================================================================
 
 \set ON_ERROR_STOP on
@@ -585,6 +586,79 @@ begin
 
   select status into v_status from public.expenses where id = exp_mine;
   insert into _t values (54, 'the row holds what the office set', 'approved', v_status);
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 55-60  A SIGNUP CANNOT NAME ITS OWN COMPANY (20260916200000).
+--   handle_new_user used to join a new user to whichever company
+--   raw_user_meta_data.invited_company_id named, with whatever role
+--   invited_role named. A public signUp writes that metadata itself, so anyone
+--   holding a tenant's uuid could become its dispatcher. An invite is now
+--   authorised only by a pending_invites row, which only the service role can
+--   write. Inserting into auth.users is exactly what GoTrue does on signUp, so
+--   the trigger sees the same row a browser signup produces.
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  victim   uuid;
+  u_owner  uuid := gen_random_uuid();
+  u_attack uuid := gen_random_uuid();
+  u_invite uuid := gen_random_uuid();
+  invite_email text := '_rolefence_invitee_' || replace(u_invite::text,'-','') || '@example.invalid';
+  n        int;
+  v_role   text;
+  v_co     uuid;
+begin
+  insert into auth.users (id, instance_id, aud, role, email, encrypted_password,
+                          created_at, updated_at, raw_app_meta_data, raw_user_meta_data)
+  values (u_owner, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
+          '_rolefence_victim_' || replace(u_owner::text,'-','') || '@example.invalid', 'x',
+          now(), now(), '{}'::jsonb, jsonb_build_object('company_name','Role Fence Victim'));
+  select company_id into victim from public.profiles where id = u_owner;
+
+  -- 55-56  The attack: a signup that names the victim company and a role.
+  begin
+    insert into auth.users (id, instance_id, aud, role, email, encrypted_password,
+                            created_at, updated_at, raw_app_meta_data, raw_user_meta_data)
+    values (u_attack, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
+            '_rolefence_attacker_' || replace(u_attack::text,'-','') || '@example.invalid', 'x',
+            now(), now(), '{}'::jsonb,
+            jsonb_build_object('invited_company_id', victim::text, 'invited_role', 'dispatcher'));
+    insert into _t values (55, 'signup carrying invited_company_id is refused', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (55, 'signup carrying invited_company_id is refused', 'rejected', 'rejected');
+  end;
+  select count(*) into n from public.profiles where company_id = victim and id <> u_owner;
+  insert into _t values (56, 'the victim company gained no member', '0', n::text);
+
+  -- 57  Nobody but the service role can stage an invite.
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', u_owner::text,
+    'app_metadata', json_build_object('company_id', victim::text, 'role', 'owner', 'record_scope', 'all'))::text, true);
+  set local role authenticated;
+  begin
+    insert into public.pending_invites (email, invited_company_id, invited_role)
+      values (invite_email, victim, 'dispatcher');
+    insert into _t values (57, 'authenticated cannot write pending_invites', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (57, 'authenticated cannot write pending_invites', 'rejected', 'rejected');
+  end;
+  reset role;
+
+  -- 58-60  The real invite still works: a staged row joins the company with
+  --        the row's role, whatever the metadata says, and is used up.
+  insert into public.pending_invites (email, invited_company_id, invited_role)
+    values (invite_email, victim, 'tech');
+  insert into auth.users (id, instance_id, aud, role, email, encrypted_password,
+                          created_at, updated_at, raw_app_meta_data, raw_user_meta_data)
+  values (u_invite, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated',
+          invite_email, 'x', now(), now(), '{}'::jsonb,
+          jsonb_build_object('full_name', 'Invited Tech'));
+  select company_id, role::text into v_co, v_role from public.profiles where id = u_invite;
+  insert into _t values (58, 'a staged invite joins the inviting company', 'true', coalesce((v_co = victim)::text, 'no profile'));
+  insert into _t values (59, 'with the role on the invite row', 'tech', coalesce(v_role, 'no profile'));
+  select count(*) into n from public.pending_invites where email = invite_email;
+  insert into _t values (60, 'the invite row is used up', '0', n::text);
 end $$;
 
 -- Report, then fail loudly if anything mismatched.
