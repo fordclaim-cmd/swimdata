@@ -159,6 +159,16 @@ the authoritative list.
 | `roles.spec.ts` | 13 | What owner / manager / technician can each actually reach |
 | `money.spec.ts` | 22 | Who can take a homeowner's card and where it lands: the fail-closed Connect gate, platform billing, webhook signatures, manual refunds |
 | `ios-shell.spec.ts` | 8 | The iOS app shell only (`ios` project): login-only entry, no signup or purchase anywhere, the tech tab bar, the paywall's sign-out, no sideways scroll at 375px, offline banner, Stripe links through the in-app browser |
+| `email-confirmation.spec.ts` | 10 | The Confirm-your-email link and the staff invite link: verify on press only, legacy links, email-change halves |
+| `work-orders.spec.ts` | 30 | Work order list, export, bulk actions, create, edit, status, notes, photos, custom fields, portal requests |
+| `quote-builder.spec.ts` | 30 | Quote create and edit: lines, catalog, deposits, schedules, contract, statuses, print, delete |
+| `quote-delivery-deposits-portal.spec.ts` | 13 | Sending quotes by email and text, Collect Deposit, and the homeowner's quote portal |
+| `jobs-office.spec.ts` | 18 | Job list, create, edit, assignment, statuses, invoicing from a job, time and costs |
+| `jobs-field-schedule-photos.spec.ts` | 11 | Schedule Visit, the Schedule calendar, route reorder, job notes and photos, what a technician can do |
+| `invoices-office.spec.ts` | 23 | Invoice create and edit, tax and discount, send, void, write-off, delete, Charge Card, refunds |
+| `payments-and-invoice-portal.spec.ts` | 26 | Payments list, receipts, Stripe sync, and paying from the homeowner's invoice portal |
+| `chain-conversions-money.spec.ts` | 10 | Work order to quote to job to invoice with deposits, tax and optional lines carried through |
+| `roles-shell-dashboards-search.spec.ts` | 20 | Office and read-only seats, permission keys, Home and pipeline by role, global search, report exports, iOS print and download |
 | `fixtures/auth.ts` | — | `signedIn` / `signedInWithoutConnect` fixtures and credential masking |
 | `fixtures/network.ts` | — | Request/response assertions, incl. `schemaFailures()` |
 | `fixtures/nav.ts` | — | `openFirstRow()` — opens a list row that has no `<a href>` |
@@ -166,7 +176,14 @@ the authoritative list.
 | `provision-test-staff.sql` | — | Profiles + roles + route stops for tech and manager |
 | `provision-test-no-connect.sql` | — | The second, never-onboarded tenant the fail-closed money tests run against |
 
-64 tests, run against desktop Chrome and a Pixel 7 profile — 128 total.
+64 tests, run against desktop Chrome and a Pixel 7 profile — 128 total, before the specs added on 2026-09-16.
+
+The nine work order, quote, job and invoice specs added on 2026-09-16 assert what a correct
+product does. Where the app is wrong today, the test opens with
+`test.fail(<projects>, "Known bug <claim id>: …")`, so a run stays green while the bug is
+still recorded. The bugs, with evidence and fix sketches, are in
+[`docs/e2e-known-bugs-2026-09-16.md`](../docs/e2e-known-bugs-2026-09-16.md). A test that reports
+"expected to fail, but passed" means its bug was fixed: remove the marker.
 
 ## When the test tenant's trial runs out
 
