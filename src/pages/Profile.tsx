@@ -186,15 +186,17 @@ export default function Profile() {
     setChangingEmail(true);
     const { error } = await supabase.auth.updateUser(
       { email: trimmed },
-      { emailRedirectTo: `${window.location.origin}/profile` }
+      { emailRedirectTo: `${window.location.origin}/email-confirmed` }
     );
     setChangingEmail(false);
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
     } else {
+      // With Secure email change on (Supabase's default) both addresses get a
+      // link, and the change waits for both.
       toast({
         title: "Confirmation sent",
-        description: `Check ${trimmed} for a confirmation link to finish the change.`,
+        description: `Open the link we sent to ${trimmed}. If one also arrives at ${user?.email ?? "your current address"}, open that one too.`,
       });
       setNewEmail("");
     }
@@ -305,7 +307,7 @@ export default function Profile() {
             <h2 className="font-semibold text-card-foreground">Change Email</h2>
           </div>
           <p className="text-sm text-muted-foreground">
-            We'll send a confirmation link to your new email. Your address won't change until you click it.
+            We'll email a confirmation link to your new address, and one to your current address. Your email won't change until you confirm.
           </p>
           <div>
             <Label>New email</Label>

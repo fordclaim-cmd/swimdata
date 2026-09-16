@@ -2,6 +2,23 @@ import * as Sentry from "@sentry/react";
 
 const DSN = import.meta.env.VITE_SENTRY_DSN as string | undefined;
 
+/** Query and hash parameters that are live credentials in an auth link. */
+const SECRET_URL_PARAMS = ["token_hash", "token", "code", "access_token", "refresh_token", "provider_token"];
+
+/**
+ * Replaces the value of any credential-bearing parameter in a URL, relative or
+ * absolute. Sentry's navigation breadcrumbs record path + query + hash, and
+ * sendDefaultPii: false does not scrub them, so an email confirmation or
+ * password reset link would otherwise put a usable one-time token in the error
+ * reporter.
+ */
+export function scrubSecretUrl(url: string): string {
+  return url.replace(
+    new RegExp(`([?#&](?:${SECRET_URL_PARAMS.join("|")})=)[^&#]*`, "g"),
+    "$1[redacted]",
+  );
+}
+
 /**
  * Initialises Sentry when a DSN is configured. Without VITE_SENTRY_DSN this is
  * a no-op, so local dev and preview builds stay silent.
@@ -14,6 +31,19 @@ export function initErrorReporting() {
     release: (import.meta.env.VITE_RELEASE as string | undefined) ?? undefined,
     tracesSampleRate: 0,
     sendDefaultPii: false,
+    beforeBreadcrumb(breadcrumb) {
+      const data = breadcrumb.data;
+      if (data) {
+        for (const key of ["from", "to", "url"]) {
+          if (typeof data[key] === "string") data[key] = scrubSecretUrl(data[key]);
+        }
+      }
+      return breadcrumb;
+    },
+    beforeSend(event) {
+      if (event.request?.url) event.request.url = scrubSecretUrl(event.request.url);
+      return event;
+    },
   });
 }
 

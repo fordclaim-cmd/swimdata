@@ -1,6 +1,7 @@
 import { isSamePasswordError } from "@/lib/password-errors";
 import { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
+import { isAuthRetryableFetchError } from "@supabase/supabase-js";
 import { supabase } from "@/integrations/supabase/client";
 import { Droplets, CheckCircle2 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
@@ -21,6 +22,50 @@ export default function AcceptInvite() {
   // Tokens straight from the invite link hash — kept so we can re-establish the
   // session if it got dropped (multiple tabs, reopened link, storage cleared).
   const inviteTokens = useRef<{ access_token: string; refresh_token: string } | null>(null);
+
+  // The invite email from auth-email-hook links here with
+  // ?token_hash=…&type=invite. Nothing used to read it (only the #access_token
+  // form Supabase's own /verify link produces), so every invite ended on
+  // "Invitation expired". It is verified when the invitee presses Accept, not on
+  // load, so a mail filter that opens links cannot use it up first. Read once:
+  // the effect strips it from the address bar.
+  const [inviteTokenHash] = useState(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tokenHash = params.get("token_hash");
+    return tokenHash && params.get("type") === "invite" ? tokenHash : null;
+  });
+  const [awaitingAccept, setAwaitingAccept] = useState(Boolean(inviteTokenHash));
+  const [accepting, setAccepting] = useState(false);
+  const [acceptError, setAcceptError] = useState<string | null>(null);
+
+  const adoptSession = (sessionUser: { email?: string; user_metadata?: unknown }) => {
+    setHasSession(true);
+    setEmail(sessionUser.email || "");
+    const meta = sessionUser.user_metadata as { full_name?: string; phone?: string } | undefined;
+    if (meta?.full_name) setFullName(meta.full_name);
+    if (meta?.phone) setPhone(meta.phone);
+  };
+
+  async function acceptInvite() {
+    if (!inviteTokenHash) return;
+    setAccepting(true);
+    setAcceptError(null);
+    const { data, error } = await supabase.auth.verifyOtp({ type: "invite", token_hash: inviteTokenHash });
+    setAccepting(false);
+    if (error || !data.session?.user) {
+      const status = (error as { status?: number } | null)?.status;
+      if (error && (isAuthRetryableFetchError(error) || (typeof status === "number" && status >= 500))) {
+        // The token was not used. Stay on this screen so they can press Accept again.
+        setAcceptError("We couldn't reach the server. Check your connection and try again.");
+        return;
+      }
+      setAwaitingAccept(false);
+      setLinkError("This invitation link has expired or was already used. Ask your administrator to send a new invite.");
+      return;
+    }
+    adoptSession(data.session.user);
+    setAwaitingAccept(false);
+  }
 
   // Detect invite/recovery session from URL hash
   useEffect(() => {
@@ -49,6 +94,13 @@ export default function AcceptInvite() {
       const urlError = parseErrorFromUrl();
       if (urlError) {
         setLinkError(urlError);
+        setChecking(false);
+        return () => {};
+      }
+
+      if (inviteTokenHash) {
+        // Keep the one-time token out of history, bookmarks and error reports.
+        window.history.replaceState(window.history.state, "", window.location.pathname);
         setChecking(false);
         return () => {};
       }
@@ -104,7 +156,7 @@ export default function AcceptInvite() {
       isMounted = false;
       cleanup.then((fn) => fn?.());
     };
-  }, []);
+  }, [inviteTokenHash]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -171,6 +223,34 @@ export default function AcceptInvite() {
     return (
       <div className="flex min-h-screen items-center justify-center px-4">
         <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+      </div>
+    );
+  }
+
+  if (awaitingAccept && !hasSession) {
+    return (
+      <div className="flex min-h-screen items-center justify-center px-4">
+        <div className="w-full max-w-sm text-center" aria-live="polite">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full pool-gradient">
+            <Droplets className="h-7 w-7 text-primary-foreground" />
+          </div>
+          <h1 className="mt-3 text-2xl font-bold text-foreground">You've been invited</h1>
+          <p className="mt-2 text-sm text-muted-foreground">
+            Accept the invitation to set your password and join your team.
+          </p>
+          {acceptError && (
+            <p role="alert" className="mt-4 rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">
+              {acceptError}
+            </p>
+          )}
+          <button
+            onClick={acceptInvite}
+            disabled={accepting}
+            className="mt-6 w-full rounded-lg pool-gradient py-2.5 text-sm font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50"
+          >
+            {accepting ? "Accepting..." : acceptError ? "Try again" : "Accept invitation"}
+          </button>
+        </div>
       </div>
     );
   }
