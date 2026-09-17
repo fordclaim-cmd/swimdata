@@ -293,3 +293,71 @@ describe("manage-invoices refund_charge and record_manual_refund (IP-05)", () =>
     expect(block).toMatch(/if \(row\.stripe_charge_id \|\| row\.stripe_payment_intent_id\) continue;/);
   });
 });
+
+describe("hosted Stripe invoices reach the payments ledger without undoing refunds (XC-06)", () => {
+  const HOSTED_LEDGER = "supabase/functions/_shared/hosted-invoice-ledger.ts";
+  const hostedPaid = () =>
+    between(
+      read(WEBHOOK),
+      'if (event.type === "invoice.paid" || event.type === "invoice.payment_succeeded")',
+      "return new Response(JSON.stringify({ received: true })",
+      WEBHOOK,
+    );
+  const sync = () => between(read(MANAGE_INVOICES), 'if (action === "sync")', "// ── VOID INVOICE ──", MANAGE_INVOICES);
+
+  it("both writers import the shared netting and the shared ledger writer", () => {
+    for (const f of [MANAGE_INVOICES, WEBHOOK]) {
+      expect(read(f), f).toContain('from "../_shared/hosted-invoice-payments.ts"');
+      expect(read(f), f).toContain('from "../_shared/hosted-invoice-ledger.ts"');
+    }
+    expect(read(HOSTED_LEDGER)).toContain('from "./hosted-invoice-payments.ts"');
+  });
+
+  it("invoice.paid reads the invoice, then the ledger, then writes by compare-and-set, then books", () => {
+    const block = hostedPaid();
+    const select = at(block, '"id, company_id, customer_id, invoice_number, notes, amount_due, amount_paid, status"', "invoice.paid");
+    const ledger = at(block, "readHostedInvoiceLedger(", "invoice.paid", select);
+    const settle = at(block, "hostedInvoiceSettlement(", "invoice.paid", ledger);
+    const updateAt = /\.update\(\{\s*status: settlement\.status/.exec(block.slice(settle));
+    expect(updateAt, "invoice.paid: no invoice write from the settlement after it is computed").not.toBeNull();
+    const update = settle + (updateAt?.index ?? 0);
+    const applied = /bookHostedInvoicePayments\(supabase, "stripe-webhook", \{\s*companyId: inv\.company_id,\s*invoiceId: inv\.id,/.exec(block.slice(update));
+    expect(applied, "invoice.paid: the ledger is not booked, linked to the invoice, after its compare-and-set").not.toBeNull();
+    const book = update + (applied?.index ?? 0);
+    const cas = block.slice(update, book);
+    expect(cas).toContain('.eq("company_id", inv.company_id)');
+    expect(cas).toContain('.eq("amount_paid", inv.amount_paid)');
+    expect(cas).toContain('.eq("status", inv.status)');
+    expect(block).not.toContain("already paid — skipping");
+    expect(block).not.toContain("Math.max(");
+    // A connected account's objects are read on that account.
+    expect(block).toContain("stripeAccount: event.account");
+    // A void invoice holds the money off the invoice, as IP-01 does for intents.
+    expect(block).toContain('origin: "Stripe-hosted invoice"');
+    expect(block).toContain("invoiceId: null");
+  });
+
+  it("sync nets recorded refunds before it writes, and never takes Stripe's gross as the floor", () => {
+    const block = sync();
+    const update = at(block, ".update(updateData)", "sync");
+    expect(at(block, "readHostedInvoiceLedger(", "sync")).toBeLessThan(update);
+    expect(at(block, "hostedInvoiceSettlement(", "sync")).toBeLessThan(update);
+    expect(block).not.toContain("Math.max(localPaid, stripeInv.amount_paid)");
+    expect(block.slice(update)).toContain('.eq("amount_paid", inv.amount_paid)');
+    expect(block.slice(update)).toContain('.eq("status", inv.status)');
+    at(block, "hostedInvoiceSyncStatus(", "sync");
+    // paid_at only when this sync writes "paid". (Spelled on nextStatus: invoice-delete.test.ts counts `updateData.status =`.)
+    at(block, 'if (nextStatus === "paid")', "sync");
+    const saved = at(block, "syncUpdateErr", "sync");
+    expect(at(block, "bookHostedInvoicePayments(", "sync", saved)).toBeGreaterThan(saved);
+  });
+
+  it("the ledger writer lists the invoice's paid payments and guards on a read wider than it writes", () => {
+    const src = read(HOSTED_LEDGER);
+    for (const needle of ["invoicePayments.list(", 'status: "paid"', '.from("payments")', '.in("stripe_payment_intent_id"', "refunded_cents", '"23505"']) {
+      expect(src, needle).toContain(needle);
+    }
+    const read_ = between(src, "export async function readHostedInvoiceLedger(", "export async function bookHostedInvoicePayments(", HOSTED_LEDGER);
+    expect(read_).not.toContain('.eq("company_id"');
+  });
+});

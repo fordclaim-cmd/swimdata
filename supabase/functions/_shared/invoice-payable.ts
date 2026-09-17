@@ -101,11 +101,20 @@ export const SETTLED_PAYMENT_APPLIES_TO = [
 /** What client-portal's create_payment_intent puts in metadata.source. */
 const PORTAL_INTENT_SOURCE = "client_portal";
 
-export type HeldPaymentOrigin = "customer portal" | "office autopay charge";
+/**
+ * Who took money that is being held. The portal and autopay intents are judged
+ * by settledPaymentDisposition below; the hosted-invoice writers (stripe-webhook
+ * invoice.paid and manage-invoices sync, via hosted-invoice-payments.ts) ask the
+ * same rule and name themselves as the third origin.
+ */
+export type HeldPaymentOrigin = IntentPaymentOrigin | "Stripe-hosted invoice";
+
+/** The two origins an intent carrying metadata.invoice_id can have; see settledPaymentDisposition. */
+export type IntentPaymentOrigin = "customer portal" | "office autopay charge";
 
 export type SettledPaymentDisposition =
   | { kind: "apply" }
-  | { kind: "hold"; invoiceStatus: string; origin: HeldPaymentOrigin };
+  | { kind: "hold"; invoiceStatus: string; origin: IntentPaymentOrigin };
 
 /**
  * Apply a settled payment to its invoice, or hold it off the invoice.
