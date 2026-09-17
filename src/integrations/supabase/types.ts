@@ -3285,6 +3285,7 @@ export type Database = {
           amount_due: number
           amount_paid: number
           company_id: string
+          contract_text: string | null
           created_at: string
           created_by: string | null
           currency: string | null
@@ -3292,6 +3293,7 @@ export type Database = {
           description: string | null
           due_date: string | null
           id: string
+          internal_notes: string | null
           invoice_number: number | null
           issued_at: string
           job_id: string | null
@@ -3320,6 +3322,7 @@ export type Database = {
           amount_due?: number
           amount_paid?: number
           company_id?: string
+          contract_text?: string | null
           created_at?: string
           created_by?: string | null
           currency?: string | null
@@ -3327,6 +3330,7 @@ export type Database = {
           description?: string | null
           due_date?: string | null
           id?: string
+          internal_notes?: string | null
           invoice_number?: number | null
           issued_at?: string
           job_id?: string | null
@@ -3355,6 +3359,7 @@ export type Database = {
           amount_due?: number
           amount_paid?: number
           company_id?: string
+          contract_text?: string | null
           created_at?: string
           created_by?: string | null
           currency?: string | null
@@ -3362,6 +3367,7 @@ export type Database = {
           description?: string | null
           due_date?: string | null
           id?: string
+          internal_notes?: string | null
           invoice_number?: number | null
           issued_at?: string
           job_id?: string | null

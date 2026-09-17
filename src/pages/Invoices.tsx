@@ -26,10 +26,21 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
 import { parseDateOnly } from "@/lib/date-only";
+// The statuses the office may take a payment on, shared with Collect Payment and manage-invoices (IP-10).
+import { isOfficePayableInvoiceStatus } from "../../supabase/functions/_shared/invoice-payable";
+import {
+  invoiceListStats,
+  invoiceListStatus,
+  matchesInvoiceStatusFilter,
+  type InvoiceStatusFilter,
+} from "@/lib/invoice-list-status";
 
 // Jobber invoice status language: Draft, Awaiting Payment (sent/open/partial),
 // Paid, Past due. Colors follow Atlantis status semantics. "partial" is the
 // status stripe-webhook writes for partially paid invoices.
+//
+// bad_debt, refunded and partially_refunded had no entry, so the badge fell
+// back to "Draft" for all three (IP-20). The labels are the invoice page's.
 const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: string }> = {
   draft: { label: "Draft", dotColor: STATUS_DOT.neutral, bgColor: STATUS_BADGE.neutral },
   sent: { label: "Awaiting Payment", dotColor: STATUS_DOT.warning, bgColor: STATUS_BADGE.warning },
@@ -37,6 +48,9 @@ const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: 
   partial: { label: "Partially Paid", dotColor: STATUS_DOT.warning, bgColor: STATUS_BADGE.warning },
   paid: { label: "Paid", dotColor: STATUS_DOT.success, bgColor: STATUS_BADGE.success },
   void: { label: "Void", dotColor: STATUS_DOT.destructive, bgColor: STATUS_BADGE.destructive },
+  bad_debt: { label: "Bad Debt", dotColor: STATUS_DOT.destructive, bgColor: STATUS_BADGE.destructive },
+  refunded: { label: "Refunded", dotColor: STATUS_DOT.neutral, bgColor: STATUS_BADGE.neutral },
+  partially_refunded: { label: "Partially Refunded", dotColor: STATUS_DOT.warning, bgColor: STATUS_BADGE.warning },
   uncollectible: { label: "Uncollectible", dotColor: STATUS_DOT.destructive, bgColor: STATUS_BADGE.destructive },
   past_due: { label: "Past due", dotColor: STATUS_DOT.destructive, bgColor: STATUS_BADGE.destructive },
 };
@@ -55,7 +69,7 @@ export default function Invoices() {
 
   const [activeTab, setActiveTab] = useState<"invoices" | "recurring" | "uninvoiced">("invoices");
   const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState<InvoiceStatusFilter>("all");
   const [statusSearchQuery, setStatusSearchQuery] = useState("");
   const [statusPopoverOpen, setStatusPopoverOpen] = useState(false);
   const [dateRange, setDateRange] = useState<"all" | "last_week" | "last_30" | "last_month" | "this_year" | "last_year" | "custom">("all");
@@ -289,55 +303,17 @@ export default function Invoices() {
   const uninvoicedLoading = monthlyLoading || subsLoading || autopayLoading;
 
   // --- Summary stats (void invoices excluded from all metrics) ---
-  const stats = useMemo(() => {
-    const live = invoices.filter((i: any) => i.status !== "void");
-    const isAwaiting = (i: any) => !["paid", "void", "draft"].includes(i.status);
-    const pastDue = live.filter((i: any) => {
-      if (!isAwaiting(i)) return false;
-      if (!i.due_date) return false;
-      return String(i.due_date).slice(0, 10) < todayIso;
-    });
-    const notYetDue = live.filter((i: any) => {
-      if (!isAwaiting(i)) return false;
-      if (!i.due_date) return true;
-      return String(i.due_date).slice(0, 10) >= todayIso;
-    });
-    const awaitingAll = live.filter(isAwaiting);
-    const sent = live.filter((i: any) => ["sent", "open", "partial"].includes(i.status));
-    const drafts = live.filter((i: any) => i.status === "draft");
-    const paid = live.filter((i: any) => i.status === "paid");
-    const totalDue = live.reduce((s: number, i: any) => s + (i.amount_due || 0), 0);
-    const avgInvoice = live.length > 0 ? totalDue / live.length : 0;
-    return {
-      pastDueCount: pastDue.length,
-      pastDueAmount: pastDue.reduce((s: number, i: any) => s + (i.amount_due || 0), 0),
-      notYetDueCount: notYetDue.length,
-      awaitingAllCount: awaitingAll.length,
-      sentCount: sent.length,
-      sentAmount: sent.reduce((s: number, i: any) => s + (i.amount_due || 0), 0),
-      draftCount: drafts.length,
-      draftAmount: drafts.reduce((s: number, i: any) => s + (i.amount_due || 0), 0),
-      totalInvoices: live.length,
-      totalAmount: totalDue,
-      avgInvoice,
-      paidCount: paid.length,
-    };
-  }, [invoices, todayIso]);
+  // Awaiting payment is sent, partial and partially refunded; the money lines
+  // are what is still owed; each status option counts the rows it lists. See
+  // src/lib/invoice-list-status.ts for what this got wrong before (IP-20).
+  const stats = useMemo(() => invoiceListStats(invoices, todayIso), [invoices, todayIso]);
 
   // --- Filtering & sorting ---
   const filteredInvoices = useMemo(() => {
-    // Hide void invoices unless the user explicitly filters by void
-    const source = statusFilter === "void"
-      ? invoices
-      : invoices.filter((inv: any) => inv.status !== "void");
-    let result = [...source].map((inv: any) => {
-      const isPastDue = !["paid", "void", "draft"].includes(inv.status) && inv.due_date && String(inv.due_date).slice(0, 10) < todayIso;
-      return { ...inv, _effectiveStatus: isPastDue ? "past_due" : inv.status };
-    });
-    if (statusFilter === "past_due") result = result.filter((inv) => inv._effectiveStatus === "past_due");
-    else if (statusFilter === "not_yet_due") result = result.filter((inv) => !["paid", "void", "draft"].includes(inv.status) && inv._effectiveStatus !== "past_due");
-    else if (statusFilter === "awaiting_all") result = result.filter((inv) => !["paid", "void", "draft"].includes(inv.status));
-    else if (statusFilter !== "all") result = result.filter((inv) => inv._effectiveStatus === statusFilter);
+    // Void invoices are listed only when the user filters by void.
+    let result = invoices
+      .filter((inv: any) => matchesInvoiceStatusFilter(inv, statusFilter, todayIso))
+      .map((inv: any) => ({ ...inv, _effectiveStatus: invoiceListStatus(inv, todayIso) }));
     // No date filter here on purpose: the fetch above already applied the
     // selected window server-side. Re-filtering client-side is what let the
     // control offer ranges the fetch never went and got.
@@ -871,16 +847,22 @@ export default function Invoices() {
                   />
                 </div>
                 <div className="py-1 max-h-64 overflow-y-auto">
-                  {[
+                  {/* Each count is the number of rows that option lists. The
+                      Sent option used to show the Overview's sent-and-partial
+                      count while listing only sent invoices not yet past due. */}
+                  {([
                     { value: "all", label: "All", dotColor: "", count: null },
-                    { value: "past_due", label: "Awaiting payment: past due", dotColor: "bg-destructive", count: stats.pastDueCount },
-                    { value: "not_yet_due", label: "Awaiting payment: not yet due", dotColor: STATUS_DOT.warning, count: stats.notYetDueCount },
-                    { value: "awaiting_all", label: "Awaiting payment: all", dotColor: "bg-warning/70", count: stats.awaitingAllCount },
-                    { value: "draft", label: "Draft", dotColor: "bg-muted-foreground", count: stats.draftCount },
-                    { value: "sent", label: "Sent", dotColor: STATUS_DOT.warning, count: stats.sentCount },
-                    { value: "paid", label: "Paid", dotColor: STATUS_DOT.success, count: stats.paidCount },
-                    { value: "void", label: "Void", dotColor: "bg-destructive", count: invoices.filter((i: any) => i.status === "void").length },
-                  ]
+                    { value: "past_due", label: "Awaiting payment: past due", dotColor: "bg-destructive", count: stats.optionCounts.past_due },
+                    { value: "not_yet_due", label: "Awaiting payment: not yet due", dotColor: STATUS_DOT.warning, count: stats.optionCounts.not_yet_due },
+                    { value: "awaiting_all", label: "Awaiting payment: all", dotColor: "bg-warning/70", count: stats.optionCounts.awaiting_all },
+                    { value: "draft", label: "Draft", dotColor: "bg-muted-foreground", count: stats.optionCounts.draft },
+                    { value: "sent", label: "Sent", dotColor: STATUS_DOT.warning, count: stats.optionCounts.sent },
+                    { value: "paid", label: "Paid", dotColor: STATUS_DOT.success, count: stats.optionCounts.paid },
+                    { value: "bad_debt", label: "Bad Debt", dotColor: STATUS_DOT.destructive, count: stats.optionCounts.bad_debt },
+                    { value: "refunded", label: "Refunded", dotColor: STATUS_DOT.neutral, count: stats.optionCounts.refunded },
+                    { value: "partially_refunded", label: "Partially Refunded", dotColor: STATUS_DOT.warning, count: stats.optionCounts.partially_refunded },
+                    { value: "void", label: "Void", dotColor: "bg-destructive", count: stats.optionCounts.void },
+                  ] satisfies Array<{ value: InvoiceStatusFilter; label: string; dotColor: string; count: number | null }>)
                     .filter(s => !statusSearchQuery || s.label.toLowerCase().includes(statusSearchQuery.toLowerCase()))
                     .map((s) => (
                     <button
@@ -1061,7 +1043,7 @@ export default function Invoices() {
                               <Button variant="ghost" size="sm" className="h-7 w-7 p-0" aria-label="Invoice actions"><MoreHorizontal className="h-4 w-4" /></Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end">
-                              {!["paid", "void", "bad_debt"].includes(inv.status) && (
+                              {isOfficePayableInvoiceStatus(inv.status) && inv.amount_due - inv.amount_paid > 0 && (
                                 <DropdownMenuItem onClick={() => navigate(`/invoices/${inv.id}/collect-payment`)}>
                                   <CreditCard className="h-3.5 w-3.5 mr-2" />
                                   Collect Payment

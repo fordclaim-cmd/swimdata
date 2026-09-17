@@ -1157,10 +1157,6 @@ test.describe("autopay: Charge Card on the invoice page", () => {
   const chargeCard = (page: Page): Locator => vis(page.getByRole("button", { name: /Charge Card •••• 4242/ }));
 
   test("Charge Card is offered only on an invoice that can still be collected", async ({ signedIn: page }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-22: Charge Card is offered on an invoice written off as bad debt, and auto_charge does not refuse it",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, false);
     await seedSavedCard(page, customer.id, tag, true);
@@ -1201,10 +1197,6 @@ test.describe("autopay: Charge Card on the invoice page", () => {
   test("an autopay ACH charge that comes back processing is not announced as money collected", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-23: the invoice page ignores auto_charge's success:false, so an ACH charge still processing is toasted 'Payment collected successfully!' while the invoice stays unpaid",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, false);
     await seedSavedCard(page, customer.id, tag, true, "us_bank_account");
@@ -1639,8 +1631,16 @@ test.describe("portal: the homeowner's invoice list and invoice page", () => {
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const token = await seedPortalToken(page, customer.id);
+    // invoices.notes is the customer's message and is shown on purpose; the
+    // office's own notes live in invoices.internal_notes (IP-14).
+    const message = `${tag} customer message: thanks for your business`;
     const internal = `${tag} INTERNAL: gate code 4411, dog bites`;
-    const inv = await seedInvoice(page, customer.id, { label: `${tag} sent`, cents: 4_500, notes: internal });
+    const inv = await seedInvoice(page, customer.id, {
+      label: `${tag} sent`,
+      cents: 4_500,
+      notes: message,
+      extra: { internal_notes: internal },
+    });
 
     const outbound = await guardOutbound(page);
     await interceptClientPortal(page);
@@ -1652,9 +1652,24 @@ test.describe("portal: the homeowner's invoice list and invoice page", () => {
       };
     });
 
+    const answered = page
+      .waitForResponse(
+        (r) =>
+          r.url().includes("/functions/v1/client-portal") &&
+          (r.request().postData() ?? "").includes("get_invoice") &&
+          (r.request().postData() ?? "").includes(inv.id),
+        { timeout: 30_000 },
+      )
+      .catch(() => null);
     await openPortalInvoice(page, token, inv);
     await expect(vis(page.getByText(`${tag} sent service`)).first(), "the line item is missing").toBeVisible();
+    await expect(vis(page.getByText(message)).first(), "control: the customer's message is not shown").toBeVisible();
     await expect.soft(page.getByText(internal), "the office's internal invoice notes are shown to the homeowner").toHaveCount(0);
+    const getInvoice = await answered;
+    expect(getInvoice, "the portal never asked for the invoice").not.toBeNull();
+    const wire = (await getInvoice!.text().catch(() => "")) ?? "";
+    expect(wire, "get_invoice answered nothing readable").toContain(inv.id);
+    expect.soft(wire.includes(internal), "get_invoice sent the office's internal notes to the homeowner's browser").toBe(false);
 
     await vis(page.getByRole("button", { name: /Download PDF/ })).first().click();
     await expect

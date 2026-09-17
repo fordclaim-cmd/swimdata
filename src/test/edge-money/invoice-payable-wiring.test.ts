@@ -37,6 +37,10 @@ const CREDIT = "supabase/functions/_shared/portal-payment-credit.ts";
 const SHARED = "supabase/functions/_shared/invoice-payable.ts";
 const EMAILS = "supabase/functions/_shared/payment-emails.ts";
 const PAGE = "src/pages/portal/ClientPortal.tsx";
+const MANAGE_INVOICES = "supabase/functions/manage-invoices/index.ts";
+const COLLECT_PAYMENT = "src/pages/CollectPayment.tsx";
+const INVOICE_DETAIL = "src/pages/InvoiceDetail.tsx";
+const MONEY_SPEC = "e2e/money.spec.ts";
 
 /** The lines from the one starting with `start` up to (not including) the next one starting with `end`. */
 function slice(src: string, start: string, end: string, where: string): string {
@@ -165,5 +169,57 @@ describe("the portal page", () => {
     const page = read(PAGE);
     expect(page).toContain("portalInvoiceStanding(");
     expect(page).toMatch(/if \(data && payable\) ensureIntent\(\)/);
+  });
+});
+
+describe("the office's payment gates (IP-10)", () => {
+  // Charge Card was offered, and auto_charge went ahead, on an invoice written
+  // off as bad debt or refunded: the page checked "not paid or void" and the
+  // action "not paid". Both now ask the shared office rule, and ask it before
+  // anything is read for the charge or sent to Stripe.
+  const manageAction = (action: string) =>
+    slice(read(MANAGE_INVOICES), `if (action === "${action}") {`, `if (action === "`, MANAGE_INVOICES);
+
+  it("manage-invoices imports the shared rule", () => {
+    expect(read(MANAGE_INVOICES)).toContain('from "../_shared/invoice-payable.ts"');
+  });
+
+  it("auto_charge refuses an invoice the office cannot take money on before it looks up the method, issues a draft or charges", () => {
+    const block = manageAction("auto_charge");
+    const gate = at(block, "isOfficePayableInvoiceStatus(inv.status)", "auto_charge");
+    expect(gate).toBeLessThan(at(block, '.from("customer_payment_methods")', "auto_charge"));
+    expect(gate).toBeLessThan(at(block, "issueDraftsForCharge(", "auto_charge"));
+    expect(gate).toBeLessThan(at(block, "stripe.paymentIntents.create(", "auto_charge"));
+    expect(block).toContain('code: "invoice_not_payable"');
+  });
+
+  it("collect_payment asks the same rule instead of its own list", () => {
+    const block = manageAction("collect_payment");
+    expect(block).toContain("isOfficePayableInvoiceStatus(inv.status)");
+    expect(block).not.toContain('inv.status === "bad_debt"');
+  });
+
+  it("Collect Payment lists what the shared rule allows and keeps no copy of it", () => {
+    const page = read(COLLECT_PAYMENT);
+    expect(page).toMatch(
+      /import\s*\{[^}]*\bOFFICE_PAYABLE_INVOICE_STATUSES\b[^}]*\}\s*from\s*"(\.\.\/)+supabase\/functions\/_shared\/invoice-payable"/,
+    );
+    expect(page).not.toMatch(/\["draft",\s*"sent",\s*"partial",\s*"partially_refunded"\]/);
+  });
+
+  it("the invoice page offers Collect Payment and Charge Card only where the rule allows it", () => {
+    const page = read(INVOICE_DETAIL);
+    expect(page).toContain("isOfficePayableInvoiceStatus(status)");
+    expect(page).toContain("autopayMethod && canTakePayment");
+  });
+
+  it("money.spec's Connect-refusal fixture picks an invoice the status gates let through to Stripe", () => {
+    // Those tests expect the Connect refusal. A refunded invoice with a balance,
+    // possible since IP-05, is now refused earlier as invoice_not_payable.
+    const spec = read(MONEY_SPEC);
+    const fixture = spec.slice(at(spec, "async function invoiceWithBalance(", MONEY_SPEC));
+    const body = fixture.slice(0, fixture.indexOf("\n}\n"));
+    expect(body).not.toContain('["paid", "void", "bad_debt"]');
+    expect(body).toContain('"partially_refunded"');
   });
 });

@@ -623,9 +623,16 @@ Deno.serve(async (req) => {
     if (action === "get_invoice") {
       const { invoice_id } = body as { invoice_id?: string };
       if (!invoice_id) return json({ error: "invoice_id required" }, 400);
+      // Named columns, never "*" (IP-14). This is a service-role read and
+      // everything it selects is returned to the homeowner's browser, so
+      // select("*") handed them internal_notes, created_by, the void and
+      // write-off reasons and the Stripe ids, which belong to the office. These
+      // are what the portal page and portalInvoiceStanding read, plus
+      // property_id for the address below and accept_card / accept_ach for the
+      // pay form (IP-21).
       const { data: invoice, error: invoiceErr } = await supabase
         .from("invoices")
-        .select("*, invoice_line_items(*)")
+        .select("id, invoice_number, customer_id, status, issued_at, due_date, created_at, paid_at, description, amount_due, amount_paid, currency, notes, property_id, accept_card, accept_ach, invoice_line_items(id, description, quantity, unit_amount, amount, sort_order)")
         .eq("id", invoice_id)
         .eq("customer_id", customerId)
         .maybeSingle();
