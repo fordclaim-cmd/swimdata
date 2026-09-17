@@ -2177,10 +2177,6 @@ test.describe("archive cascades (desktop)", () => {
   test("archiving pools, one at a time or in bulk, leaves finished jobs linked to their pool", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      testInfo.project.name === "chromium",
-      "Known bug T-chain-conversions-money-23: bulk Archive on /pools unlinks complete and invoiced jobs from the pool, and bulk Unarchive does not link them back",
-    );
     test.setTimeout(420_000);
     const fence = await Fence.install(page);
     const customer = await seedCustomer(page, testInfo, "Archive Cascade");
