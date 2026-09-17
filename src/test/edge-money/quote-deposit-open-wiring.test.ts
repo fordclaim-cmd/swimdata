@@ -111,6 +111,23 @@ describe("the portal quote page", () => {
     );
     expect(view).toContain("portalDepositPanel(");
   });
+
+  it("never asks again once a payment went through, is clearing or is being confirmed, and says what it charges (QT-11)", () => {
+    const view = slice(read(PORTAL_PAGE), "function QuoteView(", "function Appointments(", PORTAL_PAGE);
+    const request = at(view, '"create_deposit_payment_intent"', "QuoteView");
+    const effect = view.lastIndexOf("useEffect(", request);
+    const body = view.slice(effect, request);
+    // A reload after a payment (onPaid) must not clear the form or mint a
+    // second intent, so this guard comes before the reset and the status check.
+    const guard = at(body, "if (outcome || inFlightNotice || paying) return;", "QuoteView intent effect");
+    expect(guard).toBeLessThan(at(body, "setClientSecret(null)", "QuoteView intent effect"));
+    expect(guard).toBeLessThan(at(body, "portalQuoteDepositStanding(", "QuoteView intent effect"));
+    expect(view).toContain("payment_method_type: payMethod");
+    expect(view).toContain('"deposit_payment_in_flight"');
+    expect(view).toContain("onOutcome=");
+    expect(view).toContain("onSubmittingChange=");
+    expect(view).toMatch(/\[data, payMethod, savedMethod\]/);
+  });
 });
 
 describe("the office quote page", () => {

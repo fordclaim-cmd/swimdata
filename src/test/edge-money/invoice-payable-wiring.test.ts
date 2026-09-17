@@ -224,8 +224,24 @@ describe("the portal page", () => {
     const page = read(PAGE);
     expect(page).toContain("portalInvoiceStanding(");
     // payMethod is null when the invoice accepts no online method (IP-21); no
-    // second intent once a payment went through or is already clearing (IP-07).
-    expect(page).toMatch(/if \(data && payable && payMethod && !outcome && !inFlightNotice\) ensureIntent\(\)/);
+    // second intent once a payment went through or is already clearing (IP-07),
+    // nor while one is being confirmed (IP-37).
+    expect(page).toMatch(/if \(data && payable && payMethod && !outcome && !inFlightNotice && !paying\) ensureIntent\(\)/);
+  });
+
+  it("chooses whether to save the method before the intent, and never while a payment is confirming (IP-37)", () => {
+    const page = read(PAGE);
+    const payForm = slice(page, "function PayForm(", "function QuotesList(", PAGE);
+    // The save box lived inside PayForm, which mounts only once an intent
+    // exists, so ticking it could never reach the intent.
+    expect(payForm).toContain("onSubmittingChange");
+    expect(payForm).not.toContain("onToggleSave");
+    expect(payForm).not.toContain("Save payment method for future services");
+    const view = slice(page, "function InvoiceView(", "function PayForm(", PAGE);
+    expect(view).toMatch(/<SaveMethodCheckbox checked=\{savedMethod\}[^>]*disabled=\{paying\}/);
+    expect(view).toMatch(/<MethodPicker [^>]*disabled=\{paying\}/);
+    expect(view).toContain("onSubmittingChange={setPaying}");
+    expect(view).toMatch(/\[data, payMethod, payable, savedMethod\]/);
   });
 
   it("tells the homeowner a bank payment is processing instead of offering Pay again (IP-07)", () => {

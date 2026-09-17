@@ -1,7 +1,8 @@
 // Public client portal API — token-authenticated, no login required.
 // One token per customer (table: client_portal_tokens) grants read access
 // to that customer's invoices/quotes/appointments/requests and limited
-// write access (submit request, refer friend, pay invoice).
+// write access (submit request, refer friend, pay invoice, approve or decline a
+// quote, save a payment method).
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
@@ -24,6 +25,13 @@ import {
 } from "../_shared/invoice-payable.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
 import { portalQuoteDepositStanding } from "../_shared/quote-deposit-open.ts";
+import { portalQuoteAnswer, portalQuoteDepositOnFile, portalQuoteHidden } from "../_shared/portal-quote-answer.ts";
+import {
+  PORTAL_SAVABLE_METHOD_TYPES,
+  paymentIntentSaveDecision,
+  savedMethodRecordable,
+  walletSetupIntentDecision,
+} from "../_shared/portal-saved-method.ts";
 import {
   DEPOSIT_DESCRIPTION_PREFILTER,
   depositDescriptionMatcher,
@@ -115,6 +123,62 @@ async function depositHoldCents(quoteId: string, companyId: string): Promise<num
     return null;
   }
   return Number(data) || 0;
+}
+
+/**
+ * What is paid and what is clearing on one quote's deposit: the deposit invoices
+ * in any route's description format, reconciled against
+ * quotes.deposit_paid_cents, and the holds.
+ *
+ * get_quote shows these figures, and decline_quote refuses a decline while any
+ * of that money is on the quote (QT-08). They share this one read so the two
+ * cannot come to disagree, which is the lesson depositDescriptionMatcher already
+ * taught this file: a copy that drifted is a copy that answers differently.
+ *
+ * Returns null when any read FAILED, and each caller refuses rather than treat
+ * that as nothing paid: a zero here would show a homeowner who has paid that
+ * the deposit is still owed, or let a quote with their money on it be declined.
+ */
+async function readPortalQuoteDeposit(
+  quote: { id: string; quote_number: unknown; deposit_paid_cents: unknown },
+  scope: { companyId: string; customerId: string },
+): Promise<{ reconciled: ReturnType<typeof reconcileDepositPaid>; heldCents: number } | null> {
+  // Every deposit invoice this customer has, in ANY of the three routes'
+  // description formats; depositDescriptionMatcher decides which belong to
+  // this quote. company_id is explicit because this runs service-role with
+  // RLS off, exactly as the other reads in this file do.
+  const matchesThisQuote = depositDescriptionMatcher(quote.id, quote.quote_number);
+  const { data: depInv, error: depInvErr } = await supabase
+    .from("invoices")
+    .select("id, amount_paid, status, description")
+    .eq("company_id", scope.companyId)
+    .eq("customer_id", scope.customerId)
+    .ilike("description", DEPOSIT_DESCRIPTION_PREFILTER);
+  if (depInvErr) {
+    console.error("[client-portal] deposit-paid lookup failed", {
+      companyId: scope.companyId, customerId: scope.customerId, quoteId: quote.id, error: depInvErr,
+    });
+    return null;
+  }
+  // Two independent records of the same fact: the deposit invoices and
+  // quotes.deposit_paid_cents, which is what QuoteDetail, JobDetail and
+  // InvoiceCreate treat as authoritative. Either one can be missing on its own,
+  // so the larger counts, except when a matched invoice records a refund: the
+  // ledger is never decremented, so it would keep saying paid after the money
+  // went back (quote #900101). reconcileDepositPaid() makes that call.
+  const reconciled = reconcileDepositPaid(
+    quote.deposit_paid_cents,
+    (depInv || []).filter((i: { description: string | null }) => matchesThisQuote(i.description)) as DepositInvoiceRow[],
+  );
+  // What is DEBITED BUT NOT SETTLED: an ACH deposit that is clearing.
+  const heldCents = await depositHoldCents(quote.id, scope.companyId);
+  if (heldCents === null) {
+    console.error("[client-portal] deposit hold lookup failed", {
+      companyId: scope.companyId, customerId: scope.customerId, quoteId: quote.id,
+    });
+    return null;
+  }
+  return { reconciled, heldCents };
 }
 
 /**
@@ -293,6 +357,84 @@ function chargeIdOf(intent: { latest_charge?: unknown }): string | null {
 }
 
 /**
+ * Writes a method the homeowner saved in the portal to customer_payment_methods,
+ * the only place office autopay and Collect Payment look (IP-26, IP-37). The
+ * wallet and a payment with "Save payment method" ticked both kept the method at
+ * Stripe and nowhere else, so the office could never charge it.
+ *
+ * Whether a method may be written is decided in _shared/portal-saved-method.ts:
+ * only a card or a US bank account, attached to the Stripe customer the intent
+ * names. Rows go in with autopay off and not the default; the office turns
+ * autopay on.
+ *
+ * It never throws. Its callers have already confirmed a payment or a saved
+ * method with the homeowner, and nothing about that may be undone because this
+ * write could not be made; every refusal is logged instead.
+ *
+ * There is no unique index on (company_id, stripe_payment_method_id), so the
+ * read below is what stops a second row, the same way manage-invoices dedupes.
+ * A failed read writes nothing, because a duplicate row can be picked up by
+ * autopay on its own.
+ */
+async function recordPortalSavedMethod(
+  stripe: Stripe,
+  args: { companyId: string; customerId: string; stripeCustomerId: string; paymentMethodId: string; via: string },
+): Promise<"recorded" | "already" | "unsupported_type" | "failed"> {
+  const where = {
+    companyId: args.companyId, customerId: args.customerId, paymentMethodId: args.paymentMethodId, via: args.via,
+  };
+  try {
+    const { data: existing, error: existingErr } = await supabase
+      .from("customer_payment_methods")
+      .select("id")
+      .eq("company_id", args.companyId)
+      .eq("stripe_payment_method_id", args.paymentMethodId)
+      .limit(1);
+    if (existingErr) {
+      console.error("[client-portal] could not check for an existing saved method; not recording it", { ...where, error: existingErr });
+      return "failed";
+    }
+    if (existing && existing.length > 0) return "already";
+
+    const pm = await stripe.paymentMethods.retrieve(args.paymentMethodId);
+    const verdict = savedMethodRecordable(pm, args.stripeCustomerId);
+    if (verdict.kind === "unsupported_type") {
+      console.warn("[client-portal] saved method is not a card or bank account; not recorded for the office", { ...where, type: verdict.type });
+      return "unsupported_type";
+    }
+    if (verdict.kind === "not_attached") {
+      console.error("[client-portal] saved method is not attached to the intent's Stripe customer; not recorded", {
+        ...where, stripeCustomerId: args.stripeCustomerId,
+      });
+      return "failed";
+    }
+    // company_id is explicit: the set_company_id trigger reads auth_company_id(),
+    // which is null under the service role.
+    const { error: insertErr } = await supabase.from("customer_payment_methods").insert({
+      company_id: args.companyId,
+      customer_id: args.customerId,
+      stripe_customer_id: args.stripeCustomerId,
+      stripe_payment_method_id: args.paymentMethodId,
+      payment_type: verdict.details.payment_type,
+      brand: verdict.details.brand,
+      last4: verdict.details.last4,
+      exp_month: verdict.details.exp_month,
+      exp_year: verdict.details.exp_year,
+      is_default: false,
+      autopay_enabled: false,
+    });
+    if (insertErr) {
+      console.error("[client-portal] SAVED METHOD NOT RECORDED -- the office cannot charge it", { ...where, error: insertErr });
+      return "failed";
+    }
+    return "recorded";
+  } catch (e) {
+    console.error("[client-portal] recording a saved method failed", { ...where, error: e instanceof Error ? e.message : String(e) });
+    return "failed";
+  }
+}
+
+/**
  * Stripe client for the company that owns this customer.
  *
  * The portal authenticates a HOMEOWNER by link token, not a staff JWT, so the
@@ -441,6 +583,8 @@ const STRIPE_MINTING_ACTIONS = new Set([
   "create_deposit_payment_intent",
   "confirm_deposit_payment",
   "create_setup_intent",
+  // Retrieves the SetupIntent and its PaymentMethod from the connected account.
+  "record_saved_method",
 ]);
 
 /**
@@ -977,6 +1121,22 @@ Deno.serve(async (req) => {
         return json({ error: "Could not confirm this payment; please refresh in a moment" }, 503);
       }
       if (!invoice) return json({ error: "Invoice not found" }, 404);
+      // "Save payment method for future services" (IP-37). Stripe keeps the
+      // method on the customer, and the office can only charge what is in
+      // customer_payment_methods, so it is recorded here, once this invoice is
+      // known to be this customer's. Before the credit, and for a processing
+      // bank debit too, because the homeowner's consent was given at confirm.
+      // The recorder never throws, so the credit below is unaffected.
+      const saving = paymentIntentSaveDecision(intent);
+      if (saving.kind === "record") {
+        await recordPortalSavedMethod(stripe, {
+          companyId: portalCompanyId,
+          customerId,
+          stripeCustomerId: saving.stripeCustomerId,
+          paymentMethodId: saving.paymentMethodId,
+          via: "confirm_payment",
+        });
+      }
       if (intent.status === "succeeded") {
         // This action is re-entrant — a refresh or a double submit calls it
         // again with the same intent. The ledger row is the guard: if this
@@ -1267,6 +1427,14 @@ Deno.serve(async (req) => {
         .from("quotes")
         .select("id, subject, status, amount_total, created_at, sent_at, location:locations(name, address, city, state, zip)")
         .eq("customer_id", customerId)
+        .eq("company_id", portalCompanyId)
+        // A draft is the office still working on it, and it was listed here, so
+        // a homeowner could read, open and decline a price nobody had decided to
+        // send them (QT-08). Every other status is listed. The array is a literal
+        // so schema:audit checks it against quote_status; it must equal
+        // PORTAL_QUOTE_LISTED_STATUSES in _shared/portal-quote-answer.ts, and
+        // portal-quote-answer-wiring.test.ts holds it to that.
+        .in("status", ["sent", "viewed", "approved", "declined", "expired", "converted"])
         .order("created_at", { ascending: false })
         .limit(100);
       // An empty list here reads as "you have nothing to decide on", and a quote
@@ -1289,14 +1457,17 @@ Deno.serve(async (req) => {
 
       const { data: quote, error: quoteErr } = await supabase
         .from("quotes")
-        .select("id, status, company_id")
+        // quote_number and deposit_paid_cents feed the deposit read below, and
+        // deposit_paid_cents is also what the write compares against.
+        .select("id, status, quote_number, deposit_paid_cents")
         .eq("id", quote_id)
         .eq("customer_id", customerId)
+        .eq("company_id", portalCompanyId)
         .maybeSingle();
-      // The terminal-state gate below runs off this row. It fails CLOSED — a
-      // null row 404s before the gate is reached, so a failed read can never
-      // decline a converted quote — but a 404 tells the customer the quote they
-      // are looking at does not exist, and the entire point of this action is to
+      // The status rule below runs off this row. It fails CLOSED — a null row
+      // 404s before the rule is reached, so a failed read can never decline a
+      // converted quote — but a 404 tells the customer the quote they are
+      // looking at does not exist, and the entire point of this action is to
       // let them answer so the office stops chasing them. Make it retryable.
       if (quoteErr) {
         console.error("[client-portal] quote read failed; not recording a decline", {
@@ -1306,17 +1477,53 @@ Deno.serve(async (req) => {
       }
       if (!quote) return json({ error: "Quote not found" }, 404);
 
-      // Terminal states stay terminal. Declining an already-converted quote
-      // would orphan the job that was created from it.
-      if (["converted", "approved", "expired"].includes(String(quote.status))) {
+      // Only a sent or viewed quote can be declined (QT-08). The old gate
+      // refused converted, approved and expired only, so a DRAFT the homeowner
+      // was never sent could be declined through this action. A draft answers
+      // as a quote that does not exist, as get_quote now does; declining an
+      // already-declined quote is a no-op; anything else is closed, and
+      // declining a converted quote would orphan the job made from it.
+      const decision = portalQuoteAnswer(quote.status, "decline");
+      if (decision.kind === "hidden") return json({ error: "Quote not found" }, 404);
+      if (decision.kind === "already") return json({ ok: true, status: "declined" });
+      if (decision.kind === "refused") {
         return json(
-          { error: "This quote can no longer be declined. Please contact us.", code: "not_declinable" },
+          { error: "This quote can no longer be declined. Please contact us.", code: decision.code, status: decision.status },
           409,
         );
       }
-      if (quote.status === "declined") return json({ ok: true, status: "declined" });
 
-      const { error } = await supabase
+      // Not while deposit money is on the quote. Declining leaves it there:
+      // nothing refunds it, the office refuses a deposit on a declined quote,
+      // and a bank deposit that settles afterwards would never approve the
+      // quote. Read exactly as get_quote reads it, so the page's figures and
+      // this refusal cannot disagree. The homeowner is told to contact the
+      // company, which handles the refund.
+      const deposit = await readPortalQuoteDeposit(quote, { companyId: portalCompanyId, customerId });
+      if (!deposit) return json({ error: "Could not record your response; please try again" }, 503);
+      if (portalQuoteDepositOnFile(deposit.reconciled.paidCents, deposit.heldCents)) {
+        return json({
+          error: "A deposit has been paid on this quote, so it can't be declined online. Please contact us to cancel it.",
+          code: "deposit_on_file",
+        }, 409);
+      }
+
+      // COMPARE AND SET on what was read. The write was fenced on the id and
+      // customer only, so an office change between the read and this write
+      // (converting the quote, say) was overwritten with "declined".
+      //
+      // The deposit fence compares against the ledger value READ, not a literal
+      // 0. Every writer of deposit_paid_cents only adds, so a deposit credited
+      // since the read still matches no row. But the column is never decremented
+      // on a refund, and reconcileDepositPaid lets the refunded invoices win, so
+      // a quote whose deposit was refunded reads paid 0 above with a non-zero
+      // ledger; a literal 0 would refuse its decline as "changed" for ever.
+      //
+      // A hold placed between the hold read and this write is not fenced:
+      // place_quote_deposit_hold does not touch the quote row. That window is
+      // milliseconds wide and needs a bank deposit confirmed in another tab at
+      // the same instant; closing it would take an RPC and a migration.
+      const { data: declined, error } = await supabase
         .from("quotes")
         .update({
           status: "declined",
@@ -1324,13 +1531,90 @@ Deno.serve(async (req) => {
           decline_reason: reason?.slice(0, 500) || null,
         })
         .eq("id", quote_id)
-        .eq("customer_id", customerId);
+        .eq("customer_id", customerId)
+        .eq("company_id", portalCompanyId)
+        .in("status", ["sent", "viewed"])
+        .eq("deposit_paid_cents", quote.deposit_paid_cents)
+        .select("id");
 
       if (error) {
-        console.error("[client-portal] decline failed", error);
-        return json({ error: "Could not record your response." }, 500);
+        console.error("[client-portal] decline failed", {
+          companyId: portalCompanyId, customerId, quoteId: quote_id, error,
+        });
+        return json({ error: "Could not record your response; please try again" }, 503);
+      }
+      if (!declined || declined.length === 0) {
+        return json({ error: "This quote changed while you were answering. Please reload it.", code: "quote_changed" }, 409);
       }
       return json({ ok: true, status: "declined" });
+    }
+
+    // Lets a customer say yes (QT-17). The email and text a quote goes out with
+    // tell the homeowner the link lets them approve it, and there was no way to:
+    // only a paid deposit ever moved a quote to approved, so a quote with no
+    // deposit could never be approved by the person it was sent to.
+    //
+    // Product defaults, recorded here and in the commit:
+    //   - approve is offered on any sent or viewed quote, even with a deposit
+    //     still outstanding; that deposit stays payable, because approved is
+    //     open for deposits (quote-deposit-open.ts). No deposit is read here: a
+    //     deposit on file is no reason to refuse a yes;
+    //   - a declined, expired or converted quote cannot be approved online;
+    //   - approval is a confirmed click recorded by approved_at. There is no
+    //     e-signature, and valid_until is not enforced, as nothing else
+    //     enforces it;
+    //   - the office is not notified; decline_quote never notified either.
+    if (action === "approve_quote") {
+      const { quote_id } = body as { quote_id?: string };
+      if (!quote_id) return json({ error: "quote_id required" }, 400);
+
+      const { data: quote, error: quoteErr } = await supabase
+        .from("quotes")
+        .select("id, status")
+        .eq("id", quote_id)
+        .eq("customer_id", customerId)
+        .eq("company_id", portalCompanyId)
+        .maybeSingle();
+      // Retryable, for the same reason as decline_quote: a 404 would tell the
+      // homeowner the quote they are reading does not exist.
+      if (quoteErr) {
+        console.error("[client-portal] quote read failed; not recording an approval", {
+          companyId: portalCompanyId, customerId, quoteId: quote_id, error: quoteErr,
+        });
+        return json({ error: "Could not record your response; please try again" }, 503);
+      }
+      if (!quote) return json({ error: "Quote not found" }, 404);
+
+      const decision = portalQuoteAnswer(quote.status, "approve");
+      if (decision.kind === "hidden") return json({ error: "Quote not found" }, 404);
+      if (decision.kind === "already") return json({ ok: true, status: "approved" });
+      if (decision.kind === "refused") {
+        return json(
+          { error: "This quote can no longer be approved online. Please contact us.", code: decision.code, status: decision.status },
+          409,
+        );
+      }
+
+      // Compare and set on the status read, as decline_quote does, so an office
+      // change made since the read is never overwritten.
+      const { data: approved, error } = await supabase
+        .from("quotes")
+        .update({ status: "approved", approved_at: new Date().toISOString() })
+        .eq("id", quote_id)
+        .eq("customer_id", customerId)
+        .eq("company_id", portalCompanyId)
+        .in("status", ["sent", "viewed"])
+        .select("id");
+      if (error) {
+        console.error("[client-portal] approve failed", {
+          companyId: portalCompanyId, customerId, quoteId: quote_id, error,
+        });
+        return json({ error: "Could not record your response; please try again" }, 503);
+      }
+      if (!approved || approved.length === 0) {
+        return json({ error: "This quote changed while you were answering. Please reload it.", code: "quote_changed" }, 409);
+      }
+      return json({ ok: true, status: "approved" });
     }
 
     if (action === "get_quote") {
@@ -1358,6 +1642,11 @@ Deno.serve(async (req) => {
         return json({ error: "Could not load this quote; please try again" }, 503);
       }
       if (!quote) return json({ error: "Quote not found" }, 404);
+      // A draft is the office still working on it (QT-08). list_quotes never
+      // shows one, so opening it by id must look exactly like a quote that does
+      // not exist, and it is judged before the view is recorded and before the
+      // deposit reads below, so it costs nothing.
+      if (portalQuoteHidden(quote.status)) return json({ error: "Quote not found" }, 404);
 
       // Record that the customer opened it. `viewed` existed in the quote_status
       // enum from the start with nothing ever setting it, so the office had no
@@ -1392,38 +1681,20 @@ Deno.serve(async (req) => {
           ? Math.round((quote.amount_total || 0) * Number(quote.deposit_value) / 100)
           : Math.round(Number(quote.deposit_value) * 100);
       }
-      // Every deposit invoice this customer has, in ANY of the three routes'
-      // description formats; depositDescriptionMatcher decides which belong to
-      // this quote. company_id is explicit because this runs service-role with
-      // RLS off, exactly as the other reads in this file do.
-      const matchesThisQuote = depositDescriptionMatcher(quote.id, quote.quote_number);
-      const { data: depInv, error: depInvErr } = await supabase
-        .from("invoices")
-        .select("id, amount_paid, status, description")
-        .eq("company_id", portalCompanyId)
-        .eq("customer_id", customerId)
-        .ilike("description", DEPOSIT_DESCRIPTION_PREFILTER);
-      // depositPaidCents is SUBTRACTED from what the quote asks for. An empty
-      // list sums to zero, so a discarded error tells a homeowner who already
-      // paid their deposit that the full amount is still outstanding. Refuse to
+      // What is paid, reconciled across the deposit invoices and the ledger, and
+      // what is DEBITED BUT NOT SETTLED. readPortalQuoteDeposit is the one read
+      // decline_quote uses too, so the figures shown here and the rule that
+      // refuses a decline with money on file cannot disagree.
+      //
+      // depositPaidCents is SUBTRACTED from what the quote asks for, so a failed
+      // read must never become zero: that tells a homeowner who already paid
+      // their deposit that the full amount is still outstanding. Refuse to
       // quote a figure we cannot stand behind.
-      if (depInvErr) {
-        console.error("[client-portal] deposit-paid lookup failed", { customerId, quoteId: quote.id, error: depInvErr });
+      const deposit = await readPortalQuoteDeposit(quote, { companyId: portalCompanyId, customerId });
+      if (!deposit) {
         return json({ error: "Could not load this quote's deposit status; please try again" }, 503);
       }
-      // Same reconciliation as create_deposit_payment_intent below. Two
-      // independent records of the same fact: the deposit invoices (now read in
-      // all three routes' formats) and quotes.deposit_paid_cents, which is what
-      // QuoteDetail, JobDetail and InvoiceCreate treat as authoritative. Either
-      // one can be missing on its own, so show the LARGER -- the smaller tells a
-      // homeowner who has already paid that they still owe a deposit.
-      // What is DEBITED BUT NOT SETTLED. Without this the portal shows a
-      // homeowner whose ACH deposit is clearing the full deposit still
-      // outstanding, with a Pay button under it.
-      const depositHeldCents = await depositHoldCents(quote.id, portalCompanyId);
-      if (depositHeldCents === null) {
-        return json({ error: "Could not load this quote's deposit status; please try again" }, 503);
-      }
+      const depositHeldCents = deposit.heldCents;
       // Was `Math.max(sum(amount_paid), quotes.deposit_paid_cents)`. The ledger
       // half of that max only ever goes UP — all four writers of
       // deposit_paid_cents are `+` and nothing decrements — so after a refund it
@@ -1433,10 +1704,7 @@ Deno.serve(async (req) => {
       // status refunded, this action still answered paid_cents 10000,
       // remaining_cents 0. reconcileDepositPaid() lets the invoices win when one
       // of them records a refund, and keeps the max() everywhere else.
-      const depositReconciled = reconcileDepositPaid(
-        quote.deposit_paid_cents,
-        (depInv || []).filter((i: { description: string | null }) => matchesThisQuote(i.description)) as DepositInvoiceRow[],
-      );
+      const depositReconciled = deposit.reconciled;
       const depositPaidCents = depositReconciled.paidCents;
       if (depositReconciled.refundSeen && depositReconciled.ledgerAheadCents > 0) {
         console.error("[client-portal] STALE DEPOSIT LEDGER on get_quote: a refund is recorded against this quote's deposit invoices but quotes.deposit_paid_cents was never decremented", {
@@ -1792,6 +2060,19 @@ Deno.serve(async (req) => {
       if (!payment_intent_id) return json({ error: "payment_intent_id required" }, 400);
       const intent = await stripe.paymentIntents.retrieve(payment_intent_id);
       if (intent.metadata?.customer_id !== customerId) return json({ error: "Mismatch" }, 403);
+      // A method the homeowner chose to save while paying the deposit, recorded
+      // for the office as confirm_payment does (IP-37), now that the intent is
+      // known to be this customer's. It never throws.
+      const saving = paymentIntentSaveDecision(intent);
+      if (saving.kind === "record") {
+        await recordPortalSavedMethod(stripe, {
+          companyId: portalCompanyId,
+          customerId,
+          stripeCustomerId: saving.stripeCustomerId,
+          paymentMethodId: saving.paymentMethodId,
+          via: "confirm_deposit_payment",
+        });
+      }
       if (intent.status !== "succeeded") {
         // "processing" is an ACH debit that has LEFT the customer's bank and
         // will not settle for days. This branch used to be `return
@@ -2292,13 +2573,82 @@ Deno.serve(async (req) => {
       const list = await stripe.customers.list({ email: cust.email, limit: 1 });
       const stripeCustomerId = list.data[0]?.id
         || (await stripe.customers.create({ name: cust?.name || undefined, email: cust.email })).id;
-      const si = await stripe.setupIntents.create({
+      // Card and US bank account only, named, where this used to take every
+      // method the connected account enables (IP-26). A saved Link or Cash App
+      // method was recorded for the office as its raw type, and the office books
+      // every type but "card" as a bank payment with no card surcharge, while the
+      // wallet lists and removes only these two, so the homeowner could neither
+      // see nor remove it. Recorded as a product choice: the wallet offers Card
+      // and Bank (ACH).
+      const setupParams = {
         customer: stripeCustomerId,
-        automatic_payment_methods: { enabled: true },
-        usage: "off_session",
+        payment_method_types: [...PORTAL_SAVABLE_METHOD_TYPES],
+        usage: "off_session" as const,
         metadata: { customer_id: customerId, source: "client_portal_wallet" },
+      };
+      const si = await stripe.setupIntents.create(setupParams).catch(async (e: unknown) => {
+        // Connected accounts are created asking for card payments only, so ACH
+        // may not be active on this one, and Stripe refuses the whole request
+        // for naming it. Card alone keeps the wallet working for that tenant;
+        // any other failure is answered as before.
+        const err = e as { type?: string; rawType?: string; param?: string } | null;
+        const inactiveType = (err?.type === "StripeInvalidRequestError" || err?.rawType === "invalid_request_error") &&
+          typeof err?.param === "string" && err.param.startsWith("payment_method_types");
+        if (!inactiveType) throw e;
+        console.warn("[client-portal] bank accounts are not available on this connected account; the wallet offers card only", {
+          companyId: portalCompanyId, customerId, error: e instanceof Error ? e.message : String(e),
+        });
+        return await stripe.setupIntents.create({ ...setupParams, payment_method_types: ["card"] });
       });
       return json({ client_secret: si.client_secret, setup_intent_id: si.id });
+    }
+
+    // ── WALLET — record a method saved through the wallet for the office ──
+    //
+    // The page calls this once stripe.confirmSetup succeeds. The wallet promises
+    // that saving lets the company charge future invoices automatically, and
+    // office autopay and Collect Payment read only customer_payment_methods,
+    // which nothing wrote for a wallet save (IP-26). Everything is read back
+    // from Stripe on the tenant's own account and judged against this token's
+    // customer; nothing the browser sends but the SetupIntent id is trusted.
+    //
+    // Not covered here: a bank account that needs microdeposit verification, or
+    // a browser that closes before this call. Those need a stripe-webhook
+    // setup_intent.succeeded case and the Connect endpoint subscribed to it.
+    if (action === "record_saved_method") {
+      const { setup_intent_id } = body as { setup_intent_id?: string };
+      if (!setup_intent_id) return json({ error: "setup_intent_id required" }, 400);
+      const stripe = await getStripe(portalCompanyId);
+      let retrieveError: unknown = null;
+      const si = await stripe.setupIntents.retrieve(setup_intent_id).catch((e: unknown) => {
+        retrieveError = e;
+        return null;
+      });
+      if (!si) {
+        const code = (retrieveError as { code?: string } | null)?.code;
+        if (code === "resource_missing") return json({ error: "Unknown payment method setup" }, 404);
+        console.error("[client-portal] could not retrieve the wallet SetupIntent", {
+          companyId: portalCompanyId, customerId, setupIntentId: setup_intent_id,
+          error: retrieveError instanceof Error ? retrieveError.message : String(retrieveError),
+        });
+        return json({ error: "Could not confirm this payment method; please try again" }, 502);
+      }
+      const decision = walletSetupIntentDecision(si, customerId);
+      if (decision.kind === "refused") {
+        console.warn("[client-portal] record_saved_method refused", {
+          companyId: portalCompanyId, customerId, setupIntentId: si.id, reason: decision.reason,
+        });
+        return json({ error: "Not allowed" }, 403);
+      }
+      if (decision.kind !== "record") return json({ status: si.status, recorded: false });
+      const result = await recordPortalSavedMethod(stripe, {
+        companyId: portalCompanyId,
+        customerId,
+        stripeCustomerId: decision.stripeCustomerId,
+        paymentMethodId: decision.paymentMethodId,
+        via: "wallet",
+      });
+      return json({ status: si.status, recorded: result === "recorded" || result === "already", reason: result });
     }
 
     // ── WALLET — detach a saved payment method ──
@@ -2331,6 +2681,24 @@ Deno.serve(async (req) => {
       const pm = await stripe.paymentMethods.retrieve(payment_method_id);
       if (pm.customer !== stripeCustomerId) return json({ error: "Not allowed" }, 403);
       await stripe.paymentMethods.detach(payment_method_id);
+      // And the office's copy (IP-26). A method saved in the portal is recorded
+      // in customer_payment_methods now, so without this a method the homeowner
+      // removed would stay listed for the office and could be picked for
+      // autopay. The detach above has already happened, so a charge on it now
+      // fails at Stripe rather than succeeding; a failure here is logged loudly
+      // but still answered as removed, which is true of the method itself.
+      const { error: rowErr } = await supabase
+        .from("customer_payment_methods")
+        .delete()
+        .eq("company_id", portalCompanyId)
+        .eq("customer_id", customerId)
+        .eq("stripe_payment_method_id", payment_method_id)
+        .select("id");
+      if (rowErr) {
+        console.error("[client-portal] METHOD DETACHED BUT STILL LISTED FOR THE OFFICE -- customer_payment_methods delete failed", {
+          companyId: portalCompanyId, customerId, paymentMethodId: payment_method_id, error: rowErr,
+        });
+      }
       return json({ success: true });
     }
 

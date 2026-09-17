@@ -44,9 +44,9 @@ import { invokeFunction, restSelect, restWrite } from "./fixtures/api";
  *
  * Each test creates its own customer named `E2E-PP-<project>-<run>-<n> ...`,
  * registers it for purging the instant it exists, and hangs every invoice,
- * payment, portal token and saved-method row off it. afterEach deletes
- * children first (payments, line items, tokens, methods, invoices) and the
- * customer last, whether the test passed or not. No assertion reads anything
+ * quote, payment, portal token and saved-method row off it. afterEach deletes
+ * children first (payments, line items, tokens, methods, quotes, invoices) and
+ * the customer last, whether the test passed or not. No assertion reads anything
  * this file did not create. Due dates are always in the future, so the hourly
  * reminder automation never picks a seeded invoice up.
  *
@@ -194,6 +194,7 @@ async function purgeCustomer(page: Page, customerId: string): Promise<string[]> 
       : []),
     { path: `client_portal_tokens?customer_id=eq.${customerId}`, fatal: true },
     { path: `customer_payment_methods?customer_id=eq.${customerId}`, fatal: true },
+    { path: `quotes?customer_id=eq.${customerId}`, fatal: true },
     { path: `invoices?customer_id=eq.${customerId}`, fatal: true },
     { path: `properties?customer_id=eq.${customerId}`, fatal: false },
     { path: `customers?id=eq.${customerId}`, fatal: true },
@@ -1835,10 +1836,6 @@ test.describe("portal: paying an invoice, intercepted", () => {
   test("choosing to save the payment method after the form is ready reaches the server", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-38: ticking 'Save payment method' after the pay form loads sends nothing, so the intent never asks to save the method",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const token = await seedPortalToken(page, customer.id);
@@ -1989,6 +1986,88 @@ test.describe("portal: paying an invoice, intercepted", () => {
 });
 
 /* ══════════════════════════════════════════════════════════════════════════
+ * 7b. The homeowner paying a quote deposit, intercepted
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+test.describe("portal: paying a quote deposit, intercepted", () => {
+  test.skip(({ isMobile }) => isMobile, "desktop portal flow in the coverage plan");
+
+  test.afterEach(async ({ page }) => {
+    await drain(page);
+  });
+
+  test("a deposit asks for a bank intent by default, and choosing Card shows and charges the card fee", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, true);
+    const token = await seedPortalToken(page, customer.id);
+    const subject = `${tag} Deposit quote`;
+    // A 25% deposit of $400.00, so $100.00 is due. Only get_quote reaches the
+    // real function; it reads this row and the tenant's deposit ledger.
+    const seeded = await restWrite(page, "POST", "quotes?select=id", {
+      customer_id: customer.id,
+      subject,
+      status: "sent",
+      sent_at: new Date().toISOString(),
+      amount_total: 40_000,
+      deposit_mode: "deposit",
+      deposit_type: "percent",
+      deposit_value: 25,
+    });
+    expect(seeded.status, `could not seed a quote: ${seeded.status} ${seeded.text.slice(0, 300)}`).toBeLessThan(300);
+    const quoteId = (seeded.json as Array<{ id: string }>)[0].id;
+
+    const outbound = await guardOutbound(page);
+    // What create_deposit_payment_intent answers at a 3% card surcharge. The
+    // tenant's own rate cannot be set from here, so the figures are the server's
+    // shape with a fee in it.
+    const portal = await interceptClientPortal(page, {
+      handlers: {
+        get_quote: () => "fallback",
+        create_deposit_payment_intent: (body) => {
+          const card = body.payment_method_type === "card";
+          return {
+            status: 200,
+            json: {
+              client_secret: `pi_e2e_${RUN}_${card ? "card" : "bank"}_secret_stub`,
+              payment_intent_id: `pi_e2e_${RUN}_${card ? "card" : "bank"}`,
+              amount: 10_000,
+              base_amount_cents: 10_000,
+              surcharge_cents: card ? 300 : 0,
+              surcharge_pct: 3,
+              total_amount_cents: card ? 10_300 : 10_000,
+            },
+          };
+        },
+        confirm_deposit_payment: () => ({ status: 409, json: { error: "Payments are paused in this test run", code: "e2e_blocked" } }),
+      },
+    });
+    const depositIntents = () => callsOf(portal, "create_deposit_payment_intent").filter((c) => c.body.quote_id === quoteId);
+
+    await page.goto(`/portal/${token}?quote=${quoteId}`);
+    await expect(vis(page.getByRole("heading", { name: subject, exact: true })).first()).toBeVisible({ timeout: 30_000 });
+    await expect.poll(() => depositIntents().length, { timeout: 15_000 }).toBeGreaterThan(0);
+    expect(depositIntents()[0].body, "the deposit intent was asked for with no method, so the server charged a card").toMatchObject({
+      payment_method_type: "us_bank_account",
+      save_method: false,
+    });
+    await expect(vis(page.getByRole("button", { name: /^Pay \$100\.00$/ })).first(), "the bank pay form never rendered").toBeVisible({
+      timeout: 20_000,
+    });
+
+    await cardOption(page).first().click();
+    await expect.poll(() => depositIntents().filter((c) => c.body.payment_method_type === "card").length, { timeout: 15_000 }).toBeGreaterThan(0);
+    await expect(
+      vis(page.getByRole("button", { name: /^Pay \$103\.00$/ })).first(),
+      "the card pay form does not say it charges the card fee",
+    ).toBeVisible({ timeout: 20_000 });
+    await expect(vis(page.getByText("3% Card Fee", { exact: true })).first()).toBeVisible();
+    expect(outbound.stripeLeaks).toEqual([]);
+  });
+});
+
+/* ══════════════════════════════════════════════════════════════════════════
  * 8. The homeowner's wallet, intercepted
  * ══════════════════════════════════════════════════════════════════════════ */
 
@@ -2093,10 +2172,6 @@ test.describe("portal: the wallet, intercepted", () => {
   test("a method saved in the wallet is handed to the office, as the page promises", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-41: a method saved in the portal wallet is never recorded in customer_payment_methods, so autopay and Collect Payment can never use it",
-    );
     // This checks that the browser reports the saved SetupIntent. A fix that
     // records the method from a setup_intent webhook instead would not be seen
     // here (no real Stripe traffic), so this check would need rewriting then.
