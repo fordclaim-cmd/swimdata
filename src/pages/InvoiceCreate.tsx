@@ -37,6 +37,7 @@ import SubscriptionLinkEmailDialog from "@/components/SubscriptionLinkEmailDialo
 import NewClientDialog from "@/components/NewClientDialog";
 import { MoneyInput } from "@/components/ui/money-input";
 import { toCents, toDollars, toNumber } from "@/lib/money";
+import { billableQuoteLines } from "../../supabase/functions/_shared/quote-lines";
 
 interface LineItemInput {
   description: string;
@@ -182,8 +183,13 @@ export default function InvoiceCreate() {
           .eq("quote_id", (job as any).quote_id)
           .order("sort_order");
         if (qliError) throw qliError;
-        if (qli && qli.length > 0) {
-          items = qli.map((li: any) => ({ description: li.description, detailDescription: "", quantity: li.quantity, unit_amount: li.unit_amount / 100 }));
+        // Only the lines the customer bought. An "[OPTIONAL] " add-on is left out
+        // of quotes.amount_total and nothing marks one as taken up, so copying it
+        // here billed the customer for work they never ordered. This filter was
+        // lost once in a merge; the rule now lives in one shared module.
+        const billable = billableQuoteLines(qli);
+        if (billable.length > 0) {
+          items = billable.map((li: any) => ({ description: li.description, detailDescription: "", quantity: li.quantity, unit_amount: li.unit_amount / 100 }));
         }
 
         // Fetch quote to get total
@@ -220,7 +226,12 @@ export default function InvoiceCreate() {
           depositPaidCents = Number(quote.deposit_paid_cents || 0);
         }
       }
-      if (items.length === 0 && job.estimated_cost) {
+      // Only a positive estimate becomes a line. A quote of nothing but optional
+      // add-ons bills no line above, and with a discount its amount_total (and so
+      // the estimated_cost conversion copied) is negative; a negative line named
+      // after the job is nothing the customer bought. An empty list here does
+      // not mean nothing was paid: the deposit credit is seeded on its own below.
+      if (items.length === 0 && Number(job.estimated_cost) > 0) {
         items = [{ description: job.title, detailDescription: "", quantity: 1, unit_amount: Number(job.estimated_cost) }];
       }
       return { job, items, depositPaidCents, quoteTotal, quoteId, quoteTaxRate, quoteDiscountCents };
@@ -269,7 +280,14 @@ export default function InvoiceCreate() {
         setShowDiscount(true);
       }
 
-      if (depositPaidCents > 0 && items.length > 0) {
+      // Credit what the customer already paid whether or not any quote line is
+      // billable. A quote of nothing but optional add-ons prefills no line, yet a
+      // flat deposit can still have been collected on it (client-portal and
+      // collect-deposit do not cap one at amount_total), or an invoice on this
+      // job already paid. Gating the credit on `items` dropped it without a word,
+      // and the office then billed the add-on the customer picked with the
+      // deposit uncredited.
+      if (depositPaidCents > 0) {
         // Add a credit line item for the deposit already paid
         const depositDollars = depositPaidCents / 100;
         setLineItems([
