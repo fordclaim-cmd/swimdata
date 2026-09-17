@@ -1617,10 +1617,6 @@ test.describe("deposits in the office (desktop)", () => {
   test("deposit holds are read-only from the browser, a payment schedule collects the full total, and the job page shows the quote's deposit", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-30: the job page reads quotes.subtotal_cents and deposit_required_cents, which nothing writes",
-    );
     test.setTimeout(150_000);
     await Outbound.install(page);
     const customer = await seedCustomer(page);

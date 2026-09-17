@@ -58,6 +58,7 @@ import ScheduleVisitDialog from "@/components/ScheduleVisitDialog";
 import ActivityFeedSheet from "@/components/ActivityFeedSheet";
 import { openTimeEntryKey } from "@/hooks/useOpenJobTimeEntry";
 import { JOB_ACTION_UNAVAILABLE } from "@/components/job/job-action-reasons";
+import { jobQuoteTotals } from "@/lib/job-quote-totals";
 
 import JobOverviewHeader, {
   type JobClientSummary,
@@ -193,11 +194,9 @@ interface QuoteRow {
   quote_number: number | null;
   subject: string | null;
   amount_total: number;
-  subtotal_cents: number;
   deposit_mode: string | null;
   deposit_type: string | null;
   deposit_value: number | null;
-  deposit_required_cents: number;
   deposit_paid_cents: number;
 }
 
@@ -470,7 +469,7 @@ export default function JobDetail() {
       const { data, error } = await supabase
         .from("quotes")
         .select(
-          "id, quote_number, subject, amount_total, subtotal_cents, deposit_mode, deposit_type, deposit_value, deposit_required_cents, deposit_paid_cents",
+          "id, quote_number, subject, amount_total, deposit_mode, deposit_type, deposit_value, deposit_paid_cents",
         )
         .eq("id", quoteId!)
         .single();
@@ -480,7 +479,7 @@ export default function JobDetail() {
   });
 
   /* ── Quote line items ──────────────────────────────────────────────────── */
-  const { data: quoteLineItems = [], isError: lineItemsFailed } = useQuery({
+  const { data: quoteLineItems = [], isError: lineItemsFailed, isPending: lineItemsPending } = useQuery({
     queryKey: ["job-quote-line-items", quoteId],
     enabled: !!quoteId,
     queryFn: async (): Promise<QuoteLineItemRow[]> => {
@@ -835,31 +834,28 @@ export default function JobDetail() {
     lineCostCoverage,
   };
 
-  /* ── Derived: deposit ──────────────────────────────────────────────────
-   * deposit_required_cents is READ DIRECTLY. The old page recomputed it and
-   * DIVIDED a flat deposit by 100 while CollectDeposit, QuoteDetail and
-   * ClientPreviewDialog all MULTIPLY, so a configured $500 flat deposit
-   * rendered here as $5.00. It also gated on `deposit_mode !== "none"`, which
-   * disagreed with every other deposit site in the app.
+  /* ── Derived: quote subtotal and deposit ───────────────────────────────
+   * The quote row's stored subtotal and required-deposit columns are written
+   * by no app path, so reading them showed Subtotal $0.00 and no deposit for
+   * every job made from a quote built in the app (QT-18). The page derives both instead:
+   * the subtotal from the quote's non-optional lines, the deposit from the
+   * shared rule every other deposit reader uses (capped at the quote total,
+   * "deposit" mode only). The subtotal is a dash, not a guess, until the lines
+   * have loaded; job-quote-totals.ts says why.
    */
-  const depositActive = !!linkedQuote && linkedQuote.deposit_mode === "deposit";
-  const requiredDepositCents =
-    depositActive && linkedQuote.deposit_required_cents > 0
-      ? linkedQuote.deposit_required_cents
-      : null;
-  const depositLabel =
-    requiredDepositCents === null
-      ? null
-      : linkedQuote && linkedQuote.deposit_type === "percent" && linkedQuote.deposit_value
-        ? `Required deposit (${Number(linkedQuote.deposit_value)}%)`
-        : "Required deposit";
-  const outstandingDepositCents =
-    requiredDepositCents === null
-      ? null
-      : Math.max(0, requiredDepositCents - (linkedQuote?.deposit_paid_cents ?? 0));
+  const quoteTotals = linkedQuote
+    ? jobQuoteTotals(linkedQuote, {
+        status: lineItemsFailed ? "failed" : lineItemsPending ? "loading" : "loaded",
+        count: quoteLineItems.length,
+        nonOptionalSubtotalCents,
+      })
+    : null;
+  const requiredDepositCents = quoteTotals?.requiredDepositCents ?? null;
+  const depositLabel = quoteTotals?.depositLabel ?? null;
+  const outstandingDepositCents = quoteTotals?.outstandingDepositCents ?? null;
 
   const totals: JobTotals = {
-    subtotalCents: linkedQuote ? linkedQuote.subtotal_cents : revenueCents,
+    subtotalCents: quoteTotals ? quoteTotals.subtotalCents : revenueCents,
     totalPriceCents: linkedQuote ? linkedQuote.amount_total : estimatedCents,
     // Job-level, never a line cost.
     totalCostCents: actualCostCents > 0 ? actualCostCents : null,
