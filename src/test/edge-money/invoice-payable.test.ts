@@ -7,16 +7,19 @@ import {
   isPayableInvoiceStatus,
   officeNotificationAddress,
   PORTAL_OPEN_INTENT_STATUSES,
+  portalBankPaymentOptions,
   portalChargeableCents,
   portalInFlightListCreatedGte,
   portalInvoiceInFlightCents,
   portalInvoiceListGroup,
   portalInvoiceStanding,
+  portalMethodsOffered,
   portalPaymentMethods,
   portalReplayedIntentUnusable,
   portalStaleIntentsToCancel,
   portalSucceededIntentIdsToCheck,
   settledPaymentDisposition,
+  stripeRefusedPaymentMethodType,
 } from "../../../supabase/functions/_shared/invoice-payable";
 
 /**
@@ -187,6 +190,63 @@ describe("portalPaymentMethods: which ways the portal may take payment on an inv
 
   it("offers nothing when both are switched off", () => {
     expect(portalPaymentMethods({ accept_card: false, accept_ach: false })).toEqual([]);
+  });
+});
+
+describe("bank payments a connected account refuses, and bank accounts that need microdeposits (QT-11, IP-26)", () => {
+  // Most tenants' connected accounts are created asking for card payments only,
+  // so Stripe refuses a request naming us_bank_account, or its instant
+  // verification, as an invalid request on that parameter.
+  describe("stripeRefusedPaymentMethodType: Stripe refused the bank method, not the payment", () => {
+    it("is true for an invalid request on the method types or the bank options, on either spelling of the type", () => {
+      expect(stripeRefusedPaymentMethodType({ type: "StripeInvalidRequestError", param: "payment_method_types" })).toBe(true);
+      expect(stripeRefusedPaymentMethodType({ rawType: "invalid_request_error", param: "payment_method_types[0]" })).toBe(true);
+      expect(
+        stripeRefusedPaymentMethodType({
+          type: "StripeInvalidRequestError",
+          param: "payment_method_options[us_bank_account][verification_method]",
+        }),
+      ).toBe(true);
+    });
+
+    it("is false for anything else, which is reported as the failure it is", () => {
+      expect(stripeRefusedPaymentMethodType({ type: "StripeCardError", rawType: "card_error", param: "payment_method_types" })).toBe(false);
+      expect(stripeRefusedPaymentMethodType({ type: "StripeInvalidRequestError", param: "amount" })).toBe(false);
+      expect(
+        stripeRefusedPaymentMethodType({
+          type: "StripeInvalidRequestError",
+          param: "payment_method_options[card][request_three_d_secure]",
+        }),
+      ).toBe(false);
+      expect(stripeRefusedPaymentMethodType({ type: "StripeInvalidRequestError" })).toBe(false);
+      expect(stripeRefusedPaymentMethodType(null)).toBe(false);
+      expect(stripeRefusedPaymentMethodType(undefined)).toBe(false);
+      expect(stripeRefusedPaymentMethodType("payment_method_types")).toBe(false);
+    });
+  });
+
+  describe("portalMethodsOffered: what the page offers once bank was refused this session", () => {
+    it("drops bank once it was refused", () => {
+      expect(portalMethodsOffered(["us_bank_account", "card"], true)).toEqual(["card"]);
+      expect(portalMethodsOffered(["us_bank_account"], true)).toEqual([]);
+      expect(portalMethodsOffered(["card"], true)).toEqual(["card"]);
+    });
+
+    it("leaves the list as it is otherwise", () => {
+      expect(portalMethodsOffered(["us_bank_account", "card"], false)).toEqual(["us_bank_account", "card"]);
+      expect(portalMethodsOffered(["us_bank_account"], false)).toEqual(["us_bank_account"]);
+      expect(portalMethodsOffered([], false)).toEqual([]);
+    });
+  });
+
+  describe("portalBankPaymentOptions: bank accounts verify instantly or not at all", () => {
+    it("asks for instant verification on a bank intent", () => {
+      expect(portalBankPaymentOptions("us_bank_account")).toEqual({ us_bank_account: { verification_method: "instant" } });
+    });
+
+    it("adds nothing to a card intent, so its params and idempotency key are unchanged", () => {
+      expect(portalBankPaymentOptions("card")).toBeUndefined();
+    });
   });
 });
 

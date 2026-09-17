@@ -12,6 +12,11 @@
  * IP-26: a method saved in the wallet was confirmed at Stripe and never reported,
  * so it never reached the office's saved methods.
  *
+ * QT-11, the follow-up: most connected accounts cannot take bank payments, so a
+ * bank-first page must learn that once for the whole portal session and offer
+ * card; and a bank payment Stripe holds for microdeposit verification is still a
+ * live payment, so the page must say so and offer no second way to pay.
+ *
  * And the review items these fixes must not reopen:
  *   - a figure from an earlier intent is never shown once the panel moved on
  *     (a deposit received, or a failed switch to the other method);
@@ -31,8 +36,19 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 
 type ConfirmResult = {
   error?: { message: string; type?: string; code?: string; payment_intent?: { id: string; status: string } };
-  paymentIntent?: { id: string; status: string };
+  paymentIntent?: { id: string; status: string; next_action?: unknown };
 };
+
+const MICRODEPOSIT_URL = "https://payments.stripe.com/microdeposit/pacs_test";
+
+/** What Stripe.js answers for a bank payment held until microdeposits verify the account. */
+const microdepositResult = (id: string): ConfirmResult => ({
+  paymentIntent: {
+    id,
+    status: "requires_action",
+    next_action: { type: "verify_with_microdeposits", verify_with_microdeposits: { hosted_verification_url: MICRODEPOSIT_URL } },
+  },
+});
 
 /** What Stripe.js answers for confirming an intent the server has since cancelled. */
 const canceledIntentError = (id: string): ConfirmResult => ({
@@ -48,6 +64,7 @@ const stripeState = vi.hoisted(() => ({
   confirmPayment: (() => Promise.resolve({})) as () => Promise<ConfirmResult>,
   confirmPaymentCalls: 0,
   confirmSetup: (() => Promise.resolve({})) as () => Promise<{ setupIntent?: { id: string; status: string } }>,
+  confirmSetupCalls: 0,
 }));
 const toasts = vi.hoisted(() => [] as Array<{ title?: string; description?: string; variant?: string }>);
 
@@ -69,7 +86,10 @@ vi.mock("@stripe/react-stripe-js", () => ({
       stripeState.confirmPaymentCalls += 1;
       return stripeState.confirmPayment();
     },
-    confirmSetup: () => stripeState.confirmSetup(),
+    confirmSetup: () => {
+      stripeState.confirmSetupCalls += 1;
+      return stripeState.confirmSetup();
+    },
   }),
   useElements: () => ({}),
 }));
@@ -114,6 +134,22 @@ function installFetch(handlers: Record<string, Handler>) {
 
 const callsTo = (action: string) => calls.filter((c) => c.action === action);
 
+/** What client-portal answers when the company's Stripe account refuses a bank intent. */
+const bankUnavailable = (): Answer => ({
+  status: 409,
+  json: {
+    error: "Bank payments aren't available online yet. Please pay by card.",
+    code: "payment_method_unavailable",
+    method: "us_bank_account",
+  },
+});
+
+/** Settle any effect a render set off, so a call it should not make would have been made. */
+const settle = () =>
+  act(async () => {
+    await new Promise((r) => setTimeout(r, 20));
+  });
+
 function renderAt(path: string) {
   return render(
     <MemoryRouter initialEntries={[path]}>
@@ -133,6 +169,7 @@ beforeEach(() => {
   calls.length = 0;
   toasts.length = 0;
   stripeState.confirmPaymentCalls = 0;
+  stripeState.confirmSetupCalls = 0;
   stripeState.confirmPayment = () => Promise.resolve({});
   stripeState.confirmSetup = () => Promise.resolve({});
 });
@@ -325,6 +362,42 @@ describe("paying a quote deposit", () => {
     await waitFor(() => expect(renderedSecret()).toBe("pi_bank_save_secret"));
     expect(callsTo("create_deposit_payment_intent").at(-1)).toMatchObject({ save_method: true, payment_method_type: "us_bank_account" });
   });
+
+  it("a company whose Stripe account refuses bank payments is offered the deposit by card, with no error (QT-11)", async () => {
+    installFetch({
+      get_quote: () => quoteAnswer({}),
+      create_deposit_payment_intent: (body) => (body.payment_method_type === "us_bank_account" ? bankUnavailable() : depositIntent(body)),
+    });
+    await openQuote();
+    await waitFor(() => expect(renderedSecret()).toBe("pi_card_secret"));
+    expect(callsTo("create_deposit_payment_intent").map((c) => c.payment_method_type)).toEqual(["us_bank_account", "card"]);
+    expect(screen.getByRole("button", { name: "Pay $103.00" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Bank \(ACH\)/ })).toBeNull();
+    expect(screen.getByText("Bank payments aren't available online for Blue Water Pools yet.")).toBeInTheDocument();
+    expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
+  });
+
+  it("a bank payment waiting on microdeposit verification says so and asks for nothing more (QT-11)", async () => {
+    installFetch({
+      get_quote: () => quoteAnswer({}),
+      create_deposit_payment_intent: depositIntent,
+      confirm_deposit_payment: () => ok({ status: "requires_action", recorded: false }),
+    });
+    stripeState.confirmPayment = () => Promise.resolve(microdepositResult("pi_bank"));
+    await openQuote();
+    await waitFor(() => expect(renderedSecret()).toBe("pi_bank_secret"));
+    await userEvent.click(screen.getByRole("button", { name: "Pay $100.00" }));
+    await screen.findByText(/This bank payment hasn't gone through yet/);
+    expect(screen.getByRole("link", { name: "Verify your bank account" })).toHaveAttribute("href", MICRODEPOSIT_URL);
+    await settle();
+    expect(callsTo("confirm_deposit_payment")).toEqual([]);
+    expect(callsTo("create_deposit_payment_intent")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: /^Pay \$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Bank \(ACH\)/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Credit\/Debit Card/ })).toBeNull();
+    expect(screen.queryByText("Deposit due")).toBeNull();
+    expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
+  });
 });
 
 /* ── Invoices ────────────────────────────────────────────────────────────── */
@@ -332,6 +405,11 @@ describe("paying a quote deposit", () => {
 const INVOICE_ID = "dddddddd-4444-4444-8444-444444444444";
 
 function invoiceAnswer(): Answer {
+  return invoiceAnswerWith({});
+}
+
+/** The same invoice with some of its columns changed. */
+function invoiceAnswerWith(invoice: Json): Answer {
   return ok({
     invoice: {
       id: INVOICE_ID,
@@ -343,6 +421,7 @@ function invoiceAnswer(): Answer {
       accept_card: true,
       accept_ach: true,
       invoice_line_items: [],
+      ...invoice,
     },
     customer: { name: "Pat Homeowner" },
     computed: { is_paid: false, is_past_due: false, remaining: 5000, payable: true, standing: "payable" },
@@ -531,6 +610,124 @@ describe("paying an invoice", () => {
     await waitFor(() => expect(toasts.some((t) => t.title === "Payment failed")).toBe(true));
     expect(callsTo("get_invoice")).toHaveLength(readsBefore);
   });
+
+  it("a company whose Stripe account refuses bank payments is offered the invoice by card, with no error (QT-11)", async () => {
+    installFetch({
+      get_invoice: invoiceAnswer,
+      create_payment_intent: (b) => (b.payment_method_type === "us_bank_account" ? bankUnavailable() : invoiceIntent(b)),
+    });
+    await openInvoice();
+    await waitFor(() => expect(renderedSecret()).toBe("pi_inv_card_secret"));
+    expect(callsTo("create_payment_intent").map((c) => c.payment_method_type)).toEqual(["us_bank_account", "card"]);
+    expect(screen.getByRole("button", { name: "Pay $50.00" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Bank \(ACH\)/ })).toBeNull();
+    expect(screen.getByText("Bank payments aren't available online for Blue Water Pools yet.")).toBeInTheDocument();
+    expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
+  });
+
+  it("an invoice that takes only bank, on such an account, says online payment isn't available and asks for no card intent (QT-11)", async () => {
+    installFetch({
+      get_invoice: () => invoiceAnswerWith({ accept_card: false }),
+      create_payment_intent: (b) => (b.payment_method_type === "us_bank_account" ? bankUnavailable() : invoiceIntent(b)),
+    });
+    await openInvoice();
+    await screen.findByText(/Online payment isn't available for this invoice/);
+    await settle();
+    expect(callsTo("create_payment_intent").map((c) => c.payment_method_type)).toEqual(["us_bank_account"]);
+    expect(screen.queryByText("Preparing secure payment…")).toBeNull();
+    expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
+  });
+
+  it("a bank payment waiting on microdeposit verification says so and asks for nothing more (QT-11)", async () => {
+    installFetch({
+      get_invoice: invoiceAnswer,
+      create_payment_intent: (b) => invoiceIntent(b),
+      confirm_payment: () => ok({ success: true, status: "requires_action" }),
+    });
+    stripeState.confirmPayment = () => Promise.resolve(microdepositResult("pi_inv_bank"));
+    await openInvoice();
+    await waitFor(() => expect(renderedSecret()).toBe("pi_inv_bank_secret"));
+    await userEvent.click(screen.getByRole("button", { name: "Pay $50.00" }));
+    await screen.findByText(/This bank payment hasn't gone through yet/);
+    expect(screen.getByRole("link", { name: "Verify your bank account" })).toHaveAttribute("href", MICRODEPOSIT_URL);
+    await settle();
+    expect(callsTo("confirm_payment")).toEqual([]);
+    expect(callsTo("create_payment_intent")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: /^Pay \$/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Bank \(ACH\)/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Credit\/Debit Card/ })).toBeNull();
+    expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
+  });
+
+  it("any other requires_action result is reported, not ignored (QT-11)", async () => {
+    installFetch({ get_invoice: invoiceAnswer, create_payment_intent: (b) => invoiceIntent(b) });
+    stripeState.confirmPayment = () =>
+      Promise.resolve({
+        paymentIntent: { id: "pi_inv_bank", status: "requires_action", next_action: { type: "redirect_to_url" } },
+      });
+    await openInvoice();
+    await waitFor(() => expect(renderedSecret()).toBe("pi_inv_bank_secret"));
+    await userEvent.click(screen.getByRole("button", { name: "Pay $50.00" }));
+    await waitFor(() =>
+      expect(toasts.filter((t) => t.title === "Payment not completed" && t.variant === "destructive")).toHaveLength(1),
+    );
+    expect(callsTo("confirm_payment")).toEqual([]);
+    expect(screen.queryByText(/This bank payment hasn't gone through yet/)).toBeNull();
+  });
+});
+
+/* ── A portal session ────────────────────────────────────────────────────── */
+
+describe("a portal session", () => {
+  const INVOICE_B = "eeeeeeee-5555-4555-8555-555555555555";
+  const listed = (id: string, invoiceNumber: number) => ({
+    id,
+    invoice_number: invoiceNumber,
+    status: "sent",
+    amount_due: 5000,
+    amount_paid: 0,
+    currency: "usd",
+    created_at: "2026-09-01T12:00:00Z",
+    description: `Service ${invoiceNumber}`,
+  });
+
+  // Every document a token opens belongs to one company, so one Stripe account.
+  // Asking again for each spent two of the ten-per-ten-minutes payment-form
+  // budget on every invoice and deposit opened.
+  it("bank refused once is not asked for again in the same session (QT-11)", async () => {
+    installFetch({
+      list_invoices: () => ok({ invoices: [listed(INVOICE_ID, 2051), listed(INVOICE_B, 2052)] }),
+      get_invoice: (b) => invoiceAnswerWith({ id: b.invoice_id, invoice_number: b.invoice_id === INVOICE_B ? 2052 : 2051 }),
+      create_payment_intent: (b) => (b.payment_method_type === "us_bank_account" ? bankUnavailable() : invoiceIntent(b)),
+      list_quotes: () =>
+        ok({ quotes: [{ id: QUOTE_ID, status: "sent", amount_total: 40000, created_at: "2026-09-01T12:00:00Z", sent_at: "2026-09-01T12:00:00Z" }] }),
+      get_quote: () => quoteAnswer({}),
+      create_deposit_payment_intent: (b) => (b.payment_method_type === "us_bank_account" ? bankUnavailable() : depositIntent(b)),
+    });
+    await openInvoice();
+    await waitFor(() => expect(renderedSecret()).toBe("pi_inv_card_secret"));
+
+    await userEvent.click(screen.getByRole("button", { name: /Back/ }));
+    await userEvent.click(await screen.findByRole("button", { name: /#2052/ }));
+    await screen.findByText("Invoice #2052");
+    await waitFor(() => expect(callsTo("create_payment_intent").filter((c) => c.invoice_id === INVOICE_B)).toHaveLength(1));
+    expect(callsTo("create_payment_intent").filter((c) => c.invoice_id === INVOICE_B)[0]).toMatchObject({ payment_method_type: "card" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Pay $50.00" })).toBeInTheDocument());
+
+    await userEvent.click(screen.getAllByRole("button", { name: "Quotes" })[0]);
+    await userEvent.click(await screen.findByRole("button", { name: /Quote #AAAAAAAA/ }));
+    await screen.findByRole("heading", { name: "Pump and filter" });
+    await waitFor(() => expect(callsTo("create_deposit_payment_intent")).toHaveLength(1));
+    expect(callsTo("create_deposit_payment_intent")[0]).toMatchObject({ payment_method_type: "card" });
+    await screen.findByRole("button", { name: "Pay $103.00" });
+
+    await settle();
+    const bankAsks = [...callsTo("create_payment_intent"), ...callsTo("create_deposit_payment_intent")].filter(
+      (c) => c.payment_method_type === "us_bank_account",
+    );
+    expect(bankAsks).toHaveLength(1);
+    expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
+  });
 });
 
 /* ── The wallet ──────────────────────────────────────────────────────────── */
@@ -566,5 +763,33 @@ describe("saving a method in the wallet", () => {
   it("still says saved when the report is refused", async () => {
     const t = await openWalletAndSave(() => ({ status: 409, json: { error: "Blocked" } }));
     expect(t.description).toMatch(/couldn't pass it on to Blue Water Pools/);
+  });
+
+  // A bank account entered by hand ends in microdeposits. Nothing records it once
+  // it is verified, so it would never reach the office, and the page said nothing.
+  it("a method that is not confirmed yet is not called saved and is not reported (IP-26)", async () => {
+    let setups = 0;
+    installFetch({
+      wallet: () => ok({ methods: [] }),
+      create_setup_intent: () => {
+        setups += 1;
+        return ok({ client_secret: `seti_${setups}_secret`, setup_intent_id: `seti_${setups}` });
+      },
+      record_saved_method: () => ok({ status: "succeeded", recorded: true, reason: "recorded" }),
+    });
+    stripeState.confirmSetup = () => Promise.resolve({ setupIntent: { id: "seti_1", status: "requires_action" } });
+    renderAt("/portal/tok_1");
+    await screen.findByRole("heading", { name: "Your invoices" });
+    await userEvent.click(screen.getAllByRole("button", { name: "Wallet" })[0]);
+    await userEvent.click(await screen.findByRole("button", { name: "Save Payment Method" }));
+    await waitFor(() => expect(toasts.some((t) => t.title === "Payment method not saved")).toBe(true));
+    expect(toasts.find((t) => t.title === "Payment method not saved")).toMatchObject({ variant: "destructive" });
+    expect(toasts.some((t) => t.title === "Payment method saved")).toBe(false);
+    expect(callsTo("record_saved_method")).toEqual([]);
+    // "Try again" starts clean: the form is rebuilt on a new SetupIntent, not on
+    // the one left waiting.
+    await waitFor(() => expect(callsTo("create_setup_intent")).toHaveLength(2));
+    expect(await screen.findByRole("button", { name: "Save Payment Method" })).not.toBeDisabled();
+    expect(stripeState.confirmSetupCalls).toBe(1);
   });
 });

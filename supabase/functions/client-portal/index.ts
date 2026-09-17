@@ -16,6 +16,7 @@ import { decidePortalCredit } from "../_shared/portal-payment-credit.ts";
 import {
   heldPaymentNotice,
   PORTAL_IN_FLIGHT_LIST_CAP,
+  portalBankPaymentOptions,
   portalChargeableCents,
   portalInFlightListCreatedGte,
   portalInvoiceInFlightCents,
@@ -24,6 +25,7 @@ import {
   portalReplayedIntentUnusable,
   portalStaleIntentsToCancel,
   portalSucceededIntentIdsToCheck,
+  stripeRefusedPaymentMethodType,
 } from "../_shared/invoice-payable.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
 import { depositBilledOnJobInvoice, portalQuoteDepositStanding } from "../_shared/quote-deposit-open.ts";
@@ -1102,6 +1104,9 @@ Deno.serve(async (req) => {
         currency: (invoice.currency || "usd").toLowerCase(),
         customer: stripeCustomerId,
         payment_method_types: [method],
+        // A bank account verifies instantly or is not offered (QT-11). Undefined
+        // for card, so card params and their key are unchanged.
+        payment_method_options: portalBankPaymentOptions(method),
         setup_future_usage: save_method ? "off_session" as const : undefined,
         metadata: {
           invoice_id: invoice.id,
@@ -1121,6 +1126,20 @@ Deno.serve(async (req) => {
             error: e instanceof Error ? e.message : String(e),
           });
           intent = await stripe.paymentIntents.create(intentParams);
+        } else if (method === "us_bank_account" && stripeRefusedPaymentMethodType(e)) {
+          // This company's Stripe account cannot take bank payments, or cannot
+          // verify them instantly. Not a failure the homeowner can retry: the
+          // page offers card for the rest of the session instead of an error
+          // beside a spinner (QT-11).
+          console.warn("[client-portal] bank payments are not available on this connected account; the portal offers card", {
+            companyId: portalCompanyId, customerId, invoiceId: invoice.id,
+            error: e instanceof Error ? e.message : String(e),
+          });
+          return json({
+            error: "Bank payments aren't available online yet. Please pay by card.",
+            code: "payment_method_unavailable",
+            method: "us_bank_account",
+          }, 409);
         } else {
           console.error("[client-portal] could not create the invoice payment intent", {
             companyId: portalCompanyId, customerId, invoiceId: invoice.id, chargeAmount,
@@ -2115,6 +2134,11 @@ Deno.serve(async (req) => {
         currency: "usd",
         customer: stripeCustomerId,
         payment_method_types: [method],
+        // A bank account verifies instantly or is not offered (QT-11). A bank
+        // deposit left waiting on microdeposits stays live, nothing on this path
+        // cancels it, and a homeowner who then paid by card would be debited
+        // twice. Undefined for card, so card params and their key are unchanged.
+        payment_method_options: portalBankPaymentOptions(method),
         setup_future_usage: save_method ? "off_session" as const : undefined,
         metadata: {
           quote_id: quote.id,
@@ -2160,6 +2184,18 @@ Deno.serve(async (req) => {
             error: e instanceof Error ? e.message : String(e),
           });
           intent = await stripe.paymentIntents.create(intentParams);
+        } else if (method === "us_bank_account" && stripeRefusedPaymentMethodType(e)) {
+          // Bank is the deposit default, and most connected accounts cannot take
+          // it. The page offers card for the rest of the session (QT-11).
+          console.warn("[client-portal] bank payments are not available on this connected account; the portal offers card", {
+            companyId: portalCompanyId, customerId, quoteId: quote.id,
+            error: e instanceof Error ? e.message : String(e),
+          });
+          return json({
+            error: "Bank payments aren't available online yet. Please pay by card.",
+            code: "payment_method_unavailable",
+            method: "us_bank_account",
+          }, 409);
         } else {
           console.error("[client-portal] could not create the deposit payment intent", {
             companyId: portalCompanyId, customerId, quoteId: quote.id, chargeAmount,
@@ -2709,25 +2745,29 @@ Deno.serve(async (req) => {
       // wallet lists and removes only these two, so the homeowner could neither
       // see nor remove it. Recorded as a product choice: the wallet offers Card
       // and Bank (ACH).
-      const setupParams = {
+      const baseSetupParams = {
         customer: stripeCustomerId,
-        payment_method_types: [...PORTAL_SAVABLE_METHOD_TYPES],
         usage: "off_session" as const,
         metadata: { customer_id: customerId, source: "client_portal_wallet" },
       };
+      // A bank account is saved only when it verifies instantly (IP-26). One that
+      // needed microdeposits ended in requires_action, which record_saved_method
+      // never saw and no webhook records, so it never reached the office.
+      const setupParams = {
+        ...baseSetupParams,
+        payment_method_types: [...PORTAL_SAVABLE_METHOD_TYPES],
+        payment_method_options: portalBankPaymentOptions("us_bank_account"),
+      };
       const si = await stripe.setupIntents.create(setupParams).catch(async (e: unknown) => {
-        // Connected accounts are created asking for card payments only, so ACH
-        // may not be active on this one, and Stripe refuses the whole request
-        // for naming it. Card alone keeps the wallet working for that tenant;
-        // any other failure is answered as before.
-        const err = e as { type?: string; rawType?: string; param?: string } | null;
-        const inactiveType = (err?.type === "StripeInvalidRequestError" || err?.rawType === "invalid_request_error") &&
-          typeof err?.param === "string" && err.param.startsWith("payment_method_types");
-        if (!inactiveType) throw e;
+        // Connected accounts are created asking for card payments only, so ACH,
+        // or its instant verification, may not be active on this one, and Stripe
+        // refuses the whole request for naming it. Card alone keeps the wallet
+        // working for that tenant; any other failure is answered as before.
+        if (!stripeRefusedPaymentMethodType(e)) throw e;
         console.warn("[client-portal] bank accounts are not available on this connected account; the wallet offers card only", {
           companyId: portalCompanyId, customerId, error: e instanceof Error ? e.message : String(e),
         });
-        return await stripe.setupIntents.create({ ...setupParams, payment_method_types: ["card"] });
+        return await stripe.setupIntents.create({ ...baseSetupParams, payment_method_types: ["card"] });
       });
       return json({ client_secret: si.client_secret, setup_intent_id: si.id });
     }
@@ -2741,9 +2781,10 @@ Deno.serve(async (req) => {
     // from Stripe on the tenant's own account and judged against this token's
     // customer; nothing the browser sends but the SetupIntent id is trusted.
     //
-    // Not covered here: a bank account that needs microdeposit verification, or
-    // a browser that closes before this call. Those need a stripe-webhook
-    // setup_intent.succeeded case and the Connect endpoint subscribed to it.
+    // Not covered here: a browser that closes before this call. That needs a
+    // stripe-webhook setup_intent.succeeded case and the Connect endpoint
+    // subscribed to it. A bank account that needs microdeposit verification is
+    // no longer offered: create_setup_intent asks for instant verification.
     if (action === "record_saved_method") {
       const { setup_intent_id } = body as { setup_intent_id?: string };
       if (!setup_intent_id) return json({ error: "setup_intent_id required" }, 400);

@@ -194,6 +194,34 @@ describe("client-portal", () => {
     expect(at(block, "portalReplayedIntentUnusable(", "create_payment_intent")).toBeGreaterThan(mint);
   });
 
+  // Bank was made the deposit default, and Stripe's default (automatic)
+  // verification lets a homeowner type bank details by hand. Those end in
+  // microdeposits the page cannot finish, and nothing cancels a deposit form, so
+  // a homeowner who then paid by card was debited twice once they verified. And
+  // most connected accounts cannot take bank payments at all, which answered 502
+  // and left the panel spinning.
+  it.each([
+    ["create_payment_intent", "invoice_intent_failed"],
+    ["create_deposit_payment_intent", "deposit_intent_failed"],
+  ])("%s asks for instant bank verification in the hashed params, and answers a refused bank method as unavailable (QT-11)", (action, failedCode) => {
+    const block = portalAction(action);
+    const params = at(block, "const intentParams = {", action);
+    const options = at(block, "payment_method_options: portalBankPaymentOptions(method),", action);
+    const key = at(block, "await paramsFingerprint(intentParams)", action);
+    expect(options).toBeGreaterThan(params);
+    expect(block.slice(params, options), "the bank options are not inside the params object").not.toContain("};");
+    expect(options, "the bank options must be part of what the idempotency key hashes").toBeLessThan(key);
+
+    const conflict = at(block, "if (isIdempotencyConflict(e)) {", action);
+    const refused = at(block, 'method === "us_bank_account" && stripeRefusedPaymentMethodType(e)', action);
+    const unavailable = at(block, 'code: "payment_method_unavailable"', action);
+    const failed = at(block, `code: "${failedCode}"`, action);
+    expect(conflict).toBeLessThan(refused);
+    expect(refused).toBeLessThan(unavailable);
+    expect(unavailable, "a refused bank method must be answered before the generic failure").toBeLessThan(failed);
+    expect(block.slice(unavailable, block.indexOf("}, ", unavailable) + 8)).toContain("409");
+  });
+
   it("confirm_payment cancels every other open portal form for the invoice once a payment moved money (IP-07 review)", () => {
     const block = portalAction("confirm_payment");
     const columns = invoiceSelectColumns(block, "confirm_payment");
@@ -331,6 +359,38 @@ describe("the portal page", () => {
     const view = slice(page, "function InvoiceView(", "function PayForm(", PAGE);
     expect(view).toContain('"invoice_payment_in_flight"');
     expect(view).toContain("onOutcome=");
+  });
+
+  it("a bank payment waiting on microdeposits is reported, never silent, and never confirmed as money that moved (QT-11)", () => {
+    const page = read(PAGE);
+    const payForm = slice(page, "function PayForm(", "function QuotesList(", PAGE);
+    const moved = at(payForm, 'if (paymentIntent?.status === "succeeded" || paymentIntent?.status === "processing") {', "PayForm");
+    const branch = at(payForm, 'paymentIntent?.status === "requires_action"', "PayForm");
+    expect(moved).toBeLessThan(branch);
+    const rest = payForm.slice(branch, at(payForm, "} finally {", "PayForm"));
+    expect(rest).toContain('"verify_with_microdeposits"');
+    expect(rest).toContain('"verifying"');
+    expect(rest).toContain('title: "Payment not completed"');
+    expect(rest, "a payment waiting on verification has moved no money").not.toContain("confirmMovedPayment(");
+    expect(rest).not.toContain("onPaid");
+  });
+
+  it("learns once per portal session that the company cannot take bank payments, not once per document (QT-11)", () => {
+    const page = read(PAGE);
+    const root = slice(page, "export default function ClientPortal(", "function money(", PAGE);
+    expect(root).toContain("const [bankRefused, setBankRefused] = useState(false);");
+    expect(root).toMatch(/<InvoiceView [^\n]*bankRefused=\{bankRefused\} onBankRefused=\{refuseBank\}/);
+    expect(root).toMatch(/<QuoteView [^\n]*bankRefused=\{bankRefused\} onBankRefused=\{refuseBank\}/);
+    for (const [start, end] of [
+      ["function InvoiceView(", "function PayForm("],
+      ["function QuoteView(", "function Appointments("],
+    ]) {
+      const view = slice(page, start, end, PAGE);
+      expect(view, `${start} keeps its own copy, which is forgotten on Back`).not.toMatch(/\[bankRefused, /);
+      expect(view).toContain("portalMethodsOffered(");
+      const refusal = at(view, 'e.code === "payment_method_unavailable"', start);
+      expect(view.slice(refusal, view.indexOf("return;", refusal))).toContain("onBankRefused()");
+    }
   });
 
   it("offers only the payment methods the invoice accepts (IP-21)", () => {
