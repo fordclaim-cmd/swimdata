@@ -61,8 +61,6 @@ import { settle } from "./fixtures/network";
  *   - Convert to Job does not copy the work order's booked date, time or
  *     assignee: the work order keeps its own visit, and copying it would book
  *     the same stop twice.
- *   - Convert to Quote copies the work order's description into the quote's
- *     Client Message; the portal already shows that text to the homeowner.
  *   - A draft invoice moves its job to 'invoiced' (lifecycle.spec.ts step 4).
  *   - A job converted from a quote reaches its work order through the quote,
  *     not through jobs.work_order_id, and gets no salesperson from created_by.
@@ -1057,6 +1055,57 @@ test.describe("work order -> quote (desktop)", () => {
     await page.unroute(WORK_ORDERS);
     expect(await statusOf(page, "work_orders", wo3.id), "control: the stubbed update still landed").not.toBe("converted");
     expect(await select(page, `quotes?select=id&work_order_id=eq.${wo3.id}`)).toHaveLength(1);
+
+    fence.expectQuiet();
+  });
+
+  test("Convert to Quote keeps the work order's description in the office's notes, not the homeowner's Client Message", async ({
+    signedIn: page,
+  }, testInfo) => {
+    test.setTimeout(180_000);
+    const fence = await Fence.install(page);
+    const customer = await seedCustomer(page, testInfo, "WO Message");
+    const property = await seed<{ id: string }>(page, "properties", {
+      customer_id: customer.id,
+      nickname: `${customer.tag} Pool`,
+      line1: `14 ${customer.tag} Gate Way`,
+      city: "Tampa",
+      state: "FL",
+      postal_code: "33601",
+    });
+    // What a work order raised from a lead carries (its Phone and Source
+    // lines) next to the office's own triage: none of it was written for the
+    // homeowner.
+    const description = `Phone: (561) 555-0100\nSource: ${customer.tag} referral\nOffice: gate code 4411, owner disputes last bill`;
+    const wo = await seed<{ id: string; title: string }>(page, "work_orders", {
+      customer_id: customer.id,
+      property_id: property.id,
+      title: `${customer.tag} Check the gate latch`,
+      description,
+    });
+
+    await page.goto(`/requests/${wo.id}`);
+    expect(await workOrderAction(page, "Convert to Quote"), "Convert to Quote is not offered").toBe(true);
+    await page.waitForURL(QUOTE_FORM, { timeout: 30_000 });
+    await expect(
+      page.getByPlaceholder("Leave an internal note for yourself or a team member"),
+      "the work order's description is not in the quote's internal notes, where staff can see it",
+    ).toHaveValue(description, { timeout: 30_000 });
+
+    const saved = await saveConvertedQuote(page, wo.title, `${customer.tag} Latch check`);
+    expect(saved, "Save Quote never POSTed").not.toBeNull();
+    expect(saved!.status, `quote insert rejected: ${saved!.body.slice(0, 300)}`).toBe(201);
+
+    const quote = await one<{ id: string; notes: string | null; internal_notes: string | null }>(
+      page,
+      `quotes?select=id,notes,internal_notes&work_order_id=eq.${wo.id}`,
+      "quote converted from the work order",
+    );
+    expect(
+      quote.notes,
+      "the work order's description became the homeowner's Client Message (QuoteCreate prefilled setNotes)",
+    ).toBeNull();
+    expect(quote.internal_notes).toBe(description);
 
     fence.expectQuiet();
   });

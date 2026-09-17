@@ -218,7 +218,12 @@ export default function QuoteCreate() {
   useEffect(() => {
     if (!sourceRequest) return;
     setTitle((prev) => prev || sourceRequest.title || "");
-    setNotes((prev) => prev || sourceRequest.description || "");
+    // The work order's description is the office's account of the job: triage
+    // notes, and for a work order raised from a lead its Phone, Email and Source
+    // lines. It used to land in notes, the quote's Client Message, which this form
+    // has no field for, so nobody saw it before the homeowner did in the portal and
+    // on the PDF. Internal notes is on the form and stays in the office.
+    setInternalNotes((prev) => prev || sourceRequest.description || "");
     setSelectedCustomerId((prev) => prev || sourceRequest.customer_id || "");
     setSelectedLocationId((prev) => prev || sourceRequest.property_id || "");
   }, [sourceRequest]);

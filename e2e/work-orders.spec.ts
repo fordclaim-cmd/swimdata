@@ -1886,6 +1886,109 @@ test.describe("new work order form", () => {
     }
   });
 
+  test("Save refuses while this client's properties could not be read and while Save's retry of that read runs, and the retry picks the only pool", async ({ browser }, ti) => {
+    test.skip(phoneProject(ti), DESKTOP_ONLY);
+    const { sh } = await createBlock.get(browser, ti);
+    const page = sh.owner.page;
+    const note = `${sh.tag} unread pools ${Date.now().toString(36)}`;
+    const posts: string[] = [];
+    const onRequest = (r: PwRequest): void => {
+      if (r.method() === "POST" && WORK_ORDERS_REST.test(r.url())) posts.push(r.url());
+    };
+    // Reads of the tenant's properties first fail, standing in for a dropped
+    // connection, then hang, standing in for a slow one. Neither says whether
+    // this client has a pool, so neither may preselect one or let Save
+    // snapshot the billing address.
+    let mode: "fail" | "hold" = "fail";
+    let heldReads = 0;
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const LOCATIONS_READ = /\/rest\/v1\/locations\?/;
+    const stubLocations = async (route: Route): Promise<void> => {
+      if (route.request().method() !== "GET") return route.fallback();
+      if (mode === "hold") {
+        heldReads += 1;
+        await held;
+        return route.fallback();
+      }
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "XX000", message: "e2e: locations read stubbed to fail", details: null, hint: null }),
+      });
+    };
+    const stillLoading = page.getByText("Still loading this client's properties");
+
+    try {
+      page.on("request", onRequest);
+      await page.route(LOCATIONS_READ, stubLocations);
+      await page.goto(`/requests/new?customer=${sh.client.id}`);
+      await expect(createClientTrigger(page)).toContainText(sh.client.name, { timeout: 45_000 });
+      await chooseType(page, "Repair");
+      await notesBox(page).fill(note);
+      // With a date and a tech picked, the property check is all that stands
+      // between Save and an insert against the billing address.
+      await pickServiceDate(page);
+      await pickTech(page, sh.ownerName);
+
+      // ── The read failed ────────────────────────────────────────────────────
+      // The app retries a failed query once, so Save says 'Still loading' until
+      // that retry has failed too, and every Save that says 'Couldn't load'
+      // starts the read again. A click can land while one of those runs, so the
+      // loop looks for an insert first: after one the form has gone to the list
+      // and there is no Save to click.
+      await expect(async () => {
+        expect(posts, "a work order was inserted while this client's properties could not be read").toEqual([]);
+        await saveWorkOrder(page).click();
+        await expect(page.getByText("Couldn't load this client's properties").first()).toBeVisible({ timeout: 2_000 });
+      }).toPass({ timeout: 60_000 });
+      await expect(createClientTrigger(page), "a property was picked from a failed read").toHaveText(sh.client.name);
+      expect(posts, "a work order was inserted while this client's properties could not be read").toEqual([]);
+
+      // ── Save's retry of the read is still running ──────────────────────────
+      // React Query puts a query that never held data back to pending with no
+      // error while it retries, so this is not the failed state above.
+      mode = "hold";
+      await expect(async () => {
+        expect(posts, "a work order was inserted while the read Save retried was still running").toEqual([]);
+        if (heldReads === 0) await saveWorkOrder(page).click();
+        expect(heldReads, "Save did not retry the failed read").toBeGreaterThan(0);
+      }).toPass({ timeout: 30_000, intervals: [2_000] });
+      await expect(stillLoading).toHaveCount(0, { timeout: 15_000 });
+      const inserting = nextWrite(page, "work_orders", "POST", 5_000);
+      await saveWorkOrder(page).click();
+      const refused = await stillLoading
+        .first()
+        .waitFor({ state: "visible", timeout: 5_000 })
+        .then(
+          () => true,
+          () => false,
+        );
+      expect(await inserting, "a work order was inserted while the read Save retried was still running").toBeNull();
+      expect(refused, "Save gave no 'Still loading' refusal while the read it retried was still running").toBe(true);
+      await expect(createClientTrigger(page), "a property was picked before the retried read landed").toHaveText(sh.client.name);
+
+      // ── The retry lands ────────────────────────────────────────────────────
+      release();
+      if (sh.property) {
+        await expect(createClientTrigger(page), "the read that landed did not pick the client's only pool").toHaveText(
+          `${sh.client.name} — ${sh.property.nickname}`,
+          { timeout: 45_000 },
+        );
+      }
+      expect(posts).toEqual([]);
+    } finally {
+      release();
+      page.off("request", onRequest);
+      await page.unroute(LOCATIONS_READ, stubLocations).catch(() => undefined);
+      // Nothing is saved when the form behaves; anything a regression saved is removed with the block.
+      const saved = (await restSelect(page, `work_orders?select=id&description=eq.${enc(note)}`)) as WorkOrderRow[];
+      for (const r of saved) disposeRow("work_orders", r.id);
+    }
+  });
+
   test("a required custom field blocks Save until filled, then is upserted against the new work order", async ({ browser }, ti) => {
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh } = await createBlock.get(browser, ti);
