@@ -22,7 +22,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { eqValue, fakeSupabase, ok, type FakeCall, type Row } from "@/test/fake-supabase";
+import { eqValue, failed, fakeSupabase, ok, type FakeCall, type FakeResult, type Row } from "@/test/fake-supabase";
 
 vi.mock("@/integrations/supabase/client", async () => ({
   supabase: (await import("@/test/fake-supabase")).fakeSupabase.client,
@@ -73,7 +73,13 @@ vi.mock("@/components/QuoteEmailDialog", () => ({
 
 import QuoteCreate from "@/pages/QuoteCreate";
 
-const db = { status: "draft" };
+const db = {
+  status: "draft",
+  /** What Convert to Job's read of the quote answers, when a case changes it. */
+  conversionRead: null as FakeResult | null,
+  /** What the job insert answers, when a case changes it. */
+  jobInsert: null as FakeResult | null,
+};
 
 function serve() {
   fakeSupabase.respond((call: FakeCall) => {
@@ -83,12 +89,14 @@ function serve() {
       if (table === "company_settings") return ok({ company_name: "Test Pools", email: "office@test", allow_deposits: false });
       if (table === "document_settings") return ok(null);
       if (table === "quotes" && call.columns === "status") return ok({ status: db.status });
-      if (table === "quotes") return ok({ subject: "Texted", notes: null, customer_id: "c1", property_id: null, amount_total: 0 });
+      if (table === "quotes") {
+        return db.conversionRead ?? ok({ subject: "Texted", notes: null, customer_id: "c1", property_id: null, amount_total: 0, status: db.status, converted_at: null });
+      }
       if (table === "quote_line_items") return ok([{ id: "li-old" }]);
       return ok([]);
     }
     if (op === "insert" && table === "quotes") return ok({ id: "q1" });
-    if (op === "insert" && table === "jobs") return ok({ id: "job-1" });
+    if (op === "insert" && table === "jobs") return db.jobInsert ?? ok({ id: "job-1" });
     if (op === "insert" && table === "quote_line_items") {
       return ok(call.columns ? (call.payload as Row[]).map((_, i) => ({ id: `li-new-${i}` })) : null);
     }
@@ -151,6 +159,8 @@ beforeEach(() => {
   fakeSupabase.reset();
   serve();
   db.status = "draft";
+  db.conversionRead = null;
+  db.jobInsert = null;
   nav.calls = [];
   toasts.calls = [];
   dialogs.sms = null;
@@ -233,6 +243,54 @@ describe("QuoteCreate after the quote was saved once (QT-04)", () => {
     expect(writes.map((c) => `${c.op} ${c.table}`)).toEqual(["insert jobs", "update quotes"]);
     expect(writes[0].payload).toMatchObject({ quote_id: "q1" });
     expect(writes[1].payload).toMatchObject({ status: "converted" });
+  });
+
+  it("sent by the text, converted elsewhere, Convert to Job: no job is inserted (XC-02)", async () => {
+    const user = userEvent.setup();
+    const before = await saveByText(user);
+    db.status = "sent";
+    db.conversionRead = ok({
+      subject: "Texted",
+      notes: null,
+      customer_id: "c1",
+      property_id: null,
+      amount_total: 0,
+      status: "converted",
+      converted_at: "2026-09-10T12:00:00Z",
+    });
+    await chooseFromSaveMenu(user, "Convert to Job");
+    await waitFor(() => expect(toasts.calls).toContainEqual(expect.objectContaining({ title: "Conversion failed" })));
+
+    expect(writesAfter(before)).toEqual([]);
+    expect(nav.calls.some((to) => to.startsWith("/jobs/"))).toBe(false);
+  });
+
+  it("a failed quote read on Convert to Job inserts no job and toasts Conversion failed (XC-02)", async () => {
+    const user = userEvent.setup();
+    const before = await saveByText(user);
+    db.status = "sent";
+    db.conversionRead = failed("e2e: quote re-read stubbed to fail");
+    await chooseFromSaveMenu(user, "Convert to Job");
+    await waitFor(() => expect(toasts.calls).toContainEqual(expect.objectContaining({ title: "Conversion failed" })));
+
+    expect(writesAfter(before)).toEqual([]);
+    expect(fakeSupabase.calls.some((c) => c.table === "jobs")).toBe(false);
+  });
+
+  it("a job insert refused by jobs_one_job_per_quote: writes are ['insert jobs'] only and the toast says the quote already has a job (XC-02)", async () => {
+    const user = userEvent.setup();
+    const before = await saveByText(user);
+    db.status = "sent";
+    db.jobInsert = {
+      data: null,
+      error: { code: "23505", message: 'duplicate key value violates unique constraint "jobs_one_job_per_quote"' },
+    };
+    await chooseFromSaveMenu(user, "Convert to Job");
+    await waitFor(() => expect(toasts.calls).toContainEqual(expect.objectContaining({ title: "Conversion failed" })));
+
+    expect(writesAfter(before).map((c) => `${c.op} ${c.table}`)).toEqual(["insert jobs"]);
+    const toast = toasts.calls.find((t) => t.title === "Conversion failed");
+    expect(toast?.description).toBe("This quote already has a job, so a second one was not made.");
   });
 
   it("sent by the text, unchanged, Send as Email: the email is requested for q1 and nothing is written", async () => {

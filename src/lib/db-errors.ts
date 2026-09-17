@@ -320,6 +320,11 @@ function explain23505(f: DbErrorFacts, opts: DescribeOptions): string {
   if (/customers_phone_unique_norm/i.test(f.constraint)) {
     return "That phone number is already used by another client or lead. Please use a different one.";
   }
+  // XC-02's held index: one job per quote. Read from a constraint name, it would
+  // otherwise say "That quote is already taken", which explains nothing.
+  if (/jobs_one_job_per_quote/i.test(f.constraint)) {
+    return "This quote already has a job, so a second one was not made. Open the quote to find its job.";
+  }
   if (label) return `That ${label} is already taken. Please use a different one.`;
   return "A record with those details already exists. Change what makes it unique and try again.";
 }
