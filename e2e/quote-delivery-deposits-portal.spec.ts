@@ -844,7 +844,7 @@ test.describe("quote delivery from the office (desktop)", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-31: the client portal serves unsent drafts and the office's internal notes, lets a draft be declined, has no approve action, and the quote page badges a viewed quote Draft",
+      "Known bug T-quote-delivery-deposits-portal-31: the client portal serves unsent drafts and the office's internal notes, lets a draft be declined, and has no approve action",
     );
     test.setTimeout(180_000);
     const out = await Outbound.install(page);

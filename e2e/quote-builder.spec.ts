@@ -2091,10 +2091,6 @@ test.describe("quote builder, desktop", () => {
   /* ── How the quote page renders ───────────────────────────────────────── */
 
   test("the quote page labels every status, shows decline and view details, and offers Collect D.", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-21: the quote page badges viewed and declined quotes as Draft, and never shows viewed_at, declined_at or decline_reason",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const now = Date.now();
