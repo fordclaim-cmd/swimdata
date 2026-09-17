@@ -29,6 +29,8 @@ import {
 import { useToast } from "@/hooks/use-toast";
 import { openExternal } from "@/lib/open-external";
 import { edgeFunctionErrorBody } from "@/lib/edge-errors";
+import { useCompanyName } from "@/lib/company";
+import PaymentReceiptEmailDialog from "@/components/PaymentReceiptEmailDialog";
 
 const formatCents = (c: number) =>
   `$${(Math.abs(c) / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
@@ -42,6 +44,10 @@ export default function PaymentDetail() {
   const [refundOpen, setRefundOpen] = useState(false);
   const [refundAmount, setRefundAmount] = useState("");
   const [refunding, setRefunding] = useState(false);
+  const [receiptOpen, setReceiptOpen] = useState(false);
+  // The tenant's own name for the receipt's sign-off. Never DEFAULT_COMPANY_NAME:
+  // that is another tenant of this platform (see src/lib/company.ts).
+  const companyName = useCompanyName();
 
   const { data, isLoading, refetch } = useQuery({
     queryKey: ["payment-detail", id],
@@ -178,6 +184,32 @@ export default function PaymentDetail() {
     }
   };
 
+  // Send Receipt used to open Stripe's receipt page, the same thing Download PDF
+  // does, and send the customer nothing (IP-25). The server builds the receipt
+  // from this tenant's payments rows for the charge, so the page names the
+  // charge and nothing else: no amount, no recipient.
+  const sendReceipt = async (subject: string, body: string) => {
+    const { data: sent, error } = await supabase.functions.invoke("send-payment-receipt", {
+      body: { charge_id: charge.id, subject, message: body },
+    });
+    if (error || sent?.error) {
+      const detail = error ? await edgeFunctionErrorBody(error) : null;
+      const reason = String(detail?.error ?? sent?.error ?? error?.message ?? "The receipt could not be sent");
+      toast({ title: "Receipt not sent", description: reason, variant: "destructive" });
+      // Thrown so the dialog stays open with what the office typed.
+      throw new Error(reason);
+    }
+    if (sent?.suppressed) {
+      toast({
+        title: "Receipt not sent",
+        description: `${sent.recipient} has unsubscribed from these emails.`,
+        variant: "destructive",
+      });
+    } else {
+      toast({ title: "Receipt emailed", description: `Receipt sent to ${sent?.recipient ?? charge.customer_email}` });
+    }
+  };
+
   const statusLabel = isRefunded
     ? "Refunded"
     : isSucceeded
@@ -267,16 +299,12 @@ export default function PaymentDetail() {
                       </DropdownMenuContent>
                     </DropdownMenu>
 
+                    {/* Kept immediately after More: the refund e2e test finds More as this button's preceding sibling. */}
                     <Button
                       size="sm"
                       className=""
-                      onClick={() => {
-                        if (charge.receipt_url) {
-                          openExternal(charge.receipt_url);
-                        } else {
-                          toast({ title: "No receipt available" });
-                        }
-                      }}
+                      disabled={!isSucceeded || isRefunded}
+                      onClick={() => setReceiptOpen(true)}
                     >
                       Send Receipt
                     </Button>
@@ -448,6 +476,21 @@ export default function PaymentDetail() {
           </div>
         </div>
       </div>
+      {/* Mounted only while open: the dialog builds its message once, when it
+          mounts, so it must mount after the charge and the company name load. */}
+      {receiptOpen && (
+        <PaymentReceiptEmailDialog
+          open
+          onOpenChange={setReceiptOpen}
+          onSend={sendReceipt}
+          customerName={charge.customer_name || "Customer"}
+          customerEmail={charge.customer_email}
+          amountFormatted={formatCents(charge.amount)}
+          paymentMethod={paidWithLabel}
+          invoiceNumber={Number(charge.invoice_number) || 0}
+          companyName={companyName}
+        />
+      )}
       <Dialog open={refundOpen} onOpenChange={setRefundOpen}>
         <DialogContent>
           <DialogHeader>
