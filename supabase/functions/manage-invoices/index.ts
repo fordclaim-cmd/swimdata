@@ -25,8 +25,11 @@ import {
   invoiceShareOfRefund,
   ledgerRefundStatus,
   planChargeRefund,
+  refundDeltaNetOfUnapplied,
+  type RefundStep,
   SURCHARGE_LINE_PREFIX,
   surchargeOnInvoiceFrom,
+  unappliedLedgerCents,
 } from "../_shared/refund-ledger.ts";
 import { isDepositInvoiceDescription, pickRefundedDepositQuote, type RefundableQuote } from "../_shared/deposit-refund.ts";
 
@@ -3457,10 +3460,23 @@ serve(async (req) => {
     // landing in between is re-read rather than overwritten. The fee share of a
     // surcharge booked onto the invoice comes off amount_due as well.
     //
+    // XC-06 review. `refunding` is the ledger step of a payments row LINKED to
+    // this invoice, which refund_charge has already moved. A hosted-invoice
+    // payment on an invoice another route had already paid is booked linked
+    // without ever raising amount_paid, so a refund of that duplicate would take
+    // the other route's money off the invoice. What this invoice's ledger holds
+    // beyond amount_paid goes back first (_shared/refund-ledger.ts
+    // unappliedLedgerCents). The invoice is read BEFORE its ledger, inside the
+    // loop: a refund landing in between shows in the ledger, and if it also
+    // moved the invoice the compare-and-set below fails and reads both again.
+    // A refund matched through its Stripe invoice, and a manual refund, pass no
+    // step: their money was never in this invoice's ledger.
+    //
     // This write is never best-effort. Callers must let its error escape.
     const applyRefundToInvoice = async (
       invoiceId: string,
       delta: { paidDeltaCents: number; dueDeltaCents: number },
+      refunding?: RefundStep,
     ): Promise<{
       amount_paid: number;
       amount_due: number;
@@ -3478,7 +3494,28 @@ serve(async (req) => {
           .maybeSingle();
         if (readErr) throw readErr;
         if (!row) throw new Error(`Invoice ${invoiceId} was not found while recording a refund against it`);
-        const next = invoiceAfterRefund(row, delta);
+        let netDelta = delta;
+        if (refunding) {
+          const { data: ledgerRows, error: ledgerRowsErr } = await supabase
+            .from("payments")
+            .select("id, amount_cents, net_cents, refunded_cents, status")
+            .eq("company_id", companyId)
+            .eq("invoice_id", invoiceId);
+          if (ledgerRowsErr) throw ledgerRowsErr;
+          const uncounted = unappliedLedgerCents(row.amount_paid, ledgerRows || [], refunding);
+          netDelta = refundDeltaNetOfUnapplied(delta, uncounted);
+          if (uncounted > 0) {
+            console.log("[manage-invoices] refund first gives back money this invoice never counted (paid more than once)", {
+              companyId,
+              invoiceId,
+              paymentRowId: refunding.rowId,
+              uncounted_cents: uncounted,
+              refund_paid_delta_cents: delta.paidDeltaCents,
+              applied_paid_delta_cents: netDelta.paidDeltaCents,
+            });
+          }
+        }
+        const next = invoiceAfterRefund(row, netDelta);
         if (next.kind === "no_change") {
           return {
             amount_paid: row.amount_paid,
@@ -3799,7 +3836,7 @@ serve(async (req) => {
 
           const delta = invoiceShareOfRefund(row, step.fromCents, step.toCents, surchargeOnInvoice);
           if (row.invoice_id) {
-            const applied = await applyRefundToInvoice(row.invoice_id, delta);
+            const applied = await applyRefundToInvoice(row.invoice_id, delta, step);
             invoiceStatus = applied.status;
             await uncreditRefundedDeposit({
               invoiceId: row.invoice_id,

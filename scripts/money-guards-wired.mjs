@@ -107,7 +107,7 @@ const MONEY_GUARDS = [
     test: "src/test/edge-money/refund-ledger.test.ts",
     module: "supabase/functions/_shared/refund-ledger.ts",
     covers:
-      "a Stripe refund moves payments.refunded_cents to the cumulative figure and only the difference comes off the invoice (IP-05): other payments survive, a replay or the second writer records nothing, the fee share follows the surcharge, and a deposit is un-credited exactly once.",
+      "a Stripe refund moves payments.refunded_cents to the cumulative figure and only the difference comes off the invoice (IP-05): other payments survive, a replay or the second writer records nothing, the fee share follows the surcharge, a deposit is un-credited exactly once, and money the invoice never counted (a hosted payment on an invoice already paid) goes back before amount_paid moves (XC-06 review).",
   },
   {
     test: "src/test/edge-money/ledger-writers-wired.test.ts",
@@ -119,7 +119,7 @@ const MONEY_GUARDS = [
     test: "src/test/edge-money/ledger-writers-wired.test.ts",
     module: "supabase/functions/_shared/refund-ledger.ts",
     covers:
-      "charge.refunded and refund_charge go through the shared refund plan and un-credit deposits; no min() recompute.",
+      "charge.refunded and refund_charge go through the shared refund plan and un-credit deposits; no min() recompute; a refund of a linked row reads its invoice, then that invoice's ledger, and nets out uncounted money.",
   },
   {
     test: "src/test/edge-money/invoice-delete.test.ts",

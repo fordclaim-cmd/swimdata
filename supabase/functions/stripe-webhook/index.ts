@@ -22,8 +22,11 @@ import {
   invoiceShareOfRefund,
   ledgerRefundStatus,
   planChargeRefund,
+  refundDeltaNetOfUnapplied,
+  type RefundStep,
   SURCHARGE_LINE_PREFIX,
   surchargeOnInvoiceFrom,
+  unappliedLedgerCents,
 } from "../_shared/refund-ledger.ts";
 import { retainPaymentMethodTenant, savedPaymentMethodRow } from "../_shared/checkout-payment-method.ts";
 
@@ -368,14 +371,23 @@ async function uncreditRefundedDeposit(opts: {
  * already moved when it runs, so a redelivery would find the refund recorded and
  * repair nothing; a failure is logged for a human instead, and null tells the
  * caller not to un-credit a deposit for a write that did not happen.
+ *
+ * `refunding` (XC-06 review) is the ledger step of a payments row LINKED to
+ * this invoice, already moved. A hosted-invoice payment on an invoice another
+ * route had already paid is booked linked without ever raising amount_paid, so
+ * what this invoice's ledger holds beyond amount_paid goes back first
+ * (_shared/refund-ledger.ts unappliedLedgerCents). The invoice is read before
+ * its ledger, for the reason manage-invoices applyRefundToInvoice gives. The
+ * no-row branch passes no step: that charge's money is in no ledger row.
  */
 async function applyRefundDeltaToInvoice(opts: {
   invoiceId: string;
   companyId: string;
   delta: { paidDeltaCents: number; dueDeltaCents: number };
+  refunding?: RefundStep;
   context: Record<string, unknown>;
 }): Promise<{ company_id: string; customer_id: string | null; description: string | null; appliedBaseCents: number } | null> {
-  const { invoiceId, companyId, delta, context } = opts;
+  const { invoiceId, companyId, delta, refunding, context } = opts;
   const unapplied = `LEDGER RECORDS THE REFUND BUT INVOICE ${invoiceId} WAS NOT DECREMENTED BY ${delta.paidDeltaCents} CENTS - reconcile by hand`;
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -393,7 +405,29 @@ async function applyRefundDeltaToInvoice(opts: {
         console.error(unapplied, { ...context, reason: `invoice not found in company ${companyId}` });
         return null;
       }
-      const next = invoiceAfterRefund(inv, delta);
+      let netDelta = delta;
+      if (refunding) {
+        // Not guessed past: without this invoice's ledger the refund could take
+        // another payment's money off the invoice, so nothing is applied.
+        const { data: ledgerRows, error: ledgerRowsErr } = await supabase
+          .from("payments")
+          .select("id, amount_cents, net_cents, refunded_cents, status")
+          .eq("company_id", companyId)
+          .eq("invoice_id", invoiceId);
+        if (ledgerRowsErr) {
+          console.error(unapplied, { ...context, error: ledgerRowsErr });
+          return null;
+        }
+        const uncounted = unappliedLedgerCents(inv.amount_paid, ledgerRows || [], refunding);
+        netDelta = refundDeltaNetOfUnapplied(delta, uncounted);
+        if (uncounted > 0) {
+          console.log(
+            `charge.refunded: invoice ${invoiceId} never counted ${uncounted} cents of its ledger (paid more than once); ${delta.paidDeltaCents - netDelta.paidDeltaCents} cents of this refund give that back and do not come off amount_paid`,
+            { ...context },
+          );
+        }
+      }
+      const next = invoiceAfterRefund(inv, netDelta);
       if (next.kind === "no_change") {
         return { company_id: inv.company_id, customer_id: inv.customer_id, description: inv.description, appliedBaseCents: 0 };
       }
@@ -414,7 +448,7 @@ async function applyRefundDeltaToInvoice(opts: {
       }
       if (written && written.length > 0) {
         console.log(
-          `Invoice ${invoiceId} refunded ${delta.paidDeltaCents} cents (amount_paid now ${next.amount_paid}, status ${next.status})`,
+          `Invoice ${invoiceId} refunded ${netDelta.paidDeltaCents} cents (amount_paid now ${next.amount_paid}, status ${next.status})`,
         );
         return {
           company_id: inv.company_id,
@@ -2665,6 +2699,7 @@ serve(async (req) => {
                 invoiceId: row.invoice_id,
                 companyId: row.company_id,
                 delta: invoiceShareOfRefund(row, step.fromCents, step.toCents, surchargeOnInvoice),
+                refunding: step,
                 context: { ...context, paymentRowId: row.id },
               });
               // ── AND UN-CREDIT THE QUOTE. ──
