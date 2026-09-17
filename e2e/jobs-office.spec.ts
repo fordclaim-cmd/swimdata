@@ -1387,10 +1387,6 @@ test.describe("job form", () => {
   });
 
   test("Create new item saves the typed line to the catalog at its PRICE", async ({ signedIn }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-office-2, S-jobs-create-save-new-product: the job form's 'Create new item' saves the line's unit cost as the catalog price",
-    );
     const page = signedIn;
     test.setTimeout(120_000);
     await guardOutbound(page.context());

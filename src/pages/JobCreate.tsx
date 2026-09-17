@@ -21,6 +21,7 @@ import CustomerCombobox from "@/components/CustomerCombobox";
 import { reportDbError } from "@/lib/db-errors";
 import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import { catalogRowFromJobLine } from "@/lib/job-form";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -193,9 +194,22 @@ export default function JobCreate() {
   const { data: products = [] } = useProductsServices();
   const invalidateProducts = useInvalidateProductsServices();
 
+  // "Create new item" saves the line the office typed, at its PRICE. It used to
+  // send the line's cost as the catalog price, so every later pick of the item
+  // billed the client at cost; catalogRowFromJobLine says more.
   const saveNewProduct = useMutation({
-    mutationFn: async ({ name, description, unitCost }: { name: string; description: string; unitCost: number }) => {
-      const { error } = await supabase.from("products_services").insert({ name, description: description || null, unit_cost: unitCost || null, unit_price_cents: Math.round((unitCost || 0) * 100) });
+    mutationFn: async ({ name, description, unitCost, unitPrice }: { name: string; description: string; unitCost: number; unitPrice: number }) => {
+      const row = catalogRowFromJobLine({ name, description, unitCost, unitPrice });
+      // Keys spelled out rather than passing `row`, so the schema audit can
+      // still check every column this writes.
+      const { error } = await supabase.from("products_services").insert({
+        name: row.name,
+        description: row.description,
+        type: row.type,
+        unit_cost: row.unit_cost,
+        unit_cost_cents: row.unit_cost_cents,
+        unit_price_cents: row.unit_price_cents,
+      });
       if (error) throw error;
     },
     onSuccess: () => invalidateProducts(),
@@ -1035,7 +1049,7 @@ export default function JobCreate() {
                 products={products}
                 onUpdate={(field, value) => updateLineItem(item.id, field, value)}
                 onRemove={() => removeLineItem(item.id)}
-                onSaveNewProduct={(name, desc, cost) => saveNewProduct.mutate({ name, description: desc, unitCost: cost })}
+                onSaveNewProduct={(name, desc, cost, price) => saveNewProduct.mutate({ name, description: desc, unitCost: cost, unitPrice: price })}
               />
             ))}
 
@@ -1312,7 +1326,7 @@ export default function JobCreate() {
               products={products}
               onUpdate={(field, value) => updateLineItem(item.id, field, value)}
               onRemove={() => removeLineItem(item.id)}
-              onSaveNewProduct={(name, desc, cost) => saveNewProduct.mutate({ name, description: desc, unitCost: cost })}
+              onSaveNewProduct={(name, desc, cost, price) => saveNewProduct.mutate({ name, description: desc, unitCost: cost, unitPrice: price })}
             />
           ))}
 
@@ -1424,7 +1438,7 @@ function JobLineItemRow({
   products: { id: string; name: string; description: string | null; type: string; unit_cost: number | null; unit_price?: number | null }[];
   onUpdate: (field: keyof LineItem, value: any) => void;
   onRemove: () => void;
-  onSaveNewProduct: (name: string, description: string, unitCost: number) => void;
+  onSaveNewProduct: (name: string, description: string, unitCost: number, unitPrice: number) => void;
 }) {
   const [nameOpen, setNameOpen] = useState(false);
   const nameRef = useRef<HTMLDivElement>(null);
@@ -1484,7 +1498,7 @@ function JobLineItemRow({
                     className="w-full text-left px-3 py-2.5 hover:bg-muted/50 transition-colors flex items-center gap-2 border-t border-border text-primary font-medium text-sm"
                     onMouseDown={(e) => {
                       e.preventDefault();
-                      onSaveNewProduct(item.name.trim(), item.description, item.unit_cost);
+                      onSaveNewProduct(item.name.trim(), item.description, item.unit_cost, item.unit_price);
                       setNameOpen(false);
                     }}
                   >
