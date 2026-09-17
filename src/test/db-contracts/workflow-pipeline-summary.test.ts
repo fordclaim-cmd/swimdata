@@ -20,8 +20,8 @@ import { describe, expect, it } from "vitest";
  *
  * The function is create-or-replace, so the definition that counts is the one
  * in the LAST migration that defines it. This file reads that migration as
- * SQL text; its header records the dry run against production. Another change
- * to the function (XC-17 will make one) must start from this body, and these
+ * SQL text; its header records the dry run against production. Any later change
+ * to the function must start from this body, and these
  * assertions are what it has to keep.
  */
 

@@ -34,6 +34,9 @@
 --      ON DELETE SET NULL (job_id), so a deleted job unlinks its visits and a
 --      visit can no longer name a job that does not exist, or another
 --      company's.
+--   5. When this is applied, the scheduled visits of jobs already in the
+--      trash are cancelled and tagged the same way, since the trigger alone
+--      would never reach them.
 --
 -- DECISIONS RECORDED
 --   SECURITY DEFINER. visits RLS is FORCEd and role_fence_update lets a
@@ -71,18 +74,52 @@
 --   action the database allows them.
 --
 -- DATA
---   Production on 2026-09-16: 0 visits with job_id set, so the two cleanup
---   updates below touch nothing there and the constraint validates at once.
---   They are kept so the file is correct on any copy of the database.
+--   Read the counts just before applying; they are not fixed. On 2026-09-17
+--   at 08:50 UTC production had 0 visits with job_id set, so 0 scheduled
+--   visits on trashed jobs and 0 dangling links, and every data statement
+--   below would touch nothing. That stops being true once Schedule Visit
+--   (JB-06) ships, because it links each visit it books to its job. This
+--   query gives the number of visits the backfill will take off routes, and
+--   the number of links to a missing job:
+--
+--     select count(*) filter (where j.id is not null and j.deleted_at is not null
+--                               and v.status = 'scheduled') as backfill,
+--            count(*) filter (where j.id is null) as dangling
+--       from public.visits v
+--       left join public.jobs j on j.company_id = v.company_id and j.id = v.job_id
+--      where v.job_id is not null;
+--
+--   Every row the backfill touches is tagged, so restoring its job puts it
+--   back.
+--
+-- VERSION
+--   First committed as 20260917091000_... . Renamed with this lane's other held
+--   migration (now 20260917093000_...) after the invoices-ui lane was found
+--   to use 20260917090000 as well; the CLI records a migration by its version
+--   alone. src/test/db-contracts/migration-versions-unique.test.ts now fails
+--   on any tree where two files share one.
 --
 -- PROOF
---   Dry run on production 2026-09-17 ~05:20 UTC: begin; request.jwt.claims
---   cleared; these statements; fixtures in the demo tenant (four jobs and
---   eight visits on one of its pools, company_id passed explicitly); then a
---   DO block ending in raise exception, so all of it rolled back (checked
---   afterwards: no function, trigger, constraint, index, fixture job, visit
---   or company left). Inside it:
---     dangling job links before the migration: 0
+--   Dry run on production 2026-09-17 ~08:50 UTC: begin; request.jwt.claims
+--   cleared; fixtures in the demo tenant on one of its pools, company_id
+--   passed explicitly, dates in 2031; these statements, twice; then a DO
+--   block ending in raise exception, so all of it rolled back (checked
+--   afterwards: no function, trigger, constraint, index, fixture job, visit,
+--   customer, property, billable month or company left, and the demo job
+--   counter unchanged at 2161). Inside it:
+--     before the migration, a job already trashed with three visits (one
+--       scheduled 'gate locked', one completed, one cancelled by hand
+--       'customer called'), and a scheduled visit linked to a job id that
+--       does not exist. The count query above: backfill 1, dangling 1 (0 and
+--       0 without the fixtures)
+--     after the migration: the scheduled one -> cancelled
+--       '[job-trash] gate locked'; completed and hand-cancelled untouched; the
+--       dangling one -> cancelled '[job-trash] ' and unlinked
+--     restore that job: back to scheduled 'gate locked'; the hand-cancelled
+--       visit stays cancelled
+--     trash it again, run the statements a second time: no error; the visit
+--       is still '[job-trash] gate locked', not tagged twice; the backfill
+--       statement run once more touches 0 rows; the constraint validates
 --     trash a job: scheduled -> cancelled '[job-trash] '; a scheduled visit
 --       with skip_reason 'gate locked' -> '[job-trash] gate locked';
 --       completed, in_progress and a hand-cancelled visit untouched
@@ -101,7 +138,8 @@
 --     a throwaway company holding a job, a scheduled and a completed visit,
 --       deleted: ok, 0 visits and 0 jobs left
 --     as `authenticated` with the demo technician's claims, trash a job
---       through RLS: the owner's visit on that job -> cancelled '[job-trash] '
+--       through RLS: the job is trashed and the owner's visit on it ->
+--       cancelled '[job-trash] '
 --     constraint: FOREIGN KEY (company_id, job_id) REFERENCES
 --       jobs(company_id, id) ON DELETE SET NULL (job_id), validated
 --     triggers as written below; EXECUTE for anon and authenticated false;
@@ -173,9 +211,25 @@ create trigger jobs_delete_reaches_visits
 comment on trigger jobs_delete_reaches_visits on public.jobs is
   'JB-09: cancels the job''s scheduled visits before the delete. BEFORE, so it runs while visits.job_id still names the job; visits_job_same_tenant then unlinks them.';
 
+-- Jobs already in the trash when this is applied. The trigger fires only when
+-- deleted_at changes, so a job trashed before it existed would keep its
+-- scheduled visits on the route for good. Schedule Visit has linked new visits
+-- to their job since JB-06, so by the time this is applied there can be such
+-- rows (see DATA for the count to read first). They are tagged the same way,
+-- so a later Restore puts them back like any other trash. A second run touches
+-- nothing, because these rows are no longer 'scheduled'.
+update public.visits v
+   set status = 'cancelled'::public.visit_status,
+       skip_reason = '[job-trash] ' || coalesce(v.skip_reason, '')
+  from public.jobs j
+ where j.company_id = v.company_id
+   and j.id = v.job_id
+   and j.deleted_at is not null
+   and v.status = 'scheduled'::public.visit_status;
+
 -- Visits linked to a job that does not exist, in its company: take the
 -- scheduled ones off the route the same way a delete would, then unlink all
--- of them so the constraint can be validated. 0 rows on production.
+-- of them so the constraint can be validated.
 update public.visits v
    set status = 'cancelled'::public.visit_status,
        skip_reason = '[job-trash] ' || coalesce(v.skip_reason, '')

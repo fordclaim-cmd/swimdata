@@ -25,7 +25,7 @@ import { describe, expect, it } from "vitest";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..", "..", "..");
 const MIGRATIONS_DIR = "supabase/migrations";
-const MIGRATION = "20260917091000_a_trashed_job_takes_its_visits_off_the_route.sql";
+const MIGRATION = "20260917094000_a_trashed_job_takes_its_visits_off_the_route.sql";
 
 const read = (rel: string): string => readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 
@@ -107,6 +107,21 @@ describe("the held migration", () => {
     expect(restore).toContain("v.job_id = new.id");
     expect(restore).toContain("v.status = 'cancelled'::public.visit_status");
     expect(restore).toContain("left(v.skip_reason, length(c_tag)) = c_tag");
+    expect(fn()).toContain("c_tag constant text := '[job-trash] '");
+  });
+
+  it("takes the visits of jobs already in the trash off the route when applied", () => {
+    // The trigger fires only when deleted_at changes, and Schedule Visit links
+    // new visits to their job, so a job trashed before this is applied would
+    // keep its scheduled visits on the route for good without this backfill.
+    const backfill =
+      "update public.visits v set status = 'cancelled'::public.visit_status, skip_reason = '[job-trash] ' || coalesce(v.skip_reason, '') from public.jobs j where j.company_id = v.company_id and j.id = v.job_id and j.deleted_at is not null and v.status = 'scheduled'::public.visit_status;";
+    const at = sql.indexOf(backfill);
+    expect(at, "the trashed-job backfill is missing").toBeGreaterThanOrEqual(0);
+    const fk = sql.indexOf("add constraint visits_job_same_tenant");
+    expect(fk).toBeGreaterThanOrEqual(0);
+    expect(at, "the backfill runs before the foreign key is added").toBeLessThan(fk);
+    // Tagged exactly as the trigger tags, so a later Restore puts these back.
     expect(fn()).toContain("c_tag constant text := '[job-trash] '");
   });
 
