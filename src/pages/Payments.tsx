@@ -81,7 +81,9 @@ type ChargeRow = {
   card_brand: string | null;
   card_last4: string | null;
   description: string | null;
+  // The CRM invoice the charge paid, from the payments ledger, not a Stripe in_ id.
   invoice_id: string | null;
+  invoice_number: string | number | null;
   receipt_url: string | null;
   metadata: Record<string, string> | null;
 };
@@ -1288,7 +1290,7 @@ export default function Payments() {
                               {tipCents > 0 ? formatStripeCents(tipCents) : ""}
                             </TableCell>
                             <TableCell className="text-sm text-foreground">
-                              {c.invoice_id ? c.invoice_id.replace("in_", "").slice(0, 6) : "—"}
+                              {c.invoice_number != null ? `#${c.invoice_number}` : "—"}
                             </TableCell>
                             <TableCell>
                               {c.receipt_url && (

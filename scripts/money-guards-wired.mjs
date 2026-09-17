@@ -152,6 +152,18 @@ const MONEY_GUARDS = [
       "update refuses a non-draft, a draft with money and an issued Stripe twin before any write, and replaces lines insert-then-compare-and-set-then-delete (IP-09, IP-15); create removes an invoice whose lines were refused; send_portal_email marks sent only after the email and finalizes the twin last (IP-13); finalize never overwrites the local total; sync writes only the merge, as a compare-and-set (IP-16).",
   },
   {
+    test: "src/test/edge-money/charge-invoice-link.test.ts",
+    module: "supabase/functions/_shared/charge-invoice-link.ts",
+    covers:
+      "a Stripe charge is linked to the CRM invoice its payments row names, never read from the Charge.invoice basil removed (IP-17); the transaction page and the charge list read the ledger, and refund_charge's fallback lets a failed Stripe lookup reach the reconciliation response.",
+  },
+  {
+    test: "src/test/edge-money/recurring-invoice-run.test.ts",
+    module: "supabase/functions/_shared/recurring-invoice-run.ts",
+    covers:
+      "the monthly invoice run bills only the caller's company for a person (XC-04), claims each config's month by compare-and-set before any Stripe call, creates a Stripe draft that cannot finalize or email itself, and gives the month back only when a failure left nothing behind.",
+  },
+  {
     test: "src/test/edge-money/subscription-enrollment.test.ts",
     module: "supabase/functions/_shared/subscription-enrollment.ts",
     covers:
@@ -222,6 +234,7 @@ const INVOICE_WRITER_FILES = [
   "supabase/functions/manage-invoices/index.ts",
   "supabase/functions/generate-recurring-invoices/index.ts",
   "src/pages/InvoiceDetail.tsx",
+  "src/pages/CustomerDetail.tsx",
 ];
 
 /**
@@ -234,6 +247,17 @@ const ENROLLMENT_FILES = [
   "supabase/functions/stripe-webhook/index.ts",
   "src/pages/Payments.tsx",
   "src/App.tsx",
+];
+
+/**
+ * The files charge-invoice-link.test.ts reads BY PATH to prove a charge's
+ * invoice comes from the payments ledger and the screens show the CRM invoice,
+ * not a Stripe in_ id (IP-17).
+ */
+const CHARGE_LINK_FILES = [
+  "supabase/functions/manage-invoices/index.ts",
+  "src/pages/PaymentDetail.tsx",
+  "src/pages/Payments.tsx",
 ];
 
 for (const g of MONEY_GUARDS) {
@@ -263,6 +287,11 @@ for (const f of LEDGER_WRITER_FILES) {
 for (const f of INVOICE_WRITER_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing invoice-writer file: ${f} -- invoice-writes-wired.test.ts reads it by path.`);
+  }
+}
+for (const f of CHARGE_LINK_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing charge-link file: ${f} -- charge-invoice-link.test.ts reads it by path.`);
   }
 }
 for (const f of ENROLLMENT_FILES) {

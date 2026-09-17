@@ -907,6 +907,13 @@ export default function InvoiceCreate() {
       }
       toast({ title: "Invoice deleted" });
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      // Deleting a job's last invoice puts the job back to Complete, so the job
+      // screens must not keep showing the cached Invoiced for five minutes.
+      queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      if (editData?.job_id) {
+        queryClient.invalidateQueries({ queryKey: ["job-detail", editData.job_id] });
+        queryClient.invalidateQueries({ queryKey: ["job-invoices", editData.job_id] });
+      }
       navigate("/invoices");
     } catch (err: any) {
       toast({ title: "Error", description: err.message, variant: "destructive" });
