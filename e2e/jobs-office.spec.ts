@@ -1524,10 +1524,6 @@ test.describe("job form", () => {
   // Not asserted: a job converted from a quote has no desktop link to this form
   // (its pencil opens the quote). That is a missing shortcut, not lost data.
   test("Update Job keeps what the office did not touch", async ({ signedIn }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-office-0, S-jobs-assign-in-form: the edit form saves only the first team chip, to assigned_agent_id, and writes no job_team_members rows",
-    );
     const page = signedIn;
     test.skip(isPhone(page), "the edit form is the same on a phone; the desktop run covers the save path");
     test.setTimeout(300_000);
@@ -1855,10 +1851,6 @@ test.describe("job assignment", () => {
   test("the team toggle writes job_team_members, should set the route assignment, and refuses to write blind", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-office-1, S-jobs-team-toggle: the job page's Assignment card writes only job_team_members, so a tech added there is not on their route, and a job assigned in the form shows 'None assigned'",
-    );
     const page = signedIn;
     test.skip(isPhone(page), "the Assignment card is the same on a phone; the desktop run covers it");
     test.setTimeout(240_000);

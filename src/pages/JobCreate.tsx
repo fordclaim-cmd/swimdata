@@ -28,6 +28,7 @@ import {
   jobStatusOnSave,
   summaryLineFromJob,
 } from "@/lib/job-form";
+import { jobTeam, leadOnSave, teamRowChanges } from "@/lib/job-team";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -426,6 +427,33 @@ export default function JobCreate() {
   /** Blocked while the source job is trashed OR its state could not be read. */
   const sourceBlocked = !!sourceId && (trashedSource || sourceJobReadFailed);
 
+  // The job's crew, for the edit form only. A job's team is its lead
+  // (jobs.assigned_agent_id, what routes read) plus these rows; the form used
+  // to show and save only the lead, so every chip after the first was dropped
+  // and a crew added on the job page never appeared here. Fresh on every open,
+  // for the reason the source read is. See src/lib/job-team.ts.
+  const teamRowsQuery = useQuery({
+    queryKey: ["job-create", "team", editId],
+    queryFn: async (): Promise<string[]> => {
+      const { data, error } = await supabase
+        .from("job_team_members")
+        .select("agent_id")
+        .eq("job_id", editId)
+        .order("agent_id");
+      if (error) throw error;
+      return (data || []).map((r) => r.agent_id);
+    },
+    enabled: isEditMode && canManage,
+    staleTime: 0,
+    refetchOnMount: "always",
+  });
+  /**
+   * The team as the edit form opened it. Save compares the chips against THIS,
+   * not against a later read, because the chips were built from it.
+   */
+  const prefilledTeamRef = useRef<{ lead: string | null; rows: string[] } | null>(null);
+  const teamRowsReady = teamRowsQuery.isSuccess && !teamRowsQuery.isFetching;
+
   // Pre-fill form when source job loads
   useEffect(() => {
     // Never prefill from a job that is in the trash. The form is not rendered
@@ -434,11 +462,20 @@ export default function JobCreate() {
     // saving them.
     // Nor from a cached copy while the fresh read is still on its way.
     if (!sourceJob || loaded || sourceJob.deleted_at || sourceJobFetching) return;
+    // The edit form's team comes from the crew rows too, so wait for them.
+    if (isEditMode && !teamRowsReady) return;
     setTitle(sourceJob.title || "");
     setCustomerId(sourceJob.customer_id || "");
     setLocationId(sourceJob.property_id || "");
     setPriority(sourceJob.priority || "normal");
-    setTeamMembers(sourceJob.assigned_agent_id ? [sourceJob.assigned_agent_id] : []);
+    if (isEditMode) {
+      const rows = teamRowsQuery.data ?? [];
+      prefilledTeamRef.current = { lead: sourceJob.assigned_agent_id, rows };
+      setTeamMembers(jobTeam(sourceJob.assigned_agent_id, rows));
+    } else {
+      // A copy starts with the source's lead only, as it always has.
+      setTeamMembers(sourceJob.assigned_agent_id ? [sourceJob.assigned_agent_id] : []);
+    }
     // jobs.salesperson_id, NOT created_by. created_by means "who clicked Save",
     // so seeding the picker from it showed whoever opened the form as the
     // salesperson and re-asserted that guess on the next save.
@@ -466,7 +503,7 @@ export default function JobCreate() {
     const summary = summaryLineFromJob(sourceJob);
     if (summary) setLineItems([{ id: crypto.randomUUID(), ...summary }]);
     setLoaded(true);
-  }, [sourceJob, loaded, sourceJobFetching]);
+  }, [sourceJob, loaded, sourceJobFetching, isEditMode, teamRowsReady, teamRowsQuery.data]);
 
   const filteredLocations = customerId
     ? locations.filter((l) => l.customer_id === customerId)
@@ -589,6 +626,18 @@ export default function JobCreate() {
       return;
     }
 
+    // Nor save an edit whose team was never loaded: the chips would be
+    // compared against nothing, and rows the job has would be dropped.
+    const prefilledTeam = prefilledTeamRef.current;
+    if (isEditMode && (teamRowsQuery.isError || !prefilledTeam)) {
+      toast({
+        title: "Couldn't load the team for this job",
+        description: "Nothing was saved. Reload the job and try again.",
+        variant: "destructive",
+      });
+      return;
+    }
+
     if (!title.trim()) {
       toast({ title: "Title is required", variant: "destructive" });
       return;
@@ -616,6 +665,13 @@ export default function JobCreate() {
     // so it only writes one for a new job, or when the office set or cleared
     // the date of a job that is still scheduled or unscheduled.
     const status = jobStatusOnSave(isEditMode ? sourceJob ?? null : null, finalDate);
+    // The lead. On create it is the Assign select. On edit, leadOnSave keeps a
+    // title-only save from moving anyone onto a route: a crew with no lead
+    // (ScheduleVisitDialog writes those) is never promoted just by saving.
+    const newLead =
+      isEditMode && prefilledTeam
+        ? leadOnSave(prefilledTeam.lead, jobTeam(prefilledTeam.lead, prefilledTeam.rows), teamMembers)
+        : teamMembers[0] || null;
 
     const jobData = {
       title,
@@ -625,7 +681,7 @@ export default function JobCreate() {
       description: jobDescriptionOnSave(instructions, lineItems),
       customer_id: customerId,
       property_id: locationId || null,
-      assigned_agent_id: teamMembers[0] || null,
+      assigned_agent_id: newLead,
       // The salesperson the form has always collected and always thrown away.
       // It is its own column now: the job page used to read created_by for
       // this row, which named whoever clicked Save -- a different person from
@@ -660,6 +716,8 @@ export default function JobCreate() {
     // never landed, and the user walked away believing the change was saved.
     // .select() is what turns that silence into a refusal we can report.
     let updateRefused = false;
+    let teamSaveFailed = false;
+    let teamSaveError: unknown = null;
     if (isEditMode) {
       const { data: updatedRows, error: updateError } = await supabase
         .from("jobs")
@@ -675,6 +733,42 @@ export default function JobCreate() {
         .select("id");
       error = updateError;
       updateRefused = !updateError && (updatedRows?.length ?? 0) === 0;
+
+      // Then the crew rows, so everyone on screen who is not the lead has one
+      // and nobody removed keeps one. Separate statements: a failure here is
+      // reported below as a partial save, because the job itself did save.
+      if (!updateError && !updateRefused && prefilledTeam) {
+        const { insert, remove } = teamRowChanges({
+          savedLead: prefilledTeam.lead,
+          savedRows: prefilledTeam.rows,
+          chips: teamMembers,
+          newLead,
+        });
+        if (remove.length > 0) {
+          const { data: removedRows, error: removeError } = await supabase
+            .from("job_team_members")
+            .delete()
+            .eq("job_id", editId)
+            .in("agent_id", remove)
+            .select("agent_id");
+          // A refused DELETE comes back {data: [], error: null}; count it.
+          if (removeError || (removedRows?.length ?? 0) !== remove.length) {
+            teamSaveFailed = true;
+            teamSaveError = removeError;
+          }
+        }
+        if (insert.length > 0) {
+          const newRows = insert.map((agentId) => ({ job_id: editId, agent_id: agentId }));
+          const { data: insertedRows, error: insertError } = await supabase
+            .from("job_team_members")
+            .upsert(newRows, { onConflict: "job_id,agent_id" })
+            .select("agent_id");
+          if (insertError || (insertedRows?.length ?? 0) !== insert.length) {
+            teamSaveFailed = true;
+            teamSaveError = teamSaveError ?? insertError;
+          }
+        }
+      }
     } else {
       const result = await supabase.from("jobs").insert({
         ...jobData,
@@ -708,6 +802,15 @@ export default function JobCreate() {
     }
 
     toast({ title: isEditMode ? "Job updated" : "Job created" });
+    if (teamSaveFailed) {
+      toast({
+        title: "Job updated, but the team didn't fully save",
+        description: reportDbError("job team", teamSaveError, {
+          fallback: "Some people weren't added to or removed from the team. Open the job and check its Assignment card.",
+        }),
+        variant: "destructive",
+      });
+    }
     logActivity({ action: isEditMode ? "updated" : "created", entityType: "job", entityId: isEditMode ? editId : undefined, entityLabel: title || "Job" });
     await queryClient.invalidateQueries({ queryKey: ["jobs"] });
     if (isEditMode) {
@@ -715,6 +818,7 @@ export default function JobCreate() {
       // nothing, so the job page showed the pre-edit values for five minutes.
       await queryClient.invalidateQueries({ queryKey: ["job-detail", editId] });
       await queryClient.invalidateQueries({ queryKey: ["job-source", editId] });
+      await queryClient.invalidateQueries({ queryKey: ["job-team-members", editId] });
     }
 
     if (!isEditMode && requestId) {
@@ -788,7 +892,10 @@ export default function JobCreate() {
 
   // Also while a cached source job is being re-read: the form must not show
   // (or prefill from) the old copy.
-  if (sourceId && (sourceJobLoading || (!loaded && sourceJobFetching))) {
+  if (
+    (sourceId && (sourceJobLoading || (!loaded && sourceJobFetching))) ||
+    (isEditMode && !loaded && teamRowsQuery.isFetching)
+  ) {
     return (
       <div className="flex items-center justify-center min-h-[60vh]">
         <Loader2 className="h-6 w-6 animate-spin text-primary" />
@@ -869,6 +976,40 @@ export default function JobCreate() {
                 </Button>
                 <Button variant="ghost" onClick={() => navigate("/jobs")} className="h-10">
                   Back to Jobs
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Without the crew rows the edit form cannot show the team or save it
+  // without dropping someone, so it is not shown. Same shape as the notice
+  // above.
+  if (isEditMode && teamRowsQuery.isError) {
+    return (
+      <div className="min-h-screen bg-background">
+        <div className="w-full max-w-2xl px-4 md:px-8 py-8">
+          <div className="rounded-lg border border-border bg-card p-5 flex flex-col sm:flex-row gap-4">
+            <AlertTriangle className="h-5 w-5 text-destructive shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1 space-y-3">
+              <div>
+                <p className="text-sm font-bold text-foreground">
+                  Couldn&apos;t load the team for the job you&apos;re editing
+                </p>
+                <p className="text-sm text-muted-foreground">
+                  Without it, saving could drop people from the job. Nothing has been saved. Try
+                  again, or open the job instead.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button onClick={() => void teamRowsQuery.refetch()} className="h-10">
+                  Try again
+                </Button>
+                <Button variant="outline" onClick={() => navigate(`/jobs/${editId}`)} className="h-10">
+                  Open the job
                 </Button>
               </div>
             </div>

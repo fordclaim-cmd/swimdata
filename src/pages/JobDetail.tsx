@@ -33,6 +33,7 @@ import { fetchRouteTechs } from "@/lib/route-techs";
 import { reportDbError } from "@/lib/db-errors";
 import { toDollars } from "@/lib/money";
 import { clockInRefusal, jobTakesNewTime } from "@/lib/job-clock";
+import { jobTeam, nextLead } from "@/lib/job-team";
 import { cn } from "@/lib/utils";
 
 import { Badge } from "@/components/ui/badge";
@@ -136,6 +137,9 @@ const CHECKLISTS_LABEL = "Set per visit";
 const RAIL_STORAGE_KEY = "job-detail:rail-collapsed";
 
 const EXPENSE_EXCLUDED_STATUSES = new Set(["rejected", "denied", "archived"]);
+
+/** A stable empty crew, so the team memo below does not rebuild on every render before the read lands. */
+const NO_TEAM_ROWS: string[] = [];
 
 /* ──────────────────────────────────────────────────────────────────────────
  * Row shapes. The embeds are named explicitly so nothing in this file needs
@@ -606,19 +610,29 @@ export default function JobDetail() {
    * Swallowing this error resolved the query to an empty array, react-query
    * treated that as "nobody is assigned", and every toggle became an INSERT —
    * including for people already on the job. Do not remove the guard.
+   *
+   * These rows are the CREW. The job's lead is jobs.assigned_agent_id, the
+   * column every route and list reads to put a job on someone's day; the card
+   * used to show and write only the crew, so a tech added here was on no
+   * route, and a job assigned in the form showed "None assigned". The team
+   * shown and toggled is both, lead first (src/lib/job-team.ts). Ordered, so
+   * the member promoted when the lead is removed is always the one shown next.
    */
-  const { data: teamMembers = [], isError: teamMembersFailed } = useQuery({
+  const { data: teamRows = NO_TEAM_ROWS, isError: teamMembersFailed } = useQuery({
     queryKey: ["job-team-members", id],
     enabled: !!id,
     queryFn: async (): Promise<string[]> => {
       const { data, error } = await supabase
         .from("job_team_members")
         .select("agent_id")
-        .eq("job_id", id!);
+        .eq("job_id", id!)
+        .order("agent_id");
       if (error) throw error;
       return (data || []).map((r) => r.agent_id);
     },
   });
+  const jobLeadId = job?.assigned_agent_id ?? null;
+  const teamMembers = useMemo(() => jobTeam(jobLeadId, teamRows), [jobLeadId, teamRows]);
 
   /* ── Notes ─────────────────────────────────────────────────────────────── */
   const {
@@ -1180,36 +1194,84 @@ export default function JobDetail() {
         });
         return;
       }
-      const isAssigned = teamMembers.includes(agentId);
-      if (isAssigned) {
-        // The DELETE half needs `.select()`: an INSERT refused by RLS raises
-        // 42501, but a refused DELETE comes back `{ data: [], error: null }`,
-        // so the un-assign would have been silently dropped — the checkbox
-        // flicked off, the refetch put it straight back, and nothing said why.
-        const { data, error } = await supabase
-          .from("job_team_members")
-          .delete()
-          .eq("job_id", id)
-          .eq("agent_id", agentId)
-          .select("agent_id");
-        if (error) {
-          toast({
-            title: "Couldn't update team",
-            description: error.message,
-            variant: "destructive",
-          });
+      const refreshTeam = () => {
+        queryClient.invalidateQueries({ queryKey: ["job-team-members", id] });
+        queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
+        queryClient.invalidateQueries({ queryKey: ["jobs"] });
+      };
+      const leadFailed = (error: unknown) =>
+        toast({
+          title: "Couldn't update team",
+          description: reportDbError("job team", error, {
+            fallback: "The team wasn't changed. Reload the job and try again.",
+          }),
+          variant: "destructive",
+        });
+
+      // The lead is written BEFORE the crew row in both directions, so by the
+      // time the crew write returns, the route assignment has already landed.
+      // Each lead write is bound in the database on the person, not on this
+      // page's copy of the job: zero rows just means they were not the lead
+      // (or, when adding, that the job already has one).
+      if (teamMembers.includes(agentId)) {
+        // Removing the lead hands the job to the next member shown, or leaves
+        // it unassigned, so it does not stay on the route of someone who is no
+        // longer on it.
+        const { error: leadError } = await supabase
+          .from("jobs")
+          .update({ assigned_agent_id: nextLead(teamMembers, agentId) })
+          .eq("id", id)
+          .eq("assigned_agent_id", agentId)
+          .is("deleted_at", null);
+        if (leadError) {
+          leadFailed(leadError);
           return;
         }
-        if (!data || data.length === 0) {
-          toast({
-            title: "Couldn't remove them from the team",
-            description: "You may not have permission to change this job's team.",
-            variant: "destructive",
-          });
-          queryClient.invalidateQueries({ queryKey: ["job-team-members", id] });
-          return;
+        // A lead assigned in the job form has no crew row, so there is nothing
+        // to delete for them.
+        if (teamRows.includes(agentId)) {
+          // The DELETE half needs `.select()`: an INSERT refused by RLS raises
+          // 42501, but a refused DELETE comes back `{ data: [], error: null }`,
+          // so the un-assign would have been silently dropped — the checkbox
+          // flicked off, the refetch put it straight back, and nothing said why.
+          const { data, error } = await supabase
+            .from("job_team_members")
+            .delete()
+            .eq("job_id", id)
+            .eq("agent_id", agentId)
+            .select("agent_id");
+          if (error) {
+            toast({
+              title: "Couldn't update team",
+              description: error.message,
+              variant: "destructive",
+            });
+            refreshTeam();
+            return;
+          }
+          if (!data || data.length === 0) {
+            toast({
+              title: "Couldn't remove them from the team",
+              description: "You may not have permission to change this job's team.",
+              variant: "destructive",
+            });
+            refreshTeam();
+            return;
+          }
         }
       } else {
+        // Someone added to a job with no lead becomes its lead, which puts the
+        // job on their route. A job that already has a lead keeps it.
+        const { error: leadError } = await supabase
+          .from("jobs")
+          .update({ assigned_agent_id: agentId })
+          .eq("id", id)
+          .is("assigned_agent_id", null)
+          .is("deleted_at", null);
+        if (leadError) {
+          leadFailed(leadError);
+          return;
+        }
         const { error } = await supabase
           .from("job_team_members")
           .insert({ job_id: id, agent_id: agentId });
@@ -1219,14 +1281,17 @@ export default function JobDetail() {
             description: error.message,
             variant: "destructive",
           });
+          refreshTeam();
           return;
         }
       }
-      // Invalidate on SUCCESS only — the UI used to refresh regardless and
-      // show a team state that never actually saved.
-      queryClient.invalidateQueries({ queryKey: ["job-team-members", id] });
+      // Invalidate on SUCCESS — the UI used to refresh regardless and show a
+      // team state that never actually saved. The failure branches above
+      // refresh too, but only once a lead write has landed, so the card shows
+      // what did change.
+      refreshTeam();
     },
-    [id, teamMembers, teamMembersFailed, queryClient, toast],
+    [id, teamMembers, teamRows, teamMembersFailed, queryClient, toast],
   );
 
   const handleAddNote = useCallback(
