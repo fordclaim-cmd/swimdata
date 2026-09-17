@@ -60,6 +60,28 @@ async function call(token: string, action: string, extra: Record<string, unknown
 /** What Stripe.js reported for a confirmed payment that moved money: settled, or a bank debit still clearing. */
 type PayOutcome = "succeeded" | "processing";
 
+/** How long to wait before asking a lost payment confirmation once more. */
+const CONFIRM_RETRY_DELAY_MS = 1000;
+
+/**
+ * Tell client-portal about a payment Stripe.js reports as moving money, asking
+ * once more if the answer is lost (IP-07 review). For an invoice this is also
+ * what cancels the invoice's other open payment forms, so a confirm lost to a
+ * throttle, a failed read or a dropped connection left a second tab able to pay
+ * again. Both confirm actions are idempotent, so a second ask cannot credit
+ * twice. A refusal the server means (a 4xx other than 429) is not asked again.
+ */
+async function confirmMovedPayment(token: string, action: string, intentId: string) {
+  try {
+    await call(token, action, { payment_intent_id: intentId });
+  } catch (e: unknown) {
+    const lost = !(e instanceof PortalCallError) || e.status === 429 || e.status >= 500;
+    if (!lost) throw e;
+    await new Promise((r) => setTimeout(r, CONFIRM_RETRY_DELAY_MS));
+    await call(token, action, { payment_intent_id: intentId });
+  }
+}
+
 const BANK_PAYMENT_PROCESSING =
   "Your bank payment is processing. Bank payments can take a few business days to clear, so there's nothing more to pay.";
 
@@ -787,7 +809,7 @@ function PayForm({ clientSecret, amountLabel, token, intentId, company, billingA
       if (paymentIntent?.status === "succeeded" || paymentIntent?.status === "processing") {
         const status = paymentIntent.status;
         try {
-          await call(token, action, { payment_intent_id: intentId });
+          await confirmMovedPayment(token, action, intentId);
         } catch {
           // The money has moved whatever this answers. Both confirm actions are
           // idempotent and the webhook writes the same payment down, so a failure

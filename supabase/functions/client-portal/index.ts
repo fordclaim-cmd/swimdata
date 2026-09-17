@@ -41,9 +41,9 @@ import {
 import {
   clientIp,
   enforceRateLimits,
-  type RateLimitRule,
   rateLimitedResponse,
 } from "../_shared/rate-limit.ts";
+import { portalRateLimitRules } from "../_shared/portal-rate-limits.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -634,89 +634,6 @@ async function resolveCustomer(
   return { customerId: data.customer_id as string, companyId };
 }
 
-/**
- * Actions that mint a Stripe object. Each one is a live API call against the
- * tenant's connected account and leaves a PaymentIntent, SetupIntent or
- * confirmation behind, so these get their own much tighter budget than a read.
- */
-const STRIPE_MINTING_ACTIONS = new Set([
-  "create_payment_intent",
-  "confirm_payment",
-  "create_deposit_payment_intent",
-  "confirm_deposit_payment",
-  "create_setup_intent",
-  // Retrieves the SetupIntent and its PaymentMethod from the connected account.
-  "record_saved_method",
-]);
-
-/**
- * Actions that write a new record into the tenant's CRM from an unauthenticated
- * request -- a work order, or a lead. Both land in front of office staff and
- * both can trip the automation engine into sending mail, so an abuser with one
- * valid token could otherwise fill a pool company's inbox from a browser.
- */
-const RECORD_CREATING_ACTIONS = new Set(["create_request", "refer_friend"]);
-
-/**
- * ── RATE LIMITS, AND WHERE THE NUMBERS COME FROM ──
- *
- * Opening the portal issues roughly six to ten POSTs in a couple of seconds
- * (bootstrap, list_invoices, list_quotes, list_appointments, list_requests,
- * wallet), and a homeowner clicking into two or three invoices adds a handful
- * more. Call a heavy legitimate minute 30 requests.
- *
- *   token, 60/min   -- twice that heaviest minute, so no real session can
- *                      reach it, while a script driving one valid token is
- *                      capped at a rate a human cannot produce.
- *   IP,    120/min  -- four heavy sessions at once, which covers a household,
- *                      an HOA office, or a carrier NAT. This is ALSO the only
- *                      rule that binds a token guesser: every guess is a new
- *                      token, so the token rule never fires against one. The
- *                      audit's 25-guesses-25-answers run now stops at 120.
- *
- * Stripe-minting actions, 10 per 10 min per token and 30 per 10 min per IP.
- * Paying an invoice mints one intent; a homeowner fixing a declined card might
- * genuinely make three or four attempts in a sitting. Ten leaves room for that
- * and for the idempotent replays this file already documents, and still stops
- * an unauthenticated caller from opening intents in a loop.
- *
- * Record-creating actions, 5/hour per token and 20/hour per IP. Submitting a
- * service request or referring a neighbour is a considered act; nobody does it
- * six times an hour, and the cost of being wrong is a delayed second referral,
- * not a lost payment.
- */
-function rateLimitRules(action: string | undefined, token: string, ip: string | null): RateLimitRule[] {
-  // Burst AND sustained. The two minute-windows below stop a flood; on their
-  // own they do not stop a patient caller, because 120/minute is 2/second and
-  // a scanner pacing itself under that never trips anything. The expensive
-  // actions already carry longer windows further down -- these give the BASE
-  // path, which every request pays including token validation, the same shape.
-  //
-  // 1,200/hour per IP is twenty portal requests a minute averaged over an hour:
-  // far above a homeowner reading an invoice and paying it, and above an office
-  // NAT with several customers doing so at once, while bounding what a single
-  // address can spend of a service-role function's time in a day.
-  const rules: RateLimitRule[] = [
-    { scope: "client-portal:ip", identity: ip, limit: 120, windowSeconds: 60 },
-    { scope: "client-portal:ip:hour", identity: ip, limit: 1200, windowSeconds: 3600 },
-    { scope: "client-portal:token", identity: token, limit: 60, windowSeconds: 60 },
-    { scope: "client-portal:token:hour", identity: token, limit: 400, windowSeconds: 3600 },
-  ];
-  if (action && STRIPE_MINTING_ACTIONS.has(action)) {
-    rules.push(
-      { scope: "client-portal:stripe:ip", identity: ip, limit: 30, windowSeconds: 600 },
-      { scope: "client-portal:stripe:token", identity: token, limit: 10, windowSeconds: 600 },
-    );
-  }
-  if (action && RECORD_CREATING_ACTIONS.has(action)) {
-    rules.push(
-      { scope: "client-portal:create:ip", identity: ip, limit: 20, windowSeconds: 3600 },
-      { scope: "client-portal:create:token", identity: token, limit: 5, windowSeconds: 3600 },
-    );
-  }
-  return rules;
-}
-
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
@@ -731,7 +648,7 @@ Deno.serve(async (req) => {
     // ahead of the lookup keeps the 429 from becoming the oracle the 401
     // refuses to be: a guessed token and a real one are throttled alike,
     // because at this point the function has not looked either of them up.
-    const limit = await enforceRateLimits(supabase, rateLimitRules(action, token, clientIp(req)));
+    const limit = await enforceRateLimits(supabase, portalRateLimitRules(action, token, clientIp(req)));
     if (!limit.allowed) {
       console.warn("[client-portal] rate limited", { action, rule: limit.rejectedBy });
       return rateLimitedResponse(limit, corsHeaders);

@@ -152,6 +152,12 @@ const MONEY_GUARDS = [
       "the homeowner never sees a draft quote, answers only a sent or viewed one, and cannot decline online while deposit money is paid or clearing on it (QT-08, QT-17); an unreadable deposit figure counts as money on file.",
   },
   {
+    test: "src/test/edge-security/portal-rate-limits.test.ts",
+    module: "supabase/functions/_shared/portal-rate-limits.ts",
+    covers:
+      "the portal's payment confirmations spend a budget of their own and none of the Stripe budget that asking for payment forms spends (IP-07 review), so a homeowner who churned forms still gets the confirm that cancels a second tab's form; client-portal limits every request by these rules before it looks the token up.",
+  },
+  {
     test: "src/test/edge-security/portal-quote-answer-wiring.test.ts",
     module: "supabase/functions/_shared/portal-quote-answer.ts",
     covers:
@@ -227,11 +233,13 @@ const LEDGER_WRITER_FILES = [
 /**
  * The files portal-saved-method-wiring.test.ts and portal-quote-answer-wiring.test.ts
  * read BY PATH to prove client-portal and the portal page still ask the shared
- * saved-method and quote-answer rules (IP-26, IP-37, QT-08, QT-17).
+ * saved-method and quote-answer rules (IP-26, IP-37, QT-08, QT-17), and that
+ * record_saved_method is still limited as a Stripe action.
  */
 const PORTAL_RULE_FILES = [
   "supabase/functions/client-portal/index.ts",
   "src/pages/portal/ClientPortal.tsx",
+  "supabase/functions/_shared/portal-rate-limits.ts",
 ];
 
 for (const g of MONEY_GUARDS) {
