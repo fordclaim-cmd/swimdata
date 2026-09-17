@@ -212,7 +212,9 @@ describe("manage-invoices enforces the delete rule", () => {
     const update = at(issue, ".update(", "issueDraftsForCharge");
     expect(ready, "drafts are issued before a tenant without Connect is refused").toBeLessThan(update);
     at(issue, '.eq("status", "draft")', "issueDraftsForCharge");
-    at(issue, '.select("id, updated_at")', "issueDraftsForCharge");
+    // The amounts ride along so a charge can tell an edit landed after it was
+    // priced (invoice-writes-wired.test.ts).
+    at(issue, '.select("id, updated_at', "issueDraftsForCharge");
 
     const release = slice(src, "const releaseIssuedDrafts = async", "const issueDraftsForCharge = async", MANAGE_INVOICES);
     at(release, '.eq("status", "sent")', "releaseIssuedDrafts");

@@ -98,6 +98,37 @@ describe("mergeStripeInvoiceSync: amounts", () => {
     const merge = mergeStripeInvoiceSync(local("partial", 10_000, 4_000), stripe("open", 10_000, 6_000));
     expect(merge.patch).toEqual({ amount_due: 10_000, amount_paid: 6_000, status: "partial" });
   });
+
+  it("both drafts: a Stripe draft of 50000 never replaces a local draft of 30000", () => {
+    const merge = mergeStripeInvoiceSync(local("draft", 30_000, 0), stripe("draft", 50_000, 0));
+    expect(merge.patch).toEqual({ amount_due: 30_000, amount_paid: 0, status: "draft" });
+  });
+});
+
+describe("mergeStripeInvoiceSync: what finalize marks a draft once Stripe has issued its twin", () => {
+  // finalize passes the draft here and the twin as Stripe returned it after
+  // finalizing, and writes the resulting status. It used to write paid
+  // whenever Stripe said paid.
+
+  it("a twin Stripe marked paid with nothing collected (credit balance) is sent, not paid", () => {
+    const merge = mergeStripeInvoiceSync(local("draft", 10_000, 0), stripe("paid", 10_000, 0, 1_790_000_000));
+    expect(merge.patch).toEqual({ amount_due: 10_000, amount_paid: 0, status: "sent" });
+    expect(merge.patch.paid_at).toBeUndefined();
+  });
+
+  it("a $0 draft whose twin auto-paid is paid", () => {
+    const merge = mergeStripeInvoiceSync(local("draft", 0, 0), stripe("paid", 0, 0, 1_790_000_000));
+    expect(merge.patch).toEqual({
+      amount_due: 0,
+      amount_paid: 0,
+      status: "paid",
+      paid_at: new Date(1_790_000_000 * 1000).toISOString(),
+    });
+  });
+
+  it("a freshly finalized twin that has collected nothing is sent", () => {
+    expect(mergeStripeInvoiceSync(local("draft", 10_000, 0), stripe("open", 10_000, 0)).patch.status).toBe("sent");
+  });
 });
 
 describe("mergeStripeInvoiceSync: status", () => {
