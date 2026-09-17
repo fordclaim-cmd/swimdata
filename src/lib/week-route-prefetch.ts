@@ -276,11 +276,13 @@ export async function prefetchCurrentWeekRoutes(techId: string | null | undefine
       cacheSet(`tech-route-${ROUTE_CACHE_VERSION}-${techId}-${date}`, { techName, stops }, techId);
     }
 
-    // MyRoutes "today" list reads its own key.
+    // MyRoutes "today" list reads its own key. Cancelled visits are left out,
+    // as MyRoutes' online read leaves them out, so going offline does not put
+    // a trashed job's or a moved route's stops back on the day.
     const today = iso(new Date());
     cacheSet(
       `my-routes-today-visits-${today}`,
-      visits.filter((v) => v.scheduled_date === today),
+      visits.filter((v) => v.scheduled_date === today && v.status !== "cancelled"),
       techId,
     );
 

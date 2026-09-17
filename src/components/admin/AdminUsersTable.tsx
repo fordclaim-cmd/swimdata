@@ -3,6 +3,7 @@ import PhoneInput from "@/components/PhoneInput";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/useAuth";
+import { extractEdgeFunctionError } from "@/lib/edge-errors";
 import { UserPlus, Pencil, Loader2, Trash2, ArrowLeft, Save, MoreHorizontal, MailCheck, KeyRound } from "lucide-react";
 import { PERMISSION_GROUPS, type PermissionKey } from "@/lib/permission-keys";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -53,9 +54,10 @@ interface UserRow {
  * rewrote `agent_type`, and offered an "HR" level that the database mapped
  * straight to technician.
  *
- * What a level actually grants lives in two places, both real:
- *   - role, enforced by RLS through auth_company_id()/has_permission()
- *   - the per-key grants in the App permissions card below
+ * What a level actually grants is the role, enforced by RLS through
+ * auth_company_id()/has_company_role() (role_fence). The create-button
+ * switches in the App permissions card below are app-side only and grant
+ * nothing in the database (XC-20).
  */
 const ACCESS_LEVELS = [
   { value: "admin", label: "Owner / Admin", desc: "Full access, including billing, team and settings." },
@@ -84,15 +86,23 @@ const JOB_TITLES = [
   { value: "manager", label: "Manager" },
 ] as const;
 
-/** Real, DB-backed permission editor. Loads/writes public.user_permissions. */
-function EnforcedPermissionsCard({ userId }: { userId: string }) {
+/**
+ * Per-person create-button switches, stored in user_grants. App-side only: no
+ * RLS policy reads them (XC-20). Owners and managers bypass every key.
+ */
+export function PermissionSwitchesCard({ userId, role }: { userId: string; role: string }) {
   const { toast } = useToast();
   const qc = useQueryClient();
   const { isAdmin } = useAuth();
+  // usePermissions lets owners and managers past every key, so their switches
+  // cannot change what they see; show them on and locked rather than a state
+  // the app ignores.
+  const level = (role || "").toLowerCase();
+  const bypass = level === "admin" || level === "manager";
 
   const { data: rows = [], isLoading } = useQuery({
     queryKey: ["user-permissions-admin", userId],
-    enabled: !!userId,
+    enabled: !!userId && !bypass,
     queryFn: async () => {
       const { data, error } = await supabase
         .from("user_permissions")
@@ -106,10 +116,11 @@ function EnforcedPermissionsCard({ userId }: { userId: string }) {
   const map = new Map<string, boolean>();
   rows.forEach((r: any) => map.set(r.permission_key, r.granted));
 
-  const isGranted = (key: PermissionKey): boolean =>
-    map.has(key) ? map.get(key)! : true; // PERMISSIVE default
+  // A missing row is off, exactly as usePermissions reads it.
+  const isGranted = (key: PermissionKey): boolean => map.get(key) === true;
 
   const toggle = async (key: PermissionKey, next: boolean) => {
+    if (bypass) return;
     if (!isAdmin) {
       toast({ title: "Not allowed", description: "Only admins can modify permissions.", variant: "destructive" });
       return;
@@ -147,14 +158,15 @@ function EnforcedPermissionsCard({ userId }: { userId: string }) {
       <CardHeader className="pb-3">
         <CardTitle className="text-base font-semibold">App permissions</CardTitle>
         <CardDescription className="text-xs">
-          Every toggle here is enforced in the database, not just hidden in the UI — turning one
-          off blocks the action even outside the app. Anything <strong>not</strong> listed is
-          governed by the user's role instead. Permissions are <strong>fail-closed</strong>: a
-          toggle that is off means denied. Admins &amp; managers always bypass these checks.
+          These switches only show or hide two buttons in the desktop layout: New Client on the
+          Clients page and New Reimbursement on the Expenses page. They are{" "}
+          <strong>not enforced in the database</strong>, so turning one off does not stop that
+          person creating the record. What each person can change is set by their access level.
+          Owners and managers always see every create button, so their switches stay on.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-6">
-        {isLoading ? (
+        {!bypass && isLoading ? (
           <div className="flex items-center justify-center py-8">
             <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
           </div>
@@ -164,15 +176,18 @@ function EnforcedPermissionsCard({ userId }: { userId: string }) {
               <p className="text-sm font-semibold text-foreground">{group.label}</p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pl-2">
                 {group.keys.map((p) => {
-                  const granted = isGranted(p.key);
+                  const granted = bypass || isGranted(p.key);
                   return (
                     <label key={p.key} className="flex items-center justify-between gap-3 rounded-md border border-border/60 px-3 py-2 text-sm">
                       <span className="text-foreground">{p.label}</span>
-                      <Switch checked={granted} disabled={!isAdmin} onCheckedChange={(v) => toggle(p.key, v)} />
+                      <Switch checked={granted} disabled={bypass || !isAdmin} onCheckedChange={(v) => toggle(p.key, v)} />
                     </label>
                   );
                 })}
               </div>
+              {bypass && (
+                <p className="text-xs text-muted-foreground pl-2">Owners and managers always see every create button.</p>
+              )}
             </div>
           ))
         )}
@@ -416,8 +431,10 @@ function UserDetailView({
         </CardContent>
       </Card>
 
-      {/* Enforced permissions (DB-backed) — only shows for existing users */}
-      {!isNew && editUser && <EnforcedPermissionsCard userId={editUser.user_id} />}
+      {/* Create-button switches (app-side only) — only shows for existing users.
+          The saved role, not the unsaved radio: the switches describe what the
+          app does for this person now, and Save returns to the list. */}
+      {!isNew && editUser && <PermissionSwitchesCard userId={editUser.user_id} role={editUser.role} />}
 
       {/* Save */}
       <div className="flex justify-end gap-3 pb-8">
@@ -495,7 +512,15 @@ export default function AdminUsersTable() {
     setDeleting(true);
     try {
       const { data, error } = await supabase.functions.invoke("delete-users", { body: { user_ids: Array.from(selectedIds) } });
-      if (error || data?.error) throw new Error(data?.error || error?.message);
+      // A refusal (someone has clocked hours) comes back as a non-2xx, where
+      // supabase-js hands over data = null and a generic message; the reason
+      // is in the response body.
+      if (error || data?.error) {
+        const message = await extractEdgeFunctionError(error, data);
+        // A run that failed part way may still have removed some people.
+        loadUsers();
+        throw new Error(message);
+      }
       toast({ title: "Users deleted", description: `${selectedIds.size} user(s) deleted.` });
       setSelectedIds(new Set());
       setDeleteConfirmOpen(false);
@@ -509,7 +534,7 @@ export default function AdminUsersTable() {
       const { data, error } = await supabase.functions.invoke("invite-user", {
         body: { email: u.email, full_name: u.full_name, agent_type: u.agent_type, role: u.role || "agent" },
       });
-      if (error || data?.error) throw new Error(data?.error || error?.message);
+      if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
       toast({ title: "Verification resent", description: `Invite re-sent to ${u.email}` });
     } catch (err: any) {
       toast({ title: "Failed to resend", description: err.message, variant: "destructive" });

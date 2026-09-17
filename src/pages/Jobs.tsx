@@ -439,7 +439,22 @@ export default function Jobs() {
         .in("id", ids)
         .select("id");
       setBulkDeleting(false);
-      if (error) { toast({ title: "Error", description: error.message, variant: "destructive" }); return; }
+      if (error) {
+        // Deleting a job unlinks its visits (visits_job_same_tenant, ON DELETE
+        // SET NULL). A finished visit that becomes unlinked counts as that
+        // pool's visit for the day, so when the pool also has a route visit
+        // that day the one-visit-per-pool-per-day index refuses the delete.
+        // Nothing is removed; say so in words rather than the index name.
+        const oneVisitPerDay = error.code === "23505" && (error.message ?? "").includes("visits_one_live_per_property_date");
+        toast({
+          title: oneVisitPerDay ? "Couldn't delete forever" : "Error",
+          description: oneVisitPerDay
+            ? "One of these jobs has a finished visit on the same day as that pool's route visit, so it can't be deleted forever. It's still in the trash."
+            : error.message,
+          variant: "destructive",
+        });
+        return;
+      }
       const deletedIds = new Set((deletedRows ?? []).map((r) => r.id));
       affected = deletedIds.size;
       // Sweep storage only for jobs that are genuinely gone. Sweeping the whole
