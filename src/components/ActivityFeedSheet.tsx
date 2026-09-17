@@ -7,6 +7,7 @@ import { format, formatDistanceToNow } from "date-fns";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import QueryErrorState from "@/components/patterns/QueryErrorState";
+import { activityAmountSuffix } from "@/lib/activity-amount";
 import {
   X,
   ChevronLeft,
@@ -162,12 +163,9 @@ function actionPhrase(a: any): string {
   return `${action} a ${t}`;
 }
 
+// Cents under amount_cents first, then a dollar amount; activity-amount.ts says why.
 function amountSuffix(a: any): string | null {
-  const amt = a.metadata?.amount ?? a.metadata?.total;
-  if (typeof amt === "number") {
-    return ` — $${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-  }
-  return null;
+  return activityAmountSuffix(a.metadata);
 }
 
 interface Props {

@@ -234,7 +234,8 @@ export default function QuoteDetail() {
       const { error } = await supabase.from("quotes").update({ status: newStatus, ...extraFields }).eq("id", id!);
       if (error) throw error;
       toast({ title: `Quote ${newStatus}` });
-      logActivity({ action: newStatus === "sent" ? "created" : "updated", entityType: "quote", entityId: id!, entityLabel: quote?.subject || "Quote", metadata: { status: newStatus } });
+      // "sent", not "created": the quote was created, and logged, by the form.
+      logActivity({ action: newStatus === "sent" ? "sent" : "updated", entityType: "quote", entityId: id!, entityLabel: quote?.subject || "Quote", metadata: { status: newStatus } });
       invalidate();
     } catch (err: any) {
       toast({ title: "Error", description: err.message, variant: "destructive" });
