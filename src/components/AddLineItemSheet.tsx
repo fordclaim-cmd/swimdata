@@ -24,6 +24,8 @@ interface AddLineItemSheetProps {
     unit_price: number;
     quantity: number;
     service_date?: string;
+    /** The catalog row saved from this sheet, or null when none was saved. */
+    product_id: string | null;
   }) => void;
 }
 
@@ -68,17 +70,21 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLine
     const parsedPrice = parseFloat(unitPrice) || 0;
     const parsedQty = parseInt(quantity) || 1;
 
+    // The catalog row this line becomes, so the form can link the line to it
+    // (QT-13). Null when the switch is off or the catalog refused the row.
+    let productId: string | null = null;
+
     // Optionally save to products_services catalog
     if (saveToCatalog) {
       // The price only. This sheet collects no cost, and it used to write the
       // sale price into unit_cost as well, so every later pick of the item
       // recorded its price as its cost (JB-10). An unknown cost stays unknown.
-      const { error: catalogError } = await supabase.from("products_services").insert({
+      const { data: created, error: catalogError } = await supabase.from("products_services").insert({
         name: name.trim(),
         description: description.trim() || null,
         type,
         unit_price_cents: Math.round(parsedPrice * 100),
-      });
+      }).select("id").single();
       if (catalogError) {
         // The line still reaches the form below; only the catalog copy failed,
         // and a technician's insert is refused by design. Say so rather than
@@ -91,6 +97,7 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLine
       } else {
         queryClient.invalidateQueries({ queryKey: ["products-services-picker"] });
         queryClient.invalidateQueries({ queryKey: ["products-services"] });
+        productId = created.id;
       }
     }
 
@@ -101,6 +108,7 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLine
       unit_price: parsedPrice,
       quantity: parsedQty,
       service_date: serviceDate ? format(serviceDate, "yyyy-MM-dd") : undefined,
+      product_id: productId,
     });
 
     setSaving(false);

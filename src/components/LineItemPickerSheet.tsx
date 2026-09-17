@@ -84,7 +84,7 @@ export default function LineItemPickerSheet({ open, onOpenChange, onItemsSelecte
     onOpenChange(false);
   };
 
-  const handleCreateSave = (item: { name: string; description: string; type: string; unit_price: number; quantity: number; service_date?: string }) => {
+  const handleCreateSave = (item: { name: string; description: string; type: string; unit_price: number; quantity: number; service_date?: string; product_id?: string | null }) => {
     onItemsSelected([{
       description: item.name,
       detailDescription: item.description,
@@ -92,11 +92,9 @@ export default function LineItemPickerSheet({ open, onOpenChange, onItemsSelecte
       unit_amount: item.unit_price,
       // The create sheet collects no cost, so it is unknown.
       unit_cost: 0,
-      // Genuinely null: AddLineItemSheet's onSave hands back the typed values
-      // only. Even when it ticks "save to catalog" it does not return the id of
-      // the row it inserted, so there is nothing truthful to put here. Matching
-      // the new catalogue row back by name would be a guess.
-      product_id: null,
+      // The catalog row the create sheet just saved this line as, or null when
+      // it saved none (the switch was off, or the catalog refused the row).
+      product_id: item.product_id ?? null,
     }]);
     handleClose();
   };

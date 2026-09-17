@@ -264,16 +264,27 @@ export default function QuoteCreate() {
 
   const removeLineItem = (idx: number) => setLineItems(prev => prev.filter((_, i) => i !== idx));
 
-  const saveNewProduct = async (name: string, description: string, unitCost: number) => {
+  // The line's price is the item's price. It used to be written into unit_cost
+  // as well, so the catalog showed the item costing what it sells for, and the
+  // line never learned which row it had made, so the job page could find no
+  // cost for it (QT-13). The cost stays unknown until someone enters one, and
+  // the new row's id goes back on the line the item was created from.
+  const saveNewProduct = async (lineId: string, name: string, description: string, unitPrice: number) => {
     try {
-      const { error } = await supabase.from("products_services").insert({
-        name,
-        description: description || null,
-        unit_cost: unitCost,
-        unit_price_cents: Math.round(unitCost * 100),
-        type: "service",
-      });
+      const { data: created, error } = await supabase
+        .from("products_services")
+        .insert({
+          name,
+          description: description || null,
+          unit_price_cents: toCents(unitPrice),
+          type: "service",
+        })
+        .select("id")
+        .single();
       if (error) throw error;
+      // By line id, so a drag while the insert runs can't link another line, and
+      // only while the name is unchanged: retyping it already cleared the link.
+      setLineItems(prev => prev.map(li => li.id === lineId && li.name.trim() === name ? { ...li, product_id: created.id } : li));
       invalidateProducts();
       toast({ title: "Saved to catalog", description: `"${name}" added to your products & services.` });
     } catch (err: any) {
@@ -1147,7 +1158,7 @@ function LineItemRow({
   onImageSelect: (file: File) => void;
   onImageRemove: () => void;
   products: { id: string; name: string; description: string | null; type: string; unit_cost: number | null; unit_price?: number | null }[];
-  onSaveNewProduct: (name: string, description: string, unitCost: number) => void;
+  onSaveNewProduct: (lineId: string, name: string, description: string, unitPrice: number) => void;
 }) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [nameOpen, setNameOpen] = useState(false);
@@ -1231,7 +1242,7 @@ function LineItemRow({
                   className="w-full text-left px-3 py-2.5 hover:bg-muted/50 transition-colors flex items-center gap-2 border-t border-border text-primary font-medium text-sm"
                   onMouseDown={(e) => {
                     e.preventDefault();
-                    onSaveNewProduct(item.name.trim(), item.description, item.unit_amount);
+                    onSaveNewProduct(item.id, item.name.trim(), item.description, item.unit_amount);
                     setNameOpen(false);
                   }}
                 >
