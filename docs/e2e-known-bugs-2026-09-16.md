@@ -97,7 +97,9 @@ The work order page still looks for an old 'location_id' field that no longer ex
 - **Claims:** `T-work-orders-6`, `S-wo-create`
 - **Tests:** e2e/work-orders.spec.ts:1759 [chromium] new work order form > Save refuses a work order with no client and no address
 
-### WO-03 · medium · On a phone, the app-wide + button covers the + on a client's or lead's page, so new records start without the client
+### ~~WO-03 · medium · On a phone, the app-wide + button covers the + on a client's or lead's page, so new records start without the client~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** The global + is no longer drawn on /customer/, /lead/, /location/ or /route/ pages, which put their own + (or, on a route, Optimize) in that corner. On a lead's page, Work Order now opens `/requests/new?lead=<id>` like Schedule Work Order, and Expense on the client and lead menus opens the new-expense form (`/expenses?new=1`). An owner on those pages uses the page's own + or the tab bar; the pool page's + still has no Work Order, Quote or Job entry. Marker removed; a mobile test for the lead's + was added.
 
 For owners and managers on a phone, the page's own + button, which fills in the client, sits exactly underneath the app-wide + button. Tapping + opens the general menu instead, so a new work order, quote, job or invoice starts with no client and the user has to find the client again. The client's own create menu can't be reached.
 
@@ -1101,7 +1103,9 @@ On a phone, 'New Recurring' lives only in the desktop header, and the 'Create Re
 - **Claims:** `T-invoices-office-14`, `S-rp-invoices-recurring-phone`, `S-phone-invoices-list`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: phone › recurring tab: with a setup on file there is still a way to add one, and its actions stay on screen
 
-### IP-30 · medium · On a phone, the floating + button covers the Charge / Save Payment button
+### ~~IP-30 · medium · On a phone, the floating + button covers the Charge / Save Payment button~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** The + is hidden on /invoices/:id/collect-payment and /quotes/:id/collect-deposit, as it already was on the create screens. Collect Payment's action bar wraps below sm, and its Save & Email Receipt button shows only its icon there (its accessible name is unchanged), so Save Payment no longer runs off the screen. The spec's precondition changed from one + to none; the covered-point checks remain the assertion. Marker removed.
 
 The floating create (+) button isn't hidden on the Collect Payment screen and sits on top of the right end of its bottom action bar, where the Charge or Save Payment button is. Taps there open the create menu instead, and with a record method chosen, Save Payment is partly cut off at the screen edge.
 
@@ -1413,7 +1417,9 @@ Convert to Quote and Convert to Job stay in the work order's menus (desktop and 
 - **Claims:** `T-chain-conversions-money-15`, `S-chain-wo-to-quote`, `S-chain-wo-to-job`
 - **Tests:** e2e/chain-conversions-money.spec.ts > work order -> quote (desktop) > Convert to Quote carries the link and the property, should not leak the lead's contact lines, and should refuse a second conversion (chromium)
 
-### XC-12 · medium · Bulk-archiving a pool erases the service address from its finished, billed and trashed jobs, and Unarchive doesn't restore it
+### ~~XC-12 · medium · Bulk-archiving a pool erases the service address from its finished, billed and trashed jobs, and Unarchive doesn't restore it~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** Product decision (owner may override): bulk Archive now unassigns the pool only from live open jobs (unscheduled, scheduled, in_progress, not trashed); complete, invoiced, cancelled and trashed jobs keep their service address. The dialogs and toast say so, including that Unarchive does not reassign the open jobs it unassigned. Alternatives: drop the unlink entirely (relax chain-conversions-money.spec.ts's PATCH check) or cancel open jobs as client archive does. Production had nothing to restore (0 closed or trashed jobs with no pool). Marker removed.
 
 Archiving pools from the Pools list clears the pool from every job at that pool, including completed, invoiced and trashed ones, so past and billed work loses its service address for good. Unarchiving brings the pool back but not the job links. Archiving a single pool leaves jobs linked, so the two paths disagree.
 
@@ -1423,7 +1429,9 @@ Archiving pools from the Pools list clears the pool from every job at that pool,
 - **Claims:** `T-chain-conversions-money-23`
 - **Tests:** e2e/chain-conversions-money.spec.ts > archive cascades (desktop) > archiving pools should only unlink open work, and archiving the client should close its open quotes (chromium)
 
-### XC-13 · medium · Global Search finds almost nothing for office and read-only staff, and technicians can't find work orders assigned to them that have no pool
+### ~~XC-13 · medium · Global Search finds almost nothing for office and read-only staff, and technicians can't find work orders assigned to them that have no pool~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** Only technicians are fenced. A technician's Search reads work orders assigned to them as well as those at their pools, and scopes pools by any active route assignment (`route_assignments!inner`) instead of the view's oldest-assignment agent. Every Search cache key now carries the signed-in user, so one person's results are never served to the next sign-in on the device. Visibility note (owner may override): office and read-only seats now get company-wide Clients, Pools and Search results, as RLS and their role description allow; Quotes, Jobs and Invoices stay owner and dispatcher lists. The Customers.tsx and Pools.tsx hunks are separable if only the Search change is wanted. Marker removed; a desktop test for an office seat was added.
 
 Search treats everyone who isn't an owner or manager as a technician and limits them to their assigned pools. Office and read-only staff normally have no assigned pools, so their Clients and Work Orders results come back empty. Technicians only see work orders at their assigned pools, so one assigned to them at a customer's address with no pool can never be found.
 
@@ -1443,7 +1451,9 @@ The Read-only role is described as "Can view and run reports. Cannot change anyt
 - **Claims:** `T-roles-shell-dashboards-search-26`, `T-roles-shell-dashboards-search-27`, `S-rp-desktop-create-menu`, `S-rp-reporter-role-write-controls`, `S-roles-office-reporter-permission`
 - **Tests:** e2e/roles-shell-dashboards-search.spec.ts > role resolution in the browser > a read-only seat is not offered creates the database refuses (chromium); e2e/roles-shell-dashboards-search.spec.ts > read-only seat > is not offered writes the database refuses, and a refused status change is not reported as saved (chromium)
 
-### XC-15 · medium · Report CSV exports let text starting with = run as a spreadsheet formula
+### ~~XC-15 · medium · Report CSV exports let text starting with = run as a spreadsheet formula~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** New shared helper src/lib/csv.ts (`csvCell`, `csvLine`, `stripCsvFormulaGuard`) puts a ' before a cell starting with = + - @, tab or carriage return, leaving plain numbers alone. Reports, the report tabs, Clients, Invoices, the job-costs CSV, the product catalog and both admin import/export screens use it; the importers strip the guard so their own files read back exactly. WO-06 (Requests.tsx, work-orders lane) should import `csvLine` from src/lib/csv.ts rather than add its own helper. Marker removed.
 
 Export Report puts each cell in quotes but doesn't neutralise a leading = + - or @. A work order title, job title or quote subject that starts with "=" runs as a live formula when the file is opened in Excel or Google Sheets. Homeowners can create work orders with any title from the client portal, so text from outside the company reaches the owner's spreadsheet.
 
@@ -1462,7 +1472,9 @@ Saving a job whose total price (or cost) is $0 sends an empty amount. The databa
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-chain-jobs-money-trigger`
 
-### XC-17 · medium · Technicians, office and read-only staff see the company's revenue, net profit and who owes money on Home
+### ~~XC-17 · medium · Technicians, office and read-only staff see the company's revenue, net profit and who owes money on Home~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** Product decision (owner may override): Home draws the line Quotes, Invoices and Payments already draw. Owners and dispatchers keep everything. Office, technician and read-only seats get no Revenue section, no list_payouts call, and a Workflow pipeline with its counts and links but no dollars. HomeDashboard passes the role into fetchHomeDashboard and its query key, so those seats no longer read invoices, expenses, quotes, jobs or work orders for Home at all, and owners no longer read the three visit counts only the technician card shows. This is presentation, not a fence: workflow_pipeline_summary and RLS still let every staff role read the cents and rows, on purpose (20260827120000_role_fence_in_the_database.sql). Left for the owner: managers still see Net Profit and Expenses on Home although Reports is admin-only, and the pipeline's Quotes and Invoices links still send the other roles to pages that bounce them back to Home. Marker removed.
 
 Home never checks the user's role before showing money. A technician sees company revenue, net profit, a receivables table naming the clients who owe the most, and pipeline dollar figures such as "Approved: 59 Quotes, $244k", even though the Quotes, Invoices, Payments and Reports pages all turn them away. Every Home load for those roles also calls the payouts function, which refuses them (403).
 
@@ -1530,7 +1542,9 @@ For a work order without a client, such as a walk-in lead, Convert to Job and Co
 - **Claims:** `T-chain-conversions-money-12`, `T-chain-conversions-money-13`, `S-wo-convert-to-quote`, `S-wo-convert-to-job`
 - **Tests:** e2e/chain-conversions-money.spec.ts > work order -> job (desktop and phone) > Convert to Job links and closes the work order, and should carry the problem, the booking and the assignee (chromium, mobile)
 
-### XC-24 · low · Home's Open items list doesn't mark partly paid invoices Past due
+### ~~XC-24 · low · Home's Open items list doesn't mark partly paid invoices Past due~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** OUTSTANDING (sent or partial) is now module-scope, and the Open items invoice row marks Past due with `OUTSTANDING.includes(inv.status)`. The same sent-only test in the uninvoiced-monthly exclusion (a customer with a partly paid invoice this month counted as unbilled) is fixed too; that panel is still switched off. src/pages/Index.tsx has the same logic but is not routed anywhere and was left alone. Covered by src/pages/__tests__/HomeDashboard.roles.test.tsx.
 
 The recent-invoices list in Open items includes partly paid invoices, but the red Past due marker only appears on invoices with status Sent. A late, partly paid invoice shows no marker, although the "N past due" count right below includes it.
 
@@ -1539,7 +1553,15 @@ The recent-invoices list in Open items includes partly paid invoices, but the re
 - **Confidence:** reviewers split, tiebreak confirmed. Found by code reading.
 - **Claims:** `S-chain-home-open-items`
 
-### XC-25 · low · Home's Open items section is turned on for two hardcoded people only, but its data loads for everyone
+### ~~XC-25 · low · Home's Open items section is turned on for two hardcoded people only, but its data loads for everyone~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).**
+- Product decision (owner may override): Open items is back on 9b5722e's role gate, so every tenant's owners and dispatchers see it. The two user ids, which matched 0 of 26 production accounts, are gone from src and e2e, and nobody else runs its reads.
+- Its figures are now database counts in workflow_pipeline_summary's buckets, not the lengths of capped or date-windowed lists: draft + sent + viewed quotes and their total (a narrow paged read), scheduled + in_progress and complete jobs not in the trash (head counts), and sent + partial invoices excluding voided and written-off. In My Pool Company the old rules would have printed 20 quotes / $61.1k, 64 active and 41 to invoice beside a pipeline showing 111 / $353.7k, 99 and 75. The five-row lists are for display only.
+- Overdue work orders keep Home's and the Work Orders page's rule, status new past scheduled_date. The held migration 20260917090000 (XC-19, fix/roles-db) moves the pipeline's Overdue to that same rule; until it is applied the pipeline still counts by due_date (141 against 1 in the demo tenant). This departs from the reviewed plan, which would have switched Home to due_date and put it against the XC-19 decision.
+- The Revenue > Upcoming drill footer reads the same active and completed figures and is corrected with it.
+- Alternative: delete the section and its reads, since it overlaps the pipeline. The spec's soft assertion would then have to accept a hidden section.
+- Marker removed.
 
 Open items (new and overdue work orders, pending quotes) appears only for two specific user ids, so no other company's owner ever sees it. Yet every Home load for every user still runs the database reads that only that section uses.
 
@@ -1579,7 +1601,9 @@ On a quote, Print or Save PDF asks for a new window, which the iOS app refuses, 
 - **Claims:** `T-roles-shell-dashboards-search-36`, `T-roles-shell-dashboards-search-38`, `S-rp-print-pdf-native`
 - **Tests:** e2e/roles-shell-dashboards-search.spec.ts > iOS shell print and download > Print or Save PDF on a quote tells the person something when no print window opens (mobile); e2e/roles-shell-dashboards-search.spec.ts > iOS shell print and download > the phone work order, job and invoice print entries exist and avoid window.print (mobile)
 
-### XC-29 · low · The Reports figure 'Avg days in stage' for Work Order to Quote grows whenever a converted work order is edited later
+### ~~XC-29 · low · The Reports figure 'Avg days in stage' for Work Order to Quote grows whenever a converted work order is edited later~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** Reports reads each work order with `quotes(created_at), jobs(created_at)` and times a conversion to the first quote or job made from it (new src/lib/work-order-conversion.ts). QuoteCreate and JobCreate record that link before they flip the order to converted, and nothing else converts one, so no column or migration was needed. Converted orders with nothing linked (46 of 57 in production, all seed data) are left out of the average rather than timed by their last edit; a job older than its order counts as 0 days. The Insights 'Lead conversion time' card shows this same work-order figure under a lead label; the label was not changed. New e2e: report exports > Work Order → Quote times a conversion to the quote it became, which runs the real embed through PostgREST before substituting the body.
 
 Time to conversion is measured as last-updated minus created. Any later change to a converted work order, such as a route-order write or an edit, moves its last-updated time, so the average overstates how long conversion took.
 

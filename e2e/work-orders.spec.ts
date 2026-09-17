@@ -1788,10 +1788,6 @@ test.describe("creating from a lead or a client on a phone", () => {
   });
 
   test("on a client's page the + opens that client's menu, and Work Order carries the client", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-work-orders-23: on a phone the global + covers the client page's own +, so Work Order opens an empty form instead of one for that client",
-    );
     test.skip(!phoneProject(ti), PHONE_ONLY);
     const { sh } = await leadBlock.get(browser, ti);
     const page = sh.owner.page;
@@ -1811,6 +1807,28 @@ test.describe("creating from a lead or a client on a phone", () => {
       page.url(),
       "Work Order from the + on a client's page must start with that client (?customer=), not an empty form",
     ).toContain(`customer=${sh.client.id}`);
+  });
+
+  test("on a lead's page the + opens the lead's menu, and Work Order starts the lead's inspection", async ({ browser }, ti) => {
+    test.skip(!phoneProject(ti), PHONE_ONLY);
+    const { sh, seeds } = await leadBlock.get(browser, ti);
+    const page = sh.owner.page;
+    const lead = seeds.lead;
+
+    await page.goto(`/lead/${lead.id}`);
+    await expect(vis(page.getByRole("button", { name: /Schedule Work Order/ })).first()).toBeVisible({ timeout: 30_000 });
+    const point = await fabPoint(page);
+    expect(
+      await buttonAt(page, point),
+      "the global MobileCreateFab paints over LeadDetail's own +, so the lead's scoped menu cannot be tapped",
+    ).not.toBe("Create new");
+
+    await page.mouse.click(point.x, point.y);
+    await vis(page.getByRole("button", { name: "Work Order", exact: true })).first().click();
+    // ?lead= is what the page's Schedule Work Order button sends: it prefills
+    // the inspection and moves the pipeline; ?customer= does neither.
+    await page.waitForURL(new RegExp(`/requests/new\\?lead=${lead.id}`));
+    await expect(createTypeTrigger(page)).toHaveText("New Client Pool Inspection", { timeout: 30_000 });
   });
 
   test("a work order started from an active client names the client, not a lead, and saves against it", async ({ browser }, ti) => {

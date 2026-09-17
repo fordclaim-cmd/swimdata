@@ -11,6 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Loader2, AlertTriangle, CopyPlus, Download, MapPin } from "lucide-react";
 import { format } from "date-fns";
 import { cn } from "@/lib/utils";
+import { csvLine } from "@/lib/csv";
 import RouteDropAlertsPanel from "./RouteDropAlertsPanel";
 import RouteChangeLogPanel from "./RouteChangeLogPanel";
 import TriggerRegressionPanel from "./TriggerRegressionPanel";
@@ -122,7 +123,7 @@ export default function RouteHealthTab() {
   const exportCsv = () => {
     const lines = [["Issue", "Customer", "Pool", "Address", "Visit Frequency", "Stops", "Days", "Techs", "Reason"].join(",")];
     const row = (issue: string, l: LocRow) =>
-      [
+      csvLine([
         issue,
         l.customer,
         l.name,
@@ -136,9 +137,7 @@ export default function RouteHealthTab() {
           : l.lastEnded
             ? `Route ended ${l.lastEnded.end_date} (${DAY_NAMES[l.lastEnded.day_of_week]} — ${l.lastEnded.agent_id ? techNames[l.lastEnded.agent_id] || "Unknown" : "Unassigned"})`
             : "Never assigned to a route",
-      ]
-        .map((v) => `"${String(v).replace(/"/g, '""')}"`)
-        .join(",");
+      ]);
     noStops.forEach((l) => lines.push(row("No route stop", l)));
     multiStops.forEach((l) => lines.push(row("Multiple route stops", l)));
     const blob = new Blob([lines.join("\n")], { type: "text/csv" });

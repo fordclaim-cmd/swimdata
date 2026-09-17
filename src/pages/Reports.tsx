@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import MobileHeader from "@/components/MobileHeader";
 import { cn } from "@/lib/utils";
+import { csvLine } from "@/lib/csv";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,6 +39,7 @@ import RouteHealthTab from "@/components/reports/RouteHealthTab";
 import GrowthChurnTab from "@/components/reports/GrowthChurnTab";
 import MonthlyForecastTab from "@/components/reports/MonthlyForecastTab";
 import { parseDateOnly } from "@/lib/date-only";
+import { averageDaysToConversion } from "@/lib/work-order-conversion";
 
 type DateRangePreset = "7d" | "30d" | "90d" | "this_month" | "this_quarter" | "this_year" | "all" | "custom";
 
@@ -299,10 +301,13 @@ export default function Reports() {
           supabase.from("location_photos").select("created_at, uploaded_by").is("deleted_at", null).order("id"),
           "created_at"
         ), "Photos"),
+        // The quote and job embeds time each conversion: the first record made
+        // from an order is when it was converted. updated_at is not, because
+        // every later write moves it.
         fetchAllRows(() => applyDate(
           supabase
             .from("work_orders")
-            .select("id, title, status, customer_id, requested_date, scheduled_date, created_at, updated_at")
+            .select("id, title, status, customer_id, requested_date, scheduled_date, created_at, quotes(created_at), jobs(created_at)")
             .order("id"),
           "created_at"
         ), "Work orders"),
@@ -465,12 +470,8 @@ export default function Reports() {
     const invoiceCollection = invoiceCount > 0 ? Math.round((invoicesPaid / invoiceCount) * 100) : 0;
 
     // Avg time in stage
-    const avgRequestTime = (() => {
-      const converted = requests.filter(r => r.status === "converted" && r.created_at);
-      if (converted.length === 0) return 0;
-      const total = converted.reduce((s, r) => s + differenceInDays(new Date(r.updated_at), new Date(r.created_at)), 0);
-      return Math.round(total / converted.length);
-    })();
+    // Orders with no quote or job linked are left out, not timed by their last edit.
+    const avgRequestTime = averageDaysToConversion(requests);
     const avgQuoteTime = (() => {
       const converted = quotes.filter(q => q.converted_at && q.created_at);
       if (converted.length === 0) return 0;
@@ -779,9 +780,10 @@ export default function Reports() {
     })).filter(c => c.pools > 0).sort((a, b) => b.pools - a.pools).slice(0, 15);
   }, [customers, locations]);
 
-  // Export CSV
+  // Export CSV. csvLine also stops a title or name typed as =... from running
+  // as a formula when the file is opened in a spreadsheet.
   const exportCSV = (filename: string, headers: string[], rows: string[][]) => {
-    const csv = [headers.join(","), ...rows.map(r => r.map(c => `"${(c || "").replace(/"/g, '""')}"`).join(","))].join("\n");
+    const csv = [headers.join(","), ...rows.map((r) => csvLine(r))].join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");

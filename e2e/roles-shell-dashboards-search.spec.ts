@@ -102,12 +102,6 @@ const MANAGE_INVOICES = /\/functions\/v1\/manage-invoices(\?|$)/;
 const CHECKOUT_FN = /\/functions\/v1\/create-subscription-checkout(\?|$)/;
 const STUB_CHECKOUT_URL = "https://checkout.stripe.com/c/pay/cs_test_e2e_rs_stub";
 
-/** The two user ids HomeDashboard hardcodes as the only people who see Open items. */
-const OPEN_ITEMS_USER_IDS = [
-  "9c0eac75-93a5-4ead-926b-9ad3930e8ca4",
-  "3e5d3d8b-f5c4-4e2c-b186-1a3e716d2214",
-];
-
 /** Radix toasts and sonner toasts, whichever the screen uses. */
 const toasts = (page: Page): Locator => page.locator("li[data-sonner-toast], li[role='status']");
 
@@ -176,8 +170,11 @@ function disposeAfter(page: Page, path: string): void {
   cleanupPaths.push(path);
 }
 
-/** Children before the customer: every inbound FK to customers is RESTRICT. */
-const CUSTOMER_CHILDREN = ["work_orders", "quotes", "jobs", "invoices"] as const;
+/**
+ * Children before the customer: every inbound FK to customers is RESTRICT.
+ * Deleted in reverse, so properties go after the records that point at them.
+ */
+const CUSTOMER_CHILDREN = ["properties", "work_orders", "quotes", "jobs", "invoices"] as const;
 
 async function deleteAll(page: Page, paths: string[]): Promise<string[]> {
   const stuck: string[] = [];
@@ -1241,10 +1238,6 @@ test.describe("Home by role", () => {
   test("a technician is shown no tenant money, and Home makes no payouts call it is refused", async ({
     signedInAsTech: tech,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-roles-shell-dashboards-search-32: Home shows a technician the tenant's quote and invoice dollars, revenue, net profit and receivables by client, and calls list_payouts, which refuses them",
-    );
     const payoutStatuses: number[] = [];
     tech.on("response", (res) => {
       if (!MANAGE_INVOICES.test(res.url()) || res.request().method() !== "POST") return;
@@ -1289,13 +1282,6 @@ test.describe("Home by role", () => {
   });
 
   test("the tenant owner gets Open items, or Home stops paying for reads nobody sees", async ({ signedIn: owner }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-roles-shell-dashboards-search-33: Open items is shown only to two hardcoded user ids, yet Home runs its reads for everyone",
-    );
-    const uid = await sessionUserId(owner);
-    test.skip(OPEN_ITEMS_USER_IDS.includes(uid), "This owner is one of the two hardcoded ids, so the gate cannot be observed");
-
     const openItemReads: string[] = [];
     owner.on("request", (req) => {
       const url = decodeURIComponent(req.url());
@@ -1436,10 +1422,6 @@ test.describe("global search", () => {
     signedIn: owner,
     signedInAsTech: tech,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-roles-shell-dashboards-search-34: a technician's Search looks for work orders only at their assigned pools, so one assigned to them with no property is never found",
-    );
     test.setTimeout(240_000);
     const tag = newTag();
     const customer = await seedCustomer(owner, tag);
@@ -1544,6 +1526,64 @@ test.describe("global search", () => {
 
     expect([...ownerOutbound, ...techOutbound], "searching and opening records called an outbound function").toEqual([]);
   });
+
+  test("an office seat's Clients list, Pools list and Search show the company's records", async ({
+    signedIn: owner,
+    signedInAsTech: tech,
+  }) => {
+    test.setTimeout(240_000);
+    const tag = newTag();
+    const customer = await seedCustomer(owner, tag);
+    // No route assignment: nobody holds this pool, so only a company-wide read
+    // finds it. An office seat holds no route of its own.
+    const line1 = `9 ${tag} Office Way`;
+    await seedRow<{ id: string }>(owner, "properties", "id", {
+      customer_id: customer.id,
+      nickname: `${tag} pool`,
+      line1,
+      city: "Tampa",
+      state: "FL",
+      postal_code: "33601",
+    });
+
+    const uid = await sessionUserId(tech);
+    try {
+      await stubRole(tech, "office");
+      await loadWithRole(tech, uid, "office", "/customers");
+      expect(await roleCache(tech, uid), "the stubbed office role did not reach the app").toBe("office");
+      const main = tech.locator("main");
+
+      await vis(tech.getByPlaceholder("Search clients...")).first().fill(tag, { timeout: 30_000 });
+      await expect(
+        vis(main.getByText(customer.name)).first(),
+        "an office seat's Clients list hides a client whose pool nobody is assigned to",
+      ).toBeVisible({ timeout: 90_000 });
+
+      await tech.goto("/pools");
+      await vis(tech.getByPlaceholder("Search locations...")).first().fill(tag, { timeout: 30_000 });
+      await expect(
+        vis(main.getByText(line1)).first(),
+        "an office seat's Pools list shows only pools assigned to them",
+      ).toBeVisible({ timeout: 90_000 });
+
+      await tech.goto("/search");
+      await tech.getByPlaceholder("Search", { exact: true }).fill(tag);
+      await expect(main.getByRole("button", { name: "Work Orders", exact: true })).toBeVisible({ timeout: 20_000 });
+      await expect(vis(main.getByText(line1)).first(), "an office seat's Search misses the company's pool").toBeVisible({
+        timeout: 60_000,
+      });
+      await expect(
+        vis(main.getByText(customer.name, { exact: true })).first(),
+        "an office seat's Search misses the company's client",
+      ).toBeVisible({ timeout: 60_000 });
+      // Quotes, Jobs and Invoices stay owner and dispatcher lists, as in the sidebar.
+      for (const name of ["Quotes", "Invoices", "Jobs"]) {
+        await expect(main.getByRole("button", { name, exact: true })).toHaveCount(0);
+      }
+    } finally {
+      await clearRoleCache(tech, uid);
+    }
+  });
 });
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -1560,10 +1600,6 @@ test.describe("report exports", () => {
   test("Export Report writes the four CSVs with the seeded rows, and no cell runs as a spreadsheet formula", async ({
     signedIn: owner,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-roles-shell-dashboards-search-35: the Reports CSV export does not neutralise a leading = + - @, so a title typed by a user runs as a formula in a spreadsheet",
-    );
     test.setTimeout(240_000);
     const tag = newTag();
     const customer = await seedCustomer(owner, tag);
@@ -1670,6 +1706,64 @@ test.describe("report exports", () => {
     ).toEqual(["sent"]);
     expect(ours[0]?.[dueCol]).toBe("246.00");
     expect(sent.status).toBe("sent");
+  });
+
+  test("Work Order → Quote times a conversion to the quote it became, not to the order's last edit", async ({
+    signedIn: owner,
+  }) => {
+    // One converted order, created ten days ago and quoted 51 hours later: two
+    // whole days even across a daylight-saving change. Its updated_at is now,
+    // which is what the figure used to measure (10 days).
+    const createdMs = Date.now() - 10 * 86_400_000;
+    const created = new Date(createdMs).toISOString();
+    const quoted = new Date(createdMs + 51 * 3_600_000).toISOString();
+    const stub = {
+      id: "00000000-0000-4000-8000-00000000e29a",
+      title: "E2E stage timing",
+      status: "converted",
+      customer_id: null,
+      requested_date: null,
+      scheduled_date: null,
+      created_at: created,
+      updated_at: new Date().toISOString(),
+      quotes: [{ created_at: quoted }],
+      jobs: [],
+    };
+
+    // The REAL read runs first, so PostgREST resolves whatever embeds Reports
+    // asks for under the owner's JWT and RLS; only the body the page sees is
+    // replaced. Nothing is seeded and nothing is written.
+    const realReads: Array<{ status: number; body: string }> = [];
+    await owner.route(/\/rest\/v1\/work_orders\?/, async (route) => {
+      const url = decodeURIComponent(route.request().url());
+      if (
+        route.request().method() !== "GET" ||
+        !url.includes("select=id,title,status,customer_id,requested_date,scheduled_date,created_at")
+      ) {
+        return route.fallback();
+      }
+      const real = await route.fetch().catch(() => null);
+      if (!real) return;
+      realReads.push({ status: real.status(), body: real.ok() ? "" : await real.text() });
+      await route.fulfill({ response: real, json: [stub] });
+    });
+
+    await owner.goto("/reports");
+    await expect.poll(() => realReads.length, { timeout: 60_000 }).toBeGreaterThan(0);
+    expect(
+      realReads.filter((r) => r.status < 200 || r.status >= 300),
+      `PostgREST refused the work_orders read with quotes(created_at),jobs(created_at): ${realReads
+        .map((r) => `${r.status} ${r.body}`)
+        .join(" | ")}`,
+    ).toEqual([]);
+    await expect(owner.getByText("Total Revenue", { exact: true }).first()).toBeVisible({ timeout: 60_000 });
+
+    const main = owner.locator("main.app-main");
+    await main.getByRole("button", { name: "Pipeline", exact: true }).click();
+    // The label is unique in Reports.tsx; its row's parent is the KpiCard, so
+    // the Quote → Job card beside it cannot satisfy this by coincidence.
+    const card = main.getByText("Work Order → Quote", { exact: true }).locator("xpath=../..");
+    await expect(card.getByText(/^Avg -?\d+d in stage$/)).toHaveText("Avg 2d in stage");
   });
 });
 

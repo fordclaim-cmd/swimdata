@@ -15,6 +15,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useToast } from "@/hooks/use-toast";
 import { Upload, FileText, CheckCircle, AlertCircle, ArrowLeft, Loader2, Download } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { csvCell, stripCsvFormulaGuard } from "@/lib/csv";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -101,6 +102,10 @@ function parseCSV(text: string): { headers: string[]; rows: string[][] } {
   const lines = text.split(/\r?\n/).filter((l) => l.trim());
   if (lines.length === 0) return { headers: [], rows: [] };
 
+  // The export puts a ' before a cell a spreadsheet would run as a formula; it
+  // comes off here so an exported file imports exactly as it was written.
+  const cell = (raw: string) => stripCsvFormulaGuard(raw.trim()).trim();
+
   const parseLine = (line: string) => {
     const result: string[] = [];
     let current = "";
@@ -115,13 +120,13 @@ function parseCSV(text: string): { headers: string[]; rows: string[][] } {
           inQuotes = !inQuotes;
         }
       } else if (ch === "," && !inQuotes) {
-        result.push(current.trim());
+        result.push(cell(current));
         current = "";
       } else {
         current += ch;
       }
     }
-    result.push(current.trim());
+    result.push(cell(current));
     return result;
   };
 
@@ -501,10 +506,9 @@ export default function ImportData() {
     if (ragged) {
       throw new Error(`${filename}: ${ragged.length} values under ${headers.length} headers — export aborted.`);
     }
-    const escape = (v: string) => {
-      if (v.includes(",") || v.includes('"') || v.includes("\n")) return `"${v.replace(/"/g, '""')}"`;
-      return v;
-    };
+    // Quoted only where needed, since the importer above reads this file back;
+    // a cell that would run as a formula still gets its guard.
+    const escape = (v: string) => csvCell(v, "when-needed");
     const csv = [headers.map(escape).join(","), ...rows.map((r) => r.map(escape).join(","))].join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);

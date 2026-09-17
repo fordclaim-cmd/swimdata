@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { paginateAll } from "@/lib/paginate";
 import { formatCents } from "@/lib/money";
+import { csvLine } from "@/lib/csv";
 import { historicalActiveCount, HISTORICAL_MONTHLY_FEE_CENTS } from "@/lib/historical-monthly";
 import { format, startOfWeek, addWeeks, endOfWeek } from "date-fns";
 import { Loader2, TrendingUp, Users, DollarSign, CalendarRange, Download } from "lucide-react";
@@ -106,7 +107,7 @@ export default function MonthlyForecastTab() {
         p ? ((r.cents - p.cents) / 100).toFixed(2) : "0.00",
       ];
     });
-    const csv = [head, ...body].map((c) => c.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
+    const csv = [head, ...body].map((c) => csvLine(c)).join("\n");
     const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
     const a = document.createElement("a");
     a.href = url;
