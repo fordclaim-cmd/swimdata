@@ -1352,6 +1352,15 @@ test.describe("quote -> job (desktop)", () => {
     );
     expect(idIn(page.url(), JOB_PAGE), "the flow did not land on the new job").toBe(job.id);
     expect(job.customer_id).toBe(customer.id);
+    // The job's own "created" row (JB-08). No database trigger writes it, so
+    // the conversion has to. activity_log admits no delete, so this row stays.
+    await expect
+      .poll(
+        async () =>
+          (await select(page, `activity_log?select=id&entity_type=eq.job&action=eq.created&entity_id=eq.${job.id}`)).length > 0,
+        { message: "converting the quote wrote no 'created' activity row for the job", timeout: 15_000 },
+      )
+      .toBe(true);
     await expect
       .poll(() => statusOf(page, "work_orders", wo.id), { message: "the work order was not marked converted" })
       .toBe("converted");
