@@ -43,6 +43,7 @@ import MobileHeader from "@/components/MobileHeader";
 import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { parseDateOnly } from "@/lib/date-only";
 import { useCompanyIdentity } from "@/lib/company";
+import { officeDepositRefusal } from "../../supabase/functions/_shared/quote-deposit-open";
 
 const statusConfig: Record<string, { label: string; color: string }> = {
   draft: { label: "Draft", color: "bg-muted text-muted-foreground border-border" },
@@ -798,10 +799,14 @@ export default function QuoteDetail() {
                 )}
               </DropdownMenuContent>
             </DropdownMenu>
-            <Button size="sm" className="gap-1 h-8 px-2.5 text-xs bg-primary hover:bg-primary-hover text-white"
-              onClick={() => navigate(`/quotes/${id}/collect-deposit`)}>
-              <CreditCard className="h-3.5 w-3.5" /> Collect D.
-            </Button>
+            {/* Only where collect-deposit would take one (QT-02): not on a
+                declined or archived quote, which Mark as Approved reopens. */}
+            {officeDepositRefusal(quote.status) === null && (
+              <Button size="sm" className="gap-1 h-8 px-2.5 text-xs bg-primary hover:bg-primary-hover text-white"
+                onClick={() => navigate(`/quotes/${id}/collect-deposit`)}>
+                <CreditCard className="h-3.5 w-3.5" /> Collect D.
+              </Button>
+            )}
           </div>
         </div>
       </div>

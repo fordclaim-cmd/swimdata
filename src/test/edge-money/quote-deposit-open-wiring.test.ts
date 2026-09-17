@@ -1,0 +1,123 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+
+/**
+ * THE QUOTE-STATUS GATE ON DEPOSITS IS ACTUALLY ASKED WHERE A DEPOSIT IS TAKEN (QT-02).
+ *
+ * quote-deposit-open.test.ts pins the rule. This pins that the four places that
+ * offer or take a deposit still ask it, and still read the column it needs:
+ *
+ *   - client-portal create_deposit_payment_intent, before Stripe is reached;
+ *   - collect-deposit loadDepositState, before the prior-payment reads, so both
+ *     the manual record and the Checkout path are refused;
+ *   - the portal quote page, before it asks for an intent;
+ *   - the office quote page, which offers Collect D.
+ *
+ * Every handler here talks to an untyped Supabase client, so `status` dropping
+ * out of a select is invisible to typecheck: the rule would then see undefined
+ * and refuse every deposit. Each file is read by path and sliced between exact
+ * anchor lines. A missing anchor THROWS. Re-anchor it; do not delete it.
+ * scripts/money-guards-wired.mjs checks the files still exist.
+ */
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, "..", "..", "..");
+const read = (rel: string): string => readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
+
+const CLIENT_PORTAL = "supabase/functions/client-portal/index.ts";
+const COLLECT_DEPOSIT = "supabase/functions/collect-deposit/index.ts";
+const PORTAL_PAGE = "src/pages/portal/ClientPortal.tsx";
+const QUOTE_PAGE = "src/pages/QuoteDetail.tsx";
+
+/** The lines from the one starting with `start` up to (not including) the next one starting with `end`. */
+function slice(src: string, start: string, end: string, where: string): string {
+  const lines = src.split("\n");
+  const from = lines.findIndex((l) => l.trim().startsWith(start));
+  if (from < 0) throw new Error(`${where}: anchor not found: ${start}`);
+  const to = lines.findIndex((l, i) => i > from && l.trim().startsWith(end));
+  if (to < 0) throw new Error(`${where}: end anchor not found after ${start}: ${end}`);
+  return lines.slice(from, to).join("\n");
+}
+
+/** Position of `needle` in `block`, failing loudly when it is absent. */
+function at(block: string, needle: string, what: string): number {
+  const i = block.indexOf(needle);
+  expect(i, `${what}: \`${needle}\` not found`).toBeGreaterThanOrEqual(0);
+  return i;
+}
+
+/** The column list of the first `.select("...")` after `.from("quotes")`, line comments between them allowed. */
+function quoteSelectColumns(block: string, what: string): string[] {
+  const m = /\.from\("quotes"\)(?:\s|\/\/[^\n]*\n)*\.select\("([^"]*)"\)/.exec(block);
+  if (!m) throw new Error(`${what}: no .from("quotes").select("<literal>") found`);
+  return m[1].split(",").map((c) => c.trim());
+}
+
+describe("every place that offers or takes a deposit imports the one rule", () => {
+  it("client-portal, collect-deposit, the portal page and the quote page", () => {
+    expect(read(CLIENT_PORTAL)).toContain('from "../_shared/quote-deposit-open.ts"');
+    expect(read(COLLECT_DEPOSIT)).toContain('from "../_shared/quote-deposit-open.ts"');
+    expect(read(PORTAL_PAGE)).toMatch(/from "(\.\.\/)+supabase\/functions\/_shared\/quote-deposit-open"/);
+    expect(read(QUOTE_PAGE)).toMatch(/from "(\.\.\/)+supabase\/functions\/_shared\/quote-deposit-open"/);
+  });
+});
+
+describe("client-portal create_deposit_payment_intent", () => {
+  const block = () =>
+    slice(read(CLIENT_PORTAL), 'if (action === "create_deposit_payment_intent") {', 'if (action === "', CLIENT_PORTAL);
+
+  it("reads status and judges it before Stripe is reached or an intent minted", () => {
+    const b = block();
+    expect(quoteSelectColumns(b, "create_deposit_payment_intent")).toContain("status");
+    const gate = at(b, "portalQuoteDepositStanding(", "create_deposit_payment_intent");
+    // `await`, because the action's header comment names getStripe() too.
+    expect(gate).toBeLessThan(at(b, "await getStripe(", "create_deposit_payment_intent"));
+    expect(gate).toBeLessThan(at(b, "stripe.paymentIntents.create(", "create_deposit_payment_intent"));
+    expect(b).toContain('code: "quote_not_payable"');
+  });
+});
+
+describe("collect-deposit loadDepositState", () => {
+  const block = () =>
+    slice(read(COLLECT_DEPOSIT), "async function loadDepositState(", "function refuseIfNothingRemains(", COLLECT_DEPOSIT);
+
+  it("reads status and refuses before it reads what has been paid", () => {
+    const b = block();
+    expect(quoteSelectColumns(b, "loadDepositState")).toContain("status");
+    const gate = at(b, "officeDepositRefusal(", "loadDepositState");
+    expect(gate).toBeLessThan(at(b, '.from("invoices")', "loadDepositState"));
+    expect(gate).toBeLessThan(at(b, '"quote_deposit_holds_in_flight"', "loadDepositState"));
+    expect(b.slice(gate)).toMatch(/throw new DepositRefusal\(409/);
+  });
+
+  it("is what both actions call before doing anything else", () => {
+    const src = read(COLLECT_DEPOSIT);
+    const state = at(src, "await loadDepositState(", COLLECT_DEPOSIT);
+    expect(state).toBeLessThan(at(src, 'if (action === "record_manual_deposit")', COLLECT_DEPOSIT));
+    expect(state).toBeLessThan(at(src, "stripe.checkout.sessions.create(", COLLECT_DEPOSIT));
+  });
+});
+
+describe("the portal quote page", () => {
+  it("asks for a deposit intent only on an open quote, and renders the panel from the shared rule", () => {
+    const view = slice(read(PORTAL_PAGE), "function QuoteView(", "function Appointments(", PORTAL_PAGE);
+    const request = at(view, '"create_deposit_payment_intent"', "QuoteView");
+    const effect = view.lastIndexOf("useEffect(", request);
+    expect(effect, "the deposit intent is not requested from an effect").toBeGreaterThanOrEqual(0);
+    expect(view.slice(effect, request), "the intent effect does not check the quote's status").toContain(
+      "portalQuoteDepositStanding(",
+    );
+    expect(view).toContain("portalDepositPanel(");
+  });
+});
+
+describe("the office quote page", () => {
+  it("offers Collect D. only where collect-deposit would take one", () => {
+    const page = read(QUOTE_PAGE);
+    const button = at(page, "Collect D.", QUOTE_PAGE);
+    const before = page.slice(Math.max(0, button - 600), button);
+    expect(before, "Collect D. is not gated on officeDepositRefusal").toContain("officeDepositRefusal(");
+  });
+});

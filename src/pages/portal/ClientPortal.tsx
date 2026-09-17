@@ -20,6 +20,7 @@ import {
   portalInvoiceStanding,
   portalPaymentMethods,
 } from "../../../supabase/functions/_shared/invoice-payable";
+import { portalDepositPanel, portalQuoteDepositStanding } from "../../../supabase/functions/_shared/quote-deposit-open";
 
 const FN_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/client-portal`;
 const ANON = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
@@ -801,6 +802,11 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
 
   useEffect(() => {
     if (!data) return;
+    // Only on a quote a deposit may still be paid on (QT-02). This asked Stripe
+    // for an intent whenever a deposit was outstanding, so a quote the homeowner
+    // had declined got "Deposit due" and a live pay form. Judged from the row's
+    // own status, so it holds against any deployment of get_quote.
+    if (portalQuoteDepositStanding(data.quote?.status).kind !== "open") return;
     if (data.deposit?.remaining_cents > 0 && !clientSecret && !creating) {
       setCreating(true);
       call(token, "create_deposit_payment_intent", { quote_id: quoteId, save_method: savedMethod })
@@ -815,7 +821,17 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
   const cust = data.customer || {};
   const dep = data.deposit || { required_cents: 0, paid_cents: 0, remaining_cents: 0 };
   const needsDeposit = dep.required_cents > 0;
-  const depositDone = needsDeposit && dep.remaining_cents <= 0;
+  // What the deposit panel shows, in the shared order: settled money first, then
+  // a bank payment still clearing (never "received" while the bank can return
+  // it, IP-07), then whether the quote is still open (QT-02).
+  const panel = portalDepositPanel({
+    requiredCents: Number(dep.required_cents) || 0,
+    paidCents: Number(dep.paid_cents) || 0,
+    inFlightCents: Number(dep.in_flight_cents) || 0,
+    remainingCents: Number(dep.remaining_cents) || 0,
+    status: q.status,
+  });
+  const companyName = company?.company_name || "us";
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[1fr_380px] gap-6 max-w-6xl">
@@ -878,18 +894,34 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
       </div>
 
       <aside className="bg-card border rounded-xl p-5 h-fit lg:sticky lg:top-6">
-        {!needsDeposit ? (
+        {panel === "none" ? (
           <>
             <div className="text-xs text-muted-foreground">Quote total</div>
             <div className="text-3xl font-bold mb-3">{money(q.amount_total)}</div>
             <p className="text-sm text-muted-foreground">No deposit required. We'll be in touch to schedule the work.</p>
           </>
+        ) : panel === "closed" ? (
+          <>
+            <div className="text-xs text-muted-foreground">Quote total</div>
+            <div className="text-3xl font-bold mb-3">{money(q.amount_total)}</div>
+            <p className="text-sm text-muted-foreground">
+              {q.status === "declined"
+                ? `You declined this quote, so no deposit is due. If you'd like to go ahead, contact ${companyName}.`
+                : q.status === "converted"
+                  ? `This quote has already been turned into a job, so no deposit is due here. Contact ${companyName} with any questions.`
+                  : `This quote is no longer open, so no deposit is due. Contact ${companyName} with any questions.`}
+            </p>
+          </>
         ) : (
           <>
             <div className="text-xs text-muted-foreground">Deposit due</div>
             <div className="text-3xl font-bold mb-4">{money(dep.remaining_cents)}</div>
-            {depositDone ? (
+            {panel === "received" ? (
               <p className="text-success font-semibold">Deposit received — thank you!</p>
+            ) : panel === "in_flight" ? (
+              <p className="text-sm font-semibold">
+                Your bank payment for this deposit is processing. Bank payments can take a few business days to clear, so there's nothing more to pay.
+              </p>
             ) : !clientSecret ? (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin" /> Preparing secure payment…
