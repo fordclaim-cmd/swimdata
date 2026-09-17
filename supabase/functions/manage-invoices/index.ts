@@ -1935,6 +1935,11 @@ serve(async (req) => {
       // are listed (autopay's and the portal's), with list reads because they
       // are consistent where search can lag. The Connect check comes first and
       // on its own, so a tenant without Connect gets exactly that refusal.
+      //
+      // A payment that succeeded but is not yet booked (before the webhook
+      // lands, or while Stripe retries a webhook that threw) leaves the balance
+      // owed just the same, so the scan also refuses one that is neither this
+      // invoice's stamp nor in the payments ledger.
       assertStripeReady();
       let inFlight: InFlightDecision;
       try {
@@ -1943,6 +1948,7 @@ serve(async (req) => {
           invoiceId: inv.id,
           customerIds: [pm.stripe_customer_id, inv.stripe_customer_id],
           createdGte,
+          invoiceStampIntentId: inv.stripe_payment_intent_id ?? null,
           listPage: (customer, startingAfter) =>
             stripe.paymentIntents.list({
               customer,
@@ -1950,14 +1956,35 @@ serve(async (req) => {
               limit: 100,
               ...(startingAfter ? { starting_after: startingAfter } : {}),
             }),
+          // Scoped to this tenant. An intent id is unique across Stripe, so a
+          // narrower read can only find fewer rows and refuse more; it can never
+          // let a charge through twice.
+          readRecordedIntentIds: async (intentIds) => {
+            const { data: booked, error: bookedErr } = await supabase
+              .from("payments")
+              .select("stripe_payment_intent_id")
+              .eq("company_id", companyId)
+              .in("stripe_payment_intent_id", intentIds);
+            if (bookedErr) throw bookedErr;
+            return (booked ?? [])
+              .map((row: { stripe_payment_intent_id: string | null }) => row.stripe_payment_intent_id)
+              .filter((id: string | null): id is string => !!id);
+          },
         });
       } catch (lookupErr) {
+        // Stripe or the ledger could not be read. Not knowing is not "clear":
+        // refuse with the same 409 as a scan cut short, which the invoice page
+        // shows as "Charge not attempted" rather than a generic failure.
         console.error("[manage-invoices] autopay: in-flight payment lookup failed; charge not attempted", {
           companyId,
           invoiceId: inv.id,
           error: lookupErr,
         });
-        throw new Error("Could not check whether a payment for this invoice is already clearing; charge not attempted");
+        const refusal = inFlightChargeRefusal({ kind: "unknown" }, inv.invoice_number);
+        return new Response(JSON.stringify({
+          error: refusal.error,
+          code: refusal.code,
+        }), { status: refusal.status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
       }
       if (inFlight.kind !== "clear") {
         const refusal = inFlightChargeRefusal(inFlight, inv.invoice_number);
