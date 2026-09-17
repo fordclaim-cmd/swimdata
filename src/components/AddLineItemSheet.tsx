@@ -65,7 +65,9 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLine
     setSaving(true);
 
     const parsedPrice = parseFloat(unitPrice) || 0;
-    const parsedQty = parseInt(quantity) || 1;
+    // At least 1: a quantity of 0 or less is refused by the invoice, and a
+    // negative one beside larger lines slipped past the negative-total check.
+    const parsedQty = Math.max(1, parseInt(quantity) || 1);
 
     // Optionally save to products_services catalog
     if (saveToCatalog) {
