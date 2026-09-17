@@ -476,8 +476,8 @@ export default function PaymentDetail() {
           </div>
         </div>
       </div>
-      {/* Mounted only while open: the dialog builds its message once, when it
-          mounts, so it must mount after the charge and the company name load. */}
+      {/* Mounted only while open: the dialog builds its message when it opens,
+          so it must open after the charge and the company name load. */}
       {receiptOpen && (
         <PaymentReceiptEmailDialog
           open

@@ -25,6 +25,7 @@ import {
   SURCHARGE_LINE_PREFIX,
   surchargeOnInvoiceFrom,
 } from "../_shared/refund-ledger.ts";
+import { retainPaymentMethodTenant, savedPaymentMethodRow } from "../_shared/checkout-payment-method.ts";
 
 // Constructed lazily. Stripe v18 throws "Neither apiKey nor config.authenticator
 // provided" when handed an empty string, and at module scope that crash takes the
@@ -783,6 +784,79 @@ async function appendNoteToQuote(
 }
 
 /**
+ * "Save card for future use" was ticked on a Checkout that has now settled:
+ * record the method Stripe kept, so it shows up on the next Collect Payment
+ * screen and in the portal wallet. Collect Payment's batch Checkouts and
+ * Collect Deposit's deposit Checkouts both come through here (QT-20).
+ *
+ * The tenant the row lands in is decided by retainPaymentMethodTenant: the
+ * EVENT's tenant, never a metadata.company_id that contradicts it. The customer
+ * is also re-read inside that tenant before anything is stored; a customer id
+ * that is not ours is simply not ours.
+ *
+ * The intent and the payment method are read ON THE EVENT'S CONNECTED ACCOUNT.
+ * getStripe() is the platform's client, and a Connect tenant's Checkout lives
+ * on the tenant's account, so reading it with the platform key alone answered
+ * "no such payment_intent" and no Connect tenant ever had a card saved.
+ *
+ * Never throws. Recording the card is a convenience; the payment itself has
+ * already been credited by the time this runs, and must not be retried or
+ * failed because of it.
+ */
+async function retainCheckoutPaymentMethod(opts: {
+  session: Stripe.Checkout.Session;
+  metadata: Record<string, string>;
+  eventCompanyId: string | null;
+  stripeAccount: string | null;
+}): Promise<void> {
+  const { session, metadata, eventCompanyId } = opts;
+  const paymentIntentId = (session.payment_intent as string) || null;
+  const pmTenant = retainPaymentMethodTenant(metadata, eventCompanyId, paymentIntentId);
+  if (!pmTenant || !paymentIntentId) return;
+  const requestOptions = opts.stripeAccount ? [{ stripeAccount: opts.stripeAccount }] : [];
+
+  try {
+    const { data: pmCustomer, error: pmCustomerErr } = await supabase
+      .from("customers")
+      .select("id")
+      .eq("id", metadata.customer_id)
+      .eq("company_id", pmTenant)
+      .maybeSingle();
+    if (pmCustomerErr) throw pmCustomerErr;
+    if (!pmCustomer) {
+      throw new Error(`customer ${metadata.customer_id} is not in tenant ${pmTenant}; payment method not saved`);
+    }
+    const pi = await getStripe().paymentIntents.retrieve(paymentIntentId, ...requestOptions);
+    const pmId = typeof pi.payment_method === "string" ? pi.payment_method : pi.payment_method?.id;
+    if (!pmId) return;
+    const pm = await getStripe().paymentMethods.retrieve(pmId, ...requestOptions);
+    const row = savedPaymentMethodRow({
+      tenantId: pmTenant,
+      customerId: metadata.customer_id,
+      stripeCustomerId: typeof pi.customer === "string" ? pi.customer : pi.customer?.id,
+      pm,
+    });
+    // Spelled out column by column so schema:audit can check every one it writes.
+    const { error: pmErr } = await supabase.from("customer_payment_methods").insert({
+      company_id: row.company_id,
+      customer_id: row.customer_id,
+      stripe_customer_id: row.stripe_customer_id,
+      stripe_payment_method_id: row.stripe_payment_method_id,
+      payment_type: row.payment_type,
+      brand: row.brand,
+      last4: row.last4,
+      exp_month: row.exp_month,
+      exp_year: row.exp_year,
+      is_default: row.is_default,
+      autopay_enabled: row.autopay_enabled,
+    });
+    if (pmErr) console.error("Error saving payment method:", pmErr);
+  } catch (e) {
+    console.error("Could not save payment method from checkout:", { sessionId: session.id, companyId: pmTenant, error: e });
+  }
+}
+
+/**
  * A checkout session whose money has NOT settled — either still clearing, or
  * returned by the bank.
  *
@@ -1417,6 +1491,12 @@ serve(async (req) => {
             note: `${event.type}: settled and recorded`,
             context: { sessionId: session.id, paymentIntentId },
           });
+
+          // "Save card for future use" on Collect Deposit (QT-20). After the
+          // credit and the hold, so keeping the card can never delay either.
+          // Only a card is kept, and a card Checkout settles once, on
+          // checkout.session.completed; a redelivery is dropped at the top.
+          await retainCheckoutPaymentMethod({ session, metadata, eventCompanyId, stripeAccount: event.account ?? null });
         }
 
         if (metadata.type === "invoice_payment" && metadata.invoice_id) {
@@ -1639,54 +1719,10 @@ serve(async (req) => {
             if (payErr) console.error("Error recording payment row:", payErr);
           }
 
-          // "Save card for future use" was ticked — retain the method Stripe
-          // just kept for us so it shows up on the next Collect Payment screen.
-          // The tenant this row lands in is the EVENT's tenant, never
-          // metadata.company_id. Metadata is written by whoever created the
-          // Checkout Session, and on a Connect endpoint that is any tenant's
-          // owner on their own account -- so a saved-card row could be written
-          // into another company's customer_payment_methods by naming it here.
-          // The customer is also re-read inside that tenant before anything is
-          // stored; a customer id that is not ours is simply not ours.
-          const pmTenant = eventCompanyId ?? metadata.company_id;
-          if (
-            metadata.save_pm === "1" && session.payment_intent && pmTenant && metadata.customer_id &&
-            (!eventCompanyId || !metadata.company_id || metadata.company_id === eventCompanyId)
-          ) {
-            try {
-              const { data: pmCustomer, error: pmCustomerErr } = await supabase
-                .from("customers")
-                .select("id")
-                .eq("id", metadata.customer_id)
-                .eq("company_id", pmTenant)
-                .maybeSingle();
-              if (pmCustomerErr) throw pmCustomerErr;
-              if (!pmCustomer) {
-                throw new Error(`customer ${metadata.customer_id} is not in tenant ${pmTenant}; payment method not saved`);
-              }
-              const pi = await getStripe().paymentIntents.retrieve(session.payment_intent as string);
-              const pmId = typeof pi.payment_method === "string" ? pi.payment_method : pi.payment_method?.id;
-              if (pmId) {
-                const pm = await getStripe().paymentMethods.retrieve(pmId);
-                const { error: pmErr } = await supabase.from("customer_payment_methods").insert({
-                  company_id: pmTenant,
-                  customer_id: metadata.customer_id,
-                  stripe_customer_id: typeof pi.customer === "string" ? pi.customer : pi.customer?.id,
-                  stripe_payment_method_id: pmId,
-                  payment_type: pm.type,
-                  brand: pm.card?.brand || (pm as unknown as { us_bank_account?: { bank_name?: string } }).us_bank_account?.bank_name || null,
-                  last4: pm.card?.last4 || (pm as unknown as { us_bank_account?: { last4?: string } }).us_bank_account?.last4 || null,
-                  exp_month: pm.card?.exp_month || null,
-                  exp_year: pm.card?.exp_year || null,
-                  is_default: false,
-                  autopay_enabled: false,
-                });
-                if (pmErr) console.error("Error saving payment method:", pmErr);
-              }
-            } catch (e) {
-              console.error("Could not save payment method from checkout:", e);
-            }
-          }
+          // "Save card for future use" was ticked on Collect Payment. The
+          // routine reads the intent on the connected account the Checkout
+          // ran on; see its header (QT-20).
+          await retainCheckoutPaymentMethod({ session, metadata, eventCompanyId, stripeAccount: event.account ?? null });
 
           const { data: firstInvoice, error: firstInvoiceError } = await supabase
             .from("invoices")

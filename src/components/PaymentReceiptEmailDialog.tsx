@@ -52,6 +52,20 @@ ${companyName}`;
   const [subject, setSubject] = useState(defaultSubject);
   const [body, setBody] = useState(defaultBody);
 
+  // The message is written when the dialog OPENS, from the props it opens with.
+  // Collect Payment mounts this with the page, before the payment exists, so
+  // text written once at mount emailed the customer "your payment of $0.00"
+  // (IP-36). Done during render rather than in an effect so the stale text is
+  // never painted. Edits made while it is open are the office's and are kept.
+  const [openedWith, setOpenedWith] = useState(open);
+  if (open !== openedWith) {
+    setOpenedWith(open);
+    if (open) {
+      setSubject(defaultSubject);
+      setBody(defaultBody);
+    }
+  }
+
   const handleSend = async () => {
     setSending(true);
     try {
