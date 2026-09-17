@@ -176,8 +176,11 @@ function disposeAfter(page: Page, path: string): void {
   cleanupPaths.push(path);
 }
 
-/** Children before the customer: every inbound FK to customers is RESTRICT. */
-const CUSTOMER_CHILDREN = ["work_orders", "quotes", "jobs", "invoices"] as const;
+/**
+ * Children before the customer: every inbound FK to customers is RESTRICT.
+ * Deleted in reverse, so properties go after the records that point at them.
+ */
+const CUSTOMER_CHILDREN = ["properties", "work_orders", "quotes", "jobs", "invoices"] as const;
 
 async function deleteAll(page: Page, paths: string[]): Promise<string[]> {
   const stuck: string[] = [];
@@ -1436,10 +1439,6 @@ test.describe("global search", () => {
     signedIn: owner,
     signedInAsTech: tech,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-roles-shell-dashboards-search-34: a technician's Search looks for work orders only at their assigned pools, so one assigned to them with no property is never found",
-    );
     test.setTimeout(240_000);
     const tag = newTag();
     const customer = await seedCustomer(owner, tag);
@@ -1543,6 +1542,64 @@ test.describe("global search", () => {
     await expect(techMain.getByText(trashedJob.title)).toHaveCount(0);
 
     expect([...ownerOutbound, ...techOutbound], "searching and opening records called an outbound function").toEqual([]);
+  });
+
+  test("an office seat's Clients list, Pools list and Search show the company's records", async ({
+    signedIn: owner,
+    signedInAsTech: tech,
+  }) => {
+    test.setTimeout(240_000);
+    const tag = newTag();
+    const customer = await seedCustomer(owner, tag);
+    // No route assignment: nobody holds this pool, so only a company-wide read
+    // finds it. An office seat holds no route of its own.
+    const line1 = `9 ${tag} Office Way`;
+    await seedRow<{ id: string }>(owner, "properties", "id", {
+      customer_id: customer.id,
+      nickname: `${tag} pool`,
+      line1,
+      city: "Tampa",
+      state: "FL",
+      postal_code: "33601",
+    });
+
+    const uid = await sessionUserId(tech);
+    try {
+      await stubRole(tech, "office");
+      await loadWithRole(tech, uid, "office", "/customers");
+      expect(await roleCache(tech, uid), "the stubbed office role did not reach the app").toBe("office");
+      const main = tech.locator("main");
+
+      await vis(tech.getByPlaceholder("Search clients...")).first().fill(tag, { timeout: 30_000 });
+      await expect(
+        vis(main.getByText(customer.name)).first(),
+        "an office seat's Clients list hides a client whose pool nobody is assigned to",
+      ).toBeVisible({ timeout: 90_000 });
+
+      await tech.goto("/pools");
+      await vis(tech.getByPlaceholder("Search locations...")).first().fill(tag, { timeout: 30_000 });
+      await expect(
+        vis(main.getByText(line1)).first(),
+        "an office seat's Pools list shows only pools assigned to them",
+      ).toBeVisible({ timeout: 90_000 });
+
+      await tech.goto("/search");
+      await tech.getByPlaceholder("Search", { exact: true }).fill(tag);
+      await expect(main.getByRole("button", { name: "Work Orders", exact: true })).toBeVisible({ timeout: 20_000 });
+      await expect(vis(main.getByText(line1)).first(), "an office seat's Search misses the company's pool").toBeVisible({
+        timeout: 60_000,
+      });
+      await expect(
+        vis(main.getByText(customer.name, { exact: true })).first(),
+        "an office seat's Search misses the company's client",
+      ).toBeVisible({ timeout: 60_000 });
+      // Quotes, Jobs and Invoices stay owner and dispatcher lists, as in the sidebar.
+      for (const name of ["Quotes", "Invoices", "Jobs"]) {
+        await expect(main.getByRole("button", { name, exact: true })).toHaveCount(0);
+      }
+    } finally {
+      await clearRoleCache(tech, uid);
+    }
   });
 });
 

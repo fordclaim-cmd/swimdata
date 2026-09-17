@@ -75,7 +75,7 @@ async function eachIdChunk(
 }
 
 export default function Pools() {
-  const { user, isAdmin, isManager } = useAuth();
+  const { user, isAdmin, isManager, isOffice, isReporter } = useAuth();
   const isMobile = useIsMobile();
   const canEdit = isAdmin || isManager;
   // Mass/bulk actions (multi-select, select all) are admin-only.
@@ -173,14 +173,16 @@ export default function Pools() {
   });
 
   const { data: locations = [], isLoading: loading } = useQuery({
-    queryKey: ["pools-locations", statusFilter, user?.id, isAdmin, isManager],
+    queryKey: ["pools-locations", statusFilter, user?.id, isAdmin, isManager, isOffice, isReporter],
     queryFn: async () => {
       if (!user) return [];
       // Access level decides visibility — nothing else. This used to widen
       // access to EVERY property when `agent_type === "manager"`, i.e. a job
       // title granted company-wide data access without any role change and
-      // without showing up anywhere in Manage Team.
-      const showAll = isAdmin || isManager;
+      // without showing up anywhere in Manage Team. Office and read-only seats
+      // see the company's pools, as their Clients list does; they hold no
+      // route, so "my pools" was always empty for them.
+      const showAll = isAdmin || isManager || isOffice || isReporter;
       if (showAll) {
         // `day_of_week` takes 7 values across 1420 rows, so on its own it puts
         // ~200 rows in a tie at every page boundary and leaves their order to

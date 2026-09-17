@@ -1427,7 +1427,9 @@ Archiving pools from the Pools list clears the pool from every job at that pool,
 - **Claims:** `T-chain-conversions-money-23`
 - **Tests:** e2e/chain-conversions-money.spec.ts > archive cascades (desktop) > archiving pools should only unlink open work, and archiving the client should close its open quotes (chromium)
 
-### XC-13 · medium · Global Search finds almost nothing for office and read-only staff, and technicians can't find work orders assigned to them that have no pool
+### ~~XC-13 · medium · Global Search finds almost nothing for office and read-only staff, and technicians can't find work orders assigned to them that have no pool~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** Only technicians are fenced. A technician's Search reads work orders assigned to them as well as those at their pools, and scopes pools by any active route assignment (`route_assignments!inner`) instead of the view's oldest-assignment agent. Every Search cache key now carries the signed-in user, so one person's results are never served to the next sign-in on the device. Visibility note (owner may override): office and read-only seats now get company-wide Clients, Pools and Search results, as RLS and their role description allow; Quotes, Jobs and Invoices stay owner and dispatcher lists. The Customers.tsx and Pools.tsx hunks are separable if only the Search change is wanted. Marker removed; a desktop test for an office seat was added.
 
 Search treats everyone who isn't an owner or manager as a technician and limits them to their assigned pools. Office and read-only staff normally have no assigned pools, so their Clients and Work Orders results come back empty. Technicians only see work orders at their assigned pools, so one assigned to them at a customer's address with no pool can never be found.
 
