@@ -166,4 +166,13 @@ describe("the portal page", () => {
     expect(page).toContain("portalInvoiceStanding(");
     expect(page).toMatch(/if \(data && payable\) ensureIntent\(\)/);
   });
+
+  it("files the invoice list by the shared rule, not by the balance alone (IP-19)", () => {
+    const page = read(PAGE);
+    const list = slice(page, "function InvoicesList(", "function InvoiceView(", PAGE);
+    expect(list).toContain("portalInvoiceListGroup(");
+    // The old rule: anything not "paid" with a balance was owed, so a refunded
+    // or written-off invoice was listed under Open or Past due.
+    expect(list).not.toMatch(/inv\.status === "paid" \|\| remaining <= 0/);
+  });
 });

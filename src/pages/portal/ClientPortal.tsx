@@ -13,7 +13,11 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "@/hooks/use-toast";
 import { parseDateOnly } from "@/lib/date-only";
-import { portalInvoiceStanding } from "../../../supabase/functions/_shared/invoice-payable";
+import {
+  type PortalInvoiceListGroup,
+  portalInvoiceListGroup,
+  portalInvoiceStanding,
+} from "../../../supabase/functions/_shared/invoice-payable";
 
 const FN_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/client-portal`;
 const ANON = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
@@ -224,16 +228,15 @@ function InvoicesList({ token, onOpen }: { token: string; onOpen: (id: string) =
   }, [token]);
   if (!items) return <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />;
 
+  // Filed by the same standing the invoice page uses (IP-19). This judged the
+  // balance alone, so a written-off invoice, or a refunded one whose
+  // amount_paid went back to 0, was listed under Open or Past due at full value.
   const now = Date.now();
-  const classify = (inv: any) => {
-    const remaining = (inv.amount_due || 0) - (inv.amount_paid || 0);
-    const paid = inv.status === "paid" || remaining <= 0;
-    if (paid) return "paid";
-    if (inv.due_date && parseDateOnly(inv.due_date).getTime() < now) return "past_due";
-    return "open";
-  };
-  const groups: Record<string, any[]> = { past_due: [], open: [], paid: [] };
-  items.forEach((inv) => groups[classify(inv)].push(inv));
+  const groups: Record<PortalInvoiceListGroup, any[]> = { past_due: [], open: [], paid: [], closed: [] };
+  items.forEach((inv) => {
+    const group = portalInvoiceListGroup(inv, inv.due_date ? parseDateOnly(inv.due_date).getTime() : null, now);
+    if (group) groups[group].push(inv);
+  });
 
   const addr = customer
     ? [customer.address, [customer.city, customer.state].filter(Boolean).join(", "), customer.zip].filter(Boolean).join(" · ")
@@ -241,45 +244,60 @@ function InvoicesList({ token, onOpen }: { token: string; onOpen: (id: string) =
   const addrLine1 = customer?.address || "";
   const addrLine2 = [customer?.city && `${customer.city},`, customer?.state, customer?.zip].filter(Boolean).join(" ");
 
-  const Card = ({ inv }: { inv: any }) => (
-    <button
-      onClick={() => onOpen(inv.id)}
-      className="w-full text-left bg-card border rounded-xl p-5 hover:border-foreground/30 transition"
-    >
-      <div className="flex items-start justify-between gap-4">
-        <h3 className="text-lg font-bold">{inv.description || "For Services Rendered"}</h3>
-        <div className="text-sm text-muted-foreground">#{inv.invoice_number || inv.id.slice(0, 4).toUpperCase()}</div>
-      </div>
-      <div className="mt-3 space-y-2 text-sm text-muted-foreground">
-        <div className="flex items-center gap-2">
-          <Calendar className="h-4 w-4" strokeWidth={2.25} />
-          <span>
-            Sent {inv.issued_at ? new Date(inv.issued_at).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" }) : new Date(inv.created_at).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" })}
-            {inv.due_date && (
-              <>
-                {" | "}Due {parseDateOnly(inv.due_date).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" })}
-              </>
-            )}
-          </span>
+  const Card = ({ inv }: { inv: any }) => {
+    // A card that is still owed shows what is owed. It showed the invoice
+    // total, so a part-paid invoice read as if nothing had been paid.
+    const standing = portalInvoiceStanding(inv);
+    return (
+      <button
+        onClick={() => onOpen(inv.id)}
+        className="w-full text-left bg-card border rounded-xl p-5 hover:border-foreground/30 transition"
+      >
+        <div className="flex items-start justify-between gap-4">
+          <h3 className="text-lg font-bold">{inv.description || "For Services Rendered"}</h3>
+          <div className="text-sm text-muted-foreground">#{inv.invoice_number || inv.id.slice(0, 4).toUpperCase()}</div>
         </div>
-        {addrLine1 && (
-          <div className="flex items-start gap-2">
-            <MapPin className="h-4 w-4 mt-0.5" strokeWidth={2.25} />
-            <div className="leading-tight">
-              <div>{addrLine1}</div>
-              {addrLine2 && <div>{addrLine2}</div>}
-            </div>
+        <div className="mt-3 space-y-2 text-sm text-muted-foreground">
+          <div className="flex items-center gap-2">
+            <Calendar className="h-4 w-4" strokeWidth={2.25} />
+            <span>
+              Sent {inv.issued_at ? new Date(inv.issued_at).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" }) : new Date(inv.created_at).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" })}
+              {inv.due_date && (
+                <>
+                  {" | "}Due {parseDateOnly(inv.due_date).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" })}
+                </>
+              )}
+            </span>
           </div>
-        )}
-      </div>
-      <div className="mt-4 pt-3 border-t flex items-end justify-end">
-        <div className="text-right">
-          <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Total</div>
-          <div className="text-xl font-bold">{money(inv.amount_due, inv.currency)}</div>
+          {addrLine1 && (
+            <div className="flex items-start gap-2">
+              <MapPin className="h-4 w-4 mt-0.5" strokeWidth={2.25} />
+              <div className="leading-tight">
+                <div>{addrLine1}</div>
+                {addrLine2 && <div>{addrLine2}</div>}
+              </div>
+            </div>
+          )}
         </div>
-      </div>
-    </button>
-  );
+        <div className="mt-4 pt-3 border-t flex items-end justify-end">
+          {standing.kind === "payable" ? (
+            <div className="text-right">
+              <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Balance due</div>
+              <div className="text-xl font-bold">{money(standing.remainingCents, inv.currency)}</div>
+              {(inv.amount_paid || 0) > 0 && (
+                <div className="text-xs text-muted-foreground">of {money(inv.amount_due, inv.currency)} total</div>
+              )}
+            </div>
+          ) : (
+            <div className="text-right">
+              <div className="text-[10px] uppercase tracking-wider text-muted-foreground">Total</div>
+              <div className="text-xl font-bold">{money(inv.amount_due, inv.currency)}</div>
+            </div>
+          )}
+        </div>
+      </button>
+    );
+  };
 
   return (
     <div className="max-w-3xl mx-auto">
@@ -302,6 +320,14 @@ function InvoicesList({ token, onOpen }: { token: string; onOpen: (id: string) =
         <section className="mb-8">
           <h2 className="text-lg font-bold text-success mb-3">Paid</h2>
           <div className="space-y-3">{groups.paid.map((inv) => <Card key={inv.id} inv={inv} />)}</div>
+        </section>
+      )}
+      {/* Written off, refunded, or otherwise not open for payment. "Closed" is
+          the invoice page's own label for the same standing. */}
+      {groups.closed.length > 0 && (
+        <section className="mb-8">
+          <h2 className="text-lg font-bold text-muted-foreground mb-3">Closed</h2>
+          <div className="space-y-3">{groups.closed.map((inv) => <Card key={inv.id} inv={inv} />)}</div>
         </section>
       )}
     </div>

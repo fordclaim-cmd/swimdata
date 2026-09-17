@@ -5,6 +5,7 @@ import {
   heldPaymentNotice,
   isPayableInvoiceStatus,
   officeNotificationAddress,
+  portalInvoiceListGroup,
   portalInvoiceStanding,
   settledPaymentDisposition,
 } from "../../../supabase/functions/_shared/invoice-payable";
@@ -113,6 +114,50 @@ describe("portalInvoiceStanding: what the homeowner is offered", () => {
     const s = portalInvoiceStanding(inv("sent", 5000.4, 1000.6));
     expect(s.kind).toBe("payable");
     if (s.kind === "payable") expect(Number.isInteger(s.remainingCents)).toBe(true);
+  });
+});
+
+describe("portalInvoiceListGroup: where the homeowner's invoice list files an invoice (IP-19)", () => {
+  // 2026-09-16T12:00:00Z; "yesterday" and "tomorrow" are due dates either side.
+  const now = Date.UTC(2026, 8, 16, 12, 0, 0);
+  const yesterday = Date.UTC(2026, 8, 15);
+  const tomorrow = Date.UTC(2026, 8, 17);
+
+  it("files a fully refunded invoice under closed, not as money owed", () => {
+    expect(portalInvoiceListGroup(inv("refunded", 9000, 0), yesterday, now)).toBe("closed");
+    expect(portalInvoiceListGroup(inv("refunded", 9000, 0), null, now)).toBe("closed");
+  });
+
+  it("files a written-off invoice under closed even when its due date has passed", () => {
+    expect(portalInvoiceListGroup(inv("bad_debt", 7000, 0), yesterday, now)).toBe("closed");
+  });
+
+  it("files a part-paid invoice under open, and past due only once its due date has passed", () => {
+    expect(portalInvoiceListGroup(inv("partial", 10000, 4000), tomorrow, now)).toBe("open");
+    expect(portalInvoiceListGroup(inv("partial", 10000, 4000), null, now)).toBe("open");
+    expect(portalInvoiceListGroup(inv("sent", 12000, 0), yesterday, now)).toBe("past_due");
+  });
+
+  it("files paid, and a partially refunded invoice with nothing left to pay, under paid", () => {
+    expect(portalInvoiceListGroup(inv("paid", 3000, 3000), yesterday, now)).toBe("paid");
+    expect(portalInvoiceListGroup(inv("partially_refunded", 9000, 9000), yesterday, now)).toBe("paid");
+    expect(portalInvoiceListGroup(inv("partially_refunded", 9000, 3000), tomorrow, now)).toBe("open");
+  });
+
+  it("files void and unknown statuses under closed, and leaves a draft out of the list", () => {
+    expect(portalInvoiceListGroup(inv("void", 6000, 0), yesterday, now)).toBe("closed");
+    expect(portalInvoiceListGroup(inv("overdue", 6000, 0), yesterday, now)).toBe("closed");
+    expect(portalInvoiceListGroup(inv(null, 6000, 0), null, now)).toBe("closed");
+    expect(portalInvoiceListGroup(inv("draft", 5000, 0), yesterday, now)).toBeNull();
+  });
+
+  it("agrees with portalInvoiceStanding on every invoice_status value", () => {
+    for (const s of INVOICE_STATUS_ENUM) {
+      const standing = portalInvoiceStanding(inv(s, 5000, 0)).kind;
+      const group = portalInvoiceListGroup(inv(s, 5000, 0), tomorrow, now);
+      const expected = standing === "hidden" ? null : standing === "payable" ? "open" : standing === "paid" ? "paid" : "closed";
+      expect(group, s).toBe(expected);
+    }
   });
 });
 
