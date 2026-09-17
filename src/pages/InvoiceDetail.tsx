@@ -34,6 +34,7 @@ import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { useOfflineSync } from "@/hooks/useOfflineSync";
 import { WifiOff } from "lucide-react";
 import { parseDateOnly } from "@/lib/date-only";
+import { extractEdgeFunctionError } from "@/lib/edge-errors";
 
 const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: string }> = {
   draft: { label: "Draft", dotColor: "bg-muted-foreground", bgColor: "bg-muted" },
@@ -236,8 +237,10 @@ export default function InvoiceDetail() {
       const { data, error } = await supabase.functions.invoke("manage-invoices", {
         body: { action, invoice_id: id },
       });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
+      // The function's own words ("The Stripe copy of this invoice has a
+      // different total...", "This invoice changed while it was syncing..."),
+      // not the SDK's "Edge Function returned a non-2xx status code".
+      if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
       toast({
         // "Marked as sent", not "Invoice sent". finalize does NOT email anyone —
         // it records that the invoice went out. Saying "sent" here is how the
@@ -842,15 +845,21 @@ export default function InvoiceDetail() {
               custom_message: body || undefined,
             },
           });
-          if (error) {
-            toast({ title: "Error", description: error.message, variant: "destructive" });
-            throw error;
+          // A refusal (a void or written-off invoice) comes back as a 409 with
+          // the reason in its body; show that, not the SDK's status line.
+          if (error || data?.error) {
+            const message = await extractEdgeFunctionError(error, data);
+            toast({ title: "Error", description: message, variant: "destructive" });
+            throw new Error(message);
           }
-          if (data?.error) {
-            toast({ title: "Error", description: data.error, variant: "destructive" });
-            throw new Error(data.error);
+          // The email is out, but something after it did not land (the
+          // invoice could not be marked sent). Not an error: the customer has
+          // the link. The office is told what to do.
+          if (data?.warning) {
+            toast({ title: "Email sent", description: data.warning });
+          } else {
+            toast({ title: "Invoice sent" });
           }
-          toast({ title: "Invoice sent" });
           queryClient.invalidateQueries({ queryKey: ["invoice", id] });
           queryClient.invalidateQueries({ queryKey: ["invoices"] });
         }}

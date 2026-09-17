@@ -184,6 +184,7 @@ export default function Payments() {
   const [confirmCancelSubId, setConfirmCancelSubId] = useState<string | null>(null);
   const setupHandledRef = useRef(false);
   const subSuccessHandledRef = useRef(false);
+  const subCheckoutHandledRef = useRef(false);
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
@@ -634,7 +635,27 @@ export default function Payments() {
     }
   }, [searchParams]);
 
-  // Handle subscription success redirect
+  // An office-started enrollment Checkout returns here. stripe-webhook records
+  // the subscription in the background, so the list is refreshed now and once
+  // more a few seconds later, and nothing is read from the URL but the flag.
+  useEffect(() => {
+    if (searchParams.get("sub_checkout") !== "complete" || subCheckoutHandledRef.current) return;
+    subCheckoutHandledRef.current = true;
+    toast({ title: "Enrollment received. It will appear in the list within a minute." });
+    queryClient.invalidateQueries({ queryKey: ["customer-subscriptions"] });
+    // Not cleared on unmount: the refresh is harmless if the page has gone.
+    window.setTimeout(() => {
+      queryClient.invalidateQueries({ queryKey: ["customer-subscriptions"] });
+    }, 5_000);
+    navigate("/payments?tab=subscriptions", { replace: true });
+  }, [searchParams, navigate, queryClient, toast]);
+
+  // Handle subscription success redirect.
+  //
+  // Only Checkout sessions created before stripe-webhook recorded enrollments
+  // still return with sub_success (a session lives 24 hours); newer ones return
+  // with sub_checkout above and carry nothing for this to act on. This can be
+  // removed once those have expired.
   useEffect(() => {
     if (subSuccessHandledRef.current) return;
     const subSuccess = searchParams.get("sub_success");

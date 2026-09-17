@@ -232,7 +232,17 @@ serve(async (req) => {
           .select()
           .single();
 
-        if (insertError) throw insertError;
+        if (insertError) {
+          // The Stripe draft already exists and auto_advance would finalize and
+          // email it within the hour, billing a customer for an invoice the CRM
+          // never recorded. Take it back out before reporting the failure.
+          try {
+            await stripe.invoices.del(stripeInvoice.id);
+          } catch (delErr) {
+            console.error(`[RECURRING] Could not delete Stripe draft ${stripeInvoice.id} after the invoice insert failed: ${describeError(delErr)}`);
+          }
+          throw insertError;
+        }
 
         // Save line item. Same tenant rule as the invoice above: company_id is
         // NOT NULL on invoice_line_items and the service-role default is NULL.
@@ -246,7 +256,25 @@ serve(async (req) => {
           unit_amount: amount,
           amount: amount,
         });
-        if (lineItemError) throw lineItemError;
+        if (lineItemError) {
+          // An invoice with a total and no line under it, and a Stripe draft
+          // about to be sent for it. Both go, and the run reports the config.
+          const { error: undoErr } = await supabase
+            .from("invoices")
+            .delete()
+            .eq("id", invoice.id)
+            .eq("company_id", cfg.company_id)
+            .eq("status", "draft");
+          if (undoErr) {
+            console.error(`[RECURRING] Could not remove invoice ${invoice.id} after its line item was refused: ${describeError(undoErr)}`);
+          }
+          try {
+            await stripe.invoices.del(stripeInvoice.id);
+          } catch (delErr) {
+            console.error(`[RECURRING] Could not delete Stripe draft ${stripeInvoice.id} after the line item was refused: ${describeError(delErr)}`);
+          }
+          throw lineItemError;
+        }
 
         // Finalize and send via Stripe
         try {
@@ -254,7 +282,7 @@ serve(async (req) => {
           if (finalized.status === "open") {
             await stripe.invoices.sendInvoice(stripeInvoice.id);
           }
-          await supabase
+          const { error: sentErr } = await supabase
             .from("invoices")
             .update({
               status: finalized.status === "paid" ? "paid" : "sent",
@@ -263,16 +291,27 @@ serve(async (req) => {
               amount_paid: finalized.amount_paid,
             })
             .eq("id", invoice.id);
+          if (sentErr) {
+            // Stripe has emailed the customer; the CRM still reads draft.
+            console.error(`[RECURRING] Invoice ${invoice.id} finalized at Stripe but not recorded as sent: ${describeError(sentErr)}`);
+          }
         } catch (sendErr) {
           console.log(`[RECURRING] Created invoice ${invoice.id} but failed to send: ${sendErr}`);
           // Invoice is still created as draft
         }
 
         // Mark as generated
-        await supabase
+        const { error: markGeneratedErr } = await supabase
           .from("recurring_invoice_configs")
           .update({ last_generated_at: new Date().toISOString() })
           .eq("id", cfg.id);
+        if (markGeneratedErr) {
+          // The invoice exists, but a same-day rerun would not know it. Say so
+          // in the run's result rather than only in the log.
+          const msg = `invoice ${invoice.id} generated but last_generated_at not saved: ${describeError(markGeneratedErr)}`;
+          console.error(`[RECURRING] ${cfg.id}: ${msg}`);
+          errors.push(`${cfg.id}: ${msg}`);
+        }
 
         console.log(`[RECURRING] Generated invoice for ${customer.name} - $${(amount / 100).toFixed(2)}`);
         generated++;

@@ -49,6 +49,9 @@ interface LineItemInput {
   unit_amount: number;
 }
 
+/** What the office is told when the invoice saved but its property links did not. */
+const LINKS_FAILED = "Invoice saved, but its properties could not be linked. Pick them again.";
+
 export default function InvoiceCreate() {
   const { isAdmin, isManager, user } = useAuth();
   const canAccess = isAdmin || isManager;
@@ -790,15 +793,21 @@ export default function InvoiceCreate() {
         }
         // Sync property links, but only when the existing ones were actually
         // read — deleting against a failed read is how links got destroyed.
+        // Both writes are checked: a failed one used to be silent, and the
+        // invoice then showed properties that were never linked, or none.
+        let linkFailed = false;
         if (linksLoaded) {
-          await supabase.from("invoice_locations").delete().eq("invoice_id", editId);
-          if (selectedLocationIds.length > 0) {
-            await supabase.from("invoice_locations").insert(
+          const { error: unlinkErr } = await supabase.from("invoice_locations").delete().eq("invoice_id", editId);
+          linkFailed = !!unlinkErr;
+          if (!unlinkErr && selectedLocationIds.length > 0) {
+            const { error: relinkErr } = await supabase.from("invoice_locations").insert(
               selectedLocationIds.map((lid) => ({ invoice_id: editId, property_id: lid }))
             );
+            linkFailed = !!relinkErr;
           }
         }
-        toast({ title: "Invoice updated" });
+        // One toast shows at a time, so a link failure takes the success's place.
+        toast(linkFailed ? { title: LINKS_FAILED, variant: "destructive" } : { title: "Invoice updated" });
         queryClient.invalidateQueries({ queryKey: ["invoices"] });
         queryClient.invalidateQueries({ queryKey: ["invoice", editId] });
         if (enrollSubscription) await generateSubscriptionInvite();
@@ -834,10 +843,12 @@ export default function InvoiceCreate() {
         }
 
         const newInvoiceId = data?.invoice?.id;
+        let linkFailed = false;
         if (newInvoiceId && selectedLocationIds.length > 0) {
-          await supabase.from("invoice_locations").insert(
+          const { error: linkErr } = await supabase.from("invoice_locations").insert(
             selectedLocationIds.map((lid) => ({ invoice_id: newInvoiceId, property_id: lid }))
           );
+          linkFailed = !!linkErr;
         }
 
         if (andSend && data?.invoice?.id) {
@@ -859,6 +870,8 @@ export default function InvoiceCreate() {
           toast({ title: "Invoice saved as draft" });
           logActivity({ action: "created", entityType: "invoice", entityId: data?.invoice?.id, entityLabel: subject || "Invoice" });
         }
+        // Shown last: one toast shows at a time, and this is the one to act on.
+        if (linkFailed) toast({ title: LINKS_FAILED, variant: "destructive" });
 
         queryClient.invalidateQueries({ queryKey: ["invoices"] });
         if (enrollSubscription) {
@@ -1641,7 +1654,7 @@ export default function InvoiceCreate() {
                         type="number"
                         min={1}
                         value={li.quantity}
-                        onChange={(e) => updateLineItem(idx, "quantity", parseInt(e.target.value) || 1)}
+                        onChange={(e) => updateLineItem(idx, "quantity", Math.max(1, parseInt(e.target.value) || 1))}
                         className="h-14 pt-6 pb-2 text-[15px]"
                       />
                     </div>

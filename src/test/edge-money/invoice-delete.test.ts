@@ -224,12 +224,15 @@ describe("manage-invoices enforces the delete rule", () => {
   });
 
   it("sync never demotes an issued invoice back to draft", () => {
+    // The rule itself is _shared/invoice-sync.ts (IP-16), pinned by
+    // invoice-sync.test.ts: "an issued invoice is never demoted to draft".
+    // Here: sync writes nothing but that merge's patch.
     const block = action("sync", "void");
-    expect(block).toMatch(/const keepIssuedStatus\s*=\s*mappedStatus === "draft" && inv\.status !== "draft"/);
-    const writes = [...block.matchAll(/updateData\.status =/g)];
-    expect(writes.length, "sync writes the status in more than one place").toBe(1);
-    const guard = /if \(([^)]*)\)\s*\{\s*updateData\.status = /.exec(block);
-    expect(guard?.[1], "the status write is not guarded").toContain("!keepIssuedStatus");
+    expect(block).toMatch(/const merge = mergeStripeInvoiceSync\(/);
+    const writes = [...block.matchAll(/\.update\(/g)];
+    expect(writes.length, "sync writes the invoice in more than one place").toBe(1);
+    expect(block).toMatch(/\.update\(\{[^}]*status: merge\.patch\.status,/);
+    expect(block).not.toMatch(/status:\s*"draft"/);
   });
 });
 

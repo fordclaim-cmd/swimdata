@@ -127,6 +127,42 @@ const MONEY_GUARDS = [
     covers:
       "only an owner's draft with nothing paid and no payments row is deleted (IP-04); a draft is issued before any Stripe object can move its money and released only on a charge that moved nothing; sync never demotes an issued invoice; the edit screen offers Delete only where the rule allows it.",
   },
+  {
+    test: "src/test/edge-money/invoice-lines.test.ts",
+    module: "supabase/functions/_shared/invoice-lines.ts",
+    covers:
+      "the wire lines are judged before any write (IP-15): no quantity of 0 or less, whole cents per line, no total below zero, and the total is the amount_due Create Invoice computes.",
+  },
+  {
+    test: "src/test/edge-money/invoice-send.test.ts",
+    module: "supabase/functions/_shared/invoice-send.ts",
+    covers:
+      "emailing an invoice marks only a draft sent and refuses void, written-off and refunded ones (IP-13); a Stripe twin is finalized only for a now-sent, unpaid invoice whose total it matches.",
+  },
+  {
+    test: "src/test/edge-money/invoice-sync.test.ts",
+    module: "supabase/functions/_shared/invoice-sync.ts",
+    covers:
+      "Sync keeps card fees, counter payments, write-offs and refunds recorded here (IP-16); a draft on either side keeps the local total; an issued invoice is never demoted to draft.",
+  },
+  {
+    test: "src/test/edge-money/invoice-writes-wired.test.ts",
+    module: "supabase/functions/manage-invoices/index.ts",
+    covers:
+      "update refuses a non-draft, a draft with money and an issued Stripe twin before any write, and replaces lines insert-then-compare-and-set-then-delete (IP-09, IP-15); create removes an invoice whose lines were refused; send_portal_email marks sent only after the email and finalizes the twin last (IP-13); finalize never overwrites the local total; sync writes only the merge, as a compare-and-set (IP-16).",
+  },
+  {
+    test: "src/test/edge-money/subscription-enrollment.test.ts",
+    module: "supabase/functions/_shared/subscription-enrollment.ts",
+    covers:
+      "a Checkout enrollment is recorded only for the event's tenant and a subscription-mode session (IP-06); basil item-level periods never throw; a monthly Price is reused only when it and its product are active.",
+  },
+  {
+    test: "src/test/edge-money/subscription-enrollment-wired.test.ts",
+    module: "supabase/functions/stripe-webhook/index.ts",
+    covers:
+      "the webhook records subscription_invite sessions before the settle gate, reads the customer and property inside the event's tenant and writes nothing on a mismatch (IP-06); both enrollment actions tag the subscription, return to pages the reader can open and reuse one Price per property.",
+  },
 ];
 
 /**
@@ -177,6 +213,29 @@ const LEDGER_WRITER_FILES = [
   "supabase/functions/_shared/payment-emails.ts",
 ];
 
+/**
+ * The files invoice-writes-wired.test.ts reads BY PATH to prove the invoice
+ * writers refuse before they write and check every write (IP-09, IP-13, IP-15,
+ * IP-16), and that the invoice page shows the refusals in words.
+ */
+const INVOICE_WRITER_FILES = [
+  "supabase/functions/manage-invoices/index.ts",
+  "supabase/functions/generate-recurring-invoices/index.ts",
+  "src/pages/InvoiceDetail.tsx",
+];
+
+/**
+ * The files subscription-enrollment-wired.test.ts reads BY PATH to prove a
+ * monthly-billing enrollment is recorded by the webhook for its own tenant, and
+ * that its Checkout sessions return to pages the reader can open (IP-06).
+ */
+const ENROLLMENT_FILES = [
+  "supabase/functions/manage-invoices/index.ts",
+  "supabase/functions/stripe-webhook/index.ts",
+  "src/pages/Payments.tsx",
+  "src/App.tsx",
+];
+
 for (const g of MONEY_GUARDS) {
   if (!fs.existsSync(path.join(ROOT, g.test))) fail(`missing money guard: ${g.test}`);
   if (!fs.existsSync(path.join(ROOT, g.module))) fail(`missing module under guard: ${g.module}`);
@@ -199,6 +258,16 @@ for (const f of DELETE_GUARD_FILES) {
 for (const f of LEDGER_WRITER_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing ledger-writer file: ${f} -- ledger-writers-wired.test.ts reads it by path.`);
+  }
+}
+for (const f of INVOICE_WRITER_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing invoice-writer file: ${f} -- invoice-writes-wired.test.ts reads it by path.`);
+  }
+}
+for (const f of ENROLLMENT_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing enrollment file: ${f} -- subscription-enrollment-wired.test.ts reads it by path.`);
   }
 }
 
