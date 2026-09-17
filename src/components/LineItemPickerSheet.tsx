@@ -1,6 +1,6 @@
 import { useState, useMemo } from "react";
 import { X, Plus, Search, SlidersHorizontal, Check } from "lucide-react";
-import { useProductsServices, productPrice, type ProductService } from "@/hooks/use-products-services";
+import { useProductsServices, productCost, productPrice, type ProductService } from "@/hooks/use-products-services";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -22,6 +22,12 @@ export interface PickedLineItem {
   detailDescription: string;
   quantity: number;
   unit_amount: number;
+  /**
+   * The catalogue's cost in dollars, per productCost: 0 when the row has no
+   * known cost, and for a line typed by hand. JobCreate saves it as the line's
+   * cost; it used to reuse unit_amount, so a picked job line cost its price.
+   */
+  unit_cost: number;
   product_id: string | null;
 }
 
@@ -63,6 +69,7 @@ export default function LineItemPickerSheet({ open, onOpenChange, onItemsSelecte
         detailDescription: p.description || "",
         quantity: 1,
         unit_amount: productPrice(p),
+        unit_cost: productCost(p),
         // The row this line was priced from, carried through instead of thrown
         // away with the rest of the record.
         product_id: p.id,
@@ -83,6 +90,8 @@ export default function LineItemPickerSheet({ open, onOpenChange, onItemsSelecte
       detailDescription: item.description,
       quantity: item.quantity,
       unit_amount: item.unit_price,
+      // The create sheet collects no cost, so it is unknown.
+      unit_cost: 0,
       // Genuinely null: AddLineItemSheet's onSave hands back the typed values
       // only. Even when it ticks "save to catalog" it does not return the id of
       // the row it inserted, so there is nothing truthful to put here. Matching
