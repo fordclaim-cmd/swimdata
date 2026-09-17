@@ -105,8 +105,19 @@ export default function LeadCommentsPanel({ customerId }: { customerId: string }
   }
 
   async function remove(id: string) {
-    const { error } = await supabase.from("customer_comments").delete().eq("id", id);
+    // A delete that RLS refuses matches no rows and returns no error, so ask for
+    // the deleted row back and treat none as a refusal.
+    const { data, error } = await supabase
+      .from("customer_comments")
+      .delete()
+      .eq("id", id)
+      .select("id");
     if (error) { toast.error("Could not delete comment"); return; }
+    if (!data?.length) {
+      toast.error("You may not have permission to delete this comment");
+      queryClient.invalidateQueries({ queryKey: ["customer-comments", customerId] });
+      return;
+    }
     queryClient.invalidateQueries({ queryKey: ["customer-comments", customerId] });
   }
 

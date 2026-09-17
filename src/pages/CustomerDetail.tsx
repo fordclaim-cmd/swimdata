@@ -1539,8 +1539,14 @@ export default function CustomerDetail() {
                                 className="h-7 w-7"
                                 onClick={async () => {
                                   if (!window.confirm("Delete this note?")) return;
-                                  const { error } = await supabase.from("customer_comments").delete().eq("id", n.id);
+                                  // A delete that RLS refuses matches no rows and returns no error.
+                                  const { data, error } = await supabase.from("customer_comments").delete().eq("id", n.id).select("id");
                                   if (error) { toast({ title: "Could not delete note", variant: "destructive" }); return; }
+                                  if (!data?.length) {
+                                    toast({ title: "Note not deleted", description: "You may not have permission to remove this note.", variant: "destructive" });
+                                    refetchNotes();
+                                    return;
+                                  }
                                   refetchNotes();
                                   toast({ title: "Note deleted" });
                                 }}
@@ -2045,11 +2051,17 @@ export default function CustomerDetail() {
               onClick={async () => {
                 if (!id || !user) return;
                 setNoteSaving(true);
-                const { error } = editingNoteId
-                  ? await supabase.from("customer_comments").update({ body: noteBody.trim(), property_id: noteLocationId || null }).eq("id", editingNoteId)
-                  : await supabase.from("customer_comments").insert({ customer_id: id!, user_id: user.id, body: noteBody.trim(), property_id: noteLocationId || null });
+                // An edit that RLS refuses matches no rows and returns no error, so
+                // both writes return the row and an empty result is a refusal.
+                const { data, error } = editingNoteId
+                  ? await supabase.from("customer_comments").update({ body: noteBody.trim(), property_id: noteLocationId || null }).eq("id", editingNoteId).select("id")
+                  : await supabase.from("customer_comments").insert({ customer_id: id!, user_id: user.id, body: noteBody.trim(), property_id: noteLocationId || null }).select("id");
                 setNoteSaving(false);
                 if (error) { toast({ title: "Could not save note", variant: "destructive" }); return; }
+                if (!data?.length) {
+                  toast({ title: "Note not saved", description: "You can only edit your own notes.", variant: "destructive" });
+                  return;
+                }
                 setNoteOpen(false);
                 setNoteBody("");
                 setNoteLocationId("");
