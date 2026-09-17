@@ -625,7 +625,13 @@ Deno.serve(async (req) => {
       if (!invoice_id) return json({ error: "invoice_id required" }, 400);
       const { data: invoice, error: invoiceErr } = await supabase
         .from("invoices")
-        .select("*, invoice_line_items(*)")
+        // The columns a homeowner may read, by name. This was `*`, which under
+        // the service role handed the link holder the void and write-off
+        // reasons, the ids of the staff who created, voided or wrote it off, and
+        // the Stripe ids (QT-07). status, amount_due and amount_paid are
+        // portalInvoiceStanding's inputs; accept_card and accept_ach decide the
+        // methods offered (IP-21). portal-document-columns.test.ts pins the list.
+        .select("id, invoice_number, status, description, notes, amount_due, amount_paid, subtotal_cents, tax_cents, currency, issued_at, due_date, sent_at, paid_at, voided_at, created_at, property_id, accept_card, accept_ach, invoice_line_items(id, description, quantity, unit_amount, amount, taxable, sort_order)")
         .eq("id", invoice_id)
         .eq("customer_id", customerId)
         .maybeSingle();
@@ -1195,7 +1201,12 @@ Deno.serve(async (req) => {
       if (!quote_id) return json({ error: "quote_id required" }, 400);
       const { data: quote, error: quoteErr } = await supabase
         .from("quotes")
-        .select("*, quote_line_items(*)")
+        // The columns a homeowner may read, by name. This was `*`, which under
+        // the service role sent the office's internal_notes, created_by,
+        // decline_reason and the tenant and work-order ids to anyone holding the
+        // link (QT-07). Everything the view update, the deposit arithmetic below
+        // and the page read is here; portal-document-columns.test.ts pins it.
+        .select("id, quote_number, subject, status, notes, contract_text, amount_total, subtotal_cents, tax_cents, discount_amount, tax_rate, deposit_mode, deposit_type, deposit_value, deposit_paid_cents, valid_until, sent_at, viewed_at, approved_at, declined_at, converted_at, created_at, quote_line_items(id, description, quantity, unit_amount, amount, taxable, sort_order)")
         .eq("id", quote_id)
         .eq("customer_id", customerId)
         .maybeSingle();
