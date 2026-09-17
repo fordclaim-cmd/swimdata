@@ -32,6 +32,7 @@ import { paginateAll } from "@/lib/paginate";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { reportDbError } from "@/lib/db-errors";
 import { toDollars } from "@/lib/money";
+import { clockInRefusal, jobTakesNewTime } from "@/lib/job-clock";
 import { cn } from "@/lib/utils";
 
 import { Badge } from "@/components/ui/badge";
@@ -1297,6 +1298,44 @@ export default function JobDetail() {
   const handleClockIn = useCallback(async () => {
     if (!id || !myProfileId) return;
     setClockBusy(true);
+    // Re-read the job before starting a clock. `trashed` and the status this
+    // page rendered with were loaded when it opened, and a phone left on this
+    // page keeps them: that is how a stale tab booked payroll onto a job the
+    // office had since put in the trash. The database does not refuse it
+    // either, because a soft-deleted job still satisfies the foreign key.
+    /* soft-delete-ok: reads deleted_at ON PURPOSE and refuses on it -- the page-load trashed flag is what let a stale tab book payroll onto a deleted job */
+    const { data: current, error: currentError } = await supabase
+      .from("jobs")
+      .select("id, deleted_at, status")
+      .eq("id", id)
+      .maybeSingle();
+    if (currentError) {
+      // A read that failed is not "the job is fine". Not starting a clock is
+      // recoverable; starting one on a deleted job is money.
+      setClockBusy(false);
+      toast({
+        title: "Couldn't clock in",
+        description: reportDbError("job clock-in", currentError, {
+          fallback: "Your time wasn't started. Please try again.",
+        }),
+        variant: "destructive",
+      });
+      return;
+    }
+    const refusal = clockInRefusal(current);
+    if (refusal) {
+      setClockBusy(false);
+      toast({
+        title: "Can't clock in on this job",
+        description:
+          refusal.reason === "missing" ? "This job isn't available any more. Reload the page." : refusal.message,
+        variant: "destructive",
+      });
+      // Bring the page up to date, so the trash banner or the closed status
+      // explains the refusal instead of the stale controls that allowed it.
+      void refetchJob();
+      return;
+    }
     const { data, error } = await supabase
       .from("job_time_entries")
       .insert({ job_id: id, agent_id: myProfileId })
@@ -1337,7 +1376,7 @@ export default function JobDetail() {
     }
     toast({ title: "Clocked in" });
     invalidateClock();
-  }, [id, myProfileId, toast, invalidateClock]);
+  }, [id, myProfileId, toast, invalidateClock, refetchJob]);
 
   const handleClockOut = useCallback(
     async (entryId: string) => {
@@ -1653,7 +1692,10 @@ export default function JobDetail() {
 
   // A tech clocks in from the job page because the job page IS the field
   // surface for a job: RouteStopRow navigates job stops to /jobs/:id.
-  const jobOpen = job.status !== "complete" && job.status !== "cancelled";
+  // Only complete and cancelled close the clock (jobTakesNewTime says why
+  // invoiced does not). handleClockIn re-checks the same rule against the job
+  // as it is now, so the button and the refusal cannot disagree.
+  const jobOpen = jobTakesNewTime(job.status);
 
   // Guarded HERE rather than at each button, because three surfaces call it:
   // the header, the mobile bar and the Schedule & Billing card.
@@ -1684,13 +1726,16 @@ export default function JobDetail() {
   const clockedInHere = !!myOpenEntry && myOpenEntry.jobId === job.id;
 
   /**
-   * A trashed job takes no NEW time — the entry is payroll and the total feeds
-   * the margin card. But a clock ALREADY running on it must stay stoppable:
+   * A trashed, completed or cancelled job takes no NEW time — the entry is
+   * payroll and the total feeds the margin card. But a clock ALREADY running on
+   * it must stay stoppable, whichever of those happened after clock-in:
    * `canClock` is the single flag JobCostTracking uses for both directions, so
    * dropping it outright would leave the tech with a running timer and no
-   * control to end it, which is the one failure the clock cannot have.
+   * control to end it, which is the one failure the clock cannot have. The old
+   * `jobOpen && ...` did exactly that when the office completed or cancelled
+   * the job under a running clock.
    */
-  const canClock = jobOpen && !!myProfileId && (!trashed || clockedInHere);
+  const canClock = !!myProfileId && (clockedInHere || (jobOpen && !trashed));
 
   const trashedOnLabel = (() => {
     if (!job.deleted_at) return null;

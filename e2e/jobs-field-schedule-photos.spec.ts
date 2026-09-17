@@ -1526,7 +1526,7 @@ test.describe("phone", () => {
   }, testInfo) => {
     test.fail(
       test.info().project.name === "mobile",
-      "Known bug T-jobs-field-schedule-photos-24, S-jobs-clock-in-detail, S-chain-trash-fence-route-clock: the job page's Clock In books time on a job trashed after the page loaded, and a trashed job's visit stays on today's route",
+      "Known bug T-jobs-field-schedule-photos-24, S-chain-trash-fence-route-clock: a trashed job's linked visit stays on today's route",
     );
     test.setTimeout(300_000);
     adoptCleanupPage(signedIn);
@@ -1602,6 +1602,9 @@ test.describe("phone", () => {
       })
       .catch(() => null);
     await barClockIn.click();
+    await expect
+      .soft(tech.getByText("Can't clock in on this job").first(), "the stale job tab's Clock In did not say why it refused")
+      .toBeVisible({ timeout: 10_000 });
     await inserted;
     const stray = await entriesFor();
     expect
