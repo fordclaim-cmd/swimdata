@@ -22,6 +22,15 @@
  *      two writers racing on one refund apply it once.
  *   3. The invoice moves by that DELTA, never by a recomputed total, and the
  *      deposit un-credit on a quote uses what the invoice write actually applied.
+ *   4. Money the invoice never counted goes back first (XC-06 review). A
+ *      payment on a Stripe-hosted invoice is settled by max(local amount_paid,
+ *      Stripe's net figure), because the local figure may already hold it. So
+ *      a homeowner who pays the hosted invoice after paying in the portal has a
+ *      linked payments row whose money amount_paid never took in. Taking a
+ *      refund of that duplicate off amount_paid turned a paid invoice
+ *      "refunded" while the portal's money was still collected. What this
+ *      invoice's ledger holds beyond amount_paid is given back before
+ *      amount_paid moves (unappliedLedgerCents, refundDeltaNetOfUnapplied).
  *
  * The surcharge. Some writers book the card fee onto the invoice (a fee line,
  * with amount_due and amount_paid both raised by it: auto_charge, collect_payment
@@ -150,6 +159,73 @@ export function invoiceAfterRefund(
     status: newPaid === 0 ? "refunded" : "partially_refunded",
     appliedBaseCents: Math.max(0, paid - newPaid - (due - newDue)),
   };
+}
+
+/** A payments row LINKED to the invoice a refund is being taken off. */
+export interface InvoiceLedgerEntry {
+  id: string;
+  amount_cents: number | null;
+  net_cents: number | null;
+  refunded_cents: number | null;
+  status: string | null;
+}
+
+/** payment_status values of money that settled. A pending or failed row never raised amount_paid. */
+const SETTLED_PAYMENT_STATUSES = ["succeeded", "partially_refunded", "refunded"];
+
+/**
+ * How much of an invoice's ledger amount_paid never took in, as seen by the
+ * refund of `refunding`, whose ledger row has already moved.
+ *
+ * `rows` are this company's payments rows with invoice_id = the invoice, read
+ * AFTER the invoice (see the ordering note in both writers). Each counts its
+ * net_cents less what is refunded on it. net_cents leaves out a card fee, so a
+ * row whose fee was booked onto the invoice counts for less than it put there:
+ * the answer can only be too small, and too small is today's behaviour.
+ *
+ * The refunded row counts back only THIS refund's own step, not the figure it
+ * was read at: a later refund of the same row may already have reached the
+ * invoice, and reading the row from `fromCents` would call that refund money
+ * the invoice never counted.
+ *
+ * 0 when the refunded row is not in this invoice's ledger (a held row, one
+ * matched through its Stripe invoice, a manual refund): its money was never in
+ * the sum, so it may not use up other rows' excess.
+ */
+export function unappliedLedgerCents(
+  amountPaidCents: number | null,
+  rows: readonly InvoiceLedgerEntry[],
+  refunding: { rowId: string; fromCents: number; toCents: number },
+): number {
+  const settled = (r: InvoiceLedgerEntry) => typeof r.status === "string" && SETTLED_PAYMENT_STATUSES.includes(r.status);
+  const own = rows.find((r) => r.id === refunding.rowId);
+  if (!own || !settled(own)) return 0;
+  const step = Math.max(0, whole(refunding.toCents) - whole(refunding.fromCents));
+  let ledger = 0;
+  for (const r of rows) {
+    if (!settled(r)) continue;
+    const refunded = r.id === refunding.rowId ? Math.max(0, whole(r.refunded_cents) - step) : whole(r.refunded_cents);
+    ledger += Math.max(0, whole(r.net_cents) - Math.min(refunded, whole(r.amount_cents)));
+  }
+  return Math.max(0, ledger - whole(amountPaidCents));
+}
+
+/**
+ * A refund's invoice delta once the money the invoice never counted has gone
+ * back first. Only the base share is absorbed: a card fee booked onto the
+ * invoice raised amount_due and amount_paid together, so its share still comes
+ * off both, and uncounted money (a hosted payment, which carries no fee of ours)
+ * is never fee.
+ */
+export function refundDeltaNetOfUnapplied(
+  delta: { paidDeltaCents: number; dueDeltaCents: number },
+  unappliedCents: number,
+): { paidDeltaCents: number; dueDeltaCents: number } {
+  const paid = whole(delta.paidDeltaCents);
+  const due = whole(delta.dueDeltaCents);
+  const fee = Math.min(paid, due);
+  const base = Math.max(0, paid - fee - whole(unappliedCents));
+  return { paidDeltaCents: base + fee, dueDeltaCents: due };
 }
 
 /** How every writer that books the card fee onto an invoice starts the line's description. */
