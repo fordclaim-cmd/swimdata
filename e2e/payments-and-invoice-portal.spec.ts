@@ -505,6 +505,11 @@ const GUARDED_FUNCTIONS: Record<string, { status: number; json: unknown }> = {
 interface StripeStubOptions {
   /** What stripe.confirmPayment reports. ACH commonly comes back "processing". */
   confirmStatus?: string;
+  /**
+   * An error stripe.confirmPayment answers instead, as Stripe.js does for an
+   * intent that can no longer be confirmed (payment_intent_unexpected_state).
+   */
+  confirmError?: { code: string; message: string; paymentIntentStatus?: string };
   /** The SetupIntent id stripe.confirmSetup reports as succeeded. */
   setupIntentId?: string;
 }
@@ -531,6 +536,17 @@ function stripeJsStub(o: StripeStubOptions): string {
       retrievePaymentIntent: () => Promise.resolve({}),
       confirmPayment: () => {
         window.__e2eConfirmPayment = (window.__e2eConfirmPayment || 0) + 1;
+        const confirmError = ${JSON.stringify(o.confirmError ?? null)};
+        if (confirmError) {
+          return Promise.resolve({
+            error: {
+              type: "invalid_request_error",
+              code: confirmError.code,
+              message: confirmError.message,
+              payment_intent: { id: "pi_e2e_stub", status: confirmError.paymentIntentStatus || "canceled" },
+            },
+          });
+        }
         return Promise.resolve({ paymentIntent: { id: "pi_e2e_stub", status: ${JSON.stringify(o.confirmStatus ?? "processing")} } });
       },
       confirmSetup: () => {
@@ -1936,6 +1952,87 @@ test.describe("portal: paying an invoice, intercepted", () => {
     await page.waitForTimeout(1_000);
     const offeredAgain = (await pay.count()) > 0 && (await pay.first().isEnabled());
     expect.soft(offeredAgain, "Pay is offered again for a bank payment that is already processing").toBe(false);
+    expect(outbound.stripeLeaks).toEqual([]);
+  });
+
+  test("a second tab whose form was cancelled because a bank payment is clearing explains it instead of failing", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, true);
+    const token = await seedPortalToken(page, customer.id);
+    const inv = await seedInvoice(page, customer.id, { label: `${tag} second tab`, cents: 5_000 });
+
+    // This page stands in for the second tab. The first tab's bank payment went
+    // to processing, and confirm_payment cancelled every other open portal intent
+    // for the invoice, including the one this form holds, so Stripe.js refuses
+    // to confirm it. Asked again, create_payment_intent answers that the whole
+    // balance is clearing. The cancel itself happens inside client-portal against
+    // Stripe and is pinned by invoice-payable.test.ts and its wiring test.
+    const outbound = await guardOutbound(page, {
+      confirmError: {
+        code: "payment_intent_unexpected_state",
+        message: "This PaymentIntent's payment_method could not be updated because it has a status of canceled.",
+        paymentIntentStatus: "canceled",
+      },
+    });
+    let cancelled = false;
+    const portal = await interceptClientPortal(page, {
+      handlers: {
+        create_payment_intent: () =>
+          cancelled
+            ? {
+                status: 409,
+                json: {
+                  error:
+                    "A bank payment for this invoice is still processing. Bank payments can take a few business days to clear, and nothing more is due until it does.",
+                  code: "invoice_payment_in_flight",
+                  in_flight_cents: 5_000,
+                },
+              }
+            : {
+                status: 200,
+                json: {
+                  client_secret: `pi_e2e_${RUN}_secret_stub`,
+                  payment_intent_id: `pi_e2e_${RUN}`,
+                  base_amount_cents: 5_000,
+                  surcharge_cents: 0,
+                  surcharge_pct: 0,
+                  total_amount_cents: 5_000,
+                },
+              },
+        confirm_payment: refused,
+      },
+    });
+
+    const inFlight = trackPortalInFlight(page);
+    await openPortalInvoice(page, token, inv);
+    const pay = vis(page.getByRole("button", { name: /^Pay \$50\.00$/ }));
+    await expect(pay.first(), "the pay form never rendered").toBeEnabled({ timeout: 20_000 });
+    await portalSettled(portal, inFlight);
+    const intentsBefore = intentsFor(portal, inv.id).length;
+    const readsBefore = portal.filter((c) => c.action === "get_invoice").length;
+
+    cancelled = true;
+    await pay.first().click();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __e2eConfirmPayment?: number }).__e2eConfirmPayment ?? 0), {
+        message: "Pay did not reach stripe.confirmPayment",
+      })
+      .toBe(1);
+
+    await expect
+      .soft(
+        vis(page.locator("aside").getByText(/still processing/i)).first(),
+        "a form cancelled because a bank payment is clearing does not say so",
+      )
+      .toBeVisible({ timeout: 15_000 });
+    expect.soft(portal.filter((c) => c.action === "get_invoice").length, "the invoice was not read again").toBeGreaterThan(readsBefore);
+    expect.soft(intentsFor(portal, inv.id).length, "no new intent was asked for after the cancelled one").toBeGreaterThan(intentsBefore);
+    await page.waitForTimeout(1_500);
+    await expect.soft(vis(page.getByText("Payment failed", { exact: true })), "a cancelled form is reported as a failed payment").toHaveCount(0);
+    await expect.soft(vis(page.getByRole("button", { name: /^Pay \$/ })), "Pay is offered again while a payment is clearing").toHaveCount(0);
+    expect(callsOf(portal, "confirm_payment"), "a refused confirm was reported to the server").toEqual([]);
     expect(outbound.stripeLeaks).toEqual([]);
   });
 

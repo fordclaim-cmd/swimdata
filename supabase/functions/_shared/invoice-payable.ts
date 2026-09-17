@@ -42,6 +42,9 @@ export function isPayableInvoiceStatus(status: string | null | undefined): boole
   return typeof status === "string" && (PAYABLE_INVOICE_STATUSES as readonly string[]).includes(status);
 }
 
+/** What client-portal's create_payment_intent puts in metadata.source. */
+const PORTAL_INTENT_SOURCE = "client_portal";
+
 export type PortalInvoiceStanding =
   | { kind: "payable"; remainingCents: number }
   | { kind: "paid" }
@@ -84,6 +87,24 @@ export function portalInvoiceStanding(inv: {
  *
  * The list API is used rather than Search because Search is eventually
  * consistent, and an intent confirmed seconds ago is exactly the one to find.
+ *
+ * Two things the first version missed, both found in review:
+ *
+ *   - A SUCCEEDED intent counts as clearing until it is written down. For a
+ *     portal bank payment the webhook's payment_intent.succeeded is the only
+ *     writer: the page called confirm_payment days earlier, at "processing",
+ *     and that writes nothing. If a delivery fails (a database error, a
+ *     compare-and-set that lost, a bad deploy), Stripe retries for days, and
+ *     all that time amount_paid still shows the whole balance. Counting only
+ *     "processing" let a reopened invoice charge that balance again. Now a
+ *     succeeded intent stops counting once a payments row carries its id or the
+ *     invoice is stamped with it, which is when amount_paid has it.
+ *   - Every earlier portal intent keeps a live client_secret, because a
+ *     PaymentIntent never expires, and stripe.confirmPayment goes straight to
+ *     Stripe without asking this server. A second tab or device opened before
+ *     the payment could debit the bank again. So once a payment moves money the
+ *     other open portal intents for the invoice are cancelled, and a mint
+ *     cancels any open one asking for more than is still chargeable.
  */
 
 /**
@@ -115,35 +136,130 @@ export function portalInFlightListCreatedGte(invoiceCreatedAt: string | null | u
   return Math.floor(ms / 1000) - 86400;
 }
 
-/** The fields of a Stripe PaymentIntent the in-flight sum reads. */
+/** The fields of a Stripe PaymentIntent the in-flight rules read. */
 export interface PortalInFlightIntent {
+  id?: string | null;
   status?: string | null;
   amount?: number | null;
   metadata?: Record<string, string | undefined> | null;
 }
 
 /**
+ * The statuses in which an intent's client_secret can still be confirmed. A
+ * form holding one of these is a debit waiting to happen.
+ */
+export const PORTAL_OPEN_INTENT_STATUSES = ["requires_payment_method", "requires_confirmation", "requires_action"] as const;
+
+function isOpenIntentStatus(status: string | null | undefined): boolean {
+  return typeof status === "string" && (PORTAL_OPEN_INTENT_STATUSES as readonly string[]).includes(status);
+}
+
+/** Whether this intent pays this one invoice. A batch intent's base covers several invoices and names none. */
+function paysThisInvoice(intent: PortalInFlightIntent, invoiceId: string): boolean {
+  const md = intent.metadata ?? {};
+  return md.invoice_id === invoiceId && md.type !== "invoice_payment_batch";
+}
+
+/** The base an intent was minted for (the surcharge is never credit), else its amount. */
+function intentBaseCents(intent: PortalInFlightIntent): number {
+  const base = Number(intent.metadata?.base_amount_cents);
+  return Number.isInteger(base) && base > 0 ? base : Math.max(0, Math.round(Number(intent.amount) || 0));
+}
+
+/** What is already written down for an invoice: the intents with a payments row, and the one it is stamped with. */
+export interface PortalSettledIntents {
+  bookedIntentIds: ReadonlySet<string>;
+  stampedIntentId: string | null;
+}
+
+/**
  * Cents already clearing for this invoice: the sum over "processing" intents
- * whose metadata names it, by the base they were minted for (the surcharge is
- * never credit), else the intent amount. A batch intent's base covers several
- * invoices and names none, so it is skipped. Null when the list is longer than
- * the cap, which means the read was truncated and the sum cannot be trusted.
+ * that pay it, by base. Null when the list is longer than the cap, which means
+ * the read was truncated and the sum cannot be trusted.
+ *
+ * With `settled`, a "succeeded" intent that pays it counts too until it is
+ * written down: no payments row carries its id and the invoice is not stamped
+ * with it. Any source counts, because the ledger row is what says the money
+ * reached amount_paid. An intent with no id cannot be shown to be booked, so it
+ * counts. Without `settled` a succeeded intent does not count, as before.
  */
 export function portalInvoiceInFlightCents(
   invoiceId: string,
   intents: ReadonlyArray<PortalInFlightIntent>,
+  settled?: PortalSettledIntents,
 ): number | null {
   if (intents.length > PORTAL_IN_FLIGHT_LIST_CAP) return null;
   let cents = 0;
   for (const intent of intents) {
-    if (intent.status !== "processing") continue;
-    const md = intent.metadata ?? {};
-    if (md.invoice_id !== invoiceId) continue;
-    if (md.type === "invoice_payment_batch") continue;
-    const base = Number(md.base_amount_cents);
-    cents += Number.isInteger(base) && base > 0 ? base : Math.max(0, Math.round(Number(intent.amount) || 0));
+    if (!paysThisInvoice(intent, invoiceId)) continue;
+    if (intent.status === "processing") {
+      cents += intentBaseCents(intent);
+    } else if (intent.status === "succeeded" && settled) {
+      const id = intent.id;
+      const writtenDown = typeof id === "string" && id !== "" &&
+        (settled.bookedIntentIds.has(id) || id === settled.stampedIntentId);
+      if (!writtenDown) cents += intentBaseCents(intent);
+    }
   }
   return cents;
+}
+
+/**
+ * The succeeded intents for this invoice whose ledger rows have to be looked
+ * for, each once. The stamped intent needs no lookup, and one with no id cannot
+ * have one.
+ */
+export function portalSucceededIntentIdsToCheck(
+  invoiceId: string,
+  intents: ReadonlyArray<PortalInFlightIntent>,
+  stampedIntentId: string | null | undefined,
+): string[] {
+  const ids = new Set<string>();
+  for (const intent of intents) {
+    if (intent.status !== "succeeded" || !paysThisInvoice(intent, invoiceId)) continue;
+    if (typeof intent.id !== "string" || intent.id === "" || intent.id === stampedIntentId) continue;
+    ids.add(intent.id);
+  }
+  return [...ids];
+}
+
+/**
+ * The open portal intents for this invoice to cancel, each once.
+ *
+ * Only intents the portal minted for this one invoice (source "client_portal"):
+ * never an office autopay or unlabelled one, which the office runs itself, and
+ * never the intent being confirmed. Only open ones: a processing or succeeded
+ * intent has already moved money, and a cancelled one needs nothing.
+ *
+ * `keepAtOrBelowCents` is what may still be charged. A form minted for no more
+ * than that stays usable, so another tab that is still right keeps working;
+ * one minted for more would overpay. confirm_payment passes 0, because the
+ * payment it confirms covers what the other forms were for.
+ */
+export function portalStaleIntentsToCancel(
+  invoiceId: string,
+  intents: ReadonlyArray<PortalInFlightIntent>,
+  opts: { keepAtOrBelowCents: number; exceptIntentId: string | null },
+): string[] {
+  const keep = Math.max(0, Math.round(opts.keepAtOrBelowCents || 0));
+  const ids = new Set<string>();
+  for (const intent of intents) {
+    if (typeof intent.id !== "string" || intent.id === "" || intent.id === opts.exceptIntentId) continue;
+    if (!isOpenIntentStatus(intent.status)) continue;
+    if (!paysThisInvoice(intent, invoiceId) || intent.metadata?.source !== PORTAL_INTENT_SOURCE) continue;
+    if (intentBaseCents(intent) > keep) ids.add(intent.id);
+  }
+  return [...ids];
+}
+
+/**
+ * Whether an intent an idempotent create handed back is one the list already
+ * shows past its open states. Stripe replays a key's first response for a day,
+ * even after that intent was cancelled, and a form built on it could never be
+ * confirmed.
+ */
+export function portalReplayedIntentUnusable(intentId: string, listed: ReadonlyArray<PortalInFlightIntent>): boolean {
+  return listed.some((intent) => intent.id === intentId && !isOpenIntentStatus(intent.status));
 }
 
 export type PortalChargeable = { kind: "charge"; cents: number } | { kind: "in_flight"; inFlightCents: number };
@@ -235,9 +351,6 @@ export const SETTLED_PAYMENT_APPLIES_TO = [
   "refunded",
   "bad_debt",
 ] as const;
-
-/** What client-portal's create_payment_intent puts in metadata.source. */
-const PORTAL_INTENT_SOURCE = "client_portal";
 
 export type HeldPaymentOrigin = "customer portal" | "office autopay charge";
 

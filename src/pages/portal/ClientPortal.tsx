@@ -542,6 +542,20 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
       toast({ title: "Error", description: e instanceof Error ? e.message : "Could not start this payment", variant: "destructive" });
     }
   };
+  // Stripe refused to confirm this form because the server cancelled its intent:
+  // a payment from another tab or device already covers the invoice (IP-07
+  // review). The dead form goes at once, and the invoice is read again. The
+  // intent effect below then asks for a new intent, which answers that a payment
+  // is clearing or mints one for what is still owed, and a paid invoice simply
+  // shows as paid. If the read fails, ask for the intent anyway.
+  const refreshAfterStaleIntent = () => {
+    intentSeq.current += 1;
+    setClientSecret(null);
+    setIntentId(null);
+    call(token, "get_invoice", { invoice_id: invoiceId })
+      .then(setData)
+      .catch(() => ensureIntent());
+  };
   // The same rule get_invoice and create_payment_intent use (IP-01). This page
   // judged `amount_due - amount_paid` alone, and voiding keeps both, so a void
   // or draft invoice opened by its link got Bank and Card and asked Stripe for
@@ -715,7 +729,7 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
               // and a new intent comes with every change of method or save choice.
               <Elements key={clientSecret} stripe={stripePromise} options={{ clientSecret, appearance: { theme: "stripe" } }}>
                 <PayForm clientSecret={clientSecret} amountLabel={money(totalCents || remaining, inv.currency)} token={token} intentId={intentId!}
-                         company={company} onOutcome={setOutcome} onSubmittingChange={setPaying}
+                         company={company} onOutcome={setOutcome} onSubmittingChange={setPaying} onIntentStale={refreshAfterStaleIntent}
                          billingAddress={cust.address ? { line1: cust.address, city: cust.city, state: cust.state, zip: cust.zip } : null} />
               </Elements>
             )}
@@ -726,8 +740,8 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   );
 }
 
-function PayForm({ clientSecret, amountLabel, token, intentId, company, billingAddress, action = "confirm_payment", onPaid, onOutcome, onSubmittingChange }:
-  { clientSecret: string; amountLabel: string; token: string; intentId: string; company: any; billingAddress?: any; action?: string; onPaid?: () => void; onOutcome?: (outcome: PayOutcome) => void; onSubmittingChange?: (submitting: boolean) => void }) {
+function PayForm({ clientSecret, amountLabel, token, intentId, company, billingAddress, action = "confirm_payment", onPaid, onOutcome, onSubmittingChange, onIntentStale }:
+  { clientSecret: string; amountLabel: string; token: string; intentId: string; company: any; billingAddress?: any; action?: string; onPaid?: () => void; onOutcome?: (outcome: PayOutcome) => void; onSubmittingChange?: (submitting: boolean) => void; onIntentStale?: () => void }) {
   const stripe = useStripe();
   const elements = useElements();
   const [submitting, setSubmitting] = useState(false);
@@ -755,6 +769,14 @@ function PayForm({ clientSecret, amountLabel, token, intentId, company, billingA
         confirmParams: {},
       });
       if (error) {
+        // The server cancelled this form's intent, because a payment made in
+        // another tab or device already covers the invoice (IP-07 review).
+        // Nothing was charged and nothing failed, so the parent reloads and
+        // shows where the invoice stands instead of a failure.
+        if (error.code === "payment_intent_unexpected_state" && onIntentStale) {
+          onIntentStale();
+          return;
+        }
         toast({ title: "Payment failed", description: error.message, variant: "destructive" });
         return;
       }
@@ -921,6 +943,11 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
   // on the invoice page (IP-07).
   const [outcome, setOutcome] = useState<PayOutcome | null>(null);
   const [inFlightNotice, setInFlightNotice] = useState(false);
+  // Why the server refused a deposit this page took to be open (QT-02): the
+  // quote's job has already been invoiced ("billed"), or the quote closed after
+  // the page loaded ("not_payable"). Either way nothing is due here, the panel
+  // says so instead of an error beside a spinner, and no intent is asked for.
+  const [closedNotice, setClosedNotice] = useState<"billed" | "not_payable" | null>(null);
   // True while PayForm is confirming a payment; see InvoiceView.
   const [paying, setPaying] = useState(false);
   const intentSeq = useRef(0);
@@ -941,7 +968,10 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
         if (loaded.current) toast({ title: "Could not refresh this quote", description: message, variant: "destructive" });
         else setLoadError(message);
       });
-  useEffect(() => { load(); }, [token, quoteId]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A refusal belongs to the quote it was given for, and holds across that
+  // quote's own reloads (after an approve or a payment), which would only ask
+  // for the same refusal again.
+  useEffect(() => { setClosedNotice(null); load(); }, [token, quoteId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const payMethod: PortalPaymentMethod = chosenMethod ?? "us_bank_account";
 
@@ -958,6 +988,8 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
     // shows as owed, and the other method would charge the deposit again. Nor
     // while a payment is being confirmed, which a new intent would unmount.
     if (outcome || inFlightNotice || paying) return;
+    // Nor once the server said no deposit is due here (QT-02).
+    if (closedNotice) return;
     // Every figure from the previous intent goes, before the exits below, so a
     // total from an earlier answer is never shown for a panel that moved on,
     // and a late answer (the sequence moved past it) is dropped.
@@ -991,6 +1023,13 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
         // nothing more is due until it does.
         if (e instanceof PortalCallError && e.code === "deposit_payment_in_flight") {
           setInFlightNotice(true);
+          return;
+        }
+        // Not a failure either: nothing is due here (QT-02). The quote's job has
+        // already been invoiced, so the deposit would come off no invoice, or
+        // the quote closed since this page read its status.
+        if (e instanceof PortalCallError && (e.code === "quote_deposit_billed_on_invoice" || e.code === "quote_not_payable")) {
+          setClosedNotice(e.code === "quote_deposit_billed_on_invoice" ? "billed" : "not_payable");
           return;
         }
         toast({ title: "Error", description: e instanceof Error ? e.message : "Could not start this payment", variant: "destructive" });
@@ -1049,14 +1088,17 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
   const remainingCents = Number(dep.remaining_cents) || 0;
   // What the deposit panel shows, in the shared order: settled money first, then
   // a bank payment still clearing (never "received" while the bank can return
-  // it, IP-07), then whether the quote is still open (QT-02).
-  const panel = portalDepositPanel({
+  // it, IP-07), then whether the quote is still open (QT-02). A deposit the
+  // server refused as no longer due is closed too, whatever the page's copy of
+  // the status says.
+  const sharedPanel = portalDepositPanel({
     requiredCents: Number(dep.required_cents) || 0,
     paidCents: Number(dep.paid_cents) || 0,
     inFlightCents: Number(dep.in_flight_cents) || 0,
     remainingCents,
     status: q.status,
   });
+  const panel = closedNotice && sharedPanel === "pay" ? "closed" : sharedPanel;
   const companyName = company?.company_name || "us";
   // Approve and Decline on a sent or viewed quote (QT-17). Decline is withheld
   // while deposit money is paid or clearing, or a payment was just made: nothing
@@ -1181,11 +1223,13 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
             <div className="text-xs text-muted-foreground">Quote total</div>
             <div className="text-3xl font-bold mb-3">{money(q.amount_total)}</div>
             <p className="text-sm text-muted-foreground">
-              {q.status === "declined"
-                ? `You declined this quote, so no deposit is due. If you'd like to go ahead, contact ${companyName}.`
-                : q.status === "converted"
-                  ? `This quote has already been turned into a job, so no deposit is due here. Contact ${companyName} with any questions.`
-                  : `This quote is no longer open, so no deposit is due. Contact ${companyName} with any questions.`}
+              {closedNotice === "billed"
+                ? `Work on this quote has already been invoiced, so no deposit is due here. Anything owed is on that invoice. Contact ${companyName} with any questions.`
+                : q.status === "declined"
+                  ? `You declined this quote, so no deposit is due. If you'd like to go ahead, contact ${companyName}.`
+                  : q.status === "converted"
+                    ? `This quote is now a job, so no deposit is due here. Anything owed will be billed on the job's invoice. Contact ${companyName} with any questions.`
+                    : `This quote is no longer open, so no deposit is due. Contact ${companyName} with any questions.`}
             </p>
           </>
         ) : (

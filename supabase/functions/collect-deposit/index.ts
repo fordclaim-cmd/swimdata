@@ -4,7 +4,7 @@ import { requireTenant, TenantAuthError, type TenantCaller } from "../_shared/te
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
 import { appUrl } from "../_shared/app-url.ts";
 import { type DepositInvoiceRow, reconcileDepositPaid } from "../_shared/deposit-reconciliation.ts";
-import { officeDepositRefusal } from "../_shared/quote-deposit-open.ts";
+import { depositBilledOnJobInvoice, officeDepositRefusal, officeJobInvoicedRefusal } from "../_shared/quote-deposit-open.ts";
 
 // "Does this invoice description record a deposit against THIS quote?" — the
 // ONE implementation, shared with client-portal, stripe-webhook and the office
@@ -203,10 +203,46 @@ async function loadDepositState(
   // the customer had declined or the office had archived (QT-02). It runs here,
   // ahead of the prior-payment and hold reads, so the manual record and the
   // Checkout path are refused alike. The office's way back is Mark as Approved,
-  // which the message says. Draft and converted stay collectable; see
-  // _shared/quote-deposit-open.ts for why the portal is narrower.
+  // which the message says. Draft and converted stay collectable, except once
+  // the quote's job has been invoiced (next); see _shared/quote-deposit-open.ts
+  // for why the portal is narrower.
   const refusal = officeDepositRefusal(quote.status);
   if (refusal) throw new DepositRefusal(409, { ...refusal });
+
+  // ── A job made from this quote that has already been invoiced ──
+  //
+  // A deposit is credited only by an invoice created after it (InvoiceCreate's
+  // prefill). Once the quote's job has an invoice that is not void, a deposit
+  // recorded or charged here becomes its own paid invoice and comes off nothing,
+  // so the customer pays that money twice. With no deposit configured this
+  // action collects the whole quote, which made it a second bill for all of the
+  // work. Status does not tell: JobCreate gives an approved or sent quote a job
+  // without converting it. Trashed jobs count, because their invoices still bill.
+  /* soft-delete-ok: a trashed job made from this quote can still have a live invoice that billed its work */
+  const { data: quoteJobs, error: quoteJobsErr } = await supabaseAdmin
+    .from("jobs")
+    .select("id")
+    .eq("quote_id", quote.id)
+    .eq("company_id", companyId);
+  if (quoteJobsErr) {
+    console.error("[collect-deposit] quote's job lookup failed; refusing", { companyId, quoteId, error: quoteJobsErr });
+    throw new Error("Could not check this quote's job; no deposit was attempted");
+  }
+  if (quoteJobs && quoteJobs.length > 0) {
+    const jobIds = quoteJobs.map((j: { id: string }) => j.id);
+    const { data: jobInvoices, error: jobInvoicesErr } = await supabaseAdmin
+      .from("invoices")
+      .select("status")
+      .in("job_id", jobIds)
+      .eq("company_id", companyId);
+    if (jobInvoicesErr) {
+      console.error("[collect-deposit] quote's job invoice lookup failed; refusing", { companyId, quoteId, error: jobInvoicesErr });
+      throw new Error("Could not check this quote's job; no deposit was attempted");
+    }
+    if (depositBilledOnJobInvoice((jobInvoices || []).map((i: { status: string | null }) => i.status))) {
+      throw new DepositRefusal(409, { ...officeJobInvoicedRefusal(quote.status) });
+    }
+  }
 
   const totalCents = Number(quote.amount_total) || 0;
   const depositValue = Number(quote.deposit_value) || 0;

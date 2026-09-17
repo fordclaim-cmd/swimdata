@@ -48,6 +48,21 @@ function at(block: string, needle: string, what: string): number {
   return i;
 }
 
+/**
+ * The reads of the quote's jobs and of those jobs' invoices, each with its error
+ * destructured and checked, and the position of the rule that judges them.
+ */
+function jobInvoiceCheck(block: string, what: string): { jobs: number; invoices: number; rule: number } {
+  const jobs = /const \{ data: \w+, error: (\w+) \} = await \w+\s*\.from\("jobs"\)\s*\.select\("id"\)\s*\.eq\("quote_id", quote\.id\)\s*\.eq\("company_id", \w+\);\s*if \(\1\)/.exec(block);
+  if (!jobs) throw new Error(`${what}: no checked jobs-by-quote_id read found`);
+  const invoices = /const \{ data: \w+, error: (\w+) \} = await \w+\s*\.from\("invoices"\)\s*\.select\("status"\)\s*\.in\("job_id", [^)]*\)\s*\.eq\("company_id", \w+\);\s*if \(\1\)/.exec(block);
+  if (!invoices) throw new Error(`${what}: no checked invoices-by-job_id read found`);
+  const rule = at(block, "depositBilledOnJobInvoice(", what);
+  expect(jobs.index).toBeLessThan(invoices.index);
+  expect(invoices.index).toBeLessThan(rule);
+  return { jobs: jobs.index, invoices: invoices.index, rule };
+}
+
 /** The column list of the first `.select("...")` after `.from("quotes")`, line comments between them allowed. */
 function quoteSelectColumns(block: string, what: string): string[] {
   const m = /\.from\("quotes"\)(?:\s|\/\/[^\n]*\n)*\.select\("([^"]*)"\)/.exec(block);
@@ -77,6 +92,15 @@ describe("client-portal create_deposit_payment_intent", () => {
     expect(gate).toBeLessThan(at(b, "stripe.paymentIntents.create(", "create_deposit_payment_intent"));
     expect(b).toContain('code: "quote_not_payable"');
   });
+
+  it("refuses once the quote's job has a live invoice, after the status gate and before Stripe", () => {
+    const b = block();
+    const { jobs, rule } = jobInvoiceCheck(b, "create_deposit_payment_intent");
+    expect(at(b, "portalQuoteDepositStanding(", "create_deposit_payment_intent")).toBeLessThan(jobs);
+    expect(rule).toBeLessThan(at(b, "await getStripe(", "create_deposit_payment_intent"));
+    expect(rule).toBeLessThan(at(b, "stripe.paymentIntents.create(", "create_deposit_payment_intent"));
+    expect(b.slice(rule)).toMatch(/^depositBilledOnJobInvoice\([\s\S]{0,400}code: "quote_deposit_billed_on_invoice"/);
+  });
 });
 
 describe("collect-deposit loadDepositState", () => {
@@ -90,6 +114,15 @@ describe("collect-deposit loadDepositState", () => {
     expect(gate).toBeLessThan(at(b, '.from("invoices")', "loadDepositState"));
     expect(gate).toBeLessThan(at(b, '"quote_deposit_holds_in_flight"', "loadDepositState"));
     expect(b.slice(gate)).toMatch(/throw new DepositRefusal\(409/);
+  });
+
+  it("refuses once the quote's job has a live invoice, after the status gate and before what has been paid is read", () => {
+    const b = block();
+    const { jobs, rule } = jobInvoiceCheck(b, "loadDepositState");
+    expect(at(b, "officeDepositRefusal(", "loadDepositState")).toBeLessThan(jobs);
+    expect(rule).toBeLessThan(at(b, '.select("amount_paid, status, description")', "loadDepositState"));
+    expect(rule).toBeLessThan(at(b, '"quote_deposit_holds_in_flight"', "loadDepositState"));
+    expect(b.slice(rule)).toMatch(/^depositBilledOnJobInvoice\([\s\S]{0,300}throw new DepositRefusal\(409, \{ \.\.\.officeJobInvoicedRefusal\(quote\.status\) \}\)/);
   });
 
   it("is what both actions call before doing anything else", () => {
@@ -127,6 +160,16 @@ describe("the portal quote page", () => {
     expect(view).toContain("onOutcome=");
     expect(view).toContain("onSubmittingChange=");
     expect(view).toMatch(/\[data, payMethod, savedMethod\]/);
+  });
+
+  it("explains a deposit refused because the job was invoiced, and asks for no intent after it", () => {
+    const view = slice(read(PORTAL_PAGE), "function QuoteView(", "function Appointments(", PORTAL_PAGE);
+    const request = at(view, '"create_deposit_payment_intent"', "QuoteView");
+    const effect = view.lastIndexOf("useEffect(", request);
+    const body = view.slice(effect, request);
+    expect(body).toMatch(/if \(outcome \|\| inFlightNotice \|\| paying\) return;[\s\S]*if \(closedNotice\) return;/);
+    expect(view).toContain('"quote_deposit_billed_on_invoice"');
+    expect(view).toContain('"quote_not_payable"');
   });
 });
 

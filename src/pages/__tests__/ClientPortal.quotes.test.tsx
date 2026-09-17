@@ -17,7 +17,10 @@
  *     nothing online refunds it, and the homeowner is told to contact the
  *     company instead;
  *   - an answered quote offers neither, and a declined one is not told the work
- *     will be scheduled.
+ *     will be scheduled;
+ *   - a deposit refused because the quote's job has already been invoiced, or
+ *     because the quote closed since the page loaded, is explained in the
+ *     deposit panel, not as an error beside a spinner (QT-02).
  */
 import type { ReactNode } from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -269,5 +272,72 @@ describe("approving and declining", () => {
       expect(toasts.some((t) => t.description === "A deposit has been paid on this quote, so it can't be declined online. Please contact us to cancel it.")).toBe(true),
     );
     await waitFor(() => expect(callsTo("get_quote")).toHaveLength(2));
+  });
+});
+
+describe("a deposit that is no longer due (QT-02)", () => {
+  const depositOwed = { required_cents: 10000, remaining_cents: 10000 };
+
+  it("says the work was invoiced when the server refuses the deposit for that, with no error and no pay form", async () => {
+    installFetch({
+      get_quote: () => quoteAnswer("approved", depositOwed),
+      create_deposit_payment_intent: () => ({
+        status: 409,
+        json: {
+          error: "Work on this quote has already been invoiced, so no deposit is due here. Anything owed is on that invoice.",
+          code: "quote_deposit_billed_on_invoice",
+        },
+      }),
+    });
+    await openQuote();
+    await screen.findByText(/Work on this quote has already been invoiced, so no deposit is due here\. Anything owed is on that invoice\. Contact Blue Water Pools with any questions\./);
+    expect(screen.queryByText("Deposit due")).toBeNull();
+    expect(screen.queryByText("Preparing secure payment…")).toBeNull();
+    expect(screen.queryByTestId("payment-element")).toBeNull();
+    expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
+    expect(callsTo("create_deposit_payment_intent")).toHaveLength(1);
+  });
+
+  it("the Approve dialog does not say a deposit is due once the work was invoiced", async () => {
+    installFetch({
+      get_quote: () => quoteAnswer("viewed", depositOwed),
+      create_deposit_payment_intent: () => ({
+        status: 409,
+        json: { error: "Work on this quote has already been invoiced.", code: "quote_deposit_billed_on_invoice" },
+      }),
+    });
+    await openQuote();
+    await screen.findByText(/Work on this quote has already been invoiced/);
+    await userEvent.click(screen.getByRole("button", { name: "Approve quote" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).queryByText(/A deposit of/)).toBeNull();
+  });
+
+  it("says the quote is no longer open when it closed after the page loaded, with no error", async () => {
+    installFetch({
+      get_quote: () => quoteAnswer("sent", depositOwed),
+      create_deposit_payment_intent: () => ({
+        status: 409,
+        json: { error: "This quote is no longer open, so no deposit can be paid on it. Please contact us.", code: "quote_not_payable", status: "declined" },
+      }),
+    });
+    await openQuote();
+    await screen.findByText(/This quote is no longer open, so no deposit is due\. Contact Blue Water Pools with any questions\./);
+    expect(screen.queryByText("Deposit due")).toBeNull();
+    expect(screen.queryByText("Preparing secure payment…")).toBeNull();
+    expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
+  });
+
+  it("says a converted quote's deposit is billed on the job's invoice, and asks for no intent", async () => {
+    installFetch({ get_quote: () => quoteAnswer("converted", depositOwed) });
+    await openQuote();
+    expect(
+      screen.getByText(
+        "This quote is now a job, so no deposit is due here. Anything owed will be billed on the job's invoice. Contact Blue Water Pools with any questions.",
+      ),
+    ).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByText("Deposit due")).toBeNull();
+    expect(callsTo("create_deposit_payment_intent")).toEqual([]);
   });
 });
