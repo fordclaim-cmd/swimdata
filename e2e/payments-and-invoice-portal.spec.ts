@@ -1707,10 +1707,6 @@ test.describe("portal: paying an invoice, intercepted", () => {
   test("switching Card off on the invoice form saves it, and the portal then offers no card", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-36: the portal ignores accept_card and accept_ach, so it offers and requests a card payment on an invoice with cards switched off",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const inv = await seedInvoice(page, customer.id, {
@@ -1773,6 +1769,37 @@ test.describe("portal: paying an invoice, intercepted", () => {
         "a CARD payment intent was requested for an invoice that does not accept cards",
       )
       .toEqual([]);
+  });
+
+  test("an invoice with bank payments switched off offers only Card and asks for a card intent", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, true);
+    const token = await seedPortalToken(page, customer.id);
+    const inv = await seedInvoice(page, customer.id, {
+      label: `${tag} card only`,
+      cents: 6_000,
+      extra: { accept_card: true, accept_ach: false },
+    });
+
+    const outbound = await guardOutbound(page);
+    const portal = await interceptClientPortal(page, { handlers: { create_payment_intent: refused, confirm_payment: refused } });
+
+    await openPortalInvoice(page, token, inv);
+    await expect(cardOption(page).first(), "card payment should still be offered").toBeVisible({ timeout: 20_000 });
+    await expect.soft(bankOption(page), "the portal offers Bank on an invoice with bank payments switched off").toHaveCount(0);
+    await expect.poll(() => intentsFor(portal, inv.id).length, { timeout: 15_000 }).toBeGreaterThan(0);
+    expect(intentsFor(portal, inv.id)[0].body, "the first intent is not for the only accepted method").toMatchObject({
+      payment_method_type: "card",
+    });
+    expect
+      .soft(
+        intentsFor(portal, inv.id).filter((c) => c.body.payment_method_type === "us_bank_account").map((c) => c.body),
+        "a BANK payment intent was requested for an invoice that does not accept bank payments",
+      )
+      .toEqual([]);
+    expect(outbound.stripeLeaks).toEqual([]);
   });
 
   test("a paid invoice asks for no payment intent, while an open one asks for a bank intent by default", async ({

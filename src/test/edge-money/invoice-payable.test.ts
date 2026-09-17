@@ -7,6 +7,7 @@ import {
   officeNotificationAddress,
   portalInvoiceListGroup,
   portalInvoiceStanding,
+  portalPaymentMethods,
   settledPaymentDisposition,
 } from "../../../supabase/functions/_shared/invoice-payable";
 
@@ -158,6 +159,26 @@ describe("portalInvoiceListGroup: where the homeowner's invoice list files an in
       const expected = standing === "hidden" ? null : standing === "payable" ? "open" : standing === "paid" ? "paid" : "closed";
       expect(group, s).toBe(expected);
     }
+  });
+});
+
+describe("portalPaymentMethods: which ways the portal may take payment on an invoice (IP-21)", () => {
+  it("offers bank then card when neither switch is set, which is every invoice on production today", () => {
+    expect(portalPaymentMethods({ accept_card: null, accept_ach: null })).toEqual(["us_bank_account", "card"]);
+    expect(portalPaymentMethods({})).toEqual(["us_bank_account", "card"]);
+    expect(portalPaymentMethods({ accept_card: undefined, accept_ach: undefined })).toEqual(["us_bank_account", "card"]);
+    expect(portalPaymentMethods({ accept_card: true, accept_ach: true })).toEqual(["us_bank_account", "card"]);
+  });
+
+  it("drops only a method switched off explicitly", () => {
+    expect(portalPaymentMethods({ accept_card: false, accept_ach: null })).toEqual(["us_bank_account"]);
+    expect(portalPaymentMethods({ accept_card: false, accept_ach: true })).toEqual(["us_bank_account"]);
+    expect(portalPaymentMethods({ accept_card: true, accept_ach: false })).toEqual(["card"]);
+    expect(portalPaymentMethods({ accept_card: null, accept_ach: false })).toEqual(["card"]);
+  });
+
+  it("offers nothing when both are switched off", () => {
+    expect(portalPaymentMethods({ accept_card: false, accept_ach: false })).toEqual([]);
   });
 });
 

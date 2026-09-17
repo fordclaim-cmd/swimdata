@@ -105,6 +105,21 @@ describe("client-portal", () => {
     expect(block).toContain('source: "client_portal"');
   });
 
+  it("create_payment_intent honours the invoice's card and bank switches before it touches Stripe (IP-21)", () => {
+    const block = portalAction("create_payment_intent");
+    const columns = invoiceSelectColumns(block, "create_payment_intent");
+    expect(columns).toContain("accept_card");
+    expect(columns).toContain("accept_ach");
+    const rule = at(block, "portalPaymentMethods(", "create_payment_intent");
+    expect(rule, "the method check must come before a Stripe customer is created").toBeLessThan(
+      at(block, "stripe.customers.create(", "create_payment_intent"),
+    );
+    expect(rule, "the method check must come before the intent is minted").toBeLessThan(
+      at(block, "stripe.paymentIntents.create(", "create_payment_intent"),
+    );
+    expect(block).toContain('code: "payment_method_not_accepted"');
+  });
+
   it("confirm_payment reads status, passes the source, and holds before it can credit", () => {
     const block = portalAction("confirm_payment");
     expect(invoiceSelectColumns(block, "confirm_payment")).toContain("status");
@@ -164,7 +179,16 @@ describe("the portal page", () => {
   it("asks for a payment intent only for a payable invoice", () => {
     const page = read(PAGE);
     expect(page).toContain("portalInvoiceStanding(");
-    expect(page).toMatch(/if \(data && payable\) ensureIntent\(\)/);
+    // payMethod is null when the invoice accepts no online method (IP-21).
+    expect(page).toMatch(/if \(data && payable && payMethod\) ensureIntent\(\)/);
+  });
+
+  it("offers only the payment methods the invoice accepts (IP-21)", () => {
+    const page = read(PAGE);
+    const view = slice(page, "function InvoiceView(", "function PayForm(", PAGE);
+    expect(view).toContain("portalPaymentMethods(");
+    // The old picker hard-coded both buttons whatever the invoice said.
+    expect(view).not.toMatch(/useState<"us_bank_account" \| "card">\("us_bank_account"\)/);
   });
 
   it("files the invoice list by the shared rule, not by the balance alone (IP-19)", () => {

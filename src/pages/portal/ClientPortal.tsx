@@ -15,8 +15,10 @@ import { toast } from "@/hooks/use-toast";
 import { parseDateOnly } from "@/lib/date-only";
 import {
   type PortalInvoiceListGroup,
+  type PortalPaymentMethod,
   portalInvoiceListGroup,
   portalInvoiceStanding,
+  portalPaymentMethods,
 } from "../../../supabase/functions/_shared/invoice-payable";
 
 const FN_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/client-portal`;
@@ -343,7 +345,10 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   const [savedMethod, setSavedMethod] = useState(false);
   const [intentId, setIntentId] = useState<string | null>(null);
   const [creatingIntent, setCreatingIntent] = useState(false);
-  const [payMethod, setPayMethod] = useState<"us_bank_account" | "card">("us_bank_account");
+  // What the homeowner clicked, if anything. The method actually used is derived
+  // below from what the invoice accepts, so a choice the invoice does not allow
+  // can never reach create_payment_intent.
+  const [chosenMethod, setChosenMethod] = useState<PortalPaymentMethod | null>(null);
   const [surchargeCents, setSurchargeCents] = useState(0);
   // Starts UNKNOWN, not 3. The old seed showed "+3% fee" on the card button
   // before any server response, for tenants that charge nothing.
@@ -356,6 +361,15 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
       .then(setData)
       .catch((e: unknown) => setLoadError(e instanceof Error ? e.message : "Could not load this invoice"));
   }, [token, invoiceId]);
+
+  // The invoice's own Card and Bank switches (IP-21). The picker offered both
+  // whatever the office had switched off. Read from the invoice row, so it holds
+  // against any deployment of get_invoice that returns the two columns. Bank
+  // stays first, so an invoice that takes both still defaults to the no-fee
+  // method.
+  const methods: PortalPaymentMethod[] = data ? portalPaymentMethods(data.invoice) : [];
+  const payMethod: PortalPaymentMethod | null =
+    chosenMethod && methods.includes(chosenMethod) ? chosenMethod : methods[0] ?? null;
 
   const ensureIntent = async () => {
     if (creatingIntent) return;
@@ -387,7 +401,7 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   // holds whatever `computed` a given deployment of the function sends.
   const standing = data ? portalInvoiceStanding(data.invoice) : null;
   const payable = standing?.kind === "payable";
-  useEffect(() => { if (data && payable) ensureIntent(); /* eslint-disable-next-line */ }, [data, payMethod, payable]);
+  useEffect(() => { if (data && payable && payMethod) ensureIntent(); /* eslint-disable-next-line */ }, [data, payMethod, payable]);
 
   const unavailable = (
     <div className="max-w-xl">
@@ -506,34 +520,43 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
           <p className="text-sm text-muted-foreground">
             This invoice is closed and can't be paid online. Contact {company?.company_name || "us"} with any questions.
           </p>
+        ) : methods.length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            Online payment isn't available for this invoice. Please contact {company?.company_name || "us"} to pay.
+          </p>
         ) : !stripePromise ? (
           <p className="text-sm text-muted-foreground">Online payments are not configured yet.</p>
         ) : (
           <>
-            {/* Payment method picker — ACH default to avoid the card surcharge */}
-            <div className="grid grid-cols-2 gap-2 mb-3">
-              <button
-                type="button"
-                onClick={() => setPayMethod("us_bank_account")}
-                className={`text-left rounded-lg border px-3 py-2 text-xs transition ${payMethod === "us_bank_account" ? "border-primary bg-accent" : "border-border hover:border-foreground/30"}`}
-              >
-                <div className="font-semibold">Bank (ACH)</div>
-                <div className="text-success font-medium">No fee</div>
-              </button>
-              <button
-                type="button"
-                onClick={() => setPayMethod("card")}
-                className={`text-left rounded-lg border px-3 py-2 text-xs transition ${payMethod === "card" ? "border-warning bg-warning-surface" : "border-border hover:border-foreground/30"}`}
-              >
-                <div className="font-semibold">Credit/Debit Card</div>
-                <div className="text-warning-on-surface font-medium">
-                  {surchargePct === null
-                    ? "Fee shown before you pay"
-                    : surchargePct > 0
-                      ? `+${pctLabel(surchargePct)}% fee`
-                      : "No fee"}
-                </div>
-              </button>
+            {/* Payment method picker, only the methods this invoice accepts.
+                ACH first when it is accepted, to avoid the card surcharge. */}
+            <div className={`grid ${methods.length > 1 ? "grid-cols-2" : "grid-cols-1"} gap-2 mb-3`}>
+              {methods.includes("us_bank_account") && (
+                <button
+                  type="button"
+                  onClick={() => setChosenMethod("us_bank_account")}
+                  className={`text-left rounded-lg border px-3 py-2 text-xs transition ${payMethod === "us_bank_account" ? "border-primary bg-accent" : "border-border hover:border-foreground/30"}`}
+                >
+                  <div className="font-semibold">Bank (ACH)</div>
+                  <div className="text-success font-medium">No fee</div>
+                </button>
+              )}
+              {methods.includes("card") && (
+                <button
+                  type="button"
+                  onClick={() => setChosenMethod("card")}
+                  className={`text-left rounded-lg border px-3 py-2 text-xs transition ${payMethod === "card" ? "border-warning bg-warning-surface" : "border-border hover:border-foreground/30"}`}
+                >
+                  <div className="font-semibold">Credit/Debit Card</div>
+                  <div className="text-warning-on-surface font-medium">
+                    {surchargePct === null
+                      ? "Fee shown before you pay"
+                      : surchargePct > 0
+                        ? `+${pctLabel(surchargePct)}% fee`
+                        : "No fee"}
+                  </div>
+                </button>
+              )}
             </div>
 
             {surchargeCents > 0 && (
