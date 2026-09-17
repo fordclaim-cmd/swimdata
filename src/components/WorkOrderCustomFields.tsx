@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { useAuth } from "@/hooks/useAuth";
+import { applyStoredFieldValues } from "@/lib/request-custom-field-values";
 
 import { toast } from "sonner";
 import { Card, CardContent } from "@/components/ui/card";
@@ -49,25 +50,6 @@ export function useRequestFieldDefs(requestType: string | null | undefined) {
     select: (defs) =>
       defs.filter((d) => !d.applies_to_types || d.applies_to_types.length === 0 || (requestType ? d.applies_to_types.includes(requestType) : false)),
   });
-}
-
-function rowToValue(def: RequestFieldDef, row: any): unknown {
-  switch (def.field_type) {
-    case "number":
-    case "decimal":
-    case "currency":
-      return row.value_number ?? "";
-    case "boolean":
-      return row.value_boolean ?? false;
-    case "date":
-      return row.value_date ?? "";
-    case "datetime":
-      return row.value_datetime ? String(row.value_datetime).slice(0, 16) : "";
-    case "multi_select":
-      return Array.isArray(row.value_json) ? row.value_json : [];
-    default:
-      return row.value_text ?? "";
-  }
 }
 
 function valueToRow(def: RequestFieldDef, value: unknown) {
@@ -235,7 +217,15 @@ export default function WorkOrderCustomFields({ requestId, requestType }: { requ
   const { data: defs = [] } = useRequestFieldDefs(requestType);
   const defIds = useMemo(() => defs.map((d) => d.id), [defs]);
 
-  const { data: rows = [] } = useQuery({
+  // No `= []` default on rows. A default array is a new array on every render,
+  // and the effect below ran on each one while the read was pending (and
+  // forever after a failed read), resetting whatever had been typed.
+  const {
+    data: rows,
+    isError: valuesFailed,
+    error: valuesError,
+    refetch: refetchValues,
+  } = useQuery({
     queryKey: ["request-custom-field-values", requestId],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -250,21 +240,35 @@ export default function WorkOrderCustomFields({ requestId, requestType }: { requ
 
   const [values, setValues] = useState<FieldValueMap>({});
   const [saving, setSaving] = useState(false);
+  // Fields changed by hand since the last save.
+  const edited = useRef(new Set<string>());
 
+  // rows stays undefined, and so stable, while the read is pending or after it
+  // failed, and React Query hands back the same array when a refetch finds the
+  // same values. So this runs when the definitions arrive and when the stored
+  // values actually change, not on every render. A field changed by hand keeps
+  // what was typed when stored values land after it.
   useEffect(() => {
     if (!defs.length) return;
-    const base = defaultsFor(defs);
-    defs.forEach((d) => {
-      const row = (rows as any[]).find((r) => r.field_id === d.id);
-      if (row) base[d.id] = rowToValue(d, row);
+    setValues((prev) => {
+      const next = applyStoredFieldValues(defs, defaultsFor(defs), rows);
+      edited.current.forEach((id) => {
+        if (id in prev) next[id] = prev[id];
+      });
+      return next;
     });
-    setValues(base);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [defIds.join(","), rows]);
 
   if (!defs.length) return null;
 
+  // Save writes every field, so it waits until the stored values are known:
+  // saved before they loaded, or after the read failed, it would overwrite
+  // them with defaults.
+  const valuesKnown = rows !== undefined;
+
   const handleSave = async () => {
+    if (!valuesKnown) return;
     const missing = defs.filter((d) => d.is_required && isFieldEmpty(d, values[d.id]));
     if (missing.length) {
       toast.error(`Required: ${missing.map((m) => m.display_name).join(", ")}`);
@@ -274,6 +278,7 @@ export default function WorkOrderCustomFields({ requestId, requestType }: { requ
     try {
       await saveRequestCustomFields(requestId, defs, values);
       await qc.invalidateQueries({ queryKey: ["request-custom-field-values", requestId] });
+      edited.current.clear();
       toast.success("Saved");
     } catch (e: any) {
       toast.error(e.message || "Could not save");
@@ -287,10 +292,25 @@ export default function WorkOrderCustomFields({ requestId, requestType }: { requ
       <CardContent className="p-3 space-y-3">
         <div className="text-sm font-semibold text-foreground">{requestType || "Type"} Details</div>
         <fieldset disabled={isReporter} className="min-w-0 space-y-3">
-          <RequestCustomFieldInputs defs={defs} values={values} onChange={(id, v) => setValues((p) => ({ ...p, [id]: v }))} />
+          <RequestCustomFieldInputs
+            defs={defs}
+            values={values}
+            onChange={(id, v) => {
+              edited.current.add(id);
+              setValues((p) => ({ ...p, [id]: v }));
+            }}
+          />
         </fieldset>
+        {valuesFailed && (
+          <div className="flex items-center justify-between gap-2 text-xs text-destructive">
+            <p>Couldn't load the saved values{valuesError?.message ? `: ${valuesError.message}` : ""}</p>
+            <Button size="sm" variant="outline" onClick={() => void refetchValues()}>Retry</Button>
+          </div>
+        )}
         {!isReporter && (
-          <Button className="w-full" onClick={handleSave} disabled={saving}>{saving ? "Saving..." : "Save"}</Button>
+          <Button className="w-full" onClick={handleSave} disabled={saving || !valuesKnown}>
+            {saving ? "Saving..." : valuesKnown ? "Save" : "Loading..."}
+          </Button>
         )}
       </CardContent>
     </Card>

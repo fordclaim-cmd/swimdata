@@ -29,6 +29,11 @@ import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { formatPhoneNumber } from "@/components/PhoneInput";
 import { paginateAll } from "@/lib/paginate";
 import { csvCell } from "@/lib/csv";
+import {
+  formatWorkOrderAddress,
+  matchesWorkOrderSearch,
+  resolveWorkOrderAddress,
+} from "@/lib/work-order-list-search";
 
 type WorkOrderComment = {
   work_order_id: string;
@@ -180,16 +185,9 @@ export default function Requests() {
     if (statusFilter !== "all") list = list.filter((r) => r._effectiveStatus === statusFilter);
     else list = list.filter((r) => inAllWorkOrdersView(r._effectiveStatus));
     if (typeFilter !== "all") list = list.filter((r) => r.work_order_type === typeFilter);
-    if (search.trim()) {
-      const q = search.toLowerCase();
-      list = list.filter(
-        (r) =>
-          r.customers?.name?.toLowerCase().includes(q) ||
-          r.title?.toLowerCase().includes(q) ||
-          r.work_order_type?.toLowerCase().includes(q) ||
-          r.locations?.address?.toLowerCase().includes(q)
-      );
-    }
+    // Matches the address the Property column shows as well as the client,
+    // title and type (see src/lib/work-order-list-search.ts).
+    if (search.trim()) list = list.filter((r) => matchesWorkOrderSearch(r, search));
     return [...list].sort((a, b) => {
       let cmp = 0;
       switch (sortKey) {
@@ -297,25 +295,6 @@ export default function Requests() {
     <span className="ml-1 text-muted-foreground text-xs">{sortKey === col ? (sortDir === "asc" ? "↑" : "↓") : "⇅"}</span>
   );
 
-  const formatProperty = (loc: any) => {
-    if (!loc) return "—";
-    const parts = [loc.address, loc.city, loc.state, loc.zip].filter(Boolean);
-    return parts.join(", ");
-  };
-
-  /**
-   * Address hierarchy for a work order:
-   * manual override → linked property → the customer/lead's own address.
-   */
-  const resolveProperty = (req: any) => {
-    const ov = req?.location_override;
-    if (ov && (ov.address || ov.name)) return ov;
-    if (req?.locations) return req.locations;
-    const c = req?.customers;
-    if (c?.address) return { address: c.address, city: c.city, state: c.state, zip: c.zip };
-    return null;
-  };
-
   return (
     <div className="min-h-screen bg-background pb-20">
       <MobileHeader title="Work Orders" />
@@ -391,11 +370,10 @@ export default function Requests() {
                   scheduled_date: r.scheduled_date || "",
                   scheduled_time: r.scheduled_time || "",
                   assigned_tech: profileMap.get(r.assigned_to) || "",
-                  property: formatProperty(resolveProperty(r)),
+                  property: formatWorkOrderAddress(resolveWorkOrderAddress(r)),
                   phone: displayPhone(r.customers?.phone),
                   email: r.customers?.email || "",
                   description: r.description || "",
-                  original_note: r.notes || "",
                   notes: commentsByRequest.get(r.id) || "",
                   notes_count: commentsByRequest.has(r.id) ? commentsByRequest.get(r.id)!.split("\n").length : 0,
                   created_at: r.created_at ? format(new Date(r.created_at), "yyyy-MM-dd HH:mm") : "",
@@ -561,8 +539,8 @@ export default function Requests() {
                 </div>
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
                   <span className="truncate">
-                    {resolveProperty(req)
-                      ? formatProperty(resolveProperty(req))
+                    {resolveWorkOrderAddress(req)
+                      ? formatWorkOrderAddress(resolveWorkOrderAddress(req))
                       : <span className="text-destructive font-medium">No property linked</span>}
                   </span>
                   <span className="shrink-0 ml-2">{req.scheduled_date ? format(parseDateOnly(req.scheduled_date), "MMM d, yyyy") : "—"}</span>
@@ -702,8 +680,8 @@ export default function Requests() {
                       )}
                     </TableCell>
                     <TableCell className="text-sm text-muted-foreground max-w-[250px] truncate">
-                      {resolveProperty(req)
-                        ? formatProperty(resolveProperty(req))
+                      {resolveWorkOrderAddress(req)
+                        ? formatWorkOrderAddress(resolveWorkOrderAddress(req))
                         : <span className="text-destructive font-medium">No property linked</span>}
                     </TableCell>
                     <TableCell className="text-sm">

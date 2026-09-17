@@ -17,9 +17,15 @@
  * running: React Query puts a query that has never held data back to pending
  * with no error, so neither isError nor isFetchedAfterMount tells that window
  * apart from a read that landed with no pools.
+ *
+ * WO-15: the picker listed every property, archived pools included, while the
+ * job, quote and invoice forms read only active ones. The mocked builder
+ * applies eq() to the locations rows, so the read's own filter is what keeps an
+ * archived pool out.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 
@@ -34,6 +40,8 @@ const state = vi.hoisted(() => ({
   customers: [] as Array<Record<string, unknown>>,
   /** Resolves the locations read, to its rows or to the error it fails with; replaced per test. */
   locations: Promise.resolve([] as Array<Record<string, unknown>> | { message: string }),
+  /** Whether the form renders as on a phone, where the picker is a full-screen list. */
+  mobile: false,
 }));
 
 vi.mock("@/integrations/supabase/client", () => {
@@ -50,14 +58,19 @@ vi.mock("@/integrations/supabase/client", () => {
   const builder = (table: string): Builder => {
     let from = 0;
     let to = Number.MAX_SAFE_INTEGER;
+    const filters: Array<[string, unknown]> = [];
     const settle = async (): Promise<Result> => {
       const rows = table === "customers" ? state.customers : table === "locations" ? await state.locations : [];
       if (!Array.isArray(rows)) return { data: null, error: rows };
-      return { data: rows.slice(from, to + 1), error: null };
+      const matching = table === "locations" ? rows.filter((r) => filters.every(([col, val]) => r[col] === val)) : rows;
+      return { data: matching.slice(from, to + 1), error: null };
     };
     const api: Builder = {
       select: () => api,
-      eq: () => api,
+      eq: (col, val) => {
+        filters.push([String(col), val]);
+        return api;
+      },
       in: () => api,
       is: () => api,
       order: () => api,
@@ -76,7 +89,7 @@ vi.mock("@/integrations/supabase/client", () => {
 
 vi.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ user: { id: "u-1" } }) }));
 vi.mock("@/lib/route-techs", () => ({ fetchRouteTechs: async () => [] }));
-vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }));
+vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => state.mobile }));
 vi.mock("@/lib/activity-log", () => ({ logActivity: () => undefined }));
 vi.mock("@/components/WorkOrderCustomFields", () => ({
   useRequestFieldDefs: () => ({ data: [] }),
@@ -104,6 +117,7 @@ const CLIENT = {
 };
 const POOL_A = { id: "p-1", name: "Pool A", address: "2 Pool Rd", city: "Jupiter", state: "FL", zip: "33458", customer_id: "c-1", active: true };
 const POOL_B = { id: "p-2", name: "Pool B", address: "3 Spa Ln", city: "Jupiter", state: "FL", zip: "33458", customer_id: "c-1", active: true };
+const OLD_POOL = { id: "p-9", name: "Old Pool", address: "9 Drained Dr", city: "Jupiter", state: "FL", zip: "33458", customer_id: "c-1", active: false };
 
 function held(): { promise: Promise<Rows>; release: (rows: Rows) => void } {
   let release: (rows: Rows) => void = () => undefined;
@@ -128,6 +142,7 @@ const freshClient = () => new QueryClient({ defaultOptions: { queries: { retry: 
 beforeEach(() => {
   state.customers = [CLIENT];
   state.locations = Promise.resolve([]);
+  state.mobile = false;
 });
 
 describe("New Work Order from a client", () => {
@@ -191,5 +206,22 @@ describe("New Work Order from a client", () => {
       await retrying;
     });
     expect(await screen.findByText("Client One — Pool A")).toBeInTheDocument();
+  });
+
+  it("an archived pool is never offered, and searching its name finds nothing", async () => {
+    state.mobile = true;
+    state.locations = Promise.resolve([POOL_A, OLD_POOL]);
+    const user = userEvent.setup();
+    renderForm(freshClient());
+
+    const trigger = (await screen.findByText("Client One — Pool A")).closest("button");
+    if (!trigger) throw new Error("no picker trigger");
+    await user.click(trigger);
+    expect(await screen.findByText("Select Customer & Location")).toBeInTheDocument();
+    expect(screen.getByText("Client One — Pool A")).toBeInTheDocument();
+    expect(screen.queryByText("Client One — Old Pool")).toBeNull();
+
+    await user.type(screen.getByPlaceholderText("Search customers or locations..."), "Old Pool");
+    expect(await screen.findByText("No results found")).toBeInTheDocument();
   });
 });
