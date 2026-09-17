@@ -53,6 +53,7 @@ import {
 } from "../../supabase/functions/_shared/deposit-matcher";
 import { quoteDeleteBlocker } from "@/lib/quote-delete";
 import { existingJobForQuote, isSecondJobForQuote, quoteWasConverted } from "@/lib/quote-conversion";
+import { quoteTotalProblem } from "@/lib/quote-totals";
 import { STATUS_BADGE } from "@/lib/status-colors";
 
 interface EditLineItem {
@@ -321,6 +322,13 @@ export default function QuoteDetail() {
   };
 
   const handleSaveLineItems = async () => {
+    // A discount can take a quote to $0, never below (QT-15). The same refusal
+    // as the new-quote form, before anything is uploaded or written.
+    const totalProblem = quoteTotalProblem(editSubtotalCents, editDiscountCents, editTotalCents);
+    if (totalProblem) {
+      toast({ ...totalProblem, variant: "destructive" });
+      return;
+    }
     // The same refusal as the new-quote form, before anything is uploaded or
     // written. The dialog's own Save only sets the editor's state, so the
     // deposit is judged here against the total the editor will actually save.
@@ -1192,6 +1200,11 @@ export default function QuoteDetail() {
                           <button onClick={() => setEditShowDiscount(true)} className="text-primary underline text-xs font-medium">Add Discount</button>
                         )}
                       </div>
+                      {editDiscountCents > editSubtotalCents && (
+                        <p className="text-destructive text-xs flex items-center gap-1 justify-end">
+                          ⚠ Discount must not exceed subtotal
+                        </p>
+                      )}
 
                       <div className="flex justify-between text-sm items-center">
                         <span className="text-muted-foreground">Tax</span>

@@ -1303,10 +1303,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("a discount larger than the subtotal is refused instead of saving a negative total", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-8: a discount larger than the subtotal is accepted and saves a negative amount_total",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const page = await openPage(browser, "owner");
