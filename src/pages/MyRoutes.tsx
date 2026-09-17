@@ -209,6 +209,11 @@ export default function MyRoutes() {
           .select("id, scheduled_time, status, property_id, route_order, " + STOP_LOCATION)
           .eq("agent_id", user!.id)
           .eq("scheduled_date", todayStr)
+          // A cancelled stop is not work: a visit parked by a route move
+          // ('[route-move] '), one whose job was trashed ('[job-trash] '), or
+          // one cancelled when its technician was removed. RouteDashboard
+          // already hides them; the tech's own day listed them as live stops.
+          .neq("status", "cancelled")
           .order("route_order", { ascending: true })
       );
       if ((raced as any).__timeout || (raced as any).error) {

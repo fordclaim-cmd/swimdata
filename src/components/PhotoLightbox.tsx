@@ -436,9 +436,15 @@ export function PhotoLightbox({
 
   async function deleteComment(id: string) {
     if (readOnly) return;
-    const { error } = await supabase.from("photo_comments").delete().eq("id", id);
+    // A delete that RLS refuses matches no rows and returns no error, so ask for
+    // the deleted row back and treat none as a refusal.
+    const { data, error } = await supabase.from("photo_comments").delete().eq("id", id).select("id");
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
+      return;
+    }
+    if (!data?.length) {
+      toast({ title: "Comment not deleted", description: "You can only delete your own comments.", variant: "destructive" });
       return;
     }
     setComments((prev) => prev.filter((c) => c.id !== id));

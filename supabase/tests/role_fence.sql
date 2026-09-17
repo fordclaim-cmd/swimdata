@@ -37,6 +37,7 @@
 --   43-45  nobody but an owner sets a role
 --   47-54  expense review is a back-office decision (20260902130000)
 --   55-60  a signup cannot name the company it joins (20260916200000)
+--   61-73  notes are signed and removed by their author (20260917095000)
 -- ============================================================================
 
 \set ON_ERROR_STOP on
@@ -664,6 +665,159 @@ begin
   insert into _t values (59, 'with the role on the invite row', 'tech', coalesce(v_role, 'no profile'));
   select count(*) into n from public.pending_invites where email = invite_email;
   insert into _t values (60, 'the invite row is used up', '0', n::text);
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- 61-73  NOTES ARE SIGNED AND REMOVED BY THEIR AUTHOR (20260917095000).
+--   work_order_comments, customer_comments and photo_comments carried only the
+--   default fence: any staff member could delete or rewrite a colleague's
+--   note, or post one signed with somebody else's user_id. They now follow the
+--   job_notes rule: insert and update as yourself (the owner may also edit a
+--   customer note), delete your own or, for back office, anyone's. The other
+--   author below is the second technician, because user_id references
+--   profiles; owner, dispatcher and office act through claims alone, which is
+--   all the fence reads.
+-- ---------------------------------------------------------------------------
+do $$
+declare
+  co       uuid;
+  u_tech   uuid;
+  u_tech2  uuid;
+  cust     uuid;
+  prop     uuid;
+  wo       uuid;
+  vis      uuid;
+  photo    uuid;
+  n_other  uuid;
+  n_mine   uuid;
+  n_back   uuid;
+  c_other  uuid;
+  c_mine   uuid;
+  p_other  uuid;
+  n        int;
+  v_body   text;
+begin
+  perform set_config('request.jwt.claims', '', true);
+
+  select u.id, p.company_id into u_tech, co
+    from auth.users u
+    join public.profiles p on p.id = u.id
+   where u.email like '\_rolefence\_tech\_%@example.invalid'
+   limit 1;
+  select id into u_tech2 from public.profiles where email = '_rolefence_tech2@example.invalid';
+  if u_tech is null or u_tech2 is null then
+    raise exception 'role_fence.sql 61-73: the first block''s technicians were not found';
+  end if;
+
+  insert into public.customers (company_id, name) values (co, 'Notes Customer') returning id into cust;
+  insert into public.properties (company_id, customer_id, line1, city, state, postal_code)
+    values (co, cust, '2 Notes Way', 'Tampa', 'FL', '33601') returning id into prop;
+  insert into public.work_orders (company_id, customer_id, title) values (co, cust, 'Notes') returning id into wo;
+  insert into public.visits (company_id, property_id, scheduled_date, agent_id)
+    values (co, prop, current_date + 30, u_tech2) returning id into vis;
+  insert into public.visit_photos (company_id, visit_id, storage_path, taken_by)
+    values (co, vis, 'notes/p.jpg', u_tech2) returning id into photo;
+  insert into public.work_order_comments (company_id, work_order_id, user_id, body)
+    values (co, wo, u_tech2, 'theirs') returning id into n_other;
+  insert into public.work_order_comments (company_id, work_order_id, user_id, body)
+    values (co, wo, u_tech, 'mine') returning id into n_mine;
+  insert into public.work_order_comments (company_id, work_order_id, user_id, body)
+    values (co, wo, u_tech, 'for the office') returning id into n_back;
+  insert into public.customer_comments (company_id, customer_id, user_id, body)
+    values (co, cust, u_tech2, 'theirs') returning id into c_other;
+  insert into public.customer_comments (company_id, customer_id, user_id, body)
+    values (co, cust, u_tech, 'mine') returning id into c_mine;
+  insert into public.photo_comments (company_id, photo_id, user_id, body)
+    values (co, photo, u_tech2, 'theirs') returning id into p_other;
+
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', u_tech::text,
+    'app_metadata', json_build_object('company_id', co::text, 'role', 'tech', 'record_scope', 'all'))::text, true);
+  set local role authenticated;
+
+  insert into public.work_order_comments (work_order_id, user_id, body) values (wo, u_tech, 'own note');
+  get diagnostics n = row_count;
+  insert into _t values (61, 'tech INSERT own work order note works', '1', n::text);
+
+  begin
+    insert into public.work_order_comments (work_order_id, user_id, body) values (wo, u_tech2, 'forged');
+    insert into _t values (62, 'tech cannot sign a work order note as someone else', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (62, 'tech cannot sign a work order note as someone else', 'rejected', 'rejected');
+  end;
+
+  delete from public.work_order_comments where id = n_other;
+  get diagnostics n = row_count;
+  insert into _t values (63, 'tech DELETE someone else''s work order note affects nothing', '0', n::text);
+
+  update public.work_order_comments set body = 'rewritten' where id = n_other;
+  get diagnostics n = row_count;
+  insert into _t values (64, 'tech UPDATE someone else''s work order note affects nothing', '0', n::text);
+
+  delete from public.work_order_comments where id = n_mine;
+  get diagnostics n = row_count;
+  insert into _t values (65, 'tech DELETE own work order note works', '1', n::text);
+
+  begin
+    insert into public.customer_comments (customer_id, user_id, body) values (cust, u_tech2, 'forged');
+    insert into _t values (67, 'tech cannot sign a customer note as someone else', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (67, 'tech cannot sign a customer note as someone else', 'rejected', 'rejected');
+  end;
+
+  delete from public.customer_comments where id = c_other;
+  get diagnostics n = row_count;
+  insert into _t values (68, 'tech DELETE someone else''s customer note affects nothing', '0', n::text);
+
+  begin
+    insert into public.photo_comments (photo_id, user_id, body) values (photo, u_tech2, 'forged');
+    insert into _t values (71, 'tech cannot sign a photo comment as someone else', 'rejected', 'ALLOWED');
+  exception when insufficient_privilege then
+    insert into _t values (71, 'tech cannot sign a photo comment as someone else', 'rejected', 'rejected');
+  end;
+
+  delete from public.photo_comments where id = p_other;
+  get diagnostics n = row_count;
+  insert into _t values (72, 'tech DELETE someone else''s photo comment affects nothing', '0', n::text);
+  reset role;
+
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', gen_random_uuid()::text,
+    'app_metadata', json_build_object('company_id', co::text, 'role', 'office', 'record_scope', 'all'))::text, true);
+  set local role authenticated;
+  delete from public.work_order_comments where id = n_back;
+  get diagnostics n = row_count;
+  insert into _t values (66, 'office DELETE a technician''s work order note works', '1', n::text);
+  reset role;
+
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', gen_random_uuid()::text,
+    'app_metadata', json_build_object('company_id', co::text, 'role', 'owner', 'record_scope', 'all'))::text, true);
+  set local role authenticated;
+  update public.customer_comments set body = 'owner edit' where id = c_mine;
+  get diagnostics n = row_count;
+  insert into _t values (69, 'owner UPDATE a technician''s customer note works', '1', n::text);
+  reset role;
+
+  perform set_config('request.jwt.claims', json_build_object(
+    'sub', gen_random_uuid()::text,
+    'app_metadata', json_build_object('company_id', co::text, 'role', 'dispatcher', 'record_scope', 'all'))::text, true);
+  set local role authenticated;
+  update public.customer_comments set body = 'dispatcher edit' where id = c_mine;
+  get diagnostics n = row_count;
+  insert into _t values (70, 'dispatcher UPDATE a technician''s customer note affects nothing', '0', n::text);
+
+  delete from public.photo_comments where id = p_other;
+  get diagnostics n = row_count;
+  insert into _t values (73, 'dispatcher DELETE a technician''s photo comment works', '1', n::text);
+  reset role;
+  perform set_config('request.jwt.claims', '', true);
+
+  -- 63-64 left the other author's note exactly as it was.
+  select body into v_body from public.work_order_comments where id = n_other;
+  if v_body is distinct from 'theirs' then
+    insert into _t values (64, 'someone else''s work order note is untouched', 'theirs', coalesce(v_body, 'deleted'));
+  end if;
 end $$;
 
 -- Report, then fail loudly if anything mismatched.
