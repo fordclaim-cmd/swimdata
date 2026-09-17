@@ -1784,13 +1784,7 @@ test.describe("quote builder, desktop", () => {
     await expect(totalsValue(page, "Total")).toHaveText(appMoney(total));
   });
 
-  test("the editor's deposit dialog refuses a deposit above the total, and offers the payment schedule it names", async ({
-    browser,
-  }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-15: the quote page's deposit dialog accepts a deposit above the quote total, and offers no payment schedule although its link names one",
-    );
+  test("the editor refuses a deposit above the total, and its link names only the deposit it sets", async ({ browser }) => {
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const quote = await seedQuote(
@@ -1803,12 +1797,10 @@ test.describe("quote builder, desktop", () => {
     await quotePageReady(page);
     await vis(page.getByRole("heading", { name: "Product / Service" })).first().locator("xpath=..").getByRole("button").click();
 
-    await page.getByRole("button", { name: "Add Deposit or Payment Schedule" }).click();
+    await page.getByRole("button", { name: "Add Deposit", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Required Deposit" });
     await expect(dialog).toBeVisible();
-    await expect
-      .soft(dialog.getByText(/Payment Schedule/), "the link promises a payment schedule the dialog cannot set")
-      .toBeVisible({ timeout: 2_000 });
+    await expect.soft(page.getByText(/Payment Schedule/), "the editor names a payment schedule it cannot set").toHaveCount(0);
     await dialog.getByRole("button", { name: "$", exact: true }).click();
     await dialog.locator('input[inputmode="decimal"]').fill("500.00");
     await dialog.getByRole("button", { name: "Save", exact: true }).click();

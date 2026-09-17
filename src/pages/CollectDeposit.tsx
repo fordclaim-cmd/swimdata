@@ -40,6 +40,9 @@ import {
 // Imports nothing either, for the same reason: it is the paid-figure rule the
 // edge functions apply, and this screen has to reach the same answer.
 import { reconcileDepositPaid } from "../../supabase/functions/_shared/deposit-reconciliation";
+// The one deposit rule the edge functions apply (QT-06): never more than the
+// quote total. Imports nothing, like deposit-matcher.
+import { requiredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
 
 /**
  * A deposit payment that has been DEBITED and has not SETTLED.
@@ -295,15 +298,7 @@ export default function CollectDeposit() {
   const formatCents = (cents: number) =>
     `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
 
-  const depositMode = quote.deposit_mode || "none";
-  const depositType = quote.deposit_type || "percent";
-  const depositValue = Number(quote.deposit_value || 0);
-  const depositAmountCents =
-    depositMode === "deposit" && depositValue > 0
-      ? depositType === "percent"
-        ? Math.round(quote.amount_total * depositValue / 100)
-        : Math.round(depositValue * 100)
-      : 0;
+  const depositAmountCents = requiredDepositCents(quote) ?? 0;
 
   // When no deposit is configured this screen collects the FULL quote total —
   // it must not be labelled as a "required deposit".

@@ -4,6 +4,9 @@ import { requireTenant, TenantAuthError, type TenantCaller } from "../_shared/te
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
 import { appUrl } from "../_shared/app-url.ts";
 import { type DepositInvoiceRow, reconcileDepositPaid } from "../_shared/deposit-reconciliation.ts";
+// What a quote's deposit asks for, never more than the quote total. The one
+// rule every deposit reader uses (QT-06); do not reintroduce a local copy.
+import { requiredDepositCents } from "../_shared/quote-deposit.ts";
 
 // "Does this invoice description record a deposit against THIS quote?" — the
 // ONE implementation, shared with client-portal, stripe-webhook and the office
@@ -195,15 +198,10 @@ async function loadDepositState(
   if (!quote) throw new Error("Quote not found");
 
   const totalCents = Number(quote.amount_total) || 0;
-  const depositValue = Number(quote.deposit_value) || 0;
   // What this quote asks for in total. With no deposit configured the office
-  // collects the whole quote, so that is the required figure.
-  const requiredCents =
-    quote.deposit_mode === "deposit" && depositValue > 0
-      ? quote.deposit_type === "percent"
-        ? Math.round((totalCents * depositValue) / 100)
-        : Math.round(depositValue * 100)
-      : totalCents;
+  // collects the whole quote, so that is the required figure. A configured
+  // deposit is never more than the quote total.
+  const requiredCents = requiredDepositCents(quote) ?? totalCents;
 
   // ── What has already been collected ──
   //

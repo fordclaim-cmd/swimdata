@@ -45,6 +45,8 @@ import { parseDateOnly } from "@/lib/date-only";
 import { useCompanyIdentity } from "@/lib/company";
 import { quoteStatusDisplay } from "@/lib/quote-status";
 import { replaceQuoteLineItems } from "@/lib/quote-line-items";
+// The one deposit rule every reader uses, edge functions included (QT-06).
+import { configuredDepositCents, requiredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
 import { STATUS_BADGE } from "@/lib/status-colors";
 
 interface EditLineItem {
@@ -196,9 +198,14 @@ export default function QuoteDetail() {
   const editTaxAmount = Math.round((editSubtotalCents - editDiscountCents) * editTaxRate / 100);
   const editTotalCents = editSubtotalCents - editDiscountCents + editTaxAmount;
 
-  const editDepositAmountCents = editDepositMode === "deposit" && editDepositValue > 0
-    ? (editDepositType === "percent" ? Math.round(editTotalCents * editDepositValue / 100) : Math.round(editDepositValue * 100))
-    : 0;
+  // What was typed, NOT capped, so a deposit above the total can be shown and
+  // refused here. The portal and Collect Deposit cap it, but this is the one
+  // place the office can still correct it.
+  const editDepositAmountCents = configuredDepositCents(
+    { deposit_mode: editDepositMode, deposit_type: editDepositType, deposit_value: editDepositValue },
+    editTotalCents,
+  ) ?? 0;
+  const editDepositExceedsTotal = editDepositMode === "deposit" && editDepositAmountCents > editTotalCents;
 
   if (!canAccess) return <Navigate to="/home" replace />;
 
@@ -286,6 +293,13 @@ export default function QuoteDetail() {
   };
 
   const handleSaveLineItems = async () => {
+    // The same refusal as the new-quote form, before anything is uploaded or
+    // written. The dialog's own Save only sets the editor's state, so the
+    // deposit is judged here against the total the editor will actually save.
+    if (editDepositExceedsTotal) {
+      toast({ title: "Deposit exceeds total", description: "The required deposit must not exceed the quote total.", variant: "destructive" });
+      return;
+    }
     try {
       const inserts = await Promise.all(editLineItems.map(async (li, idx) => {
         let imageUrl = li.image_url;
@@ -617,11 +631,7 @@ export default function QuoteDetail() {
   const isQuoteOwner = !!quote.created_by && user?.id === quote.created_by;
   const canDeleteQuote = isAdmin || (isQuoteOwner && isDraft && !quote.sent_at);
   const depositMode = quote.deposit_mode || "none";
-  const depositType = quote.deposit_type || "percent";
-  const depositValue = Number(quote.deposit_value || 0);
-  const depositAmountCents = depositMode === "deposit" && depositValue > 0
-    ? (depositType === "percent" ? Math.round(quote.amount_total * depositValue / 100) : Math.round(depositValue * 100))
-    : 0;
+  const depositAmountCents = requiredDepositCents(quote) ?? 0;
 
   const quoteNumber =
     (quote as any)?.quote_number != null
@@ -1116,9 +1126,16 @@ export default function QuoteDetail() {
                           </div>
                         </div>
                       ) : (
+                        // Named for what the dialog sets. It said "or Payment
+                        // Schedule", and the dialog has never had one.
                         <button onClick={() => { setDialogDepositType("percent"); setDialogDepositValue(0); setDepositDialogOpen(true); }} className="text-primary underline text-xs font-medium">
-                          Add Deposit or Payment Schedule
+                          Add Deposit
                         </button>
+                      )}
+                      {editDepositExceedsTotal && (
+                        <p className="text-destructive text-xs flex items-center gap-1 justify-end">
+                          ⚠ Deposit must not exceed total
+                        </p>
                       )}
                     </div>
                   </div>

@@ -2,6 +2,9 @@ import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 import { appUrl } from "../_shared/app-url.ts";
 import { newPortalToken, portalTokenExpiry, portalTokenIsLive } from "../_shared/portal-token.ts";
 import { invokeFunction } from "../_shared/invoke-function.ts";
+// What a quote's deposit asks for, never more than the quote total. The one
+// rule every deposit reader uses (QT-06); do not reintroduce a local copy.
+import { requiredDepositCents } from "../_shared/quote-deposit.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -169,13 +172,7 @@ Deno.serve(async (req) => {
     const portalUrl = `${origin}/portal/${token}?quote=${quote.id}`;
 
     const totalCents = Number(quote.amount_total) || 0;
-    const depositValue = Number(quote.deposit_value) || 0;
-    const depositCents =
-      quote.deposit_mode === "deposit" && depositValue > 0
-        ? quote.deposit_type === "percent"
-          ? Math.round((totalCents * depositValue) / 100)
-          : Math.round(depositValue * 100)
-        : 0;
+    const depositCents = requiredDepositCents(quote) ?? 0;
     const fmt = (cents: number) =>
       `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 

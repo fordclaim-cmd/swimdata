@@ -127,6 +127,12 @@ const MONEY_GUARDS = [
     covers:
       "only an owner's draft with nothing paid and no payments row is deleted (IP-04); a draft is issued before any Stripe object can move its money and released only on a charge that moved nothing; sync never demotes an issued invoice; the edit screen offers Delete only where the rule allows it.",
   },
+  {
+    test: "src/test/edge-money/quote-deposit.test.ts",
+    module: "supabase/functions/_shared/quote-deposit.ts",
+    covers:
+      "one deposit-required rule, never above the quote total (QT-06); every reader imports it and keeps no copy of the formula.",
+  },
 ];
 
 /**
@@ -177,6 +183,21 @@ const LEDGER_WRITER_FILES = [
   "supabase/functions/_shared/payment-emails.ts",
 ];
 
+/**
+ * The files quote-deposit.test.ts reads BY PATH to prove every place that turns
+ * a quote's deposit settings into cents uses the shared, capped rule (QT-06).
+ */
+const QUOTE_DEPOSIT_READERS = [
+  "supabase/functions/collect-deposit/index.ts",
+  "supabase/functions/client-portal/index.ts",
+  "supabase/functions/stripe-webhook/index.ts",
+  "supabase/functions/send-quote-email/index.ts",
+  "src/pages/CollectDeposit.tsx",
+  "src/components/ClientPreviewDialog.tsx",
+  "src/pages/QuoteDetail.tsx",
+  "src/pages/QuoteCreate.tsx",
+];
+
 for (const g of MONEY_GUARDS) {
   if (!fs.existsSync(path.join(ROOT, g.test))) fail(`missing money guard: ${g.test}`);
   if (!fs.existsSync(path.join(ROOT, g.module))) fail(`missing module under guard: ${g.module}`);
@@ -199,6 +220,11 @@ for (const f of DELETE_GUARD_FILES) {
 for (const f of LEDGER_WRITER_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing ledger-writer file: ${f} -- ledger-writers-wired.test.ts reads it by path.`);
+  }
+}
+for (const f of QUOTE_DEPOSIT_READERS) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing quote-deposit reader: ${f} -- quote-deposit.test.ts reads it by path.`);
   }
 }
 
