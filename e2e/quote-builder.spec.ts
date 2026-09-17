@@ -1529,10 +1529,6 @@ test.describe("quote builder, desktop", () => {
   test("a failed line-item insert does not leave an empty quote behind, and pressing Save again does not duplicate it", async ({
     browser,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-12: the create form's save is not atomic; a failed line insert leaves a priced quote with no lines, and Save again inserts a second one",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const page = await openPage(browser, "owner");
@@ -1879,10 +1875,6 @@ test.describe("quote builder, desktop", () => {
   /* ── Create Similar and delete ────────────────────────────────────────── */
 
   test("Create Similar copies the draft and its lines, and a failed copy leaves no empty '(Copy)' behind", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-18: when Create Similar's line insert fails, the '(Copy)' quote it already inserted stays behind with a total and no lines",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const workOrder = await insertRow<{ id: string }>(owner.api, "work_orders", {

@@ -674,10 +674,6 @@ test.describe("quote delivery from the office (desktop)", () => {
   });
 
   test("a create-form email that fails to deliver leaves the new quote a draft", async ({ signedIn: page }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-34: Send as Email on the create form saves the quote as sent before the email is attempted, so a failed send leaves it 'Awaiting response'",
-    );
     test.setTimeout(120_000);
     const out = await Outbound.install(page);
     const customer = await seedCustomer(page);
@@ -856,6 +852,8 @@ test.describe("quote delivery from the office (desktop)", () => {
     const inserted = quoteInsert(page);
     await chooseSaveMenu(page, "Mark as Awaiting Response");
     expect((await inserted).status()).toBe(201);
+    // The form stores the lines and marks the quote sent after the insert, then goes to the list.
+    await page.waitForURL(/\/quotes(\?|$)/, { timeout: 30_000 });
     const formQuote = await one<QuoteState>(
       page,
       `quotes?select=${QUOTE_STATE}&customer_id=eq.${customer.id}&subject=eq.${encodeURIComponent(formTitle)}`,
