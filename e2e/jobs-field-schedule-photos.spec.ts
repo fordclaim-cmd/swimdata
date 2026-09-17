@@ -654,13 +654,22 @@ function recordWrites(page: Page): {
  * test's own stops reach the database.
  *
  * A drag renumbers the technician's whole day, including stops this file did
- * not create. Those PATCHes are answered in the browser with `204`, which is
- * what PostgREST sends for an update the app makes without `.select()`
- * (Prefer: return=minimal), so the page carries on exactly as it would.
+ * not create. Those PATCHes are answered in the browser with `200` and the
+ * row they name, which is what PostgREST sends for an update made with
+ * `.select("id")`. The Route Dashboard asks every write for its row back and
+ * reads an empty answer as a refusal, so a bare `204` would turn every drag
+ * into "Couldn't save route order"; My Routes, which asks for nothing back,
+ * ignores the body.
+ *
+ * `refusedIds` are answered `200 []`, which is what PostgREST sends for an
+ * update the role fence refused, and never reach the database. The refusal is
+ * decided inside this one handler rather than by a second route, so nothing
+ * depends on which of two overlapping routes Playwright tries first.
  */
 async function interceptRouteOrderPatches(
   page: Page,
   ownIds: ReadonlySet<string>,
+  refusedIds: ReadonlySet<string> = new Set(),
 ): Promise<{
   list: Array<{ table: string; url: string; body: Record<string, unknown> }>;
   stop: () => Promise<void>;
@@ -680,8 +689,11 @@ async function interceptRouteOrderPatches(
     const url = decodeURIComponent(req.url());
     list.push({ table, url, body });
     const id = /[?&]id=eq\.([0-9a-f-]{36})/.exec(url)?.[1];
+    if (id && refusedIds.has(id)) {
+      return route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
+    }
     if (id && ownIds.has(id)) return route.fallback();
-    await route.fulfill({ status: 204, body: "" });
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(id ? [{ id }] : []) });
   };
   await page.route(matcher, handler);
   return { list, stop: () => page.unroute(matcher, handler) };
@@ -1238,6 +1250,110 @@ test.describe("desktop", () => {
         return o.wo !== null && o.a !== null && o.b !== null && o.wo < o.a && o.a < o.b;
       }, { timeout: 20_000, message: "the dashboard's reorder did not reach route_order in the database" })
       .toBe(true);
+
+    /* ── A drag the database refuses is reported as not saved ── */
+    // PostgREST answers an UPDATE the role fence refuses with no error and no
+    // row. The own-id set is empty on purpose: every PATCH of this drag, the
+    // tagged stops included, is answered in the browser, so the refused drag
+    // writes nothing to the shared tenant and cannot disturb the order proved
+    // above. Job B's write is the refused one.
+    const before = await readOrder();
+    const refusal = await interceptRouteOrderPatches(page, new Set(), new Set([jobB.id]));
+    try {
+      const handleFor = (title: string) =>
+        vis(page.getByText(title, { exact: true }))
+          .locator("xpath=ancestor::div[contains(@class,'glass-panel')][1]//div[@title='Drag to reorder']")
+          .first();
+      // The board reloads after the first drag; wait for the handles to come back.
+      await expect(handleFor(jobB.title)).toBeVisible({ timeout: 45_000 });
+      await expect(handleFor(jobA.title)).toBeVisible();
+
+      // B onto A, its neighbour at the end of the day: dragHandle centres the
+      // target, and a source several cards further down the scrolling list
+      // would be outside it, so the press would select text instead.
+      await dragHandle(page, handleFor(jobB.title), handleFor(jobA.title));
+
+      await expect
+        .poll(() => refusal.list.some((p) => p.table === "jobs" && p.url.includes(`id=eq.${jobB.id}`)), {
+          timeout: 20_000,
+          message: "the refused drag never sent a PATCH for job B",
+        })
+        .toBe(true);
+      // Waited for by its exact text: TOAST_LIMIT is 1, so this toast replaces
+      // the first drag's, and a success toast still on screen cannot be read as
+      // this drag's verdict.
+      await expect(
+        page.getByText("Couldn't save route order", { exact: true }).first(),
+        "a reorder whose write returned no row was reported as saved",
+      ).toBeVisible({ timeout: 20_000 });
+      await expect(page.getByText("Route order updated", { exact: true })).toHaveCount(0);
+    } finally {
+      await refusal.stop();
+    }
+    expect(await readOrder(), "a refused reorder changed route_order in the database").toEqual(before);
+  });
+
+  test("Route Dashboard: a technician gets drag handles on their own route, not on another technician's", async ({
+    signedIn,
+    signedInAsTech,
+  }, testInfo) => {
+    test.skip(!hasCreds("tech"), "No technician account configured — set E2E_TECH_EMAIL / E2E_TECH_PASSWORD");
+    test.skip(!hasCreds("manager"), "No manager account configured — set E2E_MANAGER_EMAIL / E2E_MANAGER_PASSWORD");
+    test.setTimeout(240_000);
+    adoptCleanupPage(signedIn);
+    await fenceFunctions(signedIn, signedInAsTech);
+    const TAG = tagFor(testInfo);
+    const today = localDate(0);
+
+    const techProfile = await profileOf(signedIn, "tech");
+    const manager = await profileOf(signedIn, "manager");
+    test.skip(
+      !techProfile.full_name || !manager.full_name,
+      "The technician or manager profile has no full_name, so the dashboard tech panel cannot be picked",
+    );
+
+    const customer = await seedCustomer(signedIn, TAG);
+    // Far past any fixture stop, so each sits at the end of its owner's day.
+    const managerJob = await seedJob(signedIn, {
+      title: `${TAG} manager's stop`,
+      customer_id: customer.id,
+      status: "scheduled",
+      scheduled_date: today,
+      assigned_agent_id: manager.user_id,
+      route_order: 100001,
+    });
+    const techJob = await seedJob(signedIn, {
+      title: `${TAG} technician's stop`,
+      customer_id: customer.id,
+      status: "scheduled",
+      scheduled_date: today,
+      assigned_agent_id: techProfile.user_id,
+      route_order: 100001,
+    });
+
+    // No drag is performed, so nothing is written.
+    const tech = signedInAsTech;
+    await tech.goto("/routes/dashboard");
+    await settle(tech);
+    const cardOf = (title: string) =>
+      vis(tech.getByText(title, { exact: true })).locator("xpath=ancestor::div[contains(@class,'glass-panel')][1]");
+
+    await vis(tech.getByRole("button").filter({ hasText: manager.full_name! })).first().click();
+    const managerCard = cardOf(managerJob.title).filter({ has: tech.locator("div[title]") }).first();
+    await expect(managerCard, "the manager's tagged stop never reached the technician's dashboard").toBeVisible({
+      timeout: 45_000,
+    });
+    await expect(
+      managerCard.locator("xpath=.//div[@title='Drag to reorder']"),
+      "a technician is offered a drag handle on another technician's route, where the database refuses the write",
+    ).toHaveCount(0);
+    await expect(managerCard.locator(`xpath=.//div[@title="You can't reorder this route"]`)).toHaveCount(1);
+
+    await vis(tech.getByRole("button").filter({ hasText: techProfile.full_name! })).first().click();
+    await expect(
+      cardOf(techJob.title).locator("xpath=.//div[@title='Drag to reorder']").first(),
+      "a technician lost the drag handle on their own route",
+    ).toBeVisible({ timeout: 45_000 });
   });
 
   // A converted work order stays on the week grid on purpose (other boards show
