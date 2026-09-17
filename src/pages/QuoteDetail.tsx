@@ -44,6 +44,7 @@ import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { parseDateOnly } from "@/lib/date-only";
 import { useCompanyIdentity } from "@/lib/company";
 import { quoteStatusDisplay } from "@/lib/quote-status";
+import { replaceQuoteLineItems } from "@/lib/quote-line-items";
 import { STATUS_BADGE } from "@/lib/status-colors";
 
 interface EditLineItem {
@@ -62,8 +63,8 @@ interface EditLineItem {
    * the job page can find a line's cost — quote_line_items carries no cost
    * column, so JobDetail joins product_id -> products_services.unit_cost_cents.
    *
-   * Carried through editing on purpose: handleSaveLineItems deletes every row
-   * and re-inserts, so a field that is not read in startEditLineItems and
+   * Carried through editing on purpose: handleSaveLineItems replaces every row
+   * with a fresh insert, so a field that is not read in startEditLineItems and
    * written back on save is silently destroyed by the first edit.
    */
   product_id: string | null;
@@ -286,8 +287,6 @@ export default function QuoteDetail() {
 
   const handleSaveLineItems = async () => {
     try {
-      // Delete existing and re-insert
-      await supabase.from("quote_line_items").delete().eq("quote_id", id!);
       const inserts = await Promise.all(editLineItems.map(async (li, idx) => {
         let imageUrl = li.image_url;
         if (li.image_file) {
@@ -295,35 +294,47 @@ export default function QuoteDetail() {
         }
         const desc = li.optional ? `[OPTIONAL] ${li.name}: ${li.description}` : `${li.name}: ${li.description}`;
         return {
-          quote_id: id!,
           description: desc,
           quantity: li.quantity,
           unit_amount: Math.round(li.unit_amount * 100),
           amount: Math.round(li.quantity * li.unit_amount * 100),
           sort_order: idx,
-          // Preserved across the delete-and-re-insert above. No cost is written
+          // Preserved across the line replacement below. No cost is written
           // here — quote_line_items has no cost column; cost is resolved
           // downstream from products_services via this id.
           product_id: li.product_id,
         };
       }));
-      if (inserts.length > 0) {
-        const { error } = await supabase.from("quote_line_items").insert(inserts);
-        if (error) throw error;
-      }
-      // Update quote totals + deposit
-      await supabase.from("quotes").update({
+      // The lines go first and the totals second, so a failed line write never
+      // leaves totals describing lines that aren't there. The replacement
+      // inserts the new rows before it removes the old ones, so a failure there
+      // leaves the quote's lines as they were rather than leaving it empty.
+      await replaceQuoteLineItems(id!, inserts);
+      const { data: totalsRow, error: totalsErr } = await supabase.from("quotes").update({
         amount_total: editTotalCents,
         discount_amount: editDiscountCents,
         tax_rate: editTaxRate,
         deposit_mode: editDepositMode === "deposit" ? "deposit" : "none",
         deposit_type: editDepositType,
         deposit_value: editDepositValue,
-      }).eq("id", id!);
+      }).eq("id", id!).select("id");
+      if (totalsErr || !totalsRow || totalsRow.length === 0) {
+        // The lines are stored and the totals are not. Say exactly that, and
+        // keep the editor open with what was typed so Save can be pressed again.
+        invalidate();
+        toast({
+          title: "Lines saved, but the totals weren't",
+          description: `${totalsErr?.message ?? "You don't have permission to change this quote"}. Press Save again.`,
+          variant: "destructive",
+        });
+        return;
+      }
       invalidate();
       setEditingLineItems(false);
       toast({ title: "Line items updated" });
     } catch (err: any) {
+      // Refetch so the page shows what is really stored; the editor keeps the edits.
+      invalidate();
       toast({ title: "Error", description: err.message, variant: "destructive" });
     }
   };

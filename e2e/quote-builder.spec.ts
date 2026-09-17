@@ -1865,10 +1865,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("a failed line insert during the editor save leaves the quote's lines in place", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-17: the line editor deletes every line before inserting the new set, so a failed insert leaves the quote with no lines",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const quote = await seedQuote(

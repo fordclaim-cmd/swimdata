@@ -1,0 +1,180 @@
+/**
+ * THE QUOTE PAGE'S LINE EDITOR: WHAT ITS SAVE WRITES, AND WHAT IT REFUSES.
+ *
+ * QT-10. handleSaveLineItems deleted every line on the quote without checking
+ * the result, then inserted the new set, then updated the totals without
+ * reading the error and always said "Line items updated". A failed insert left
+ * a priced quote with no lines; a failed totals update reported success.
+ *
+ * Rendered against a recording fake client (src/test/fake-supabase.ts), so each
+ * case asserts on the requests the Save actually sent.
+ */
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { failed, fakeSupabase, ok, type FakeCall, type FakeResult, type Row } from "@/test/fake-supabase";
+
+vi.mock("@/integrations/supabase/client", async () => ({
+  supabase: (await import("@/test/fake-supabase")).fakeSupabase.client,
+}));
+vi.mock("@/hooks/useAuth", () => ({
+  useAuth: () => ({ isAdmin: true, isManager: false, user: { id: "user-1" }, companyId: "co-1" }),
+}));
+vi.mock("@/lib/route-techs", () => ({ fetchRouteTechs: async () => [] }));
+vi.mock("@/lib/company", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/company")>()),
+  useCompanyIdentity: () => ({ name: "Test Pools" }),
+}));
+vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }));
+vi.mock("@/components/DocumentCompanyHeader", () => ({ DocumentCompanyHeader: () => null }));
+vi.mock("@/components/RecordProvenance", () => ({ RecordProvenance: () => null }));
+vi.mock("@/lib/activity-log", () => ({ logActivity: () => undefined }));
+
+const toasts = vi.hoisted(() => ({ calls: [] as Array<Record<string, unknown>> }));
+vi.mock("@/hooks/use-toast", () => ({
+  useToast: () => ({ toast: (t: Record<string, unknown>) => toasts.calls.push(t) }),
+  toast: (t: Record<string, unknown>) => toasts.calls.push(t),
+}));
+
+import QuoteDetail from "@/pages/QuoteDetail";
+
+/** A $150 draft with two lines. */
+const QUOTE: Row = {
+  id: "q-1",
+  quote_number: 42,
+  subject: "Pump rebuild",
+  status: "draft",
+  customer_id: "cust-1",
+  property_id: null,
+  created_by: "user-1",
+  created_at: "2026-09-01T12:00:00Z",
+  amount_total: 15000,
+  discount_amount: 0,
+  tax_rate: 0,
+  deposit_mode: null,
+  deposit_type: null,
+  deposit_value: null,
+  deposit_paid_cents: 0,
+  sent_at: null,
+  notes: null,
+  internal_notes: null,
+  contract_text: null,
+  customers: { name: "Jane Homeowner", email: "jane@example.com", phone: null },
+  locations: null,
+};
+
+const LINES: Row[] = [
+  { id: "li-1", quote_id: "q-1", description: "Pump: rebuild", quantity: 1, unit_amount: 10000, amount: 10000, sort_order: 0, product_id: null, image_url: null },
+  { id: "li-2", quote_id: "q-1", description: "Filter: clean", quantity: 1, unit_amount: 5000, amount: 5000, sort_order: 1, product_id: null, image_url: null },
+];
+
+function servePage(quote: Row, extra?: (call: FakeCall) => FakeResult | undefined) {
+  fakeSupabase.respond((call) => {
+    const custom = extra?.(call);
+    if (custom) return custom;
+    if (call.op === "select") {
+      if (call.table === "quotes") return ok(quote);
+      if (call.table === "quote_line_items") return ok(call.columns === "id" ? LINES.map((l) => ({ id: l.id })) : LINES);
+      if (call.table === "company_settings") return ok({ company_name: "Test Pools", email: "office@test" });
+      if (call.table === "document_settings") return ok(null);
+      return ok([]);
+    }
+    if (call.op === "insert" && call.table === "quote_line_items") {
+      return ok((call.payload as Row[]).map((_, i) => ({ id: `new-${i}` })));
+    }
+    if (call.op === "delete" && call.table === "quote_line_items") {
+      const ids = call.filters.find((f) => f.method === "in")?.args[1] as string[] | undefined;
+      return ok((ids ?? []).map((id) => ({ id })));
+    }
+    return ok(call.columns ? [{ id: quote.id }] : null);
+  });
+}
+
+function renderPage() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/quotes/q-1"]}>
+        <Routes>
+          <Route path="/quotes/:id" element={<QuoteDetail />} />
+          <Route path="*" element={<div>navigated away</div>} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+/** Opens the line editor with the pencil beside "Product / Service". */
+async function openEditor(user: ReturnType<typeof userEvent.setup>) {
+  const heading = await screen.findByRole("heading", { name: "Product / Service" });
+  await waitFor(() => expect(screen.getAllByText("Pump").length).toBeGreaterThan(0));
+  await user.click(within(heading.parentElement as HTMLElement).getByRole("button"));
+  await screen.findByRole("button", { name: "Add Line Item" });
+}
+
+const titles = () => toasts.calls.map((t) => t.title);
+
+beforeEach(() => {
+  fakeSupabase.reset();
+  toasts.calls = [];
+});
+
+describe("QuoteDetail line editor save (QT-10)", () => {
+  it("a failed line insert leaves the lines: no delete, no quotes update, and the editor stays open", async () => {
+    servePage(QUOTE, (call) =>
+      call.op === "insert" && call.table === "quote_line_items" ? failed("E2E stubbed failure") : undefined,
+    );
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(titles()).toContain("Error"));
+
+    expect(fakeSupabase.writes("quote_line_items").map((c) => c.op)).toEqual(["insert"]);
+    expect(fakeSupabase.writes("quotes")).toEqual([]);
+    expect(titles()).not.toContain("Line items updated");
+    expect(screen.getByRole("button", { name: "Add Line Item" })).toBeTruthy();
+  });
+
+  it("a failed totals update does not say Line items updated, and keeps the editor open", async () => {
+    servePage(QUOTE, (call) => (call.op === "update" && call.table === "quotes" ? failed("permission denied") : undefined));
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(fakeSupabase.writes("quotes")).toHaveLength(1));
+    await waitFor(() => expect(toasts.calls.length).toBeGreaterThan(0));
+
+    expect(titles()).not.toContain("Line items updated");
+    expect(toasts.calls).toContainEqual(
+      expect.objectContaining({ title: "Lines saved, but the totals weren't", variant: "destructive" }),
+    );
+    expect(screen.getByRole("button", { name: "Add Line Item" })).toBeTruthy();
+  });
+
+  it("a good save replaces the lines before it writes the totals, and closes the editor", async () => {
+    servePage(QUOTE);
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(titles()).toContain("Line items updated"));
+
+    const order = fakeSupabase.calls
+      .filter((c) => c.op !== "select" || (c.table === "quote_line_items" && c.columns === "id"))
+      .map((c) => `${c.op} ${c.table}`);
+    expect(order).toEqual([
+      "select quote_line_items",
+      "insert quote_line_items",
+      "delete quote_line_items",
+      "update quotes",
+    ]);
+    expect(fakeSupabase.writes("quotes")[0].payload).toMatchObject({ amount_total: 15000 });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Add Line Item" })).toBeNull());
+  });
+});
