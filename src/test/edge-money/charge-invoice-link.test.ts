@@ -13,7 +13,9 @@ import { ledgerInvoiceForCharge } from "../../../supabase/functions/_shared/char
  * the transaction page read "Payment not found" for every charge. Two more
  * readers of the removed field failed without a sound: list_charges always sent
  * `invoice_id: undefined`, and refund_charge's fallback for a payments row with
- * no invoice_id always found no invoice.
+ * no invoice_id always found no invoice. That branch now never asks: a row with
+ * no invoice_id is unlinked on purpose, and its refund is recorded in the ledger
+ * only.
  *
  * The tenant's own payments ledger now says which invoice a charge paid, and a
  * Stripe-hosted invoice payment with no ledger row is found through Stripe's
@@ -123,17 +125,22 @@ describe("manage-invoices reads the charge's invoice from the ledger, never from
     at(b, "ledgerInvoiceForCharge(", "list_charges");
   });
 
-  it("refund_charge's fallback asks Stripe's invoice payments and lets a failure reach the reconciliation response", () => {
+  it("refund_charge records a refund of a payments row with no invoice in the ledger only, and never asks Stripe which invoice it paid", () => {
     const b = action("refund_charge", "record_manual_refund");
     expect(b, "refund_charge still reads Charge.invoice").not.toContain("charge.invoice");
     expect(b, "refund_charge uses the best-effort page resolver").not.toContain("crmInvoiceForCharge(");
-    const call = at(b, "await stripeInvoiceIdForPaymentIntent(", "refund_charge");
-    const elseStart = b.lastIndexOf("} else {", call);
-    expect(elseStart, "the fallback branch was not found").toBeGreaterThanOrEqual(0);
-    const fallback = b.slice(elseStart, at(b, "if (matchedInvoiceId) {", "refund_charge", call));
-    expect(fallback, "the fallback swallows a failed Stripe lookup").not.toContain("try {");
-    expect(fallback, "the fallback swallows a failed Stripe lookup").not.toContain("catch");
-    at(b, "requires_reconciliation: true", "refund_charge", call);
+    expect(b, "refund_charge asks Stripe which invoice a charge paid").not.toContain("stripeInvoiceIdForPaymentIntent");
+    expect(b, "refund_charge asks Stripe which invoice a charge paid").not.toContain("invoicePayments");
+    expect(b, "refund_charge matches an invoice by its Stripe twin").not.toContain('.eq("stripe_invoice_id"');
+    expect(b.split("applyRefundToInvoice(").length - 1, "refund_charge applies a refund to an invoice other than the row's own").toBe(1);
+    expect(b.split("uncreditRefundedDeposit(").length - 1, "refund_charge un-credits a deposit other than the row's own").toBe(1);
+    const linked = at(b, "applyRefundToInvoice(row.invoice_id, delta", "refund_charge");
+    const unlinkedStart = at(b, "} else {", "refund_charge", linked);
+    const unlinked = b.slice(unlinkedStart, at(b, "if (!settled) {", "refund_charge", unlinkedStart));
+    at(unlinked, "refund has no linked invoice", "refund_charge's unlinked branch");
+    expect(unlinked, "the unlinked branch calls Stripe").not.toContain("stripe.");
+    expect(unlinked, "the unlinked branch reads invoices").not.toContain('.from("invoices")');
+    at(b, "requires_reconciliation: true", "refund_charge");
   });
 });
 
