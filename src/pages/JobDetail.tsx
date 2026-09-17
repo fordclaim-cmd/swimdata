@@ -1209,19 +1209,37 @@ export default function JobDetail() {
       // time the crew write returns, the route assignment has already landed.
       // Each lead write is bound in the database on the person, not on this
       // page's copy of the job: zero rows just means they were not the lead
-      // (or, when adding, that the job already has one).
+      // (or, when adding, that the job already has one). Zero rows when this
+      // page DID expect the write to land is different: the job was trashed or
+      // its lead changed after the page loaded, and carrying on would write
+      // the crew against a job that is not what the office is looking at.
       if (teamMembers.includes(agentId)) {
         // Removing the lead hands the job to the next member shown, or leaves
         // it unassigned, so it does not stay on the route of someone who is no
         // longer on it.
-        const { error: leadError } = await supabase
+        const { data: leadRows, error: leadError } = await supabase
           .from("jobs")
           .update({ assigned_agent_id: nextLead(teamMembers, agentId) })
           .eq("id", id)
           .eq("assigned_agent_id", agentId)
-          .is("deleted_at", null);
+          .is("deleted_at", null)
+          .select("id");
         if (leadError) {
           leadFailed(leadError);
+          return;
+        }
+        // This page thought they were the lead, so zero rows means the job
+        // moved under it. Stop before the crew DELETE: removing their row
+        // while the job still names them as lead would leave it on their route
+        // with the checkbox saying they are off it, and nothing said why.
+        if (jobLeadId === agentId && (leadRows?.length ?? 0) === 0) {
+          toast({
+            title: "Couldn't remove them from the team",
+            description:
+              "The job has changed since this page loaded, or it is in the trash. Reload the job and try again.",
+            variant: "destructive",
+          });
+          refreshTeam();
           return;
         }
         // A lead assigned in the job form has no crew row, so there is nothing
@@ -1259,14 +1277,29 @@ export default function JobDetail() {
       } else {
         // Someone added to a job with no lead becomes its lead, which puts the
         // job on their route. A job that already has a lead keeps it.
-        const { error: leadError } = await supabase
+        const { data: leadRows, error: leadError } = await supabase
           .from("jobs")
           .update({ assigned_agent_id: agentId })
           .eq("id", id)
           .is("assigned_agent_id", null)
-          .is("deleted_at", null);
+          .is("deleted_at", null)
+          .select("id");
         if (leadError) {
           leadFailed(leadError);
+          return;
+        }
+        // This page showed a job with no lead, so zero rows means it was
+        // trashed or given a lead since. Stop before the crew insert, which
+        // would otherwise put a row on a trashed job or add someone the office
+        // believes is now on their route.
+        if (jobLeadId === null && (leadRows?.length ?? 0) === 0) {
+          toast({
+            title: "Couldn't add them to the team",
+            description:
+              "The job has changed since this page loaded, or it is in the trash. Reload the job and try again.",
+            variant: "destructive",
+          });
+          refreshTeam();
           return;
         }
         const { error } = await supabase
@@ -1284,11 +1317,11 @@ export default function JobDetail() {
       }
       // Invalidate on SUCCESS — the UI used to refresh regardless and show a
       // team state that never actually saved. The failure branches above
-      // refresh too, but only once a lead write has landed, so the card shows
-      // what did change.
+      // refresh too, except a lead write that errored, so the card shows what
+      // did change or what the job has become since the page loaded.
       refreshTeam();
     },
-    [id, teamMembers, teamRows, teamMembersFailed, queryClient, toast],
+    [id, jobLeadId, teamMembers, teamRows, teamMembersFailed, queryClient, toast],
   );
 
   const handleAddNote = useCallback(
