@@ -12,6 +12,9 @@ import {
   reconcileDepositPaid,
 } from "../_shared/deposit-reconciliation.ts";
 import { decidePortalCredit } from "../_shared/portal-payment-credit.ts";
+// What a quote's deposit asks for, never more than the quote total. The one
+// rule every deposit reader uses (QT-06); do not reintroduce a local copy.
+import { requiredDepositCents } from "../_shared/quote-deposit.ts";
 import { heldPaymentNotice, portalInvoiceStanding } from "../_shared/invoice-payable.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
 import {
@@ -1238,12 +1241,7 @@ Deno.serve(async (req) => {
         }
       }
       // Compute deposit required + already paid
-      let depositRequiredCents = 0;
-      if (quote.deposit_mode === "deposit" && quote.deposit_value) {
-        depositRequiredCents = quote.deposit_type === "percent"
-          ? Math.round((quote.amount_total || 0) * Number(quote.deposit_value) / 100)
-          : Math.round(Number(quote.deposit_value) * 100);
-      }
+      const depositRequiredCents = requiredDepositCents(quote) ?? 0;
       // Every deposit invoice this customer has, in ANY of the three routes'
       // description formats; depositDescriptionMatcher decides which belong to
       // this quote. company_id is explicit because this runs service-role with
@@ -1352,11 +1350,9 @@ Deno.serve(async (req) => {
         return json({ error: "Could not load this quote; please try again" }, 503);
       }
       if (!quote) return json({ error: "Quote not found" }, 404);
-      if (quote.deposit_mode !== "deposit" || !quote.deposit_value)
-        return json({ error: "No deposit required for this quote" }, 400);
-      const required = quote.deposit_type === "percent"
-        ? Math.round((quote.amount_total || 0) * Number(quote.deposit_value) / 100)
-        : Math.round(Number(quote.deposit_value) * 100);
+      // Never more than the quote total, whatever deposit was typed.
+      const required = requiredDepositCents(quote);
+      if (required === null) return json({ error: "No deposit required for this quote" }, 400);
       const idPrefix = quote.id.slice(0, 8).toUpperCase();
       // Read every deposit invoice for this customer and let
       // depositDescriptionMatcher decide, instead of an ILIKE that could only
@@ -1736,11 +1732,7 @@ Deno.serve(async (req) => {
             quoteError: capQuoteErr, invoiceError: capInvErr, holdError: capHeldRows.error,
           });
         } else {
-          const capRequired = capQuote.deposit_mode === "deposit" && capQuote.deposit_value
-            ? (capQuote.deposit_type === "percent"
-              ? Math.round((capQuote.amount_total || 0) * Number(capQuote.deposit_value) / 100)
-              : Math.round(Number(capQuote.deposit_value) * 100))
-            : 0;
+          const capRequired = requiredDepositCents(capQuote) ?? 0;
           const capMatches = depositDescriptionMatcher(capQuote.id, capQuote.quote_number);
           const capMine = (capInv || []).filter((i: { description: string | null }) => capMatches(i.description));
           // This action is re-entrant — the success page calls it again on every

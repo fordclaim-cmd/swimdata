@@ -6,6 +6,11 @@
  * reading the error and always said "Line items updated". A failed insert left
  * a priced quote with no lines; a failed totals update reported success.
  *
+ * QT-06. The editor's deposit dialog and its Save accepted a deposit above the
+ * quote total ($500 on a $150 quote), which the portal and Collect Deposit then
+ * asked the homeowner for. The new-quote form already refused it. Its link also
+ * offered a "Payment Schedule" the dialog has no way to set.
+ *
  * Rendered against a recording fake client (src/test/fake-supabase.ts), so each
  * case asserts on the requests the Save actually sent.
  */
@@ -176,5 +181,50 @@ describe("QuoteDetail line editor save (QT-10)", () => {
     ]);
     expect(fakeSupabase.writes("quotes")[0].payload).toMatchObject({ amount_total: 15000 });
     await waitFor(() => expect(screen.queryByRole("button", { name: "Add Line Item" })).toBeNull());
+  });
+});
+
+describe("QuoteDetail line editor deposit (QT-06)", () => {
+  it("refuses a $500 deposit on a $150 quote, writes nothing, and its link names only the deposit it sets", async () => {
+    servePage(QUOTE);
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    const link = screen.getByRole("button", { name: /^Add Deposit/ });
+    expect(link.textContent?.trim()).toBe("Add Deposit");
+    await user.click(link);
+    const dialog = await screen.findByRole("dialog", { name: "Required Deposit" });
+    await user.click(within(dialog).getByRole("button", { name: "$" }));
+    await user.type(within(dialog).getByPlaceholderText("0.00"), "500.00");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    expect(screen.getByText("⚠ Deposit must not exceed total")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(titles()).toContain("Deposit exceeds total"));
+
+    expect(fakeSupabase.writes()).toEqual([]);
+    expect(screen.getByRole("button", { name: "Add Line Item" })).toBeTruthy();
+    expect(screen.queryByText(/Payment Schedule/)).toBeNull();
+  });
+
+  it("a deposit within the total still saves", async () => {
+    servePage(QUOTE);
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    await user.click(screen.getByRole("button", { name: /^Add Deposit/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Required Deposit" });
+    await user.click(within(dialog).getByRole("button", { name: "$" }));
+    await user.type(within(dialog).getByPlaceholderText("0.00"), "150.00");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByText("⚠ Deposit must not exceed total")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(titles()).toContain("Line items updated"));
+    expect(fakeSupabase.writes("quotes")[0].payload).toMatchObject({ deposit_mode: "deposit", deposit_type: "flat", deposit_value: 150 });
   });
 });

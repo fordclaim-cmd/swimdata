@@ -5,6 +5,9 @@ import { X } from "lucide-react";
 import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { format } from "date-fns";
 import { parseDateOnly } from "@/lib/date-only";
+// The one deposit rule the edge functions apply (QT-06): never more than the
+// quote total. Imports nothing, like deposit-matcher.
+import { requiredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
 
 interface ClientPreviewDialogProps {
   open: boolean;
@@ -61,12 +64,8 @@ function QuoteClientView({ data, docSettings }: { data: any; docSettings?: any }
   const afterDiscount = subtotalCents - discountCents;
   const taxAmount = data.tax_rate > 0 ? Math.round(afterDiscount * data.tax_rate / 100) : 0;
   const totalCents = afterDiscount + taxAmount;
-  const depositAmountCents = data.deposit_mode === "deposit" && data.deposit_value
-    ? (data.deposit_type === "percent"
-        ? Math.round(totalCents * Number(data.deposit_value) / 100)
-        // Flat deposits are stored in DOLLARS — convert to cents like CollectDeposit does.
-        : Math.round(Number(data.deposit_value) * 100))
-    : 0;
+  // Against the total this preview shows, which is built from its lines.
+  const depositAmountCents = requiredDepositCents({ ...data, amount_total: totalCents }) ?? 0;
 
   return (
     <>

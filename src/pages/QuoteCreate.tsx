@@ -36,6 +36,8 @@ import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { useCompanyIdentity } from "@/lib/company";
 import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
 import { replaceQuoteLineItems, type QuoteLineFields } from "@/lib/quote-line-items";
+// The one deposit rule every reader uses, edge functions included (QT-06).
+import { configuredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
 
 let nextLineId = 1;
 function makeLineId() { return `li-${nextLineId++}`; }
@@ -334,14 +336,13 @@ export default function QuoteCreate() {
     if (hasEmptyName || lineItems.length === 0) errors.lineItemName = true;
 
     // Validate deposit doesn't exceed total
-    if (depositMode === "deposit" && depositValue > 0) {
-      const depositAmt = depositType === "percent"
-        ? (totalCents * depositValue / 100)
-        : depositValue * 100;
-      if (depositAmt > totalCents) {
-        toast({ title: "Deposit exceeds total", description: "The required deposit must not exceed the quote total.", variant: "destructive" });
-        return;
-      }
+    const configuredDeposit = configuredDepositCents(
+      { deposit_mode: depositMode, deposit_type: depositType, deposit_value: depositValue },
+      totalCents,
+    );
+    if (configuredDeposit !== null && configuredDeposit > totalCents) {
+      toast({ title: "Deposit exceeds total", description: "The required deposit must not exceed the quote total.", variant: "destructive" });
+      return;
     }
 
     if (Object.keys(errors).length > 0) {
