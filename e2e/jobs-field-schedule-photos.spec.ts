@@ -725,13 +725,13 @@ const uniqueMp4 = (tag: string): Buffer =>
 test.describe("desktop", () => {
   test.skip(({ viewport }) => isPhoneViewport(viewport), "Desktop layout; the phone journeys are in the phone block");
 
-  test("Schedule Visit: Schedule later, end time and line items, the team upsert, a failed team write, and a job with no property", async ({
+  // Schedule later books no visit (visits.scheduled_date cannot be null, so a
+  // stand-in date put it on today's route), the dialog offers no end date, end
+  // time or line items (a visit has nowhere to keep them), and the first booked
+  // visit dates an unscheduled job.
+  test("Schedule Visit: Schedule later keeps only the team, a booked visit schedules the job, a failed team write books nothing, and a job with no property", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-field-schedule-photos-17, S-jobs-schedule-visit, S-chain-job-schedule-visit: Schedule Visit drops end date, end time and line items, 'Schedule later' books today, a booked visit leaves the job Unscheduled, and a failed team write leaves the visit behind an error",
-    );
     test.setTimeout(300_000);
     adoptCleanupPage(signedIn);
     await fenceFunctions(signedIn);
@@ -770,12 +770,18 @@ test.describe("desktop", () => {
       const res = await restWrite(page, "DELETE", `visits?job_id=eq.${jobId}`);
       expect(res.status, `could not remove the scheduled visit: ${res.text.slice(0, 200)}`).toBeLessThan(300);
     };
+    const leadOf = async (jobId: string) =>
+      ((await restSelect(page, `jobs?select=assigned_agent_id&id=eq.${jobId}`)) as Array<{
+        assigned_agent_id: string | null;
+      }>)[0]?.assigned_agent_id ?? null;
+    const isVisitPost = (w: { method: string; url: string }) =>
+      w.method === "POST" && /\/rest\/v1\/visits(\?|$)/.test(w.url);
 
     await page.goto(`/jobs/${job.id}`);
     await jobPageReady(page);
     await expect(fieldValue(page, "Job Stage")).toHaveText("Unscheduled");
 
-    /* ── 1. "Schedule later" ── */
+    /* ── 1. "Schedule later" saves the team and books nothing ── */
     let dialog = await openScheduleVisit(page);
     if (owner.full_name) {
       await expect(
@@ -783,29 +789,22 @@ test.describe("desktop", () => {
         "the job's assignee was not pre-selected as the visit's team",
       ).toBeVisible({ timeout: 15_000 });
     }
-    const laterTitle = `${TAG} later visit`;
-    await fieldAfterLabel(dialog, "Visit title").fill(laterTitle);
-    await labelledCheckbox(dialog, "Any time").click();
-    await fieldAfterLabel(dialog, "Start time").fill("14:15");
+    // Filled before ticking: Schedule later turns the visit's own fields off.
+    await fieldAfterLabel(dialog, "Visit title").fill(`${TAG} later visit`);
     await labelledCheckbox(dialog, "Schedule later").click();
     await expect(labelledCheckbox(dialog, "Schedule later")).toBeChecked();
 
     const recorder = recordWrites(page);
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
     await expect(dialog, "the dialog did not close after Save").toBeHidden({ timeout: 20_000 });
-    await expect(page.getByText("Visit scheduled successfully").first()).toBeVisible();
+    await expect(page.getByText("Team saved", { exact: true }).first()).toBeVisible();
     recorder.stop();
 
-    // The request body the app sent.
-    const visitPost = recorder.writes.find((w) => w.method === "POST" && /\/rest\/v1\/visits(\?|$)/.test(w.url));
-    expect(visitPost, "Save never POSTed a visit").toBeTruthy();
-    const sent = JSON.parse(visitPost!.body) as Record<string, unknown>;
-    expect(sent.job_id).toBe(job.id);
-    expect(sent.property_id).toBe(property.id);
-    expect(sent.visit_type).toBe("one_off");
-    expect(sent.status).toBe("scheduled");
-    expect(sent.title).toBe(laterTitle);
-    expect(ownerIds).toContain(sent.agent_id);
+    expect(recorder.writes.filter(isVisitPost), "Schedule later POSTed a visit").toEqual([]);
+    expect(
+      recorder.writes.filter((w) => w.method === "PATCH" && /\/rest\/v1\/jobs(\?|$)/.test(w.url)),
+      "Schedule later changed the job",
+    ).toEqual([]);
     const teamPost = recorder.writes.find(
       (w) => w.method === "POST" && /\/rest\/v1\/job_team_members(\?|$)/.test(w.url),
     );
@@ -814,19 +813,7 @@ test.describe("desktop", () => {
     expect(teamPost!.body).toContain(job.id);
 
     // The database.
-    const later = await visitsOf(job.id);
-    expect(later.length, "Schedule Visit did not write exactly one visit").toBe(1);
-    expect(later[0].job_id).toBe(job.id);
-    expect(later[0].visit_type).toBe("one_off");
-    expect(later[0].status).toBe("scheduled");
-    expect(ownerIds).toContain(later[0].agent_id);
-    expect
-      .soft(
-        later[0].scheduled_date,
-        `"Schedule later" wrote scheduled_date = today (${localDate(0)}), which puts an unscheduled visit on today's route`,
-      )
-      .not.toBe(localDate(0));
-
+    expect(await visitsOf(job.id), "Schedule later wrote a visit, which lands on a route").toEqual([]);
     const team = (await restSelect(page, `job_team_members?select=agent_id&job_id=eq.${job.id}`)) as Array<{
       agent_id: string;
     }>;
@@ -837,52 +824,59 @@ test.describe("desktop", () => {
     expect(afterLater?.status).toBe("unscheduled");
     expect(afterLater?.scheduled_date).toBeNull();
     await expect(fieldValue(page, "Job Stage")).toHaveText("Unscheduled");
-    await clearVisits(job.id);
 
-    /* ── 2. A dated visit with an end date, end time and a line item ── */
+    /* ── 2. A dated visit is booked, and it schedules the job ── */
     const visitDate = localDate(7);
-    const lineItem = `${TAG} filter swap`;
-    const endDate = localDate(9);
-    const endTime = "15:45";
+    const datedTitle = `${TAG} dated visit`;
     dialog = await openScheduleVisit(page);
-    await fieldAfterLabel(dialog, "Visit title").fill(`${TAG} dated visit`);
+    for (const gone of ["End date", "End time", "Line items"]) {
+      await expect(
+        dialog.getByText(gone, { exact: true }),
+        `Schedule Visit still offers "${gone}", which nothing saves`,
+      ).toHaveCount(0);
+    }
+    await fieldAfterLabel(dialog, "Visit title").fill(datedTitle);
     await fieldAfterLabel(dialog, "Start date").fill(visitDate);
-    await fieldAfterLabel(dialog, "End date").fill(endDate);
     await labelledCheckbox(dialog, "Any time").click();
     await fieldAfterLabel(dialog, "Start time").fill("14:15");
-    await fieldAfterLabel(dialog, "End time").fill(endTime);
-    await dialog.getByRole("button", { name: "Add Line Item" }).click();
-    await dialog.getByPlaceholder("Description", { exact: true }).last().fill(lineItem);
-    await dialog.getByPlaceholder("-", { exact: true }).last().fill("125.5");
     const datedRecorder = recordWrites(page);
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
     await expect(dialog).toBeHidden({ timeout: 20_000 });
-    await expect.poll(async () => (await visitsOf(job.id)).length, { timeout: 20_000 }).toBe(1);
+    await expect(page.getByText("Visit scheduled successfully", { exact: true }).first()).toBeVisible();
     datedRecorder.stop();
-    const everythingSent = datedRecorder.writes.map((w) => w.body).join("\n");
-    expect
-      .soft(everythingSent, `The line item "${lineItem}" typed into Schedule Visit was never sent anywhere — it is collected and dropped`)
-      .toContain(lineItem);
-    expect
-      .soft(everythingSent, `The end time ${endTime} typed into Schedule Visit was never sent anywhere`)
-      .toContain(endTime);
-    expect
-      .soft(everythingSent, `The end date ${endDate} typed into Schedule Visit was never sent anywhere`)
-      .toContain(endDate);
-    expect((await visitsOf(job.id))[0].scheduled_date).toBe(visitDate);
+
+    // The request body the app sent.
+    const visitPost = datedRecorder.writes.find(isVisitPost);
+    expect(visitPost, "Save never POSTed a visit").toBeTruthy();
+    const sent = JSON.parse(visitPost!.body) as Record<string, unknown>;
+    expect(sent.job_id).toBe(job.id);
+    expect(sent.property_id).toBe(property.id);
+    expect(sent.visit_type).toBe("one_off");
+    expect(sent.status).toBe("scheduled");
+    expect(sent.title).toBe(datedTitle);
+    expect(sent.scheduled_date).toBe(visitDate);
+    expect(sent.scheduled_time).toBe("14:15");
+    expect(ownerIds).toContain(sent.agent_id);
+
+    // The database.
+    const dated = await visitsOf(job.id);
+    expect(dated.length, "Schedule Visit did not write exactly one visit").toBe(1);
+    expect(dated[0].job_id).toBe(job.id);
+    expect(dated[0].visit_type).toBe("one_off");
+    expect(dated[0].status).toBe("scheduled");
+    expect(dated[0].scheduled_date).toBe(visitDate);
+    expect(ownerIds).toContain(dated[0].agent_id);
     const afterDated = await jobById(page, job.id);
-    expect
-      .soft(
-        afterDated?.status,
-        "a visit was booked for this job but the job is still 'unscheduled', so the Jobs list and pipeline keep counting it as Unscheduled",
-      )
-      .not.toBe("unscheduled");
-    expect
-      .soft(afterDated?.scheduled_date, "the job's scheduled_date did not pick up its booked visit")
-      .toBe(visitDate);
+    expect(
+      afterDated?.status,
+      "a visit was booked for this job but the job is still 'unscheduled', so the Jobs list and pipeline keep counting it as Unscheduled",
+    ).toBe("scheduled");
+    expect(afterDated?.scheduled_date, "the job's scheduled_date did not pick up its booked visit").toBe(visitDate);
+    // Seeded with the owner as its lead, so booking the visit leaves the lead alone.
+    expect(await leadOf(job.id), "booking a visit replaced the job's existing lead").toBe(owner.user_id);
     await clearVisits(job.id);
 
-    /* ── 3. The team upsert fails after the visit insert ── */
+    /* ── 3. A failed team write books nothing ── */
     const TEAM_URL = /\/rest\/v1\/job_team_members(\?|$)/;
     const failTeam = async (route: Route) =>
       route.request().method() === "POST"
@@ -899,18 +893,59 @@ test.describe("desktop", () => {
       await fieldAfterLabel(dialog, "Start date").fill(localDate(8));
       await dialog.getByRole("button", { name: "Save", exact: true }).click();
       await expect(page.getByText("Error scheduling visit").first()).toBeVisible({ timeout: 20_000 });
-      const orphaned = await visitsOf(job.id);
-      expect
-        .soft(
-          orphaned.map((v) => v.title),
-          "Schedule Visit said 'Error scheduling visit' but the visit row was already written — the insert and the team upsert are not atomic, and the retry this invites books a duplicate",
-        )
-        .toEqual([]);
+      expect(
+        (await visitsOf(job.id)).map((v) => v.title),
+        "Schedule Visit said 'Error scheduling visit' but a visit row was written, and the retry this invites books a duplicate",
+      ).toEqual([]);
       if (await dialog.isVisible()) await dialog.getByRole("button", { name: "Cancel" }).click();
     } finally {
       await page.unroute(TEAM_URL, failTeam);
     }
     await clearVisits(job.id);
+
+    /* ── 3b. The visit is booked but the job write fails ── */
+    const casJob = await seedJob(
+      page,
+      {
+        title: `${TAG} job whose update fails`,
+        customer_id: customer.id,
+        property_id: property.id,
+        status: "unscheduled",
+        assigned_agent_id: owner.user_id,
+      },
+      property.id,
+    );
+    const JOBS_URL = /\/rest\/v1\/jobs(\?|$)/;
+    const failJobPatch = async (route: Route) =>
+      route.request().method() === "PATCH"
+        ? route.fulfill({
+            status: 500,
+            contentType: "application/json",
+            body: JSON.stringify({ code: "XX000", message: "E2E stubbed job failure", details: null, hint: null }),
+          })
+        : route.fallback();
+    await page.goto(`/jobs/${casJob.id}`);
+    await jobPageReady(page);
+    await page.route(JOBS_URL, failJobPatch);
+    try {
+      dialog = await openScheduleVisit(page);
+      await fieldAfterLabel(dialog, "Visit title").fill(`${TAG} job-failure visit`);
+      await fieldAfterLabel(dialog, "Start date").fill(localDate(10));
+      await dialog.getByRole("button", { name: "Save", exact: true }).click();
+      // The first PATCH is the lead compare-and-set; its failure skips the date write.
+      await expect(
+        page.getByText("Visit scheduled, but the job is still marked Unscheduled", { exact: true }).first(),
+      ).toBeVisible({ timeout: 20_000 });
+      await expect(dialog, "the dialog stayed open over a visit that was booked").toBeHidden({ timeout: 20_000 });
+      await expect(page.getByText("Error scheduling visit")).toHaveCount(0);
+    } finally {
+      await page.unroute(JOBS_URL, failJobPatch);
+    }
+    expect((await visitsOf(casJob.id)).length, "the booked visit is not in the database exactly once").toBe(1);
+    const afterFailedPatch = await jobById(page, casJob.id);
+    expect(afterFailedPatch?.status).toBe("unscheduled");
+    expect(afterFailedPatch?.scheduled_date).toBeNull();
+    await clearVisits(casJob.id);
 
     /* ── 4. A job with no property is refused ── */
     await page.goto(`/jobs/${bare.id}`);
@@ -992,6 +1027,22 @@ test.describe("desktop", () => {
       agent_id: string;
     }>;
     expect(team.some((t) => idsOf(manager).includes(t.agent_id)), "the manager was not added to the job's team").toBe(true);
+
+    // The job had no lead and no date, so its first booked visit schedules it:
+    // the visit's primary team member becomes the lead (a dated job with no
+    // lead would sit on the Schedule grid's Unassigned row beside its booked
+    // visit), and the job takes the visit's date. Written through the
+    // technician's session, so the role fence is part of what this proves.
+    const [bookedJob] = (await restSelect(
+      signedIn,
+      `jobs?select=status,scheduled_date,assigned_agent_id&id=eq.${job.id}`,
+    )) as Array<{ status: string; scheduled_date: string | null; assigned_agent_id: string | null }>;
+    expect(
+      idsOf(manager),
+      "booking a visit on a job with no lead did not make the booked technician its lead",
+    ).toContain(bookedJob?.assigned_agent_id);
+    expect(bookedJob?.status, "the job is still 'unscheduled' behind its booked visit").toBe("scheduled");
+    expect(bookedJob?.scheduled_date, "the job did not take its booked visit's date").toBe(visitDate);
 
     // The visit list, filtered client-side by status.
     const techRow = () => vis(tech.getByText(techTitle, { exact: true }));
@@ -1774,10 +1825,6 @@ test.describe("phone", () => {
     signedInAsManager,
     signedInAsTech,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-jobs-field-schedule-photos-26: the Schedule Visit dialog's line-item grid is wider than a phone, so the dialog pans sideways",
-    );
     test.setTimeout(300_000);
     adoptCleanupPage(signedIn);
     await fenceFunctions(signedIn, signedInAsManager, signedInAsTech);
@@ -1862,19 +1909,18 @@ test.describe("phone", () => {
         new Promise((resolve) => setTimeout(resolve, 3_000)),
       ]),
     );
-    const width = await dialog
-      .getByText("Product / Service", { exact: true })
-      .locator("xpath=..")
-      .evaluate((el) => ({
-        scroll: el.scrollWidth,
-        client: el.clientWidth,
-        right: Math.round(el.getBoundingClientRect().right),
-        viewport: window.innerWidth,
-      }));
+    // The dialog as a whole: the fixed-width line-item grid that used to
+    // stretch it past the phone is gone, and nothing else may take its place.
+    const width = await dialog.evaluate((el) => ({
+      scroll: el.scrollWidth,
+      client: el.clientWidth,
+      right: Math.round(el.getBoundingClientRect().right),
+      viewport: window.innerWidth,
+    }));
     expect
       .soft(
         width.scroll <= width.client + 1 && width.right <= width.viewport + 1,
-        `the Schedule Visit line-item grid is wider than the phone (${JSON.stringify(width)})`,
+        `the Schedule Visit dialog is wider than the phone (${JSON.stringify(width)})`,
       )
       .toBe(true);
     await dialog.getByRole("button", { name: "Cancel" }).click();
