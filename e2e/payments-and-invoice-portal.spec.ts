@@ -1402,10 +1402,6 @@ test.describe("payment detail and refunds, stubbed", () => {
   test("a refund that left Stripe but could not be booked warns the office not to refund again", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-26: a refund that left Stripe but could not be booked is reported as 'Refund failed', because the 500 body with requires_reconciliation never reaches the page",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const chargeId = `ch_e2e_${RUN}_${sequence}`;
