@@ -17,6 +17,7 @@ import KeyboardDismissButton from "@/components/KeyboardDismissButton";
 import DesktopTopBar from "@/components/DesktopTopBar";
 import MobileTabBar from "@/components/MobileTabBar";
 import MobileCreateFab from "@/components/MobileCreateFab";
+import WriterRoute from "@/components/WriterRoute";
 import { useNewLeadToast } from "@/hooks/useNewLeadToast";
 import { usePushTokenRegistration } from "@/hooks/usePushTokenRegistration";
 import { useWeekRoutePrewarm } from "@/hooks/useWeekRoutePrewarm";
@@ -529,7 +530,9 @@ function AppRoutes() {
         <Route path="/search" element={<ProtectedRoute><AppLayout><SearchPage /></AppLayout></ProtectedRoute>} />
         <Route path="/jobs" element={<ProtectedRoute><AppLayout><Jobs /></AppLayout></ProtectedRoute>} />
         <Route path="/jobs/:id" element={<ProtectedRoute><AppLayout><JobDetail /></AppLayout></ProtectedRoute>} />
-        <Route path="/jobs/new" element={<ProtectedRoute><AppLayout><JobCreate /></AppLayout></ProtectedRoute>} />
+        {/* A read-only seat can create nothing, so it is sent back to the list
+            instead of being handed a form that can only fail on Save. */}
+        <Route path="/jobs/new" element={<ProtectedRoute><WriterRoute readOnlyTo="/jobs"><AppLayout><JobCreate /></AppLayout></WriterRoute></ProtectedRoute>} />
         <Route path="/tasks" element={<ProtectedRoute><AppLayout><Tasks /></AppLayout></ProtectedRoute>} />
         <Route path="/tasks/new" element={<AdminManagerRoute><AppLayout><TaskCreate /></AppLayout></AdminManagerRoute>} />
         <Route path="/settings" element={<ProtectedRoute><AppLayout><Settings /></AppLayout></ProtectedRoute>} />
@@ -553,7 +556,7 @@ function AppRoutes() {
         <Route path="/lead/:id" element={<ProtectedRoute><AppLayout><LeadDetail /></AppLayout></ProtectedRoute>} />
         <Route path="/quotes" element={<ProtectedRoute><AppLayout><Quotes /></AppLayout></ProtectedRoute>} />
         <Route path="/requests" element={<ProtectedRoute><AppLayout><Requests /></AppLayout></ProtectedRoute>} />
-        <Route path="/requests/new" element={<ProtectedRoute><AppLayout><RequestCreate /></AppLayout></ProtectedRoute>} />
+        <Route path="/requests/new" element={<ProtectedRoute><WriterRoute readOnlyTo="/requests"><AppLayout><RequestCreate /></AppLayout></WriterRoute></ProtectedRoute>} />
         <Route path="/requests/:id" element={<ProtectedRoute><AppLayout><RequestDetail /></AppLayout></ProtectedRoute>} />
         <Route path="/quotes/new" element={<ProtectedRoute><AppLayout><QuoteCreate /></AppLayout></ProtectedRoute>} />
         <Route path="/quotes/:id" element={<ProtectedRoute><AppLayout><QuoteDetail /></AppLayout></ProtectedRoute>} />

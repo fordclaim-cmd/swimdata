@@ -20,7 +20,9 @@ interface Props {
 }
 
 export function RequestPhotos({ requestId, locationId, location }: Props) {
-  const { user, companyId } = useAuth();
+  // A read-only seat can add no photo (visit_photos refuses its insert), so it
+  // is shown the gallery without Camera, Upload or tap-to-add.
+  const { user, companyId, isReporter } = useAuth();
   const { toast } = useToast();
   const qc = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -168,6 +170,7 @@ export function RequestPhotos({ requestId, locationId, location }: Props) {
               <span className="font-normal">({photos.length})</span>
             )}
           </h2>
+          {!isReporter && (
           <div className="flex items-center gap-1.5 shrink-0">
             <Button
               size="sm"
@@ -192,26 +195,33 @@ export function RequestPhotos({ requestId, locationId, location }: Props) {
               )}
             </Button>
           </div>
+          )}
         </div>
 
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/*,video/*"
-          multiple
-          className="hidden"
-          onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }}
-        />
-        <input
-          ref={cameraInputRef}
-          type="file"
-          accept="image/*"
-          capture="environment"
-          className="hidden"
-          onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }}
-        />
+        {!isReporter && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*,video/*"
+              multiple
+              className="hidden"
+              onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }}
+            />
+            <input
+              ref={cameraInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              className="hidden"
+              onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }}
+            />
+          </>
+        )}
 
-        {photos.length === 0 ? (
+        {photos.length === 0 && isReporter ? (
+          <p className="py-3 text-center text-xs text-muted-foreground">No photos yet.</p>
+        ) : photos.length === 0 ? (
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}

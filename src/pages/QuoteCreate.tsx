@@ -35,6 +35,8 @@ import { tenantPath } from "@/lib/storage-paths";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { useCompanyIdentity } from "@/lib/company";
 import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
+import { checkWorkOrderConvertible } from "@/lib/work-order-conversion";
+import { uuidParam } from "@/lib/work-order-rules";
 
 let nextLineId = 1;
 function makeLineId() { return `li-${nextLineId++}`; }
@@ -74,8 +76,10 @@ export default function QuoteCreate() {
   const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
 
-  const preselectedCustomerId = searchParams.get("customer") || "";
-  const preselectedLocationId = searchParams.get("location") || "";
+  // uuidParam: a stale or typed link can carry customer=null, and the string
+  // 'null' passed the client check and failed at the insert as a bad uuid.
+  const preselectedCustomerId = uuidParam(searchParams.get("customer"));
+  const preselectedLocationId = uuidParam(searchParams.get("location"));
   const requestId = searchParams.get("requestId") || "";
   const [saving, setSaving] = useState(false);
   // Guards the Convert-to-Job flow (save + job insert) against double-taps.
@@ -344,6 +348,21 @@ export default function QuoteCreate() {
     if (validItems.length === 0) return;
 
     setSaving(true);
+    // A work order converts once. The detail page stops offering Convert, but a
+    // stale tab, a second tab or a typed URL never sees that menu, so the work
+    // order is read again here, just before the insert. It runs after
+    // setSaving(true) because Save is disabled while saving, so a double tap
+    // cannot pass the read twice, and only before this form's FIRST insert:
+    // that insert marks the work order converted, and a later save of the same
+    // quote must not refuse itself.
+    if (requestId && !savedQuoteId) {
+      const refusal = await checkWorkOrderConvertible("quote", requestId);
+      if (refusal) {
+        setSaving(false);
+        toast({ title: refusal.title, description: refusal.description, variant: "destructive" });
+        return;
+      }
+    }
     try {
       const { data: quote, error: qErr } = await supabase.from("quotes").insert({
         customer_id: selectedCustomerId,
