@@ -60,7 +60,7 @@ interface UnscheduledItem {
   visit_type: string;
   property_id: string;
   customer_id: string | null;
-  scheduled_date: string;
+  scheduled_date: string | null;
   locations: {
     name: string;
     address: string;
@@ -85,7 +85,14 @@ const UNASSIGNED_AGENT_ID = "__unassigned__";
 const UNASSIGNED_COLOR = "#dc2626";
 
 export default function Schedule() {
-  const { user, isAdmin } = useAuth();
+  const { user, isAdmin, isManager, loading: authLoading } = useAuth();
+  // The whole company's week, or only the viewer's own. The dispatcher is the
+  // manager seat, and dispatch is what this screen is for: gating it on isAdmin
+  // alone gave a dispatcher one row, no crew, no Unassigned row and an Add
+  // Visit picker that could assign nobody but themselves. This is the same gate
+  // as RouteDashboard, Index and RouteMap, and like them it leaves the office
+  // role on the one-person view.
+  const canViewAll = isAdmin || isManager;
   const { toast } = useToast();
   const navigate = useNavigate();
 
@@ -140,7 +147,7 @@ export default function Schedule() {
   // Load techs
   useEffect(() => {
     async function loadTechs() {
-      if (isAdmin) {
+      if (canViewAll) {
         const { data, error } = await supabase.from("profiles").select("user_id, full_name").order("full_name");
         // `data || []` on a failed read emptied the tech list, and the tech list
         // IS the week grid: every column, the mobile groups, and the Add Visit
@@ -162,10 +169,12 @@ export default function Schedule() {
         if (data) setTechs([data]);
       }
     }
-    if (user) loadTechs();
+    // Not before the role is known: until then every seat reads as one person,
+    // and the one-profile list would stand in for the crew.
+    if (user && !authLoading) loadTechs();
     // `toast` is the module-scope function from use-toast.ts:137, returned
     // unchanged by every useToast() call, so listing it cannot re-run this.
-  }, [user, isAdmin, toast]);
+  }, [user, authLoading, canViewAll, toast]);
 
   // Load visits + jobs for the week. Any missing recurring visits for the
   // viewed range are generated server-side first.
@@ -246,7 +255,7 @@ export default function Schedule() {
         .order("scheduled_time", { ascending: true })
         .order("id", { ascending: true })
         .range(from, to);
-      if (!isAdmin) visitsQ = visitsQ.eq("agent_id", user!.id);
+      if (!canViewAll) visitsQ = visitsQ.eq("agent_id", user!.id);
       return visitsQ;
     });
 
@@ -263,7 +272,7 @@ export default function Schedule() {
         .is("deleted_at", null)
         .order("id", { ascending: true })
         .range(from, to);
-      if (!isAdmin) jobsQ = jobsQ.eq("assigned_agent_id", user!.id);
+      if (!canViewAll) jobsQ = jobsQ.eq("assigned_agent_id", user!.id);
       return jobsQ;
     });
 
@@ -276,13 +285,13 @@ export default function Schedule() {
         .not("status", "in", "(closed,cancelled)")
         .order("id", { ascending: true })
         .range(from, to);
-      if (!isAdmin) workOrdersQ = workOrdersQ.eq("assigned_to", user!.id);
+      if (!canViewAll) workOrdersQ = workOrdersQ.eq("assigned_to", user!.id);
       return workOrdersQ;
     });
 
     // Also pick up jobs where the current user is on the team (multi-tech assignments)
     const teamJobsPromise = (async (): Promise<any[]> => {
-      if (isAdmin) return [];
+      if (canViewAll) return [];
       // `tm || []` on a failed read produced an empty id list, and the early
       // return below then reported "no team jobs" -- so a tech assigned to a
       // multi-tech job saw a week with that job simply missing, with nothing
@@ -347,15 +356,17 @@ export default function Schedule() {
     (jobRows as any[]).forEach((j) => mergedJobsMap.set(j.id, j));
     (teamJobRows as any[]).forEach((j) => {
       const existing = mergedJobsMap.get(j.id);
-      // For non-admin, surface as their own row so it appears under their tech
-      const row = !isAdmin ? { ...j, assigned_agent_id: user!.id } : j;
+      // For anyone without the company view, surface as their own row so it
+      // appears under their tech
+      const row = !canViewAll ? { ...j, assigned_agent_id: user!.id } : j;
       if (!existing) mergedJobsMap.set(j.id, row);
     });
     const mergedJobs = Array.from(mergedJobsMap.values());
 
     // A null assignee is folded onto the sentinel agent so the row below can
-    // group it. Non-admin reads are `.eq(<assignee>, user.id)`, so nulls never
-    // reach here for a technician -- the Unassigned row is a dispatcher view.
+    // group it. Reads for anyone without the company view are
+    // `.eq(<assignee>, user.id)`, so nulls never reach here for a technician --
+    // the Unassigned row is a dispatcher view.
     const visitItems: VisitData[] = (visitRows as any[]).map((v) => ({
       ...v,
       agent_id: v.agent_id || UNASSIGNED_AGENT_ID,
@@ -398,7 +409,10 @@ export default function Schedule() {
     setLoading(false);
   };
 
-  useEffect(() => { if (user) loadVisits(); }, [user, startStr, endStr, isAdmin]);
+  // Waits for the role. Until it is known every seat looks like a technician,
+  // so the first load ran the one-person reads, and nothing stops that slower
+  // scoped result from landing after the company-wide one and replacing it.
+  useEffect(() => { if (user && !authLoading) loadVisits(); }, [user, authLoading, startStr, endStr, canViewAll]);
 
   // Load unscheduled (visits with no agent or status issues)
   // Only re-run when the date range changes, not on every visits state change
@@ -416,12 +430,22 @@ export default function Schedule() {
           // work nobody has put on the board yet. A trashed job in it is work
           // someone will pick up and schedule.
           .is("deleted_at", null)
-          .order("scheduled_date"),
+          // "Unscheduled" means no date, the same test as the Jobs list's
+          // Unscheduled filter. On status alone the bin also listed every dated
+          // job already sitting on the grid above, which invites booking it
+          // twice, and pushed the real undated jobs past the ten rows shown.
+          .is("scheduled_date", null)
+          // Every row is undated now, so the oldest waiting comes first, as the
+          // work-order read below already does.
+          .order("created_at"),
         supabase
           .from("work_orders")
           .select("id, work_order_type, property_id, customer_id, scheduled_date, " + BIN_LOCATION)
           .is("assigned_to", null)
-          .not("status", "in", "(closed,cancelled)")
+          // A converted work order has already become a quote or a job, and
+          // that is the work now. The week grid keeps it on purpose, because
+          // the route boards show it as completed; this to-do list does not.
+          .not("status", "in", "(closed,cancelled,converted)")
           .order("created_at"),
       ]);
       // Promise.all resolves a failed read as { data: null, error }. Unbound,
@@ -653,26 +677,26 @@ export default function Schedule() {
 
   // Rows for the week grid. The Unassigned row is appended only when the loaded
   // week actually holds unowned work, so an absent row means "nothing is
-  // unassigned" rather than an always-on empty lane. It is never offered to a
-  // technician: their reads are assignee-scoped, so the row would always be
-  // empty for them.
+  // unassigned" rather than an always-on empty lane. It is never offered to
+  // anyone without the company view: their reads are assignee-scoped, so the
+  // row would always be empty for them.
   const hasUnassignedWork = useMemo(
     () => visits.some((v) => v.agent_id === UNASSIGNED_AGENT_ID),
     [visits],
   );
   const gridTechs = useMemo<TechProfile[]>(
     () =>
-      isAdmin && hasUnassignedWork
+      canViewAll && hasUnassignedWork
         ? [...techs, { user_id: UNASSIGNED_AGENT_ID, full_name: "Unassigned" }]
         : techs,
-    [techs, isAdmin, hasUnassignedWork],
+    [techs, canViewAll, hasUnassignedWork],
   );
 
   // Group by tech for admin day/timeline view
   const mobileTechGroups = gridTechs.map((tech) => ({
     tech,
     items: mobileDayVisits.filter((v) => v.agent_id === tech.user_id),
-  })).filter((g) => g.items.length > 0 || isAdmin);
+  })).filter((g) => g.items.length > 0 || canViewAll);
 
   return (
     <>
@@ -729,7 +753,7 @@ export default function Schedule() {
       </div>
 
       {/* ── ADMIN WEEK MODE: horizontal day chips ── */}
-      {isAdmin && viewMode === "Week" && (
+      {canViewAll && viewMode === "Week" && (
         <div className="flex gap-2 px-4 py-3 overflow-x-auto no-scrollbar">
           {weekDays.map((day, i) => {
             const isSelected = isSameDay(day, currentDate);
@@ -782,7 +806,7 @@ export default function Schedule() {
                 No stops for this day. Tap another day chip above.
               </p>
             </div>
-            {isAdmin && (
+            {canViewAll && (
               <button
                 onClick={openAdd}
                 className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-yellow-500 text-white font-semibold text-sm min-h-[44px]"
@@ -791,7 +815,7 @@ export default function Schedule() {
               </button>
             )}
           </div>
-        ) : isAdmin ? (
+        ) : canViewAll ? (
           /* Admin: grouped by tech with collapsible sections */
           mobileTechGroups.map(({ tech, items }, techIdx) => {
             if (items.length === 0) return null;
@@ -912,8 +936,8 @@ export default function Schedule() {
         )}
       </div>
 
-      {/* Floating Action Button — admin only */}
-      {isAdmin && (
+      {/* Floating Action Button — dispatch view only */}
+      {canViewAll && (
         <button
           onClick={openAdd}
           // Desktop only. This FAB is the desktop layout's add control; the
