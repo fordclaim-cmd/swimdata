@@ -31,6 +31,8 @@ const read = (rel: string): string => readFileSync(path.join(ROOT, rel), "utf8")
 
 const CLIENT_PORTAL = "supabase/functions/client-portal/index.ts";
 const PORTAL_PAGE = "src/pages/portal/ClientPortal.tsx";
+// client-portal's rate-limit rules moved here in the IP-07 review.
+const PORTAL_RATE_LIMITS = "supabase/functions/_shared/portal-rate-limits.ts";
 
 /** The lines from the one starting with `start` up to (not including) the next one starting with `end`. */
 function slice(src: string, start: string, end: string, where: string): string {
@@ -103,7 +105,7 @@ describe("record_saved_method", () => {
   });
 
   it("is rate limited as a Stripe action", () => {
-    const set = slice(read(CLIENT_PORTAL), "const STRIPE_MINTING_ACTIONS = new Set([", "]);", CLIENT_PORTAL);
+    const set = slice(read(PORTAL_RATE_LIMITS), "const STRIPE_MINTING_ACTIONS = new Set([", "]);", PORTAL_RATE_LIMITS);
     expect(set).toContain('"record_saved_method"');
   });
 });

@@ -262,7 +262,9 @@ describe("paying a quote deposit", () => {
     await openQuote();
     await waitFor(() => expect(renderedSecret()).toBe("pi_bank_secret"));
     await userEvent.click(screen.getByRole("button", { name: "Pay $100.00" }));
-    await waitFor(() => expect(callsTo("get_quote")).toHaveLength(2));
+    // A 503 is asked once more, and only once, before the outcome shows.
+    await waitFor(() => expect(callsTo("get_quote")).toHaveLength(2), { timeout: 4000 });
+    expect(callsTo("confirm_deposit_payment")).toHaveLength(2);
     await screen.findByText("Payment received — thank you!");
     // Let any effect the reload triggers run before counting.
     await act(async () => {
@@ -468,6 +470,54 @@ describe("paying an invoice", () => {
     await userEvent.click(screen.getByRole("button", { name: "Pay $50.00" }));
     await screen.findByText("This invoice has been paid. Thank you!");
     expect(callsTo("create_payment_intent")).toHaveLength(1);
+    expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
+  });
+
+  // confirm_payment is what cancels the invoice's other open forms once a payment
+  // moved money (IP-07 review), so a confirm lost to a throttle or a blip left a
+  // second tab able to pay again. It is idempotent, so asking once more is safe.
+  it.each([
+    ["throttled", () => ({ status: 429, json: { error: "Too many requests. Please wait a moment and try again." } }) as Answer],
+    ["unreachable", (): Answer => {
+      throw new TypeError("Failed to fetch");
+    }],
+  ])("a confirm the server %s is asked once more before the payment is reported (IP-07 review)", async (_label, firstAnswer) => {
+    const second = deferred<Answer>();
+    let confirms = 0;
+    installFetch({
+      get_invoice: invoiceAnswer,
+      create_payment_intent: (b) => invoiceIntent(b),
+      confirm_payment: () => (++confirms === 1 ? firstAnswer() : second.promise),
+    });
+    stripeState.confirmPayment = () => Promise.resolve({ paymentIntent: { id: "pi_inv_bank", status: "processing" } });
+    await openInvoice();
+    await waitFor(() => expect(renderedSecret()).toBe("pi_inv_bank_secret"));
+    await userEvent.click(screen.getByRole("button", { name: "Pay $50.00" }));
+    await waitFor(() => expect(callsTo("confirm_payment")).toHaveLength(2), { timeout: 4000 });
+    expect(callsTo("confirm_payment")[1]).toMatchObject({ payment_intent_id: "pi_inv_bank" });
+    expect(screen.queryByText(/Your bank payment is processing/)).toBeNull();
+    await act(async () => second.resolve(ok({ success: true, status: "processing" })));
+    await screen.findByText(/Your bank payment is processing/);
+    expect(callsTo("confirm_payment")).toHaveLength(2);
+    expect(callsTo("create_payment_intent")).toHaveLength(1);
+    expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
+  });
+
+  it("a confirm the server refused outright is not asked again, and the payment is still reported", async () => {
+    installFetch({
+      get_invoice: invoiceAnswer,
+      create_payment_intent: (b) => invoiceIntent(b),
+      confirm_payment: () => ({ status: 404, json: { error: "Invoice not found" } }),
+    });
+    stripeState.confirmPayment = () => Promise.resolve({ paymentIntent: { id: "pi_inv_bank", status: "succeeded" } });
+    await openInvoice();
+    await waitFor(() => expect(renderedSecret()).toBe("pi_inv_bank_secret"));
+    await userEvent.click(screen.getByRole("button", { name: "Pay $50.00" }));
+    await screen.findByText("Payment received — thank you!");
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect(callsTo("confirm_payment")).toHaveLength(1);
     expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
   });
 
