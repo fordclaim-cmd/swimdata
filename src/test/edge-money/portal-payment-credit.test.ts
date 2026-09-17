@@ -20,7 +20,7 @@ describe("portal payment credit decision", () => {
       invoice: invoice680,
       alreadyBooked: false,
     });
-    expect(d).toEqual({ kind: "credit", creditCents: 68000, newPaidCents: 68000, fullyPaid: true, status: "paid" });
+    expect(d).toMatchObject({ kind: "credit", creditCents: 68000, newPaidCents: 68000, fullyPaid: true, status: "paid" });
   });
 
   it("ADDS to an earlier partial payment instead of overwriting it", () => {
@@ -52,6 +52,61 @@ describe("portal payment credit decision", () => {
     expect(
       decidePortalCredit({ intentStatus: "succeeded", intentSource: "client_portal", baseAmountCents: 68000, invoice: invoice680, alreadyBooked: true }),
     ).toEqual({ kind: "already_recorded" });
+  });
+
+  // IP-02. The webhook credits the same intent. When it got there first the
+  // invoice already carries this intent, and a portal credit on top of it is a
+  // double credit. The ordering rule both writers keep lives in intent-credit.ts.
+  it("does nothing when the invoice already carries this intent (the webhook credited it first)", () => {
+    const d = decidePortalCredit({
+      intentStatus: "succeeded",
+      intentSource: "client_portal",
+      intentId: "pi_portal",
+      baseAmountCents: 68000,
+      invoice: { amount_due: 68000, amount_paid: 68000, status: "paid", stripe_payment_intent_id: "pi_portal" },
+      alreadyBooked: false,
+    });
+    expect(d).toEqual({ kind: "already_recorded" });
+  });
+
+  it("does not hold a payment the invoice already carries, even after the invoice was voided", () => {
+    expect(
+      decidePortalCredit({
+        intentStatus: "succeeded",
+        intentSource: "client_portal",
+        intentId: "pi_portal",
+        baseAmountCents: 6000,
+        invoice: { amount_due: 6000, amount_paid: 6000, status: "void", stripe_payment_intent_id: "pi_portal" },
+        alreadyBooked: false,
+      }),
+    ).toEqual({ kind: "already_recorded" });
+  });
+
+  it("a credit carries the invoice patch with the stamp, the compare-and-set values and the ledger row", () => {
+    const d = decidePortalCredit({
+      intentStatus: "succeeded",
+      intentSource: "client_portal",
+      intentId: "pi_portal",
+      surchargeCents: 1400,
+      nowIso: "2026-09-16T12:00:00.000Z",
+      baseAmountCents: 48000,
+      invoice: { amount_due: 68000, amount_paid: 20000, status: "partial", stripe_payment_intent_id: "pi_office" },
+      alreadyBooked: false,
+    });
+    expect(d).toMatchObject({
+      kind: "credit",
+      creditCents: 48000,
+      newPaidCents: 68000,
+      casFrom: { amount_due: 68000, amount_paid: 20000, stripe_payment_intent_id: "pi_office" },
+      invoicePatch: {
+        status: "paid",
+        amount_due: 68000,
+        amount_paid: 68000,
+        paid_at: "2026-09-16T12:00:00.000Z",
+        stripe_payment_intent_id: "pi_portal",
+      },
+      ledger: { amount_cents: 49400, net_cents: 48000, fee_cents: 1400, stripe_payment_intent_id: "pi_portal" },
+    });
   });
 
   it("refuses to credit when the ledger guard could not be read -- 503, not a second credit", () => {

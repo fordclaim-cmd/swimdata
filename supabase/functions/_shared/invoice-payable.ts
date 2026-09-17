@@ -112,11 +112,12 @@ export type SettledPaymentDisposition =
  *
  * Two things mint PaymentIntents carrying metadata.invoice_id: the portal,
  * which always tags source "client_portal", and manage-invoices auto_charge,
- * which tags no source. For an ACH autopay debit the webhook is the ONLY writer
- * of that money, so an office charge against a draft keeps crediting as it
- * always has (until auto_charge itself refuses drafts, IP-10). A portal intent
- * against a draft cannot have been offered by anything this module allows, so
- * it is held. Void is held under every source. A null or unknown status is held
+ * which tags source "autopay" (its intents from before IP-02 tag none). Only
+ * the portal's source is special here. For an ACH autopay debit the webhook is
+ * the ONLY writer of that money, so an office charge against a draft keeps
+ * crediting as it always has (until auto_charge itself refuses drafts, IP-10).
+ * A portal intent against a draft cannot have been offered by anything this
+ * module allows, so it is held. Void is held under every source. A null or unknown status is held
  * too: it means a select lost the column, and holding is loud where crediting
  * would be silent.
  *

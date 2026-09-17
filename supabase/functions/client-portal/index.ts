@@ -812,8 +812,9 @@ Deno.serve(async (req) => {
         // status decides whether this money may be applied at all; notes is
         // where a held payment is written down. Without status every payment
         // here would be held, and nothing but invoice-payable-wiring.test.ts
-        // would notice.
-        .select("id, company_id, customer_id, invoice_number, amount_due, amount_paid, status, notes")
+        // would notice. stripe_payment_intent_id is how a credit the webhook
+        // already made is recognised (IP-02).
+        .select("id, company_id, customer_id, invoice_number, amount_due, amount_paid, status, notes, stripe_payment_intent_id")
         .eq("id", invoiceId)
         .eq("customer_id", customerId)
         .maybeSingle();
@@ -844,11 +845,15 @@ Deno.serve(async (req) => {
         // HIDE an existing ledger row (say one booked under a different
         // company_id by an older code path) and turn this guard into a
         // double-credit. A guard reads wider than it writes.
+        //
+        // `.limit(1)`, not maybeSingle: a second row for one intent (a batch, or
+        // an older code path) would make maybeSingle an error, and this guard a
+        // permanent 503.
         const { data: already, error: alreadyErr } = await supabase
           .from("payments")
           .select("id")
           .eq("stripe_payment_intent_id", intent.id)
-          .maybeSingle();
+          .limit(1);
         // Nothing else stops the double credit. A discarded error here is read
         // as "not booked yet", and the block below then ADDS the payment to
         // amount_paid a second time and inserts a second ledger row — off a
@@ -863,12 +868,17 @@ Deno.serve(async (req) => {
         // already paid. That last word is the second regression this pins: an
         // assignment here recorded a $680 invoice part-paid $200 in the office,
         // then paid off in the portal, as $480 paid and "paid" — $200 gone.
+        // An invoice already stamped with this intent was credited by the
+        // webhook, and is a no-op too.
         const decision = decidePortalCredit({
           intentStatus: intent.status,
           baseAmountCents: Number(intent.metadata?.base_amount_cents) || null,
           intentSource: intent.metadata?.source ?? null,
+          intentId: intent.id,
+          surchargeCents: Number(intent.metadata?.surcharge_cents) || 0,
+          nowIso: new Date().toISOString(),
           invoice,
-          alreadyBooked: alreadyErr ? null : Boolean(already),
+          alreadyBooked: alreadyErr ? null : (already || []).length > 0,
         });
         if (decision.kind === "guard_unreadable") {
           console.error("[client-portal] duplicate-credit guard failed; refusing to credit", {
@@ -966,12 +976,8 @@ Deno.serve(async (req) => {
         }
         if (decision.kind !== "credit") return json({ status: intent.status });
         const baseAmount = decision.creditCents;
-        const newPaid = decision.newPaidCents;
-        const fullyPaid = decision.fullyPaid;
 
-        // The result of this write is CHECKED, and it is the one the linter
-        // cannot see: there is no destructured `data` here, so the rule stays
-        // silent while the same bug class sits underneath it.
+        // The result of this write is CHECKED, and so is its row count.
         //
         // If this update fails and nothing looks, `amount_paid` never advances.
         // The invoice keeps showing its full balance, the homeowner sees an
@@ -981,22 +987,35 @@ Deno.serve(async (req) => {
         // happily charges the whole amount a SECOND time. The duplicate-credit
         // guard above cannot catch that: it is keyed on the payment intent id,
         // and the second payment is a different intent.
-        const { error: creditErr } = await supabase
+        //
+        // COMPARE AND SET on the totals and the stamp that were read (IP-02).
+        // stripe-webhook credits this same intent, and it used to be able to
+        // land between this UPDATE and the payments insert below, so each writer
+        // added the payment once. The patch comes from the shared decision,
+        // stamp included, and matches no row if anything moved the invoice.
+        const patch = decision.invoicePatch;
+        const creditUpdate = supabase
           .from("invoices")
           .update({
-            status: fullyPaid ? "paid" : "partial",
-            amount_paid: newPaid,
-            paid_at: fullyPaid ? new Date().toISOString() : null,
-            stripe_payment_intent_id: intent.id,
+            status: patch.status,
+            amount_due: patch.amount_due,
+            amount_paid: patch.amount_paid,
+            paid_at: patch.paid_at,
+            stripe_payment_intent_id: patch.stripe_payment_intent_id,
           })
-          .eq("id", invoice.id);
+          .eq("id", invoice.id)
+          .eq("company_id", invoice.company_id)
+          .eq("amount_paid", decision.casFrom.amount_paid)
+          .eq("amount_due", decision.casFrom.amount_due);
+        if (decision.casFrom.stripe_payment_intent_id) {
+          creditUpdate.eq("stripe_payment_intent_id", decision.casFrom.stripe_payment_intent_id);
+        } else {
+          creditUpdate.is("stripe_payment_intent_id", null);
+        }
+        const { data: creditRows, error: creditErr } = await creditUpdate.select("id");
         if (creditErr) {
-          // Same call as confirm_deposit_payment's "DEPOSIT TAKEN BUT NOT
-          // RECORDED": the charge already succeeded at Stripe, so never report
-          // failure to the customer — but be loud, because the money and the
-          // books have diverged and only a human can reconcile it. The payments
-          // row below still goes in, so the cash is at least in the ledger even
-          // when the invoice balance is wrong.
+          // The charge already succeeded at Stripe, so be loud: the money and the
+          // books have diverged.
           console.error("[client-portal] PAID BUT INVOICE NOT CREDITED — balance is stale and re-payable", {
             companyId: portalCompanyId,
             customerId,
@@ -1005,21 +1024,55 @@ Deno.serve(async (req) => {
             baseAmount,
             error: creditErr,
           });
+          // And the payments row must NOT go in. A ledger row for this intent
+          // tells the webhook, and this action's own retry, that the invoice has
+          // been credited, so both would answer "already recorded" and the
+          // invoice would never be credited at all. Writing nothing leaves both
+          // free to credit it. See THE INVARIANT in _shared/intent-credit.ts.
+          return json({ error: "Could not confirm this payment; please refresh in a moment" }, 503);
+        }
+        if (!creditRows || creditRows.length === 0) {
+          // Something moved the invoice after it was read. If it now carries this
+          // intent, the webhook credited it and books its own row.
+          const { data: after, error: afterErr } = await supabase
+            .from("invoices")
+            .select("id, stripe_payment_intent_id")
+            .eq("id", invoice.id)
+            .eq("company_id", invoice.company_id)
+            .maybeSingle();
+          if (afterErr) {
+            console.error("[client-portal] credit matched no row and the invoice could not be read again; nothing written", {
+              invoiceId: invoice.id,
+              paymentIntentId: intent.id,
+              error: afterErr,
+            });
+            return json({ error: "Could not confirm this payment; please refresh in a moment" }, 503);
+          }
+          if (after?.stripe_payment_intent_id === intent.id) {
+            return json({ status: intent.status, already_recorded: true });
+          }
+          console.error("[client-portal] credit matched NO ROWS (the invoice changed after it was read); nothing written", {
+            companyId: portalCompanyId,
+            invoiceId: invoice.id,
+            paymentIntentId: intent.id,
+          });
+          return json({ error: "Could not confirm this payment; please refresh in a moment" }, 503);
         }
 
         // Portal payments belong in the same ledger the office screens read,
-        // otherwise they never show up under Payments.
+        // otherwise they never show up under Payments. Only now, after the
+        // credit above matched a row.
         const { error: payErr } = await supabase.from("payments").insert({
           company_id: invoice.company_id,
           invoice_id: invoice.id,
           customer_id: invoice.customer_id,
-          amount_cents: intent.amount_received || baseAmount,
-          net_cents: baseAmount,
-          fee_cents: Number(intent.metadata?.surcharge_cents) || 0,
+          amount_cents: intent.amount_received || decision.ledger.amount_cents,
+          net_cents: decision.ledger.net_cents,
+          fee_cents: decision.ledger.fee_cents,
           method: intent.payment_method_types?.includes("us_bank_account") ? "ach" : "card",
           status: "succeeded",
           notes: "Paid by client in the customer portal",
-          stripe_payment_intent_id: intent.id,
+          stripe_payment_intent_id: decision.ledger.stripe_payment_intent_id,
           // stripe-webhook's payment_intent.succeeded writes this same row for
           // this same money, and its own comment records why the two could
           // previously both land: "client-portal's confirm_payment writes its
@@ -1038,10 +1091,9 @@ Deno.serve(async (req) => {
           console.log(`[client-portal] payment for charge ${chargeIdOf(intent)} already in the ledger — skipping`);
         } else if (payErr) console.error("[client-portal] payment row insert failed", payErr);
         // Tell the caller the truth about what got written. The charge stands
-        // either way, so this is not an error response — but a client that
-        // reports "paid" while the balance is still owed is how a customer ends
-        // up paying twice.
-        if (creditErr || payUnrecorded) {
+        // and the invoice is credited, so this is not an error response. The
+        // webhook finds the stamp and writes the missing row.
+        if (payUnrecorded) {
           return json({ status: intent.status, recorded: false, needs_reconciliation: true });
         }
       }

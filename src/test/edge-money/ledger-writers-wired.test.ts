@@ -1,0 +1,226 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+
+/**
+ * THE LEDGER WRITERS ACTUALLY USE THE SHARED CREDIT AND REFUND DECISIONS.
+ *
+ * intent-credit.test.ts and refund-ledger.test.ts pin the arithmetic. Both
+ * bugs they exist for were WIRING bugs, which no pure-function test sees:
+ *
+ *   - IP-02: auto_charge credited the invoice and never stamped
+ *     stripe_payment_intent_id or wrote a payments row, so the webhook credited
+ *     the same PaymentIntent again. Its arithmetic was fine.
+ *   - IP-05: charge.refunded recomputed amount_paid with min() from one charge
+ *     and erased every other payment. A shared refund plan that nothing calls
+ *     would leave that in place and every unit test green.
+ *
+ * And one rule holds the design together: a payments row for an invoice intent
+ * goes in only AFTER that writer's invoice credit landed (see the header of
+ * _shared/intent-credit.ts). A ledger insert reachable after a failed credit
+ * turns one transient DB error into a payment that is never credited.
+ *
+ * Each handler is sliced between exact anchors. A missing anchor THROWS, so an
+ * edit that moves one turns this red rather than quietly checking an empty
+ * string. Re-anchor it; do not delete it. scripts/money-guards-wired.mjs checks
+ * that this file runs.
+ */
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, "..", "..", "..");
+const read = (rel: string): string => readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
+
+const MANAGE_INVOICES = "supabase/functions/manage-invoices/index.ts";
+const WEBHOOK = "supabase/functions/stripe-webhook/index.ts";
+const CLIENT_PORTAL = "supabase/functions/client-portal/index.ts";
+const PORTAL_CREDIT = "supabase/functions/_shared/portal-payment-credit.ts";
+
+/** From the first `start` up to (not including) the first `end` after it. */
+function between(src: string, start: string, end: string, where: string): string {
+  const from = src.indexOf(start);
+  if (from < 0) throw new Error(`${where}: anchor not found: ${start}`);
+  const to = src.indexOf(end, from + start.length);
+  if (to < 0) throw new Error(`${where}: end anchor not found after ${start}: ${end}`);
+  return src.slice(from, to);
+}
+
+/** Position of `needle` in `block` at or after `from`, failing loudly when it is absent. */
+function at(block: string, needle: string, what: string, from = 0): number {
+  const i = block.indexOf(needle, from);
+  expect(i, `${what}: \`${needle}\` not found`).toBeGreaterThanOrEqual(0);
+  return i;
+}
+
+/**
+ * Every `call` in `block` is followed by `then` before the next `call`: each
+ * invoice refund write has its deposit un-credit, not just one of them.
+ */
+function eachFollowedBy(block: string, call: string, then: string, what: string): void {
+  const parts = block.split(call);
+  expect(parts.length - 1, `${what}: no \`${call}\``).toBeGreaterThan(0);
+  parts.slice(1).forEach((after, i) => expect(after, `${what}: \`${call}\` #${i + 1} is not followed by \`${then}\``).toContain(then));
+}
+
+/** The five columns every credit UPDATE takes from the shared patch, never rebuilt. */
+const PATCH_FIELDS = [
+  "status: patch.status",
+  "amount_due: patch.amount_due",
+  "amount_paid: patch.amount_paid",
+  "paid_at: patch.paid_at",
+  "stripe_payment_intent_id: patch.stripe_payment_intent_id",
+];
+
+const autoCharge = () => between(read(MANAGE_INVOICES), 'if (action === "auto_charge")', 'if (action === "collect_payment")', MANAGE_INVOICES);
+const refundCharge = () =>
+  between(read(MANAGE_INVOICES), 'if (action === "refund_charge")', 'if (action === "record_manual_refund")', MANAGE_INVOICES);
+const manualRefund = () => between(read(MANAGE_INVOICES), 'if (action === "record_manual_refund")', "Unknown action", MANAGE_INVOICES);
+const officeApplyRefund = () =>
+  between(read(MANAGE_INVOICES), "const applyRefundToInvoice = async (", "// ── REFUND CHARGE ──", MANAGE_INVOICES);
+const officeUncredit = () =>
+  between(read(MANAGE_INVOICES), "const uncreditRefundedDeposit = async (", "// ── REFUND CHARGE ──", MANAGE_INVOICES);
+const webhookInvoiceBranch = () => between(read(WEBHOOK), "} else if (md.invoice_id) {", "// ── Refund processed ──", WEBHOOK);
+const webhookRefund = () => between(read(WEBHOOK), 'case "charge.refunded":', 'case "payment_intent.payment_failed":', WEBHOOK);
+const webhookRefundHelper = () =>
+  between(read(WEBHOOK), "async function applyRefundDeltaToInvoice(", "/**", WEBHOOK);
+const webhookUncredit = () => between(read(WEBHOOK), "async function uncreditRefundedDeposit(", "/**", WEBHOOK);
+const confirmPayment = () => between(read(CLIENT_PORTAL), 'if (action === "confirm_payment")', "// ── QUOTES ──", CLIENT_PORTAL);
+
+describe("every ledger writer imports the shared decisions", () => {
+  it("manage-invoices and stripe-webhook import intent-credit and refund-ledger; the portal goes through portal-payment-credit", () => {
+    for (const f of [MANAGE_INVOICES, WEBHOOK]) {
+      expect(read(f), f).toContain('from "../_shared/intent-credit.ts"');
+      expect(read(f), f).toContain('from "../_shared/refund-ledger.ts"');
+    }
+    expect(read(CLIENT_PORTAL)).toContain('from "../_shared/portal-payment-credit.ts"');
+    expect(read(PORTAL_CREDIT)).toContain('from "./intent-credit.ts"');
+  });
+});
+
+describe("manage-invoices auto_charge (IP-02)", () => {
+  it("tells the webhook the fee is on the invoice, and cannot mint two intents off one click", () => {
+    const block = autoCharge();
+    const create = block.slice(at(block, "stripe.paymentIntents.create(", "auto_charge"));
+    expect(create).toContain('fee_on_invoice: "1"');
+    expect(create).toContain('source: "autopay"');
+    expect(create).toContain("idempotencyKey");
+  });
+
+  it("credits through the shared decision, writes the stamp, and books the ledger only after the credit", () => {
+    const block = autoCharge();
+    expect(block).not.toContain("amount_paid: newPaid");
+    const decide = at(block, "decideIntentCredit(", "auto_charge");
+    const patch = at(block, "const patch = decision.invoicePatch", "auto_charge", decide);
+    for (const f of PATCH_FIELDS) expect(at(block, f, "auto_charge"), f).toBeGreaterThan(patch);
+    const update = at(block, "stripe_payment_intent_id: patch.stripe_payment_intent_id", "auto_charge");
+    expect(at(block, 'from("payments").insert(', "auto_charge"), "ledger row before the credit").toBeGreaterThan(update);
+    expect(at(block, 'from("invoice_line_items").insert(', "auto_charge"), "fee line before the credit").toBeGreaterThan(update);
+    // A compare-and-set, not a blind overwrite.
+    expect(block.slice(update)).toContain('.eq("amount_paid", decision.casFrom.amount_paid)');
+  });
+});
+
+describe("stripe-webhook payment_intent.succeeded, the md.invoice_id branch (IP-02)", () => {
+  // Everything after the held-money branch, which writes its own row on purpose.
+  const creditPath = () => {
+    const branch = webhookInvoiceBranch();
+    return branch.slice(at(branch, "held: notice", "webhook hold branch"));
+  };
+
+  it("reads the ledger, decides, credits, then books -- in that order", () => {
+    const credit = creditPath();
+    const ledgerRead = at(credit, '.eq("stripe_payment_intent_id", intent.id)', "webhook");
+    const decide = at(credit, "decideIntentCredit(", "webhook");
+    const patch = at(credit, "invoicePatch", "webhook");
+    const insert = at(credit, 'from("payments").insert(', "webhook");
+    expect(ledgerRead).toBeLessThan(decide);
+    expect(decide).toBeLessThan(patch);
+    expect(patch).toBeLessThan(insert);
+    for (const f of PATCH_FIELDS) expect(at(credit, f, "webhook"), f).toBeLessThan(insert);
+    expect(credit).toContain('surchargeOnInvoice: md.fee_on_invoice === "1"');
+  });
+
+  it("throws on a failed credit, and on one that matched no row, before any ledger insert is reachable", () => {
+    const credit = creditPath();
+    const failed = at(credit, "if (creditErr)", "webhook");
+    const noRows = at(credit, "if (!credited || credited.length === 0)", "webhook", failed);
+    const insert = at(credit, 'from("payments").insert(', "webhook", noRows);
+    expect(credit.slice(failed, noRows), "a credit UPDATE error must throw").toContain("throw new Error");
+    expect(credit.slice(noRows, insert), "a credit that matched no row must throw").toContain("throw new Error");
+    expect(webhookInvoiceBranch()).not.toContain("Attempted on EVERY delivery");
+  });
+});
+
+describe("client-portal confirm_payment (IP-02)", () => {
+  it("passes the intent to the shared decision and writes the patch it returns", () => {
+    const block = confirmPayment();
+    const call = block.slice(at(block, "decidePortalCredit({", "confirm_payment"));
+    expect(call.slice(0, call.indexOf("});"))).toContain("intentId: intent.id");
+    expect(block).toContain("const patch = decision.invoicePatch");
+    for (const f of PATCH_FIELDS) at(block, f, "confirm_payment");
+  });
+
+  it("answers 503 on a failed credit, and on one that matched no row, before the payments insert", () => {
+    const block = confirmPayment();
+    const failed = at(block, "if (creditErr)", "confirm_payment");
+    const noRows = at(block, "if (!creditRows || creditRows.length === 0)", "confirm_payment", failed);
+    const insert = at(block, 'from("payments").insert(', "confirm_payment", noRows);
+    const returns503 = /return json\(.*, 503\);/;
+    expect(block.slice(failed, noRows), "a credit UPDATE error must return before the insert").toMatch(returns503);
+    expect(block.slice(noRows, insert), "a credit that matched no row must return before the insert").toMatch(returns503);
+    expect(block).not.toContain("The payments row below still goes in");
+  });
+});
+
+describe("stripe-webhook charge.refunded (IP-05)", () => {
+  it("plans against the ledger, moves it by compare-and-set, applies only the delta, and un-credits after", () => {
+    const handler = webhookRefund();
+    const plan = at(handler, "planChargeRefund(", "charge.refunded");
+    at(handler, "invoiceShareOfRefund(", "charge.refunded");
+    const ledger = at(handler, '.eq("refunded_cents"', "charge.refunded");
+    const invoice = at(handler, "applyRefundDeltaToInvoice(", "charge.refunded", ledger);
+    expect(at(handler, "uncreditRefundedDeposit(", "charge.refunded")).toBeGreaterThan(plan);
+    expect(at(handler, "uncreditRefundedDeposit(", "charge.refunded", invoice)).toBeGreaterThan(invoice);
+    eachFollowedBy(handler, "applyRefundDeltaToInvoice(", "uncreditRefundedDeposit(", "charge.refunded");
+    expect(handler).not.toMatch(/Math\.min\([^)]*amount_paid/);
+  });
+
+  it("its invoice write is a compare-and-set through the shared arithmetic", () => {
+    const helper = webhookRefundHelper();
+    expect(helper).toContain("invoiceAfterRefund(");
+    expect(helper).toContain('.eq("amount_paid"');
+    expect(helper).toContain('.eq("company_id"');
+  });
+
+  it("the quote un-credit is a compare-and-set too", () => {
+    expect(webhookUncredit()).toContain('.eq("deposit_paid_cents"');
+  });
+});
+
+describe("manage-invoices refund_charge and record_manual_refund (IP-05)", () => {
+  it("refund_charge plans against the ledger, applies the delta, and un-credits a deposit after the invoice write", () => {
+    const block = refundCharge();
+    expect(block).toContain('expand: ["charge"]');
+    at(block, "planChargeRefund(", "refund_charge");
+    at(block, "invoiceShareOfRefund(", "refund_charge");
+    at(block, '.eq("refunded_cents"', "refund_charge");
+    const apply = at(block, "applyRefundToInvoice(", "refund_charge");
+    expect(at(block, "uncreditRefundedDeposit(", "refund_charge", apply)).toBeGreaterThan(apply);
+    eachFollowedBy(block, "applyRefundToInvoice(", "uncreditRefundedDeposit(", "refund_charge");
+  });
+
+  it("applyRefundToInvoice and the office un-credit are compare-and-set through the shared decisions", () => {
+    const apply = officeApplyRefund();
+    expect(apply).toContain("invoiceAfterRefund(");
+    expect(apply).toContain('.eq("amount_paid"');
+    const uncredit = officeUncredit();
+    expect(uncredit).toContain("pickRefundedDepositQuote(");
+    expect(uncredit).toContain('.eq("deposit_paid_cents"');
+  });
+
+  it("record_manual_refund never spends a Stripe charge's refundable amount", () => {
+    const block = manualRefund();
+    expect(block).toMatch(/select\("[^"]*stripe_charge_id[^"]*"\)/);
+    expect(block).toMatch(/if \(row\.stripe_charge_id \|\| row\.stripe_payment_intent_id\) continue;/);
+  });
+});
