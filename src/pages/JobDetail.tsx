@@ -15,7 +15,7 @@
  * broke" and "this table has not been migrated yet" are three different
  * screens, never one.
  */
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
@@ -1177,8 +1177,23 @@ export default function JobDetail() {
     });
   }, [toast]);
 
-  const toggleTeamMember = useCallback(
-    async (agentId: string) => {
+  /**
+   * A team toggle in flight, and the re-read of the card that follows it.
+   *
+   * Every toggle decides what to write from the page's copy of the team and
+   * the lead: which branch to take, and who nextLead hands the job to. A tick
+   * that lands before that copy is re-read acts on a team that is no longer
+   * true. Unticking the lead hands the job to the next member; unticking that
+   * member straight after, while the page still shows the old lead, hands it
+   * back to the person the office just took off. So the boxes are disabled
+   * until the write AND the re-read are done, and the ref refuses a tick that
+   * arrives before React has rendered them disabled.
+   */
+  const teamBusyRef = useRef(false);
+  const [teamBusy, setTeamBusy] = useState(false);
+
+  const applyTeamToggle = useCallback(
+    async (agentId: string): Promise<unknown> => {
       if (!id) return;
       // The default `[]` above is also what a failed load looks like, and the
       // branch below is DELETE-or-INSERT off exactly that value. Never write
@@ -1191,11 +1206,14 @@ export default function JobDetail() {
         });
         return;
       }
-      const refreshTeam = () => {
-        queryClient.invalidateQueries({ queryKey: ["job-team-members", id] });
-        queryClient.invalidateQueries({ queryKey: ["job-detail", id] });
-        queryClient.invalidateQueries({ queryKey: ["jobs"] });
-      };
+      // Every branch that refreshes RETURNS this, so toggleTeamMember below
+      // keeps the boxes disabled until the card shows the job as it now is.
+      const refreshTeam = () =>
+        Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["job-team-members", id] }),
+          queryClient.invalidateQueries({ queryKey: ["job-detail", id] }),
+          queryClient.invalidateQueries({ queryKey: ["jobs"] }),
+        ]);
       const leadFailed = (error: unknown) =>
         toast({
           title: "Couldn't update team",
@@ -1204,15 +1222,53 @@ export default function JobDetail() {
           }),
           variant: "destructive",
         });
+      // A lead write that matched no row proves nothing on its own. It is what
+      // removing a crew member who is not the lead looks like, and adding to a
+      // job that already has a lead; it is also what a job trashed since the
+      // page loaded looks like, and a write the database refused. The page's
+      // copy of the job cannot tell these apart, because it goes stale under
+      // the page's own writes (a second tick before the first one's re-read
+      // lands), not only under someone else's. So zero rows re-reads the job,
+      // and the crew write goes ahead only on a job that is still live and did
+      // not refuse the lead write. `leadRefused` says, from the lead the job
+      // has now, whether the lead write should have landed.
+      const crewWriteRefused = async (
+        title: string,
+        leadRefused: (currentLead: string | null) => boolean,
+      ): Promise<boolean> => {
+        /* soft-delete-ok: reads deleted_at ON PURPOSE, to refuse the crew write on a job trashed since the page loaded */
+        const { data: current, error } = await supabase
+          .from("jobs")
+          .select("id, deleted_at, assigned_agent_id")
+          .eq("id", id)
+          .maybeSingle();
+        if (error) {
+          leadFailed(error);
+          return true;
+        }
+        if (!current || current.deleted_at) {
+          toast({
+            title,
+            description: "This job was moved to the trash or deleted after this page loaded.",
+            variant: "destructive",
+          });
+          return true;
+        }
+        if (leadRefused(current.assigned_agent_id)) {
+          toast({
+            title,
+            description: "You may not have permission to change this job's team.",
+            variant: "destructive",
+          });
+          return true;
+        }
+        return false;
+      };
 
       // The lead is written BEFORE the crew row in both directions, so by the
       // time the crew write returns, the route assignment has already landed.
-      // Each lead write is bound in the database on the person, not on this
-      // page's copy of the job: zero rows just means they were not the lead
-      // (or, when adding, that the job already has one). Zero rows when this
-      // page DID expect the write to land is different: the job was trashed or
-      // its lead changed after the page loaded, and carrying on would write
-      // the crew against a job that is not what the office is looking at.
+      // Each lead write is bound in the database on the person and on
+      // deleted_at, not on this page's copy of the job.
       if (teamMembers.includes(agentId)) {
         // Removing the lead hands the job to the next member shown, or leaves
         // it unassigned, so it does not stay on the route of someone who is no
@@ -1228,19 +1284,14 @@ export default function JobDetail() {
           leadFailed(leadError);
           return;
         }
-        // This page thought they were the lead, so zero rows means the job
-        // moved under it. Stop before the crew DELETE: removing their row
-        // while the job still names them as lead would leave it on their route
-        // with the checkbox saying they are off it, and nothing said why.
-        if (jobLeadId === agentId && (leadRows?.length ?? 0) === 0) {
-          toast({
-            title: "Couldn't remove them from the team",
-            description:
-              "The job has changed since this page loaded, or it is in the trash. Reload the job and try again.",
-            variant: "destructive",
-          });
-          refreshTeam();
-          return;
+        // A live job that still names them as lead refused the write. Deleting
+        // their crew row then would leave the job on their route with the box
+        // saying they are off it.
+        if (
+          (leadRows?.length ?? 0) === 0 &&
+          (await crewWriteRefused("Couldn't remove them from the team", (lead) => lead === agentId))
+        ) {
+          return refreshTeam();
         }
         // A lead assigned in the job form has no crew row, so there is nothing
         // to delete for them.
@@ -1261,8 +1312,7 @@ export default function JobDetail() {
               description: error.message,
               variant: "destructive",
             });
-            refreshTeam();
-            return;
+            return refreshTeam();
           }
           if (!data || data.length === 0) {
             toast({
@@ -1270,13 +1320,13 @@ export default function JobDetail() {
               description: "You may not have permission to change this job's team.",
               variant: "destructive",
             });
-            refreshTeam();
-            return;
+            return refreshTeam();
           }
         }
       } else {
         // Someone added to a job with no lead becomes its lead, which puts the
-        // job on their route. A job that already has a lead keeps it.
+        // job on their route. A job that already has a lead keeps it, and they
+        // join the crew.
         const { data: leadRows, error: leadError } = await supabase
           .from("jobs")
           .update({ assigned_agent_id: agentId })
@@ -1288,19 +1338,13 @@ export default function JobDetail() {
           leadFailed(leadError);
           return;
         }
-        // This page showed a job with no lead, so zero rows means it was
-        // trashed or given a lead since. Stop before the crew insert, which
-        // would otherwise put a row on a trashed job or add someone the office
-        // believes is now on their route.
-        if (jobLeadId === null && (leadRows?.length ?? 0) === 0) {
-          toast({
-            title: "Couldn't add them to the team",
-            description:
-              "The job has changed since this page loaded, or it is in the trash. Reload the job and try again.",
-            variant: "destructive",
-          });
-          refreshTeam();
-          return;
+        // A live job that still has no lead refused the write. A crew row on
+        // its own would put them on the team and on nobody's route.
+        if (
+          (leadRows?.length ?? 0) === 0 &&
+          (await crewWriteRefused("Couldn't add them to the team", (lead) => lead === null))
+        ) {
+          return refreshTeam();
         }
         const { error } = await supabase
           .from("job_team_members")
@@ -1311,17 +1355,31 @@ export default function JobDetail() {
             description: error.message,
             variant: "destructive",
           });
-          refreshTeam();
-          return;
+          return refreshTeam();
         }
       }
       // Invalidate on SUCCESS — the UI used to refresh regardless and show a
       // team state that never actually saved. The failure branches above
       // refresh too, except a lead write that errored, so the card shows what
       // did change or what the job has become since the page loaded.
-      refreshTeam();
+      return refreshTeam();
     },
-    [id, jobLeadId, teamMembers, teamRows, teamMembersFailed, queryClient, toast],
+    [id, teamMembers, teamRows, teamMembersFailed, queryClient, toast],
+  );
+
+  const toggleTeamMember = useCallback(
+    async (agentId: string) => {
+      if (teamBusyRef.current) return;
+      teamBusyRef.current = true;
+      setTeamBusy(true);
+      try {
+        await applyTeamToggle(agentId);
+      } finally {
+        teamBusyRef.current = false;
+        setTeamBusy(false);
+      }
+    },
+    [applyTeamToggle],
   );
 
   const handleAddNote = useCallback(
@@ -1997,6 +2055,7 @@ export default function JobDetail() {
                             >
                               <Checkbox
                                 checked={teamMembers.includes(t.user_id)}
+                                disabled={teamBusy}
                                 onCheckedChange={() => void toggleTeamMember(t.user_id)}
                               />
                               <span>{t.full_name || "Unnamed"}</span>

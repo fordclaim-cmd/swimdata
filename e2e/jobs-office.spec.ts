@@ -426,6 +426,20 @@ async function crewMember(page: Page): Promise<Profile & { user_id: string; full
   return who as Profile & { user_id: string; full_name: string };
 }
 
+/** Somebody else assignable, told apart from `crew` on screen by name: the owner, or else the manager. */
+async function secondMember(
+  page: Page,
+  crew: { user_id: string; full_name: string },
+): Promise<Profile & { user_id: string; full_name: string }> {
+  for (const role of ["owner", "manager"] as const) {
+    const who = await profileFor(page, role);
+    if (who?.user_id && who.full_name && who.user_id !== crew.user_id && who.full_name !== crew.full_name) {
+      return who as Profile & { user_id: string; full_name: string };
+    }
+  }
+  throw new Error("no second assignable profile with its own full_name in this tenant (owner or manager)");
+}
+
 /** Insert one row through the signed-in session, registering its removal before any assertion. */
 async function insertRow<T extends { id: string }>(
   page: Page,
@@ -1863,12 +1877,34 @@ test.describe("job assignment", () => {
 
     const teamRows = async (jobId: string) =>
       (await restSelect(page, `job_team_members?select=agent_id&job_id=eq.${jobId}`)) as Array<{ agent_id: string }>;
-    const crewBox = () =>
+    const memberBox = (name: string) =>
       vis(page.getByRole("dialog").filter({ hasText: "Assign team members" }))
         .first()
-        .getByText(crew.full_name, { exact: true })
+        .getByText(name, { exact: true })
         .locator("xpath=ancestor::label[1]")
         .getByRole("checkbox");
+    const crewBox = () => memberBox(crew.full_name);
+    const isTeamWrite = (req: Request) =>
+      req.method() !== "GET" && req.method() !== "HEAD" && /\/rest\/v1\/job_team_members(\?|$)/.test(req.url());
+    /** The job_team_members writes the page sends while `run` drives it. */
+    const teamWritesDuring = async (run: () => Promise<void>): Promise<string[]> => {
+      const seen: string[] = [];
+      const note = (req: Request) => {
+        if (isTeamWrite(req)) seen.push(req.method());
+      };
+      page.on("request", note);
+      try {
+        await run();
+      } finally {
+        page.off("request", note);
+      }
+      return seen;
+    };
+    const writeBehindPage = async (jobId: string, body: Record<string, unknown>) => {
+      const res = await restWrite(page, "PATCH", `jobs?id=eq.${jobId}&select=id`, body);
+      expect(res.status, `could not change the job behind the page: ${res.text.slice(0, 200)}`).toBeLessThan(300);
+      expect(((res.json as unknown[] | null) ?? []).length, "the write behind the page matched no rows").toBe(1);
+    };
 
     // ── Add.
     await page.goto(`/jobs/${jobA.id}`);
@@ -1937,24 +1973,80 @@ test.describe("job assignment", () => {
     const jobC = await seedJob(page, cust.id, `${tag} trashed under the page`, { scheduled_date: localDate(42), assigned_agent_id: crew.user_id });
     await page.goto(`/jobs/${jobC.id}`);
     await jobPageReady(page);
-    const trashRes = await restWrite(page, "PATCH", `jobs?id=eq.${jobC.id}&select=id`, { deleted_at: new Date().toISOString() });
-    expect(trashRes.status, `could not trash the job: ${trashRes.text.slice(0, 200)}`).toBeLessThan(300);
-    expect(((trashRes.json as unknown[] | null) ?? []).length, "the trash write matched no rows, so the job is still live").toBe(1);
-    const staleWrites: string[] = [];
-    const noteTeamWrite = (req: Request) => {
-      if (req.method() !== "GET" && req.method() !== "HEAD" && /\/rest\/v1\/job_team_members(\?|$)/.test(req.url())) staleWrites.push(req.method());
-    };
-    page.on("request", noteTeamWrite);
-    try {
+    await writeBehindPage(jobC.id, { deleted_at: new Date().toISOString() });
+    const staleWrites = await teamWritesDuring(async () => {
       await vis(page.getByRole("button", { name: "Edit team" })).first().click();
       await crewBox().click();
       await expect(toast(page, "Couldn't remove them from the team"), "a lead write that matched no row said nothing").toBeVisible({ timeout: 15_000 });
-      await expect(toast(page, /changed since this page loaded, or it is in the trash/)).toBeVisible();
-    } finally {
-      page.off("request", noteTeamWrite);
-    }
+      await expect(toast(page, /moved to the trash or deleted after this page loaded/)).toBeVisible();
+    });
     expect((await readJob(page, jobC.id))?.assigned_agent_id ?? null, "the trashed job's lead changed").toBe(crew.user_id);
     expect(staleWrites, "the toggle wrote job_team_members for a job that moved under the page").toEqual([]);
+    await page.keyboard.press("Escape");
+
+    // ── Adding to a job with no lead, trashed while its page is open. The lead
+    // write matches no row, and the crew insert must not land on the trashed
+    // job.
+    const second = await secondMember(page, crew);
+    const jobD = await seedJob(page, cust.id, `${tag} lead-less trashed under the page`, { scheduled_date: localDate(43) });
+    disposeRest(`job_team_members?job_id=eq.${jobD.id}`);
+    await page.goto(`/jobs/${jobD.id}`);
+    await jobPageReady(page);
+    await expect(vis(page.getByText("None assigned", { exact: true })).first()).toBeVisible();
+    await writeBehindPage(jobD.id, { deleted_at: new Date().toISOString() });
+    const leadlessTrashWrites = await teamWritesDuring(async () => {
+      await vis(page.getByRole("button", { name: "Edit team" })).first().click();
+      await crewBox().click();
+      await expect(toast(page, "Couldn't add them to the team"), "adding to a lead-less job trashed under the page said nothing").toBeVisible({ timeout: 15_000 });
+      await expect(toast(page, /moved to the trash or deleted after this page loaded/)).toBeVisible();
+    });
+    expect(leadlessTrashWrites, "the toggle inserted a crew row on a lead-less job trashed under the page").toEqual([]);
+    expect(await teamRows(jobD.id)).toEqual([]);
+    expect((await readJob(page, jobD.id))?.assigned_agent_id ?? null, "the trashed job was given a lead").toBeNull();
+    await page.keyboard.press("Escape");
+
+    // ── Adding a second person to a job WITH a lead, trashed while its page is
+    // open. The lead write was never meant to land here, so zero rows alone
+    // does not show the job moved; the page has to look before the insert.
+    const jobE = await seedJob(page, cust.id, `${tag} led trashed under the page`, { scheduled_date: localDate(44), assigned_agent_id: crew.user_id });
+    disposeRest(`job_team_members?job_id=eq.${jobE.id}`);
+    await page.goto(`/jobs/${jobE.id}`);
+    await jobPageReady(page);
+    await writeBehindPage(jobE.id, { deleted_at: new Date().toISOString() });
+    const ledTrashWrites = await teamWritesDuring(async () => {
+      await vis(page.getByRole("button", { name: "Edit team" })).first().click();
+      await expect(crewBox(), "the page did not show the job's lead").toBeChecked();
+      await memberBox(second.full_name).click();
+      await expect(toast(page, "Couldn't add them to the team"), "adding to a led job trashed under the page said nothing").toBeVisible({ timeout: 15_000 });
+      await expect(toast(page, /moved to the trash or deleted after this page loaded/)).toBeVisible();
+    });
+    expect(ledTrashWrites, "the toggle inserted a crew row on a led job trashed under the page").toEqual([]);
+    expect(await teamRows(jobE.id)).toEqual([]);
+    expect((await readJob(page, jobE.id))?.assigned_agent_id ?? null, "the trashed job's lead changed").toBe(crew.user_id);
+    await page.keyboard.press("Escape");
+
+    // ── A job with no lead, given one behind the open page. The page still
+    // shows no lead, so its lead write matches no row; but the job is live and
+    // simply has a lead now, so the person ticked joins the crew and the lead
+    // stays. Two quick ticks, or a second tick before the page has re-read the
+    // job after the first, reach the same state.
+    const jobF = await seedJob(page, cust.id, `${tag} lead set behind the page`, { scheduled_date: localDate(46) });
+    disposeRest(`job_team_members?job_id=eq.${jobF.id}`);
+    await page.goto(`/jobs/${jobF.id}`);
+    await jobPageReady(page);
+    await expect(vis(page.getByText("None assigned", { exact: true })).first()).toBeVisible();
+    await writeBehindPage(jobF.id, { assigned_agent_id: crew.user_id });
+    await vis(page.getByRole("button", { name: "Edit team" })).first().click();
+    await expect(crewBox(), "the page re-read the job, so this step no longer tests a stale page").not.toBeChecked();
+    const crewInsert = page.waitForResponse((r) => isTeamWrite(r.request()) && r.request().method() === "POST", { timeout: 20_000 });
+    await memberBox(second.full_name).click();
+    expect((await crewInsert).status(), "adding to a job whose lead was set behind the page sent no crew insert, or it was rejected").toBeLessThan(300);
+    const joined = await pollUntil(() => teamRows(jobF.id), (r) => r.length === 1, 15_000);
+    expect(joined.map((r) => r.agent_id), "the person ticked did not join the crew").toEqual([second.user_id]);
+    expect((await readJob(page, jobF.id))?.assigned_agent_id ?? null, "adding a crew member moved the lead").toBe(crew.user_id);
+    await expect(crewBox(), "the card does not show the lead set behind the page").toBeChecked({ timeout: 15_000 });
+    await expect(memberBox(second.full_name)).toBeChecked();
+    await expect(toast(page, "Couldn't add them to the team"), "a live job with a lead refused a crew member").toHaveCount(0);
     await page.keyboard.press("Escape");
 
     // ── A failed team read must block writes.
