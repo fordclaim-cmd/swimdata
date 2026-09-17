@@ -1,6 +1,7 @@
 import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 import { appUrl } from "../_shared/app-url.ts";
 import { newPortalToken, portalTokenExpiry, portalTokenIsLive } from "../_shared/portal-token.ts";
+import { pickSenderNumber, resolveOpenPhoneKey } from "../_shared/openphone.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -39,8 +40,41 @@ Deno.serve(async (req) => {
     if (!docId) return json({ error: "doc_id required" }, 400);
     if (!message) return json({ error: "message required" }, 400);
 
-    const quoApiKey = Deno.env.get("QUO_API_KEY");
-    if (!quoApiKey) return json({ error: "SMS provider is not configured" }, 500);
+    // The OpenPhone key decides whose workspace this text goes out from, so it
+    // is the tenant boundary: a company_id filter means nothing to OpenPhone.
+    // This read the platform's one QUO_API_KEY for every company, so each
+    // tenant's portal links went out from the shared account's numbers and the
+    // replies landed there. Same rule quo-comms already used, now shared.
+    // Checked before the document read so an unconfigured company never mints
+    // or rotates a portal token.
+    const { data: integration, error: integrationErr } = await supabase
+      .from("tenant_integrations")
+      .select("config")
+      .eq("company_id", caller.companyId)
+      .eq("provider", "openphone")
+      .eq("active", true)
+      .limit(1)
+      .maybeSingle();
+    if (integrationErr) {
+      console.error("[send-document-sms] text messaging settings lookup failed", {
+        companyId: caller.companyId,
+        error: integrationErr,
+      });
+      return json({ error: "Could not load this company's text messaging settings; nothing was sent" }, 502);
+    }
+    const credential = resolveOpenPhoneKey({
+      companyId: caller.companyId,
+      integrationConfig: integration?.config,
+      env: Deno.env,
+    });
+    if (!credential.ok) {
+      if (credential.reason === "not_configured") {
+        return json({ error: "Text messaging is not set up for this company", code: "sms_not_configured" }, 400);
+      }
+      console.error("[send-document-sms] shared OpenPhone key is missing for its owner", { companyId: caller.companyId });
+      return json({ error: "SMS provider is not configured" }, 500);
+    }
+    const quoApiKey = credential.apiKey;
 
     // Load the document + customer
     let customerId: string | null = null;
@@ -170,16 +204,25 @@ Deno.serve(async (req) => {
     if (!phoneRes.ok) {
       const errText = await phoneRes.text();
       console.error(`[send-document-sms] phone-numbers failed [${phoneRes.status}]: ${errText}`);
-      return json({ error: "Could not reach the SMS provider", details: errText }, phoneRes.status);
+      // 502, not the provider's status. With a company's own key a rejected key
+      // is a real provider 401, and passing that through reads in the app as
+      // the user's own session failing.
+      return json({ error: "Could not reach the SMS provider", details: errText }, 502);
     }
     const phoneData = await phoneRes.json();
-    const fromId = body.from || phoneData.data?.[0]?.id;
-    if (!fromId) return json({ error: "No SMS phone number available to send from" }, 400);
+    // A requested sender must be a line on this company's own account. This was
+    // `body.from || first`, which sent from any number the caller named.
+    const sender = pickSenderNumber(phoneData?.data, body.from);
+    if (!sender.ok) {
+      return sender.reason === "not_on_account"
+        ? json({ error: "That sending number is not on this company's SMS account" }, 400)
+        : json({ error: "No SMS phone number available to send from" }, 400);
+    }
 
     const sendRes = await fetch(`${QUO_BASE}/v1/messages`, {
       method: "POST",
       headers: quoHeaders,
-      body: JSON.stringify({ from: fromId, to: [toNumber], content: text }),
+      body: JSON.stringify({ from: sender.from, to: [toNumber], content: text }),
     });
     if (!sendRes.ok) {
       const errText = await sendRes.text();

@@ -1,6 +1,7 @@
 import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 import { appUrl } from "../_shared/app-url.ts";
 import { invokeFunction } from "../_shared/invoke-function.ts";
+import { pickSenderNumber, resolveOpenPhoneKey } from "../_shared/openphone.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -125,6 +126,63 @@ Deno.serve(async (req) => {
 
     const results: Record<string, unknown> = {};
 
+    // ---- SMS preflight ----
+    // The OpenPhone key decides whose workspace the text goes out from, so it is
+    // the tenant boundary. This read the platform's one QUO_API_KEY for every
+    // company and texted each tenant's customers from the shared account. Same
+    // rule quo-comms uses, now shared. Everything that can refuse the text is
+    // settled before the email goes out, so 'both' cannot mail the customer,
+    // then refuse the text and skip the activity log.
+    let sms: { apiKey: string; from: string; to: string } | null = null;
+    if (channel === "sms" || channel === "both") {
+      const { data: integration, error: integrationErr } = await supabase
+        .from("tenant_integrations")
+        .select("config")
+        .eq("company_id", caller.companyId)
+        .eq("provider", "openphone")
+        .eq("active", true)
+        .limit(1)
+        .maybeSingle();
+      if (integrationErr) {
+        console.error("[send-autopay-link] text messaging settings lookup failed", integrationErr);
+        return json({ error: "Could not load this company's text messaging settings" }, 500);
+      }
+      const credential = resolveOpenPhoneKey({
+        companyId: caller.companyId,
+        integrationConfig: integration?.config,
+        env: Deno.env,
+      });
+      if (!credential.ok) {
+        if (credential.reason === "not_configured") {
+          return json({ error: "Text messaging is not set up for this company", code: "sms_not_configured" }, 400);
+        }
+        console.error("[send-autopay-link] shared OpenPhone key is missing for its owner", { companyId: caller.companyId });
+        return json({ error: "SMS provider is not configured" }, 500);
+      }
+
+      let digits = (customer.phone || "").replace(/[^\d]/g, "");
+      if (digits.length === 11 && digits.startsWith("1")) digits = digits.slice(1);
+      if (digits.length !== 10) return json({ error: "No valid mobile number on file" }, 400);
+
+      const phoneRes = await fetch(`${QUO_BASE}/v1/phone-numbers`, {
+        headers: { Authorization: credential.apiKey, "Content-Type": "application/json" },
+      });
+      if (!phoneRes.ok) {
+        const errText = await phoneRes.text();
+        return json({ error: "Could not reach the SMS provider", details: errText }, 502);
+      }
+      const phoneData = await phoneRes.json();
+      // A requested sender must be a line on this company's own account; this
+      // was `body.from || first`.
+      const sender = pickSenderNumber(phoneData?.data, body.from);
+      if (!sender.ok) {
+        return sender.reason === "not_on_account"
+          ? json({ error: "That sending number is not on this company's SMS account" }, 400)
+          : json({ error: "No SMS phone number available to send from" }, 400);
+      }
+      sms = { apiKey: credential.apiKey, from: sender.from, to: `+1${digits}` };
+    }
+
     // ---- Email ----
     if (channel === "email" || channel === "both") {
       if (!customer.email) return json({ error: "Client has no email on file" }, 400);
@@ -178,23 +236,8 @@ Deno.serve(async (req) => {
     }
 
     // ---- SMS ----
-    if (channel === "sms" || channel === "both") {
-      const quoApiKey = Deno.env.get("QUO_API_KEY");
-      if (!quoApiKey) return json({ error: "SMS provider is not configured" }, 500);
-
-      let digits = (customer.phone || "").replace(/[^\d]/g, "");
-      if (digits.length === 11 && digits.startsWith("1")) digits = digits.slice(1);
-      if (digits.length !== 10) return json({ error: "No valid mobile number on file" }, 400);
-
-      const quoHeaders = { Authorization: quoApiKey, "Content-Type": "application/json" };
-      const phoneRes = await fetch(`${QUO_BASE}/v1/phone-numbers`, { headers: quoHeaders });
-      if (!phoneRes.ok) {
-        const errText = await phoneRes.text();
-        return json({ error: "Could not reach the SMS provider", details: errText }, 502);
-      }
-      const phoneData = await phoneRes.json();
-      const fromId = body.from || phoneData.data?.[0]?.id;
-      if (!fromId) return json({ error: "No SMS phone number available to send from" }, 400);
+    if (sms) {
+      const quoHeaders = { Authorization: sms.apiKey, "Content-Type": "application/json" };
 
       // Stripe Payment Links (buy.stripe.com/...) are already short — send them as-is.
       // Only fall back to our own short link for long checkout-session URLs.
@@ -245,7 +288,7 @@ Deno.serve(async (req) => {
       const sendRes = await fetch(`${QUO_BASE}/v1/messages`, {
         method: "POST",
         headers: quoHeaders,
-        body: JSON.stringify({ from: fromId, to: [`+1${digits}`], content: text }),
+        body: JSON.stringify({ from: sms.from, to: [sms.to], content: text }),
       });
       if (!sendRes.ok) {
         const errText = await sendRes.text();

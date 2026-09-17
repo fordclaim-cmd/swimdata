@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.112.4";
 import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { resolveOpenPhoneKey } from "../_shared/openphone.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -63,9 +64,9 @@ serve(async (req) => {
     //
     // An admin call is scoped to that admin's own company, resolved from
     // profiles rather than from the request body. A cron call has no caller, so
-    // it must NAME the company: there is a single global QUO_API_KEY, i.e. one
-    // OpenPhone account, so "sweep every tenant" is not a meaningful default
-    // here — see the deferred note about per-tenant OpenPhone credentials.
+    // it must NAME the company. Each company reads only its own OpenPhone
+    // account (see the key lookup below), so there is no "sweep every tenant"
+    // default here.
     let companyId: string;
     let supabaseAdmin: SupabaseClient;
 
@@ -97,9 +98,36 @@ serve(async (req) => {
       companyId = caller.companyId;
     }
 
-    const quoApiKey = Deno.env.get("QUO_API_KEY");
-    if (!quoApiKey) throw new Error("QUO_API_KEY not configured");
-    const quoHeaders = { Authorization: quoApiKey, "Content-Type": "application/json" };
+    // WHICH OPENPHONE ACCOUNT. The key decides whose calls, transcripts and
+    // texts come back, so it is the tenant boundary for everything below. This
+    // read the platform's one QUO_API_KEY for every company: any tenant's
+    // backfill pulled the shared workspace's conversations with that tenant's
+    // customers into its own comm tables. A company now reads only through its
+    // own key, or the shared key if it owns that account.
+    const { data: integration, error: integrationErr } = await supabaseAdmin
+      .from("tenant_integrations")
+      .select("config")
+      .eq("company_id", companyId)
+      .eq("provider", "openphone")
+      .eq("active", true)
+      .limit(1)
+      .maybeSingle();
+    if (integrationErr) {
+      console.error("OpenPhone settings lookup failed", { companyId, error: integrationErr });
+      return json({ error: "Could not load this company's OpenPhone settings" }, 500);
+    }
+    const credential = resolveOpenPhoneKey({
+      companyId,
+      integrationConfig: integration?.config,
+      env: Deno.env,
+    });
+    if (!credential.ok) {
+      if (credential.reason === "not_configured") {
+        return json({ error: "OpenPhone is not set up for this company" }, 400);
+      }
+      throw new Error("QUO_API_KEY not configured");
+    }
+    const quoHeaders = { Authorization: credential.apiKey, "Content-Type": "application/json" };
 
     const days = Math.min(Math.max(Number(body.days) || 2, 1), 1000);
     const offset = Math.max(0, Number(body.offset) || 0);

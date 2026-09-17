@@ -5,6 +5,7 @@ import { corsHeaders } from "https://esm.sh/@supabase/supabase-js@2.98.0/cors";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
 import { publishableKey } from "../_shared/anon-key.ts";
+import { pickSenderNumber, resolveOpenPhoneKey, sharedAccountDefaultSender } from "../_shared/openphone.ts";
 
 /*
  * process-automations
@@ -100,6 +101,80 @@ Deno.serve(async (req) => {
       }
       tenantStripe.set(tenantId, client);
       return client;
+    };
+
+    // One OpenPhone sender PER TENANT, for the same reason. The key decides
+    // whose workspace a text goes out from, and this sweep used the platform's
+    // one QUO_API_KEY for every company, sending from OPENPHONE_NUMBER (or from
+    // nothing, which OpenPhone rejects). A company now texts only through its
+    // own key, or the shared key if it owns that account. null = this tenant
+    // cannot text this sweep; resolved lazily, only when an SMS step fires.
+    type SmsSender = { apiKey: string; from: string };
+    const resolveSmsSender = async (tenantId: string): Promise<SmsSender | null> => {
+      const { data: integration, error: integrationErr } = await supabase
+        .from("tenant_integrations")
+        .select("config")
+        .eq("company_id", tenantId)
+        .eq("provider", "openphone")
+        .eq("active", true)
+        .limit(1)
+        .maybeSingle();
+      if (integrationErr) {
+        console.error("process-automations: text messaging settings lookup failed", { tenantId, error: integrationErr });
+        return null;
+      }
+      const credential = resolveOpenPhoneKey({
+        companyId: tenantId,
+        integrationConfig: integration?.config,
+        env: Deno.env,
+      });
+      if (!credential.ok) {
+        console.error("process-automations: SMS steps skipped, no OpenPhone key for this tenant", {
+          tenantId,
+          reason: credential.reason,
+        });
+        return null;
+      }
+      const res = await fetch("https://api.openphone.com/v1/phone-numbers", {
+        headers: { Authorization: credential.apiKey, "Content-Type": "application/json" },
+      });
+      if (!res.ok) {
+        console.error("process-automations: OpenPhone phone-numbers failed", {
+          tenantId,
+          status: res.status,
+          body: await res.text(),
+        });
+        return null;
+      }
+      const numbers = await res.json();
+      const preferred = sharedAccountDefaultSender(credential.source, Deno.env);
+      const pick = pickSenderNumber(numbers?.data, preferred);
+      if (!pick.ok) {
+        if (pick.reason === "not_on_account") {
+          // Named, so a bad secret reads as misconfiguration rather than as
+          // automations that quietly stopped texting.
+          console.error(
+            "process-automations: the configured default SMS sender is not a number on the shared OpenPhone account",
+            { tenantId, configuredSender: preferred },
+          );
+        } else {
+          console.error("process-automations: the tenant's OpenPhone account has no numbers", { tenantId });
+        }
+        return null;
+      }
+      return { apiKey: credential.apiKey, from: pick.from };
+    };
+    const tenantSms = new Map<string, SmsSender | null>();
+    const smsSenderFor = async (tenantId: string): Promise<SmsSender | null> => {
+      if (tenantSms.has(tenantId)) return tenantSms.get(tenantId)!;
+      let sender: SmsSender | null = null;
+      try {
+        sender = await resolveSmsSender(tenantId);
+      } catch (err) {
+        console.error("process-automations: could not resolve the tenant's SMS sender", { tenantId, error: String(err) });
+      }
+      tenantSms.set(tenantId, sender);
+      return sender;
     };
 
     // This is a platform-wide cron on a SERVICE-ROLE client, so RLS is off and
@@ -471,12 +546,12 @@ Deno.serve(async (req) => {
         }
 
         if ((step.channel === "sms" || step.channel === "both") && customer.phone) {
-          const quoApiKey = Deno.env.get("QUO_API_KEY");
-          if (quoApiKey) {
+          const sender = await smsSenderFor(companyId);
+          if (sender) {
             try {
               // Build SMS payload with MMS image support
-              const smsPayload: any = {
-                from: Deno.env.get("OPENPHONE_NUMBER") || undefined,
+              const smsPayload: { from: string; to: string[]; content: string; media?: string[] } = {
+                from: sender.from,
                 to: [customer.phone],
                 content: body,
               };
@@ -490,7 +565,7 @@ Deno.serve(async (req) => {
                 method: "POST",
                 headers: {
                   "Content-Type": "application/json",
-                  "Authorization": quoApiKey,
+                  "Authorization": sender.apiKey,
                 },
                 body: JSON.stringify(smsPayload),
               });
