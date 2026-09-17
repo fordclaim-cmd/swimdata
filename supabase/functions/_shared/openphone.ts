@@ -12,6 +12,15 @@
  * so do the secret NAMES. Call sites pass `Deno.env` itself, so no call site
  * can hand in a different owner id or key.
  *
+ * A company's own key lives in tenant_integrations.config.api_key. DO NOT
+ * store one until supabase/migrations/
+ * 20260916210000_openphone_keys_are_readable_only_by_the_service_role.sql is
+ * applied; it is NOT YET APPLIED. Until then any signed-in member of that
+ * company, technicians and read-only users included, can read config through
+ * PostgREST, and the key opens the whole workspace: every transcript and text,
+ * and sending as the business. After it, only the service role can read
+ * config, which is how every caller of resolveOpenPhoneKey already reads it.
+ *
  * Kept free of imports and of the Deno global so the app's unit tests run the
  * real rule (src/test/edge-security/openphone-credential.test.ts). The wiring
  * test next to it holds every OpenPhone caller to these helpers.

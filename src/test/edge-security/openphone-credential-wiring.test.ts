@@ -32,7 +32,13 @@ import { describe, expect, it } from "vitest";
  *      Deno.env;
  *   5. whether it POSTs to /v1/messages matches the pinned table;
  *   6. a sender picks its number with pickSenderNumber and reads body.from
- *      nowhere else.
+ *      nowhere else;
+ *   7. that tenant_integrations read runs on a service-role client: the
+ *      .supabase of `await requireTenant(...)`, or createClient with
+ *      SUPABASE_SERVICE_ROLE_KEY and no caller Authorization header. The
+ *      held migration in openphone-key-storage.test.ts leaves config readable
+ *      by the service role only, so a read made as the signed-in user would
+ *      work until that migration is applied and fail after it.
  *
  * The selected set of files must equal the pinned table, so a new or renamed
  * OpenPhone caller fails until someone adds it here on purpose. The self-checks
@@ -52,6 +58,7 @@ const SECRET_NAMES = ["QUO_API_KEY", "QUO_SHARED_ACCOUNT_COMPANY_ID", "OPENPHONE
 const API_HOSTS = ["api.openphone.com", "api.quo.com"];
 const HELPERS = ["resolveOpenPhoneKey", "pickSenderNumber", "sharedAccountDefaultSender"];
 const SHARED_SPECIFIER_SUFFIX = "/_shared/openphone.ts";
+const SERVICE_ROLE_SECRET = "SUPABASE_SERVICE_ROLE_KEY";
 
 interface Expectation {
   /** The expression every resolveOpenPhoneKey call passes as companyId, whitespace removed. */
@@ -185,6 +192,116 @@ function rootIdentifier(node: ts.Expression): ts.Identifier | undefined {
 
 function lineOf(node: ts.Node, sourceFile: ts.SourceFile): number {
   return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+}
+
+function unwrap(node: ts.Expression): ts.Expression {
+  let current = node;
+  while (ts.isNonNullExpression(current) || ts.isParenthesizedExpression(current) || ts.isAsExpression(current)) {
+    current = current.expression;
+  }
+  return current;
+}
+
+/** `client` in `await client.from(...).select(...)...`; undefined when the value is not such a chain. */
+function queryReceiver(node: ts.Expression): ts.Expression | undefined {
+  let current = unwrap(node);
+  if (ts.isAwaitExpression(current)) current = unwrap(current.expression);
+  let chained = false;
+  while (ts.isCallExpression(current) && ts.isPropertyAccessExpression(current.expression)) {
+    current = unwrap(current.expression.expression);
+    chained = true;
+  }
+  return chained ? current : undefined;
+}
+
+function isRequireTenantResult(symbol: ts.Symbol | undefined): boolean {
+  const decl = symbol?.declarations?.[0];
+  const init = decl && ts.isVariableDeclaration(decl) ? decl.initializer : undefined;
+  const awaited = init && ts.isAwaitExpression(init) ? init.expression : undefined;
+  return !!awaited && ts.isCallExpression(awaited) && calleeName(awaited) === "requireTenant";
+}
+
+/** Every value a local variable is given: its initialiser and each `name = value` in the file. */
+function valuesOf(symbol: ts.Symbol, sourceFile: ts.SourceFile, checker: ts.TypeChecker): ts.Expression[] {
+  const values: ts.Expression[] = [];
+  for (const decl of symbol.declarations ?? []) {
+    if (ts.isVariableDeclaration(decl) && decl.initializer) values.push(decl.initializer);
+  }
+  eachNode(sourceFile, (node) => {
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(node.left) &&
+      checker.getSymbolAtLocation(node.left) === symbol
+    ) {
+      values.push(node.right);
+    }
+  });
+  return values;
+}
+
+/**
+ * Whether every value a variable can hold passes `test`. A variable with no
+ * value in this file (a parameter, say) fails, and so does a cycle, so an
+ * unknown client never counts as the service role.
+ */
+function everyValue(
+  node: ts.Identifier,
+  checker: ts.TypeChecker,
+  seen: ReadonlySet<ts.Symbol>,
+  test: (value: ts.Expression, seen: ReadonlySet<ts.Symbol>) => boolean,
+): boolean {
+  const symbol = checker.getSymbolAtLocation(node);
+  if (!symbol || seen.has(symbol)) return false;
+  const values = valuesOf(symbol, node.getSourceFile(), checker);
+  const path = new Set(seen).add(symbol);
+  return values.length > 0 && values.every((value) => test(value, path));
+}
+
+function isServiceRoleKey(node: ts.Expression, checker: ts.TypeChecker, seen: ReadonlySet<ts.Symbol>): boolean {
+  const value = unwrap(node);
+  if (ts.isIdentifier(value)) {
+    return everyValue(value, checker, seen, (v, path) => isServiceRoleKey(v, checker, path));
+  }
+  return (
+    ts.isCallExpression(value) &&
+    ts.isPropertyAccessExpression(value.expression) &&
+    value.expression.name.text === "get" &&
+    isDenoEnv(value.expression.expression) &&
+    value.arguments.length === 1 &&
+    isLiteral(value.arguments[0], SERVICE_ROLE_SECRET)
+  );
+}
+
+function isServiceRoleClient(node: ts.Expression, checker: ts.TypeChecker, seen: ReadonlySet<ts.Symbol> = new Set()): boolean {
+  const value = unwrap(node);
+  if (ts.isIdentifier(value)) {
+    return everyValue(value, checker, seen, (v, path) => isServiceRoleClient(v, checker, path));
+  }
+  // requireTenant builds its client from SUPABASE_SERVICE_ROLE_KEY (_shared/tenant.ts).
+  if (ts.isPropertyAccessExpression(value)) {
+    return (
+      value.name.text === "supabase" &&
+      ts.isIdentifier(value.expression) &&
+      isRequireTenantResult(checker.getSymbolAtLocation(value.expression))
+    );
+  }
+  if (!ts.isCallExpression(value) || calleeName(value) !== "createClient") return false;
+  if (value.arguments.length < 2 || value.arguments.length > 3) return false;
+  // Options that set an Authorization header make PostgREST run as that
+  // header's user, whatever key the client was built with. Options that
+  // cannot be read here are treated the same way.
+  const options = value.arguments[2];
+  if (options) {
+    if (!ts.isObjectLiteralExpression(options)) return false;
+    let forwardsCaller = false;
+    eachNode(options, (child) => {
+      const text = ts.isIdentifier(child) ? child.text : literalText(child);
+      if (text !== undefined && /authorization/i.test(text)) forwardsCaller = true;
+    });
+    if (forwardsCaller) return false;
+  }
+  return isServiceRoleKey(value.arguments[1], checker, seen);
 }
 
 // ── selection ────────────────────────────────────────────────────────────────
@@ -367,13 +484,8 @@ function checkSource(fileName: string, text: string, expectation: Expectation): 
     }
     if (!companySymbol) {
       push(4, company, "companyId does not resolve to a declaration in this file");
-    } else if (expectation.companyIdFromRequireTenant) {
-      const decl = companySymbol.declarations?.[0];
-      const init = decl && ts.isVariableDeclaration(decl) ? decl.initializer : undefined;
-      const awaited = init && ts.isAwaitExpression(init) ? init.expression : undefined;
-      if (!awaited || !ts.isCallExpression(awaited) || calleeName(awaited) !== "requireTenant") {
-        push(4, company, "the company must come from `await requireTenant(...)`, not from the request");
-      }
+    } else if (expectation.companyIdFromRequireTenant && !isRequireTenantResult(companySymbol)) {
+      push(4, company, "the company must come from `await requireTenant(...)`, not from the request");
     }
 
     const config = props.get("integrationConfig")!;
@@ -427,6 +539,14 @@ function checkSource(fileName: string, text: string, expectation: Expectation): 
     ];
     for (const [shape, present] of required) {
       if (!present) push(4, declaration, `the read behind integrationConfig is missing ${shape}`);
+    }
+
+    // Rule 7: the key is read by the service role, the only role that can
+    // still read config once the held migration is applied.
+    const client = queryReceiver(declaration.initializer);
+    if (!client || !isServiceRoleClient(client, checker)) {
+      push(7, declaration, `the tenant_integrations read runs on \`${client ? compact(client, sourceFile) : "?"}\`, ` +
+        "which is not a service-role client; once the held key migration is applied only the service role can read config");
     }
   }
 
@@ -658,5 +778,43 @@ describe("the guard itself", () => {
     const passThrough = mutate("from: sender.from", "from: body.from");
     expect(rulesBroken(passThrough, exempt)).toEqual([]);
     expect(rulesBroken(mutate("env: Deno.env })", "env: Deno.env, extra: 1 })"), exempt)).toContain(4);
+  });
+
+  const readKeyWith = (clientSetup: string): string =>
+    mutate(
+      "  const { data: integration, error: integrationErr } = await caller.supabase",
+      `  ${clientSetup}\n  const { data: integration, error: integrationErr } = await client`,
+    );
+
+  it.each([
+    ["requireTenant's client, through a variable", "const client = caller.supabase;"],
+    [
+      "createClient with the service-role key from a variable",
+      'const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;\n  const client = createClient(Deno.env.get("SUPABASE_URL")!, key, { auth: { persistSession: false } });',
+    ],
+    [
+      "a service-role client chosen in two branches",
+      'let client;\n  if (body.cron) { client = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!); } else { client = caller.supabase; }',
+    ],
+  ])("accepts the key read on %s", (_label, clientSetup) => {
+    expect(describeViolations("self-check", checkSource("self-check/index.ts", readKeyWith(clientSetup), SENDER))).toEqual([]);
+  });
+
+  it.each([
+    [
+      "the caller's own JWT",
+      'const client = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY")!, { global: { headers: { Authorization: req.headers.get("Authorization")! } } });',
+    ],
+    [
+      "the service-role key with the caller's Authorization header forwarded",
+      'const client = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { global: { headers: { Authorization: bearer } } });',
+    ],
+    [
+      "a user client in one of two branches",
+      'let client;\n  if (body.cron) { client = caller.supabase; } else { client = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_ANON_KEY")!); }',
+    ],
+    ["a client this file cannot trace", "const client = makeClient(req);"],
+  ])("rejects the key read on %s", (_label, clientSetup) => {
+    expect(rulesBroken(readKeyWith(clientSetup))).toEqual([7]);
   });
 });
