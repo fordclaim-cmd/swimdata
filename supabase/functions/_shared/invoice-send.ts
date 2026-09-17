@@ -22,9 +22,17 @@
  *     anything unknown are refused, because the portal link would offer nothing
  *     to pay.
  *   - stripeTwinFinalizeDecision: whether the twin may be finalized AFTER the
- *     email is out and the invoice here is sent. Only when nothing has been paid
- *     and the totals agree, so no hosted Stripe page ever bills a different
- *     amount from the invoice.
+ *     email is out. Only by the send that moved the invoice off draft, only
+ *     when nothing has been paid and only when the totals agree, so no hosted
+ *     Stripe page ever bills a different amount from the invoice.
+ *
+ * A resend never finalizes. collect_payment and auto_charge issue a draft here
+ * without finalizing its twin, and an ACH debit or a Checkout session then
+ * books nothing for days, so a sent invoice with a draft twin and amount_paid 0
+ * may already be being paid. A finalized twin gets a hosted page, and
+ * process-automations mails that page as the reminder pay link, so finalizing
+ * it then lets the customer pay twice. A draft twin has no hosted page, and
+ * reminders fall back to the portal link.
  *
  * It imports only invoice-payable.ts, which has no imports, like
  * portal-payment-credit.ts, so src/test/edge-money/invoice-send.test.ts can
@@ -68,23 +76,36 @@ export function stripeTwinTotalsAgree(
   return Math.round(twinAmountDue) === Math.round(localAmountDue);
 }
 
-export type StripeTwinFinalizeReason = "ok" | "not_draft" | "not_sent" | "has_payments" | "totals_differ";
+export type StripeTwinFinalizeReason = "ok" | "not_draft" | "not_marked_here" | "has_payments" | "totals_differ";
 
 export function stripeTwinFinalizeDecision(args: {
   twinStatus: string | null | undefined;
   twinAmountDue: number | null | undefined;
-  /** The invoice's status after this call's own mark. */
-  localStatus: string | null | undefined;
+  /** True only when this call's own draft-to-sent write returned exactly one row. */
+  markedByThisSend: boolean;
+  /** The invoice as that write returned it, not as it was read before the email. */
   localAmountDue: number | null | undefined;
   localAmountPaid: number | null | undefined;
 }): { finalize: boolean; reason: StripeTwinFinalizeReason } {
   if (args.twinStatus !== "draft") return { finalize: false, reason: "not_draft" };
-  // Still a draft here means the mark did not land. A finalized twin under a
-  // local draft is the split this module exists to prevent.
-  if (args.localStatus !== "sent") return { finalize: false, reason: "not_sent" };
+  // A resend of an invoice that was already sent, or a send whose mark did not
+  // land. The first may have a debit in flight; the second would leave a
+  // finalized twin under a local draft, the split this module exists to prevent.
+  if (args.markedByThisSend !== true) return { finalize: false, reason: "not_marked_here" };
   if (Math.round(Number(args.localAmountPaid) || 0) !== 0) return { finalize: false, reason: "has_payments" };
   if (!stripeTwinTotalsAgree(args.twinAmountDue, args.localAmountDue)) {
     return { finalize: false, reason: "totals_differ" };
   }
   return { finalize: true, reason: "ok" };
+}
+
+/**
+ * Stripe's answer for an object that does not exist, such as a twin whose draft
+ * was deleted in the Stripe Dashboard. stripe-node puts the API's error code on
+ * the error itself, and the raw body keeps it too.
+ */
+export function isStripeResourceMissing(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: unknown; raw?: { code?: unknown } | null };
+  return e.code === "resource_missing" || e.raw?.code === "resource_missing";
 }

@@ -1809,7 +1809,7 @@ test.describe("invoices office: desktop", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-invoices-office-6: reopening a draft turns its tax and discount into plain lines so re-adding tax taxes the old tax, a refused edit still rewrites a sent invoice's header, two email dialogs stack, and the dialog opens after a failed save",
+      "Known bug T-invoices-office-6: reopening a draft turns its tax and discount into plain lines so re-adding tax taxes the old tax, two email dialogs stack, and the dialog opens after a failed save",
     );
     test.setTimeout(300_000);
     const cust = await seedCustomer(page, "edit");

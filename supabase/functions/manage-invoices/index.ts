@@ -23,7 +23,12 @@ import {
 } from "../_shared/refund-ledger.ts";
 import { isDepositInvoiceDescription, pickRefundedDepositQuote, type RefundableQuote } from "../_shared/deposit-refund.ts";
 import { checkInvoiceLines } from "../_shared/invoice-lines.ts";
-import { invoiceSendDecision, stripeTwinFinalizeDecision, stripeTwinTotalsAgree } from "../_shared/invoice-send.ts";
+import {
+  invoiceSendDecision,
+  isStripeResourceMissing,
+  stripeTwinFinalizeDecision,
+  stripeTwinTotalsAgree,
+} from "../_shared/invoice-send.ts";
 import { mergeStripeInvoiceSync } from "../_shared/invoice-sync.ts";
 import { ledgerInvoiceForCharge } from "../_shared/charge-invoice-link.ts";
 import {
@@ -312,7 +317,12 @@ serve(async (req) => {
       }
     };
 
-    const issueDraftsForCharge = async (draftIds: string[]): Promise<Array<{ id: string; updated_at: string }>> => {
+    // Takes the drafts as they were priced, not just their ids: see the amount
+    // check at the end.
+    const issueDraftsForCharge = async (
+      drafts: Array<{ id: string; amount_due: number | null; amount_paid: number | null }>,
+    ): Promise<Array<{ id: string; updated_at: string }>> => {
+      const draftIds = [...new Set(drafts.map((d) => d.id))];
       if (draftIds.length === 0) return [];
       // A tenant that cannot take card payments is refused with its drafts
       // untouched, not one line later with them already issued.
@@ -323,12 +333,17 @@ serve(async (req) => {
         .in("id", draftIds)
         .eq("company_id", companyId)
         .eq("status", "draft")
-        .select("id, updated_at");
+        .select("id, updated_at, amount_due, amount_paid");
       if (issueErr) {
         console.error("[manage-invoices] could not issue a draft before charging it", { companyId, draftIds, error: issueErr });
         throw new Error("Could not mark the draft invoice as issued; no payment was attempted");
       }
-      const issued = (issuedRows ?? []) as Array<{ id: string; updated_at: string }>;
+      const issued = (issuedRows ?? []) as Array<{
+        id: string;
+        updated_at: string;
+        amount_due: number | null;
+        amount_paid: number | null;
+      }>;
       if (issued.length < draftIds.length) {
         // A row that is still here but was not ours to issue was moved past
         // draft by someone else, so it is just as undeletable. A row that is
@@ -349,6 +364,28 @@ serve(async (req) => {
             "An invoice in this payment was deleted while the payment was being prepared, so no payment was attempted. Reload and try again.",
           );
         }
+      }
+      // The caller priced the charge from a read taken before this write, and
+      // an edit saved in between passed update's compare-and-set, because
+      // nothing had touched updated_at yet. The amounts this write returned are
+      // the invoice as it was issued, so a difference from the priced ones
+      // means the charge would take a stale total. An edit after this write is
+      // refused by update's draft guard.
+      const cents = (n: number | null | undefined) => Math.round(Number(n) || 0);
+      const edited = issued.some((row) => {
+        const priced = drafts.find((d) => d.id === row.id);
+        return !priced || cents(priced.amount_due) !== cents(row.amount_due) ||
+          cents(priced.amount_paid) !== cents(row.amount_paid);
+      });
+      if (edited) {
+        console.warn("[manage-invoices] a draft was edited between pricing and issuing its charge; nothing charged", {
+          companyId,
+          draftIds,
+        });
+        await releaseIssuedDrafts(issued);
+        throw new Error(
+          "An invoice in this payment was edited while the payment was being prepared, so no payment was attempted. Reload and try again.",
+        );
       }
       return issued;
     };
@@ -770,6 +807,47 @@ serve(async (req) => {
 
       // Handle repeated/concurrent send attempts safely (idempotent behavior)
       let stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+
+      // A twin Stripe voided or marked uncollectible cannot be sent, and
+      // marking the invoice sent over it would leave the two disagreeing about
+      // whether anything is owed. Sync brings that status here instead.
+      if (stripeInv.status === "void" || stripeInv.status === "uncollectible") {
+        console.warn("[manage-invoices] finalize: the Stripe copy is closed; not sent", {
+          companyId,
+          invoiceId: invoice_id,
+          stripeStatus: stripeInv.status,
+        });
+        return new Response(
+          JSON.stringify({
+            error:
+              "The Stripe copy of this invoice is voided or marked uncollectible in Stripe, so it was not sent. Sync it to bring that status here.",
+            code: "stripe_closed",
+          }),
+          { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+      // An open twin under a local draft was issued at its own total, by a
+      // legacy edit or by a finalize whose write here failed. Sending it would
+      // have Stripe email the customer a hosted page for a different amount,
+      // and a finalized Stripe invoice cannot take new lines, so the only fix
+      // is a corrected invoice.
+      if (stripeInv.status === "open" && !stripeTwinTotalsAgree(stripeInv.amount_due, inv.amount_due)) {
+        console.warn("[manage-invoices] finalize: Stripe open invoice total differs from the invoice; not sent", {
+          companyId,
+          invoiceId: invoice_id,
+          stripeAmountDue: stripeInv.amount_due,
+          amountDue: inv.amount_due,
+        });
+        return new Response(
+          JSON.stringify({
+            error:
+              "The Stripe copy of this invoice was already issued with a different total, so it was not sent. Void this invoice and create a corrected one.",
+            code: "stripe_out_of_sync",
+          }),
+          { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+
       if (stripeInv.status === "draft") {
         // Stripe's copy of the lines is best-effort (update logs and carries on
         // when its Stripe sync fails), so a draft twin can hold an old total.
@@ -832,22 +910,50 @@ serve(async (req) => {
         }
       }
 
+      // The status follows the money, by the rule Sync uses
+      // (_shared/invoice-sync.ts). This wrote paid whenever Stripe said paid,
+      // but Stripe marks a twin paid when a customer credit balance covers it,
+      // with nothing collected, and the invoice here then read paid with $0
+      // recorded against its total. It is sent now; a $0 invoice is still paid.
       // amount_due is not written: the invoice's own total is the one the
-      // office saved, and the twin was just checked against it. From draft
-      // only, so a payment or another send that got here first is kept.
-      const paidAtUnix = stripeInv.status_transitions?.paid_at;
+      // office saved, and the twin was just checked against it.
+      const merge = mergeStripeInvoiceSync(
+        { status: "draft", amount_due: inv.amount_due, amount_paid: inv.amount_paid },
+        {
+          status: stripeInv.status,
+          amount_due: stripeInv.amount_due,
+          amount_paid: stripeInv.amount_paid,
+          paid_at_unix: stripeInv.status_transitions?.paid_at ?? null,
+        },
+      );
+      const issuedStatus = merge.patch.status;
+      if (issuedStatus !== "sent" && issuedStatus !== "partial" && issuedStatus !== "paid") {
+        // Stripe left the twin a draft, or closed it, between the checks above
+        // and now. Nothing here says the invoice went out.
+        console.warn("[manage-invoices] finalize: Stripe did not issue the invoice; not marked sent", {
+          companyId,
+          invoiceId: invoice_id,
+          stripeStatus: stripeInv.status,
+          mergedStatus: issuedStatus ?? null,
+        });
+        return new Response(
+          JSON.stringify({
+            error: merge.message ?? "Stripe did not issue this invoice, so it was not marked sent. Sync it.",
+            code: "stripe_status",
+          }),
+          { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+      // From draft only, so a payment or another send that got here first is
+      // kept. amount_paid is the merge's floor, as in sync, because the row may
+      // already carry a counter payment Stripe never saw.
       const { error: markErr } = await supabase
         .from("invoices")
         .update({
-          status: stripeInv.status === "paid" ? "paid" : "sent",
+          status: issuedStatus,
           issued_at: new Date().toISOString(),
-          // Floor, not overwrite -- same reasoning as `sync`. A freshly
-          // finalized Stripe invoice has collected nothing, but the local row
-          // may already carry a counter payment Stripe never saw.
-          amount_paid: Math.max(Number(inv.amount_paid) || 0, stripeInv.amount_paid),
-          paid_at: stripeInv.status === "paid" && paidAtUnix
-            ? new Date(paidAtUnix * 1000).toISOString()
-            : null,
+          amount_paid: merge.patch.amount_paid,
+          paid_at: merge.patch.paid_at,
         })
         .eq("id", invoice_id)
         .eq("company_id", companyId)
@@ -909,8 +1015,19 @@ serve(async (req) => {
       // link, at whatever total Stripe last had.
       let twin: Stripe.Invoice | null = null;
       if (inv.stripe_invoice_id) {
-        twin = await stripe.invoices.retrieve(inv.stripe_invoice_id);
-        if (twin.status === "draft") {
+        try {
+          twin = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+        } catch (twinErr) {
+          // A twin deleted at Stripe has no hosted page, so the portal link in
+          // this email is the only way to pay and it still goes out. Any other
+          // failure stops the send here, before anything has changed.
+          if (!isStripeResourceMissing(twinErr)) throw twinErr;
+          console.warn("[manage-invoices] send_portal_email: the Stripe copy no longer exists; sending without it", {
+            companyId,
+            invoiceId: invoice_id,
+          });
+        }
+        if (twin && twin.status === "draft") {
           await stripe.invoices.update(inv.stripe_invoice_id, { auto_advance: false });
         }
       }
@@ -1077,17 +1194,19 @@ serve(async (req) => {
       // The email is out. From here nothing throws: a failure is logged and
       // reported alongside the success, because the customer has the link.
       const warnings: string[] = [];
-      let localStatusAfter: string | null = inv.status;
+      let statusUpdated = false;
       if (sendDecision.markSent) {
         // From draft only, so a charge or another send that moved the invoice
-        // on while this email was going out is never written over.
+        // on while this email was going out is never written over. The row
+        // comes back with its amounts, so the twin below is compared with the
+        // invoice as it was marked, not as it was read before the email.
         const { data: marked, error: markErr } = await supabase
           .from("invoices")
           .update({ status: "sent", issued_at: new Date().toISOString() })
           .eq("id", invoice_id)
           .eq("company_id", companyId)
           .eq("status", "draft")
-          .select("id");
+          .select("id, amount_due, amount_paid");
         if (markErr) {
           console.error("[manage-invoices] send_portal_email: emailed but not marked sent", {
             companyId,
@@ -1101,23 +1220,35 @@ serve(async (req) => {
             invoiceId: invoice_id,
           });
         }
-        localStatusAfter = marked?.length === 1 ? "sent" : "draft";
-      }
+        const markedRow = !markErr && marked?.length === 1 ? marked[0] : null;
+        statusUpdated = markedRow !== null;
 
-      // Finalized last, and only a twin of a now-sent invoice with nothing paid
-      // and the same total, so Stripe's hosted page never bills a different
-      // amount from the invoice.
-      if (twin && twin.status === "draft") {
-        const finalize = stripeTwinFinalizeDecision({
-          twinStatus: twin.status,
-          twinAmountDue: twin.amount_due,
-          localStatus: localStatusAfter,
-          localAmountDue: inv.amount_due,
-          localAmountPaid: inv.amount_paid,
-        });
-        if (finalize.finalize) {
+        // Finalized last, and only by the send that moved the invoice off
+        // draft, with nothing paid and the same total, so Stripe's hosted page
+        // never bills a different amount from the invoice. A resend never gets
+        // here: a sent invoice whose twin is still a draft may have a debit or
+        // a Checkout session in flight (see _shared/invoice-send.ts). The twin
+        // is read again because an edit's Stripe sync or a payment can reach it
+        // while the email goes out.
+        if (twin && twin.status === "draft" && markedRow) {
           try {
-            await stripe.invoices.finalizeInvoice(inv.stripe_invoice_id, { auto_advance: false });
+            const current = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+            const finalize = stripeTwinFinalizeDecision({
+              twinStatus: current.status,
+              twinAmountDue: current.amount_due,
+              markedByThisSend: true,
+              localAmountDue: markedRow.amount_due,
+              localAmountPaid: markedRow.amount_paid,
+            });
+            if (finalize.finalize) {
+              await stripe.invoices.finalizeInvoice(inv.stripe_invoice_id, { auto_advance: false });
+            } else {
+              console.warn("[manage-invoices] send_portal_email: Stripe twin left as a draft", {
+                companyId,
+                invoiceId: invoice_id,
+                reason: finalize.reason,
+              });
+            }
           } catch (finalizeErr) {
             console.error("[manage-invoices] send_portal_email: emailed, but the Stripe twin could not be finalized", {
               companyId,
@@ -1125,11 +1256,10 @@ serve(async (req) => {
               error: describeError(finalizeErr),
             });
           }
-        } else {
-          console.warn("[manage-invoices] send_portal_email: Stripe twin left as a draft", {
+        } else if (twin && twin.status === "draft" && markErr) {
+          console.warn("[manage-invoices] send_portal_email: Stripe twin left as a draft because the invoice was not marked sent", {
             companyId,
             invoiceId: invoice_id,
-            reason: finalize.reason,
           });
         }
       }
@@ -1138,7 +1268,7 @@ serve(async (req) => {
         JSON.stringify({
           success: true,
           portal_url: portalUrl,
-          status_updated: localStatusAfter !== inv.status,
+          status_updated: statusUpdated,
           ...(warnings.length > 0 ? { warning: warnings.join(" ") } : {}),
         }),
         { headers: { ...corsHeaders, "Content-Type": "application/json" } },
@@ -1651,11 +1781,30 @@ serve(async (req) => {
         try {
           twin = await stripe.invoices.retrieve(existingInv.stripe_invoice_id);
         } catch (twinErr) {
-          console.error("[manage-invoices] update: the Stripe copy could not be read; it was not checked and will not be updated", {
-            companyId,
-            invoiceId: invoice_id,
-            error: describeError(twinErr),
-          });
+          // This used to log and carry on, writing here without knowing whether
+          // the twin was issued, which is the split the guard below prevents.
+          // Two failures are safe to edit through, without the Stripe sync: a
+          // twin deleted at Stripe has no hosted page, and a tenant whose
+          // Stripe connection is not ready has no reminders mailing one
+          // (process-automations skips it), while finalize refuses a stale twin
+          // once it is reconnected. Anything else might be an open twin.
+          if (isStripeResourceMissing(twinErr) || twinErr instanceof ConnectNotReadyError) {
+            console.warn("[manage-invoices] update: the Stripe copy is gone or Stripe is not connected; it will not be updated", {
+              companyId,
+              invoiceId: invoice_id,
+              error: describeError(twinErr),
+            });
+          } else {
+            console.error("[manage-invoices] update: the Stripe copy could not be read; nothing was changed", {
+              companyId,
+              invoiceId: invoice_id,
+              error: describeError(twinErr),
+            });
+            return new Response(JSON.stringify({
+              error: "Could not check the Stripe copy of this invoice, so nothing was changed. Try again.",
+              code: "stripe_unavailable",
+            }), { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+          }
         }
         if (twin && twin.status !== "draft") {
           return new Response(JSON.stringify({
@@ -2365,8 +2514,9 @@ serve(async (req) => {
       // A draft is issued before it is charged, and goes back only when the
       // charge provably moved nothing. An ACH debit answers "processing" and
       // books nothing here for days; a draft in that state must not be
-      // deletable. See issueDraftsForCharge.
-      const issued = inv.status === "draft" ? await issueDraftsForCharge([inv.id]) : [];
+      // deletable. See issueDraftsForCharge, which also refuses when the draft
+      // was edited after `balance` was read.
+      const issued = inv.status === "draft" ? await issueDraftsForCharge([inv]) : [];
 
       // Create a PaymentIntent and charge off-session
       const feeLineDescription = `Credit Card Processing Fee (${surchargePctLabel}%)`;
@@ -2699,7 +2849,10 @@ serve(async (req) => {
       // them before Stripe can move money against them (see
       // issueDraftsForCharge); a record-only payment needs nothing, because
       // settle() moves each invoice off draft before it writes a payments row.
-      const draftIds = [...new Set(priced.filter((p) => p.invoice.status === "draft").map((p) => p.invoice.id))];
+      // Each is passed as it was priced, once, so an edit saved since is caught.
+      const drafts = [
+        ...new Map(priced.filter((p) => p.invoice.status === "draft").map((p) => [p.invoice.id, p.invoice])).values(),
+      ];
 
       // A saved method decides card-vs-ACH, and therefore the surcharge, so it
       // has to be resolved before anything is priced.
@@ -2811,7 +2964,7 @@ serve(async (req) => {
 
       // ── 1. Charge a payment method already on file ──
       if (isSaved) {
-        const issued = await issueDraftsForCharge(draftIds);
+        const issued = await issueDraftsForCharge(drafts);
         let paymentIntent: Stripe.PaymentIntent;
         try {
           paymentIntent = await stripe.paymentIntents.create({
@@ -2944,7 +3097,7 @@ serve(async (req) => {
       // The session URL stays payable for up to 24 hours and writes nothing to
       // the invoice until the webhook, so its drafts are issued first and stay
       // issued once the URL has been handed back.
-      const issued = await issueDraftsForCharge(draftIds);
+      const issued = await issueDraftsForCharge(drafts);
       let session: Stripe.Checkout.Session;
       try {
         session = await stripe.checkout.sessions.create({

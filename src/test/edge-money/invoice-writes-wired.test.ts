@@ -17,9 +17,12 @@ import { describe, expect, it } from "vitest";
  *     leave both line sets under one total.
  *   - IP-13: send_portal_email wrote status 'sent' with no condition before the
  *     email went out, on any invoice, and finalized the Stripe twin before
- *     anything that could fail.
+ *     anything that could fail. A resend could still finalize the twin of an
+ *     invoice with a debit in flight.
  *   - IP-16: sync overwrote amount_due with Stripe's and took the status from
- *     Stripe alone.
+ *     Stripe alone, and finalize marked an invoice paid whenever Stripe did.
+ *   - IP-09 (review): a charge priced an invoice, then issued it; an edit saved
+ *     in between was charged at the old amount.
  *
  * Each handler is sliced between exact anchor lines. A missing anchor THROWS,
  * so an edit that moves one turns this red rather than quietly checking an
@@ -55,6 +58,18 @@ function at(block: string, needle: string, what: string, from = 0): number {
 
 const action = (name: string, next: string) =>
   slice(read(MANAGE_INVOICES), `if (action === "${name}") {`, `if (action === "${next}") {`, MANAGE_INVOICES);
+
+/** The index just past the `}` closing the block whose `{` is the first one at or after `from`. */
+function blockEnd(block: string, from: number, what: string): number {
+  const open = block.indexOf("{", from);
+  expect(open, `${what}: no block opens after the guard`).toBeGreaterThanOrEqual(0);
+  let depth = 0;
+  for (let i = open; i < block.length; i++) {
+    if (block[i] === "{") depth++;
+    else if (block[i] === "}" && --depth === 0) return i + 1;
+  }
+  throw new Error(`${what}: the block never closes`);
+}
 
 /** Lines that await a Supabase call and throw its result away. */
 const bareSupabaseAwaits = (block: string) => block.split("\n").filter((l) => /^\s*await supabase\b/.test(l));
@@ -121,6 +136,22 @@ describe("update: refuses before it writes (IP-09) and replaces lines safely (IP
     );
     expect(b).toContain('code: "issued_in_stripe"');
     expect(b).toContain('code: "not_draft"');
+  });
+
+  it("a Stripe twin that cannot be read stops the edit before any write, unless it is gone or Stripe is not connected", () => {
+    const b = block();
+    const catchBlock = slice(b, "} catch (twinErr)", 'if (twin && twin.status !== "draft")', "update");
+    // Carrying on without knowing whether the twin is issued is the split the
+    // twin guard exists to prevent. Only a deleted twin, or a tenant whose
+    // Stripe connection is not ready, has no hosted page that could bill.
+    at(catchBlock, "isStripeResourceMissing(twinErr)", "update's twin catch");
+    at(catchBlock, "ConnectNotReadyError", "update's twin catch");
+    at(catchBlock, "status: 503", "update's twin catch");
+    at(catchBlock, 'code: "stripe_unavailable"', "update's twin catch");
+    const refusal = at(b, 'code: "stripe_unavailable"', "update");
+    expect(refusal, "the Stripe-unavailable refusal comes after a write").toBeLessThan(at(b, ".insert(", "update"));
+    expect(refusal).toBeLessThan(at(b, ".update(", "update"));
+    expect(refusal).toBeLessThan(at(b, ".delete(", "update"));
   });
 
   it("inserts the new lines, then writes the invoice as a compare-and-set, then removes the old lines by id", () => {
@@ -210,6 +241,45 @@ describe("send_portal_email: refuses what it must not send, and changes nothing 
     expect(decision).toBeLessThan(finalize);
     expect(bareSupabaseAwaits(b)).toEqual([]);
   });
+
+  it("only the send that marked the invoice sent finalizes, against the invoice as marked and the twin as it is now", () => {
+    const b = block();
+    const mark = at(b, 'status: "sent"', "send_portal_email");
+    const { statement } = statementAt(b, b.lastIndexOf(".update(", mark));
+    const markSelect = /\.select\("([^"]*)"\)/.exec(statement);
+    expect(markSelect, "the mark does not return the row it marked").not.toBeNull();
+    expect(markSelect![1]).toContain("amount_due");
+    expect(markSelect![1]).toContain("amount_paid");
+
+    const decision = at(b, "stripeTwinFinalizeDecision(", "send_portal_email");
+    const call = b.slice(decision, b.indexOf("});", decision));
+    expect(call).toContain("markedByThisSend:");
+    // The amounts read before the email are stale by the time the email is out.
+    expect(call).toMatch(/marked\[0\]|markedRow/);
+    expect(call).not.toContain("inv.amount_due");
+
+    const finalize = at(b, "finalizeInvoice(", "send_portal_email");
+    const reread = b.indexOf("stripe.invoices.retrieve(", mark);
+    expect(reread, "the twin is not read again after the mark").toBeGreaterThan(mark);
+    expect(reread, "the twin is read again only after it was finalized").toBeLessThan(finalize);
+
+    // A resend (markSent false) never reaches the finalize.
+    const guard = at(b, "if (sendDecision.markSent)", "send_portal_email");
+    expect(guard).toBeLessThan(finalize);
+    expect(blockEnd(b, guard, "send_portal_email's markSent block"), "finalizeInvoice runs outside the markSent block").toBeGreaterThan(
+      finalize,
+    );
+  });
+
+  it("a Stripe twin deleted at Stripe does not stop the email; any other failed read stops it before anything changes", () => {
+    const b = block();
+    const firstRead = at(b, "stripe.invoices.retrieve(", "send_portal_email");
+    const catchAt = at(b, "} catch (", "send_portal_email", firstRead);
+    const handler = b.slice(catchAt, blockEnd(b, catchAt, "send_portal_email's first twin read"));
+    at(handler, "isStripeResourceMissing(", "send_portal_email's first twin read");
+    expect(handler).toMatch(/throw \w+/);
+    expect(catchAt, "the twin read's catch comes after the email").toBeLessThan(at(b, "invokeFunction(", "send_portal_email"));
+  });
 });
 
 describe("finalize: an issued invoice is left alone and the local total is never replaced (IP-13, IP-16)", () => {
@@ -223,7 +293,10 @@ describe("finalize: an issued invoice is left alone and the local total is never
   it("refuses a twin whose total differs before finalizing it", () => {
     const b = block();
     expect(at(b, "stripeTwinTotalsAgree(", "finalize")).toBeLessThan(at(b, "finalizeInvoice(", "finalize"));
-    expect(b).not.toContain("amount_due: stripeInv.amount_due");
+    // Stripe's figures go INTO the shared merge; nothing else may carry them to the row.
+    const call = at(b, "mergeStripeInvoiceSync(", "finalize");
+    const outsideMerge = b.slice(0, call) + b.slice(at(b, "\n      );", "finalize's merge call", call));
+    expect(outsideMerge).not.toContain("amount_due: stripeInv.amount_due");
   });
 
   it("Mark as Sent finalizes a Stripe twin without having Stripe email the customer (IP-38)", () => {
@@ -245,6 +318,39 @@ describe("finalize: an issued invoice is left alone and the local total is never
     const src = read(INVOICE_DETAIL);
     const handleAction = slice(src, "const handleAction = async", "const handleWriteOff = async", INVOICE_DETAIL);
     at(handleAction, "mark_only: true", "InvoiceDetail handleAction");
+  });
+
+  it("refuses a closed twin, and an open twin issued at another total, before sending anything", () => {
+    const b = block();
+    const retrieve = at(b, "stripe.invoices.retrieve(", "finalize");
+    const draftBranch = at(b, 'if (stripeInv.status === "draft")', "finalize");
+    const closed = at(b, 'code: "stripe_closed"', "finalize");
+    expect(closed).toBeGreaterThan(retrieve);
+    expect(closed, "a void or uncollectible twin is refused only after it was finalized or sent").toBeLessThan(draftBranch);
+    const closedGuard = b.slice(b.lastIndexOf("if (", closed), closed);
+    expect(closedGuard).toContain('"void"');
+    expect(closedGuard).toContain('"uncollectible"');
+
+    const openGuard = /if \(stripeInv\.status === "open" && !stripeTwinTotalsAgree\(/.exec(b);
+    expect(openGuard, "an open twin's total is not compared with the invoice's").not.toBeNull();
+    expect(openGuard!.index).toBeGreaterThan(retrieve);
+    expect(openGuard!.index).toBeLessThan(draftBranch);
+    expect(b.slice(openGuard!.index, b.indexOf("status: 409", openGuard!.index))).toContain('code: "stripe_out_of_sync"');
+    expect(openGuard!.index).toBeLessThan(at(b, "sendInvoice(", "finalize"));
+  });
+
+  it("marks the invoice by the shared money rule, never paid just because Stripe says paid", () => {
+    const b = block();
+    expect(b).not.toContain('stripeInv.status === "paid" ? "paid"');
+    const updates = [...b.matchAll(/\.update\(/g)];
+    const lastUpdate = updates[updates.length - 1].index!;
+    const merge = at(b, "mergeStripeInvoiceSync(", "finalize");
+    expect(merge).toBeLessThan(lastUpdate);
+    const refusal = at(b, 'code: "stripe_status"', "finalize", merge);
+    expect(refusal, "a status the merge did not issue is written anyway").toBeLessThan(lastUpdate);
+    const { statement } = statementAt(b, lastUpdate);
+    expect(statement).toContain("merge.patch.amount_paid");
+    expect(statement).not.toContain("stripeInv.");
   });
 
   it("every status write is conditional on draft and checked", () => {
@@ -282,6 +388,41 @@ describe("sync: the shared merge decides, and a concurrent write wins (IP-16)", 
     expect(statement).toContain('.eq("updated_at", inv.updated_at)');
     expect(statement).toContain('.select("id")');
     expect(b.slice(update)).toMatch(/code: "changed"[\s\S]*status: 409/);
+  });
+});
+
+describe("a charge never takes a total edited after it was priced (IP-09 review)", () => {
+  const issueBlock = () =>
+    slice(read(MANAGE_INVOICES), "const issueDraftsForCharge = async", "return issued;", MANAGE_INVOICES);
+
+  it("issuing reads the amounts back and gives the drafts back when they moved", () => {
+    const b = issueBlock();
+    const update = at(b, ".update(", "issueDraftsForCharge");
+    const { statement } = statementAt(b, update);
+    const returning = /\.select\("([^"]*)"\)/.exec(statement);
+    expect(returning, "the issue does not return the rows it issued").not.toBeNull();
+    expect(returning![1]).toContain("amount_due");
+    expect(returning![1]).toContain("amount_paid");
+
+    const message = at(b, "edited while the payment was being prepared", "issueDraftsForCharge");
+    const thrown = b.lastIndexOf("throw new Error(", message);
+    expect(thrown, "the edited-invoice refusal is not thrown").toBeGreaterThan(update);
+    const release = b.lastIndexOf("releaseIssuedDrafts(", thrown);
+    expect(release, "the drafts are not given back before the refusal").toBeGreaterThan(update);
+    // The release belongs to this refusal, not the deleted-invoice one above it.
+    expect(b.slice(release, thrown)).not.toContain("throw");
+  });
+
+  it("auto_charge and collect_payment pass the invoices as priced, not just their ids", () => {
+    const auto = action("auto_charge", "collect_payment");
+    at(auto, "issueDraftsForCharge([inv])", "auto_charge");
+    expect(auto).not.toContain("issueDraftsForCharge([inv.id])");
+
+    const collect = action("collect_payment", "create_subscription");
+    const calls = [...collect.matchAll(/issueDraftsForCharge\((\w+)\)/g)];
+    expect(calls.length, "collect_payment no longer issues drafts in both its Stripe branches").toBe(2);
+    for (const c of calls) expect(c[1], "collect_payment still issues by id").not.toBe("draftIds");
+    expect(collect).not.toContain("draftIds");
   });
 });
 
