@@ -1101,10 +1101,6 @@ test.describe("phone: the floating create button", () => {
 
   // What the + offers, and to whom, is covered in roles-shell-dashboards-search.spec.ts.
   test("never covers Charge or Save Payment", async ({ signedIn: page }, testInfo) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-payments-and-invoice-portal-35: the floating + is not hidden on Collect Payment and sits on top of the Charge and Save Payment buttons",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, false);
     const a = await seedInvoice(page, customer.id, { label: `${tag} A`, cents: 3_000, dueInDays: 10 });
@@ -1113,8 +1109,11 @@ test.describe("phone: the floating create button", () => {
     const mi = await interceptManageInvoices(page);
     await openCollectPayment(page, a.id, customer.name);
 
+    // Collect Payment owns the bottom of the screen, as the create forms do, so
+    // the + is not drawn here. The covered-point checks below still catch a
+    // button that is drawn over or pushed off the edge.
     const fab = vis(page.getByRole("button", { name: "Create new" }));
-    await expect(fab, "the owner has no floating + on a phone").toHaveCount(1);
+    await expect(fab, "the floating + is drawn over Collect Payment's action bar").toHaveCount(0);
 
     const charge = primaryAction(page);
     await expect(charge).toHaveText(/^Charge \$/);

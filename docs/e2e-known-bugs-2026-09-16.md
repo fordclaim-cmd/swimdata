@@ -97,7 +97,9 @@ The work order page still looks for an old 'location_id' field that no longer ex
 - **Claims:** `T-work-orders-6`, `S-wo-create`
 - **Tests:** e2e/work-orders.spec.ts:1759 [chromium] new work order form > Save refuses a work order with no client and no address
 
-### WO-03 · medium · On a phone, the app-wide + button covers the + on a client's or lead's page, so new records start without the client
+### ~~WO-03 · medium · On a phone, the app-wide + button covers the + on a client's or lead's page, so new records start without the client~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** The global + is no longer drawn on /customer/, /lead/, /location/ or /route/ pages, which put their own + (or, on a route, Optimize) in that corner. On a lead's page, Work Order now opens `/requests/new?lead=<id>` like Schedule Work Order, and Expense on the client and lead menus opens the new-expense form (`/expenses?new=1`). An owner on those pages uses the page's own + or the tab bar; the pool page's + still has no Work Order, Quote or Job entry. Marker removed; a mobile test for the lead's + was added.
 
 For owners and managers on a phone, the page's own + button, which fills in the client, sits exactly underneath the app-wide + button. Tapping + opens the general menu instead, so a new work order, quote, job or invoice starts with no client and the user has to find the client again. The client's own create menu can't be reached.
 
@@ -1099,7 +1101,9 @@ On a phone, 'New Recurring' lives only in the desktop header, and the 'Create Re
 - **Claims:** `T-invoices-office-14`, `S-rp-invoices-recurring-phone`, `S-phone-invoices-list`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: phone › recurring tab: with a setup on file there is still a way to add one, and its actions stay on screen
 
-### IP-30 · medium · On a phone, the floating + button covers the Charge / Save Payment button
+### ~~IP-30 · medium · On a phone, the floating + button covers the Charge / Save Payment button~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** The + is hidden on /invoices/:id/collect-payment and /quotes/:id/collect-deposit, as it already was on the create screens. Collect Payment's action bar wraps below sm, and its Save & Email Receipt button shows only its icon there (its accessible name is unchanged), so Save Payment no longer runs off the screen. The spec's precondition changed from one + to none; the covered-point checks remain the assertion. Marker removed.
 
 The floating create (+) button isn't hidden on the Collect Payment screen and sits on top of the right end of its bottom action bar, where the Charge or Save Payment button is. Taps there open the create menu instead, and with a record method chosen, Save Payment is partly cut off at the screen edge.
 

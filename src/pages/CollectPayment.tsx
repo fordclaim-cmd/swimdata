@@ -748,22 +748,27 @@ export default function CollectPayment() {
         )}
       </div>
 
-      {/* ── Action bar ── */}
+      {/* ── Action bar ──
+          On a phone Cancel, Save & Email Receipt and Save Payment did not fit
+          in one row, so Save Payment ran off the right edge. Below sm the
+          receipt button shows only its icon (its name stays for screen
+          readers), and a long total wraps under Cancel instead. */}
       <div className="fixed inset-x-0 bottom-[calc(4.25rem+env(safe-area-inset-bottom))] md:bottom-0 z-30 border-t border-border bg-card/95 backdrop-blur supports-[backdrop-filter]:bg-card/80">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3 md:px-6">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-4 py-3 sm:flex-nowrap sm:gap-3 md:px-6">
           <Button variant="outline" onClick={() => navigate(`/invoices/${id}`)}>Cancel</Button>
-          <div className="flex gap-2">
+          <div className="ml-auto flex gap-2">
             {isRecordMethod && (
               <Button
                 variant="outline"
                 onClick={() => handleCharge(true)}
                 disabled={charging || baseCents <= 0 || !customer?.email}
-                className="gap-2"
+                className="gap-2 px-3 sm:px-4"
               >
-                <Mail className="h-4 w-4" /> Save &amp; Email Receipt
+                <Mail className="h-4 w-4" />
+                <span className="sr-only sm:not-sr-only">Save &amp; Email Receipt</span>
               </Button>
             )}
-            <Button onClick={() => handleCharge(false)} disabled={charging || baseCents <= 0} className="gap-2 px-6">
+            <Button onClick={() => handleCharge(false)} disabled={charging || baseCents <= 0} className="gap-2 px-4 sm:px-6">
               {charging
                 ? <Loader2 className="h-4 w-4 animate-spin" />
                 : paymentMethod === "ach"
