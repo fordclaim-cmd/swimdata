@@ -34,9 +34,18 @@ import {
  * could not be updated" path. Every writer that credits an intent books a
  * payments row for it or stamps it on the invoice, so a succeeded intent that is
  * neither refuses the charge too.
+ *
+ * Collect Payment's saved-method debit is the other way the invoice page takes
+ * a bank payment, and its intent names no invoice: its metadata is only
+ * type "invoice_payment_batch", the CRM customer_id and the amounts. While one
+ * of those is clearing for this invoice's customer, Charge ACH is refused too,
+ * because it may be paying this invoice. (That the debit is never credited when
+ * it settles, and that collect_payment runs no scan of its own, is IP-57.)
  */
 
 const INVOICE = "inv-1";
+/** The CRM customer the invoice belongs to (invoices.customer_id). */
+const CUSTOMER = "cust-1";
 
 /** Nothing stamped on the invoice and nothing in the payments ledger. */
 const NOTHING_RECORDED = { invoiceStampIntentId: null, recordedIntentIds: new Set<string>() };
@@ -55,23 +64,23 @@ describe("decideInFlightCharge", () => {
   it("a processing intent for this invoice is in flight, at its base amount, as a bank payment", () => {
     expect(
       decideInFlightCharge({
-        invoiceId: INVOICE,
+        invoiceId: INVOICE, crmCustomerId: CUSTOMER,
         intents: [intent({ amount: 5_150, metadata: { invoice_id: INVOICE, base_amount_cents: "5000" } })],
         complete: true,
         ...NOTHING_RECORDED,
       }),
-    ).toEqual({ kind: "in_flight", state: "clearing", intentId: "pi_1", cents: 5_000, isAch: true, created: 1_000 });
+    ).toEqual({ kind: "in_flight", state: "clearing", matchedBy: "invoice", intentId: "pi_1", cents: 5_000, isAch: true, created: 1_000 });
   });
 
   it("falls back to the intent amount, and a card intent is not ACH", () => {
     expect(
       decideInFlightCharge({
-        invoiceId: INVOICE,
+        invoiceId: INVOICE, crmCustomerId: CUSTOMER,
         intents: [intent({ amount: 4_200, payment_method_types: ["card"] })],
         complete: true,
         ...NOTHING_RECORDED,
       }),
-    ).toEqual({ kind: "in_flight", state: "clearing", intentId: "pi_1", cents: 4_200, isAch: false, created: 1_000 });
+    ).toEqual({ kind: "in_flight", state: "clearing", matchedBy: "invoice", intentId: "pi_1", cents: 4_200, isAch: false, created: 1_000 });
   });
 
   it("anything else is clear: another invoice, a canceled or failed intent, no metadata", () => {
@@ -85,30 +94,30 @@ describe("decideInFlightCharge", () => {
     ];
     for (const i of clear) {
       expect(
-        decideInFlightCharge({ invoiceId: INVOICE, intents: [i], complete: true, ...NOTHING_RECORDED }),
+        decideInFlightCharge({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents: [i], complete: true, ...NOTHING_RECORDED }),
         JSON.stringify(i),
       ).toEqual({ kind: "clear" });
     }
-    expect(decideInFlightCharge({ invoiceId: INVOICE, intents: [], complete: true, ...NOTHING_RECORDED })).toEqual({
+    expect(decideInFlightCharge({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents: [], complete: true, ...NOTHING_RECORDED })).toEqual({
       kind: "clear",
     });
   });
 
   it("an unfinished scan with no match is unknown, never clear", () => {
     expect(
-      decideInFlightCharge({ invoiceId: INVOICE, intents: [intent({ status: "canceled" })], complete: false, ...NOTHING_RECORDED }),
+      decideInFlightCharge({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents: [intent({ status: "canceled" })], complete: false, ...NOTHING_RECORDED }),
     ).toEqual({ kind: "unknown" });
   });
 
   it("a match is in flight even when the scan was cut short", () => {
-    expect(decideInFlightCharge({ invoiceId: INVOICE, intents: [intent()], complete: false, ...NOTHING_RECORDED }).kind).toBe(
+    expect(decideInFlightCharge({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents: [intent()], complete: false, ...NOTHING_RECORDED }).kind).toBe(
       "in_flight",
     );
   });
 
   it("of two matches the newest wins", () => {
     const d = decideInFlightCharge({
-      invoiceId: INVOICE,
+      invoiceId: INVOICE, crmCustomerId: CUSTOMER,
       intents: [intent({ id: "pi_old", created: 100 }), intent({ id: "pi_new", created: 900 }), intent({ id: "pi_mid", created: 500 })],
       complete: true,
       ...NOTHING_RECORDED,
@@ -119,26 +128,26 @@ describe("decideInFlightCharge", () => {
   it("a manual-capture intent holding the money is clearing too", () => {
     expect(IN_FLIGHT_INTENT_STATUSES).toEqual(["processing", "requires_capture"]);
     expect(
-      decideInFlightCharge({ invoiceId: INVOICE, intents: [intent({ status: "requires_capture" })], complete: true, ...NOTHING_RECORDED }),
+      decideInFlightCharge({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents: [intent({ status: "requires_capture" })], complete: true, ...NOTHING_RECORDED }),
     ).toMatchObject({ kind: "in_flight", state: "clearing", intentId: "pi_1" });
   });
 
   it("a succeeded intent that is neither booked in payments nor stamped on the invoice is unrecorded", () => {
     expect(
       decideInFlightCharge({
-        invoiceId: INVOICE,
+        invoiceId: INVOICE, crmCustomerId: CUSTOMER,
         intents: [intent({ status: "succeeded", payment_method_types: ["card"], amount: 9_630 })],
         complete: true,
         ...NOTHING_RECORDED,
       }),
-    ).toEqual({ kind: "in_flight", state: "unrecorded", intentId: "pi_1", cents: 9_630, isAch: false, created: 1_000 });
+    ).toEqual({ kind: "in_flight", state: "unrecorded", matchedBy: "invoice", intentId: "pi_1", cents: 9_630, isAch: false, created: 1_000 });
   });
 
   it("a succeeded intent booked in payments, or stamped on the invoice, is clear", () => {
     const succeeded = intent({ status: "succeeded" });
     expect(
       decideInFlightCharge({
-        invoiceId: INVOICE,
+        invoiceId: INVOICE, crmCustomerId: CUSTOMER,
         intents: [succeeded],
         complete: true,
         invoiceStampIntentId: null,
@@ -147,7 +156,7 @@ describe("decideInFlightCharge", () => {
     ).toEqual({ kind: "clear" });
     expect(
       decideInFlightCharge({
-        invoiceId: INVOICE,
+        invoiceId: INVOICE, crmCustomerId: CUSTOMER,
         intents: [succeeded],
         complete: true,
         invoiceStampIntentId: "pi_1",
@@ -156,14 +165,14 @@ describe("decideInFlightCharge", () => {
     ).toEqual({ kind: "clear" });
     // The stamp alone settles it, with no ledger answer at all.
     expect(
-      decideInFlightCharge({ invoiceId: INVOICE, intents: [succeeded], complete: true, invoiceStampIntentId: "pi_1", recordedIntentIds: null }),
+      decideInFlightCharge({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents: [succeeded], complete: true, invoiceStampIntentId: "pi_1", recordedIntentIds: null }),
     ).toEqual({ kind: "clear" });
   });
 
   it("an unstamped succeeded intent with no ledger answer is unknown, never clear", () => {
     expect(
       decideInFlightCharge({
-        invoiceId: INVOICE,
+        invoiceId: INVOICE, crmCustomerId: CUSTOMER,
         intents: [intent({ status: "succeeded" })],
         complete: true,
         invoiceStampIntentId: null,
@@ -174,26 +183,153 @@ describe("decideInFlightCharge", () => {
 
   it("a clearing intent wins over a newer unrecorded one", () => {
     const intents = [intent({ id: "pi_clearing", created: 100 }), intent({ id: "pi_done", status: "succeeded", created: 900 })];
-    expect(decideInFlightCharge({ invoiceId: INVOICE, intents, complete: true, ...NOTHING_RECORDED })).toMatchObject({
+    expect(decideInFlightCharge({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents, complete: true, ...NOTHING_RECORDED })).toMatchObject({
       kind: "in_flight",
       state: "clearing",
       intentId: "pi_clearing",
     });
     // And it still wins when the ledger was never read.
     expect(
-      decideInFlightCharge({ invoiceId: INVOICE, intents, complete: true, invoiceStampIntentId: null, recordedIntentIds: null }),
+      decideInFlightCharge({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents, complete: true, invoiceStampIntentId: null, recordedIntentIds: null }),
     ).toMatchObject({ kind: "in_flight", state: "clearing", intentId: "pi_clearing" });
   });
 
   it("of two unrecorded intents the newest is reported", () => {
     expect(
       decideInFlightCharge({
-        invoiceId: INVOICE,
+        invoiceId: INVOICE, crmCustomerId: CUSTOMER,
         intents: [intent({ id: "pi_a", status: "succeeded", created: 100 }), intent({ id: "pi_b", status: "succeeded", created: 900 })],
         complete: true,
         ...NOTHING_RECORDED,
       }),
     ).toMatchObject({ kind: "in_flight", state: "unrecorded", intentId: "pi_b" });
+  });
+});
+
+describe("a Collect Payment debit that names the customer rather than the invoice", () => {
+  // Exactly what manage-invoices' collect_payment writes on the off-session
+  // intent for a saved method: no invoice_id and no allocations.
+  const batchMetadata = (over: Record<string, string> = {}): Record<string, string> => ({
+    type: "invoice_payment_batch",
+    customer_id: CUSTOMER,
+    base_amount_cents: "14000",
+    surcharge_cents: "0",
+    ...over,
+  });
+  const batch = (over: Partial<IntentSummary> = {}): IntentSummary =>
+    intent({ id: "pi_batch", amount: 14_000, metadata: batchMetadata(), ...over });
+
+  it("is clearing for every invoice of that customer, at the batch's base amount", () => {
+    expect(
+      decideInFlightCharge({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents: [batch()], complete: true, ...NOTHING_RECORDED }),
+    ).toEqual({
+      kind: "in_flight",
+      state: "clearing",
+      matchedBy: "customer",
+      intentId: "pi_batch",
+      cents: 14_000,
+      isAch: true,
+      created: 1_000,
+    });
+    expect(
+      decideInFlightCharge({
+        invoiceId: INVOICE, crmCustomerId: CUSTOMER,
+        intents: [batch({ status: "requires_capture", metadata: batchMetadata({ base_amount_cents: "9000", surcharge_cents: "270" }), amount: 9_270 })],
+        complete: true,
+        ...NOTHING_RECORDED,
+      }),
+    ).toMatchObject({ kind: "in_flight", state: "clearing", matchedBy: "customer", cents: 9_000 });
+  });
+
+  it("is not matched for another customer, once it has failed, or without the batch type", () => {
+    const clear: IntentSummary[] = [
+      batch({ metadata: batchMetadata({ customer_id: "cust-2" }) }),
+      batch({ metadata: batchMetadata({ customer_id: "" }) }),
+      batch({ status: "canceled" }),
+      batch({ status: "requires_payment_method" }),
+      // auto_charge's own intent for ANOTHER invoice carries this customer_id
+      // too. It names its invoice, so it says nothing about this one.
+      intent({ id: "pi_autopay_other", metadata: { invoice_id: "inv-2", customer_id: CUSTOMER, source: "autopay" } }),
+      intent({ id: "pi_untyped", metadata: { customer_id: CUSTOMER, base_amount_cents: "14000" } }),
+    ];
+    for (const i of clear) {
+      expect(
+        decideInFlightCharge({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents: [i], complete: true, ...NOTHING_RECORDED }),
+        JSON.stringify(i),
+      ).toEqual({ kind: "clear" });
+    }
+  });
+
+  it("an invoice with no CRM customer never matches a batch that names none", () => {
+    for (const crmCustomerId of [null, undefined, ""]) {
+      expect(
+        decideInFlightCharge({
+          invoiceId: INVOICE,
+          crmCustomerId,
+          intents: [batch({ metadata: batchMetadata({ customer_id: "" }) }), batch({ metadata: { type: "invoice_payment_batch" } })],
+          complete: true,
+          ...NOTHING_RECORDED,
+        }),
+        String(crmCustomerId),
+      ).toEqual({ kind: "clear" });
+    }
+  });
+
+  it("a debit that names this invoice wins, and a batch wins over an unrecorded one without a ledger answer", () => {
+    expect(
+      decideInFlightCharge({
+        invoiceId: INVOICE, crmCustomerId: CUSTOMER,
+        intents: [batch({ created: 900 }), intent({ id: "pi_named", created: 100 })],
+        complete: true,
+        ...NOTHING_RECORDED,
+      }),
+    ).toMatchObject({ kind: "in_flight", matchedBy: "invoice", intentId: "pi_named" });
+    expect(
+      decideInFlightCharge({
+        invoiceId: INVOICE, crmCustomerId: CUSTOMER,
+        intents: [intent({ id: "pi_done", status: "succeeded", created: 900 }), batch({ created: 100 })],
+        complete: false,
+        invoiceStampIntentId: null,
+        recordedIntentIds: null,
+      }),
+    ).toMatchObject({ kind: "in_flight", state: "clearing", matchedBy: "customer", intentId: "pi_batch" });
+  });
+
+  it("the scan keeps listing past a batch, so a debit that names this invoice is still the one reported", async () => {
+    const calls: string[] = [];
+    const d = await scanForInFlightInvoicePayment({
+      invoiceId: INVOICE, crmCustomerId: CUSTOMER,
+      customerIds: ["cus_saved", "cus_portal"],
+      createdGte: 0,
+      listPage: async (customer) => {
+        calls.push(customer);
+        return customer === "cus_saved"
+          ? { data: [batch()], has_more: false }
+          : { data: [intent({ id: "pi_portal" })], has_more: false };
+      },
+      invoiceStampIntentId: null,
+      readRecordedIntentIds: async () => [],
+    });
+    expect(calls).toEqual(["cus_saved", "cus_portal"]);
+    expect(d).toMatchObject({ kind: "in_flight", matchedBy: "invoice", intentId: "pi_portal" });
+  });
+
+  it("a batch found refuses without the ledger, even when the ledger is down or the scan is cut short", async () => {
+    let ledgerReads = 0;
+    const d = await scanForInFlightInvoicePayment({
+      invoiceId: INVOICE, crmCustomerId: CUSTOMER,
+      customerIds: ["cus_saved"],
+      createdGte: 0,
+      maxPages: 1,
+      listPage: async () => ({ data: [batch(), intent({ id: "pi_done", status: "succeeded" })], has_more: true }),
+      invoiceStampIntentId: null,
+      readRecordedIntentIds: async () => {
+        ledgerReads++;
+        throw new Error("ledger down");
+      },
+    });
+    expect(ledgerReads).toBe(0);
+    expect(d).toMatchObject({ kind: "in_flight", state: "clearing", matchedBy: "customer", intentId: "pi_batch" });
   });
 });
 
@@ -218,7 +354,7 @@ describe("scanForInFlightInvoicePayment", () => {
   it("lists each real customer once, skipping empty and duplicate ids", async () => {
     const { calls, listPage } = fakeLister({});
     const d = await scanForInFlightInvoicePayment({
-      invoiceId: INVOICE,
+      invoiceId: INVOICE, crmCustomerId: CUSTOMER,
       customerIds: ["cus_a", null, undefined, "", "cus_a", "cus_b"],
       createdGte: 0,
       listPage,
@@ -233,7 +369,7 @@ describe("scanForInFlightInvoicePayment", () => {
       cus_b: [{ data: [intent({ id: "pi_portal" })], has_more: false }],
     });
     const d = await scanForInFlightInvoicePayment({
-      invoiceId: INVOICE,
+      invoiceId: INVOICE, crmCustomerId: CUSTOMER,
       customerIds: ["cus_a", "cus_b"],
       createdGte: 0,
       listPage,
@@ -249,7 +385,7 @@ describe("scanForInFlightInvoicePayment", () => {
         { data: [intent({ id: "pi_3" })], has_more: false },
       ],
     });
-    const d = await scanForInFlightInvoicePayment({ invoiceId: INVOICE, customerIds: ["cus_a"], createdGte: 0, listPage, ...ALL_BOOKED });
+    const d = await scanForInFlightInvoicePayment({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, customerIds: ["cus_a"], createdGte: 0, listPage, ...ALL_BOOKED });
     expect(calls).toEqual([
       { customer: "cus_a", startingAfter: undefined },
       { customer: "cus_a", startingAfter: "pi_2" },
@@ -261,7 +397,7 @@ describe("scanForInFlightInvoicePayment", () => {
     const endless: Page = { data: [intent({ status: "succeeded" })], has_more: true };
     const { calls, listPage } = fakeLister({ cus_a: [endless, endless, endless, endless] });
     const d = await scanForInFlightInvoicePayment({
-      invoiceId: INVOICE,
+      invoiceId: INVOICE, crmCustomerId: CUSTOMER,
       customerIds: ["cus_a"],
       createdGte: 0,
       maxPages: 2,
@@ -276,7 +412,7 @@ describe("scanForInFlightInvoicePayment", () => {
     const { calls, listPage } = fakeLister({
       cus_a: [{ data: [intent()], has_more: true }],
     });
-    await scanForInFlightInvoicePayment({ invoiceId: INVOICE, customerIds: ["cus_a", "cus_b"], createdGte: 0, listPage, ...NO_LEDGER });
+    await scanForInFlightInvoicePayment({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, customerIds: ["cus_a", "cus_b"], createdGte: 0, listPage, ...NO_LEDGER });
     expect(calls).toHaveLength(1);
   });
 
@@ -286,7 +422,7 @@ describe("scanForInFlightInvoicePayment", () => {
       cus_b: [{ data: [intent({ id: "pi_clearing", created: 100 })], has_more: false }],
     });
     const d = await scanForInFlightInvoicePayment({
-      invoiceId: INVOICE,
+      invoiceId: INVOICE, crmCustomerId: CUSTOMER,
       customerIds: ["cus_a", "cus_b"],
       createdGte: 0,
       listPage,
@@ -301,7 +437,7 @@ describe("scanForInFlightInvoicePayment", () => {
       throw new Error("stripe down");
     };
     await expect(
-      scanForInFlightInvoicePayment({ invoiceId: INVOICE, customerIds: ["cus_a"], createdGte: 0, listPage, ...NO_LEDGER }),
+      scanForInFlightInvoicePayment({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, customerIds: ["cus_a"], createdGte: 0, listPage, ...NO_LEDGER }),
     ).rejects.toThrow("stripe down");
   });
 
@@ -320,7 +456,7 @@ describe("scanForInFlightInvoicePayment", () => {
       ],
     });
     const d = await scanForInFlightInvoicePayment({
-      invoiceId: INVOICE,
+      invoiceId: INVOICE, crmCustomerId: CUSTOMER,
       customerIds: ["cus_a"],
       createdGte: 0,
       listPage,
@@ -349,7 +485,7 @@ describe("scanForInFlightInvoicePayment", () => {
       ],
     });
     const d = await scanForInFlightInvoicePayment({
-      invoiceId: INVOICE,
+      invoiceId: INVOICE, crmCustomerId: CUSTOMER,
       customerIds: ["cus_a"],
       createdGte: 0,
       listPage,
@@ -368,7 +504,7 @@ describe("scanForInFlightInvoicePayment", () => {
     const { listPage } = fakeLister({ cus_a: [{ data: [intent({ status: "succeeded" })], has_more: false }] });
     await expect(
       scanForInFlightInvoicePayment({
-        invoiceId: INVOICE,
+        invoiceId: INVOICE, crmCustomerId: CUSTOMER,
         customerIds: ["cus_a"],
         createdGte: 0,
         listPage,
@@ -408,7 +544,7 @@ describe("a second Charge ACH is refused while the first debit is outstanding", 
   });
   const scan = (status: string, booked: string[]) =>
     scanForInFlightInvoicePayment({
-      invoiceId: INVOICE,
+      invoiceId: INVOICE, crmCustomerId: CUSTOMER,
       customerIds: ["cus_autopay", "cus_portal"],
       createdGte: Math.floor(Date.now() / 1000) - IN_FLIGHT_LOOKBACK_SECONDS,
       listPage: async (customer) =>
@@ -436,6 +572,33 @@ describe("a second Charge ACH is refused while the first debit is outstanding", 
     expect(r.code).toBe("payment_in_flight");
   });
 
+  it("while a Collect Payment debit from the saved bank account is processing, though it names no invoice", async () => {
+    // What collect_payment's saved-method branch mints for the same $140.00,
+    // on the same Stripe customer, and answers "Payment processing" about.
+    const collectPaymentDebit: IntentSummary = {
+      id: "pi_collect_payment",
+      status: "processing",
+      amount: 14_000,
+      created: TWO_DAYS_AGO,
+      metadata: { type: "invoice_payment_batch", customer_id: "cust-1", base_amount_cents: "14000", surcharge_cents: "0" },
+      payment_method_types: ["us_bank_account"],
+    };
+    const d = await scanForInFlightInvoicePayment({
+      invoiceId: INVOICE, crmCustomerId: "cust-1",
+      customerIds: ["cus_autopay", "cus_portal"],
+      createdGte: Math.floor(Date.now() / 1000) - IN_FLIGHT_LOOKBACK_SECONDS,
+      listPage: async (customer) =>
+        customer === "cus_autopay" ? { data: [collectPaymentDebit], has_more: false } : { data: [], has_more: false },
+      invoiceStampIntentId: null,
+      readRecordedIntentIds: async () => [],
+    });
+    expect(d).toMatchObject({ kind: "in_flight", state: "clearing", matchedBy: "customer", intentId: "pi_collect_payment", cents: 14_000 });
+    if (d.kind === "clear") throw new Error("expected a refusal");
+    const r = inFlightChargeRefusal(d, 1042);
+    expect(r.status).toBe(409);
+    expect(r.code).toBe("payment_in_flight");
+  });
+
   it("but not once it is booked, or once it has failed", async () => {
     expect(await scan("succeeded", ["pi_first_debit"])).toEqual({ kind: "clear" });
     expect(await scan("requires_payment_method", [])).toEqual({ kind: "clear" });
@@ -445,7 +608,7 @@ describe("a second Charge ACH is refused while the first debit is outstanding", 
 describe("inFlightChargeRefusal", () => {
   it("names the amount, the invoice and the kind of payment, and says nothing was charged", () => {
     const bank = inFlightChargeRefusal(
-      { kind: "in_flight", state: "clearing", intentId: "pi_1", cents: 12_345, isAch: true, created: 1 },
+      { kind: "in_flight", state: "clearing", matchedBy: "invoice", intentId: "pi_1", cents: 12_345, isAch: true, created: 1 },
       1042,
     );
     expect(bank.status).toBe(409);
@@ -457,7 +620,7 @@ describe("inFlightChargeRefusal", () => {
     expect(bank.error).toMatch(/Nothing was charged/);
 
     const card = inFlightChargeRefusal(
-      { kind: "in_flight", state: "clearing", intentId: "pi_1", cents: 500, isAch: false, created: 1 },
+      { kind: "in_flight", state: "clearing", matchedBy: "invoice", intentId: "pi_1", cents: 500, isAch: false, created: 1 },
       "77",
     );
     expect(card.error).toMatch(/card payment of \$5\.00 for invoice #77/);
@@ -466,7 +629,7 @@ describe("inFlightChargeRefusal", () => {
 
   it("a payment that went through but is not recorded says so, and still says nothing was charged", () => {
     const r = inFlightChargeRefusal(
-      { kind: "in_flight", state: "unrecorded", intentId: "pi_1", cents: 14_000, isAch: true, created: 1 },
+      { kind: "in_flight", state: "unrecorded", matchedBy: "invoice", intentId: "pi_1", cents: 14_000, isAch: true, created: 1 },
       1042,
     );
     expect(r.status).toBe(409);
@@ -477,6 +640,21 @@ describe("inFlightChargeRefusal", () => {
     expect(r.error).toContain("#1042");
     expect(r.error).toMatch(/bank payment/);
     expect(r.error).not.toMatch(/still clearing/);
+  });
+
+  it("a batch debit is worded for the customer, says it names no invoice, and still says nothing was charged", () => {
+    const r = inFlightChargeRefusal(
+      { kind: "in_flight", state: "clearing", matchedBy: "customer", intentId: "pi_1", cents: 14_000, isAch: true, created: 1 },
+      1042,
+    );
+    expect(r.status).toBe(409);
+    expect(r.code).toBe("payment_in_flight");
+    expect(r.error).toMatch(/bank payment of \$140\.00 for this customer is still clearing/);
+    expect(r.error).toMatch(/does not say which invoices/);
+    expect(r.error).toContain("#1042");
+    expect(r.error).toMatch(/business days/);
+    expect(r.error).toMatch(/Nothing was charged/);
+    expect(r.error).not.toMatch(/for invoice #1042 is still clearing/);
   });
 
   it("an incomplete check refuses with its own code", () => {
@@ -518,6 +696,28 @@ describe("auto_charge looks for a payment in flight before it issues a draft or 
     at("stripe.paymentIntents.list(");
     at("IN_FLIGHT_LOOKBACK_SECONDS");
     expect(at("inFlightChargeRefusal(")).toBeLessThan(at("issueDraftsForCharge("));
+  });
+
+  it("gives the scan the invoice's CRM customer, so a Collect Payment debit that names no invoice is matched", () => {
+    at("crmCustomerId: inv.customer_id");
+  });
+
+  it("lists the Stripe customer of every saved method the customer has, read inside the check and before the draft", () => {
+    const scan = at("scanForInFlightInvoicePayment(");
+    // Collect Payment can debit any saved method, not only the autopay one, and
+    // each may sit on its own Stripe customer.
+    const read = block.indexOf('.select("stripe_customer_id")');
+    expect(read, "a read of every saved method's Stripe customer").toBeGreaterThanOrEqual(0);
+    const readStart = block.lastIndexOf('.from("customer_payment_methods")', read);
+    expect(readStart).toBeGreaterThan(at("assertStripeReady();"));
+    expect(readStart).toBeGreaterThan(at("let inFlight: InFlightDecision;"));
+    expect(readStart).toBeLessThan(scan);
+    const readBlock = block.slice(readStart, scan);
+    expect(readBlock).toContain('.eq("customer_id", inv.customer_id)');
+    expect(readBlock).toContain('.eq("company_id", companyId)');
+    expect(readBlock).not.toContain('.eq("autopay_enabled"');
+    expect(readBlock).toMatch(/if \(savedMethodsErr\) throw savedMethodsErr;/);
+    at("customerIds: [pm.stripe_customer_id, inv.stripe_customer_id, ...savedStripeCustomerIds]");
   });
 
   it("gives the scan the invoice's intent stamp and a payments ledger read, before the draft is issued", () => {

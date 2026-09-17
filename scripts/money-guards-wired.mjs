@@ -131,13 +131,13 @@ const MONEY_GUARDS = [
     test: "src/test/edge-money/invoice-in-flight.test.ts",
     module: "supabase/functions/_shared/invoice-in-flight.ts",
     covers:
-      "a payment still clearing (processing or requires_capture), or one that succeeded and is neither booked in payments nor stamped on the invoice, blocks another Charge Card / Charge ACH (IP-11): both Stripe customers are listed, paging is followed, a cut-short scan or a failed Stripe or ledger read refuses with a 409 rather than clearing, and auto_charge scans after the Connect check and before it issues a draft or mints an intent.",
+      "a payment still clearing (processing or requires_capture), or one that succeeded and is neither booked in payments nor stamped on the invoice, or a Collect Payment debit still clearing for the invoice's customer, blocks another Charge Card / Charge ACH (IP-11): both Stripe customers and every saved method's are listed, paging is followed, a cut-short scan or a failed Stripe or ledger read refuses with a 409 rather than clearing, and auto_charge scans after the Connect check and before it issues a draft or mints an intent.",
   },
   {
     test: "src/test/edge-money/invoice-notes.test.ts",
     module: "supabase/functions/_shared/invoice-notes.ts",
     covers:
-      "internal notes never reach the homeowner (IP-14) and the contract is saved (IP-18): get_invoice names its columns, a typed internal note is refused rather than dropped before the migration, create and update decide before Stripe and before any write, and the form sends each box to its own column.",
+      "internal notes never reach the homeowner (IP-14) and the contract is saved (IP-18): get_invoice names its columns, a typed internal note is refused rather than dropped before the migration, create and update decide before Stripe and before any write, a failed update header write stops before note_columns is answered, and the form sends each box to its own column.",
   },
 ];
 

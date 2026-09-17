@@ -108,4 +108,22 @@ describe("the invoice page uses it", () => {
     expect(handler.indexOf("setChargeSubmittedFor(id)", submitted)).toBeGreaterThan(submitted);
     expect(page).toMatch(/disabled=\{[^}]*chargeSubmittedFor === id[^}]*\}/);
   });
+
+  it("while a payment is in progress, Collect Payment warns against charging again but stays open for cash and checks", () => {
+    const buttonAt = page.indexOf("navigate(`/invoices/${id}/collect-payment`)");
+    expect(buttonAt, "the Collect Payment button").toBeGreaterThanOrEqual(0);
+    const button = page.slice(page.lastIndexOf("<Button", buttonAt), page.indexOf("</Button>", buttonAt));
+    // collect_payment runs no in-flight check of its own yet (IP-57), so the
+    // page says so. Disabling the button would also block recording cash or a
+    // check, which cannot take the money twice.
+    expect(button).not.toMatch(/disabled=/);
+    expect(button).toMatch(/title=\{\s*chargeSubmittedFor === id\s*\?/);
+    const warning = page.indexOf('data-testid="payment-in-progress-warning"');
+    expect(warning, "a visible warning, not only a tooltip").toBeGreaterThanOrEqual(0);
+    expect(page.lastIndexOf("chargeSubmittedFor === id", warning)).toBeGreaterThan(page.indexOf("</DropdownMenu>"));
+    const text = page.slice(warning, page.indexOf("</div>", warning));
+    expect(text).toMatch(/cash or a check/);
+    expect(text).toMatch(/saved card or bank account/);
+    expect(text).toMatch(/payment link/);
+  });
 });
