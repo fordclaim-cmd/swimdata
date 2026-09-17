@@ -11,8 +11,10 @@ import { replaceQuoteLineItems } from "@/lib/quote-line-items";
  * QT-10. The quote page's line editor deleted every line on the quote, then
  * inserted the new set. When the insert failed the quote was left with no
  * lines and its old total. The replacement now inserts first and removes the
- * old rows by id afterwards, and undoes its own insert when that removal
- * fails, so no failure leaves a priced quote with nothing on it.
+ * old rows by id afterwards. When that removal fails it looks again before it
+ * undoes its own insert, because an error does not prove the removal did
+ * nothing, and it undoes only while an old line is still there. So no failure
+ * leaves a priced quote with nothing on it.
  */
 
 const ROWS = [
@@ -29,6 +31,18 @@ const trail = () =>
 
 const isDeleteOf = (call: FakeCall, ids: string[]) =>
   call.op === "delete" && JSON.stringify(call.filters.find((f) => f.method === "in")?.args[1]) === JSON.stringify(ids);
+
+/** 1 for the read before the insert, 2 for the re-check after a failed removal. */
+const selectNumber = (call: FakeCall) => fakeSupabase.calls.filter((c) => c.op === "select").indexOf(call) + 1;
+
+/** Answers the first read with `before` and the re-check with `after`. */
+const lineReads = (call: FakeCall, before: string[], after: string[] | "fails") => {
+  if (selectNumber(call) === 1) return ok(before.map((id) => ({ id })));
+  return after === "fails" ? failed("upstream timeout") : ok(after.map((id) => ({ id })));
+};
+
+const LINES_TWICE =
+  "The new lines were saved but the old ones couldn't be removed, so the quote may show its lines twice. Open it and save again.";
 
 describe("replaceQuoteLineItems", () => {
   beforeEach(() => {
@@ -74,9 +88,9 @@ describe("replaceQuoteLineItems", () => {
     expect(trail()).toEqual(["select quote_line_items"]);
   });
 
-  it("a failed removal of the old lines takes the new ones back out and throws its error", async () => {
+  it("a failed removal while the old lines are still there takes the new ones back out and throws its error", async () => {
     fakeSupabase.respond((call) => {
-      if (call.op === "select") return ok([{ id: "old-1" }]);
+      if (call.op === "select") return lineReads(call, ["old-1"], ["old-1", "new-1", "new-2"]);
       if (call.op === "insert") return ok([{ id: "new-1" }, { id: "new-2" }]);
       if (isDeleteOf(call, ["old-1"])) return failed("deadlock detected");
       if (isDeleteOf(call, ["new-1", "new-2"])) return ok([{ id: "new-1" }, { id: "new-2" }]);
@@ -88,13 +102,17 @@ describe("replaceQuoteLineItems", () => {
       "select quote_line_items",
       "insert quote_line_items",
       'delete quote_line_items in ["old-1"]',
+      "select quote_line_items",
       'delete quote_line_items in ["new-1","new-2"]',
     ]);
+    // The re-check and the undo are fenced to this quote as well.
+    expect(eqValue(fakeSupabase.calls[3], "quote_id")).toBe("q-1");
+    expect(eqValue(fakeSupabase.calls[4], "quote_id")).toBe("q-1");
   });
 
   it("a removal that deletes nothing (refused by RLS) is undone and reported as a permission problem", async () => {
     fakeSupabase.respond((call) => {
-      if (call.op === "select") return ok([{ id: "old-1" }]);
+      if (call.op === "select") return lineReads(call, ["old-1"], ["old-1", "new-1"]);
       if (call.op === "insert") return ok([{ id: "new-1" }]);
       if (isDeleteOf(call, ["old-1"])) return ok([]);
       if (isDeleteOf(call, ["new-1"])) return ok([{ id: "new-1" }]);
@@ -108,17 +126,80 @@ describe("replaceQuoteLineItems", () => {
   it("when the undo fails too, it says the lines may show twice", async () => {
     const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
     fakeSupabase.respond((call) => {
-      if (call.op === "select") return ok([{ id: "old-1" }]);
+      if (call.op === "select") return lineReads(call, ["old-1"], ["old-1", "new-1"]);
       if (call.op === "insert") return ok([{ id: "new-1" }]);
       if (call.op === "delete") return failed("connection reset");
       return ok(null);
     });
 
-    await expect(replaceQuoteLineItems("q-1", ROWS)).rejects.toThrow(
-      "The new lines were saved but the old ones couldn't be removed, so the quote may show its lines twice. Open it and save again.",
-    );
+    await expect(replaceQuoteLineItems("q-1", ROWS)).rejects.toThrow(LINES_TWICE);
     expect(logged).toHaveBeenCalled();
     logged.mockRestore();
+  });
+
+  it("a removal whose response was lost after it committed is not undone", async () => {
+    // The DELETE landed but its answer never came back. Undoing now would take
+    // the new lines out as well and leave the quote with none.
+    fakeSupabase.respond((call) => {
+      if (call.op === "select") return lineReads(call, ["old-1"], ["new-1", "new-2"]);
+      if (call.op === "insert") return ok([{ id: "new-1" }, { id: "new-2" }]);
+      if (isDeleteOf(call, ["old-1"])) return failed("fetch failed");
+      return ok([{ id: "new-1" }, { id: "new-2" }]);
+    });
+
+    await replaceQuoteLineItems("q-1", ROWS);
+    expect(fakeSupabase.calls.filter((c) => isDeleteOf(c, ["new-1", "new-2"]))).toEqual([]);
+    expect(trail()).toEqual([
+      "select quote_line_items",
+      "insert quote_line_items",
+      'delete quote_line_items in ["old-1"]',
+      "select quote_line_items",
+    ]);
+  });
+
+  it("a removal error with a failed re-check undoes nothing and says the lines may show twice", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    fakeSupabase.respond((call) => {
+      if (call.op === "select") return lineReads(call, ["old-1"], "fails");
+      if (call.op === "insert") return ok([{ id: "new-1" }, { id: "new-2" }]);
+      if (isDeleteOf(call, ["old-1"])) return failed("fetch failed");
+      return ok([{ id: "new-1" }, { id: "new-2" }]);
+    });
+
+    await expect(replaceQuoteLineItems("q-1", ROWS)).rejects.toThrow(LINES_TWICE);
+    expect(fakeSupabase.calls.filter((c) => isDeleteOf(c, ["new-1", "new-2"]))).toEqual([]);
+    expect(logged).toHaveBeenCalled();
+    logged.mockRestore();
+  });
+
+  it("an undo that removes fewer than all the new lines says the lines may show twice", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    fakeSupabase.respond((call) => {
+      if (call.op === "select") return lineReads(call, ["old-1"], ["old-1", "new-1", "new-2"]);
+      if (call.op === "insert") return ok([{ id: "new-1" }, { id: "new-2" }]);
+      if (isDeleteOf(call, ["old-1"])) return failed("deadlock detected");
+      if (isDeleteOf(call, ["new-1", "new-2"])) return ok([{ id: "new-1" }]);
+      return ok(null);
+    });
+
+    await expect(replaceQuoteLineItems("q-1", ROWS)).rejects.toThrow(LINES_TWICE);
+    expect(logged).toHaveBeenCalled();
+    logged.mockRestore();
+  });
+
+  it("with no new lines, a removal error whose old lines are gone on re-check resolves", async () => {
+    fakeSupabase.respond((call) => {
+      if (call.op === "select") return lineReads(call, ["old-1"], []);
+      if (call.op === "delete") return failed("fetch failed");
+      return ok(null);
+    });
+
+    await replaceQuoteLineItems("q-1", []);
+    expect(trail()).toEqual([
+      "select quote_line_items",
+      'delete quote_line_items in ["old-1"]',
+      "select quote_line_items",
+    ]);
   });
 
   it("with no new lines it only removes the old ones", async () => {
