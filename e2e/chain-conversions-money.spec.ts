@@ -419,6 +419,36 @@ async function createDraftInvoice(
   return inv!;
 }
 
+/**
+ * A quote of nothing but optional add-ons with a flat deposit paid on it, and
+ * the job made from it. QuoteCreate leaves every optional line out of
+ * amount_total, so the quote totals 0, yet a deposit can still be collected on
+ * it. No tax and no discount, so the tax-after-deposit bug cannot move the numbers.
+ */
+async function seedOptionsOnlyJob(
+  page: Page,
+  customer: SeededCustomer,
+  s: { heaterCents: number; depositCents: number },
+): Promise<string> {
+  const quote = await seedQuote(page, customer.id, {
+    subject: `${customer.tag} Heater options`,
+    status: "approved",
+    lines: [
+      { description: `[OPTIONAL] ${customer.tag} Gas heater: install`, cents: s.heaterCents },
+      { description: `[OPTIONAL] ${customer.tag} Heat pump: install`, cents: 40_000 },
+    ],
+    amountTotal: 0,
+    depositPaidCents: s.depositCents,
+  });
+  const job = await seed<{ id: string }>(page, "jobs", {
+    customer_id: customer.id,
+    title: `${customer.tag} Heater options`,
+    quote_id: quote.id,
+    status: "complete",
+  });
+  return job.id;
+}
+
 /** Put a job in the trash and prove it landed there (a zero-row PATCH is a 200). */
 async function trashJob(page: Page, id: string): Promise<void> {
   const res = await restWrite(page, "PATCH", `jobs?id=eq.${id}&select=id`, {
@@ -693,9 +723,84 @@ function wireLines(body: Json): WireLine[] {
   return Array.isArray(body.line_items) ? (body.line_items as WireLine[]) : [];
 }
 
+const DEPOSIT_CREDIT = "Less: Deposit already paid";
+
+/** The deposit credit lines on a create body, in cents. */
+function depositCredits(body: Json): number[] {
+  return wireLines(body)
+    .filter((l) => l.description.startsWith(DEPOSIT_CREDIT))
+    .map(lineCents);
+}
+
 interface InvoiceSave {
   body: Json;
   invoiceId: string;
+}
+
+/**
+ * Move to `path` without loading a page, the way the app's own navigate()
+ * does: a history push React Router picks up. The React Query cache survives
+ * the move, as it does when the office clicks from screen to screen, so a
+ * screen that trusts a cached read shows it.
+ */
+async function navigateInApp(page: Page, path: string): Promise<void> {
+  await page.evaluate((to) => {
+    const idx = (window.history.state as { idx?: number } | null)?.idx;
+    window.history.pushState({ usr: null, key: Math.random().toString(36).slice(2, 10), idx: (idx ?? 0) + 1 }, "", to);
+    window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));
+  }, path);
+  await page.waitForURL((url) => url.pathname + url.search === path, { timeout: 10_000 });
+}
+
+/**
+ * Mark the current document, so a test can prove later that it was never
+ * reloaded in between (see sameDocument).
+ */
+async function markDocument(page: Page): Promise<string> {
+  const mark = randomUUID();
+  await page.evaluate((m) => {
+    (window as unknown as { __e2eDocument?: string }).__e2eDocument = m;
+  }, mark);
+  return mark;
+}
+
+async function sameDocument(page: Page, mark: string): Promise<boolean> {
+  return page.evaluate((m) => (window as unknown as { __e2eDocument?: string }).__e2eDocument === m, mark);
+}
+
+/**
+ * Job page > Create Invoice, and wait until the form has been prefilled.
+ * `via: "load"` opens the job page with a page load; `via: "in-app"` moves
+ * there without one (navigateInApp).
+ */
+async function openInvoiceFromJobPage(page: Page, jobId: string, via: "load" | "in-app" = "load"): Promise<void> {
+  if (via === "load") await page.goto(`/jobs/${jobId}`);
+  else await navigateInApp(page, `/jobs/${jobId}`);
+  await jobPageReady(page);
+
+  // InvoiceCreate's LAST prefill read is every invoice on the job, for the deposit
+  // credit (select=status,amount_paid). JobDetail's own invoices query selects id first.
+  const prefilled = page
+    .waitForResponse(
+      (r) =>
+        r.request().method() === "GET" &&
+        /\/rest\/v1\/invoices\?/.test(r.url()) &&
+        decodeURIComponent(r.url()).includes(`job_id=eq.${jobId}`) &&
+        decodeURIComponent(r.url()).includes("select=status,amount_paid"),
+      { timeout: 45_000 },
+    )
+    .catch(() => null);
+  await pressCreateInvoice(page);
+  await page.waitForURL(new RegExp(`/invoices/new\\?jobId=${jobId}`), { timeout: 30_000 });
+  await prefilled;
+  await settle(page, 5_000);
+}
+
+/** The form's plain save: Save Invoice (desktop) or Save (phone). */
+function invoiceSaveButton(page: Page): Locator {
+  return isPhone(page)
+    ? vis(page.getByRole("button", { name: "Save", exact: true })).first()
+    : vis(page.getByRole("button", { name: "Save Invoice", exact: true })).first();
 }
 
 /**
@@ -708,31 +813,12 @@ async function saveInvoiceFromJobPage(
   jobId: string,
   fence: Fence,
   prepare?: (page: Page) => Promise<void>,
+  via: "load" | "in-app" = "load",
 ): Promise<InvoiceSave> {
-  await page.goto(`/jobs/${jobId}`);
-  await jobPageReady(page);
-
-  // InvoiceCreate's LAST prefill read is the paid-invoices lookup for the deposit
-  // credit (status=in.(paid)); JobDetail's own invoices query has no status filter.
-  const prefilled = page
-    .waitForResponse(
-      (r) =>
-        r.request().method() === "GET" &&
-        /\/rest\/v1\/invoices\?/.test(r.url()) &&
-        decodeURIComponent(r.url()).includes(`job_id=eq.${jobId}`) &&
-        decodeURIComponent(r.url()).includes("status=in.("),
-      { timeout: 45_000 },
-    )
-    .catch(() => null);
-  await pressCreateInvoice(page);
-  await page.waitForURL(new RegExp(`/invoices/new\\?jobId=${jobId}`), { timeout: 30_000 });
-  await prefilled;
-  await settle(page, 5_000);
+  await openInvoiceFromJobPage(page, jobId, via);
   if (prepare) await prepare(page);
 
-  const submit = isPhone(page)
-    ? vis(page.getByRole("button", { name: "Save", exact: true })).first()
-    : vis(page.getByRole("button", { name: "Save Invoice", exact: true })).first();
+  const submit = invoiceSaveButton(page);
   await expect(submit).toBeEnabled({ timeout: 20_000 });
 
   const before = fence.invoiceCalls.length;
@@ -1409,6 +1495,54 @@ test.describe("job -> invoice (desktop and phone)", () => {
 
     fence.expectQuiet();
   });
+
+  test("an options-only job opens with nothing but the deposit credit, and neither Save nor Send lets that below-zero invoice through to manage-invoices", async ({
+    signedIn: page,
+  }, testInfo) => {
+    test.setTimeout(240_000);
+    const fence = await Fence.install(page);
+    const customer = await seedCustomer(page, testInfo, "Options Refused");
+    const DEPOSIT = 5_000;
+    const jobId = await seedOptionsOnlyJob(page, customer, { heaterCents: 25_000, depositCents: DEPOSIT });
+    const REFUSED = "Invoice total is below $0";
+
+    await openInvoiceFromJobPage(page, jobId);
+    await expect
+      .poll(
+        () =>
+          page.evaluate((credit) => [...document.querySelectorAll("input")].some((i) => i.value === credit), DEPOSIT_CREDIT),
+        { message: "control: the form did not open with the deposit credit", timeout: 20_000 },
+      )
+      .toBe(true);
+
+    const toast = vis(page.getByText(REFUSED, { exact: true })).first();
+
+    // Send first: the phone's Review and Send, the desktop's Save and Send as
+    // Email. Both are draft_only:false, which creates Stripe objects before the
+    // database sees the row.
+    if (isPhone(page)) {
+      await vis(page.getByRole("button", { name: "Review and Send", exact: true })).first().click();
+    } else {
+      await vis(page.getByRole("button", { name: "More save options" })).first().click();
+      await page.getByRole("menuitem", { name: "Save and Send as Email" }).click();
+    }
+    await expect(toast, "Send gave no reason for refusing a below-zero invoice").toBeVisible({ timeout: 10_000 });
+    await page.locator("[toast-close]").first().click();
+    await expect(toast).toHaveCount(0, { timeout: 10_000 });
+
+    await invoiceSaveButton(page).click();
+    await expect(toast, "Save gave no reason for refusing a below-zero invoice").toBeVisible({ timeout: 10_000 });
+    await settle(page, 5_000);
+
+    expect(
+      fence.invoiceCalls.filter((b) => b.action === "create"),
+      "a below-zero invoice reached manage-invoices create",
+    ).toEqual([]);
+    expect(page.url(), "the form navigated away as if it had saved").toMatch(/\/invoices\/new\?jobId=/);
+    expect(await select(page, `invoices?select=id&job_id=eq.${jobId}`), "an invoice was saved").toEqual([]);
+
+    fence.expectQuiet();
+  });
 });
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -1543,82 +1677,173 @@ test.describe("invoices against job state (desktop)", () => {
     fence.expectQuiet();
   });
 
-  test("a later invoice on a job whose quote is optional add-ons only credits nothing: the deposit came off the first invoice, and what that invoice paid offsets no line", async ({
+  test("a later invoice on an options-only job credits nothing, even straight after the first was paid: the deposit came off the first invoice, and what it paid offsets no line", async ({
     signedIn: page,
   }, testInfo) => {
-    test.setTimeout(240_000);
+    test.setTimeout(300_000);
     const fence = await Fence.install(page);
     const customer = await seedCustomer(page, testInfo, "Options Second");
 
     const PICKED = 25_000;
     const DEPOSIT = 5_000;
     const REPAIR = 40_000;
+    const jobId = await seedOptionsOnlyJob(page, customer, { heaterCents: PICKED, depositCents: DEPOSIT });
 
-    const quote = await seedQuote(page, customer.id, {
-      subject: `${customer.tag} Heater options`,
-      status: "approved",
-      lines: [
-        { description: `[OPTIONAL] ${customer.tag} Gas heater: install`, cents: PICKED },
-        { description: `[OPTIONAL] ${customer.tag} Heat pump: install`, cents: 40_000 },
-      ],
-      amountTotal: 0,
-      depositPaidCents: DEPOSIT,
-    });
-    const job = await seed<{ id: string }>(page, "jobs", {
-      customer_id: customer.id,
-      title: `${customer.tag} Heater options`,
-      quote_id: quote.id,
-      status: "complete",
-    });
+    // The first invoice, through the page: the heater the customer chose, less the deposit.
+    const first = await saveInvoiceFromJobPage(page, jobId, fence, (p) =>
+      addInvoiceLine(p, `${customer.tag} Gas heater: install`, "250"),
+    );
+    expect(depositCredits(first.body), "control: the first invoice did not credit the deposit").toEqual([-DEPOSIT]);
+    const mark = await markDocument(page);
 
-    // The first invoice is the one the test above makes: the chosen heater less
-    // the deposit. The customer pays it by check.
-    const first = await createDraftInvoice(page, {
-      customerId: customer.id,
-      jobId: job.id,
-      description: `${customer.tag} Gas heater: install, less deposit`,
-      cents: PICKED - DEPOSIT,
-    });
+    // The customer pays it by check.
     const paid = await invokeFunction(page, "manage-invoices", {
       action: "collect_payment",
-      allocations: [{ invoice_id: first.id, amount_cents: PICKED - DEPOSIT }],
+      allocations: [{ invoice_id: first.invoiceId, amount_cents: PICKED - DEPOSIT }],
       method: "check",
       note: `${customer.tag} check #1002`,
     });
     expect(paid.status, `recording the check failed: ${paid.body.slice(0, 300)}`).toBe(200);
     const firstAfter = await one<{ status: string; amount_paid: number }>(
       page,
-      `invoices?select=status,amount_paid&id=eq.${first.id}`,
+      `invoices?select=status,amount_paid&id=eq.${first.invoiceId}`,
       "first invoice paid by check",
     );
     expect(firstAfter.status).toBe("paid");
     expect(firstAfter.amount_paid).toBe(PICKED - DEPOSIT);
 
-    // Later the office bills a repair from the same job. The quote bills no line,
-    // so there is nothing for the $200 already paid to cancel, and the deposit
-    // was credited once already.
-    const { body, invoiceId } = await saveInvoiceFromJobPage(page, job.id, fence, (p) =>
-      addInvoiceLine(p, `${customer.tag} Heater: igniter repair`, "400"),
+    // The office goes back to the job without a page load and bills a repair.
+    // The quote bills no line, so the $200 already paid has nothing to cancel,
+    // and the deposit was credited once already. A prefill from the snapshot
+    // read before the first invoice existed would credit the deposit again.
+    const second = await saveInvoiceFromJobPage(
+      page,
+      jobId,
+      fence,
+      (p) => addInvoiceLine(p, `${customer.tag} Heater: igniter repair`, "400"),
+      "in-app",
     );
-    expect(body.draft_only, "Save must be a draft-only create; anything else reaches Stripe").toBe(true);
+    expect(await sameDocument(page, mark), "the page reloaded between the two invoices, so no cached read was tested").toBe(
+      true,
+    );
+    expect(second.body.draft_only, "Save must be a draft-only create; anything else reaches Stripe").toBe(true);
 
-    const lines = wireLines(body);
+    const lines = wireLines(second.body);
     expect(
-      lines.filter((l) => l.description.startsWith("Less: Deposit already paid")).map(lineCents),
-      `the second invoice credited money that offsets no prefilled line (InvoiceCreate.tsx job prefill): ${JSON.stringify(lines)}`,
+      depositCredits(second.body),
+      `the second invoice credited the deposit or the first invoice's payment again (InvoiceCreate.tsx job prefill): ${JSON.stringify(lines)}`,
     ).toEqual([]);
     expect(
       lines.reduce((sum, l) => sum + lineCents(l), 0),
       `the second invoice is not the repair the office added: ${JSON.stringify(lines)}`,
     ).toBe(REPAIR);
 
-    const invoice = await one<{ id: string; amount_due: number }>(
+    const invoice = await one<{ amount_due: number }>(
       page,
-      `invoices?select=id,amount_due&job_id=eq.${job.id}&id=neq.${first.id}`,
+      `invoices?select=amount_due&id=eq.${second.invoiceId}`,
       "second invoice from the options-only job",
     );
-    expect(invoice.id).toBe(invoiceId);
     expect(invoice.amount_due).toBe(REPAIR);
+
+    fence.expectQuiet();
+  });
+
+  test("a later invoice on an options-only job credits nothing while the first is still unpaid: the first invoice carried the deposit", async ({
+    signedIn: page,
+  }, testInfo) => {
+    test.setTimeout(300_000);
+    const fence = await Fence.install(page);
+    const customer = await seedCustomer(page, testInfo, "Options Unpaid");
+
+    const PICKED = 25_000;
+    const DEPOSIT = 5_000;
+    const REPAIR = 40_000;
+    const jobId = await seedOptionsOnlyJob(page, customer, { heaterCents: PICKED, depositCents: DEPOSIT });
+
+    const first = await saveInvoiceFromJobPage(page, jobId, fence, (p) =>
+      addInvoiceLine(p, `${customer.tag} Gas heater: install`, "250"),
+    );
+    expect(depositCredits(first.body), "control: the first invoice did not credit the deposit").toEqual([-DEPOSIT]);
+    const mark = await markDocument(page);
+    const firstRow = await one<{ status: string; amount_due: number; amount_paid: number }>(
+      page,
+      `invoices?select=status,amount_due,amount_paid&id=eq.${first.invoiceId}`,
+      "first invoice, unpaid",
+    );
+    expect(firstRow).toEqual({ status: "draft", amount_due: PICKED - DEPOSIT, amount_paid: 0 });
+
+    // Net-30 billing: the first invoice is out, nothing is paid on it yet, and
+    // the office bills a repair from the same job.
+    const second = await saveInvoiceFromJobPage(
+      page,
+      jobId,
+      fence,
+      (p) => addInvoiceLine(p, `${customer.tag} Heater: igniter repair`, "400"),
+      "in-app",
+    );
+    expect(await sameDocument(page, mark), "the page reloaded between the two invoices, so no cached read was tested").toBe(
+      true,
+    );
+    expect(second.body.draft_only, "Save must be a draft-only create; anything else reaches Stripe").toBe(true);
+
+    const lines = wireLines(second.body);
+    expect(
+      depositCredits(second.body),
+      `the second invoice credited the deposit the unpaid first invoice already carries (InvoiceCreate.tsx job prefill): ${JSON.stringify(lines)}`,
+    ).toEqual([]);
+    expect(
+      lines.reduce((sum, l) => sum + lineCents(l), 0),
+      `the second invoice is not the repair the office added: ${JSON.stringify(lines)}`,
+    ).toBe(REPAIR);
+    const invoice = await one<{ amount_due: number }>(
+      page,
+      `invoices?select=amount_due&id=eq.${second.invoiceId}`,
+      "second invoice from the options-only job",
+    );
+    expect(invoice.amount_due).toBe(REPAIR);
+
+    fence.expectQuiet();
+  });
+
+  test("an options-only job whose only invoice was voided credits the deposit on the replacement: a void invoice billed nothing", async ({
+    signedIn: page,
+  }, testInfo) => {
+    test.setTimeout(240_000);
+    const fence = await Fence.install(page);
+    const customer = await seedCustomer(page, testInfo, "Options Void");
+
+    const PICKED = 25_000;
+    const DEPOSIT = 5_000;
+    const jobId = await seedOptionsOnlyJob(page, customer, { heaterCents: PICKED, depositCents: DEPOSIT });
+
+    const voided = await createDraftInvoice(page, {
+      customerId: customer.id,
+      jobId,
+      description: `${customer.tag} Gas heater: install, less deposit`,
+      cents: PICKED - DEPOSIT,
+    });
+    const voidRes = await invokeFunction(page, "manage-invoices", {
+      action: "void",
+      invoice_id: voided.id,
+      reason: `${customer.tag} wrong heater`,
+    });
+    expect(voidRes.status, `voiding the draft failed: ${voidRes.body.slice(0, 300)}`).toBe(200);
+    expect(await statusOf(page, "invoices", voided.id)).toBe("void");
+
+    const { body, invoiceId } = await saveInvoiceFromJobPage(page, jobId, fence, (p) =>
+      addInvoiceLine(p, `${customer.tag} Gas heater: install`, "250"),
+    );
+    expect(body.draft_only, "Save must be a draft-only create; anything else reaches Stripe").toBe(true);
+    expect(
+      depositCredits(body),
+      `the replacement for a voided invoice did not credit the deposit: ${JSON.stringify(wireLines(body))}`,
+    ).toEqual([-DEPOSIT]);
+    const invoice = await one<{ amount_due: number }>(
+      page,
+      `invoices?select=amount_due&id=eq.${invoiceId}`,
+      "replacement invoice",
+    );
+    expect(invoice.amount_due).toBe(PICKED - DEPOSIT);
 
     fence.expectQuiet();
   });

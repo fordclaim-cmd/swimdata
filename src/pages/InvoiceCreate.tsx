@@ -37,6 +37,7 @@ import SubscriptionLinkEmailDialog from "@/components/SubscriptionLinkEmailDialo
 import NewClientDialog from "@/components/NewClientDialog";
 import { MoneyInput } from "@/components/ui/money-input";
 import { toCents, toDollars, toNumber } from "@/lib/money";
+import { invoiceAmountDueCents, jobPrefillDepositCreditCents, type JobInvoiceStanding } from "@/lib/job-invoice-money";
 import { billableQuoteLines } from "../../supabase/functions/_shared/quote-lines";
 // The delete rule manage-invoices enforces, so the button is offered only where the server allows it.
 import { invoiceDeleteBlocker } from "../../supabase/functions/_shared/invoice-delete";
@@ -154,6 +155,7 @@ export default function InvoiceCreate() {
     data: jobData,
     isLoading: jobLoading,
     isError: jobReadFailed,
+    isFetchedAfterMount: jobFetchedAfterMount,
     refetch: refetchJob,
   } = useQuery({
     queryKey: ["job-for-invoice", jobId],
@@ -167,11 +169,11 @@ export default function InvoiceCreate() {
         .single();
       if (error) throw error;
       let items: LineItemInput[] = [];
-      let depositPaidCents = 0;
-      // Whether depositPaidCents is the deposit taken on the quote itself rather
-      // than what earlier invoices on this job paid. The two credits are seeded
-      // under different rules; see the prefill effect below.
-      let depositFromQuoteLedger = false;
+      // The two sources of the "Less: Deposit already paid" credit: every invoice
+      // already on this job, and the deposit taken on its quote. Which of them is
+      // credited, if either, is decided once the lines are known (below).
+      let jobInvoices: JobInvoiceStanding[] = [];
+      let quoteDepositPaidCents = 0;
       let quoteTotal = 0;
       let quoteTaxRate = 0;
       let quoteDiscountCents = 0;
@@ -209,42 +211,53 @@ export default function InvoiceCreate() {
           quoteTotal = quote.amount_total;
           quoteTaxRate = toNumber((quote as any).tax_rate, 0);
           quoteDiscountCents = Math.round(toNumber((quote as any).discount_amount, 0));
+          // Deposits collected straight off the quote: invoices carry no
+          // quote_id, so the quote row itself is the deposit ledger.
+          quoteDepositPaidCents = Number(quote.deposit_paid_cents || 0);
         }
 
-        // Check for existing paid invoices linked to this job. A deposit invoice
-        // is never among them (its writers set no job_id), so this is what
-        // earlier invoices for the job collected. This is a CREDIT: an unbound
-        // failure left the list empty, depositPaidCents at 0, and the customer
-        // was billed the full amount a second time for money already paid.
-        const { data: paidInvoices, error: paidError } = await supabase
+        // Every invoice already on this job, whatever its status, read once. The
+        // paid ones are what the job has collected (a deposit invoice is never
+        // among them: its writers set no job_id); any that is not void has
+        // already carried the quote's deposit. Reading only paid invoices took an
+        // unpaid first invoice for no invoice at all and credited the deposit a
+        // second time. This feeds a CREDIT, so a failed read throws: an unbound
+        // failure left the list empty and billed the customer again for money
+        // already paid.
+        const { data: invoicesOnJob, error: invoicesOnJobError } = await supabase
           .from("invoices")
-          .select("amount_paid")
-          .eq("job_id", jobId)
-          .in("status", ["paid"]);
-        if (paidError) throw paidError;
-
-        if (paidInvoices && paidInvoices.length > 0) {
-          depositPaidCents = paidInvoices.reduce((sum: number, inv: any) => sum + (inv.amount_paid || 0), 0);
-        }
-
-        // Deposits collected straight off the quote: invoices carry no
-        // quote_id, so the quote row itself is the deposit ledger.
-        if (depositPaidCents === 0 && quote) {
-          depositPaidCents = Number(quote.deposit_paid_cents || 0);
-          depositFromQuoteLedger = depositPaidCents > 0;
-        }
+          .select("status, amount_paid")
+          .eq("job_id", jobId);
+        if (invoicesOnJobError) throw invoicesOnJobError;
+        jobInvoices = invoicesOnJob ?? [];
       }
       // Only a positive estimate becomes a line. A quote of nothing but optional
       // add-ons bills no line above, and with a discount its amount_total (and so
       // the estimated_cost conversion copied) is negative; a negative line named
       // after the job is nothing the customer bought. An empty list here does
-      // not mean nothing was paid: the deposit credit is seeded on its own below.
+      // not settle the deposit credit: that is decided next, on its own rule.
       if (items.length === 0 && Number(job.estimated_cost) > 0) {
         items = [{ description: job.title, detailDescription: "", quantity: 1, unit_amount: Number(job.estimated_cost) }];
       }
-      return { job, items, depositPaidCents, depositFromQuoteLedger, quoteTotal, quoteId, quoteTaxRate, quoteDiscountCents };
+      // What earlier paid invoices collected is credited only beside prefilled
+      // lines; the quote's deposit is credited beside them, or alone on the job's
+      // first invoice that is not void. See jobPrefillDepositCreditCents.
+      const depositCreditCents = jobPrefillDepositCreditCents({
+        prefilledLineCount: items.length,
+        jobInvoices,
+        quoteDepositPaidCents,
+      });
+      return { job, items, depositCreditCents, quoteTotal, quoteId, quoteTaxRate, quoteDiscountCents };
     },
     enabled: !!jobId && canAccess,
+    // The prefill must see this job's invoices as they are now. The app default
+    // serves a read from cache for up to 15 minutes, nothing invalidates this
+    // key, and Create Invoice is an in-app navigation. So a second Create
+    // Invoice soon after the first prefilled from a snapshot taken before the
+    // first invoice existed, and credited the quote's deposit again. Never keep
+    // this read; the prefill effect also waits for a fetch made after mount.
+    staleTime: 0,
+    gcTime: 0,
   });
 
   /* ── THE TRASH FENCE ─────────────────────────────────────────────────────
@@ -267,9 +280,10 @@ export default function InvoiceCreate() {
     // Never prefill from a job that is in the trash. The form is not rendered
     // in that case, but a form that is merely hidden and still holds a deleted
     // job's line items and deposit credit is one refactor away from sending
-    // them.
-    if (jobData && !prepopulated && !jobData.job.deleted_at) {
-      const { job, items, depositPaidCents, depositFromQuoteLedger, quoteId, quoteTaxRate, quoteDiscountCents } = jobData;
+    // them. Nor from data this mount did not fetch: a cached snapshot can
+    // predate an invoice already raised on the job (see the query above).
+    if (jobData && jobFetchedAfterMount && !prepopulated && !jobData.job.deleted_at) {
+      const { job, items, depositCreditCents, quoteId, quoteTaxRate, quoteDiscountCents } = jobData;
       setSelectedCustomerId(job.customer_id || "");
       setSelectedLocationId(job.property_id || "");
       setSubject(`Invoice for Job #${job.job_number}`);
@@ -288,31 +302,22 @@ export default function InvoiceCreate() {
         setShowDiscount(true);
       }
 
-      // A deposit taken on the quote is credited whether or not any quote line is
-      // billable. A quote of nothing but optional add-ons prefills no line, yet a
-      // flat deposit can still have been collected on it (client-portal and
-      // collect-deposit do not cap one at amount_total). Gating that credit on
-      // `items` dropped it without a word, and the office billed the add-on the
-      // customer picked with the deposit uncredited.
-      //
-      // What earlier invoices on this job paid is credited only beside prefilled
-      // lines. It exists to cancel the quote lines this prefill bills a second
-      // time; with no line prefilled there is nothing for it to cancel, and the
-      // deposit already came off the first invoice. Crediting it anyway billed a
-      // later invoice short by everything the customer had paid before.
-      if (depositPaidCents > 0 && (items.length > 0 || depositFromQuoteLedger)) {
-        // Add a credit line item for the deposit already paid
-        const depositDollars = depositPaidCents / 100;
+      // depositCreditCents is positive only where a credit belongs: beside the
+      // prefilled lines it offsets, or, with no line prefilled (a quote of
+      // nothing but optional add-ons), the quote's deposit on the job's first
+      // invoice that is not void. It can then be the form's only line; Save
+      // refuses that invoice until the office adds what is being billed.
+      if (depositCreditCents > 0) {
         setLineItems([
           ...items,
-          { description: "Less: Deposit already paid", detailDescription: "", quantity: 1, unit_amount: -depositDollars },
+          { description: "Less: Deposit already paid", detailDescription: "", quantity: 1, unit_amount: -toDollars(depositCreditCents) },
         ]);
       } else if (items.length > 0) {
         setLineItems(items);
       }
       setPrepopulated(true);
     }
-  }, [jobData, prepopulated]);
+  }, [jobData, jobFetchedAfterMount, prepopulated]);
 
   // Load existing invoice for edit
   const { data: editData } = useQuery({
@@ -740,6 +745,22 @@ export default function InvoiceCreate() {
     }
     if (depositAmount > 0) {
       finalItems.push({ description: "Less: Deposit", detailDescription: "", quantity: 1, unit_amount: -depositAmount });
+    }
+
+    // No invoice below zero, whatever its credits are. The total on screen is
+    // clamped at $0.00, so a credit line larger than the charges (a job whose
+    // quote is optional add-ons only opens with nothing but its deposit credit)
+    // looked savable, and the guard above covers only the Deposit field. This
+    // is the amount_due manage-invoices would write, checked before any call:
+    // Send creates the Stripe customer, invoice and items before the database
+    // row, so a refusal there leaves them behind.
+    if (invoiceAmountDueCents(finalItems) < 0) {
+      toast({
+        title: "Invoice total is below $0",
+        description: "Its credits are more than what it bills. Add the work being billed, or remove a credit.",
+        variant: "destructive",
+      });
+      return;
     }
 
     setCreating(true);
