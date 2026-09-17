@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import MobileHeader from "@/components/MobileHeader";
 import { cn } from "@/lib/utils";
+import { csvLine } from "@/lib/csv";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -779,9 +780,10 @@ export default function Reports() {
     })).filter(c => c.pools > 0).sort((a, b) => b.pools - a.pools).slice(0, 15);
   }, [customers, locations]);
 
-  // Export CSV
+  // Export CSV. csvLine also stops a title or name typed as =... from running
+  // as a formula when the file is opened in a spreadsheet.
   const exportCSV = (filename: string, headers: string[], rows: string[][]) => {
-    const csv = [headers.join(","), ...rows.map(r => r.map(c => `"${(c || "").replace(/"/g, '""')}"`).join(","))].join("\n");
+    const csv = [headers.join(","), ...rows.map((r) => csvLine(r))].join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");

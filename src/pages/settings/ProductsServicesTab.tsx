@@ -39,6 +39,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import BrandingTab from "@/pages/settings/BrandingTab";
 import ExpenseTrackingTab from "@/pages/settings/ExpenseTrackingTab";
 import { productPrice } from "@/hooks/use-products-services";
+import { csvLine, stripCsvFormulaGuard } from "@/lib/csv";
 
 /**
  * Internal cost in dollars. The catalog stores `unit_cost_cents`; `unit_cost`
@@ -170,7 +171,7 @@ function ProductsServicesContent() {
   const paginated = filtered.slice((page - 1) * perPage, page * perPage);
 
   const handleExport = () => {
-    const csv = ["Name,Description,Type,Unit Cost,Unit Price", ...items.map((i: any) => `"${i.name}","${i.description || ""}","${i.type}","${productCost(i)}","${productPrice(i)}"`)].join("\n");
+    const csv = ["Name,Description,Type,Unit Cost,Unit Price", ...items.map((i: any) => csvLine([i.name, i.description || "", i.type, productCost(i), productPrice(i)]))].join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a"); a.href = url; a.download = "products_services.csv"; a.click();
@@ -180,6 +181,8 @@ function ProductsServicesContent() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [importing, setImporting] = useState(false);
 
+  // The export puts a ' before a cell a spreadsheet would run as a formula; it
+  // comes off every field here so the catalog reads back exactly as exported.
   const parseCsv = (text: string): string[][] => {
     const rows: string[][] = [];
     let cur: string[] = [];
@@ -193,14 +196,14 @@ function ProductsServicesContent() {
         } else field += c;
       } else {
         if (c === '"') inQuotes = true;
-        else if (c === ",") { cur.push(field); field = ""; }
+        else if (c === ",") { cur.push(stripCsvFormulaGuard(field)); field = ""; }
         else if (c === "\n" || c === "\r") {
           if (c === "\r" && text[i + 1] === "\n") i++;
-          cur.push(field); rows.push(cur); cur = []; field = "";
+          cur.push(stripCsvFormulaGuard(field)); rows.push(cur); cur = []; field = "";
         } else field += c;
       }
     }
-    if (field.length > 0 || cur.length > 0) { cur.push(field); rows.push(cur); }
+    if (field.length > 0 || cur.length > 0) { cur.push(stripCsvFormulaGuard(field)); rows.push(cur); }
     return rows.filter(r => r.some(v => v.trim() !== ""));
   };
 

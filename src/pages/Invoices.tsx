@@ -26,6 +26,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
 import { parseDateOnly } from "@/lib/date-only";
+import { csvCell } from "@/lib/csv";
 
 // Jobber invoice status language: Draft, Awaiting Payment (sent/open/partial),
 // Paid, Past due. Colors follow Atlantis status semantics. "partial" is the
@@ -552,7 +553,7 @@ export default function Invoices() {
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
                 <DropdownMenuItem onClick={() => {
-                  const esc = (v: any) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+                  const esc = (v: unknown) => csvCell(v);
                   const rows = ["Client,Invoice #,Due Date,Subject,Status,Total,Balance"];
                   filteredInvoices.forEach((inv: any) => {
                     const balance = inv.amount_due - inv.amount_paid;
