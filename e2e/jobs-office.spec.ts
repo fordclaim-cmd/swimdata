@@ -1159,10 +1159,6 @@ test.describe("job form", () => {
   test("New > Job from a client books a fully specified job, and every field reaches the row", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-office-4: creating a job writes no audit row",
-    );
     const page = signedIn;
     test.skip(isPhone(page), "the phone form has its own tests; this one drives the desktop client page and line-item rows");
     test.setTimeout(180_000);
@@ -1282,9 +1278,8 @@ test.describe("job form", () => {
     await expect(fieldValue(page, "Salesperson")).toContainText(crew.full_name);
     await expect(vis(page.getByText("High priority", { exact: true })).first()).toBeVisible();
 
-    // Last, so a missing audit row does not hide the checks above. The insert
-    // is meant to be audited by the database trigger ("create"); logActivity
-    // skips creates for DB-audited entities.
+    // Last, so a missing audit row does not hide the checks above. No database
+    // trigger audits the insert; the form's logActivity writes "created".
     await expectActivity(page, row.id, ["create", "created"]);
   });
 

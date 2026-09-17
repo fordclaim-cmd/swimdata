@@ -729,6 +729,8 @@ function JobCreateForm() {
     // never landed, and the user walked away believing the change was saved.
     // .select() is what turns that silence into a refusal we can report.
     let updateRefused = false;
+    // The new job's id, read back from the insert so its activity row names it.
+    let newJobId: string | null = null;
     let teamSaveFailed = false;
     let teamSaveError: unknown = null;
     if (isEditMode) {
@@ -783,11 +785,16 @@ function JobCreateForm() {
         }
       }
     } else {
-      const result = await supabase.from("jobs").insert({
-        ...jobData,
-        created_by: user?.id,
-      });
-      error = result.error;
+      const { data: createdJob, error: insertError } = await supabase
+        .from("jobs")
+        .insert({
+          ...jobData,
+          created_by: user?.id,
+        })
+        .select("id")
+        .single();
+      error = insertError;
+      newJobId = createdJob?.id ?? null;
     }
 
     setSaving(false);
@@ -824,7 +831,7 @@ function JobCreateForm() {
         variant: "destructive",
       });
     }
-    logActivity({ action: isEditMode ? "updated" : "created", entityType: "job", entityId: isEditMode ? editId : undefined, entityLabel: title || "Job" });
+    logActivity({ action: isEditMode ? "updated" : "created", entityType: "job", entityId: isEditMode ? editId : newJobId ?? undefined, entityLabel: title || "Job" });
     await queryClient.invalidateQueries({ queryKey: ["jobs"] });
     if (isEditMode) {
       // The keys the job page and this form actually read. ["job", id] named
