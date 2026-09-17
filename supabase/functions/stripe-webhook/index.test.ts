@@ -61,31 +61,3 @@ Deno.test("invoice status: full payment marks paid", () => {
   const dueCents = 25000;
   assertEquals(0 + 25000 >= dueCents ? "paid" : "partial", "paid");
 });
-
-function refundedPaid(chargedCents: number, cumulativeRefundedCents: number, currentPaid: number) {
-  return Math.min(currentPaid, Math.max(0, chargedCents - cumulativeRefundedCents));
-}
-
-Deno.test("refunds: repeated partial refunds never double-count", () => {
-  const charged = 25000;
-  // First refund of $50 → cumulative 5000
-  let paid = refundedPaid(charged, 5000, 25000);
-  assertEquals(paid, 20000);
-  // Second refund of $50 → Stripe reports cumulative 10000, not 5000
-  paid = refundedPaid(charged, 10000, paid);
-  assertEquals(paid, 15000);
-});
-
-Deno.test("refunds: a replayed refund event is a no-op on the balance", () => {
-  const charged = 25000;
-  const first = refundedPaid(charged, 5000, 25000);
-  const replay = refundedPaid(charged, 5000, first);
-  assertEquals(replay, first);
-});
-
-Deno.test("refunds: full refund zeroes the balance and flags refunded", () => {
-  const paid = refundedPaid(25000, 25000, 25000);
-  assertEquals(paid, 0);
-  // Mirrors the handler: the enum member is `partially_refunded`.
-  assertEquals(paid <= 0 ? "refunded" : "partially_refunded", "refunded");
-});

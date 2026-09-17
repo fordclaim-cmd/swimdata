@@ -115,7 +115,8 @@ describe("client-portal", () => {
     expect(hold, "the hold branch must run before the non-credit early return").toBeLessThan(
       at(block, 'if (decision.kind !== "credit")', "confirm_payment"),
     );
-    const credit = at(block, "status: fullyPaid", "confirm_payment");
+    // The credit write takes its columns from the shared patch (IP-02).
+    const credit = at(block, "status: patch.status", "confirm_payment");
     expect(hold, "the hold branch must run before the credit write").toBeLessThan(credit);
 
     const holdBranch = block.slice(hold, block.indexOf('if (decision.kind !== "credit")'));
@@ -135,7 +136,7 @@ describe("stripe-webhook payment_intent, the md.invoice_id branch", () => {
     const branch = webhookBranch();
     const rule = at(branch, "settledPaymentDisposition(", "webhook");
     expect(rule).toBeLessThan(at(branch, "inFlightPaymentNote(", "webhook"));
-    expect(rule).toBeLessThan(at(branch, "status: newPaid >= dueCents", "webhook"));
+    expect(rule).toBeLessThan(at(branch, "status: patch.status", "webhook"));
     const call = branch.slice(rule);
     expect(call.slice(0, call.indexOf("});"))).toContain("source: md.source");
   });

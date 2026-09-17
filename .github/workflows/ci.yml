@@ -156,8 +156,8 @@ jobs:
   # Porting them to vitest is not possible as they stand: every one of them
   # fetches its live deployed function URL. That is also the ONLY thing in them
   # worth running here -- their money assertions (surcharge, partial payment,
-  # refund double-counting, the deposit matcher) are declared against private
-  # COPIES of the logic INSIDE the test files, so they would pass just as
+  # the deposit matcher) are declared against private COPIES of the logic
+  # INSIDE the test files, so they would pass just as
   # happily with the handlers deleted. The genuinely-covered logic lives in
   # src/test/edge-money/, which imports the real modules and runs in `verify`.
   #

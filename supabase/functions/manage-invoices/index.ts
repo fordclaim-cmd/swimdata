@@ -11,6 +11,16 @@ import {
   ConnectNotReadyError,
 } from "../_shared/stripe-connect.ts";
 import { chargeAttemptLeftNoMoneyInFlight, invoiceDeleteBlocker } from "../_shared/invoice-delete.ts";
+import { decideIntentCredit, type IntentCreditDecision } from "../_shared/intent-credit.ts";
+import {
+  invoiceAfterRefund,
+  invoiceShareOfRefund,
+  ledgerRefundStatus,
+  planChargeRefund,
+  SURCHARGE_LINE_PREFIX,
+  surchargeOnInvoiceFrom,
+} from "../_shared/refund-ledger.ts";
+import { isDepositInvoiceDescription, pickRefundedDepositQuote, type RefundableQuote } from "../_shared/deposit-refund.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -1849,6 +1859,7 @@ serve(async (req) => {
       const issued = inv.status === "draft" ? await issueDraftsForCharge([inv.id]) : [];
 
       // Create a PaymentIntent and charge off-session
+      const feeLineDescription = `Credit Card Processing Fee (${surchargePctLabel}%)`;
       let paymentIntent: Stripe.PaymentIntent;
       try {
         paymentIntent = await stripe.paymentIntents.create({
@@ -1866,7 +1877,23 @@ serve(async (req) => {
             customer_id: inv.customer_id,
             base_amount_cents: String(balance),
             surcharge_cents: String(surchargeCents),
+            // stripe-webhook's payment_intent.succeeded credits this same
+            // intent, and for an ACH debit it is the only writer that ever
+            // will. These tell it to book the money the way this action does:
+            // the fee as a line on the invoice (raising amount_due, unlike a
+            // portal payment), under this label, paid by this kind of method.
+            // payment_method_types cannot say which, because an intent created
+            // without them may list several.
+            fee_on_invoice: "1",
+            surcharge_label: feeLineDescription,
+            source: "autopay",
+            payment_type: isCard ? "card" : "ach",
           },
+        }, {
+          // A double click, or a retry after a timeout, must not charge the card
+          // twice. The ten-minute window means a genuine second attempt on the
+          // same method for the same amount waits that long.
+          idempotencyKey: `inv-autopay-${pm.id}-${inv.id}-${balance}-${surchargeCents}-${Math.floor(Date.now() / 600_000)}`,
         });
       } catch (chargeErr) {
         if (chargeAttemptLeftNoMoneyInFlight("off_session_payment_intent", { error: chargeErr })) {
@@ -1878,76 +1905,189 @@ serve(async (req) => {
         await releaseIssuedDrafts(issued);
       }
 
+      let alreadyRecorded = false;
       if (paymentIntent.status === "succeeded") {
-        // The card fee raises the invoice's TOTAL as well as its paid amount.
-        //
-        // This path used to book it on one side only: it charged
-        // `balance + surchargeCents` and then wrote
-        // `amount_paid: inv.amount_due + surchargeCents` while leaving
-        // amount_due alone. The row ended amount_paid > amount_due and read as
-        // OVER-PAID, and the fee line item inserted just above pushed the
-        // line-item total past amount_due too.
-        //
-        // The sibling collect_payment path (`settle`, below) already does it
-        // right -- `const newDue = (p.invoice.amount_due || 0) + fee;` with a
-        // comment saying exactly why -- so collect_payment is the correct one
-        // and this is made to agree with it: the fee is a real charge against
-        // the customer, so it belongs on the invoice as an amount owed, not
-        // just as an amount received.
-        const newDue = (inv.amount_due || 0) + surchargeCents;
-        const newPaid = (inv.amount_paid || 0) + balance + surchargeCents;
+        const unreconciled = () =>
+          new Error(
+            `Payment of ${chargeAmount} cents succeeded (${paymentIntent.id}) but the invoice could not be updated. Do not retry this charge; reconcile the invoice manually.`,
+          );
 
-        // Book the card surcharge as revenue — previously the customer was
-        // charged balance + surcharge but only `amount_due` was recorded,
-        // silently dropping the fee from the books.
-        if (surchargeCents > 0) {
-          const { error: feeLineErr } = await supabase
-            .from("invoice_line_items")
-            .insert({
-              company_id: companyId,
-              invoice_id,
-              description: `Credit Card Processing Fee (${surchargePctLabel}%)`,
-              quantity: 1,
-              unit_amount: surchargeCents,
-              amount: surchargeCents,
-            });
-          // The card has already been charged, so the totals below still have
-          // to include the fee whatever happens here — otherwise the invoice
-          // under-states what the customer paid. What a failure costs is the
-          // line-item breakdown, which is worth saying out loud.
-          if (feeLineErr) {
-            console.error("[manage-invoices] autopay: surcharge line item NOT recorded; the invoice total includes a fee with no line to explain it", {
+        // IP-02. This used to add the charge to amount_paid and stop: no
+        // stripe_payment_intent_id, no payments row. The webhook's
+        // payment_intent.succeeded then found an invoice that did not carry
+        // this intent and credited it AGAIN, so every successful Charge Card
+        // read paid twice over once the Connect webhook arrived.
+        //
+        // The credit is decided in _shared/intent-credit.ts, the decision the
+        // webhook and the portal make too, and the UPDATE writes the patch it
+        // returns, stamp included. The fee still raises the invoice's TOTAL as
+        // well as its paid amount (surchargeOnInvoice), as collect_payment's
+        // settle does, so the invoice never reads over-paid.
+        //
+        // COMPARE AND SET on the totals and the stamp that were read: if the
+        // webhook, or any other payment, landed in between, this matches no row
+        // and the loop reads the invoice again rather than overwriting it.
+        let current: { amount_due: number; amount_paid: number; stripe_payment_intent_id: string | null } = {
+          amount_due: inv.amount_due,
+          amount_paid: inv.amount_paid,
+          stripe_payment_intent_id: inv.stripe_payment_intent_id ?? null,
+        };
+        let credited: Extract<IntentCreditDecision, { kind: "credit" }> | null = null;
+        for (let attempt = 0; attempt < 3 && !credited && !alreadyRecorded; attempt++) {
+          const { data: booked, error: bookedErr } = await supabase
+            .from("payments")
+            .select("id")
+            .eq("stripe_payment_intent_id", paymentIntent.id)
+            .limit(1);
+          if (bookedErr) {
+            console.error("[manage-invoices] autopay: card charged but the payments ledger could not be read; invoice NOT credited", {
               companyId,
               invoiceId: invoice_id,
-              surchargeCents,
-              error: feeLineErr,
+              paymentIntentId: paymentIntent.id,
+              error: bookedErr,
             });
+            throw unreconciled();
           }
+          const decision = decideIntentCredit({
+            intentId: paymentIntent.id,
+            baseCents: balance,
+            surchargeCents,
+            surchargeOnInvoice: true,
+            nowIso: new Date().toISOString(),
+            invoice: current,
+            ledgerBooked: (booked || []).length > 0,
+          });
+          if (decision.kind === "guard_unreadable") throw unreconciled();
+          if (decision.kind === "already_recorded") {
+            // The webhook credited it first, and it books its own row.
+            alreadyRecorded = true;
+            break;
+          }
+          const patch = decision.invoicePatch;
+          const creditUpdate = supabase
+            .from("invoices")
+            .update({
+              status: patch.status,
+              amount_due: patch.amount_due,
+              amount_paid: patch.amount_paid,
+              paid_at: patch.paid_at,
+              stripe_payment_intent_id: patch.stripe_payment_intent_id,
+            })
+            .eq("id", invoice_id)
+            .eq("company_id", companyId)
+            .eq("amount_paid", decision.casFrom.amount_paid)
+            .eq("amount_due", decision.casFrom.amount_due);
+          if (decision.casFrom.stripe_payment_intent_id) {
+            creditUpdate.eq("stripe_payment_intent_id", decision.casFrom.stripe_payment_intent_id);
+          } else {
+            creditUpdate.is("stripe_payment_intent_id", null);
+          }
+          const { data: creditRows, error: paidUpdErr } = await creditUpdate.select("id");
+          // An unchecked result meant a successful charge could leave the invoice
+          // sitting unpaid, and the office would autopay it again.
+          if (paidUpdErr) {
+            console.error("[manage-invoices] autopay: card charged but invoice NOT marked paid", {
+              companyId,
+              invoiceId: invoice_id,
+              paymentIntentId: paymentIntent.id,
+              chargeAmount,
+              error: paidUpdErr,
+            });
+            throw unreconciled();
+          }
+          if (creditRows && creditRows.length > 0) {
+            credited = decision;
+            break;
+          }
+          // Something moved the row after it was read. Read it again and decide again.
+          const { data: fresh, error: freshErr } = await supabase
+            .from("invoices")
+            .select("id, amount_due, amount_paid, stripe_payment_intent_id")
+            .eq("id", invoice_id)
+            .eq("company_id", companyId)
+            .maybeSingle();
+          if (freshErr || !fresh) {
+            console.error("[manage-invoices] autopay: card charged, the credit matched no row, and the invoice could not be read again", {
+              companyId,
+              invoiceId: invoice_id,
+              paymentIntentId: paymentIntent.id,
+              error: freshErr,
+            });
+            throw unreconciled();
+          }
+          current = {
+            amount_due: fresh.amount_due,
+            amount_paid: fresh.amount_paid,
+            stripe_payment_intent_id: fresh.stripe_payment_intent_id ?? null,
+          };
         }
-
-        const { error: paidUpdErr } = await supabase
-          .from("invoices")
-          .update({
-            status: newPaid >= newDue ? "paid" : "partial",
-            amount_due: newDue,
-            amount_paid: newPaid,
-            paid_at: newPaid >= newDue ? new Date().toISOString() : null,
-          })
-          .eq("id", invoice_id)
-          .eq("company_id", companyId);
-        // An unchecked result meant a successful charge could leave the invoice
-        // sitting unpaid, and the office would autopay it again.
-        if (paidUpdErr) {
-          console.error("[manage-invoices] autopay: card charged but invoice NOT marked paid", {
+        if (!credited && !alreadyRecorded) {
+          console.error("[manage-invoices] autopay: card charged but the invoice kept changing under the credit; NOT credited", {
             companyId,
             invoiceId: invoice_id,
             paymentIntentId: paymentIntent.id,
             chargeAmount,
-            error: paidUpdErr,
           });
-          throw new Error(
-            `Payment of ${chargeAmount} cents succeeded (${paymentIntent.id}) but the invoice could not be updated. Do not retry this charge; reconcile the invoice manually.`,
-          );
+          throw unreconciled();
+        }
+
+        // Everything below runs only after THIS action's credit landed. That
+        // ordering is the invariant in _shared/intent-credit.ts: a payments row
+        // for this intent tells the webhook the invoice has been credited, so it
+        // must never exist for a credit that did not happen.
+        if (credited) {
+          // Book the card surcharge as revenue. Below the credit, so a webhook
+          // that credited first cannot leave the invoice with two fee lines.
+          if (credited.feeLineCents > 0) {
+            const { error: feeLineErr } = await supabase.from("invoice_line_items").insert({
+              company_id: companyId,
+              invoice_id,
+              description: feeLineDescription,
+              quantity: 1,
+              unit_amount: credited.feeLineCents,
+              amount: credited.feeLineCents,
+            });
+            // The totals already include the fee, which is right: the card was
+            // charged it. What a failure costs is the line-item breakdown.
+            if (feeLineErr) {
+              console.error("[manage-invoices] autopay: surcharge line item NOT recorded; the invoice total includes a fee with no line to explain it", {
+                companyId,
+                invoiceId: invoice_id,
+                surchargeCents: credited.feeLineCents,
+                error: feeLineErr,
+              });
+            }
+          }
+
+          const chargeId = typeof paymentIntent.latest_charge === "string"
+            ? paymentIntent.latest_charge
+            : (paymentIntent.latest_charge?.id ?? null);
+          const { error: payErr } = await supabase.from("payments").insert({
+            company_id: companyId,
+            invoice_id,
+            customer_id: inv.customer_id,
+            amount_cents: paymentIntent.amount_received || credited.ledger.amount_cents,
+            net_cents: credited.ledger.net_cents,
+            fee_cents: credited.ledger.fee_cents,
+            method: isCard ? "card" : "ach",
+            status: "succeeded",
+            notes: `Autopay ${pm.brand || pm.payment_type} •••• ${pm.last4 || "----"}`,
+            stripe_payment_intent_id: credited.ledger.stripe_payment_intent_id,
+            stripe_charge_id: chargeId,
+          });
+          // 23505 is payments_stripe_charge_uk: the webhook booked this charge.
+          // Anything else is logged, not thrown. The invoice is credited and
+          // stamped, so the webhook's next delivery finds the stamp and writes
+          // the row; throwing here would only tell the office to reconcile a
+          // payment that is already right.
+          if (payErr && payErr.code !== "23505") {
+            console.error("[manage-invoices] autopay: invoice credited but the payments row was NOT written; the webhook repairs it from the stamp", {
+              companyId,
+              invoiceId: invoice_id,
+              paymentIntentId: paymentIntent.id,
+              error: payErr,
+            });
+          }
         }
       }
 
@@ -1955,6 +2095,7 @@ serve(async (req) => {
         success: paymentIntent.status === "succeeded",
         status: paymentIntent.status,
         payment_intent_id: paymentIntent.id,
+        ...(alreadyRecorded ? { already_recorded: true } : {}),
       }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
@@ -3182,22 +3323,148 @@ serve(async (req) => {
     // refunded". The old refund_charge decided it the second way, and could
     // call an invoice fully refunded while another charge still covered it.
     //
+    // It applies a DELTA (_shared/refund-ledger.ts invoiceAfterRefund) by
+    // compare-and-set on the totals it read, so a payment or a webhook refund
+    // landing in between is re-read rather than overwritten. The fee share of a
+    // surcharge booked onto the invoice comes off amount_due as well.
+    //
     // This write is never best-effort. Callers must let its error escape.
     const applyRefundToInvoice = async (
-      invoice: { id: string; amount_paid: number | null },
-      refundCents: number,
-    ): Promise<{ amount_paid: number; status: "refunded" | "partially_refunded" }> => {
-      const newPaid = Math.max(0, (invoice.amount_paid || 0) - refundCents);
-      const status = newPaid === 0 ? "refunded" : "partially_refunded";
-      const { error } = await supabase
-        .from("invoices")
-        .update({ amount_paid: newPaid, status })
-        .eq("id", invoice.id)
-        .eq("company_id", companyId);
-      if (error) throw error;
-      // paid_at is deliberately left alone: it records when the money came in,
-      // which stayed true even after some of it went back out.
-      return { amount_paid: newPaid, status };
+      invoiceId: string,
+      delta: { paidDeltaCents: number; dueDeltaCents: number },
+    ): Promise<{
+      amount_paid: number;
+      amount_due: number;
+      status: string;
+      appliedBaseCents: number;
+      customer_id: string | null;
+      description: string | null;
+    }> => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const { data: row, error: readErr } = await supabase
+          .from("invoices")
+          .select("id, customer_id, description, status, amount_due, amount_paid")
+          .eq("id", invoiceId)
+          .eq("company_id", companyId)
+          .maybeSingle();
+        if (readErr) throw readErr;
+        if (!row) throw new Error(`Invoice ${invoiceId} was not found while recording a refund against it`);
+        const next = invoiceAfterRefund(row, delta);
+        if (next.kind === "no_change") {
+          return {
+            amount_paid: row.amount_paid,
+            amount_due: row.amount_due,
+            status: row.status,
+            appliedBaseCents: 0,
+            customer_id: row.customer_id,
+            description: row.description,
+          };
+        }
+        const { data: written, error } = await supabase
+          .from("invoices")
+          .update({ amount_paid: next.amount_paid, amount_due: next.amount_due, status: next.status })
+          .eq("id", invoiceId)
+          .eq("company_id", companyId)
+          .eq("amount_paid", row.amount_paid)
+          .eq("amount_due", row.amount_due)
+          .select("id");
+        if (error) throw error;
+        if (written && written.length > 0) {
+          // paid_at is deliberately left alone: it records when the money came in,
+          // which stayed true even after some of it went back out.
+          return {
+            amount_paid: next.amount_paid,
+            amount_due: next.amount_due,
+            status: next.status,
+            appliedBaseCents: next.appliedBaseCents,
+            customer_id: row.customer_id,
+            description: row.description,
+          };
+        }
+      }
+      throw new Error(`Invoice ${invoiceId} kept changing while a refund was recorded against it; the refund is NOT on the invoice`);
+    };
+
+    // The manage-invoices twin of stripe-webhook's uncreditRefundedDeposit.
+    //
+    // A deposit invoice's payments row carries invoice_id and stripe_charge_id,
+    // so the office can refund it from PaymentDetail. Only the webhook used to
+    // take the refund back off quotes.deposit_paid_cents, and when this action
+    // had recorded the refund first the webhook found nothing left to do. The
+    // quote kept the refunded deposit, and the final invoice deducted money the
+    // customer no longer had. Whichever writer moves the payments ledger now
+    // un-credits the quote, with the same shared pick (EXACTLY ONE quote, or
+    // nothing is written) and by what its own invoice write actually applied.
+    //
+    // It never throws: by the time it runs the refund is on the invoice, and a
+    // failure here must not be reported as the refund going unrecorded.
+    const uncreditRefundedDeposit = async (opts: {
+      invoiceId: string;
+      customerId: string | null;
+      description: string | null;
+      refundedCents: number;
+      context: Record<string, unknown>;
+    }): Promise<void> => {
+      const { invoiceId, customerId, description, refundedCents, context } = opts;
+      if (refundedCents <= 0 || !isDepositInvoiceDescription(description)) return;
+      const where = { companyId, invoiceId, customerId, refundedCents, ...context };
+      try {
+        if (!customerId) {
+          console.error("[manage-invoices] deposit refund: the invoice has no customer, so quotes.deposit_paid_cents was NOT decremented", where);
+          return;
+        }
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const { data: quotes, error: quotesErr } = await supabase
+            .from("quotes")
+            .select("id, quote_number, deposit_paid_cents")
+            .eq("company_id", companyId)
+            .eq("customer_id", customerId);
+          if (quotesErr) {
+            console.error("[manage-invoices] deposit refund: could not read this customer's quotes, so quotes.deposit_paid_cents was NOT decremented", {
+              ...where,
+              error: quotesErr,
+            });
+            return;
+          }
+          const pick = pickRefundedDepositQuote((quotes || []) as RefundableQuote[], description, refundedCents);
+          if (pick.kind !== "match") {
+            console.error("[manage-invoices] deposit refund: the description does not name exactly one quote, so quotes.deposit_paid_cents was NOT decremented", {
+              ...where,
+              description,
+              matchedQuoteIds: pick.kind === "ambiguous" || pick.kind === "no_match" ? pick.quoteIds : [],
+            });
+            return;
+          }
+          // Compare and set on the figure the pick was made from, so two refunds
+          // against one customer's deposits cannot both write from the same read.
+          const ledgerUpdate = supabase
+            .from("quotes")
+            .update({ deposit_paid_cents: pick.nextDepositPaidCents })
+            .eq("id", pick.quote.id)
+            .eq("company_id", companyId);
+          if (pick.quote.deposit_paid_cents == null) {
+            ledgerUpdate.is("deposit_paid_cents", null);
+          } else {
+            ledgerUpdate.eq("deposit_paid_cents", pick.quote.deposit_paid_cents);
+          }
+          const { data: rows, error: ledgerErr } = await ledgerUpdate.select("id, deposit_paid_cents");
+          if (ledgerErr) {
+            console.error("[manage-invoices] deposit refund: quotes.deposit_paid_cents was NOT decremented", {
+              ...where,
+              quoteId: pick.quote.id,
+              error: ledgerErr,
+            });
+            return;
+          }
+          if (rows && rows.length > 0) {
+            console.log(`[manage-invoices] quote ${pick.quote.id} deposit ledger decremented ${refundedCents} cents after a refund (now ${rows[0].deposit_paid_cents})`);
+            return;
+          }
+        }
+        console.error("[manage-invoices] deposit refund: the quote kept changing, so quotes.deposit_paid_cents was NOT decremented", where);
+      } catch (e) {
+        console.error("[manage-invoices] deposit refund: quotes.deposit_paid_cents was NOT decremented", { ...where, reason: describeError(e) });
+      }
     };
 
     // ── REFUND CHARGE ──
@@ -3224,8 +3491,8 @@ serve(async (req) => {
       // The matched row is kept, not just counted: it is the ledger entry this
       // refund has to be written against, and it carries invoice_id, so the
       // invoice is reachable without a second round trip to Stripe.
-      const LEDGER_COLS = "id, invoice_id, amount_cents, refunded_cents";
-      type LedgerRow = { id: string; invoice_id: string | null; amount_cents: number; refunded_cents: number };
+      const LEDGER_COLS = "id, invoice_id, amount_cents, fee_cents, refunded_cents";
+      type LedgerRow = { id: string; invoice_id: string | null; amount_cents: number; fee_cents: number; refunded_cents: number };
 
       const { data: ownedByCharge, error: ownedByChargeErr } = await supabase
         .from("payments")
@@ -3293,7 +3560,10 @@ serve(async (req) => {
 
       let refund: Stripe.Refund;
       try {
-        refund = await stripe.refunds.create(refundParams);
+        // The charge is expanded for its CUMULATIVE amount_refunded, the same
+        // figure charge.refunded carries, so this action and the webhook agree
+        // on how much of the charge the ledger should say is refunded.
+        refund = await stripe.refunds.create({ ...refundParams, expand: ["charge"] });
       } catch (e: any) {
         throw new Error(`Stripe refund failed: ${e?.message || "unknown error"}`);
       }
@@ -3309,61 +3579,151 @@ serve(async (req) => {
       // Nothing here may fail quietly again. Stripe cannot be un-refunded from
       // this side, so if the books cannot be made to match it, the only repair
       // is a human with both windows open -- and they have to be told.
+      //
+      // IP-05. The webhook's charge.refunded records this same refund, and
+      // either can arrive first. payments.refunded_cents is the high-water mark
+      // both work to (_shared/refund-ledger.ts): the ledger row moves first, by
+      // compare-and-set, and only the writer whose ledger UPDATE landed applies
+      // the difference to the invoice and un-credits a deposit. The other finds
+      // nothing left to record.
       const refundedCents = refund.amount || 0;
+      const expandedCharge = refund.charge && typeof refund.charge === "object" ? refund.charge : null;
+      const stripeCumulativeRefunded = expandedCharge
+        ? expandedCharge.amount_refunded
+        : (ledgerRow.refunded_cents || 0) + refundedCents;
       let invoiceStatus: string | null = null;
+      let ledgerMoved = false;
       try {
-        if (ledgerRow) {
-          const ledgerRefunded = (ledgerRow.refunded_cents || 0) + refundedCents;
-          const { error: ledgerErr } = await supabase
+        let settled = false;
+        for (let attempt = 0; attempt < 3 && !settled; attempt++) {
+          const { data: fresh, error: freshErr } = await supabase
             .from("payments")
-            .update({
-              refunded_cents: ledgerRefunded,
-              status: ledgerRefunded >= (ledgerRow.amount_cents || 0) ? "refunded" : "partially_refunded",
-            })
+            .select(LEDGER_COLS)
             .eq("id", ledgerRow.id)
-            .eq("company_id", companyId);
-          if (ledgerErr) throw ledgerErr;
-        }
-
-        let inv: { id: string; amount_paid: number } | null = null;
-        if (ledgerRow?.invoice_id) {
-          const { data, error } = await supabase
-            .from("invoices")
-            .select("id, amount_paid")
-            .eq("id", ledgerRow.invoice_id)
             .eq("company_id", companyId)
             .maybeSingle();
-          if (error) throw error;
-          inv = data;
-        }
-        if (!inv) {
-          // Rows written before payments.invoice_id was populated only know the
-          // Stripe invoice, so fall back to matching on that.
-          const charge = await stripe.charges.retrieve(charge_id);
-          const stripeInvoiceId = typeof charge.invoice === "string" ? charge.invoice : charge.invoice?.id;
-          if (stripeInvoiceId) {
-            const { data, error } = await supabase
-              .from("invoices")
-              .select("id, amount_paid")
-              .eq("stripe_invoice_id", stripeInvoiceId)
+          if (freshErr) throw freshErr;
+          if (!fresh) throw new Error(`payments row ${ledgerRow.id} was not found while its refund was recorded`);
+          const row = fresh as LedgerRow;
+
+          const plan = planChargeRefund([row], stripeCumulativeRefunded);
+          if (plan.kind === "apply" && plan.unallocatedCents > 0) {
+            console.error("[manage-invoices] Stripe reports more refunded on this charge than its payments row took in", {
+              companyId,
+              charge_id,
+              refund_id: refund.id,
+              unallocated_cents: plan.unallocatedCents,
+            });
+          }
+          if (plan.kind === "already_recorded" || plan.steps.length === 0) {
+            // charge.refunded got here first, invoice and deposit un-credit
+            // included. Write nothing; only say where the invoice now stands.
+            settled = true;
+            if (row.invoice_id) {
+              const { data: invNow, error: invNowErr } = await supabase
+                .from("invoices")
+                .select("status")
+                .eq("id", row.invoice_id)
+                .eq("company_id", companyId)
+                .maybeSingle();
+              if (invNowErr) {
+                console.warn("[manage-invoices] refund already recorded by the webhook; could not read the invoice status for the response", {
+                  companyId,
+                  charge_id,
+                  error: invNowErr,
+                });
+              }
+              invoiceStatus = invNow?.status ?? null;
+            }
+            break;
+          }
+          const step = plan.steps[0];
+
+          // Read before anything is written, so a failure here leaves nothing half done.
+          let surchargeOnInvoice = false;
+          if ((row.fee_cents || 0) > 0 && row.invoice_id) {
+            const { data: feeLines, error: feeLinesErr } = await supabase
+              .from("invoice_line_items")
+              .select("amount, description")
               .eq("company_id", companyId)
-              .maybeSingle();
-            if (error) throw error;
-            inv = data;
+              .eq("invoice_id", row.invoice_id)
+              .ilike("description", `${SURCHARGE_LINE_PREFIX}%`);
+            if (feeLinesErr) throw feeLinesErr;
+            surchargeOnInvoice = surchargeOnInvoiceFrom(feeLines, row.fee_cents);
+          }
+
+          const { data: moved, error: ledgerErr } = await supabase
+            .from("payments")
+            .update({
+              refunded_cents: step.toCents,
+              status: ledgerRefundStatus(row.amount_cents, step.toCents),
+            })
+            .eq("id", row.id)
+            .eq("company_id", companyId)
+            .eq("refunded_cents", step.fromCents)
+            .select("id");
+          if (ledgerErr) throw ledgerErr;
+          // The webhook moved the row after it was read. Plan again from the new figure.
+          if (!moved || moved.length === 0) continue;
+          ledgerMoved = true;
+          settled = true;
+
+          const delta = invoiceShareOfRefund(row, step.fromCents, step.toCents, surchargeOnInvoice);
+          if (row.invoice_id) {
+            const applied = await applyRefundToInvoice(row.invoice_id, delta);
+            invoiceStatus = applied.status;
+            await uncreditRefundedDeposit({
+              invoiceId: row.invoice_id,
+              customerId: applied.customer_id,
+              description: applied.description,
+              refundedCents: applied.appliedBaseCents,
+              context: { charge_id, refund_id: refund.id },
+            });
+          } else {
+            // Rows written before payments.invoice_id was populated only know the
+            // Stripe invoice, so fall back to matching on that. A held payment's
+            // row has invoice_id null on purpose and no Stripe invoice, so it
+            // never reaches the invoice it was held off.
+            const charge = expandedCharge ?? await stripe.charges.retrieve(charge_id);
+            const stripeInvoiceId = typeof charge.invoice === "string" ? charge.invoice : charge.invoice?.id;
+            let matchedInvoiceId: string | null = null;
+            if (stripeInvoiceId) {
+              const { data, error } = await supabase
+                .from("invoices")
+                .select("id")
+                .eq("stripe_invoice_id", stripeInvoiceId)
+                .eq("company_id", companyId)
+                .maybeSingle();
+              if (error) throw error;
+              matchedInvoiceId = data?.id ?? null;
+            }
+            if (matchedInvoiceId) {
+              const applied = await applyRefundToInvoice(matchedInvoiceId, {
+                paidDeltaCents: step.toCents - step.fromCents,
+                dueDeltaCents: 0,
+              });
+              invoiceStatus = applied.status;
+              await uncreditRefundedDeposit({
+                invoiceId: matchedInvoiceId,
+                customerId: applied.customer_id,
+                description: applied.description,
+                refundedCents: applied.appliedBaseCents,
+                context: { charge_id, refund_id: refund.id },
+              });
+            } else {
+              // A charge need not belong to an invoice -- a deposit taken at the
+              // door does not -- so this is not a failure. It is still worth
+              // seeing, because it means the refund has no invoice trail.
+              console.warn("[manage-invoices] refund has no linked invoice", {
+                companyId,
+                charge_id,
+                refund_id: refund.id,
+              });
+            }
           }
         }
-
-        if (inv) {
-          invoiceStatus = (await applyRefundToInvoice(inv, refundedCents)).status;
-        } else {
-          // A charge need not belong to an invoice -- a deposit taken at the
-          // door does not -- so this is not a failure. It is still worth
-          // seeing, because it means the refund has no invoice trail.
-          console.warn("[manage-invoices] refund has no linked invoice", {
-            companyId,
-            charge_id,
-            refund_id: refund.id,
-          });
+        if (!settled) {
+          throw new Error(`payments row ${ledgerRow.id} kept changing while this refund was recorded`);
         }
       } catch (e) {
         console.error(
@@ -3373,6 +3733,9 @@ serve(async (req) => {
             charge_id,
             refund_id: refund.id,
             amount_cents: refundedCents,
+            // True means the payments row carries the refund and the invoice
+            // does not: the webhook will find it recorded and not repair it.
+            ledger_recorded: ledgerMoved,
             reason: describeError(e),
           },
         );
@@ -3422,7 +3785,7 @@ serve(async (req) => {
         );
       }
 
-      const applied = await applyRefundToInvoice(inv, refundCents);
+      const applied = await applyRefundToInvoice(inv.id, { paidDeltaCents: refundCents, dueDeltaCents: 0 });
 
       // Ledger: book the money back out against the payments that brought it
       // in, newest first, through payments.refunded_cents -- which is what that
@@ -3438,7 +3801,7 @@ serve(async (req) => {
       let unallocated = refundCents;
       const { data: ledgerRows, error: ledgerReadErr } = await supabase
         .from("payments")
-        .select("id, amount_cents, refunded_cents")
+        .select("id, amount_cents, refunded_cents, stripe_charge_id, stripe_payment_intent_id")
         .eq("company_id", companyId)
         .eq("invoice_id", invoice_id)
         .order("received_at", { ascending: false });
@@ -3446,6 +3809,11 @@ serve(async (req) => {
 
       for (const row of ledgerRows || []) {
         if (unallocated <= 0) break;
+        // An offline refund must not use up a Stripe charge's refundable amount.
+        // refunded_cents on a Stripe row is the high-water mark refund_charge
+        // and charge.refunded record against (IP-05), so a later real Stripe
+        // refund would read as already recorded and never reach the invoice.
+        if (row.stripe_charge_id || row.stripe_payment_intent_id) continue;
         const refundable = Math.max(0, (row.amount_cents || 0) - (row.refunded_cents || 0));
         if (refundable <= 0) continue;
         const take = Math.min(refundable, unallocated);

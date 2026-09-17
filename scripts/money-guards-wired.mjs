@@ -98,6 +98,30 @@ const MONEY_GUARDS = [
       "client-portal, stripe-webhook and ClientPortal call the shared gate, select status, gate before Stripe customer/intent creation, and write held money with invoice_id null.",
   },
   {
+    test: "src/test/edge-money/intent-credit.test.ts",
+    module: "supabase/functions/_shared/intent-credit.ts",
+    covers:
+      "one credit per PaymentIntent whichever writer lands first (IP-02): the ledger outranks the stamp, a matching stamp is already_recorded with the row to repair, the returned patch always carries the stamp, and autopay's own patch makes the webhook stop.",
+  },
+  {
+    test: "src/test/edge-money/refund-ledger.test.ts",
+    module: "supabase/functions/_shared/refund-ledger.ts",
+    covers:
+      "a Stripe refund moves payments.refunded_cents to the cumulative figure and only the difference comes off the invoice (IP-05): other payments survive, a replay or the second writer records nothing, the fee share follows the surcharge, and a deposit is un-credited exactly once.",
+  },
+  {
+    test: "src/test/edge-money/ledger-writers-wired.test.ts",
+    module: "supabase/functions/_shared/intent-credit.ts",
+    covers:
+      "auto_charge, the webhook's invoice branch and portal confirm_payment go through the shared credit decision and write the ledger only after the credit.",
+  },
+  {
+    test: "src/test/edge-money/ledger-writers-wired.test.ts",
+    module: "supabase/functions/_shared/refund-ledger.ts",
+    covers:
+      "charge.refunded and refund_charge go through the shared refund plan and un-credit deposits; no min() recompute.",
+  },
+  {
     test: "src/test/edge-money/invoice-delete.test.ts",
     module: "supabase/functions/_shared/invoice-delete.ts",
     covers:
@@ -138,6 +162,18 @@ const DELETE_GUARD_FILES = [
   "src/pages/InvoiceCreate.tsx",
 ];
 
+/**
+ * The files ledger-writers-wired.test.ts reads BY PATH to prove every writer of
+ * an invoice-bound PaymentIntent credit, and both refund writers, go through the
+ * shared decisions (IP-02, IP-05).
+ */
+const LEDGER_WRITER_FILES = [
+  "supabase/functions/manage-invoices/index.ts",
+  "supabase/functions/stripe-webhook/index.ts",
+  "supabase/functions/client-portal/index.ts",
+  "supabase/functions/_shared/portal-payment-credit.ts",
+];
+
 for (const g of MONEY_GUARDS) {
   if (!fs.existsSync(path.join(ROOT, g.test))) fail(`missing money guard: ${g.test}`);
   if (!fs.existsSync(path.join(ROOT, g.module))) fail(`missing module under guard: ${g.module}`);
@@ -155,6 +191,11 @@ for (const f of PAYABLE_GATE_FILES) {
 for (const f of DELETE_GUARD_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing delete-guard file: ${f} -- invoice-delete.test.ts reads it by path.`);
+  }
+}
+for (const f of LEDGER_WRITER_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing ledger-writer file: ${f} -- ledger-writers-wired.test.ts reads it by path.`);
   }
 }
 
@@ -265,7 +306,7 @@ if (!include) {
  * All four entries below are Deno test files. Their live-endpoint assertions
  * need secrets and a deployed function; the MONEY assertions in the first two
  * run against private copies of the logic declared inside the test file itself
- * (`creditedCents`, `refundedPaid`, `deriveCharge`), so even a Deno runner would
+ * (`creditedCents`, `deriveCharge`), so even a Deno runner would
  * not be testing the handlers. `matchesQuote` used to be on that list and is
  * not any more: it now calls the shared module, which is the shape the rest of
  * this list is waiting for. See ci.yml's `edge-deno-tests` job.
@@ -277,7 +318,7 @@ if (!include) {
 const DECLARED_UNRUN = new Map([
   [
     "supabase/functions/stripe-webhook/index.test.ts",
-    "Deno. 3 live-endpoint checks (need secrets + a deployed function) + 7 assertions against COPIES of the credit/refund math declared in the test file. The copies prove nothing about index.ts; the real fix is extracting that math the way checkout-outcome.ts was extracted.",
+    "Deno. 3 live-endpoint checks (need secrets + a deployed function) + 4 assertions against COPIES of the credit math declared in the test file. The copies prove nothing about index.ts. Its three refund assertions copied the min() recompute that erased an invoice's other payments (IP-05) and were deleted; the refund math is _shared/refund-ledger.ts and the credit decision _shared/intent-credit.ts, both under vitest.",
   ],
   [
     "supabase/functions/collect-deposit/index.test.ts",

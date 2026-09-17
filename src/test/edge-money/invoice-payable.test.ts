@@ -148,10 +148,11 @@ describe("settledPaymentDisposition: where money that already settled goes", () 
       invoiceStatus: "draft",
       origin: "customer portal",
     });
-    // auto_charge intents carry invoice_id and no source. For ACH the webhook is
-    // the only writer of that money, so holding it would leave the office's own
-    // charge invisible against the draft it was taken for.
-    for (const source of NO_SOURCE) {
+    // auto_charge intents carry invoice_id and source "autopay" (none before
+    // IP-02). For ACH the webhook is the only writer of that money, so holding
+    // it would leave the office's own charge invisible against the draft it was
+    // taken for.
+    for (const source of [...NO_SOURCE, "autopay"]) {
       expect(settledPaymentDisposition({ status: "draft", source }), String(source)).toEqual({ kind: "apply" });
     }
   });
