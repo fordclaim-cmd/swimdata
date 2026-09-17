@@ -44,7 +44,8 @@ import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { parseDateOnly } from "@/lib/date-only";
 import { useCompanyIdentity } from "@/lib/company";
 import { quoteStatusDisplay } from "@/lib/quote-status";
-import { replaceQuoteLineItems } from "@/lib/quote-line-items";
+import { insertQuoteLineRows, replaceQuoteLineItems } from "@/lib/quote-line-items";
+import { removeStoredPaths } from "@/lib/storage-utils";
 // The one deposit rule every reader uses, edge functions included (QT-06).
 import { configuredDepositCents, requiredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
 import {
@@ -340,10 +341,19 @@ export default function QuoteDetail() {
     savingLinesRef.current = true;
     setSavingLines(true);
     try {
+      const uploadedNow: string[] = [];
+      let uploadsFailed = 0;
       const inserts = await Promise.all(editLineItems.map(async (li, idx) => {
         let imageUrl = li.image_url;
         if (li.image_file) {
-          imageUrl = await uploadImage(li.image_file, id!, idx);
+          // A failed upload keeps the photo the line already had.
+          const uploaded = await uploadImage(li.image_file, id!, idx);
+          if (uploaded) {
+            imageUrl = uploaded;
+            uploadedNow.push(uploaded);
+          } else {
+            uploadsFailed += 1;
+          }
         }
         const desc = li.optional ? `[OPTIONAL] ${li.name}: ${li.description}` : `${li.name}: ${li.description}`;
         return {
@@ -356,13 +366,27 @@ export default function QuoteDetail() {
           // here — quote_line_items has no cost column; cost is resolved
           // downstream from products_services via this id.
           product_id: li.product_id,
+          // The photo's stored path. It was computed and then left off the row,
+          // so every photo added here was lost, and the replacement dropped a
+          // line's existing one (QT-19).
+          image_url: imageUrl,
         };
       }));
+      // uploadImage has already said why when the account has no company.
+      if (uploadsFailed > 0 && companyId) {
+        toast({ title: "Photo not uploaded", description: "The line keeps the photo it had.", variant: "destructive" });
+      }
       // The lines go first and the totals second, so a failed line write never
       // leaves totals describing lines that aren't there. The replacement
       // inserts the new rows before it removes the old ones, so a failure there
       // leaves the quote's lines as they were rather than leaving it empty.
-      await replaceQuoteLineItems(id!, inserts);
+      const { photosDropped } = await replaceQuoteLineItems(id!, inserts);
+      if (photosDropped) {
+        // The database has no image_url column yet: no line records the photos
+        // this save uploaded, so they are removed again.
+        removeStoredPaths(uploadedNow).catch(() => {});
+        toast({ title: "Saved without the line photos", description: "Photos on quote lines need a database update that hasn't been applied yet." });
+      }
       const { data: totalsRow, error: totalsErr } = await supabase.from("quotes").update({
         amount_total: editTotalCents,
         discount_amount: editDiscountCents,
@@ -581,7 +605,6 @@ export default function QuoteDetail() {
 
       if (sourceLines && sourceLines.length > 0) {
         const rows = sourceLines.map((li) => ({
-          quote_id: newQuote.id,
           description: li.description,
           quantity: li.quantity,
           unit_amount: li.unit_amount,
@@ -591,8 +614,16 @@ export default function QuoteDetail() {
           // inherits the links. Dropping them here would make "Create Similar"
           // quietly produce a quote whose job can never show a cost.
           product_id: li.product_id ?? null,
+          // The copy points at the same stored photo. Only when the row has one:
+          // before migration 20260917120000, select("*") returns no such key.
+          ...(li.image_url ? { image_url: li.image_url } : {}),
         }));
-        const { error: liErr } = await supabase.from("quote_line_items").insert(rows);
+        let liErr: Error | null = null;
+        try {
+          await insertQuoteLineRows(newQuote.id, rows);
+        } catch (err: unknown) {
+          liErr = err instanceof Error ? err : new Error(String(err));
+        }
         if (liErr) {
           // Take the copy back, so no '(Copy)' is left carrying the original's
           // total with no lines (QT-16).

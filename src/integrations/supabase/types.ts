@@ -4697,6 +4697,7 @@ export type Database = {
           company_id: string
           description: string
           id: string
+          image_url: string | null
           product_id: string | null
           quantity: number
           quote_id: string
@@ -4710,6 +4711,7 @@ export type Database = {
           company_id?: string
           description: string
           id?: string
+          image_url?: string | null
           product_id?: string | null
           quantity?: number
           quote_id: string
@@ -4723,6 +4725,7 @@ export type Database = {
           company_id?: string
           description?: string
           id?: string
+          image_url?: string | null
           product_id?: string | null
           quantity?: number
           quote_id?: string

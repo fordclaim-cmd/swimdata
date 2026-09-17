@@ -34,7 +34,7 @@ import { tenantPath } from "@/lib/storage-paths";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { useCompanyIdentity } from "@/lib/company";
 import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
-import { replaceQuoteLineItems, type QuoteLineFields } from "@/lib/quote-line-items";
+import { insertQuoteLineRows, replaceQuoteLineItems, type QuoteLineFields } from "@/lib/quote-line-items";
 import { existingJobForQuote, isSecondJobForQuote, quoteWasConverted } from "@/lib/quote-conversion";
 import { quoteTotalProblem } from "@/lib/quote-totals";
 // The one deposit rule every reader uses, edge functions included (QT-06).
@@ -301,11 +301,6 @@ export default function QuoteCreate() {
     setLineItems(prev => prev.map((li, i) => {
       if (i === idx) {
         if (li.image_preview) URL.revokeObjectURL(li.image_preview);
-        const anyLi = li as any;
-        if (anyLi._uploadedPath) {
-          removeStoredPaths([anyLi._uploadedPath]).catch(() => {});
-          uploadedImagePathsRef.current.delete(anyLi._uploadedPath);
-        }
         return { ...li, image_file: null, image_preview: null };
       }
       return li;
@@ -415,18 +410,35 @@ export default function QuoteCreate() {
       quoteFields,
       lines: validItems.map((li, i) => ({ ...lineFields(li, i), image: imageKey(li.image_file) })),
     });
-    // Uploads each line's photo (once per File) and returns the lines to write.
+    // Uploads each line's photo (once per File) and returns the lines to write,
+    // each with the stored path of its photo. That path used to be uploaded and
+    // then written on no line, so the photo was lost (QT-19).
     const buildLineRows = (quoteId: string) =>
-      Promise.all(validItems.map(async (li, i) => {
-        if (li.image_file) {
-          const stored = imageFilesRef.current.stored;
-          if (!stored.has(li.image_file)) {
-            const path = await uploadImage(li.image_file, quoteId, i);
-            if (path) stored.set(li.image_file, path);
-          }
+      Promise.all(validItems.map(async (li, i): Promise<QuoteLineFields> => {
+        const stored = imageFilesRef.current.stored;
+        if (li.image_file && !stored.has(li.image_file)) {
+          const path = await uploadImage(li.image_file, quoteId, i);
+          if (path) stored.set(li.image_file, path);
         }
-        return lineFields(li, i);
+        return { ...lineFields(li, i), image_url: li.image_file ? stored.get(li.image_file) ?? null : null };
       }));
+
+    // Removes the photos uploaded since `uploadsBefore` and forgets them, so no
+    // stored object is left that no line records, and a later save uploads the
+    // photo again for the quote it writes.
+    const discardUploadsSince = async (uploadsBefore: Set<string>) => {
+      const added = [...uploadedImagePathsRef.current].filter((path) => !uploadsBefore.has(path));
+      if (added.length === 0) return;
+      await removeStoredPaths(added).catch(() => {});
+      for (const path of added) uploadedImagePathsRef.current.delete(path);
+      for (const li of validItems) {
+        const storedPath = li.image_file ? imageFilesRef.current.stored.get(li.image_file) : undefined;
+        if (li.image_file && storedPath && added.includes(storedPath)) imageFilesRef.current.stored.delete(li.image_file);
+      }
+    };
+    // Said when the lines saved but the database has no image_url column yet.
+    const photosNotSaved = () =>
+      toast({ title: "Saved without the line photos", description: "Photos on quote lines need a database update that hasn't been applied yet." });
 
     // Only Mark as Awaiting Response writes sent. A caller that continues is
     // about to send, and the send functions move a draft to sent only once the
@@ -463,17 +475,9 @@ export default function QuoteCreate() {
         .eq("status", "draft")
         .select("id");
       if (!removeErr && removed && removed.length > 0) {
-        // Its photos go with it, and are forgotten, so a retry uploads them again
-        // under the quote it inserts next.
-        const added = [...uploadedImagePathsRef.current].filter((path) => !uploadsBefore.has(path));
-        if (added.length > 0) {
-          await removeStoredPaths(added).catch(() => {});
-          for (const path of added) uploadedImagePathsRef.current.delete(path);
-          for (const li of validItems) {
-            const storedPath = li.image_file ? imageFilesRef.current.stored.get(li.image_file) : undefined;
-            if (li.image_file && storedPath && added.includes(storedPath)) imageFilesRef.current.stored.delete(li.image_file);
-          }
-        }
+        // Its photos go with it, so a retry uploads them again under the quote it
+        // inserts next.
+        await discardUploadsSince(uploadsBefore);
         return "removed";
       }
       // Only the owner may delete a quote, so on every manager seat the delete
@@ -542,7 +546,12 @@ export default function QuoteCreate() {
         }
 
         if (!unchanged) {
-          await replaceQuoteLineItems(savedQuoteId, await buildLineRows(savedQuoteId));
+          const uploadsBefore = new Set(uploadedImagePathsRef.current);
+          const { photosDropped } = await replaceQuoteLineItems(savedQuoteId, await buildLineRows(savedQuoteId));
+          if (photosDropped) {
+            await discardUploadsSince(uploadsBefore);
+            photosNotSaved();
+          }
         }
         if (!unchanged || markSent) {
           const { data: updated, error: updErr } = await supabase
@@ -594,18 +603,10 @@ export default function QuoteCreate() {
       // Upload images and insert line items. When either fails the quote is taken
       // back; the photos this attempt uploaded are whatever joins the ref from here.
       const uploadsBefore = new Set(uploadedImagePathsRef.current);
+      let photosDropped = false;
       try {
         const items = await buildLineRows(quote.id);
-        const { error: liErr } = await supabase.from("quote_line_items").insert(items.map((r) => ({
-          quote_id: quote.id,
-          description: r.description,
-          quantity: r.quantity,
-          unit_amount: r.unit_amount,
-          amount: r.amount,
-          sort_order: r.sort_order,
-          product_id: r.product_id,
-        })));
-        if (liErr) throw liErr;
+        ({ photosDropped } = await insertQuoteLineRows(quote.id, items));
       } catch (lineErr: unknown) {
         const reason = (lineErr as { message?: string } | null)?.message ?? String(lineErr);
         const outcome = await takeBackUnsavedQuote(quote.id, uploadsBefore);
@@ -614,6 +615,10 @@ export default function QuoteCreate() {
           throw new Error(`The quote's lines couldn't be saved: ${reason}. It was kept as a $0 draft; press Save again to finish it.`);
         }
         throw new Error(`The quote's lines couldn't be saved: ${reason}, and its total couldn't be cleared. Press Save again to finish it.`);
+      }
+      if (photosDropped) {
+        await discardUploadsSince(uploadsBefore);
+        photosNotSaved();
       }
 
       if (markSent) {
