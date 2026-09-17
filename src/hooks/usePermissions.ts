@@ -23,13 +23,13 @@ export interface Permissions {
   /** Can manage users and settings */
   canManageUsers: boolean;
   /**
-   * Explicit per-key check that reads from public.user_permissions.
+   * Explicit per-key check that reads the user_permissions view (one row per
+   * grant in user_grants).
    *
    * FAIL-CLOSED: no `granted = true` row means denied, and the check also
    * denies while the query is still loading or has errored. Admins and
-   * managers bypass entirely. This mirrors `public.has_permission()`, which
-   * enforces the same keys in RLS — the UI gate is a convenience, the
-   * database is the authority.
+   * managers bypass entirely. It is app-side only: nothing in the database
+   * reads these keys, and writes are fenced by role (XC-20).
    */
   hasPermission: (key: PermissionKey) => boolean;
   /** True while the underlying user_permissions query is still loading. */
