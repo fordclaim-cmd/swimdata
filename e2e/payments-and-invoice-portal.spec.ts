@@ -1363,10 +1363,6 @@ test.describe("payment detail and refunds, stubbed", () => {
   test("Send Receipt sends the customer a receipt rather than only opening Stripe's page", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-25: Send Receipt on a charge only opens Stripe's receipt page and sends the customer nothing",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const chargeId = `ch_e2e_${RUN}_${sequence}`;
@@ -1384,6 +1380,10 @@ test.describe("payment detail and refunds, stubbed", () => {
     await page.goto(`/payments/transaction/${chargeId}`);
     await expect(vis(page.getByText("Payment summary", { exact: true })).first()).toBeVisible({ timeout: 30_000 });
     await vis(page.getByRole("button", { name: "Send Receipt", exact: true })).first().click();
+    // A receipt goes to a customer, so it is confirmed first, as on Collect Payment.
+    const dialog = page.getByRole("dialog").filter({ hasText: `Payment receipt sent to ${customer.name}` });
+    await expect(dialog, "Send Receipt opens no confirm dialog").toBeVisible({ timeout: 15_000 });
+    await dialog.getByRole("button", { name: "Send Email" }).click();
 
     const receiptRequests = () => [
       ...outbound.guarded.filter((c) => c.fn === "send-payment-receipt" || c.fn === "send-transactional-email"),
