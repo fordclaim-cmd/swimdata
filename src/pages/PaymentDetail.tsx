@@ -383,7 +383,7 @@ export default function PaymentDetail() {
                         onClick={() => navigate(`/invoices/${charge.invoice_id}`)}
                         className="text-sm text-primary hover:underline mt-0.5"
                       >
-                        Invoice #{charge.invoice_number || charge.invoice_id?.replace("in_", "").slice(0, 6)}
+                        Invoice #{charge.invoice_number || charge.invoice_id.slice(0, 8)}
                       </button>
                     </div>
                   )}

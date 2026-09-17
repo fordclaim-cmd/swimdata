@@ -27,6 +27,7 @@ import {
 import { useAuth } from "@/hooks/useAuth";
 import { tenantPath } from "@/lib/storage-paths";
 import { openExternal } from "@/lib/open-external";
+import { syncResultToast } from "@/lib/invoice-sync-toast";
 import { useToast } from "@/hooks/use-toast";
 import { format, formatDistanceToNow } from "date-fns";
 import {
@@ -112,7 +113,8 @@ function CustomerBillingTab({ customerId }: { customerId: string }) {
       const { data, error } = await supabase.functions.invoke("manage-invoices", { body: { action, invoice_id: invoiceId } });
       if (error) throw error;
       if (data?.error) throw new Error(data.error);
-      toast({ title: action === "finalize" ? "Invoice sent" : action === "sync" ? "Status synced" : "Invoice voided" });
+      // A sync reports what it did: an invoice with no Stripe link has nothing to sync (IP-39).
+      toast(action === "sync" ? syncResultToast(data) : { title: action === "finalize" ? "Invoice sent" : "Invoice voided" });
       refetch();
     } catch (err: any) {
       toast({ title: "Error", description: err.message, variant: "destructive" });

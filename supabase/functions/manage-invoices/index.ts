@@ -25,6 +25,7 @@ import { isDepositInvoiceDescription, pickRefundedDepositQuote, type RefundableQ
 import { checkInvoiceLines } from "../_shared/invoice-lines.ts";
 import { invoiceSendDecision, stripeTwinFinalizeDecision, stripeTwinTotalsAgree } from "../_shared/invoice-send.ts";
 import { mergeStripeInvoiceSync } from "../_shared/invoice-sync.ts";
+import { ledgerInvoiceForCharge } from "../_shared/charge-invoice-link.ts";
 import {
   enrollmentFields,
   monthlyServiceLookupKey,
@@ -389,6 +390,119 @@ serve(async (req) => {
       return created.id;
     };
 
+    // ── WHICH INVOICE A STRIPE CHARGE PAID ──
+    //
+    // Basil removed Charge.invoice (IP-17). A payment made on a Stripe-hosted
+    // invoice is found through Stripe's invoice payments instead, by the payment
+    // intent that settled it. A Stripe error is not handled here: each caller
+    // decides what a failed lookup means. A receipt page can show no link, but a
+    // refund that has already settled cannot treat a failure as "no invoice".
+    const stripeInvoiceIdForPaymentIntent = async (paymentIntentId: string | null): Promise<string | null> => {
+      if (!paymentIntentId) return null;
+      const { data } = await stripe.invoicePayments.list({
+        payment: { type: "payment_intent", payment_intent: paymentIntentId },
+        limit: 1,
+      });
+      const invoice = (data as Array<{ invoice?: string | { id?: string } | null }>)[0]?.invoice;
+      return typeof invoice === "string" ? invoice : invoice?.id ?? null;
+    };
+
+    // The CRM invoice a charge paid, for the transaction page. This tenant's
+    // payments ledger answers first (_shared/charge-invoice-link.ts), and only a
+    // charge the ledger has no row for is looked up at Stripe. Best effort, like
+    // the page's other lookups: a failure is logged and the charge is shown with
+    // no invoice.
+    const crmInvoiceForCharge = async (charge: {
+      id: string;
+      payment_intent: string | { id: string } | null;
+    }): Promise<{ id: string; invoice_number: string | number | null } | null> => {
+      const pi = typeof charge.payment_intent === "string" ? charge.payment_intent : charge.payment_intent?.id ?? null;
+
+      // payments_stripe_charge_uk allows at most one row per charge.
+      const { data: byCharge, error: byChargeErr } = await supabase
+        .from("payments")
+        .select("invoice_id")
+        .eq("company_id", companyId)
+        .eq("stripe_charge_id", charge.id);
+      if (byChargeErr) {
+        console.error("[manage-invoices] charge ledger lookup failed; shown with no invoice", {
+          companyId,
+          chargeId: charge.id,
+          error: byChargeErr,
+        });
+        return null;
+      }
+      let link = ledgerInvoiceForCharge(byCharge ?? []);
+
+      if (!link.decided && pi) {
+        // Older rows recorded the payment intent rather than the charge.
+        const { data: byIntent, error: byIntentErr } = await supabase
+          .from("payments")
+          .select("invoice_id")
+          .eq("company_id", companyId)
+          .eq("stripe_payment_intent_id", pi);
+        if (byIntentErr) {
+          console.error("[manage-invoices] payment intent ledger lookup failed; shown with no invoice", {
+            companyId,
+            chargeId: charge.id,
+            error: byIntentErr,
+          });
+          return null;
+        }
+        link = ledgerInvoiceForCharge(byIntent ?? []);
+      }
+
+      let invoiceId = link.invoiceId;
+      if (!link.decided) {
+        // No ledger row at all: a payment on a Stripe-hosted invoice that was
+        // never recorded here as a payment.
+        let stripeInvoiceId: string | null;
+        try {
+          stripeInvoiceId = await stripeInvoiceIdForPaymentIntent(pi);
+        } catch (e) {
+          console.error("[manage-invoices] Stripe invoice lookup for a charge failed; shown with no invoice", {
+            companyId,
+            chargeId: charge.id,
+            error: describeError(e),
+          });
+          return null;
+        }
+        if (!stripeInvoiceId) return null;
+        const { data: byStripe, error: byStripeErr } = await supabase
+          .from("invoices")
+          .select("id")
+          .eq("company_id", companyId)
+          .eq("stripe_invoice_id", stripeInvoiceId)
+          .maybeSingle();
+        if (byStripeErr) {
+          console.error("[manage-invoices] invoice lookup by Stripe invoice failed; shown with no invoice", {
+            companyId,
+            chargeId: charge.id,
+            error: byStripeErr,
+          });
+          return null;
+        }
+        invoiceId = byStripe?.id ?? null;
+      }
+      if (!invoiceId) return null;
+
+      const { data: inv, error: invErr } = await supabase
+        .from("invoices")
+        .select("id, invoice_number")
+        .eq("id", invoiceId)
+        .eq("company_id", companyId)
+        .maybeSingle();
+      if (invErr) {
+        console.error("[manage-invoices] linked invoice lookup failed; shown with no invoice", {
+          companyId,
+          chargeId: charge.id,
+          error: invErr,
+        });
+        return null;
+      }
+      return inv ? { id: inv.id, invoice_number: inv.invoice_number ?? null } : null;
+    };
+
     // ── CREATE INVOICE ──
     if (action === "create") {
       const {
@@ -604,6 +718,12 @@ serve(async (req) => {
     // ── FINALIZE (SEND) INVOICE ──
     if (action === "finalize") {
       const { invoice_id } = body;
+      // InvoiceDetail's Mark as: Sent records that the office delivered the
+      // invoice itself, and tells the office no email was sent, so Stripe must
+      // not email it either (IP-38). The other callers of finalize (Save and
+      // Send, and the Send buttons on the invoice list and the customer's
+      // billing tab) mean send, and keep having Stripe email the hosted invoice.
+      const markOnly = body.mark_only === true;
       // status and amount_due are read so an invoice that has already gone out
       // is left alone, and so a Stripe twin's total can be compared with the
       // invoice's own before it is finalized. amount_paid is read so the write
@@ -643,7 +763,7 @@ serve(async (req) => {
           console.error("[manage-invoices] finalize: could not mark the invoice sent", { companyId, invoiceId: invoice_id, error: markErr });
           throw new Error("Could not mark the invoice as sent");
         }
-        return new Response(JSON.stringify({ success: true }), {
+        return new Response(JSON.stringify({ success: true, emailed: false }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
@@ -672,7 +792,13 @@ serve(async (req) => {
           );
         }
         try {
-          stripeInv = await stripe.invoices.finalizeInvoice(inv.stripe_invoice_id);
+          // auto_advance off for Mark as Sent, as send_portal_email does, so
+          // Stripe neither emails the finalized invoice now nor on its own
+          // schedule later.
+          stripeInv = await stripe.invoices.finalizeInvoice(
+            inv.stripe_invoice_id,
+            markOnly ? { auto_advance: false } : undefined,
+          );
         } catch (finalizeError) {
           const finalizeMsg = finalizeError instanceof Error ? finalizeError.message : String(finalizeError);
           if (
@@ -688,15 +814,21 @@ serve(async (req) => {
         }
       }
 
-      if (stripeInv.status === "open") {
+      // Stripe's send emails the customer the hosted invoice, so Mark as Sent
+      // skips it. emailed goes back in the response so a caller can say which
+      // one happened.
+      let emailed = false;
+      if (stripeInv.status === "open" && !markOnly) {
         try {
           await stripe.invoices.sendInvoice(inv.stripe_invoice_id);
+          emailed = true;
         } catch (sendError) {
           const sendMsg = sendError instanceof Error ? sendError.message : String(sendError);
           // Ignore duplicate-send errors so the endpoint remains idempotent
           if (!sendMsg.toLowerCase().includes("already")) {
             throw sendError;
           }
+          emailed = true;
         }
       }
 
@@ -730,7 +862,7 @@ serve(async (req) => {
         throw new Error("Could not mark the invoice as sent");
       }
 
-      return new Response(JSON.stringify({ success: true }), {
+      return new Response(JSON.stringify({ success: true, emailed }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
@@ -1034,10 +1166,16 @@ serve(async (req) => {
       if (!inv) throw new Error("Invoice not found");
 
       if (!inv.stripe_invoice_id) {
-        // No Stripe link — return current local status
-        return new Response(JSON.stringify({ status: inv.status, message: "No payment provider linked" }), {
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
+        // No Stripe link, so nothing is read or written. synced: false tells the
+        // screens to say so instead of "Status synced" (IP-39).
+        return new Response(
+          JSON.stringify({
+            status: inv.status,
+            synced: false,
+            message: "This invoice is not linked to Stripe, so there is nothing to sync.",
+          }),
+          { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
       }
 
       const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
@@ -1283,7 +1421,7 @@ serve(async (req) => {
 
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
-        .select("stripe_invoice_id, status, amount_paid")
+        .select("stripe_invoice_id, status, amount_paid, job_id")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
@@ -1384,6 +1522,54 @@ serve(async (req) => {
             stripeInvoiceId: stripeDraftId,
             error: describeError(e),
           });
+        }
+      }
+
+      // create moves a job to invoiced, drafts included, and nothing moved it
+      // back, so a job whose only invoice was deleted read Invoiced for good and
+      // never showed Requires Invoicing, which only a complete job does (XC-07).
+      // With no invoice left that bills it (a void one does not), it goes back to
+      // complete. The status it had before it was invoiced is not stored, and
+      // Invoiced and Complete are closed alike everywhere else, so this only
+      // brings back the flag.
+      //
+      // Not fatal: the invoice is already gone, and a retry would only be told
+      // it was not found.
+      // Only a job still at invoiced moves, so one the office has since moved by
+      // hand, or put in the trash, is left alone. A create for the same job
+      // between the count and the update can leave it complete with a live
+      // invoice; the job page and the Jobs list look for invoices before they
+      // flag it, so only the pipeline count would be off.
+      if (inv.job_id) {
+        const { count: liveInvoices, error: liveErr } = await supabase
+          .from("invoices")
+          .select("id", { count: "exact", head: true })
+          .eq("company_id", companyId)
+          .eq("job_id", inv.job_id)
+          .neq("status", "void");
+        if (liveErr || liveInvoices === null) {
+          console.error("[manage-invoices] invoice deleted, but its job's remaining invoices could not be counted; the job keeps its status", {
+            companyId,
+            invoiceId: invoice_id,
+            jobId: inv.job_id,
+            error: liveErr,
+          });
+        } else if (liveInvoices === 0) {
+          const { error: jobErr } = await supabase
+            .from("jobs")
+            .update({ status: "complete" })
+            .eq("id", inv.job_id)
+            .eq("company_id", companyId)
+            .eq("status", "invoiced")
+            .is("deleted_at", null);
+          if (jobErr) {
+            console.error("[manage-invoices] invoice deleted, but its job was not put back to complete", {
+              companyId,
+              invoiceId: invoice_id,
+              jobId: inv.job_id,
+              error: jobErr,
+            });
+          }
         }
       }
 
@@ -1795,6 +1981,92 @@ serve(async (req) => {
 
       const charges = await stripe.charges.list(params);
 
+      // Basil removed Charge.invoice (IP-17), so this sent invoice_id undefined
+      // for every charge. The invoice now comes from this tenant's payments
+      // ledger: by charge, then by payment intent for older rows. That is two
+      // reads for the page rather than a Stripe call per charge, so a payment on
+      // a Stripe-hosted invoice with no ledger row shows no invoice here; its
+      // transaction page still finds it. A failed read is logged and leaves the
+      // charges with no invoice rather than failing the list.
+      type ChargeRef = { id: string; payment_intent: string | { id: string } | null };
+      const intentOf = (ref: ChargeRef): string | null =>
+        typeof ref.payment_intent === "string" ? ref.payment_intent : ref.payment_intent?.id ?? null;
+      const chargeRefs = charges.data as ChargeRef[];
+      const linkedInvoiceIds = new Map<string, string>();
+      const linkedInvoices = new Map<string, { id: string; invoice_number: string | number | null }>();
+      if (chargeRefs.length > 0) {
+        const { data: byCharge, error: byChargeErr } = await supabase
+          .from("payments")
+          .select("stripe_charge_id, invoice_id")
+          .eq("company_id", companyId)
+          .in("stripe_charge_id", chargeRefs.map((ref) => ref.id));
+        if (byChargeErr) {
+          console.error("[manage-invoices] list_charges: charge ledger lookup failed; charges listed with no invoice", {
+            companyId,
+            error: byChargeErr,
+          });
+        } else {
+          const rowsByCharge = new Map<string, Array<{ invoice_id: string | null }>>();
+          for (const row of (byCharge ?? []) as Array<{ stripe_charge_id: string; invoice_id: string | null }>) {
+            rowsByCharge.set(row.stripe_charge_id, [...(rowsByCharge.get(row.stripe_charge_id) ?? []), row]);
+          }
+          const undecided: ChargeRef[] = [];
+          for (const ref of chargeRefs) {
+            const link = ledgerInvoiceForCharge(rowsByCharge.get(ref.id) ?? []);
+            if (link.invoiceId) linkedInvoiceIds.set(ref.id, link.invoiceId);
+            else if (!link.decided) undecided.push(ref);
+          }
+
+          const intentIds = [...new Set(undecided.map(intentOf).filter((pi): pi is string => !!pi))];
+          if (intentIds.length > 0) {
+            const { data: byIntent, error: byIntentErr } = await supabase
+              .from("payments")
+              .select("stripe_payment_intent_id, invoice_id")
+              .eq("company_id", companyId)
+              .in("stripe_payment_intent_id", intentIds);
+            if (byIntentErr) {
+              console.error("[manage-invoices] list_charges: payment intent ledger lookup failed; those charges listed with no invoice", {
+                companyId,
+                error: byIntentErr,
+              });
+            } else {
+              const rowsByIntent = new Map<string, Array<{ invoice_id: string | null }>>();
+              for (const row of (byIntent ?? []) as Array<{ stripe_payment_intent_id: string; invoice_id: string | null }>) {
+                rowsByIntent.set(row.stripe_payment_intent_id, [...(rowsByIntent.get(row.stripe_payment_intent_id) ?? []), row]);
+              }
+              for (const ref of undecided) {
+                const pi = intentOf(ref);
+                const link = ledgerInvoiceForCharge(pi ? rowsByIntent.get(pi) ?? [] : []);
+                if (link.invoiceId) linkedInvoiceIds.set(ref.id, link.invoiceId);
+              }
+            }
+          }
+
+          const invoiceIds = [...new Set(linkedInvoiceIds.values())];
+          if (invoiceIds.length > 0) {
+            const { data: invoiceRows, error: invoiceRowsErr } = await supabase
+              .from("invoices")
+              .select("id, invoice_number")
+              .eq("company_id", companyId)
+              .in("id", invoiceIds);
+            if (invoiceRowsErr) {
+              console.error("[manage-invoices] list_charges: linked invoice lookup failed; charges listed with no invoice", {
+                companyId,
+                error: invoiceRowsErr,
+              });
+            } else {
+              const byId = new Map(
+                ((invoiceRows ?? []) as Array<{ id: string; invoice_number: string | number | null }>).map((row) => [row.id, row]),
+              );
+              for (const [chargeId, invoiceId] of linkedInvoiceIds) {
+                const row = byId.get(invoiceId);
+                if (row) linkedInvoices.set(chargeId, { id: row.id, invoice_number: row.invoice_number ?? null });
+              }
+            }
+          }
+        }
+      }
+
       return new Response(JSON.stringify({
         charges: charges.data.map((c: any) => ({
           id: c.id,
@@ -1812,7 +2084,8 @@ serve(async (req) => {
           card_brand: c.payment_method_details?.card?.brand || null,
           card_last4: c.payment_method_details?.card?.last4 || null,
           description: c.description,
-          invoice_id: c.invoice,
+          invoice_id: linkedInvoices.get(c.id)?.id ?? null,
+          invoice_number: linkedInvoices.get(c.id)?.invoice_number ?? null,
           receipt_url: c.receipt_url,
           metadata: c.metadata,
         })),
@@ -3541,28 +3814,18 @@ serve(async (req) => {
       const { charge_id } = body;
       if (!charge_id) throw new Error("charge_id required");
 
+      // Only the customer is expanded. Basil removed Charge.invoice, and asking
+      // Stripe to expand it made this action fail for every charge, so the page
+      // read "Payment not found" (IP-17).
       const charge = await stripe.charges.retrieve(charge_id, {
-        expand: ["customer", "invoice"],
+        expand: ["customer"],
       });
 
       const customer = charge.customer as Stripe.Customer | null;
-      const invoice = charge.invoice as Stripe.Invoice | null;
       const pmd = charge.payment_method_details;
 
-      // Try to find internal invoice number
-      let invoiceNumber: string | null = null;
-      if (invoice?.id) {
-        const { data: inv, error: invErr } = await supabase
-          .from("invoices")
-          .select("invoice_number")
-          .eq("stripe_invoice_id", invoice.id)
-          .eq("company_id", companyId)
-          .maybeSingle();
-        if (invErr) {
-          console.error("[manage-invoices] invoice-number lookup failed; the receipt shows no invoice number", { companyId, error: invErr });
-        }
-        if (inv) invoiceNumber = String(inv.invoice_number);
-      }
+      // The CRM invoice the charge paid, which the page opens by its id.
+      const linked = await crmInvoiceForCharge(charge);
 
       // Build billing address
       let billingAddress: string | null = null;
@@ -3613,8 +3876,8 @@ serve(async (req) => {
           card_exp_year: pmd?.card?.exp_year || null,
           card_name: charge.billing_details?.name || null,
           description: charge.description,
-          invoice_id: invoice?.id || null,
-          invoice_number: invoiceNumber,
+          invoice_id: linked?.id ?? null,
+          invoice_number: linked?.invoice_number != null ? String(linked.invoice_number) : null,
           receipt_url: charge.receipt_url,
           billing_address: billingAddress,
           metadata: charge.metadata || null,
@@ -3990,11 +4253,21 @@ serve(async (req) => {
             });
           } else {
             // Rows written before payments.invoice_id was populated only know the
-            // Stripe invoice, so fall back to matching on that. A held payment's
-            // row has invoice_id null on purpose and no Stripe invoice, so it
-            // never reaches the invoice it was held off.
+            // Stripe invoice, so fall back to matching on that. Basil removed
+            // Charge.invoice (IP-17), so the Stripe invoice is the one Stripe's
+            // invoice payments name for the charge's payment intent. A held
+            // payment's row has invoice_id null on purpose and no Stripe invoice,
+            // so it never reaches the invoice it was held off.
+            //
+            // A failed lookup is not handled here, on purpose. The refund has
+            // settled at Stripe and the ledger row has moved, so the failure has
+            // to reach the reconciliation response below (ledger_recorded true).
+            // Read as "no linked invoice", it would answer 200 with the invoice
+            // still showing the refunded money as paid, and the webhook would
+            // find the ledger recorded and never repair it.
             const charge = expandedCharge ?? await stripe.charges.retrieve(charge_id);
-            const stripeInvoiceId = typeof charge.invoice === "string" ? charge.invoice : charge.invoice?.id;
+            const pi = typeof charge.payment_intent === "string" ? charge.payment_intent : charge.payment_intent?.id ?? null;
+            const stripeInvoiceId = await stripeInvoiceIdForPaymentIntent(pi);
             let matchedInvoiceId: string | null = null;
             if (stripeInvoiceId) {
               const { data, error } = await supabase

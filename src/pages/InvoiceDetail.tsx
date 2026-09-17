@@ -35,6 +35,7 @@ import { useOfflineSync } from "@/hooks/useOfflineSync";
 import { WifiOff } from "lucide-react";
 import { parseDateOnly } from "@/lib/date-only";
 import { extractEdgeFunctionError } from "@/lib/edge-errors";
+import { syncResultToast } from "@/lib/invoice-sync-toast";
 
 const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: string }> = {
   draft: { label: "Draft", dotColor: "bg-muted-foreground", bgColor: "bg-muted" },
@@ -235,22 +236,27 @@ export default function InvoiceDetail() {
     setActionLoading(action);
     try {
       const { data, error } = await supabase.functions.invoke("manage-invoices", {
-        body: { action, invoice_id: id },
+        // finalize from this page is Mark as: Sent, so mark_only has the
+        // function finalize a Stripe twin without Stripe emailing it (IP-38).
+        body: { action, invoice_id: id, ...(action === "finalize" ? { mark_only: true } : {}) },
       });
       // The function's own words ("The Stripe copy of this invoice has a
       // different total...", "This invoice changed while it was syncing..."),
       // not the SDK's "Edge Function returned a non-2xx status code".
       if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
-      toast({
-        // "Marked as sent", not "Invoice sent". finalize does NOT email anyone —
-        // it records that the invoice went out. Saying "sent" here is how the
-        // office ends up believing a customer was contacted when they were not.
-        title:
-          action === "finalize" ? "Marked as sent"
-          : action === "sync" ? "Status synced"
-          : "Invoice voided",
-        description: action === "finalize" ? "No email was sent — use Send to email the customer." : undefined,
-      });
+      if (action === "sync") {
+        // What the sync did, not "Status synced" for an invoice with nothing to
+        // sync (IP-39).
+        toast(syncResultToast(data));
+      } else {
+        toast({
+          // "Marked as sent", not "Invoice sent". finalize does NOT email anyone —
+          // it records that the invoice went out. Saying "sent" here is how the
+          // office ends up believing a customer was contacted when they were not.
+          title: action === "finalize" ? "Marked as sent" : "Invoice voided",
+          description: action === "finalize" ? "No email was sent — use Send to email the customer." : undefined,
+        });
+      }
       queryClient.invalidateQueries({ queryKey: ["invoice", id] });
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
     } catch (err: any) {

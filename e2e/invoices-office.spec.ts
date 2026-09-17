@@ -2073,7 +2073,9 @@ test.describe("invoices office: desktop", () => {
     const finalized = functionResponse(page, "manage-invoices", "finalize");
     await page.getByRole("menuitem", { name: "Sent", exact: true }).click();
     expect((await finalized).status()).toBe(200);
-    expect(tap.last("manage-invoices", "finalize")?.body).toEqual({ action: "finalize", invoice_id: draft.id });
+    // mark_only has manage-invoices finalize a Stripe twin without Stripe
+    // emailing the customer (IP-38); this invoice has no twin, so nothing is.
+    expect(tap.last("manage-invoices", "finalize")?.body).toEqual({ action: "finalize", invoice_id: draft.id, mark_only: true });
     await expect(page.getByRole("status").filter({ hasText: "No email was sent" }).first()).toBeVisible();
     await expect.poll(async () => (await readInvoice(page, draft.id))?.status).toBe("sent");
     expect(tap.deliveriesSince(beforeMark), "Mark as Sent contacted the customer").toEqual([]);
@@ -2395,7 +2397,7 @@ test.describe("invoices office: phone", () => {
   }) => {
     test.fail(
       test.info().project.name === "mobile",
-      "Known bug T-invoices-office-16: after texting a draft the invoice page still reads Draft and offers Send Invoice again, and Sync Status toasts 'Status synced' for an invoice with nothing to sync",
+      "Known bug T-invoices-office-16: after texting a draft the invoice page still reads Draft and offers Send Invoice again",
     );
     test.setTimeout(180_000);
     const cust = await seedCustomer(page, "phonesms", true);

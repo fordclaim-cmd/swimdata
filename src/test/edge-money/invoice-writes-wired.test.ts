@@ -34,6 +34,7 @@ const read = (rel: string): string => readFileSync(path.join(ROOT, rel), "utf8")
 const MANAGE_INVOICES = "supabase/functions/manage-invoices/index.ts";
 const RECURRING = "supabase/functions/generate-recurring-invoices/index.ts";
 const INVOICE_DETAIL = "src/pages/InvoiceDetail.tsx";
+const CUSTOMER_DETAIL = "src/pages/CustomerDetail.tsx";
 
 /** The lines from the one starting with `start` up to (not including) the next one starting with `end`. */
 function slice(src: string, start: string, end: string, where: string): string {
@@ -225,6 +226,27 @@ describe("finalize: an issued invoice is left alone and the local total is never
     expect(b).not.toContain("amount_due: stripeInv.amount_due");
   });
 
+  it("Mark as Sent finalizes a Stripe twin without having Stripe email the customer (IP-38)", () => {
+    const b = block();
+    at(b, "body.mark_only === true", "finalize");
+    const finalize = at(b, "finalizeInvoice(", "finalize");
+    const finalizeCall = b.slice(finalize, b.indexOf(";", finalize));
+    expect(finalizeCall, "a marked-only twin is finalized with automatic emails on").toMatch(
+      /markOnly \? \{ auto_advance: false \}/,
+    );
+    const send = at(b, "sendInvoice(", "finalize");
+    const guard = b.lastIndexOf("if (", send);
+    const condition = b.slice(guard, b.indexOf("{", guard));
+    expect(condition, "Stripe's send is not skipped for Mark as Sent").toContain("!markOnly");
+    expect(b.slice(at(b, "return new Response", "finalize", send)), "the response does not say whether Stripe emailed").toContain(
+      "emailed",
+    );
+
+    const src = read(INVOICE_DETAIL);
+    const handleAction = slice(src, "const handleAction = async", "const handleWriteOff = async", INVOICE_DETAIL);
+    at(handleAction, "mark_only: true", "InvoiceDetail handleAction");
+  });
+
   it("every status write is conditional on draft and checked", () => {
     const b = block();
     const updates = [...b.matchAll(/\.update\(/g)];
@@ -283,5 +305,20 @@ describe("InvoiceDetail shows the function's words, not the SDK's status line", 
     const email = slice(src, "<InvoiceEmailDialog", "<InvoiceSmsDialog", INVOICE_DETAIL);
     at(email, "extractEdgeFunctionError(", "the email dialog");
     at(email, "data?.warning", "the email dialog");
+  });
+
+  it("Sync reports what the sync did, on the invoice page and the customer's billing tab (IP-39)", () => {
+    const src = read(INVOICE_DETAIL);
+    const handleAction = slice(src, "const handleAction = async", "const handleWriteOff = async", INVOICE_DETAIL);
+    at(handleAction, "syncResultToast(", "InvoiceDetail handleAction");
+    expect(handleAction, "InvoiceDetail still says Status synced whatever the sync did").not.toContain(
+      ': action === "sync" ? "Status synced"',
+    );
+    at(read(CUSTOMER_DETAIL), "syncResultToast(", CUSTOMER_DETAIL);
+
+    const sync = action("sync", "void");
+    const noLink = at(sync, "if (!inv.stripe_invoice_id) {", "sync");
+    const noLinkBranch = sync.slice(noLink, at(sync, "stripe.invoices.retrieve(", "sync", noLink));
+    expect(noLinkBranch, "an unlinked invoice's sync does not say nothing was synced").toContain("synced: false");
   });
 });
