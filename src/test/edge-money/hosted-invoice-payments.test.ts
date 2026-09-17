@@ -5,7 +5,6 @@ import {
   type HostedLedgerRow,
   hostedInvoiceLedgerRows,
   hostedInvoiceSettlement,
-  hostedInvoiceSyncStatus,
   hostedPaymentMethod,
   matchBookedHostedRows,
 } from "../../../supabase/functions/_shared/hosted-invoice-payments";
@@ -276,32 +275,5 @@ describe("hostedInvoiceSettlement", () => {
   it("an already-paid invoice redelivered is left alone", () => {
     const s = hostedInvoiceSettlement({ ...base, localStatus: "paid", localPaidCents: 10_000, refundedCents: 0 });
     expect(s).toMatchObject({ kind: "apply", raisesPaid: false, status: null, changed: false });
-  });
-});
-
-describe("hostedInvoiceSyncStatus", () => {
-  const settle = (localStatus: string | null, localPaidCents: number, refundedCents: number, stripePaidCents = 10_000) =>
-    hostedInvoiceSettlement({
-      localStatus,
-      localPaidCents,
-      amountDueCents: 10_000,
-      stripePaidCents,
-      stripeSaysPaid: stripePaidCents >= 10_000,
-      refundedCents,
-    });
-
-  it("takes money statuses from the refund-netted figures, never from Stripe's word alone", () => {
-    expect(hostedInvoiceSyncStatus("paid", settle("partially_refunded", 6_000, 4_000))).toBeNull();
-    expect(hostedInvoiceSyncStatus("paid", settle("partial", 8_000, 4_000))).toBe("partial");
-    expect(hostedInvoiceSyncStatus("paid", settle("sent", 0, 0))).toBe("paid");
-    expect(hostedInvoiceSyncStatus("sent", settle("paid", 10_000, 0, 0))).toBeNull();
-  });
-
-  it("passes Stripe's non-money decisions through, and moves nothing for held or unmapped", () => {
-    expect(hostedInvoiceSyncStatus("void", settle("sent", 0, 0, 0))).toBe("void");
-    expect(hostedInvoiceSyncStatus("draft", settle("sent", 0, 0, 0))).toBe("draft");
-    expect(hostedInvoiceSyncStatus("bad_debt", settle("sent", 0, 0, 0))).toBe("bad_debt");
-    expect(hostedInvoiceSyncStatus("paid", settle("void", 0, 0))).toBeNull();
-    expect(hostedInvoiceSyncStatus(null, settle("sent", 0, 0))).toBeNull();
   });
 });

@@ -206,3 +206,73 @@ describe("mergeStripeInvoiceSync: status", () => {
     expect(mergeStripeInvoiceSync(local("sent", 10_000, 0), stripe("open", 10_000, 0)).patch.status).toBe("sent");
   });
 });
+
+describe("mergeStripeInvoiceSync: a Stripe-hosted figure netted of the refunds recorded here (XC-06)", () => {
+  // Sync hands the merge Stripe's amount_paid LESS the refunds recorded on the
+  // hosted invoice's own payments rows (hostedInvoiceSettlement.netStripeCents),
+  // and 0 for money held off a void invoice. These are the cases the XC-06
+  // sync status rule pinned before the two lanes were merged.
+  const netted = (status: string | null, amount_due: number, net_paid: number, paid_at_unix: number | null = null) => ({
+    ...stripe(status, amount_due, net_paid, paid_at_unix),
+    refunds_netted: true,
+  });
+
+  it("a $100 hosted payment refunded $40 stays partially refunded at $60", () => {
+    const merge = mergeStripeInvoiceSync(local("partially_refunded", 10_000, 6_000), netted("paid", 10_000, 6_000));
+    expect(merge.patch).toEqual({ amount_due: 10_000, amount_paid: 6_000 });
+    expect(merge.resultStatus).toBe("partially_refunded");
+    expect(merge.statusSynced).toBe(false);
+  });
+
+  it("a full refund stays refunded", () => {
+    const merge = mergeStripeInvoiceSync(local("refunded", 10_000, 0), netted("paid", 10_000, 0, 1_790_000_000));
+    expect(merge.patch).toEqual({ amount_due: 10_000, amount_paid: 0 });
+    expect(merge.resultStatus).toBe("refunded");
+  });
+
+  it("cash taken after a refund is not raised back to Stripe's gross", () => {
+    const merge = mergeStripeInvoiceSync(local("partial", 10_000, 8_000), netted("paid", 10_000, 6_000));
+    expect(merge.patch).toEqual({ amount_due: 10_000, amount_paid: 8_000, status: "partial" });
+  });
+
+  it("a new Stripe payment after a refund lands net of that refund", () => {
+    const merge = mergeStripeInvoiceSync(local("refunded", 10_000, 0), netted("paid", 10_000, 4_000));
+    expect(merge.patch).toEqual({ amount_due: 10_000, amount_paid: 4_000, status: "partial" });
+    expect(merge.statusSynced).toBe(true);
+  });
+
+  it("a written-off invoice Stripe then collected in full is a recovery, marked paid", () => {
+    const merge = mergeStripeInvoiceSync(local("bad_debt", 10_000, 0), netted("paid", 10_000, 10_000, 1_790_000_000));
+    expect(merge.patch).toEqual({
+      amount_due: 10_000,
+      amount_paid: 10_000,
+      status: "paid",
+      paid_at: new Date(1_790_000_000 * 1000).toISOString(),
+    });
+  });
+
+  it("a written-off invoice whose twin was voided, with no new money, stays bad debt", () => {
+    const merge = mergeStripeInvoiceSync(local("bad_debt", 10_000, 0), netted("void", 10_000, 0));
+    expect(merge.patch.status).toBeUndefined();
+    expect(merge.resultStatus).toBe("bad_debt");
+  });
+
+  it("money held off a void invoice (handed in as 0) moves nothing", () => {
+    const merge = mergeStripeInvoiceSync(local("void", 10_000, 0), netted("paid", 10_000, 0));
+    expect(merge.patch).toEqual({ amount_due: 10_000, amount_paid: 0 });
+    expect(merge.resultStatus).toBe("void");
+    // Even a figure above the one here never revives a void invoice.
+    expect(mergeStripeInvoiceSync(local("void", 10_000, 0), netted("paid", 10_000, 10_000)).patch.status).toBeUndefined();
+  });
+
+  it("an invoice paid at the counter is not demoted by a Stripe invoice that saw nothing", () => {
+    const merge = mergeStripeInvoiceSync(local("paid", 10_000, 10_000), netted("open", 10_000, 0));
+    expect(merge.patch).toEqual({ amount_due: 10_000, amount_paid: 10_000, status: "paid" });
+  });
+
+  it("an issued invoice is still never demoted to draft", () => {
+    const merge = mergeStripeInvoiceSync(local("sent", 10_000, 0), netted("draft", 10_000, 0));
+    expect(merge.patch.status).toBeUndefined();
+    expect(merge.resultStatus).toBe("sent");
+  });
+});
