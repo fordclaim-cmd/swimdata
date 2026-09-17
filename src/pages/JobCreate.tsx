@@ -21,7 +21,7 @@ import CustomerCombobox from "@/components/CustomerCombobox";
 import { reportDbError } from "@/lib/db-errors";
 import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { fetchRouteTechs } from "@/lib/route-techs";
-import { catalogRowFromJobLine } from "@/lib/job-form";
+import { catalogRowFromJobLine, jobDescriptionOnSave } from "@/lib/job-form";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -440,11 +440,15 @@ export default function JobCreate() {
     // Carried through unchanged — including the legacy maintenance types — so
     // editing an old job does not rewrite what kind of job it was.
     setJobSubType(sourceJob.job_type || "service_call");
+    // The description comes back through Instructions, which the save writes
+    // first. It used to ride on the summary line instead, and only when the job
+    // had a price, so a $0 job lost it on its first edit.
+    setInstructions(sourceJob.description || "");
     if (sourceJob.estimated_cost) {
       setLineItems([{
         id: crypto.randomUUID(),
         name: sourceJob.title || "",
-        description: sourceJob.description || "",
+        description: "",
         quantity: 1,
         unit_cost: Number(sourceJob.actual_cost) || 0,
         unit_price: Number(sourceJob.estimated_cost) || 0,
@@ -599,7 +603,10 @@ export default function JobCreate() {
 
     const jobData = {
       title,
-      description: lineItems.filter((li) => li.description).map((li) => li.description).join("\n") || null,
+      // Instructions and the line descriptions. Instructions used to be
+      // collected and thrown away, which lost a converted work order's
+      // reported problem and anything typed into Edit Job.
+      description: jobDescriptionOnSave(instructions, lineItems),
       customer_id: customerId,
       property_id: locationId || null,
       assigned_agent_id: teamMembers[0] || null,
@@ -1179,6 +1186,16 @@ export default function JobCreate() {
 
           {/* Title */}
           <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Title" className="mb-4 text-base" />
+          {/* Convert to Job fills this from the work order's reported problem,
+              and the save writes it to the job's description. A value the form
+              saves has to be visible where it is saved; the create layout used
+              to have no box for it at all. */}
+          <Textarea
+            value={instructions}
+            onChange={(e) => setInstructions(e.target.value)}
+            placeholder="Instructions"
+            className="mb-4 min-h-[80px]"
+          />
 
           {/* Client + Property row */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">

@@ -1822,8 +1822,8 @@ export default function JobDetail() {
       >
         <div className="min-w-0 space-y-6">
           {/* Instructions, not notes — jobs.description is written by JobCreate
-              from the line-item descriptions. The whole card is omitted when
-              empty, exactly as before. */}
+              from its Instructions box plus the line-item descriptions. The
+              whole card is omitted when empty, exactly as before. */}
           {job.description && (
             <Card>
               <CardContent className="p-4 md:p-6">

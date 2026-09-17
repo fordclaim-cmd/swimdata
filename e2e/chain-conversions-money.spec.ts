@@ -1033,7 +1033,7 @@ test.describe("work order -> job (desktop and phone)", () => {
   }, testInfo) => {
     test.fail(
       true,
-      "Known bug T-chain-conversions-money-11, T-chain-conversions-money-12, T-chain-conversions-money-13: the work order's description is prefilled into Instructions but never saved on the job, and a work order with no client sends customer=null and posts it",
+      "Known bug T-chain-conversions-money-12, T-chain-conversions-money-13: a work order with no client sends customer=null, and Save Job posts it instead of asking for a client",
     );
     test.setTimeout(240_000);
     const fence = await Fence.install(page);
@@ -1085,8 +1085,7 @@ test.describe("work order -> job (desktop and phone)", () => {
     expect
       .soft(
         job.description ?? "",
-        "the customer's reported problem was lost: JobCreate prefills it into Instructions (JobCreate.tsx:335) " +
-          "but builds jobs.description only from line items (:563)",
+        "the customer's reported problem was lost: JobCreate prefills it into Instructions, but the saved job's description does not carry it",
       )
       .toContain(problem);
 
