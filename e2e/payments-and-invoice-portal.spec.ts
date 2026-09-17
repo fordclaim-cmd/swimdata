@@ -1527,10 +1527,6 @@ test.describe("portal: the homeowner's invoice list and invoice page", () => {
   test("the list groups invoices by what is actually owed and shows each card's balance", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-payments-and-invoice-portal-29, T-payments-and-invoice-portal-30: the portal lists fully refunded and written-off invoices under Open as money owed, and a part-paid card shows its total instead of its balance",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const token = await seedPortalToken(page, customer.id);

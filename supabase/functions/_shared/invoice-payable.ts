@@ -72,6 +72,35 @@ export function portalInvoiceStanding(inv: {
   return { kind: "closed", status: status || "unknown" };
 }
 
+export type PortalInvoiceListGroup = "past_due" | "open" | "paid" | "closed";
+
+/**
+ * Which section of the homeowner's invoice list an invoice goes under, or null
+ * for one the list does not show.
+ *
+ * IP-19. The list filed anything not "paid" with `amount_due - amount_paid > 0`
+ * as owed. A written-off invoice keeps its balance, and a manual refund puts
+ * amount_paid back to 0 and leaves amount_due, so both were listed under Open or
+ * Past due at full value. The list now asks the same standing the invoice page
+ * does, so the two cannot disagree: only a payable invoice is owed, and only a
+ * payable invoice can be past due. Void, bad_debt, refunded and any status this
+ * code does not know go under "closed".
+ *
+ * `dueDateMs` is parsed by the caller (the page reads due_date as a local date),
+ * and null means the invoice has no due date.
+ */
+export function portalInvoiceListGroup(
+  inv: { status: string | null; amount_due: number | null; amount_paid: number | null },
+  dueDateMs: number | null,
+  nowMs: number,
+): PortalInvoiceListGroup | null {
+  const standing = portalInvoiceStanding(inv);
+  if (standing.kind === "hidden") return null;
+  if (standing.kind === "payable") return dueDateMs !== null && dueDateMs < nowMs ? "past_due" : "open";
+  if (standing.kind === "paid") return "paid";
+  return "closed";
+}
+
 /**
  * The statuses a payment that has ALREADY SETTLED is applied to.
  *
