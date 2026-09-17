@@ -107,7 +107,8 @@ const categoryConfig: Record<Category, {
 };
 
 const categoryKeys: Category[] = ["pools", "requests", "quotes", "jobs", "invoices", "clients"];
-const techCategoryKeys: Category[] = ["pools", "requests", "clients"];
+// Quotes, Jobs and Invoices are owner and dispatcher lists (see the sidebar).
+const sharedCategoryKeys: Category[] = ["pools", "requests", "clients"];
 
 const statusDisplay: Record<string, { label: string; dot: string }> = {
   lead: { label: "Lead", dot: "bg-[hsl(45,80%,50%)]" },
@@ -153,8 +154,15 @@ const ID_CHUNK = 200;
 
 export default function Search() {
   const [searchParams] = useSearchParams();
-  const { user, isAdmin, isManager } = useAuth();
-  const isTech = !!user && !isAdmin && !isManager;
+  const { user, isAdmin, isManager, isOffice, isReporter } = useAuth();
+  // Only a technician's search is fenced to their own route. Office and
+  // read-only staff read the whole company, as their Clients and Pools lists
+  // do; the old "not an owner or dispatcher" test left them searching the pools
+  // assigned to them, which for office staff is none. A role that has not
+  // resolved yet stays fenced. Quotes, Jobs and Invoices follow the sidebar,
+  // which offers them to owners and dispatchers only.
+  const isTech = !!user && !isAdmin && !isManager && !isOffice && !isReporter;
+  const seesBackOffice = isAdmin || isManager;
   const [query, setQuery] = useState(searchParams.get("q") || "");
   const initialCategory = searchParams.get("category") as Category | null;
   const [activeCategory, setActiveCategory] = useState<Category | null>(initialCategory);
@@ -173,32 +181,53 @@ export default function Search() {
   // six datasets below are ranged rather than fetched in one shot. They sort by
   // id, not updated_at: ranging needs a unique key or pages overlap, and the
   // results list is re-sorted by updated_at client-side anyway.
+  //
+  // Every key below carries the signed-in user. The query cache outlives a
+  // sign-out and the next sign-in does not reload the page, so a result cached
+  // for one person must never be served to whoever signs in next on the same
+  // device, possibly in another company.
   const { data: locations } = useQuery({
-    queryKey: ["search-locations", isTech ? user?.id : "all"],
+    queryKey: ["search-locations", user?.id ?? null, isTech ? "mine" : "all"],
     queryFn: async () => {
-      const rows = await paginateAll<any>((from, to) => {
-        let q = supabase.from("locations").select("id, name, address, active, customer_id, assigned_agent_id, day_of_week, customers(name), route_assignments(agent_id, day_of_week, active, updated_at), updated_at").order("id").range(from, to);
-        if (isTech && user) q = q.eq("assigned_agent_id", user.id);
-        return q as any;
-      });
+      if (isTech && user) {
+        // Scoped on the embed, as fetchMyLocations does: the view's
+        // assigned_agent_id is only the oldest active assignment's agent, so a
+        // pool shared across days dropped out for every other tech. The pool's
+        // own active flag is left alone so the Inactive pill still works, and a
+        // failed read throws instead of reading as "no pools".
+        return await paginateAll((from, to) =>
+          supabase
+            .from("locations")
+            .select("id, name, address, active, customer_id, assigned_agent_id, day_of_week, customers(name), route_assignments!inner(agent_id, day_of_week, active, updated_at), updated_at")
+            .eq("route_assignments.agent_id", user.id)
+            .eq("route_assignments.active", true)
+            .order("id")
+            .range(from, to)
+        );
+      }
+      const rows = await paginateAll<any>((from, to) =>
+        supabase.from("locations").select("id, name, address, active, customer_id, assigned_agent_id, day_of_week, customers(name), route_assignments(agent_id, day_of_week, active, updated_at), updated_at").order("id").range(from, to) as any
+      );
       return rows || [];
     },
   });
 
   const { names: techNames, isLoading: techNamesLoading } = useTechNamesWithStatus();
 
+  // Null until a technician's pools have loaded, so the scoped queries below
+  // wait for them instead of firing once with an empty list.
   const assignedPropertyIds = useMemo(
-    () => (isTech ? (locations || []).map((l: any) => l.id) : null),
+    () => (isTech && locations ? locations.map((l: any) => l.id) : null),
     [isTech, locations]
   );
   const assignedCustomerIds = useMemo(
-    () => (isTech ? Array.from(new Set((locations || []).map((l: any) => l.customer_id).filter(Boolean))) : null),
+    () => (isTech && locations ? Array.from(new Set(locations.map((l: any) => l.customer_id).filter(Boolean))) : null),
     [isTech, locations]
   );
 
   const { data: customers } = useQuery({
-    queryKey: ["search-customers", isTech ? assignedCustomerIds : "all"],
-    enabled: !isTech || !!assignedCustomerIds,
+    queryKey: ["search-customers", user?.id ?? null, isTech ? assignedCustomerIds : "all"],
+    enabled: !isTech || assignedCustomerIds !== null,
     queryFn: async () => {
       if (isTech && (!assignedCustomerIds || assignedCustomerIds.length === 0)) return [];
       // No locations(address) embed here: the pools query above already loads
@@ -236,23 +265,30 @@ export default function Search() {
   }, [locations]);
 
   const { data: requests } = useQuery({
-    queryKey: ["search-requests", isTech ? assignedPropertyIds : "all"],
-    enabled: !isTech || !!assignedPropertyIds,
+    queryKey: ["search-requests", user?.id ?? null, isTech ? assignedPropertyIds : "all"],
+    enabled: !isTech || assignedPropertyIds !== null,
     queryFn: async () => {
-      if (isTech && (!assignedPropertyIds || assignedPropertyIds.length === 0)) return [];
       const cols = "id, title, status, requested_date, updated_at, customers(name), locations(address)";
-      if (isTech && assignedPropertyIds) {
+      if (isTech && user && assignedPropertyIds) {
+        // Work assigned to them directly, pool or not. A work order at a lead's
+        // or client's address has no property, so it matched no chunk below and
+        // a technician with no pools never got this far at all.
+        const assigned = await paginateAll((from, to) =>
+          supabase.from("work_orders").select(cols).eq("assigned_to", user.id).order("id").range(from, to)
+        );
+        // Keyed by id: a work order assigned to them at one of their pools is
+        // found by both reads.
+        const byId = new Map(assigned.map((r) => [r.id, r]));
         // Unlike the customers query, one property can own many work orders, so
         // each chunk still has to page past the 1000-row cap on its own.
-        const rows: any[] = [];
         for (let i = 0; i < assignedPropertyIds.length; i += ID_CHUNK) {
           const chunk = assignedPropertyIds.slice(i, i + ID_CHUNK) as string[];
           const page = await paginateAll<any>((from, to) =>
             supabase.from("work_orders").select(cols).in("property_id", chunk).order("id").range(from, to) as any
           );
-          rows.push(...page);
+          page.forEach((r) => byId.set(r.id, r));
         }
-        return rows;
+        return [...byId.values()];
       }
       const rows = await paginateAll<any>((from, to) =>
         supabase.from("work_orders").select(cols).order("id").range(from, to) as any
@@ -262,8 +298,8 @@ export default function Search() {
   });
 
   const { data: quotes } = useQuery({
-    queryKey: ["search-quotes"],
-    enabled: !isTech,
+    queryKey: ["search-quotes", user?.id ?? null],
+    enabled: seesBackOffice,
     queryFn: async () => {
       return await paginateAll<any>((from, to) =>
         supabase.from("quotes").select("id, subject, status, amount_total, updated_at, customers(name), locations(address)").order("id").range(from, to)
@@ -272,8 +308,8 @@ export default function Search() {
   });
 
   const { data: jobs } = useQuery({
-    queryKey: ["search-jobs"],
-    enabled: !isTech,
+    queryKey: ["search-jobs", user?.id ?? null],
+    enabled: seesBackOffice,
     queryFn: async () => {
       return await paginateAll<any>((from, to) =>
         supabase.from("jobs").select("id, title, status, estimated_cost, scheduled_date, updated_at, customers(name), locations(address)").is("deleted_at", null).order("id").range(from, to)
@@ -282,8 +318,8 @@ export default function Search() {
   });
 
   const { data: invoices } = useQuery({
-    queryKey: ["search-invoices"],
-    enabled: !isTech,
+    queryKey: ["search-invoices", user?.id ?? null],
+    enabled: seesBackOffice,
     queryFn: async () => {
       // No locations(address) embed: invoices.property_id has no foreign key to
       // properties, so PostgREST rejects the join with PGRST200 and this whole
@@ -382,7 +418,7 @@ export default function Search() {
       });
     }
 
-    if ((!cat || cat === "quotes") && !isTech) {
+    if ((!cat || cat === "quotes") && seesBackOffice) {
       (quotes || []).forEach((qt: any) => {
         if (sub && qt.status !== sub) return;
         if (!q || qt.subject?.toLowerCase().includes(q) || qt.customers?.name?.toLowerCase().includes(q)) {
@@ -393,7 +429,7 @@ export default function Search() {
       });
     }
 
-    if ((!cat || cat === "jobs") && !isTech) {
+    if ((!cat || cat === "jobs") && seesBackOffice) {
       (jobs || []).forEach((j: any) => {
         if (sub && j.status !== sub) return;
         if (!q || j.title?.toLowerCase().includes(q) || j.customers?.name?.toLowerCase().includes(q)) {
@@ -402,7 +438,7 @@ export default function Search() {
       });
     }
 
-    if ((!cat || cat === "invoices") && !isTech) {
+    if ((!cat || cat === "invoices") && seesBackOffice) {
       (invoices || []).forEach((inv: any) => {
         if (sub && inv.status !== sub) return;
         if (!q || inv.customers?.name?.toLowerCase().includes(q) || `#${inv.invoice_number}`.includes(q)) {
@@ -420,7 +456,7 @@ export default function Search() {
     all.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
 
     return all;
-  }, [query, activeCategory, activeSubFilter, customers, locations, requests, quotes, jobs, invoices, isTech, techNames, techNamesLoading]);
+  }, [query, activeCategory, activeSubFilter, customers, locations, requests, quotes, jobs, invoices, seesBackOffice, techNames, techNamesLoading]);
 
   const { visibleItems, hasMore, sentinelRef, totalCount } = useInfiniteScroll(results);
 
@@ -505,7 +541,7 @@ export default function Search() {
             </>
           ) : (
             /* Category selector pills */
-            (isTech ? techCategoryKeys : categoryKeys).map((key) => {
+            (seesBackOffice ? categoryKeys : sharedCategoryKeys).map((key) => {
               const cfg = categoryConfig[key];
               const Icon = cfg.icon;
               return (

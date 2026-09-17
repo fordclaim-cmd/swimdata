@@ -260,13 +260,16 @@ const CustomerRow = React.memo(function CustomerRow({
 });
 
 export default function Customers() {
-  const { user, isAdmin, isManager } = useAuth();
+  const { user, isAdmin, isManager, isOffice, isReporter } = useAuth();
   const { hasPermission } = usePermissions();
   const canCreateClient = hasPermission(PERMISSION_KEYS.CUSTOMERS_CREATE);
   const canEdit = isAdmin || isManager;
   // Mass/bulk actions (multi-select, select all) are admin-only.
   const canBulk = isAdmin;
-  const isTech = !isAdmin && !isManager;
+  // Only technicians are limited to the clients on their route. Office and
+  // read-only seats see the company's clients; they hold no route, so the
+  // technician fence left them an empty list.
+  const isTech = !isAdmin && !isManager && !isOffice && !isReporter;
   const { toast } = useToast();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
