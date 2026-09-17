@@ -13,6 +13,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "@/hooks/use-toast";
 import { parseDateOnly } from "@/lib/date-only";
+import { portalInvoiceStanding } from "../../../supabase/functions/_shared/invoice-payable";
 
 const FN_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/client-portal`;
 const ANON = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
@@ -309,6 +310,9 @@ function InvoicesList({ token, onOpen }: { token: string; onOpen: (id: string) =
 
 function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { token: string; invoiceId: string; onBack: () => void; company: any; stripePromise: Promise<Stripe | null> | null }) {
   const [data, setData] = useState<any>(null);
+  // A draft opened by its link answers 404 now, and a failed read 503. The
+  // rejection used to go unhandled and the spinner never stopped.
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [clientSecret, setClientSecret] = useState<string | null>(null);
   const [savedMethod, setSavedMethod] = useState(false);
   const [intentId, setIntentId] = useState<string | null>(null);
@@ -320,7 +324,12 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   const [surchargePct, setSurchargePct] = useState<number | null>(null);
   const [totalCents, setTotalCents] = useState(0);
 
-  useEffect(() => { call(token, "get_invoice", { invoice_id: invoiceId }).then(setData); }, [token, invoiceId]);
+  useEffect(() => {
+    setLoadError(null);
+    call(token, "get_invoice", { invoice_id: invoiceId })
+      .then(setData)
+      .catch((e: unknown) => setLoadError(e instanceof Error ? e.message : "Could not load this invoice"));
+  }, [token, invoiceId]);
 
   const ensureIntent = async () => {
     if (creatingIntent) return;
@@ -345,17 +354,47 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
       setCreatingIntent(false);
     }
   };
-  useEffect(() => { if (data) ensureIntent(); /* eslint-disable-next-line */ }, [data, payMethod]);
+  // The same rule get_invoice and create_payment_intent use (IP-01). This page
+  // judged `amount_due - amount_paid` alone, and voiding keeps both, so a void
+  // or draft invoice opened by its link got Bank and Card and asked Stripe for
+  // an intent the moment it loaded. Judged from the invoice row itself, so it
+  // holds whatever `computed` a given deployment of the function sends.
+  const standing = data ? portalInvoiceStanding(data.invoice) : null;
+  const payable = standing?.kind === "payable";
+  useEffect(() => { if (data && payable) ensureIntent(); /* eslint-disable-next-line */ }, [data, payMethod, payable]);
 
+  const unavailable = (
+    <div className="max-w-xl">
+      <button onClick={onBack} className="mb-3 text-sm inline-flex items-center gap-1 text-muted-foreground hover:text-foreground">
+        <ArrowLeft className="h-4 w-4" /> Back
+      </button>
+      <div className="bg-card border rounded-xl p-6">
+        <h1 className="text-lg font-bold">This invoice isn't available</h1>
+        {loadError && loadError !== "Invoice not found" && (
+          <p className="text-sm text-muted-foreground mt-1">{loadError}</p>
+        )}
+        <p className="text-sm text-muted-foreground mt-1">
+          If you expected to see it, contact {company?.company_name || "us"}.
+        </p>
+      </div>
+    </div>
+  );
+  if (loadError) return unavailable;
   if (!data) return <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />;
+  // A server from before the status gate still returns drafts.
+  if (standing?.kind === "hidden") return unavailable;
   const inv = data.invoice;
   const cust = data.customer || {};
-  const remaining = Math.max(0, (inv.amount_due || 0) - (inv.amount_paid || 0));
-  const paid = data.computed?.is_paid ?? (inv.status === "paid" || remaining <= 0);
-  const pastDue = data.computed?.is_past_due ?? false;
-  const statusLabel = paid ? "Paid" : pastDue ? "Past Due" : "Open";
+  const remaining = standing?.kind === "payable" ? standing.remainingCents : 0;
+  const paid = standing?.kind === "paid";
+  const voided = standing?.kind === "void";
+  const closed = standing?.kind === "closed";
+  const pastDue = payable && (data.computed?.is_past_due ?? false);
+  const statusLabel = paid ? "Paid" : voided ? "Voided" : closed ? "Closed" : pastDue ? "Past Due" : "Open";
   const statusClass = paid
     ? "bg-success-surface text-success-on-surface"
+    : voided || closed
+    ? "bg-muted text-muted-foreground"
     : pastDue
     ? "bg-critical-surface text-critical-on-surface"
     : "bg-warning-surface text-warning-on-surface";
@@ -435,6 +474,12 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
         {!surchargeCents && <div className="mb-4" />}
         {paid ? (
           <p className="text-success font-semibold">This invoice has been paid. Thank you!</p>
+        ) : voided ? (
+          <p className="text-sm text-muted-foreground">This invoice was voided, so there is nothing to pay.</p>
+        ) : !payable ? (
+          <p className="text-sm text-muted-foreground">
+            This invoice is closed and can't be paid online. Contact {company?.company_name || "us"} with any questions.
+          </p>
         ) : !stripePromise ? (
           <p className="text-sm text-muted-foreground">Online payments are not configured yet.</p>
         ) : (

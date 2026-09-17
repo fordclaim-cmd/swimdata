@@ -10,11 +10,12 @@ import { decidePortalCredit } from "../../../supabase/functions/_shared/portal-p
  * those, or one adjacent to them.
  */
 describe("portal payment credit decision", () => {
-  const invoice680 = { amount_due: 68000, amount_paid: 0 };
+  const invoice680 = { amount_due: 68000, amount_paid: 0, status: "sent" };
 
   it("credits the base amount and marks a fully paid invoice paid", () => {
     const d = decidePortalCredit({
       intentStatus: "succeeded",
+      intentSource: "client_portal",
       baseAmountCents: 68000,
       invoice: invoice680,
       alreadyBooked: false,
@@ -28,8 +29,9 @@ describe("portal payment credit decision", () => {
     // produced and what marked the invoice paid with $200 missing.
     const d = decidePortalCredit({
       intentStatus: "succeeded",
+      intentSource: "client_portal",
       baseAmountCents: 48000,
-      invoice: { amount_due: 68000, amount_paid: 20000 },
+      invoice: { amount_due: 68000, amount_paid: 20000, status: "partial" },
       alreadyBooked: false,
     });
     expect(d).toMatchObject({ kind: "credit", creditCents: 48000, newPaidCents: 68000, fullyPaid: true, status: "paid" });
@@ -38,6 +40,7 @@ describe("portal payment credit decision", () => {
   it("leaves a still-open invoice partial", () => {
     const d = decidePortalCredit({
       intentStatus: "succeeded",
+      intentSource: "client_portal",
       baseAmountCents: 20000,
       invoice: invoice680,
       alreadyBooked: false,
@@ -47,7 +50,7 @@ describe("portal payment credit decision", () => {
 
   it("does nothing when this intent is already in the ledger", () => {
     expect(
-      decidePortalCredit({ intentStatus: "succeeded", baseAmountCents: 68000, invoice: invoice680, alreadyBooked: true }),
+      decidePortalCredit({ intentStatus: "succeeded", intentSource: "client_portal", baseAmountCents: 68000, invoice: invoice680, alreadyBooked: true }),
     ).toEqual({ kind: "already_recorded" });
   });
 
@@ -55,6 +58,7 @@ describe("portal payment credit decision", () => {
     // null is "the read failed", and the old code read it as "not booked yet".
     const d = decidePortalCredit({
       intentStatus: "succeeded",
+      intentSource: "client_portal",
       baseAmountCents: 68000,
       invoice: invoice680,
       alreadyBooked: null,
@@ -65,7 +69,7 @@ describe("portal payment credit decision", () => {
   it("credits nothing for an intent that has not succeeded", () => {
     for (const status of ["requires_payment_method", "processing", "canceled", "requires_action"]) {
       expect(
-        decidePortalCredit({ intentStatus: status, baseAmountCents: 68000, invoice: invoice680, alreadyBooked: false }),
+        decidePortalCredit({ intentStatus: status, intentSource: "client_portal", baseAmountCents: 68000, invoice: invoice680, alreadyBooked: false }),
       ).toEqual({ kind: "not_succeeded", intentStatus: status });
     }
   });
@@ -74,6 +78,7 @@ describe("portal payment credit decision", () => {
     for (const missing of [null, 0, -5, Number.NaN]) {
       const d = decidePortalCredit({
         intentStatus: "succeeded",
+        intentSource: "client_portal",
         baseAmountCents: missing,
         invoice: invoice680,
         alreadyBooked: false,
@@ -86,6 +91,7 @@ describe("portal payment credit decision", () => {
     // A 3% surcharge on $680 makes the charge $700.40; the invoice gets $680.
     const d = decidePortalCredit({
       intentStatus: "succeeded",
+      intentSource: "client_portal",
       baseAmountCents: 68000,
       invoice: invoice680,
       alreadyBooked: false,
@@ -96,10 +102,79 @@ describe("portal payment credit decision", () => {
   it("treats null running totals as zero rather than NaN", () => {
     const d = decidePortalCredit({
       intentStatus: "succeeded",
+      intentSource: "client_portal",
       baseAmountCents: 1500,
-      invoice: { amount_due: null, amount_paid: null },
+      invoice: { amount_due: null, amount_paid: null, status: "sent" },
       alreadyBooked: false,
     });
     expect(d).toMatchObject({ kind: "credit", creditCents: 1500, newPaidCents: 1500, fullyPaid: true });
+  });
+
+  // IP-01. A voided invoice opened from an old link was offered a pay form, and
+  // this decision never read status: the card was credited and the VOID invoice
+  // was written back as "paid". Applicability is decided in
+  // _shared/invoice-payable.ts; these pin that this decision asks it.
+  describe("an invoice that is not open for payment", () => {
+    const succeeded = (invoice: { amount_due: number | null; amount_paid: number | null; status: string | null }, intentSource: string | null = "client_portal") =>
+      decidePortalCredit({
+        intentStatus: "succeeded",
+        intentSource,
+        baseAmountCents: 6000,
+        invoice,
+        alreadyBooked: false,
+      });
+
+    it("holds a portal payment against a void invoice instead of marking it paid", () => {
+      expect(succeeded({ amount_due: 6000, amount_paid: 0, status: "void" })).toEqual({
+        kind: "hold",
+        invoiceStatus: "void",
+        origin: "customer portal",
+        heldCents: 6000,
+      });
+    });
+
+    it("holds a portal payment against a draft", () => {
+      expect(succeeded({ amount_due: 6000, amount_paid: 0, status: "draft" })).toEqual({
+        kind: "hold",
+        invoiceStatus: "draft",
+        origin: "customer portal",
+        heldCents: 6000,
+      });
+    });
+
+    it("holds the base amount, not the invoice face value, when the intent carried one", () => {
+      expect(succeeded({ amount_due: 10000, amount_paid: 0, status: "void" })).toMatchObject({ kind: "hold", heldCents: 6000 });
+    });
+
+    it("still credits written-off and refunded invoices: money that settled lands", () => {
+      expect(succeeded({ amount_due: 6000, amount_paid: 0, status: "bad_debt" })).toMatchObject({ kind: "credit", status: "paid" });
+      expect(succeeded({ amount_due: 6000, amount_paid: 0, status: "refunded" })).toMatchObject({ kind: "credit", status: "paid" });
+    });
+
+    it("credits an invoice already paid, as before (the second writer and autopay find it that way)", () => {
+      expect(succeeded({ amount_due: 6000, amount_paid: 6000, status: "paid" })).toMatchObject({ kind: "credit", newPaidCents: 12000 });
+    });
+
+    it("credits a draft for an intent with no portal source (an office charge)", () => {
+      expect(succeeded({ amount_due: 6000, amount_paid: 0, status: "draft" }, null)).toMatchObject({ kind: "credit" });
+    });
+
+    it("holds when status never reached the decision, rather than crediting blind", () => {
+      expect(succeeded({ amount_due: 6000, amount_paid: 0, status: null })).toMatchObject({ kind: "hold" });
+    });
+
+    it("never lets a hold outrank the ledger guard", () => {
+      const voided = { amount_due: 6000, amount_paid: 0, status: "void" };
+      const base = { intentSource: "client_portal", baseAmountCents: 6000, invoice: voided };
+      expect(decidePortalCredit({ ...base, intentStatus: "succeeded", alreadyBooked: null })).toEqual({
+        kind: "guard_unreadable",
+        httpStatus: 503,
+      });
+      expect(decidePortalCredit({ ...base, intentStatus: "succeeded", alreadyBooked: true })).toEqual({ kind: "already_recorded" });
+      expect(decidePortalCredit({ ...base, intentStatus: "processing", alreadyBooked: false })).toEqual({
+        kind: "not_succeeded",
+        intentStatus: "processing",
+      });
+    });
   });
 });

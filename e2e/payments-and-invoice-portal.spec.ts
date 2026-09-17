@@ -1592,10 +1592,6 @@ test.describe("portal: the homeowner's invoice list and invoice page", () => {
   });
 
   test("a void or draft invoice opened by its link is not payable", async ({ signedIn: page }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-payments-and-invoice-portal-31, T-payments-and-invoice-portal-32: a voided or draft invoice opened by its ?invoice= link gets a pay form and asks for a payment intent",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const token = await seedPortalToken(page, customer.id);
@@ -1786,10 +1782,6 @@ test.describe("portal: paying an invoice, intercepted", () => {
   test("a paid invoice asks for no payment intent, while an open one asks for a bank intent by default", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-37: opening a paid invoice in the portal still requests a payment intent, which the server refuses with an error toast beside 'This invoice has been paid'",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const token = await seedPortalToken(page, customer.id);

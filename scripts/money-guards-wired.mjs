@@ -79,6 +79,24 @@ const MONEY_GUARDS = [
     covers:
       "the shared matcher itself, against the real invoice description formats: the #30-does-not-swallow-#302 anchor, the quote with no number, and the prefilter constant the two edge functions pass to PostgREST.",
   },
+  {
+    test: "src/test/edge-money/portal-payment-credit.test.ts",
+    module: "supabase/functions/_shared/portal-payment-credit.ts",
+    covers:
+      "confirm_payment's credit decision: ADD to amount_paid (never assign), a failed ledger-guard read is 503 not a second credit, the surcharge is never credit, and a payment against a void or portal draft invoice is held rather than marking it paid.",
+  },
+  {
+    test: "src/test/edge-money/invoice-payable.test.ts",
+    module: "supabase/functions/_shared/invoice-payable.ts",
+    covers:
+      "offer vs apply: void/draft never payable in the portal; settled money applies to refunded and bad_debt; void holds under every source; draft holds only for portal intents.",
+  },
+  {
+    test: "src/test/edge-money/invoice-payable-wiring.test.ts",
+    module: "supabase/functions/stripe-webhook/index.ts",
+    covers:
+      "client-portal, stripe-webhook and ClientPortal call the shared gate, select status, gate before Stripe customer/intent creation, and write held money with invoice_id null.",
+  },
 ];
 
 /**
@@ -93,6 +111,18 @@ const MATCHER_COPIES = [
   "supabase/functions/collect-deposit/index.ts",
 ];
 
+/**
+ * The files invoice-payable-wiring.test.ts reads BY PATH to prove each one still
+ * asks _shared/invoice-payable.ts whether an invoice may be paid (IP-01). A
+ * rename that left the guard reading a missing file must fail here, not there.
+ */
+const PAYABLE_GATE_FILES = [
+  "supabase/functions/client-portal/index.ts",
+  "supabase/functions/stripe-webhook/index.ts",
+  "src/pages/portal/ClientPortal.tsx",
+  "supabase/functions/_shared/portal-payment-credit.ts",
+];
+
 for (const g of MONEY_GUARDS) {
   if (!fs.existsSync(path.join(ROOT, g.test))) fail(`missing money guard: ${g.test}`);
   if (!fs.existsSync(path.join(ROOT, g.module))) fail(`missing module under guard: ${g.module}`);
@@ -100,6 +130,11 @@ for (const g of MONEY_GUARDS) {
 for (const f of MATCHER_COPIES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing deposit route: ${f} -- deposit-matcher-copies.test.ts reads it by path.`);
+  }
+}
+for (const f of PAYABLE_GATE_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing payable-gate file: ${f} -- invoice-payable-wiring.test.ts reads it by path.`);
   }
 }
 
