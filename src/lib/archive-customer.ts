@@ -142,10 +142,9 @@ export async function archiveCustomers(
   // has nothing left to close out. The only thing cancelling it can change is
   // what a future restore hands back, and that change is a loss.
   //
-  // Contrast the bulk-archive cascade in src/pages/Pools.tsx, which nulls a FK
-  // to a record being archived and is marked `soft-delete-ok` for that reason.
-  // Clearing a pointer to something that is going away is not the same as
-  // rewriting a row's own business state.
+  // The pool bulk archive in src/pages/Pools.tsx is fenced the same way: it
+  // unassigns the pool only from live open jobs, and leaves finished, cancelled
+  // and trashed jobs with the service address they were carrying.
   await forEachChunk("cancelling jobs", ids, (c) =>
     supabase.from("jobs").update({ status: "cancelled" }).is("deleted_at", null).in("customer_id", c).in("status", ["unscheduled", "scheduled", "in_progress"]),
   );

@@ -1415,7 +1415,9 @@ Convert to Quote and Convert to Job stay in the work order's menus (desktop and 
 - **Claims:** `T-chain-conversions-money-15`, `S-chain-wo-to-quote`, `S-chain-wo-to-job`
 - **Tests:** e2e/chain-conversions-money.spec.ts > work order -> quote (desktop) > Convert to Quote carries the link and the property, should not leak the lead's contact lines, and should refuse a second conversion (chromium)
 
-### XC-12 · medium · Bulk-archiving a pool erases the service address from its finished, billed and trashed jobs, and Unarchive doesn't restore it
+### ~~XC-12 · medium · Bulk-archiving a pool erases the service address from its finished, billed and trashed jobs, and Unarchive doesn't restore it~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** Product decision (owner may override): bulk Archive now unassigns the pool only from live open jobs (unscheduled, scheduled, in_progress, not trashed); complete, invoiced, cancelled and trashed jobs keep their service address. The dialogs and toast say so, including that Unarchive does not reassign the open jobs it unassigned. Alternatives: drop the unlink entirely (relax chain-conversions-money.spec.ts's PATCH check) or cancel open jobs as client archive does. Production had nothing to restore (0 closed or trashed jobs with no pool). Marker removed.
 
 Archiving pools from the Pools list clears the pool from every job at that pool, including completed, invoiced and trashed ones, so past and billed work loses its service address for good. Unarchiving brings the pool back but not the job links. Archiving a single pool leaves jobs linked, so the two paths disagree.
 
