@@ -110,6 +110,9 @@ const PaymentDetail = lazy(() => import("./pages/PaymentDetail"));
 const Notifications = lazy(() => import("./pages/Notifications"));
 const ClientPortal = lazy(() => import("./pages/portal/ClientPortal"));
 const ResetPassword = lazy(() => import("./pages/ResetPassword"));
+// Where a homeowner lands after a monthly-billing invite's Checkout. Public:
+// the person is the pool company's customer and has no account here.
+const EnrollmentComplete = lazy(() => import("./pages/EnrollmentComplete"));
 
 // Prefetch commonly visited routes during browser idle time (after first paint settles)
 // Uses requestIdleCallback so it never competes with user interactions or initial render.
@@ -564,6 +567,7 @@ function AppRoutes() {
 
         <Route path="/privacy" element={<Suspense fallback={<PageLoader />}><PrivacyPolicy /></Suspense>} />
         <Route path="/terms" element={<Suspense fallback={<PageLoader />}><TermsOfService /></Suspense>} />
+        <Route path="/enrollment-complete" element={<Suspense fallback={<PageLoader />}><EnrollmentComplete /></Suspense>} />
         <Route path="/reset-password" element={<Suspense fallback={<PageLoader />}><ResetPassword /></Suspense>} />
         <Route path="/r/visit/:token" element={<Suspense fallback={<PageLoader />}><PublicVisitReport /></Suspense>} />
         <Route path="/go/:token" element={<Suspense fallback={<PageLoader />}><ShortLinkRedirect /></Suspense>} />

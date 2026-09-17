@@ -22,6 +22,12 @@ import {
   SURCHARGE_LINE_PREFIX,
   surchargeOnInvoiceFrom,
 } from "../_shared/refund-ledger.ts";
+import {
+  enrollmentFields,
+  enrollmentFromCheckout,
+  SUBSCRIPTION_INVITE_TYPE,
+  toSubStatus,
+} from "../_shared/subscription-enrollment.ts";
 
 // Constructed lazily. Stripe v18 throws "Neither apiKey nor config.authenticator
 // provided" when handed an empty string, and at module scope that crash takes the
@@ -880,6 +886,155 @@ async function recordUnsettledCheckout(opts: {
   );
 }
 
+/**
+ * ── A MONTHLY-BILLING ENROLLMENT, RECORDED WHEN ITS CHECKOUT COMPLETES ──
+ *
+ * manage-invoices' create_subscription_link and create_subscription start the
+ * enrollment as a Checkout session in subscription mode, tagged
+ * metadata.type = subscription_invite. The homeowner completes it, so nothing
+ * in the app is there to record it: only save_subscription_result ever wrote
+ * customer_subscriptions, for a signed-in office user landing on /payments,
+ * and a homeowner never does (IP-06). The subscription billed monthly at
+ * Stripe and never appeared in the CRM.
+ *
+ * Not gated on settled money: the subscription exists at Stripe whether or not
+ * its first ACH debit has cleared, and the async_payment events rerun this and
+ * refresh the status.
+ *
+ * The tenant is the connected account on the event, and metadata.company_id
+ * must name it (enrollmentFromCheckout). The customer and the property are then
+ * re-read inside that tenant, and a row is written only when both are there
+ * and the property belongs to that customer. This is load-bearing:
+ * customer_subscriptions.customer_id has a plain foreign key to customers(id),
+ * not the composite tenant key invoices have, so another tenant's customer id
+ * would be accepted, and list_subscriptions would show that customer's name
+ * and email. A refusal is logged and answered 200, because a retry cannot make
+ * the rows appear. A failed read or write throws, so the dedup claim is
+ * released and Stripe redelivers.
+ *
+ * It saves no payment method and changes no billing preference: the homeowner
+ * agreed to a monthly subscription, not to other invoices being charged to that
+ * account. That stays an explicit action in the office.
+ */
+async function recordSubscriptionEnrollment(opts: {
+  session: Stripe.Checkout.Session;
+  metadata: Record<string, string>;
+  eventCompanyId: string | null;
+  account: string | null;
+  eventId: string;
+  eventType: string;
+}): Promise<void> {
+  const { session, metadata, eventCompanyId, account, eventId, eventType } = opts;
+  const idOf = (v: unknown): string | null =>
+    typeof v === "string" ? v : v && typeof v === "object" && typeof (v as { id?: unknown }).id === "string" ? (v as { id: string }).id : null;
+  const context = { eventId, eventType, sessionId: session.id, account };
+
+  const decision = enrollmentFromCheckout({
+    metadata,
+    eventCompanyId,
+    mode: session.mode,
+    subscriptionId: idOf(session.subscription),
+    stripeCustomerId: idOf(session.customer),
+  });
+  if (decision.kind === "refuse") {
+    console.error(`${eventType} ${eventId}: subscription enrollment NOT recorded: ${decision.reason}`, context);
+    return;
+  }
+  const { companyId, customerId, locationId, subscriptionId, stripeCustomerId } = decision;
+
+  const { data: customer, error: customerErr } = await supabase
+    .from("customers")
+    .select("id")
+    .eq("id", customerId)
+    .eq("company_id", companyId)
+    .maybeSingle();
+  if (customerErr) {
+    console.error(`${eventType} ${eventId}: enrollment customer lookup failed`, { ...context, error: customerErr });
+    throw new Error(`Could not read customer ${customerId} for subscription ${subscriptionId}`);
+  }
+  const { data: location, error: locationErr } = await supabase
+    .from("locations")
+    .select("id, customer_id")
+    .eq("id", locationId)
+    .eq("company_id", companyId)
+    .maybeSingle();
+  if (locationErr) {
+    console.error(`${eventType} ${eventId}: enrollment property lookup failed`, { ...context, error: locationErr });
+    throw new Error(`Could not read property ${locationId} for subscription ${subscriptionId}`);
+  }
+  if (!customer || !location || location.customer_id !== customerId) {
+    console.error(
+      `${eventType} ${eventId}: subscription ${subscriptionId} names customer ${customerId} and property ${locationId}, which are not one client of company ${companyId}; NOT recorded`,
+      { ...context, customerFound: !!customer, locationFound: !!location },
+    );
+    return;
+  }
+
+  const subscription = await getStripe().subscriptions.retrieve(subscriptionId, { stripeAccount: account });
+  const fallbackCents = Number(metadata.amount_cents);
+  const fields = enrollmentFields(subscription, Number.isSafeInteger(fallbackCents) ? fallbackCents : 0);
+  if (!toSubStatus(subscription.status)) {
+    console.error(`${eventType} ${eventId}: unmapped Stripe subscription status; recording as past_due`, {
+      ...context,
+      subscriptionId,
+      stripeStatus: subscription.status,
+    });
+  }
+
+  // One row per subscription in the tenant. completed and the async events
+  // for the same session all land here; the later ones refresh the row.
+  const { data: existing, error: existingErr } = await supabase
+    .from("customer_subscriptions")
+    .select("id")
+    .eq("company_id", companyId)
+    .eq("stripe_subscription_id", subscriptionId)
+    .limit(1);
+  if (existingErr) {
+    console.error(`${eventType} ${eventId}: enrollment dedup check failed`, { ...context, error: existingErr });
+    throw new Error(`Could not check whether subscription ${subscriptionId} is already recorded`);
+  }
+
+  if (existing && existing.length > 0) {
+    const { error: refreshErr } = await supabase
+      .from("customer_subscriptions")
+      .update({
+        status: fields.status,
+        amount: fields.amount,
+        interval: fields.interval,
+        stripe_price_id: fields.stripe_price_id,
+        current_period_start: fields.current_period_start,
+        current_period_end: fields.current_period_end,
+      })
+      .eq("id", existing[0].id)
+      .eq("company_id", companyId);
+    if (refreshErr) {
+      console.error(`${eventType} ${eventId}: enrollment refresh failed`, { ...context, error: refreshErr });
+      throw new Error(`Could not refresh subscription ${subscriptionId}`);
+    }
+    console.log(`${eventType} ${eventId}: subscription ${subscriptionId} refreshed (${fields.status})`, context);
+    return;
+  }
+
+  const { error: insertErr } = await supabase.from("customer_subscriptions").insert({
+    company_id: companyId,
+    customer_id: customerId,
+    property_id: locationId,
+    stripe_subscription_id: subscriptionId,
+    stripe_customer_id: stripeCustomerId,
+    status: fields.status,
+    amount: fields.amount,
+    interval: fields.interval,
+    stripe_price_id: fields.stripe_price_id,
+    current_period_start: fields.current_period_start,
+    current_period_end: fields.current_period_end,
+  });
+  if (insertErr) {
+    console.error(`${eventType} ${eventId}: subscription billing at Stripe but NOT recorded`, { ...context, error: insertErr });
+    throw new Error(`Could not record subscription ${subscriptionId}`);
+  }
+  console.log(`${eventType} ${eventId}: subscription ${subscriptionId} recorded for customer ${customerId} (${fields.status})`, context);
+}
+
 // Every payment email in this file goes out through the shared sender, which
 // manage-invoices auto_charge and client-portal confirm_payment use too. For an
 // invoice-bound intent the writer whose credit landed sends; see the header of
@@ -1018,6 +1173,21 @@ serve(async (req) => {
           } catch (e) {
             console.error("Could not load payment link metadata", e);
           }
+        }
+
+        // A monthly-billing enrollment is not a payment to settle. Its
+        // subscription is recorded, or refreshed on the async events, and
+        // nothing below applies to it.
+        if (metadata.type === SUBSCRIPTION_INVITE_TYPE) {
+          await recordSubscriptionEnrollment({
+            session,
+            metadata,
+            eventCompanyId,
+            account: event.account ?? null,
+            eventId: event.id,
+            eventType: event.type,
+          });
+          break;
         }
 
         // Everything below is in integer cents; divide only at the render boundary.
