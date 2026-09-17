@@ -11,6 +11,7 @@ import {
   overCaptureNote,
   reconcileDepositPaid,
 } from "../_shared/deposit-reconciliation.ts";
+import { heldPaymentNotice, officeNotificationAddress, settledPaymentDisposition } from "../_shared/invoice-payable.ts";
 
 // Constructed lazily. Stripe v18 throws "Neither apiKey nor config.authenticator
 // provided" when handed an empty string, and at module scope that crash takes the
@@ -782,6 +783,11 @@ async function dispatchPaymentEmails(opts: {
   reference?: string | null;
   customerId?: string | null;
   customerEmailFallback?: string | null;
+  /** Set for a payment that settled against an invoice it was NOT applied to
+   *  (IP-01). The office is told what happened, and the customer gets no
+   *  receipt: "this confirms your payment" for money the office may refund
+   *  would mislead, and the invoice's notes already tell them. */
+  held?: { officeReference: string; paymentTypeLabel: string };
 }) {
   try {
     // company_settings is keyed by company_id (uuid) and always has been —
@@ -814,7 +820,15 @@ async function dispatchPaymentEmails(opts: {
       });
       return;
     }
-    if (!settings) return;
+    if (!settings) {
+      if (opts.held) {
+        console.error("HELD PAYMENT with no company_settings row; nobody is notified", {
+          companyId: opts.companyId,
+          reference: opts.held.officeReference,
+        });
+      }
+      return;
+    }
 
     const amount_formatted = new Intl.NumberFormat("en-US", {
       style: "currency", currency: "USD",
@@ -858,13 +872,31 @@ async function dispatchPaymentEmails(opts: {
     // on which supabase-js version this file happens to name — and a
     // FunctionsHttpError swallowed by the catch below would have hidden the
     // failure exactly as it did everywhere else.
-    if (settings.payment_notification_email && settings.payment_notification_email.includes("@")) {
+    //
+    // Held money needs a human, and when this was written no tenant had
+    // payment_notification_email set, so for held money only this falls back to
+    // the company's own address.
+    // The template's subject still reads "Payment received"; changing it would
+    // need send-transactional-email redeployed, so NOT APPLIED rides in the
+    // payment type and the reference instead.
+    const officeAddress = officeNotificationAddress({
+      paymentNotificationEmail: settings.payment_notification_email,
+      companyEmail: settings.email,
+      held: Boolean(opts.held),
+    });
+    if (opts.held && !officeAddress) {
+      console.error("HELD PAYMENT with no notification address; only the invoice note and the ledger row record it", {
+        companyId: opts.companyId,
+        reference: opts.held.officeReference,
+      });
+    }
+    if (officeAddress) {
       try {
         await invokeFunction(
           "send-transactional-email",
           {
             templateName: "payment-notification-internal",
-            recipientEmail: settings.payment_notification_email,
+            recipientEmail: officeAddress,
             // A webhook has no caller and no JWT, so the tenant cannot come
             // from requireTenant. `opts.companyId` is `eventCompanyId`, resolved
             // from `event.account` -> companies.stripe_connect_account_id --
@@ -877,8 +909,8 @@ async function dispatchPaymentEmails(opts: {
               company_name: settings.company_name || "",
               customer_name: customerName || "Unknown",
               amount_formatted,
-              reference: opts.reference || "",
-              payment_type: readablePaymentType,
+              reference: opts.held ? opts.held.officeReference : opts.reference || "",
+              payment_type: opts.held ? opts.held.paymentTypeLabel : readablePaymentType,
             },
           },
           { label: `stripe-webhook payment-notification company=${opts.companyId}` },
@@ -888,8 +920,8 @@ async function dispatchPaymentEmails(opts: {
       }
     }
 
-    // Customer receipt
-    if (settings.send_payment_receipts && customerEmail) {
+    // Customer receipt. Never for held money; see `held` above.
+    if (!opts.held && settings.send_payment_receipts && customerEmail) {
       try {
         const firstName = (customerName || "").split(" ")[0] || undefined;
         // See the note on the internal notification above for why this no longer
@@ -2127,7 +2159,10 @@ serve(async (req) => {
         } else if (md.invoice_id) {
           const invoiceQuery = supabase
             .from("invoices")
-            .select("id, company_id, customer_id, invoice_number, amount_due, amount_paid, notes, stripe_payment_intent_id")
+            // status decides whether this money may be applied at all. Without
+            // it every payment here would be held; invoice-payable-wiring.test.ts
+            // is what notices.
+            .select("id, company_id, customer_id, invoice_number, amount_due, amount_paid, notes, stripe_payment_intent_id, status")
             .eq("id", md.invoice_id);
           if (eventCompanyId) invoiceQuery.eq("company_id", eventCompanyId);
           const { data: invoice, error: invoiceErr } = await invoiceQuery.maybeSingle();
@@ -2146,7 +2181,32 @@ serve(async (req) => {
             break;
           }
 
+          // IP-01. This branch wrote `status: paid` without ever reading status,
+          // so a VOID invoice paid from an old portal link became paid. Whether
+          // the money may be applied is decided by the rule confirm_payment asks
+          // too. Two things mint the intents that land here: the portal (source
+          // "client_portal") and the office's auto_charge (no source). For an ACH
+          // autopay debit this branch is the ONLY writer of that money, so the
+          // source is what lets an office charge on a draft keep crediting as it
+          // always has while a portal payment on a draft, and anything on a void
+          // invoice, is held. An invoice already carrying this intent was
+          // credited by it, and a redelivery after a later void stays a no-op.
+          const disposition = settledPaymentDisposition({
+            status: invoice.status,
+            source: md.source,
+            creditedByThisIntent: invoice.stripe_payment_intent_id === intent.id,
+          });
+
           if (!settled) {
+            if (disposition.kind === "hold") {
+              // No "received and clearing" note: it reads as "this will be
+              // applied", and it will not be. The settled event writes the note
+              // that says what happened.
+              console.warn(
+                `${event.type}: ${baseCents} cents in flight (${intent.id}) against invoice ${invoice.id}, which is ${disposition.invoiceStatus}; it will be HELD, not applied, when it settles`,
+              );
+              break;
+            }
             // In flight. There is no invoice_status that means "clearing" —
             // the enum is (draft, sent, partial, paid, void, bad_debt, refunded,
             // partially_refunded) and inventing one raises 22P02 — so the
@@ -2179,6 +2239,103 @@ serve(async (req) => {
                 console.log(`Invoice ${invoice.id}: ${baseCents} cents in flight (${intent.id})`);
               }
             }
+            break;
+          }
+
+          if (disposition.kind === "hold") {
+            const notice = heldPaymentNotice({
+              cents: baseCents,
+              invoiceStatus: disposition.invoiceStatus,
+              origin: disposition.origin,
+              invoiceNumber: invoice.invoice_number,
+              invoiceId: invoice.id,
+              paidAtUnix: intent.created,
+            });
+            console.error(
+              `PAID AN INVOICE THAT IS ${disposition.invoiceStatus.toUpperCase()} (${disposition.origin}) -- ${baseCents} cents NOT applied to invoice ${invoice.id}`,
+              { paymentIntent: intent.id, companyId: invoice.company_id },
+            );
+
+            // The invoice's figures do not move. The cash still goes in the
+            // ledger, because refund_charge refuses a charge with no payments row
+            // owned by the tenant, and with invoice_id null ON PURPOSE: linked, a
+            // refund would run applyRefundToInvoice against the void invoice and
+            // turn it "refunded". Same guards as the credit path below.
+            if (!invoice.customer_id) {
+              console.error(
+                `payments row NOT written for held ${intent.id}: invoice ${invoice.id} has no customer_id (the column is NOT NULL)`,
+              );
+            } else {
+              const { data: heldBooked, error: heldBookedErr } = await supabase
+                .from("payments")
+                .select("id")
+                .eq("stripe_payment_intent_id", intent.id)
+                .limit(1);
+              if (heldBookedErr) {
+                console.error(
+                  `Could not check the payments ledger for held ${intent.id}; NOT inserting a payment row`,
+                  heldBookedErr,
+                );
+              } else if (heldBooked && heldBooked.length > 0) {
+                console.log(`Held payment ${intent.id} already in the payments ledger`);
+              } else {
+                const { error: heldPayErr } = await supabase.from("payments").insert({
+                  company_id: invoice.company_id,
+                  invoice_id: null,
+                  customer_id: invoice.customer_id,
+                  amount_cents: intent.amount_received || baseCents,
+                  net_cents: baseCents,
+                  fee_cents: Number(md.surcharge_cents) || 0,
+                  method: isAch ? "ach" : "card",
+                  status: "succeeded",
+                  notes: notice.ledgerNote,
+                  stripe_payment_intent_id: intent.id,
+                  stripe_charge_id: chargeId,
+                });
+                if (heldPayErr && heldPayErr.code === "23505") {
+                  console.log(`Held payment for charge ${chargeId} already in the ledger — skipping`);
+                } else if (heldPayErr) {
+                  console.error(`Error recording the held payment row for ${intent.id}:`, heldPayErr);
+                }
+              }
+            }
+
+            // The one trace on the invoice itself, shown to the office on
+            // InvoiceDetail and to the homeowner in the portal. confirm_payment
+            // appends the identical line, so the second writer adds nothing.
+            const heldPrior = invoice.notes?.trim();
+            if (heldPrior && heldPrior.includes(notice.invoiceNote)) {
+              console.log(`Invoice ${invoice.id} already notes the held payment ${intent.id}`);
+            } else {
+              const { data: heldNoted, error: heldNoteErr } = await supabase
+                .from("invoices")
+                .update({ notes: heldPrior ? `${heldPrior}\n${notice.invoiceNote}` : notice.invoiceNote })
+                .eq("id", invoice.id)
+                .eq("company_id", invoice.company_id)
+                .select("id");
+              if (heldNoteErr) {
+                console.error(`Could not note the held payment on invoice ${invoice.id}`, heldNoteErr);
+              } else if (!heldNoted || heldNoted.length === 0) {
+                console.error(
+                  `Held payment note matched NO ROWS on invoice ${invoice.id} in company ${invoice.company_id}`,
+                  { paymentIntent: intent.id },
+                );
+              }
+            }
+
+            // ALWAYS, whether or not this delivery wrote the ledger row:
+            // confirm_payment may have booked it first and it sends no email.
+            // payment_intent.succeeded is claimed once per event id in
+            // stripe_webhook_events, so the office hears about it exactly once.
+            await dispatchPaymentEmails({
+              companyId: invoice.company_id,
+              amountPaidCents: baseCents,
+              paymentType: "invoice_payment",
+              reference: null,
+              customerId: invoice.customer_id ?? (md.customer_id || null),
+              customerEmailFallback: null,
+              held: notice,
+            });
             break;
           }
 

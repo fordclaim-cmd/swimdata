@@ -12,6 +12,7 @@ import {
   reconcileDepositPaid,
 } from "../_shared/deposit-reconciliation.ts";
 import { decidePortalCredit } from "../_shared/portal-payment-credit.ts";
+import { heldPaymentNotice, portalInvoiceStanding } from "../_shared/invoice-payable.ts";
 import {
   DEPOSIT_DESCRIPTION_PREFILTER,
   depositDescriptionMatcher,
@@ -639,6 +640,13 @@ Deno.serve(async (req) => {
         return json({ error: "Could not load this invoice; please try again" }, 503);
       }
       if (!invoice) return json({ error: "Invoice not found" }, 404);
+      // A draft is the office still working on it. list_invoices never shows
+      // one, so opening it by id must look exactly like an invoice that does not
+      // exist, and it is judged before the reads below so it costs nothing. A
+      // void invoice IS returned, because the homeowner was emailed its link,
+      // but as not payable (IP-01).
+      const standing = portalInvoiceStanding(invoice);
+      if (standing.kind === "hidden") return json({ error: "Invoice not found" }, 404);
 
       // Get optional location info if linked. The column is `property_id` —
       // `location_id` does not exist on invoices, so the old lookup was always
@@ -671,10 +679,15 @@ Deno.serve(async (req) => {
       // invoice row, not this one, so an absent customer costs a header and
       // nothing else.
       if (customerErr) console.warn("[client-portal] invoice customer read failed", customerErr.message);
-      const remaining = (invoice.amount_due || 0) - (invoice.amount_paid || 0);
-      const isPaid = invoice.status === "paid" || remaining <= 0;
-      const isPastDue = !isPaid && invoice.due_date && new Date(invoice.due_date).getTime() < Date.now();
-      return json({ invoice, location, customer, computed: { is_paid: isPaid, is_past_due: isPastDue, remaining } });
+      // Every figure below comes from that one standing. This used to be
+      // `amount_due - amount_paid` alone, and voiding keeps both, so a VOID
+      // invoice came back open, unpaid and past due, and the page offered to
+      // take money for it (IP-01).
+      const payable = standing.kind === "payable";
+      const remaining = payable ? standing.remainingCents : 0;
+      const isPaid = standing.kind === "paid";
+      const isPastDue = payable && Boolean(invoice.due_date) && new Date(invoice.due_date).getTime() < Date.now();
+      return json({ invoice, location, customer, computed: { is_paid: isPaid, is_past_due: isPastDue, remaining, payable, standing: standing.kind } });
     }
 
     // ── CREATE PAYMENT INTENT ──
@@ -688,7 +701,7 @@ Deno.serve(async (req) => {
         .eq("id", invoice_id)
         .eq("customer_id", customerId)
         .maybeSingle();
-      // `amount_due - amount_paid` two lines down becomes a card charge, and
+      // `amount_due - amount_paid` below becomes a card charge, and
       // `amount_paid` is SUBTRACTED — the same shape as the deposit
       // double-charge. A failed read must not reach that subtraction, and must
       // not be dressed up as a 404 either: 404 tells the browser to stop, and
@@ -700,8 +713,19 @@ Deno.serve(async (req) => {
         return json({ error: "Could not load this invoice; please try again" }, 503);
       }
       if (!invoice) return json({ error: "Invoice not found" }, 404);
-      const remaining = (invoice.amount_due || 0) - (invoice.amount_paid || 0);
-      if (remaining <= 0) return json({ error: "Invoice already paid" }, 400);
+      // Status first, and ABOVE the Stripe customer below, which is written onto
+      // the invoice for good (IP-01). This checked only `amount_due -
+      // amount_paid`, and voiding keeps both, so a voided invoice opened from an
+      // old link got a Stripe customer and an intent the homeowner could
+      // confirm. A draft answers as get_invoice and list_invoices do; a void,
+      // written-off or refunded invoice is a 409 the page can explain.
+      const standing = portalInvoiceStanding(invoice);
+      if (standing.kind === "hidden") return json({ error: "Invoice not found" }, 404);
+      if (standing.kind === "paid") return json({ error: "Invoice already paid" }, 400);
+      if (standing.kind !== "payable") {
+        return json({ error: "This invoice can no longer be paid online", code: "invoice_not_payable" }, 409);
+      }
+      const remaining = standing.remainingCents;
 
       // Make sure we have a Stripe customer
       let stripeCustomerId = invoice.stripe_customer_id;
@@ -785,7 +809,11 @@ Deno.serve(async (req) => {
       if (!invoiceId) return json({ error: "Unknown payment" }, 400);
       const { data: invoice, error: invoiceErr } = await supabase
         .from("invoices")
-        .select("id, company_id, customer_id, amount_due, amount_paid")
+        // status decides whether this money may be applied at all; notes is
+        // where a held payment is written down. Without status every payment
+        // here would be held, and nothing but invoice-payable-wiring.test.ts
+        // would notice.
+        .select("id, company_id, customer_id, invoice_number, amount_due, amount_paid, status, notes")
         .eq("id", invoiceId)
         .eq("customer_id", customerId)
         .maybeSingle();
@@ -838,6 +866,7 @@ Deno.serve(async (req) => {
         const decision = decidePortalCredit({
           intentStatus: intent.status,
           baseAmountCents: Number(intent.metadata?.base_amount_cents) || null,
+          intentSource: intent.metadata?.source ?? null,
           invoice,
           alreadyBooked: alreadyErr ? null : Boolean(already),
         });
@@ -850,6 +879,91 @@ Deno.serve(async (req) => {
           return json({ error: "Could not confirm this payment; please refresh in a moment" }, decision.httpStatus);
         }
         if (decision.kind === "already_recorded") return json({ status: intent.status, already_recorded: true });
+        if (decision.kind === "hold") {
+          // IP-01. The homeowner paid an invoice that is not open for payment:
+          // an intent minted before the office voided it, or one minted by a
+          // server from before the status gate. The money is at Stripe whatever
+          // happens here. What must not happen is the old write that turned the
+          // VOID invoice into "paid", so the invoice's figures do not move: no
+          // status, amount_paid, paid_at or stripe_payment_intent_id. Leaving the
+          // intent id off also keeps charge.refunded and payment_failed away
+          // from the held invoice.
+          const notice = heldPaymentNotice({
+            cents: decision.heldCents,
+            invoiceStatus: decision.invoiceStatus,
+            origin: decision.origin,
+            invoiceNumber: invoice.invoice_number,
+            invoiceId: invoice.id,
+            paidAtUnix: intent.created,
+          });
+          console.error(
+            `[client-portal] PAID AN INVOICE THAT IS ${decision.invoiceStatus.toUpperCase()} -- the money is at Stripe and is NOT applied to the invoice`,
+            {
+              companyId: portalCompanyId,
+              customerId,
+              invoiceId: invoice.id,
+              paymentIntentId: intent.id,
+              heldCents: decision.heldCents,
+            },
+          );
+          // The ledger row is still required: refund_charge refuses a charge
+          // with no payments row owned by the tenant, so without it the office
+          // could not give this money back. invoice_id is null ON PURPOSE.
+          // Linked, a refund would run applyRefundToInvoice against the void
+          // invoice, turn it "refunded" and subtract cash that was never applied.
+          const { error: heldPayErr } = await supabase.from("payments").insert({
+            company_id: invoice.company_id,
+            invoice_id: null,
+            customer_id: invoice.customer_id,
+            amount_cents: intent.amount_received || decision.heldCents,
+            net_cents: decision.heldCents,
+            fee_cents: Number(intent.metadata?.surcharge_cents) || 0,
+            method: intent.payment_method_types?.includes("us_bank_account") ? "ach" : "card",
+            status: "succeeded",
+            notes: notice.ledgerNote,
+            stripe_payment_intent_id: intent.id,
+            stripe_charge_id: chargeIdOf(intent),
+          });
+          // 23505: the webhook booked this charge first. Same reading as below.
+          const heldUnrecorded = Boolean(heldPayErr) && heldPayErr!.code !== "23505";
+          if (heldPayErr && heldPayErr.code === "23505") {
+            console.log(`[client-portal] held payment for charge ${chargeIdOf(intent)} already in the ledger — skipping`);
+          } else if (heldPayErr) {
+            console.error("[client-portal] HELD PAYMENT NOT IN THE LEDGER — payment row insert failed", {
+              invoiceId: invoice.id,
+              paymentIntentId: intent.id,
+              error: heldPayErr,
+            });
+          }
+          // The one trace on the invoice itself. InvoiceDetail shows notes to the
+          // office, and the portal shows them to the homeowner on reload, which
+          // tells them not to pay again. The webhook appends the identical line,
+          // so whichever of the two writers comes second adds nothing.
+          const priorNotes = invoice.notes?.trim();
+          if (!(priorNotes && priorNotes.includes(notice.invoiceNote))) {
+            const { data: noted, error: noteErr } = await supabase
+              .from("invoices")
+              .update({ notes: priorNotes ? `${priorNotes}\n${notice.invoiceNote}` : notice.invoiceNote })
+              .eq("id", invoice.id)
+              .eq("company_id", invoice.company_id)
+              .select("id");
+            if (noteErr) {
+              console.error("[client-portal] could not note the held payment on the invoice", {
+                invoiceId: invoice.id,
+                paymentIntentId: intent.id,
+                error: noteErr,
+              });
+            } else if (!noted || noted.length === 0) {
+              console.error("[client-portal] held-payment note matched NO ROWS", {
+                invoiceId: invoice.id,
+                companyId: invoice.company_id,
+                paymentIntentId: intent.id,
+              });
+            }
+          }
+          // No email from here. The webhook tells the office, once per event.
+          return json({ status: intent.status, applied: false, recorded: !heldUnrecorded, needs_reconciliation: true });
+        }
         if (decision.kind !== "credit") return json({ status: intent.status });
         const baseAmount = decision.creditCents;
         const newPaid = decision.newPaidCents;
