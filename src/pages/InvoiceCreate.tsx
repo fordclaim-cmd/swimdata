@@ -37,7 +37,16 @@ import SubscriptionLinkEmailDialog from "@/components/SubscriptionLinkEmailDialo
 import NewClientDialog from "@/components/NewClientDialog";
 import { MoneyInput } from "@/components/ui/money-input";
 import { toCents, toDollars, toNumber } from "@/lib/money";
-import { invoiceAmountDueCents, jobPrefillDepositCreditCents, type JobInvoiceStanding } from "@/lib/job-invoice-money";
+import {
+  invoiceAdjustmentLines,
+  invoiceAmountDueCents,
+  invoiceDiscountDollars,
+  invoiceTaxDollars,
+  jobPrefillDepositCreditCents,
+  splitInvoiceAdjustmentLines,
+  type JobInvoiceStanding,
+} from "@/lib/job-invoice-money";
+import { contractTextForSave, type ContractTextOrigin } from "@/lib/invoice-contract-text";
 import { billableQuoteLines } from "../../supabase/functions/_shared/quote-lines";
 // The delete rule manage-invoices enforces, so the button is offered only where the server allows it.
 import { invoiceDeleteBlocker } from "../../supabase/functions/_shared/invoice-delete";
@@ -113,6 +122,9 @@ export default function InvoiceCreate() {
   const [linkedJobId, setLinkedJobId] = useState<string | null>(null);
   const [editPrepopulated, setEditPrepopulated] = useState(false);
   const [contractText, setContractText] = useState("");
+  // Where the contract box's text came from, which decides whether Save stores
+  // it (IP-18). See src/lib/invoice-contract-text.ts.
+  const [contractOrigin, setContractOrigin] = useState<ContractTextOrigin>("unloaded");
   const [emailDialogOpen, setEmailDialogOpen] = useState(false);
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const [smsDialogOpen, setSmsDialogOpen] = useState(false);
@@ -340,14 +352,21 @@ export default function InvoiceCreate() {
       // Will be replaced with junction rows below if any exist
       setSelectedLocationIds(editData.property_id ? [editData.property_id] : []);
       setSubject(editData.description || "");
-      setNotes("");
-      setInternalNotes(editData.notes || "");
+      // notes is the customer's message and internal_notes the office's own
+      // (IP-14). This loaded notes into the Internal notes box and cleared the
+      // Client message, so a message was never kept and a note the form
+      // called internal was the one printed for the customer.
+      setNotes(editData.notes || "");
+      if (editData.notes) setClientMessageOpen(true);
+      setInternalNotes(editData.internal_notes || "");
+      // The invoice's own contract, "" included. NULL (and every row from
+      // before the column existed) leaves the box to the company default.
+      if (editData.contract_text != null) {
+        setContractText(editData.contract_text);
+        setContractOrigin("stored");
+      }
       setLinkedJobId(editData.job_id || null);
       setLinkedQuoteId((editData as any).quote_id || null);
-      if (toNumber((editData as any).tax_rate, 0) > 0) {
-        setTaxRate(toNumber((editData as any).tax_rate, 0));
-        setShowTax(true);
-      }
       if (editData.due_date) {
         setPaymentDue("custom");
         setDueDate(editData.due_date);
@@ -368,7 +387,27 @@ export default function InvoiceCreate() {
           unit_amount: li.unit_amount / 100,
         };
       });
-      if (items.length > 0) setLineItems(items);
+      // IP-12. The discount, tax and deposit exist only as the lines Save
+      // generated, and loading them as ordinary items (with tax restored from
+      // a tax_rate column invoices does not have) meant switching tax back on
+      // taxed the old Tax line. They go back into their controls, but only
+      // when rebuilding them reproduces every stored cent; see
+      // splitInvoiceAdjustmentLines.
+      const split = splitInvoiceAdjustmentLines(items);
+      if (split.items.length > 0) setLineItems(split.items);
+      if (split.discount) {
+        setDiscountType(split.discount.type);
+        setDiscountValue(split.discount.value);
+        setShowDiscount(true);
+      }
+      if (split.taxRate !== null) {
+        setTaxRate(split.taxRate);
+        setShowTax(true);
+      }
+      if (split.depositDollars !== null) {
+        setDepositAmount(split.depositDollars);
+        setShowDeposit(true);
+      }
       setEditPrepopulated(true);
       // Load additional linked properties from junction table.
       //
@@ -444,7 +483,7 @@ export default function InvoiceCreate() {
   });
 
   // Fetch default invoice disclaimer from document settings
-  const { data: docSettings } = useQuery({
+  const { data: docSettings, isSuccess: docSettingsLoaded } = useQuery({
     queryKey: ["document-settings-for-invoice"],
     queryFn: async () => {
       const { data, error } = await supabase.from("document_settings").select("invoice_contract_disclaimer").maybeSingle();
@@ -454,11 +493,26 @@ export default function InvoiceCreate() {
     staleTime: 1000 * 60 * 5,
   });
 
+  // Show the company default in the contract box, once. Only after the read
+  // has succeeded: while it is pending, retrying or failed there is no default
+  // to show, and an empty box must not be mistaken for "no contract" (IP-18).
+  // On an edit, only after the invoice has loaded, so its own stored contract
+  // wins. Never over text the office typed.
   useEffect(() => {
-    if (docSettings?.invoice_contract_disclaimer && !editPrepopulated && !contractText) {
-      setContractText(docSettings.invoice_contract_disclaimer);
-    }
-  }, [docSettings, editPrepopulated, contractText]);
+    if (!docSettingsLoaded || contractOrigin !== "unloaded") return;
+    if (editId && !editPrepopulated) return;
+    setContractText(docSettings?.invoice_contract_disclaimer ?? "");
+    setContractOrigin("company_default");
+  }, [docSettingsLoaded, docSettings, contractOrigin, editId, editPrepopulated]);
+
+  // What is stored in invoices.contract_text: null (follow the company
+  // default) unless the office changed the contract. See invoice-contract-text.ts.
+  const contractForSave = contractTextForSave({
+    text: contractText,
+    origin: contractOrigin,
+    defaultText: docSettingsLoaded ? (docSettings?.invoice_contract_disclaimer ?? null) : undefined,
+    storedText: editData?.contract_text,
+  });
 
   const [clientSearch, setClientSearch] = useState("");
 
@@ -538,15 +592,15 @@ export default function InvoiceCreate() {
     [lineItems]
   );
 
-  const discountDollars = useMemo(() => {
-    if (discountValue <= 0) return 0;
-    return discountType === "percent" ? subtotal * (discountValue / 100) : discountValue;
-  }, [subtotal, discountType, discountValue]);
+  const discountDollars = useMemo(
+    () => invoiceDiscountDollars(subtotal, discountType, discountValue),
+    [subtotal, discountType, discountValue]
+  );
 
-  const taxDollars = useMemo(() => {
-    if (taxRate <= 0) return 0;
-    return toDollars(Math.round(toCents(Math.max(0, subtotal - discountDollars)) * taxRate / 100));
-  }, [subtotal, discountDollars, taxRate]);
+  const taxDollars = useMemo(
+    () => invoiceTaxDollars(subtotal, discountDollars, taxRate),
+    [subtotal, discountDollars, taxRate]
+  );
 
   const total = useMemo(
     () => Math.max(0, subtotal - discountDollars + taxDollars - depositAmount),
@@ -734,18 +788,19 @@ export default function InvoiceCreate() {
       return;
     }
 
-    // Build final line items: base items + discount + deposit as line items
-    const finalItems = [...allValidItems];
-    if (discountDollars > 0) {
-      const label = discountType === "percent" ? `Discount (${discountValue}%)` : "Discount";
-      finalItems.push({ description: label, detailDescription: "", quantity: 1, unit_amount: -discountDollars });
-    }
-    if (taxDollars > 0) {
-      finalItems.push({ description: `Tax (${taxRate}%)`, detailDescription: "", quantity: 1, unit_amount: taxDollars });
-    }
-    if (depositAmount > 0) {
-      finalItems.push({ description: "Less: Deposit", detailDescription: "", quantity: 1, unit_amount: -depositAmount });
-    }
+    // Build final line items: base items + discount, tax and deposit as line
+    // items. The edit screen reads these same lines back into their controls.
+    const finalItems = [
+      ...allValidItems,
+      ...invoiceAdjustmentLines({
+        discountType,
+        discountValue,
+        discountDollars,
+        taxRate,
+        taxDollars,
+        depositDollars: depositAmount,
+      }),
+    ];
 
     // No invoice below zero, whatever its credits are. The total on screen is
     // clamped at $0.00, so a credit line larger than the charges (a job whose
@@ -762,6 +817,19 @@ export default function InvoiceCreate() {
       });
       return;
     }
+
+    // A manage-invoices from before the note columns, or one running before
+    // their migration is applied, saves the invoice without the internal notes
+    // or the contract and does not report note_columns. Say so rather than let
+    // the office believe they were kept.
+    const notesDropped = (res: { note_columns?: unknown } | null | undefined) =>
+      (internalNotes.trim() !== "" || contractForSave !== null) && res?.note_columns !== true;
+    const notesDroppedToast = () =>
+      toast({
+        title: "Saved, but not everything",
+        description: "The server can't store internal notes or a custom contract yet, so they were not saved. Keep a copy.",
+        variant: "destructive",
+      });
 
     setCreating(true);
     try {
@@ -780,7 +848,11 @@ export default function InvoiceCreate() {
             })),
             due_date: dueDate || null,
             description: subject,
-            notes: internalNotes,
+            // The Client message is the customer's; the Internal notes box and
+            // the contract have their own columns (IP-14, IP-18).
+            notes: notes,
+            internal_notes: internalNotes,
+            contract_text: contractForSave,
             accept_card: acceptCard,
             accept_ach: acceptACH,
           },
@@ -798,7 +870,8 @@ export default function InvoiceCreate() {
             );
           }
         }
-        toast({ title: "Invoice updated" });
+        if (notesDropped(data)) notesDroppedToast();
+        else toast({ title: "Invoice updated" });
         queryClient.invalidateQueries({ queryKey: ["invoices"] });
         queryClient.invalidateQueries({ queryKey: ["invoice", editId] });
         if (enrollSubscription) await generateSubscriptionInvite();
@@ -824,7 +897,11 @@ export default function InvoiceCreate() {
             })),
             due_date: dueDate || null,
             description: subject,
-            notes: internalNotes,
+            // The Client message is the customer's; the Internal notes box and
+            // the contract have their own columns (IP-14, IP-18).
+            notes: notes,
+            internal_notes: internalNotes,
+            contract_text: contractForSave,
             accept_card: acceptCard,
             accept_ach: acceptACH,
           },
@@ -852,11 +929,13 @@ export default function InvoiceCreate() {
             toast({ title: "Invoice saved, but sending failed", description: `The invoice exists as a draft. Try sending it from the invoice screen. (${msg})`, variant: "destructive" });
             logActivity({ action: "created", entityType: "invoice", entityId: data.invoice.id, entityLabel: subject || "Invoice", metadata: { sendFailed: true } });
           } else {
-            toast({ title: "Invoice created and sent" });
+            if (notesDropped(data)) notesDroppedToast();
+            else toast({ title: "Invoice created and sent" });
             logActivity({ action: "created", entityType: "invoice", entityId: data.invoice.id, entityLabel: subject || "Invoice", metadata: { sent: true } });
           }
         } else {
-          toast({ title: "Invoice saved as draft" });
+          if (notesDropped(data)) notesDroppedToast();
+          else toast({ title: "Invoice saved as draft" });
           logActivity({ action: "created", entityType: "invoice", entityId: data?.invoice?.id, entityLabel: subject || "Invoice" });
         }
 
@@ -1316,7 +1395,7 @@ export default function InvoiceCreate() {
         </button>
         {contractOpen && (
           <div className="pb-4">
-            <Textarea value={contractText} onChange={(e) => setContractText(e.target.value)} className="min-h-[120px] resize-y text-sm rounded-lg" />
+            <Textarea value={contractText} onChange={(e) => { setContractText(e.target.value); setContractOrigin("typed"); }} className="min-h-[120px] resize-y text-sm rounded-lg" />
           </div>
         )}
       </div>
@@ -1874,7 +1953,7 @@ export default function InvoiceCreate() {
             <h3 className="text-sm font-bold text-foreground mb-3">Contract / Disclaimer</h3>
             <Textarea
               value={contractText}
-              onChange={(e) => setContractText(e.target.value)}
+              onChange={(e) => { setContractText(e.target.value); setContractOrigin("typed"); }}
               className="min-h-[100px] resize-y text-sm"
             />
           </div>
@@ -2046,7 +2125,9 @@ export default function InvoiceCreate() {
     issued_at: editData?.issued_at || new Date().toISOString(),
     description: subject,
     notes: notes,
-    contract_text: contractText,
+    // What will print: this invoice's own contract, or the company default
+    // (passed to the preview below) when it follows it.
+    contract_text: contractForSave,
   };
 
   return (
@@ -2058,6 +2139,7 @@ export default function InvoiceCreate() {
         onOpenChange={setClientPreviewOpen}
         type="invoice"
         data={previewData}
+        docSettings={docSettings}
       />
 
       {subLinkData && (

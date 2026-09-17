@@ -497,7 +497,10 @@ interface SeedInvoice {
   lines?: SentLine[];
   dueDate?: string | null;
   locationId?: string | null;
+  /** The customer's message: invoices.notes, printed and shown to the homeowner. */
   notes?: string;
+  /** The office's own notes: invoices.internal_notes (IP-14). */
+  internalNotes?: string;
 }
 
 /** A draft through manage-invoices create draft_only: no Stripe, removed with its customer. */
@@ -512,6 +515,7 @@ async function seedInvoice(page: Page, customerId: string, opts: SeedInvoice): P
       customer_id: customerId,
       description: opts.description,
       notes: opts.notes,
+      internal_notes: opts.internalNotes,
       due_date: opts.dueDate ?? null,
       location_id: opts.locationId ?? null,
       line_items: lines,
@@ -905,7 +909,7 @@ test.describe("invoices office: desktop", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-invoices-office-0: written-off and refunded invoices read 'Draft' and count as awaiting payment and past due, the Sent option's count disagrees with the rows it lists, and search ignores the invoice number",
+      "Known bug T-invoices-office-0: search ignores the invoice number",
     );
     test.setTimeout(300_000);
     const cust = await seedCustomer(page, "list");
@@ -1701,7 +1705,11 @@ test.describe("invoices office: desktop", () => {
       location_id: loc2.id,
       due_date: localDate(15),
       description: subject,
-      notes: internal,
+      // Each box to its own column: the Client message is the customer's
+      // notes, Internal notes the office's, the contract the invoice's own.
+      notes: message,
+      internal_notes: internal,
+      contract_text: contract,
     });
 
     const lines = body.line_items as SentLine[];
@@ -1724,11 +1732,18 @@ test.describe("invoices office: desktop", () => {
     expect(row).toMatchObject({
       status: "draft",
       customer_id: cust.id,
-      notes: internal,
+      notes: message,
       property_id: loc2.id,
       due_date: localDate(15),
       stripe_invoice_id: null,
     });
+    // Read on their own: INVOICE_COLUMNS is shared by tests that must keep
+    // working before the migration that adds these two columns.
+    const [privateCols] = await rows<{ internal_notes: string | null; contract_text: string | null }>(
+      page,
+      `invoices?select=internal_notes,contract_text&id=eq.${created.id}`,
+    );
+    expect(privateCols).toEqual({ internal_notes: internal, contract_text: contract });
     expect(row?.invoice_number, "no invoice number was assigned").toBeTruthy();
     const dbLines = await readLines(page, created.id);
     expect(dbLines.map((l) => l.description).sort()).toEqual(lines.map((l) => l.description).sort());
@@ -1809,7 +1824,7 @@ test.describe("invoices office: desktop", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-invoices-office-6: reopening a draft turns its tax and discount into plain lines so re-adding tax taxes the old tax, a refused edit still rewrites a sent invoice's header, two email dialogs stack, and the dialog opens after a failed save",
+      "Known bug T-invoices-office-6: a refused edit still rewrites a sent invoice's header, two email dialogs stack, and the dialog opens after a failed save",
     );
     test.setTimeout(300_000);
     const cust = await seedCustomer(page, "edit");
@@ -1857,7 +1872,9 @@ test.describe("invoices office: desktop", () => {
     // ── A sent invoice: the refused edit must not half-save the header.
     const sentDescription = `${runTag()} sent original`;
     const sentNotes = `${runTag()} original notes`;
-    let sent = await seedInvoice(page, cust.id, { description: sentDescription, notes: sentNotes, cents: 5_000 });
+    // The Internal notes box edited below writes internal_notes (IP-14), so
+    // that is the column a refused edit must leave alone.
+    let sent = await seedInvoice(page, cust.id, { description: sentDescription, internalNotes: sentNotes, cents: 5_000 });
     sent = await patchInvoice(page, sent.id, { status: "sent" });
     await page.goto(`/invoices/new?edit=${sent.id}`);
     await expect(subjectInput(page)).toHaveValue(sentDescription, { timeout: 30_000 });
@@ -1873,7 +1890,13 @@ test.describe("invoices office: desktop", () => {
     expect(after?.status).toBe("sent");
     expect(after?.amount_due).toBe(5_000);
     expect.soft(after?.description, "a refused edit still rewrote the subject").toBe(sentDescription);
-    expect.soft(after?.notes, "a refused edit still rewrote the notes").toBe(sentNotes);
+    // Soft, and read on its own, so the checks below still run on a database
+    // without the column yet.
+    const [afterPrivate] = await rows<{ internal_notes: string | null }>(
+      page,
+      `invoices?select=internal_notes&id=eq.${sent.id}`,
+    ).catch(() => [] as Array<{ internal_notes: string | null }>);
+    expect.soft(afterPrivate?.internal_notes, "a refused edit still rewrote the internal notes").toBe(sentNotes);
     expect.soft(after?.due_date ?? null, "a refused edit still set a due date").toBeNull();
 
     // ── Save and Send as Email after a save that worked: one dialog, not two.
@@ -1923,7 +1946,14 @@ test.describe("invoices office: desktop", () => {
     test.setTimeout(240_000);
     const cust = await seedCustomer(page, "print");
     const note = `${runTag()} E2E-INTERNAL do not show the client`;
-    let inv = await seedInvoice(page, cust.id, { description: `${runTag()} printable`, cents: 10_000, notes: note });
+    // The customer's message prints on purpose; the office's note must not.
+    const message = `${runTag()} E2E-MESSAGE thank you for your business`;
+    let inv = await seedInvoice(page, cust.id, {
+      description: `${runTag()} printable`,
+      cents: 10_000,
+      notes: message,
+      internalNotes: note,
+    });
     inv = await patchInvoice(page, inv.id, { status: "sent" });
     const other = await seedInvoice(page, cust.id, { description: `${runTag()} other open`, cents: 4_000 });
     await patchInvoice(page, other.id, { status: "sent" });
@@ -1969,6 +1999,7 @@ test.describe("invoices office: desktop", () => {
       await expect(vis(page.getByRole("button", { name, exact: true })), `control: ${name} is on screen`).toHaveCount(1);
     }
     await page.emulateMedia({ media: "print" });
+    expect(await vis(page.getByText(message)).count(), "control: the customer's message does not print").toBeGreaterThan(0);
     expect.soft(await vis(page.getByText(note)).count(), "the internal note prints on the customer's invoice").toBe(0);
     for (const name of ["Collect Payment", "Edit", "More Actions"]) {
       expect.soft(await vis(page.getByRole("button", { name, exact: true })).count(), `the ${name} button prints`).toBe(0);
@@ -1990,6 +2021,7 @@ test.describe("invoices office: desktop", () => {
     const preview = page.getByRole("dialog").filter({ hasText: "Client Preview" });
     await expect(preview).toBeVisible();
     await expect(preview).toContainText(inv.description ?? "");
+    await expect(preview, "control: View as Client leaves out the customer's message").toContainText(message);
     expect.soft(await preview.getByText(note).count(), "View as Client shows the internal note to the customer").toBe(0);
     await page.keyboard.press("Escape");
 

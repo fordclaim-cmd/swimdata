@@ -3,8 +3,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  invoiceAdjustmentLines,
   invoiceAmountDueCents,
+  invoiceDiscountDollars,
+  invoiceTaxDollars,
   jobPrefillDepositCreditCents,
+  splitInvoiceAdjustmentLines,
+  type InvoiceFormLine,
   type JobInvoiceStanding,
 } from "@/lib/job-invoice-money";
 
@@ -151,8 +156,130 @@ describe("invoiceAmountDueCents", () => {
   });
 });
 
+/**
+ * IP-12. Create Invoice stores its discount, tax and deposit only as generated
+ * lines ("Discount" / "Discount (N%)", "Tax (N%)", "Less: Deposit"). The edit
+ * screen loaded every stored line back as an ordinary item and tried to restore
+ * tax from `invoices.tax_rate`, a column that does not exist. So the tax toggle
+ * came back off, and switching 7% back on taxed a subtotal that already held
+ * the old Tax line: the e2e run sent [630, 674] and a total of $103.04 for a
+ * $96.30 invoice. The edit screen now recognises the generated lines, but only
+ * when rebuilding them from the controls reproduces every stored cent;
+ * otherwise the lines stay exactly as they were.
+ */
+describe("discount, tax and deposit survive an edit (IP-12)", () => {
+  const line = (description: string, unit_amount: number, quantity = 1, detailDescription = ""): InvoiceFormLine => ({
+    description,
+    detailDescription,
+    quantity,
+    unit_amount,
+  });
+  const cents = (lines: InvoiceFormLine[]) => lines.map((l) => [l.description, Math.round(l.quantity * l.unit_amount * 100)]);
+
+  it("the discount and tax figures are the form's", () => {
+    expect(invoiceDiscountDollars(120, "dollar", 10)).toBe(10);
+    expect(invoiceDiscountDollars(120, "percent", 12.5)).toBe(15);
+    expect(invoiceDiscountDollars(120, "percent", 0)).toBe(0);
+    expect(invoiceDiscountDollars(120, "dollar", -5)).toBe(0);
+    expect(invoiceTaxDollars(120, 10, 7)).toBe(7.7);
+    expect(invoiceTaxDollars(10, 20, 7)).toBe(0);
+    expect(invoiceTaxDollars(120, 0, 0)).toBe(0);
+  });
+
+  it("builds the lines the desktop draft test expects: 3 x $40, $10 off, 7% tax, $20 deposit", () => {
+    const subtotal = 120;
+    const discountDollars = invoiceDiscountDollars(subtotal, "dollar", 10);
+    const taxDollars = invoiceTaxDollars(subtotal, discountDollars, 7);
+    const lines = invoiceAdjustmentLines({
+      discountType: "dollar",
+      discountValue: 10,
+      discountDollars,
+      taxRate: 7,
+      taxDollars,
+      depositDollars: 20,
+    });
+    expect(cents(lines)).toEqual([
+      ["Discount", -1_000],
+      ["Tax (7%)", 770],
+      ["Less: Deposit", -2_000],
+    ]);
+    expect(lines.every((l) => l.quantity === 1 && l.detailDescription === "")).toBe(true);
+    expect(invoiceAdjustmentLines({ discountType: "percent", discountValue: 0, discountDollars: 0, taxRate: 0, taxDollars: 0, depositDollars: 0 })).toEqual([]);
+  });
+
+  it("round-trips a dollar discount, a 12.5% discount, 7.25% tax and a deposit", () => {
+    const base = [line("Weekly service", 180, 2, "Pool and spa"), line("Filter", 42.5)];
+    const subtotal = 2 * 180 + 42.5;
+    for (const [discountType, discountValue] of [["dollar", 25], ["percent", 12.5]] as const) {
+      const discountDollars = invoiceDiscountDollars(subtotal, discountType, discountValue);
+      const taxDollars = invoiceTaxDollars(subtotal, discountDollars, 7.25);
+      const stored = [
+        ...base,
+        ...invoiceAdjustmentLines({ discountType, discountValue, discountDollars, taxRate: 7.25, taxDollars, depositDollars: 50 }),
+      ];
+      const split = splitInvoiceAdjustmentLines(stored);
+      expect(split.items, discountType).toEqual(base);
+      expect(split.discount).toEqual({ type: discountType, value: discountValue });
+      expect(split.taxRate).toBe(7.25);
+      expect(split.depositDollars).toBe(50);
+    }
+  });
+
+  it("the e2e draft reopens with its controls, and adding 7% back charges tax once", () => {
+    const stored = [line("Service", 100), line("Discount", -10), line("Tax (7%)", 6.3)];
+    const split = splitInvoiceAdjustmentLines(stored);
+    expect(split.items).toEqual([line("Service", 100)]);
+    expect(split.discount).toEqual({ type: "dollar", value: 10 });
+    expect(split.taxRate).toBe(7);
+    expect(split.depositDollars).toBeNull();
+
+    const subtotal = 100;
+    const discountDollars = invoiceDiscountDollars(subtotal, split.discount!.type, split.discount!.value);
+    const taxDollars = invoiceTaxDollars(subtotal, discountDollars, split.taxRate!);
+    const resaved = [
+      ...split.items,
+      ...invoiceAdjustmentLines({ discountType: "dollar", discountValue: 10, discountDollars, taxRate: 7, taxDollars, depositDollars: 0 }),
+    ];
+    expect(cents(resaved).filter(([d]) => String(d).startsWith("Tax"))).toEqual([["Tax (7%)", 630]]);
+    expect(invoiceAmountDueCents(resaved)).toBe(9_630);
+  });
+
+  it("lines that the controls would not rebuild to the cent are left exactly as stored", () => {
+    // 7% of $90 is $6.30. A Tax line of $7.00 was not produced by these controls.
+    const stale = [line("Service", 100), line("Discount", -10), line("Tax (7%)", 7)];
+    expect(splitInvoiceAdjustmentLines(stale)).toEqual({ items: stale, discount: null, taxRate: null, depositDollars: null });
+
+    const twoTaxes = [line("Service", 100), line("Tax (7%)", 7), line("Tax (7%)", 7)];
+    expect(splitInvoiceAdjustmentLines(twoTaxes)).toEqual({ items: twoTaxes, discount: null, taxRate: null, depositDollars: null });
+  });
+
+  it("the job's deposit credit, a card fee and look-alike lines stay ordinary items", () => {
+    const lines = [
+      line("Service", 100),
+      line("Less: Deposit already paid", -20),
+      line("Credit Card Processing Fee (3%)", 2.4),
+      line("Discount", -5, 2),
+      line("Discount", -5, 1, "loyalty"),
+      line("Tax (7%)", -7),
+    ];
+    expect(splitInvoiceAdjustmentLines(lines)).toEqual({ items: lines, discount: null, taxRate: null, depositDollars: null });
+  });
+
+  it("an invoice with no generated lines comes back unchanged", () => {
+    const lines = [line("Service", 100), line("Chemicals", 12.34)];
+    expect(splitInvoiceAdjustmentLines(lines)).toEqual({ items: lines, discount: null, taxRate: null, depositDollars: null });
+  });
+});
+
 describe("Create Invoice uses these rules", () => {
   const invoiceCreate = source("src/pages/InvoiceCreate.tsx");
+
+  it("builds and recognises its discount, tax and deposit lines through the shared helpers (IP-12)", () => {
+    expect(invoiceCreate).toContain("splitInvoiceAdjustmentLines(");
+    expect(invoiceCreate).toContain("invoiceAdjustmentLines(");
+    // invoices has no tax_rate column; the quote prefill's quotes.tax_rate is real.
+    expect(invoiceCreate).not.toMatch(/editData[^\n]*tax_rate/);
+  });
 
   it("the job prefill reads every invoice on the job, not only paid ones, and takes its credit from the helper", () => {
     expect(invoiceCreate).toMatch(

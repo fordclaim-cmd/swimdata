@@ -22,6 +22,14 @@ import {
   surchargeOnInvoiceFrom,
 } from "../_shared/refund-ledger.ts";
 import { isDepositInvoiceDescription, pickRefundedDepositQuote, type RefundableQuote } from "../_shared/deposit-refund.ts";
+import { isOfficePayableInvoiceStatus } from "../_shared/invoice-payable.ts";
+import { invoiceNoteColumnsPlan } from "../_shared/invoice-notes.ts";
+import {
+  IN_FLIGHT_LOOKBACK_SECONDS,
+  inFlightChargeRefusal,
+  type InFlightDecision,
+  scanForInFlightInvoicePayment,
+} from "../_shared/invoice-in-flight.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -423,6 +431,19 @@ serve(async (req) => {
       return issued;
     };
 
+    // Whether invoices has internal_notes and contract_text yet. They arrive
+    // with a HELD migration (20260917090000), and create and update must work
+    // on either side of it; see _shared/invoice-notes.ts. 42703 is "column does
+    // not exist". Any other failure is thrown: guessing "absent" would refuse a
+    // note that could be saved, and guessing "present" would fail the write.
+    const invoiceNoteColumnsExist = async (): Promise<boolean> => {
+      const { error: probeErr } = await supabase.from("invoices").select("internal_notes, contract_text").limit(0);
+      if (!probeErr) return true;
+      if (probeErr.code === "42703") return false;
+      console.error("[manage-invoices] could not check for the invoice note columns", { companyId, error: probeErr });
+      throw probeErr;
+    };
+
     // ── CREATE INVOICE ──
     if (action === "create") {
       const {
@@ -433,11 +454,31 @@ serve(async (req) => {
         due_date,
         description,
         notes,
+        internal_notes,
+        contract_text,
         draft_only,
         accept_card = true,
         accept_ach = true,
       } = body;
       if (!customer_id || !line_items?.length) throw new Error("customer_id and line_items required");
+
+      // IP-14, IP-18. notes is the customer's message; the office's internal
+      // notes and the invoice's own contract have their own columns. Decided
+      // before any Stripe object exists, so a refusal leaves nothing behind.
+      const noteColumns = internal_notes !== undefined || contract_text !== undefined
+        ? await invoiceNoteColumnsExist()
+        : false;
+      const notePlan = invoiceNoteColumnsPlan({
+        internalNotes: internal_notes,
+        contractText: contract_text,
+        columnsExist: noteColumns,
+      });
+      if (notePlan.kind === "refuse") {
+        return new Response(JSON.stringify({ error: notePlan.error, code: notePlan.code }), {
+          status: notePlan.status,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
 
       const totalAmount = line_items.reduce((sum: number, li: any) => sum + (li.quantity * li.unit_amount), 0);
 
@@ -534,6 +575,7 @@ serve(async (req) => {
           // tables first; until then this must not reference them.
           accept_card,
           accept_ach,
+          ...notePlan.columns,
         })
         .select()
         .single();
@@ -581,7 +623,9 @@ serve(async (req) => {
         }
       }
 
-      return new Response(JSON.stringify({ invoice }), {
+      // note_columns tells the page whether internal notes and the contract
+      // could be stored, so it can say so when they could not.
+      return new Response(JSON.stringify({ invoice, note_columns: noteColumns }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
@@ -1295,11 +1339,30 @@ serve(async (req) => {
         due_date,
         description,
         notes,
+        internal_notes,
+        contract_text,
         location_id,
         accept_card,
         accept_ach,
       } = body;
       if (!invoice_id) throw new Error("invoice_id required");
+
+      // IP-14, IP-18: the same decision as create, taken before anything is
+      // written, so a refused internal note leaves the invoice as it was.
+      const noteColumns = internal_notes !== undefined || contract_text !== undefined
+        ? await invoiceNoteColumnsExist()
+        : false;
+      const notePlan = invoiceNoteColumnsPlan({
+        internalNotes: internal_notes,
+        contractText: contract_text,
+        columnsExist: noteColumns,
+      });
+      if (notePlan.kind === "refuse") {
+        return new Response(JSON.stringify({ error: notePlan.error, code: notePlan.code }), {
+          status: notePlan.status,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
 
       // Fetch the existing invoice to check Stripe status
       const { data: existingInv, error: existingInvErr } = await supabase
@@ -1323,6 +1386,7 @@ serve(async (req) => {
       // branch above. The columns and their backing tables do not exist here.
       if (accept_card !== undefined) updateData.accept_card = !!accept_card;
       if (accept_ach !== undefined) updateData.accept_ach = !!accept_ach;
+      Object.assign(updateData, notePlan.columns);
 
       if (Object.keys(updateData).length > 0) {
         await supabase.from("invoices").update(updateData).eq("id", invoice_id).eq("company_id", companyId);
@@ -1417,7 +1481,7 @@ serve(async (req) => {
         }
       }
 
-      return new Response(JSON.stringify({ success: true }), {
+      return new Response(JSON.stringify({ success: true, note_columns: noteColumns }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
@@ -1801,6 +1865,16 @@ serve(async (req) => {
       }
       if (!inv) throw new Error("Invoice not found");
       if (inv.status === "paid") throw new Error("Invoice already paid");
+      // IP-10. Refusing only "paid" let the office charge the saved card for an
+      // invoice written off as bad debt, refunded or void. The office takes
+      // money on exactly the statuses Collect Payment lists, and this is asked
+      // before the method is read, a draft is issued or Stripe is touched.
+      if (!isOfficePayableInvoiceStatus(inv.status)) {
+        return new Response(JSON.stringify({
+          error: `Invoice #${inv.invoice_number ?? ""} cannot take a payment (${inv.status})`,
+          code: "invoice_not_payable",
+        }), { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
 
       // Find autopay payment method for this customer
       const { data: methods, error: methodsErr } = await supabase
@@ -1852,6 +1926,47 @@ serve(async (req) => {
       const isCard = pm.payment_type === "card";
       const surchargeCents = isCard ? Math.round(balance * CC_SURCHARGE_PCT) : 0;
       const chargeAmount = balance + surchargeCents;
+
+      // IP-11. A bank debit answers "processing" and changes nothing on the
+      // invoice until the webhook credits it days later, so the balance still
+      // reads owed. The idempotency key below lasts ten minutes; without this a
+      // second click the next day debited the customer's bank again for the
+      // full balance. Both Stripe customers that carry intents for this invoice
+      // are listed (autopay's and the portal's), with list reads because they
+      // are consistent where search can lag. The Connect check comes first and
+      // on its own, so a tenant without Connect gets exactly that refusal.
+      assertStripeReady();
+      let inFlight: InFlightDecision;
+      try {
+        const createdGte = Math.floor(Date.now() / 1000) - IN_FLIGHT_LOOKBACK_SECONDS;
+        inFlight = await scanForInFlightInvoicePayment({
+          invoiceId: inv.id,
+          customerIds: [pm.stripe_customer_id, inv.stripe_customer_id],
+          createdGte,
+          listPage: (customer, startingAfter) =>
+            stripe.paymentIntents.list({
+              customer,
+              created: { gte: createdGte },
+              limit: 100,
+              ...(startingAfter ? { starting_after: startingAfter } : {}),
+            }),
+        });
+      } catch (lookupErr) {
+        console.error("[manage-invoices] autopay: in-flight payment lookup failed; charge not attempted", {
+          companyId,
+          invoiceId: inv.id,
+          error: lookupErr,
+        });
+        throw new Error("Could not check whether a payment for this invoice is already clearing; charge not attempted");
+      }
+      if (inFlight.kind !== "clear") {
+        const refusal = inFlightChargeRefusal(inFlight, inv.invoice_number);
+        return new Response(JSON.stringify({
+          error: refusal.error,
+          code: refusal.code,
+          ...(inFlight.kind === "in_flight" ? { payment_intent_id: inFlight.intentId } : {}),
+        }), { status: refusal.status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
 
       // A draft is issued before it is charged, and goes back only when the
       // charge provably moved nothing. An ACH debit answers "processing" and
@@ -2169,7 +2284,9 @@ serve(async (req) => {
 
       const priced = allocations.map((a: { invoice_id: string; amount_cents: number }) => {
         const inv = invRows.find((r) => r.id === a.invoice_id)!;
-        if (inv.status === "void" || inv.status === "paid" || inv.status === "bad_debt") {
+        // The shared office rule (IP-10), which also refuses a fully refunded
+        // invoice. The Collect Payment page never listed one.
+        if (!isOfficePayableInvoiceStatus(inv.status)) {
           throw new Error(`Invoice #${inv.invoice_number ?? ""} cannot take a payment (${inv.status})`);
         }
         const balance = Math.max(0, (inv.amount_due || 0) - (inv.amount_paid || 0));

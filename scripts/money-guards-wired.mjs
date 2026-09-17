@@ -127,6 +127,18 @@ const MONEY_GUARDS = [
     covers:
       "only an owner's draft with nothing paid and no payments row is deleted (IP-04); a draft is issued before any Stripe object can move its money and released only on a charge that moved nothing; sync never demotes an issued invoice; the edit screen offers Delete only where the rule allows it.",
   },
+  {
+    test: "src/test/edge-money/invoice-in-flight.test.ts",
+    module: "supabase/functions/_shared/invoice-in-flight.ts",
+    covers:
+      "a payment still clearing for the invoice blocks another Charge Card / Charge ACH (IP-11): both Stripe customers are listed, paging is followed, a cut-short scan is unknown not clear, and auto_charge scans after the Connect check and before it issues a draft or mints an intent.",
+  },
+  {
+    test: "src/test/edge-money/invoice-notes.test.ts",
+    module: "supabase/functions/_shared/invoice-notes.ts",
+    covers:
+      "internal notes never reach the homeowner (IP-14) and the contract is saved (IP-18): get_invoice names its columns, a typed internal note is refused rather than dropped before the migration, create and update decide before Stripe and before any write, and the form sends each box to its own column.",
+  },
 ];
 
 /**
@@ -152,6 +164,26 @@ const PAYABLE_GATE_FILES = [
   "src/pages/portal/ClientPortal.tsx",
   "supabase/functions/_shared/portal-payment-credit.ts",
   "supabase/functions/_shared/payment-emails.ts",
+  // The office's payment gates (IP-10).
+  "supabase/functions/manage-invoices/index.ts",
+  "src/pages/CollectPayment.tsx",
+  "src/pages/InvoiceDetail.tsx",
+  "e2e/money.spec.ts",
+];
+
+/**
+ * The files invoice-notes.test.ts reads BY PATH to prove internal notes stay off
+ * everything a homeowner receives and the form's boxes reach their own columns
+ * (IP-14, IP-18).
+ */
+const NOTE_GUARD_FILES = [
+  "supabase/migrations/20260917090000_invoices_internal_notes_and_contract_text.sql",
+  "supabase/functions/manage-invoices/index.ts",
+  "supabase/functions/client-portal/index.ts",
+  "src/pages/InvoiceCreate.tsx",
+  "src/pages/InvoiceDetail.tsx",
+  "src/components/ClientPreviewDialog.tsx",
+  "src/pages/portal/ClientPortal.tsx",
 ];
 
 /**
@@ -194,6 +226,11 @@ for (const f of PAYABLE_GATE_FILES) {
 for (const f of DELETE_GUARD_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing delete-guard file: ${f} -- invoice-delete.test.ts reads it by path.`);
+  }
+}
+for (const f of NOTE_GUARD_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing notes-guard file: ${f} -- invoice-notes.test.ts reads it by path.`);
   }
 }
 for (const f of LEDGER_WRITER_FILES) {

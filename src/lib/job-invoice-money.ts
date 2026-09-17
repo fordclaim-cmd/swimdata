@@ -1,4 +1,4 @@
-import { toCents } from "@/lib/money";
+import { toCents, toDollars } from "@/lib/money";
 
 /**
  * Money rules for Create Invoice (/invoices/new), kept out of the page so they
@@ -69,4 +69,140 @@ export function jobPrefillDepositCreditCents({
  */
 export function invoiceAmountDueCents(lines: readonly { quantity: number; unit_amount: number }[]): number {
   return lines.reduce((sum, li) => sum + li.quantity * toCents(li.unit_amount), 0);
+}
+
+/** A line as the Create Invoice form holds it: unit_amount in dollars. */
+export interface InvoiceFormLine {
+  description: string;
+  detailDescription: string;
+  quantity: number;
+  unit_amount: number;
+}
+
+export type InvoiceDiscountType = "percent" | "dollar";
+
+/** The form's discount in dollars: a percentage of the subtotal, or a flat figure. */
+export function invoiceDiscountDollars(subtotal: number, type: InvoiceDiscountType, value: number): number {
+  if (value <= 0) return 0;
+  return type === "percent" ? subtotal * (value / 100) : value;
+}
+
+/** The form's tax in dollars, on the subtotal after discount, rounded to whole cents. */
+export function invoiceTaxDollars(subtotal: number, discountDollars: number, rate: number): number {
+  if (rate <= 0) return 0;
+  return toDollars(Math.round(toCents(Math.max(0, subtotal - discountDollars)) * rate / 100));
+}
+
+export interface InvoiceAdjustments {
+  discountType: InvoiceDiscountType;
+  discountValue: number;
+  discountDollars: number;
+  taxRate: number;
+  taxDollars: number;
+  depositDollars: number;
+}
+
+/**
+ * The lines Save adds after the office's own: the discount, the tax and the
+ * deposit. invoices has no discount, tax or deposit columns, so these lines are
+ * the only record of them, and splitInvoiceAdjustmentLines reads them back.
+ * Labels and order must stay exactly as they are, or saved invoices stop being
+ * recognised.
+ */
+export function invoiceAdjustmentLines(a: InvoiceAdjustments): InvoiceFormLine[] {
+  const lines: InvoiceFormLine[] = [];
+  if (a.discountDollars > 0) {
+    const label = a.discountType === "percent" ? `Discount (${a.discountValue}%)` : "Discount";
+    lines.push({ description: label, detailDescription: "", quantity: 1, unit_amount: -a.discountDollars });
+  }
+  if (a.taxDollars > 0) {
+    lines.push({ description: `Tax (${a.taxRate}%)`, detailDescription: "", quantity: 1, unit_amount: a.taxDollars });
+  }
+  if (a.depositDollars > 0) {
+    lines.push({ description: "Less: Deposit", detailDescription: "", quantity: 1, unit_amount: -a.depositDollars });
+  }
+  return lines;
+}
+
+export interface SplitInvoiceLines {
+  items: InvoiceFormLine[];
+  discount: { type: InvoiceDiscountType; value: number } | null;
+  taxRate: number | null;
+  depositDollars: number | null;
+}
+
+type AdjustmentKind = "discount" | "tax" | "deposit";
+
+const PERCENT_DISCOUNT = /^Discount \((\d+(?:\.\d+)?)%\)$/;
+const TAX = /^Tax \((\d+(?:\.\d+)?)%\)$/;
+
+/** Which generated line this could be, if any. Only exact labels, quantity 1, no detail. */
+function adjustmentKind(line: InvoiceFormLine): AdjustmentKind | null {
+  if (line.quantity !== 1 || (line.detailDescription ?? "") !== "") return null;
+  if ((line.description === "Discount" || PERCENT_DISCOUNT.test(line.description)) && line.unit_amount < 0) return "discount";
+  if (TAX.test(line.description) && line.unit_amount >= 0) return "tax";
+  if (line.description === "Less: Deposit" && line.unit_amount < 0) return "deposit";
+  return null;
+}
+
+/**
+ * IP-12. Read an invoice's stored lines back into the form: the office's own
+ * lines, and the discount, tax and deposit controls that generated the rest.
+ *
+ * The edit screen used to load the generated lines as ordinary items, with the
+ * tax control off, so switching tax back on taxed a subtotal that already held
+ * the old Tax line.
+ *
+ * Nothing about money may change by opening and saving an invoice, so the
+ * controls are restored only when rebuilding the lines from them over the
+ * remaining items gives back every stored line to the cent. Anything else (a
+ * line typed by hand with one of these labels, a total edited elsewhere, a
+ * label that appears twice) returns the lines unchanged and no controls. "Less:
+ * Deposit already paid" (the job prefill's credit) and the card fee line are
+ * never generated here, so they are always ordinary items.
+ */
+export function splitInvoiceAdjustmentLines(lines: readonly InvoiceFormLine[]): SplitInvoiceLines {
+  const unchanged: SplitInvoiceLines = { items: [...lines], discount: null, taxRate: null, depositDollars: null };
+  const found: Partial<Record<AdjustmentKind, InvoiceFormLine>> = {};
+  const items: InvoiceFormLine[] = [];
+  for (const line of lines) {
+    const kind = adjustmentKind(line);
+    if (!kind) {
+      items.push(line);
+      continue;
+    }
+    if (found[kind]) return unchanged;
+    found[kind] = line;
+  }
+  if (!found.discount && !found.tax && !found.deposit) return unchanged;
+
+  const percent = found.discount ? PERCENT_DISCOUNT.exec(found.discount.description) : null;
+  const discount = found.discount
+    ? percent
+      ? { type: "percent" as const, value: Number(percent[1]) }
+      : { type: "dollar" as const, value: -found.discount.unit_amount }
+    : null;
+  const taxMatch = found.tax ? TAX.exec(found.tax.description) : null;
+  const taxRate = taxMatch ? Number(taxMatch[1]) : null;
+  const depositDollars = found.deposit ? -found.deposit.unit_amount : null;
+
+  // The same subtotal the form computes from its lines.
+  const subtotal = items.reduce((sum, li) => sum + li.quantity * li.unit_amount, 0);
+  const discountDollars = discount ? invoiceDiscountDollars(subtotal, discount.type, discount.value) : 0;
+  const rebuilt = invoiceAdjustmentLines({
+    discountType: discount?.type ?? "dollar",
+    discountValue: discount?.value ?? 0,
+    discountDollars,
+    taxRate: taxRate ?? 0,
+    taxDollars: taxRate !== null ? invoiceTaxDollars(subtotal, discountDollars, taxRate) : 0,
+    depositDollars: depositDollars ?? 0,
+  });
+
+  const stored = [found.discount, found.tax, found.deposit].filter((l): l is InvoiceFormLine => !!l);
+  if (rebuilt.length !== stored.length) return unchanged;
+  for (const line of rebuilt) {
+    const match = stored.find((s) => s.description === line.description);
+    if (!match || toCents(match.unit_amount) !== toCents(line.unit_amount)) return unchanged;
+  }
+  return { items, discount, taxRate, depositDollars };
 }
