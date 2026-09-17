@@ -59,8 +59,9 @@ import { NetworkWatcher, settle } from "./fixtures/network";
  *   - messaging and Stripe-creating edge functions are intercepted on every
  *     context this file opens; company_settings and document_settings are
  *     stubbed on the GET, never written;
- *   - the one storage object this file uploads lives under the tenant prefix,
- *     is tagged by its own uuid, and is removed in cleanup;
+ *   - the storage objects this file uploads (a photo and its two derivatives)
+ *     live under the tenant prefix, are named by their own uuid, and are
+ *     removed in cleanup;
  *   - activity_log is the one exception: the role fence lets nobody update or
  *     delete the audit log, so the rows the app (and the Job history check)
  *     write about this file's jobs stay behind, recognisable by their tagged
@@ -317,9 +318,9 @@ const TINY_JPEG = Buffer.from(
   "base64",
 );
 
-async function uploadTestPhoto(page: Page, companyId: string, folder: string): Promise<string> {
+/** Uploads TINY_JPEG to `path` in location-photos and registers its removal. */
+async function uploadTestObject(page: Page, path: string): Promise<string> {
   const conn = await storageConn(page);
-  const path = `${companyId}/${folder}/${randomUUID()}.jpg`;
   const res = await page.request.post(`${conn.url}/storage/v1/object/location-photos/${path}`, {
     headers: { ...conn.headers, "Content-Type": "image/jpeg", "x-upsert": "true" },
     data: TINY_JPEG,
@@ -1025,7 +1026,7 @@ test.describe("jobs list", () => {
  * ══════════════════════════════════════════════════════════════════════════ */
 
 test.describe("jobs trash", () => {
-  test("bulk Delete sets deleted_at, Trash lists it, Restore clears it, Delete Forever takes the job's entries, notes, photo and visit link with it", async ({
+  test("bulk Delete sets deleted_at, Trash lists it, Restore clears it, Delete Forever takes the job's entries, notes and visit link with it", async ({
     signedIn,
   }, testInfo) => {
     test.fail(
@@ -1046,7 +1047,8 @@ test.describe("jobs trash", () => {
     const jobA = await seedJob(page, cust.id, `${tag} restore me`, { scheduled_date: localDate(40), property_id: prop.id });
     const jobB = await seedJob(page, cust.id, `${tag} purge me`, { scheduled_date: localDate(42), property_id: prop.id });
 
-    // What hangs off job B: payroll, a note, a visit, and a photo with its file.
+    // What hangs off job B: payroll, a note and a visit. Its photos have a test
+    // of their own below.
     await insertRow(page, "job_time_entries", { job_id: jobB.id, agent_id: crew.id, note: `${tag} shift`, ...closedShift(45) });
     await insertRow(page, "job_notes", { job_id: jobB.id, body: `${tag} note`, user_id: owner!.user_id });
     const visit = await insertRow<{ id: string }>(page, "visits", {
@@ -1057,15 +1059,6 @@ test.describe("jobs trash", () => {
       status: "scheduled",
       title: `${tag} visit`,
     });
-    const objectPath = await uploadTestPhoto(page, owner!.company_id!, owner!.user_id!);
-    const photo = await insertRow<{ id: string }>(page, "visit_photos", {
-      property_id: prop.id,
-      job_id: jobB.id,
-      storage_path: `location-photos/${objectPath}`,
-      media_type: "photo",
-      caption: `${tag} photo`,
-    });
-    expect(await objectExists(page, objectPath), "the uploaded test photo is not in the bucket").toBe(true);
 
     await page.goto("/jobs");
     await settle(page);
@@ -1110,33 +1103,95 @@ test.describe("jobs trash", () => {
     const confirm = purge.getByRole("button", { name: "Delete Forever" });
     await expect(confirm).toBeDisabled();
     await purge.getByPlaceholder('Type "delete" here...').fill("delete");
-    const storageSweep = page
-      .waitForResponse((r) => r.request().method() === "DELETE" && /\/storage\/v1\/object\/location-photos\/?$/.test(new URL(r.url()).pathname), { timeout: 20_000 })
-      .catch(() => null);
     await confirm.click();
 
     const gone = await pollUntil(() => readJob(page, jobB.id), (r) => r === null, 20_000);
     expect(gone, "Delete Forever left the jobs row in place").toBeNull();
-    await storageSweep;
 
     const entries = (await restSelect(page, `job_time_entries?select=id&job_id=eq.${jobB.id}`)) as unknown[];
     const notes = (await restSelect(page, `job_notes?select=id&job_id=eq.${jobB.id}`)) as unknown[];
     expect(entries, "time entries outlived their job").toEqual([]);
     expect(notes, "notes outlived their job").toEqual([]);
 
-    const photoRows = (await restSelect(page, `visit_photos?select=id,job_id&id=eq.${photo.id}`)) as Array<{ job_id: string | null }>;
-    const fileKept = await objectExists(page, objectPath);
-    expect.soft(
-      photoRows.length === 0 || fileKept,
-      `Delete Forever removed the photo FILE but left its visit_photos row (job_id now ${photoRows[0]?.job_id ?? "null"}, ` +
-        `deleted job was ${jobB.id}) — Jobs.tsx assumes photo rows cascade with the job; the property gallery now shows a broken photo`,
-    ).toBe(true);
-
     const visits = (await restSelect(page, `visits?select=id,status,job_id&id=eq.${visit.id}`)) as Array<{ status: string; job_id: string | null }>;
     expect.soft(
       visits.length === 0 || visits[0].job_id === null || visits[0].status !== "scheduled",
       `a scheduled visit still references job ${jobB.id}, which no longer exists (visits.job_id has no foreign key)`,
     ).toBe(true);
+  });
+
+  // JB-11. visit_photos.job_id has no foreign key, so nothing in the database
+  // takes a job's photos with it; Jobs.tsx has to. Unmarked on purpose: the test
+  // above is marked for the visit link, and a failure inside it would pass.
+  test("Delete Forever takes the job's photo row, its original and both derivatives with it", async ({
+    signedIn,
+  }, testInfo) => {
+    const page = signedIn;
+    test.skip(isPhone(page), "the Trash view and Delete Forever are desktop-only");
+    test.setTimeout(180_000);
+    await guardOutbound(page.context());
+
+    const owner = await profileFor(page, "owner");
+    expect(owner?.company_id, "the owner has no profile or company").toBeTruthy();
+    const company = owner!.company_id!;
+    const tag = makeTag(testInfo, "PURGEPHOTO");
+    const cust = await seedCustomer(page, tag);
+    const prop = await seedProperty(page, cust.id, tag);
+    const job = await seedJob(page, cust.id, `${tag} purge photos`, { scheduled_date: localDate(44), property_id: prop.id });
+
+    // Stored the way upload-location-photo.ts stores a photo: the original under
+    // <company>/<property>/, and the ladder under the company folder only.
+    const photoId = randomUUID();
+    const original = await uploadTestObject(page, `${company}/${prop.id}/${photoId}.jpg`);
+    const d320 = await uploadTestObject(page, `${company}/d320/${photoId}.jpg`);
+    const d1200 = await uploadTestObject(page, `${company}/d1200/${photoId}.jpg`);
+    await insertRow(page, "visit_photos", {
+      id: photoId,
+      property_id: prop.id,
+      job_id: job.id,
+      storage_path: `location-photos/${original}`,
+      media_type: "photo",
+      caption: `${tag} photo`,
+    });
+    for (const object of [original, d320, d1200]) {
+      expect(await objectExists(page, object), `control: ${object} is not in the bucket`).toBe(true);
+    }
+
+    const trashed = await restWrite(page, "PATCH", `jobs?id=eq.${job.id}&select=id`, { deleted_at: new Date().toISOString() });
+    expect(trashed.status, `could not trash the job: ${trashed.status} ${trashed.text.slice(0, 200)}`).toBeLessThan(300);
+
+    await page.goto("/jobs");
+    await settle(page);
+    await vis(page.getByRole("button", { name: "Trash", exact: true })).first().click();
+    await expect(vis(page.getByRole("heading", { level: 2 }).filter({ hasText: /^Trash/ })).first()).toBeVisible();
+    await searchJobs(page, tag);
+    await expect(vis(page.getByText(job.title, { exact: true })).first()).toBeVisible({ timeout: 30_000 });
+
+    await page.getByRole("checkbox", { name: `Select job ${job.title}` }).click();
+    await vis(page.getByRole("button", { name: "Delete Forever", exact: true })).first().click();
+    const purge = page.getByRole("dialog");
+    await expect.soft(purge, "the confirmation does not say the photos go with the job").toContainText(/time entries, notes and photos/);
+    await purge.getByPlaceholder('Type "delete" here...').fill("delete");
+    await purge.getByRole("button", { name: "Delete Forever" }).click();
+
+    const gone = await pollUntil(() => readJob(page, job.id), (r) => r === null, 20_000);
+    expect(gone, "Delete Forever left the jobs row in place").toBeNull();
+
+    const photoRows = await pollUntil(
+      async () => (await restSelect(page, `visit_photos?select=id,job_id&id=eq.${photoId}`)) as Array<{ job_id: string | null }>,
+      (rows) => rows.length === 0,
+      20_000,
+    );
+    expect(
+      photoRows,
+      `Delete Forever left the photo's visit_photos row pointing at the deleted job ${job.id}; the property gallery shows it as a broken image`,
+    ).toEqual([]);
+
+    // The storage sweep is fire-and-forget after the rows go, so poll for it.
+    for (const object of [original, d320, d1200]) {
+      const kept = await pollUntil(() => objectExists(page, object), (exists) => !exists, 20_000);
+      expect(kept, `Delete Forever left location-photos/${object} in the bucket`).toBe(false);
+    }
   });
 
   // A dispatcher's REST DELETE of a job is allowed by the role fence on purpose
