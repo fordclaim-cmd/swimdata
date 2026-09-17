@@ -6,10 +6,10 @@
  *   a technician's route for the day. It now saves the team and books nothing.
  * - End date, end time and line items were collected and never sent anywhere;
  *   a visit row has nowhere to keep them, so the inputs are gone.
- * - A booked visit left its job 'unscheduled' with no date, so the Jobs list
- *   and the pipeline kept counting booked work as unscheduled. The first booked
- *   visit now gives an undated, unscheduled job a lead (when it has none) and
- *   then its date, each as a compare-and-set.
+ * - Save writes nothing to the job. A booked visit still leaves its job
+ *   'unscheduled' with no date, and that stays open for the owner: a dated job
+ *   with a lead is its own route stop beside the visit, and that stop does not
+ *   follow the visit when it is moved, skipped or removed.
  * - The team upsert ran after the visit insert, so a failed upsert reported
  *   "Error scheduling visit" over a visit that existed and a retry booked a
  *   second one. The idempotent upsert now goes first, and once the visit
@@ -140,11 +140,6 @@ const titles = () => state.toasts.map((t) => t.title);
 const checkboxBeside = (text: string) =>
   screen.getByText(text).closest("label")!.querySelector('button[role="checkbox"]') as HTMLElement;
 const startDateInput = () => screen.getByText("Start date").nextElementSibling as HTMLInputElement;
-/** Each filter call, as "method:arg0:arg1", in the order the chain made them. */
-const filters = (c: Chain) =>
-  c.calls.filter((k) => k.method !== c.op).map((k) => [k.method, ...k.args].map(String).join(":"));
-
-const PARTIAL = "Visit scheduled, but the job is still marked Unscheduled";
 
 describe("ScheduleVisitDialog — Save", () => {
   beforeEach(() => {
@@ -191,57 +186,24 @@ describe("ScheduleVisitDialog — Save", () => {
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
   });
 
-  it("a dated Save writes the team, the visit, then the job's lead and date as compare-and-sets", async () => {
+  it("a dated Save writes the team, then the visit, and nothing to the job", async () => {
     const user = userEvent.setup();
     renderDialog();
     fireEvent.change(startDateInput(), { target: { value: "2026-10-01" } });
     await user.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(titles()).toContain("Visit scheduled successfully"));
-    expect(writes().map((c) => `${c.table}.${c.op}`)).toEqual([
-      "job_team_members.upsert",
-      "visits.insert",
-      "jobs.update",
-      "jobs.update",
-    ]);
+    expect(writes().map((c) => `${c.table}.${c.op}`)).toEqual(["job_team_members.upsert", "visits.insert"]);
     const visit = writesTo("visits")[0].payload as Record<string, unknown>;
     expect(visit.scheduled_date).toBe("2026-10-01");
     expect(visit.agent_id).toBe("a1");
     expect(visit.job_id).toBe("job-1");
-
-    const [lead, date] = writesTo("jobs");
-    expect(lead.payload).toEqual({ assigned_agent_id: "a1" });
-    expect(filters(lead)).toEqual([
-      "eq:id:job-1",
-      "eq:status:unscheduled",
-      "is:scheduled_date:null",
-      "is:assigned_agent_id:null",
-      "is:deleted_at:null",
-      "select:id",
-    ]);
-    expect(date.payload).toEqual({ status: "scheduled", scheduled_date: "2026-10-01", scheduled_time: null });
-    expect(filters(date)).toEqual([
-      "eq:id:job-1",
-      "eq:status:unscheduled",
-      "is:scheduled_date:null",
-      "is:deleted_at:null",
-      "select:id",
-    ]);
+    // A dated job with a lead is a route stop of its own, and it would stay
+    // behind when this visit is moved, skipped or removed.
+    expect(writesTo("jobs"), "booking a visit wrote to the job").toEqual([]);
   });
 
-  it("a failed date write after the visit exists is reported as a booked visit, never as a failed booking", async () => {
-    state.outcomes["jobs.update#2"] = { data: null, error: { message: "date write refused" } };
-    const user = userEvent.setup();
-    const { onOpenChange } = renderDialog();
-    await user.click(screen.getByRole("button", { name: "Save" }));
-
-    await waitFor(() => expect(titles()).toContain(PARTIAL));
-    expect(titles()).not.toContain("Error scheduling visit");
-    expect(writesTo("visits").length).toBe(1);
-    expect(onOpenChange).toHaveBeenCalledWith(false);
-  });
-
-  it("a job with no lead gets the visit's primary team member as its lead, before its date", async () => {
+  it("a job with no lead books the visit on the ticked team member and still writes nothing to the job", async () => {
     const user = userEvent.setup();
     renderDialog({ ...BASE_JOB, assigned_agent_id: null });
     expect(screen.getByText("No team members assigned")).toBeTruthy();
@@ -253,30 +215,7 @@ describe("ScheduleVisitDialog — Save", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(titles()).toContain("Visit scheduled successfully"));
-    const jobs = writesTo("jobs");
-    expect(jobs.length).toBe(2);
-    expect(jobs[0].payload).toEqual({ assigned_agent_id: "a2" });
-    expect(filters(jobs[0])).toEqual([
-      "eq:id:job-1",
-      "eq:status:unscheduled",
-      "is:scheduled_date:null",
-      "is:assigned_agent_id:null",
-      "is:deleted_at:null",
-      "select:id",
-    ]);
-    expect(jobs[1].payload).toEqual({ status: "scheduled", scheduled_date: "2026-10-02", scheduled_time: null });
     expect((writesTo("visits")[0].payload as Record<string, unknown>).agent_id).toBe("a2");
-  });
-
-  it("a failed lead write skips the date write, so the job is never dated without a lead", async () => {
-    state.outcomes["jobs.update#1"] = { data: null, error: { message: "lead write refused" } };
-    const user = userEvent.setup();
-    const { onOpenChange } = renderDialog();
-    await user.click(screen.getByRole("button", { name: "Save" }));
-
-    await waitFor(() => expect(titles()).toContain(PARTIAL));
-    expect(writesTo("jobs").length, "the date was written after the lead write failed").toBe(1);
-    expect(titles()).not.toContain("Error scheduling visit");
-    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(writesTo("jobs"), "booking a visit gave the job a lead or a date").toEqual([]);
   });
 });

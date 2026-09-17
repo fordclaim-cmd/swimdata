@@ -142,12 +142,12 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
 
       // "Schedule later" books no visit. visits.scheduled_date cannot be null,
       // so today's date used to stand in for "later", and that put the visit on
-      // the technician's route for today. The job stays Unscheduled until a
-      // visit is booked, which is what Schedule later means on the job form.
+      // the technician's route for today. The job stays Unscheduled, which is
+      // what Schedule later means on the job form.
       if (scheduleLater) {
         queryClient.invalidateQueries({ queryKey: ["job-team-members"] });
         queryClient.invalidateQueries({ queryKey: ["job-detail"] });
-        toast({ title: "Team saved", description: "No visit was booked. The job stays unscheduled until one is." });
+        toast({ title: "Team saved", description: "No visit was booked, and the job stays unscheduled." });
         closeWith(false);
         return;
       }
@@ -180,70 +180,19 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
       }).select("id").single();
       if (visitError) throw visitError;
 
-      // From here on the visit exists, so nothing below may report a failed
-      // booking: that message is what invited the retry that booked it twice.
-
-      // The first booked visit schedules the job, but only a job that is still
-      // unscheduled with no date. Before this the job stayed 'unscheduled' with
-      // no date behind its booked visit, so the Jobs list, the pipeline and the
-      // Schedule bin all kept counting booked work as unscheduled.
-      //
-      // Lead first. A job scheduled from here needs a lead, as the job form
-      // makes its first team member the lead: a dated job with no lead is filed
-      // under the Schedule grid's Unassigned row and counted "to assign" while
-      // its visit already sits on a technician's row, which invites booking it
-      // twice. The filters make this a compare-and-set, so a job that already
-      // has a lead, already has a date, has moved on or is in the trash is left
-      // alone, and zero rows back is the expected no-op. It runs before the
-      // date so that a failure can never leave a dated job without a lead.
-      let jobError: { message: string } | null = null;
-      if (job.id) {
-        const { error: leadError } = await supabase
-          .from("jobs")
-          .update({ assigned_agent_id: primaryAgentId })
-          .eq("id", job.id)
-          .eq("status", "unscheduled")
-          .is("scheduled_date", null)
-          .is("assigned_agent_id", null)
-          .is("deleted_at", null)
-          .select("id");
-        jobError = leadError;
-        if (!leadError) {
-          // The same compare-and-set: only a job still unscheduled with no date
-          // and not in the trash takes this visit's date.
-          const { error: dateError } = await supabase
-            .from("jobs")
-            .update({
-              status: "scheduled",
-              scheduled_date: startDate,
-              scheduled_time: anyTime ? null : (startTime || null),
-            })
-            .eq("id", job.id)
-            .eq("status", "unscheduled")
-            .is("scheduled_date", null)
-            .is("deleted_at", null)
-            .select("id");
-          jobError = dateError;
-        }
-      }
+      // The job itself is not written: it keeps its status, date and lead. A
+      // dated job with a lead is a route stop of its own (My Routes, the tech
+      // route page, the Route Dashboard and the Schedule grid all read jobs by
+      // assigned_agent_id and scheduled_date), so dating it here would put a
+      // second stop beside this visit, and that stop would stay behind when the
+      // visit is moved, skipped or removed, or land on a lead who is not on
+      // this visit. Whether a booked visit should mark its job scheduled is an
+      // open owner decision (JB-06 in docs/e2e-known-bugs-2026-09-16.md).
 
       queryClient.invalidateQueries({ queryKey: ["job-visits"] });
       queryClient.invalidateQueries({ queryKey: ["job-detail"] });
       queryClient.invalidateQueries({ queryKey: ["job-team-members"] });
-      queryClient.invalidateQueries({ queryKey: ["jobs"] });
-      queryClient.invalidateQueries({ queryKey: ["workflow-pipeline-summary"] });
-      if (jobError) {
-        // A lead written with a failed date leaves an undated job with a lead,
-        // which is the state Schedule later on the job form produces, so this
-        // one message is accurate either way.
-        toast({
-          title: "Visit scheduled, but the job is still marked Unscheduled",
-          description: jobError.message,
-          variant: "destructive",
-        });
-      } else {
-        toast({ title: "Visit scheduled successfully" });
-      }
+      toast({ title: "Visit scheduled successfully" });
       closeWith(false);
     } catch (err: any) {
       toast({ title: "Error scheduling visit", description: err.message, variant: "destructive" });
