@@ -16,9 +16,11 @@
  *     restored the money and turned refunded into paid.
  *
  * And a Stripe DRAFT's total is only a best-effort copy of the lines here
- * (update's Stripe sync swallows its failures), while a draft has collected
- * nothing. Taking the larger total from a stale draft would re-bill an old
- * amount.
+ * (update's Stripe sync swallows its failures), while a Stripe draft has
+ * collected nothing. Taking the larger total from a stale draft would re-bill
+ * an old amount. A draft HERE says nothing about what Stripe collected: finalize,
+ * generate-recurring-invoices and the webhook can each finalize or collect on
+ * the twin and then fail to write it here, and Sync is how that is recovered.
  *
  * So the rule is: the invoice here is the ledger. Stripe can add money it
  * collected and a total it finalized, and can move a status forward where the
@@ -126,13 +128,19 @@ export function mergeStripeInvoiceSync(local: LocalInvoiceForSync, stripe: Strip
   const localPaid = cents(local.amount_paid);
 
   // ── Amounts ──
-  // Either side a draft: nothing was collected at Stripe, and the lines here
-  // are the total. Otherwise Stripe's figures are a floor: the ledger here
-  // knows everything Stripe knows plus what was taken at the counter.
+  // Either side a draft: the lines here are the total. Otherwise Stripe's
+  // figures are a floor: the ledger here knows everything Stripe knows plus
+  // what was taken at the counter.
+  //
+  // What was paid is a different question. Only a STRIPE draft has collected
+  // nothing; a twin that is open or paid can hold money even when the invoice
+  // here is still a draft, because the write that would have issued it here
+  // failed after Stripe finalized it. A refund recorded here is the other
+  // exception, since Stripe's amount_paid never goes down for one.
   const eitherDraft = localStatus === "draft" || stripeStatus === "draft";
   const amount_due = eitherDraft ? localDue : Math.max(localDue, cents(stripe.amount_due));
   const amount_paid =
-    eitherDraft || (typeof localStatus === "string" && REFUND_STATUSES.has(localStatus))
+    stripeStatus === "draft" || (typeof localStatus === "string" && REFUND_STATUSES.has(localStatus))
       ? localPaid
       : Math.max(localPaid, cents(stripe.amount_paid));
   const patch: InvoiceSyncPatch = { amount_due, amount_paid };

@@ -57,6 +57,30 @@ describe("mergeStripeInvoiceSync: amounts", () => {
     expect(merge.patch).toEqual({ amount_due: 8_000, amount_paid: 0, status: "sent" });
   });
 
+  it("a local draft whose Stripe twin was paid takes the money Stripe collected (review: was sent, $0 paid)", () => {
+    // finalize, generate-recurring-invoices and the webhook can each leave the
+    // twin finalized or paid at Stripe while the write here failed. Sync is how
+    // that is recovered, so it must not record a paid invoice as still owed.
+    const merge = mergeStripeInvoiceSync(local("draft", 10_000, 0), stripe("paid", 10_000, 10_000, 1_790_000_000));
+    expect(merge.patch).toEqual({
+      amount_due: 10_000,
+      amount_paid: 10_000,
+      status: "paid",
+      paid_at: new Date(1_790_000_000 * 1000).toISOString(),
+    });
+    expect(merge.resultStatus).toBe("paid");
+  });
+
+  it("a local draft whose open Stripe twin has collected part of it is partial", () => {
+    const merge = mergeStripeInvoiceSync(local("draft", 10_000, 0), stripe("open", 10_000, 4_000));
+    expect(merge.patch).toEqual({ amount_due: 10_000, amount_paid: 4_000, status: "partial" });
+  });
+
+  it("a local draft whose open Stripe twin has collected nothing is sent", () => {
+    const merge = mergeStripeInvoiceSync(local("draft", 10_000, 0), stripe("open", 10_000, 0));
+    expect(merge.patch).toEqual({ amount_due: 10_000, amount_paid: 0, status: "sent" });
+  });
+
   it("a refund recorded here is not undone by Stripe's amount_paid (old code: paid, 10000)", () => {
     const merge = mergeStripeInvoiceSync(local("refunded", 10_000, 0), stripe("paid", 10_000, 10_000, 1_790_000_000));
     expect(merge.patch.amount_paid).toBe(0);
