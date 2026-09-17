@@ -127,6 +127,18 @@ const MONEY_GUARDS = [
     covers:
       "only an owner's draft with nothing paid and no payments row is deleted (IP-04); a draft is issued before any Stripe object can move its money and released only on a charge that moved nothing; sync never demotes an issued invoice; the edit screen offers Delete only where the rule allows it.",
   },
+  {
+    test: "src/test/edge-money/deposit-approval.test.ts",
+    module: "supabase/functions/_shared/deposit-approval.ts",
+    covers:
+      "a paid deposit approves a quote that is sent OR viewed (QT-09), judged on the quote's deposit ledger rather than one payment; draft and every decided status are never approved; no deposit configured means the whole quote.",
+  },
+  {
+    test: "src/test/edge-money/deposit-approval-wiring.test.ts",
+    module: "supabase/functions/_shared/quote-deposit-approval.ts",
+    covers:
+      "the checkout and PaymentIntent webhook branches and portal confirm_deposit_payment approve through the shared writer after their ledger credit, on the already-recorded path too; the writer is a tenant-fenced compare-and-set on the approvable statuses.",
+  },
 ];
 
 /**
@@ -177,6 +189,16 @@ const LEDGER_WRITER_FILES = [
   "supabase/functions/_shared/payment-emails.ts",
 ];
 
+/**
+ * The files deposit-approval-wiring.test.ts reads BY PATH to prove every online
+ * deposit writer approves its quote through the shared rule (QT-09).
+ */
+const DEPOSIT_APPROVAL_FILES = [
+  "supabase/functions/stripe-webhook/index.ts",
+  "supabase/functions/client-portal/index.ts",
+  "supabase/functions/_shared/quote-deposit-approval.ts",
+];
+
 for (const g of MONEY_GUARDS) {
   if (!fs.existsSync(path.join(ROOT, g.test))) fail(`missing money guard: ${g.test}`);
   if (!fs.existsSync(path.join(ROOT, g.module))) fail(`missing module under guard: ${g.module}`);
@@ -199,6 +221,11 @@ for (const f of DELETE_GUARD_FILES) {
 for (const f of LEDGER_WRITER_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing ledger-writer file: ${f} -- ledger-writers-wired.test.ts reads it by path.`);
+  }
+}
+for (const f of DEPOSIT_APPROVAL_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing deposit-approval file: ${f} -- deposit-approval-wiring.test.ts reads it by path.`);
   }
 }
 

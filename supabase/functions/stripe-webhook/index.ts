@@ -13,6 +13,7 @@ import {
 } from "../_shared/deposit-reconciliation.ts";
 import { heldPaymentNotice, settledPaymentDisposition } from "../_shared/invoice-payable.ts";
 import { type PaymentEmails, sendPaymentEmails } from "../_shared/payment-emails.ts";
+import { approveQuoteForPaidDeposit } from "../_shared/quote-deposit-approval.ts";
 import { decideIntentCredit, type IntentLedgerRow } from "../_shared/intent-credit.ts";
 import {
   invoiceAfterRefund,
@@ -1070,44 +1071,18 @@ serve(async (req) => {
           // we could not read is the amount_paid wipe in another costume.
           if (quoteError) console.error("Error loading quote for deposit:", quoteError);
 
-          // Only approve when the payment actually covers the expected deposit
-          // -- AND only when the fenced read above actually found the quote.
-          // The read is scoped to the event's tenant; this UPDATE was not, and
-          // it did not check whether the read came back empty. So a connected
-          // account could pay $1 on its own Stripe account with metadata naming
-          // ANOTHER tenant's quote and expected_deposit_cents "1": the fenced
-          // read returned null (logged, not fatal), 1 >= 1 held, and the update
-          // flipped the victim's quote to approved by id alone. Both halves are
-          // attacker-controlled metadata; the quote row is the only fact we
-          // hold, so nothing is written unless we hold it.
-          const expectedCents = Number(metadata.expected_deposit_cents) || 0;
+          // Approval is decided AFTER the ledger credit below, by
+          // approveQuoteForPaidDeposit, and never from metadata. It used to be
+          // decided here from metadata.expected_deposit_cents against THIS
+          // payment, only for a quote still `sent` (QT-09): opening the quote in
+          // the portal made it `viewed`, and a deposit finished by a second,
+          // partial checkout never covered the whole figure on its own. The
+          // quote row's own tenant is still the only fence: a connected account
+          // naming another tenant's quote in metadata finds no row above, and
+          // nothing is approved or credited.
           if (!quote) {
             console.error(
               `quote_deposit: quote ${metadata.quote_id} not found in tenant ${eventCompanyId ?? "(none)"}; approval and ledger credit both skipped`,
-            );
-          }
-          if (quote && expectedCents > 0 && amountPaidCents >= expectedCents) {
-            const { data: approved, error } = await supabase
-              .from("quotes")
-              .update({ status: "approved", approved_at: new Date().toISOString() })
-              .eq("id", metadata.quote_id)
-              .eq("company_id", quote.company_id)
-              .eq("status", "sent") // only if still in sent status
-              .select("id");
-
-            // Zero rows is EXPECTED here (the quote had already moved on from
-            // `sent`) and is not an error — but it is not the success the old
-            // "else console.log(...marked approved)" claimed either, and that
-            // line was printed even when nothing changed.
-            if (error) console.error("Error updating quote:", error);
-            else if (!approved || approved.length === 0) {
-              console.log(
-                `Quote ${metadata.quote_id} not marked approved: no row in status 'sent' matched (already approved, or moved on)`,
-              );
-            } else console.log(`Quote ${metadata.quote_id} marked approved via deposit payment`);
-          } else {
-            console.log(
-              `Quote ${metadata.quote_id} partial deposit (${amountPaidCents} of ${expectedCents} cents) — not approving`
             );
           }
 
@@ -1405,6 +1380,17 @@ serve(async (req) => {
                 }
               }
             }
+          }
+
+          // A paid deposit is the customer's yes (QT-09). Asked of the quote's
+          // ledger now that this payment is credited, on the fresh,
+          // already-recorded and 23505 paths alike: the writer that banked it
+          // first may have been one that never approved.
+          if (quote) {
+            await approveQuoteForPaidDeposit(supabase, "stripe-webhook", {
+              quoteId: metadata.quote_id,
+              companyId: quote.company_id,
+            });
           }
 
           // The money landed, so the hold stops counting. LAST, deliberately —
@@ -2074,6 +2060,14 @@ serve(async (req) => {
               customerEmailFallback: null,
             });
           }
+
+          // A paid deposit is the customer's yes (QT-09). This branch never
+          // approved at all, so a portal deposit left the quote waiting.
+          // Asked of the ledger after the credit, on the 23505 path too.
+          await approveQuoteForPaidDeposit(supabase, "stripe-webhook", {
+            quoteId: quote.id,
+            companyId: quote.company_id,
+          });
 
           // The money landed. Same ordering argument as the checkout path: the
           // hold comes off AFTER the invoice and the ledger credit, and it comes
