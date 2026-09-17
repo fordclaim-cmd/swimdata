@@ -12,8 +12,10 @@ independent reviewers tried to refute it against the code and a rerun. Claims th
 refuted are not listed. The *Confidence* line says how each one survived. Claim ids
 (`T-…` from a failing test, `S-…` from code reading) match the markers in the specs.
 
-**154 bugs:** 7 critical, 44 high, 52 medium, 51 low. Duplicates were merged within each area,
-not across areas, so a few defects appear under two areas.
+**155 bugs:** 8 critical, 44 high, 52 medium, 51 low. Duplicates were merged within each area,
+not across areas, so a few defects appear under two areas. XC-31 was added on
+2026-09-17 while verifying the shell-dashboards-exports lane, from code reading and read-only
+production queries.
 
 Severity: *critical* means money moved or recorded wrong, data loss, cross-tenant exposure,
 or a core flow unusable. *high* means a wrong status or link, a missing guard on a real
@@ -30,6 +32,7 @@ money, security, migrations or a product decision.
 - **IP-05** (critical) Refunding one card charge wipes out the invoice's other payments
 - **QT-01** (critical) The Collect Deposit screen won't open for any quote
 - **XC-01** (critical) An invoice made from a job bills the quote's optional add-ons that the customer never chose
+- **XC-31** (critical) A pool's price is stored in dollars but the app reads it as cents, so most pools show, invoice and export 1/100 of their rate
 - **IP-06** (high) A monthly-billing invite completed by the homeowner is never recorded
 - **IP-07** (high) A portal bank payment that is still processing shows nothing and offers Pay again
 - **IP-08** (high) A refund that went out at Stripe but failed to book shows 'Refund failed', inviting a second refund
@@ -1451,7 +1454,7 @@ The Read-only role is described as "Can view and run reports. Cannot change anyt
 
 ### ~~XC-15 · medium · Report CSV exports let text starting with = run as a spreadsheet formula~~
 
-**Fixed 2026-09-17 (fix/shell-dashboards-exports).** New shared helper src/lib/csv.ts (`csvCell`, `csvLine`, `stripCsvFormulaGuard`) puts a ' before a cell starting with = + - @, tab or carriage return, leaving plain numbers alone. Reports, the report tabs, Clients, Invoices, the job-costs CSV, the product catalog and both admin import/export screens use it; the importers strip the guard so their own files read back exactly. WO-06 (Requests.tsx, work-orders lane) should import `csvLine` from src/lib/csv.ts rather than add its own helper. Marker removed.
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** New shared helper src/lib/csv.ts (`csvCell`, `csvLine`, `stripCsvFormulaGuard`) puts a ' before a cell starting with = + - @, tab or carriage return, leaving plain numbers alone. Reports, the report tabs, Clients, Invoices, the job-costs CSV, the product catalog and both admin import/export screens use it; the importers strip the guard so their own files read back exactly. WO-06 (Requests.tsx, work-orders lane) should import `csvLine` from src/lib/csv.ts rather than add its own helper. Marker removed. The Service Cost column in the admin and Import Data exports is still wrong for most pools, a separate unit defect filed as XC-31; the formula guard does not change it.
 
 Export Report puts each cell in quotes but doesn't neutralise a leading = + - or @. A work order title, job title or quote subject that starts with "=" runs as a live formula when the file is opened in Excel or Google Sheets. Homeowners can create work orders with any title from the client portal, so text from outside the company reaches the owner's spreadsheet.
 
@@ -1619,6 +1622,15 @@ The invoice screen blocks a trashed job, but the invoice function doesn't check.
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `T-chain-conversions-money-21`, `S-chain-job-to-invoice`
 - **Tests:** e2e/chain-conversions-money.spec.ts > invoices against job state (desktop) > invoice outcomes: a deleted draft, a void invoice and a trashed job should each leave the job in the right state (chromium)
+
+### XC-31 · critical · A pool's price is stored in dollars but the app reads it as cents, so most pools show, invoice and export 1/100 of their rate
+
+The `locations` compat view projects a pool's price as `round(sa.rate_cents / 100.0, 2) as service_cost`, which is dollars, and its triggers write `rate_cents = round(service_cost * 100)`. The app reads and writes `service_cost` as cents everywhere. Production (read-only, 2026-09-17) has 1434 pools with a price; 1350 of them are between 0.01 and 999.99 (tenant b3e9ffcb 1107, 533b743b 231, a76a9451 12) and 84 are 1000 or more. For the 722 pools with an active agreement and invoices, the median invoice amount matches rate_cents read as true cents for 517 and matches a 100x rate for none, in every bucket (below and above 1000, touched before and after the 2026-08-02 compat cutover). So nearly all stored rates are true cents and the view is right to project dollars: the app shows a $150 pool as $1.50, prefills invoices, forecasts and exports at 1/100, and create_subscription would bill 1/100 of the rate or send Stripe a non-integer amount. Rows the app writes itself store rate_cents 100x too large, and they can't be told apart from the rest by value.
+
+- **Where:** supabase/migrations/20260802195011_baseline_08_locations_compat.sql:78 and 20260802150000_baseline_10_compat_views.sql:86 (the view and its triggers). Readers and writers that treat it as cents: src/pages/CustomerDetail.tsx:458, 484, 1043, 1340, 1378, 1425, 2301; src/pages/LocationDetail.tsx:400, 953, 1375; src/pages/AddCustomer.tsx:275; src/pages/InvoiceCreate.tsx:64, 515, 668 (the amount param and prefilled lines); src/pages/Invoices.tsx:289, 657, 660; src/pages/HomeDashboard.tsx:394, 594; src/components/reports/MonthlyForecastTab.tsx:73; src/lib/route-changes.ts:112 (the Growth and Churn fee); src/components/admin/AdminImportExport.tsx:605, 703, 729 and src/pages/ImportData.tsx:354, 554, 580; src/lib/property-write.ts:168-172 serviceCostToRateCents; supabase/functions/manage-invoices/index.ts:2535 and :2691 (create_subscription `amountCents = location.service_cost`) with the price_override write-back at :2542 and :2698; supabase/functions/generate-recurring-invoices/index.ts:110.
+- **Fix:** The owner picks one unit. Recommended: read `service_cost` as dollars at every reader, converting with `Math.round(x * 100)`, and drop the extra x100 at every writer (property-write, CustomerDetail, LocationDetail, AddCustomer, the imports, manage-invoices price_override), through one tested conversion helper. The alternative is to project cents from the view and fix the triggers. Either way it needs a held data migration for the rows the app wrote since 2026-08-02, found from audit or created_by data rather than by value, and a check of any subscription or invoice created from `service_cost`. Until then, create_subscription should not bill from `service_cost`. *(needs review)*
+- **Confidence:** code reading plus read-only production queries; no failing test yet.
+- **Claims:** `S-review-service-cost-units`
 
 ## Contested claims with no bug entry
 
