@@ -33,7 +33,13 @@ import { DEFAULT_COMPANY_NAME } from "@/lib/company";
  * `../_shared/*` with a function, and Vite/tsc load it as a plain dependency of
  * this file. See its header for why it must never grow an import.
  */
-import { depositDescriptionMatcher } from "../../supabase/functions/_shared/deposit-matcher";
+import {
+  DEPOSIT_DESCRIPTION_PREFILTER,
+  depositDescriptionMatcher,
+} from "../../supabase/functions/_shared/deposit-matcher";
+// Imports nothing either, for the same reason: it is the paid-figure rule the
+// edge functions apply, and this screen has to reach the same answer.
+import { reconcileDepositPaid } from "../../supabase/functions/_shared/deposit-reconciliation";
 
 /**
  * A deposit payment that has been DEBITED and has not SETTLED.
@@ -53,21 +59,19 @@ type InFlightDepositHold = {
 };
 
 /**
- * src/integrations/supabase/types.ts is GENERATED and does not yet carry the
- * quote_deposit_holds functions, so the typed client cannot name them. The cast
- * is narrowed to this one call — argument names, return row and error shape all
- * spelled out — rather than widened to `any`, so a change to the SQL signature
- * still has one obvious place to be reflected.
+ * Called on the client, never through a copy of `supabase.rpc`. rpc() is a
+ * method that reaches through `this` to the client's REST layer, so a detached
+ * copy threw before any request went out — and from 2026-08-27, when the call
+ * was written that way to get past a types.ts that did not yet name this
+ * function, every quote showed "Deposit history unavailable" and no deposit
+ * could be collected from the office. types.ts carries the function now, so the
+ * typed call needs no cast, and schema:audit can check its name.
  */
 function readInFlightDepositHolds(quoteId: string) {
-  const rpc = supabase.rpc as unknown as (
-    fn: "quote_deposit_holds_in_flight",
-    args: { p_quote_id: string },
-  ) => PromiseLike<{ data: InFlightDepositHold[] | null; error: { message: string } | null }>;
   // p_company_id is deliberately NOT passed. Under the browser's JWT the
   // function runs SECURITY INVOKER and the table's tenant_select policy applies,
   // so the fence is the database's rather than this component's.
-  return rpc("quote_deposit_holds_in_flight", { p_quote_id: quoteId });
+  return supabase.rpc("quote_deposit_holds_in_flight", { p_quote_id: quoteId });
 }
 
 export default function CollectDeposit() {
@@ -81,7 +85,7 @@ export default function CollectDeposit() {
   const [charging, setCharging] = useState(false);
   const [enteredAmount, setEnteredAmount] = useState<number | null>(null);
   const [receiptDialogOpen, setReceiptDialogOpen] = useState(false);
-  const [savedInvoice, setSavedInvoice] = useState<{ id: string; invoice_number: number } | null>(null);
+  const [savedInvoice, setSavedInvoice] = useState<{ id: string; invoice_number: number; amount_cents: number } | null>(null);
 
   const { data: quote, isLoading } = useQuery({
     queryKey: ["quote", id],
@@ -140,12 +144,17 @@ export default function CollectDeposit() {
   // 10000. handleStripeCharge survived because the edge function refused it;
   // handleManualPayment calls no edge function and would have taken it again.
   //
-  // No `.ilike("description", "%Deposit for Quote%")` prefilter, on purpose.
-  // The JS matcher is the authority in the other two routes as well
-  // (collect-deposit says so in as many words: filter in JS "rather than
-  // assembling a PostgREST .or() out of values that could contain its
-  // delimiters"), one customer's invoice list is small, and two columns come
-  // back.
+  // Narrowed with the same prefilter collect-deposit, client-portal and
+  // stripe-webhook apply, so this screen reconciles over exactly the rows they
+  // do. It used to read every invoice for the customer, which was harmless
+  // while the paid figure was a plain max() that could only go up. It is not
+  // any more: a matched invoice that records a refund LOWERS the paid figure,
+  // and the matcher accepts the quote's id prefix anywhere in a description. A
+  // refunded invoice that merely mentions the quote would then have this screen
+  // offer a deposit the server refuses. The JS matcher is still the authority;
+  // the ILIKE only makes the set the same.
+  //
+  // `status` is the one field that says money went back to the customer.
   const {
     data: depositInvoices,
     isPending: depositInvoicesPending,
@@ -157,10 +166,11 @@ export default function CollectDeposit() {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("invoices")
-        .select("amount_paid, description")
-        .eq("customer_id", quote.customer_id);
+        .select("amount_paid, status, description")
+        .eq("customer_id", quote.customer_id)
+        .ilike("description", DEPOSIT_DESCRIPTION_PREFILTER);
       if (error) throw error;
-      return (data ?? []) as Array<{ amount_paid: number | null; description: string | null }>;
+      return (data ?? []) as Array<{ amount_paid: number | null; status: string | null; description: string | null }>;
     },
     enabled: canAccess && !!quote?.customer_id,
   });
@@ -307,26 +317,33 @@ export default function CollectDeposit() {
   // deposit, so a homeowner who had already paid through the portal was shown
   // the full amount still owing and the office took it a second time.
   const matchesThisQuote = depositDescriptionMatcher(id!, quote.quote_number);
-  const ledgerPaidCents = Number(quote.deposit_paid_cents || 0);
-  const invoicePaidCents = (depositInvoices ?? [])
-    .filter((i) => matchesThisQuote(i.description))
-    .reduce((sum, i) => sum + (Number(i.amount_paid) || 0), 0);
-  // The LARGER of the two, exactly as collect-deposit:133 and
-  // client-portal:836 do it. Taking the larger can only ever REDUCE what is
-  // charged, which is the safe direction for a number that becomes a charge.
-  const depositPaidCents = Math.max(ledgerPaidCents, invoicePaidCents);
+  // The same rule over the same rows as collect-deposit and client-portal:
+  // the larger of the ledger and the matched deposit invoices, EXCEPT when one
+  // of those invoices records a refund. A refund the webhook could not tie to
+  // the quote leaves the ledger credited, so after it the ledger is the larger
+  // figure and the wrong one; taking it here showed "paid in full" on a deposit
+  // collect-deposit would take again. Integer cents throughout.
+  const reconciled = reconcileDepositPaid(
+    quote.deposit_paid_cents,
+    (depositInvoices ?? []).filter((i) => matchesThisQuote(i.description)),
+  );
+  const depositPaidCents = reconciled.paidCents;
   // NOT added to depositPaidCents. It is not paid — the bank can still return
   // it — so it must never reach a figure the rest of the app reads as money
   // received. It only reduces what may be collected right now.
   const inFlightCents = (depositHolds ?? []).reduce((sum, h) => sum + (Number(h.amount_cents) || 0), 0);
   const outstandingCents = Math.max(0, displayDepositCents - depositPaidCents - inFlightCents);
   const alreadyPaidInFull = outstandingCents <= 0;
-  const blockedByInFlight = outstandingCents <= 0 && inFlightCents > 0;
   // SETTLED money alone. The banner below must not tell the office a deposit
   // has "been paid in full" on the strength of a debit that can still be
   // returned by the bank — that is the in-flight banner's job to say, in its
   // own words.
   const settledInFull = depositPaidCents >= displayDepositCents;
+  // Settled money is judged first, as collect-deposit's refuseIfNothingRemains
+  // and client-portal both do. When it already covers the deposit, a hold still
+  // pending on top of it is not what blocks the charge, and the bank returning
+  // it would not make anything collectable.
+  const blockedByInFlight = !settledInFull && outstandingCents <= 0 && inFlightCents > 0;
   const chargeAmountCents = enteredAmount !== null ? Math.round(enteredAmount * 100) : outstandingCents;
 
   // Credit-card surcharge — configurable in Admin → Settings; card payments only.
@@ -548,7 +565,10 @@ export default function CollectDeposit() {
       });
 
       if (emailReceipt) {
-        setSavedInvoice(invoice);
+        // The refetch above has already zeroed what is outstanding, so the
+        // receipt cannot be worded from the recomputed screen. It carries what
+        // collect-deposit recorded, which is what the invoice says was paid.
+        setSavedInvoice({ ...invoice, amount_cents: recordedCents });
         setReceiptDialogOpen(true);
         toast({ title: "Payment recorded", description: `Payment of ${formatCents(recordedCents)} saved as Invoice #${invoice.invoice_number}.` });
       } else {
@@ -582,7 +602,7 @@ export default function CollectDeposit() {
     const { data, error } = await supabase.functions.invoke("send-payment-receipt", {
       body: {
         invoice_id: savedInvoice.id,
-        amount_cents: chargeAmountCents,
+        amount_cents: savedInvoice.amount_cents,
         payment_method: paymentMethodLabel(paymentMethod),
         subject,
         message: body,
@@ -813,7 +833,9 @@ export default function CollectDeposit() {
               <p className="text-amber-800">
                 {blockedByInFlight
                   ? "It has not settled yet, so nothing further can be collected here. If the bank returns it, this deposit becomes collectable again on its own."
-                  : `It has not settled yet, so at most ${formatCents(outstandingCents)} can be taken now.`}
+                  : settledInFull
+                    ? "The deposit is already paid in full without it, so nothing further can be collected here."
+                    : `It has not settled yet, so at most ${formatCents(outstandingCents)} can be taken now.`}
               </p>
             </div>
           </div>
@@ -917,7 +939,12 @@ export default function CollectDeposit() {
         </div>
       </div>
 
+      {/* The dialog writes its message once, when it mounts, and it mounts with
+          the page. Keyed on the saved invoice so the one that opens is built
+          from the amount recorded, not from whatever was outstanding when the
+          page first rendered. */}
       <PaymentReceiptEmailDialog
+        key={savedInvoice?.id ?? "pending"}
         open={receiptDialogOpen}
         onOpenChange={(open) => {
           setReceiptDialogOpen(open);
@@ -926,7 +953,7 @@ export default function CollectDeposit() {
         onSend={handleSendReceipt}
         customerName={customerName}
         customerEmail={quote?.customers?.email || null}
-        amountFormatted={formatCents(chargeAmountCents)}
+        amountFormatted={formatCents(savedInvoice?.amount_cents ?? chargeAmountCents)}
         paymentMethod={paymentMethodLabel(paymentMethod)}
         invoiceNumber={savedInvoice?.invoice_number || 0}
         companyName={companySettings?.company_name || DEFAULT_COMPANY_NAME}

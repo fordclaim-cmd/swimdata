@@ -19,9 +19,22 @@
  *
  * Run against the pre-fix component, the first case fails by reporting the
  * second full-deposit invoice this screen inserted anyway.
+ *
+ * THE MOCK CLIENT HAS TO FAIL THE WAY THE REAL ONE DOES. supabase-js's rpc() is
+ * a method whose body is `this.rest.rpc(...)`. This file used to fake it as a
+ * plain arrow function that never touched `this`, so when the screen copied
+ * `supabase.rpc` into a local and called it on its own, every test here stayed
+ * green while production threw before a request went out and showed "Deposit
+ * history unavailable" on every quote. The fake now reaches through `this`, so
+ * a detached call throws here too (test modules are strict ESM).
+ *
+ * The same goes for what the screen reads: invoices honour the `.ilike` filter
+ * the screen applies, the manual-record fake credits the ledger as
+ * collect-deposit does, and the receipt dialog is captured rather than dropped,
+ * because what it is handed after a save is what a homeowner is emailed.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -37,15 +50,33 @@ const state = vi.hoisted(() => {
     edgeInvocations: [] as Array<{ name: string; body: Record<string, unknown> }>,
     /** quote_deposit_holds rows still pending for this quote. */
     holds: [] as Row[],
+    /** Every invoice on the quote's customer, before the screen's filters. */
+    invoices: [] as Row[],
+    rpcCalls: [] as Array<{ fn: string; args: Record<string, unknown> }>,
   };
 });
 
+/**
+ * What the screen hands PaymentReceiptEmailDialog. The real dialog builds its
+ * message body once, when it mounts, from `amountFormatted`, so `mounts` records
+ * that prop at every mount and `latest` the props of the last render.
+ */
+const dialog = vi.hoisted(() => ({
+  latest: null as null | {
+    open: boolean;
+    amountFormatted: string;
+    onSend: (subject: string, body: string) => Promise<void>;
+  },
+  mounts: [] as string[],
+}));
+
 vi.mock("@/integrations/supabase/client", () => {
   type Row = Record<string, unknown>;
-  type Result = { data: Row | null; error: { message: string } | null };
+  type Result = { data: unknown; error: { message: string } | null };
   interface Builder {
     select: (...args: unknown[]) => Builder;
     eq: (...args: unknown[]) => Builder;
+    ilike: (column: string, pattern: string) => Builder;
     in: (...args: unknown[]) => Builder;
     order: (...args: unknown[]) => Builder;
     insert: (rows: Row) => Builder;
@@ -55,10 +86,22 @@ vi.mock("@/integrations/supabase/client", () => {
     then: (onFulfilled: (r: Result) => unknown) => Promise<unknown>;
   }
 
-  const ok = (data: Row | null): Result => ({ data, error: null });
+  const ok = (data: unknown): Result => ({ data, error: null });
+
+  // SQL ILIKE: `%` is any run, `_` is one character, the whole value must
+  // match, case is ignored, and a NULL column never matches.
+  const ilikeMatches = (value: unknown, pattern: string) => {
+    if (value === null || value === undefined) return false;
+    const source = pattern
+      .split("")
+      .map((c) => (c === "%" ? ".*" : c === "_" ? "." : c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))
+      .join("");
+    return new RegExp(`^${source}$`, "is").test(String(value));
+  };
 
   const builder = (table: string): Builder => {
     let op: "select" | "insert" | "update" = "select";
+    const ilikes: Array<[string, string]> = [];
 
     const settle = (): Promise<Result> => {
       if (op === "insert") {
@@ -71,12 +114,21 @@ vi.mock("@/integrations/supabase/client", () => {
           ? new Promise<Result>(() => undefined)
           : Promise.resolve(state.settings);
       }
+      if (table === "invoices") {
+        return Promise.resolve(
+          ok(state.invoices.filter((row) => ilikes.every(([column, pattern]) => ilikeMatches(row[column], pattern)))),
+        );
+      }
       return Promise.resolve(ok(null));
     };
 
     const api: Builder = {
       select: () => api,
       eq: () => api,
+      ilike: (column: string, pattern: string) => {
+        ilikes.push([column, pattern]);
+        return api;
+      },
       in: () => api,
       order: () => api,
       insert: (rows: Row) => {
@@ -97,6 +149,15 @@ vi.mock("@/integrations/supabase/client", () => {
     return api;
   };
 
+  const rest = {
+    rpc(fn: string, args: Record<string, unknown> = {}) {
+      state.rpcCalls.push({ fn, args });
+      return Promise.resolve(
+        fn === "quote_deposit_holds_in_flight" ? { data: state.holds, error: null } : { data: null, error: null },
+      );
+    },
+  };
+
   return {
     supabase: {
       from: (table: string) => builder(table),
@@ -109,6 +170,12 @@ vi.mock("@/integrations/supabase/client", () => {
           // fake has to answer in that action's shape. The row-writing that
           // used to happen in the browser happens behind this call now.
           if (body.action === "record_manual_deposit") {
+            // Credited as collect-deposit credits it, so the refetch the screen
+            // makes after a save sees what production sees: nothing left owing.
+            state.quote = {
+              ...state.quote,
+              deposit_paid_cents: Number(state.quote.deposit_paid_cents || 0) + Number(body.amount_cents),
+            };
             return Promise.resolve({
               data: {
                 recorded: true,
@@ -119,22 +186,37 @@ vi.mock("@/integrations/supabase/client", () => {
               error: null,
             });
           }
+          if (name === "send-payment-receipt") {
+            return Promise.resolve({ data: { success: true, suppressed: false }, error: null });
+          }
           return Promise.resolve({ data: { url: "https://stripe.test/checkout" }, error: null });
         },
       },
-      rpc: (fn: string) =>
-        Promise.resolve(
-          fn === "quote_deposit_holds_in_flight"
-            ? { data: state.holds, error: null }
-            : { data: null, error: null },
-        ),
+      rest,
+      // Method shorthand reaching through `this`, exactly like supabase-js.
+      rpc(this: { rest: typeof rest }, fn: string, args?: Record<string, unknown>) {
+        return this.rest.rpc(fn, args);
+      },
     },
   };
 });
 
 vi.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ isAdmin: true, isManager: false }) }));
 vi.mock("@/lib/activity-log", () => ({ logActivity: () => undefined }));
-vi.mock("@/components/PaymentReceiptEmailDialog", () => ({ default: () => null }));
+vi.mock("@/components/PaymentReceiptEmailDialog", async () => {
+  const { useState } = await import("react");
+  type Props = NonNullable<typeof dialog.latest>;
+  return {
+    default: function CapturedReceiptDialog(props: Props) {
+      dialog.latest = props;
+      useState(() => {
+        dialog.mounts.push(props.amountFormatted);
+        return null;
+      });
+      return null;
+    },
+  };
+});
 
 const toasts = vi.hoisted(() => ({ calls: [] as Array<Record<string, unknown>> }));
 vi.mock("@/hooks/use-toast", () => ({
@@ -172,8 +254,11 @@ function renderScreen() {
   );
 }
 
-/** Picks the record-only card method and presses Save Payment. */
-async function attemptRecordedCardPayment(user: ReturnType<typeof userEvent.setup>) {
+/** Picks the record-only card method and presses Save Payment (or `button`). */
+async function attemptRecordedCardPayment(
+  user: ReturnType<typeof userEvent.setup>,
+  button: RegExp = /^save payment$/i,
+) {
   const trigger = screen.queryByRole("combobox");
   if (!trigger) return false;
   await user.click(trigger);
@@ -183,7 +268,7 @@ async function attemptRecordedCardPayment(user: ReturnType<typeof userEvent.setu
   if (cardOptions.length === 0) return false;
   await user.click(cardOptions[cardOptions.length - 1]);
 
-  const save = screen.queryByRole("button", { name: /^save payment$/i });
+  const save = screen.queryByRole("button", { name: button });
   if (!save) return false;
   if (save.hasAttribute("disabled")) return false;
   await user.click(save);
@@ -199,6 +284,10 @@ describe("CollectDeposit — the deposit ledger gates the office route", () => {
     state.quoteUpdates = [];
     state.edgeInvocations = [];
     state.holds = [];
+    state.invoices = [];
+    state.rpcCalls = [];
+    dialog.latest = null;
+    dialog.mounts = [];
     toasts.calls = [];
   });
 
@@ -337,5 +426,165 @@ describe("CollectDeposit — the deposit ledger gates the office route", () => {
     expect(state.edgeInvocations[0].body.amount_cents).toBe(3000);
     expect(state.invoiceInserts).toEqual([]);
     expect(state.quoteUpdates).toEqual([]);
+  });
+
+  it("reads the in-flight holds through the client, so the screen renders", async () => {
+    // From 2026-08-27 the screen copied supabase.rpc into a local and called it
+    // on its own. rpc() reaches through `this`, so the read threw before any
+    // request went out and every quote showed "Deposit history unavailable".
+    renderScreen();
+    await screen.findByRole("combobox");
+
+    expect(screen.queryByText(/deposit history unavailable/i)).toBeNull();
+    // No p_company_id: under the browser's JWT the table's RLS is the fence.
+    expect(state.rpcCalls[0]).toEqual({ fn: "quote_deposit_holds_in_flight", args: { p_quote_id: "q-1" } });
+  });
+
+  it("a stale hold does not contradict a deposit paid in full", async () => {
+    // Settled money already covers the deposit. A hold that is still pending
+    // on top of it must not produce "becomes collectable again": collect-deposit
+    // judges settled money first and answers 409 whatever the bank does.
+    state.quote = { ...QUOTE, deposit_paid_cents: 10000 };
+    state.holds = [
+      {
+        id: "hold-3",
+        amount_cents: 10000,
+        stripe_object_id: "pi_test_stale",
+        stripe_object_kind: "payment_intent",
+        source: "client_portal",
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 14 * 86400000).toISOString(),
+      },
+    ];
+    renderScreen();
+    await screen.findByRole("combobox");
+
+    expect(await screen.findByText(/already been paid in full/i)).toBeTruthy();
+    expect(screen.queryByText(/becomes collectable again/i)).toBeNull();
+    // The default method is ACH through Stripe: its Charge button is there,
+    // and it must not be pressable.
+    expect(screen.getByRole("button", { name: /charge via ach/i }).hasAttribute("disabled")).toBe(true);
+    expect(state.edgeInvocations).toEqual([]);
+  });
+
+  it("a refunded deposit can be collected again, as collect-deposit judges it", async () => {
+    // The ledger was credited and never decremented; the deposit invoice
+    // records the refund. reconcileDepositPaid lets the invoice win, so the
+    // server would take the deposit again, and the office must be offered it.
+    state.quote = { ...QUOTE, deposit_paid_cents: 10000 };
+    state.invoices = [{ amount_paid: 0, status: "refunded", description: "Deposit for Quote #Q-1" }];
+    const user = userEvent.setup();
+    renderScreen();
+    await screen.findByRole("combobox");
+
+    expect(screen.queryByText(/already been paid in full/i)).toBeNull();
+    const attempted = await attemptRecordedCardPayment(user);
+    expect(attempted).toBe(true);
+    await waitFor(() => expect(state.edgeInvocations.length).toBeGreaterThan(0));
+    expect(state.edgeInvocations[0].body.action).toBe("record_manual_deposit");
+    expect(state.edgeInvocations[0].body.amount_cents).toBe(10000);
+  });
+
+  it("a refunded invoice that is not a deposit does not reopen a paid deposit", async () => {
+    // The matcher accepts the quote's id prefix anywhere in a description, so
+    // this row matches the rule. The edge functions never fetch it (their read
+    // is narrowed by the deposit prefilter), so it must not reach this screen's
+    // reconciliation either, or its refund would lower the paid figure here
+    // alone and offer a deposit collect-deposit refuses.
+    state.quote = { ...QUOTE, deposit_paid_cents: 10000 };
+    state.invoices = [{ amount_paid: 0, status: "refunded", description: "Refund for Quote Q-1" }];
+    const user = userEvent.setup();
+    renderScreen();
+    await screen.findByRole("combobox");
+
+    expect(await screen.findByText(/already been paid in full/i)).toBeTruthy();
+    const attempted = await attemptRecordedCardPayment(user);
+    expect(attempted).toBe(false);
+    expect(state.edgeInvocations).toEqual([]);
+  });
+
+  it("a lost ledger credit still counts the paid deposit invoice", async () => {
+    // The ledger credit is the write that can be lost; the invoice is written
+    // first. The paid deposit invoice must still count, and the prefilter must
+    // keep it.
+    state.quote = { ...QUOTE, deposit_paid_cents: 0 };
+    state.invoices = [{ amount_paid: 4000, status: "paid", description: "Deposit for Quote #Q-1" }];
+    const user = userEvent.setup();
+    renderScreen();
+    await screen.findByRole("combobox");
+
+    const attempted = await attemptRecordedCardPayment(user);
+    expect(attempted).toBe(true);
+    await waitFor(() => expect(state.edgeInvocations.length).toBeGreaterThan(0));
+    expect(state.edgeInvocations[0].body.amount_cents).toBe(6000);
+  });
+
+  it("a hold larger than what remains blocks as still clearing, not as paid", async () => {
+    // $40 settled and $100 clearing on a $100 deposit. Nothing can be taken,
+    // but the reason is the clearing money, and it is not paid.
+    state.quote = { ...QUOTE, deposit_paid_cents: 4000 };
+    state.holds = [
+      {
+        id: "hold-4",
+        amount_cents: 10000,
+        stripe_object_id: "pi_test_large",
+        stripe_object_kind: "payment_intent",
+        source: "client_portal",
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 14 * 86400000).toISOString(),
+      },
+    ];
+    renderScreen();
+    await screen.findByRole("combobox");
+
+    expect(await screen.findByText(/is still clearing/i)).toBeTruthy();
+    expect(screen.getByText(/nothing further can be collected here/i)).toBeTruthy();
+    expect(screen.queryByText(/already been paid in full/i)).toBeNull();
+    // The default method is ACH through Stripe: its Charge button is there,
+    // and it must not be pressable.
+    expect(screen.getByRole("button", { name: /charge via ach/i }).hasAttribute("disabled")).toBe(true);
+    expect(state.edgeInvocations).toEqual([]);
+  });
+
+  it("Save & Email Receipt sends the receipt for the amount recorded, not the recomputed zero", async () => {
+    // After the save the screen refetches, sees the deposit paid, and its
+    // outstanding figure drops to 0. The receipt must still say $60.00.
+    state.quote = { ...QUOTE, deposit_paid_cents: 4000 };
+    const user = userEvent.setup();
+    renderScreen();
+    await screen.findByRole("combobox");
+
+    const attempted = await attemptRecordedCardPayment(user, /^save & email receipt$/i);
+    expect(attempted).toBe(true);
+    await waitFor(() => expect(dialog.latest?.open).toBe(true));
+    expect(state.edgeInvocations[0].body.amount_cents).toBe(6000);
+    expect(dialog.latest!.amountFormatted).toBe("$60.00");
+    expect(dialog.mounts.at(-1)).toBe("$60.00");
+
+    await act(() => dialog.latest!.onSend("Receipt", "Thanks"));
+    const receipt = state.edgeInvocations.find((c) => c.name === "send-payment-receipt");
+    expect(receipt?.body).toMatchObject({ invoice_id: "inv-1", amount_cents: 6000 });
+  });
+
+  it("the receipt message is rebuilt from a typed partial amount", async () => {
+    // The dialog writes its message once, when it mounts. Mounted with the
+    // page, it would quote the $60.00 outstanding while $30.00 was recorded.
+    state.quote = { ...QUOTE, deposit_paid_cents: 4000 };
+    const user = userEvent.setup();
+    renderScreen();
+    await screen.findByRole("combobox");
+
+    const amount = screen.getByRole("spinbutton");
+    await user.clear(amount);
+    await user.type(amount, "30");
+
+    const attempted = await attemptRecordedCardPayment(user, /^save & email receipt$/i);
+    expect(attempted).toBe(true);
+    await waitFor(() => expect(dialog.latest?.open).toBe(true));
+    expect(dialog.mounts.at(-1)).toBe("$30.00");
+
+    await act(() => dialog.latest!.onSend("Receipt", "Thanks"));
+    const receipt = state.edgeInvocations.find((c) => c.name === "send-payment-receipt");
+    expect(receipt?.body).toMatchObject({ invoice_id: "inv-1", amount_cents: 3000 });
   });
 });

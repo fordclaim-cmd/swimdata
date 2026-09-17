@@ -52,6 +52,7 @@ vi.mock("@/integrations/supabase/client", () => {
   interface Builder {
     select: (...args: unknown[]) => Builder;
     eq: (...args: unknown[]) => Builder;
+    ilike: (...args: unknown[]) => Builder;
     in: (...args: unknown[]) => Builder;
     order: (...args: unknown[]) => Builder;
     insert: (rows: Row) => Builder;
@@ -85,6 +86,7 @@ vi.mock("@/integrations/supabase/client", () => {
     const api: Builder = {
       select: () => api,
       eq: () => api,
+      ilike: () => api,
       in: () => api,
       order: () => api,
       insert: (rows: Row) => {
@@ -103,6 +105,10 @@ vi.mock("@/integrations/supabase/client", () => {
       then: (onFulfilled) => settle().then(onFulfilled),
     };
     return api;
+  };
+
+  const rest = {
+    rpc: () => Promise.resolve({ data: [], error: null }),
   };
 
   return {
@@ -130,7 +136,12 @@ vi.mock("@/integrations/supabase/client", () => {
           return Promise.resolve({ data: { url: "https://stripe.test/checkout" }, error: null });
         },
       },
-      rpc: () => Promise.resolve({ data: null, error: null }),
+      rest,
+      // Reaches through `this`, like supabase-js's rpc(). A plain arrow function
+      // here hid a detached `supabase.rpc` call that threw in production.
+      rpc(this: { rest: typeof rest }) {
+        return this.rest.rpc();
+      },
     },
   };
 });

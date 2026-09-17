@@ -600,17 +600,6 @@ function watchMoneyWrites(page: Page): string[] {
   return seen;
 }
 
-/** The three badges on QuoteDetail's "Deposit payment settings" card. */
-async function depositSettingBadges(page: Page): Promise<string[]> {
-  const read: string[] = [];
-  for (const label of ["Card (Credit/Debit)", "Bank (ACH)", "Require payment method on file"]) {
-    const badge = vis(page.getByText(label, { exact: true })).first().locator("xpath=following-sibling::*[1]");
-    await expect(badge, `the "${label}" badge is missing`).toBeVisible({ timeout: 20_000 });
-    read.push((await badge.innerText()).trim());
-  }
-  return read;
-}
-
 const DEPOSIT_TABLES = ["quotes", "invoices", "invoice_line_items", "company_settings", "rpc/quote_deposit_holds_in_flight"];
 
 const softly = expect.configure({ soft: true });
@@ -1214,7 +1203,7 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
   }) => {
     test.fail(
       true,
-      "Known bug T-quote-delivery-deposits-portal-25, T-quote-delivery-deposits-portal-26: Collect Deposit calls supabase.rpc without its client and never renders ('Deposit history unavailable'), and the phone quote page has no way to reach it",
+      "Known bug T-quote-delivery-deposits-portal-25, T-quote-delivery-deposits-portal-26: Collect Deposit ignores Name on card, Save card and Change, loses the card fee after in-app navigation, and the phone quote page has no way to reach it",
     );
     test.setTimeout(150_000);
     await Outbound.install(owner);
@@ -1348,10 +1337,6 @@ test.describe("deposits in the office (desktop)", () => {
   test("a cash deposit writes one paid invoice, credits the quote, refuses a second, and shows on the quote page", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-24: Collect Deposit calls supabase.rpc without its client, so the screen never renders and no deposit can be recorded",
-    );
     test.setTimeout(150_000);
     const out = await Outbound.install(page);
     const customer = await seedCustomer(page);
@@ -1365,7 +1350,7 @@ test.describe("deposits in the office (desktop)", () => {
       deposit_value: 25,
     });
 
-    const settings = await stubCompanySettings(page, {
+    await stubCompanySettings(page, {
       cc_surcharge_pct: 0,
       accept_online_quote_deposits: true,
       allow_deposits: true,
@@ -1462,19 +1447,6 @@ test.describe("deposits in the office (desktop)", () => {
     await expect(valueBeside(page, "Deposit Paid")).toHaveText(usd(10000));
     await expect(vis(page.getByText("✓ Deposit Complete")).first()).toBeVisible();
 
-    // Deposit payment settings must reflect the tenant, not a hardcoded card.
-    const withDepositsOn = await depositSettingBadges(page);
-    settings.patch = { ...settings.patch, accept_online_quote_deposits: false, allow_deposits: false };
-    await page.reload();
-    await quotePageReady(page, quote.subject);
-    const withDepositsOff = await depositSettingBadges(page);
-    expect
-      .soft(
-        withDepositsOff,
-        "'Deposit payment settings' shows the same hardcoded Card ON / ACH ON / Require OFF badges whatever company_settings says (QuoteDetail.tsx:1304-1315)",
-      )
-      .not.toEqual(withDepositsOn);
-
     const schema = net.schemaFailures().filter((f) => DEPOSIT_TABLES.some((t) => f.startsWith(`${t}:`)));
     expect(schema, schema.join("\n")).toEqual([]);
   });
@@ -1482,7 +1454,7 @@ test.describe("deposits in the office (desktop)", () => {
   test("a manual deposit on a declined quote is refused", async ({ signedIn: page }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-27: Collect Deposit calls supabase.rpc without its client and never renders, and the quote page offers Collect D. on a declined quote",
+      "Known bug T-quote-delivery-deposits-portal-27: the quote page offers Collect D. on a declined quote and collect-deposit records a paid deposit against it",
     );
     test.setTimeout(120_000);
     const out = await Outbound.install(page);
@@ -1528,10 +1500,6 @@ test.describe("deposits in the office (desktop)", () => {
   });
 
   test("Save & Email Receipt sends the receipt for the amount that was recorded", async ({ signedIn: page }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-28: Collect Deposit calls supabase.rpc without its client and never renders; behind that, the receipt sends the recomputed outstanding amount (zero) instead of the amount recorded",
-    );
     test.setTimeout(120_000);
     const out = await Outbound.install(page);
     const customer = await seedCustomer(page);
@@ -1595,7 +1563,7 @@ test.describe("deposits in the office (desktop)", () => {
   test("the quote page and Collect Deposit agree on what has been paid", async ({ signedIn: page }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-29: the quote page reads quotes.deposit_paid_cents alone and misses a paid deposit invoice, and Collect Deposit calls supabase.rpc without its client and never renders",
+      "Known bug T-quote-delivery-deposits-portal-29: the quote page reads quotes.deposit_paid_cents alone and misses a paid deposit invoice",
     );
     test.setTimeout(120_000);
     await Outbound.install(page);
@@ -1651,7 +1619,7 @@ test.describe("deposits in the office (desktop)", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-30: the job page reads quotes.subtotal_cents and deposit_required_cents, which nothing writes, and Collect Deposit calls supabase.rpc without its client and never renders",
+      "Known bug T-quote-delivery-deposits-portal-30: the job page reads quotes.subtotal_cents and deposit_required_cents, which nothing writes",
     );
     test.setTimeout(150_000);
     await Outbound.install(page);

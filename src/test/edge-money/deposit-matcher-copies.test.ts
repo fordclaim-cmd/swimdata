@@ -165,13 +165,10 @@ const ROUTES: Route[] = [
         statement(src, "const escapeForRegExp =", "src/pages/CollectDeposit.tsx"),
         block(src, "function depositDescriptionMatcher(", "}", "src/pages/CollectDeposit.tsx"),
       ].join("\n"),
-    // KNOWN DIVERGENCE, pinned below. This screen reads every invoice for the
-    // customer and lets the JS matcher decide, with the reasoning in the comment
-    // above its depositInvoices query. The consequence is that it can count one
-    // the other two never even fetch — see the "Refund for Quote" fixture.
-    prefilter: false,
-    prefilterWhy:
-      "CollectDeposit.tsx omits it deliberately: 'the JS matcher is the authority in the other two routes as well'.",
+    // The office screen skipped the prefilter until it adopted
+    // reconcileDepositPaid; see "the PostgREST prefilter, on every route" below.
+    prefilter: true,
+    prefilterWhy: "CollectDeposit.tsx, on its deposit-invoice read, so it reconciles over the same rows as the edge functions.",
   },
   {
     name: "portal (supabase/functions/client-portal/index.ts)",
@@ -368,7 +365,7 @@ const FIXTURES: Fixture[] = [
     expected: false,
   },
 
-  // ── the id prefix is matched anywhere, which is why 2 of 3 routes prefilter ──
+  // ── the id prefix is matched anywhere, which is why every route prefilters ──
   {
     what: "NOT a deposit at all, but carries the id prefix — matched by the rule alone",
     quoteId: QUOTE_ID,
@@ -522,19 +519,21 @@ describe("known divergence 1: the empty-string quote number", () => {
   });
 });
 
-describe("known divergence 2: the PostgREST prefilter", () => {
+describe("the PostgREST prefilter, on every route", () => {
   /**
-   * Two of the three routes narrow the invoice read with
+   * Every route narrows the invoice read with
    * `.ilike("description", DEPOSIT_DESCRIPTION_PREFILTER)` before the JS matcher
-   * runs. The office screen does not (deliberately).
+   * runs. The matcher, not the ILIKE, is the authority in all of them; the
+   * prefilter decides the SET each one looks at, and that set must be identical.
    *
-   * It is inert in the sense that matters — the matcher, not the ILIKE, is the
-   * authority in all three — but it is a real difference in the SET each route
-   * looks at. The "Refund for Quote 6E9C8C35" fixture above is a description the
-   * office screen would count and the other two would never fetch. Its direction
-   * is safe (over-counting money already paid can only refuse a charge, never
-   * duplicate one), which is exactly why it can sit here unnoticed. Pinned so
-   * that it cannot change unnoticed either.
+   * The office screen used to skip it, and that was pinned here as safe: every
+   * route took max(ledger, invoices), so a row only the office counted could
+   * only raise the paid figure and refuse a charge. reconcileDepositPaid ended
+   * that. A matched invoice in `refunded` or `partially_refunded` LOWERS the
+   * paid figure, and the "Refund for Quote 6E9C8C35" fixture above is exactly
+   * such a row: a route reading the wider set would offer a deposit the others
+   * refuse. So the office screen now applies the prefilter too, and a route
+   * that drops it fails here.
    */
   /**
    * Either spelling of the prefilter call counts as "applies the prefilter":
@@ -570,7 +569,7 @@ describe("known divergence 2: the PostgREST prefilter", () => {
       })
       .join("\n");
 
-  it("the canonical constant is the string the two routes actually pass", () => {
+  it("the canonical constant is the string every route actually passes", () => {
     expect(DEPOSIT_DESCRIPTION_PREFILTER).toBe("%Deposit for Quote%");
   });
 

@@ -72,12 +72,14 @@
  * assembled `.or()`: quote numbers and id prefixes are interpolated values and
  * PostgREST's filter grammar has delimiters they could contain.
  *
- * collect-deposit and client-portal pass THIS CONSTANT to `.ilike("description",
- * ...)`, so the prefilter and the matcher below cannot drift apart -- a
- * prefilter that stopped matching a spelling the matcher still knows would make
- * those deposits invisible to the route, and the route would charge again.
- * src/pages/CollectDeposit.tsx deliberately applies no prefilter at all -- see
- * the guard test, which pins that difference so it cannot change unnoticed.
+ * collect-deposit, client-portal, stripe-webhook and src/pages/CollectDeposit.tsx
+ * all pass THIS CONSTANT to `.ilike("description", ...)`, so the prefilter and
+ * the matcher below cannot drift apart -- a prefilter that stopped matching a
+ * spelling the matcher still knows would make those deposits invisible to the
+ * route, and the route would charge again. Every route must read the same rows:
+ * reconcileDepositPaid lets a matched refunded invoice LOWER the paid figure, so
+ * a route reading a wider set could offer a deposit the others refuse. The
+ * guard test fails a route that drops the prefilter.
  */
 export const DEPOSIT_DESCRIPTION_PREFILTER = "%Deposit for Quote%";
 
