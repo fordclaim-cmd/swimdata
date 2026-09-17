@@ -345,25 +345,27 @@ export default function Pools() {
           .in("status", ["scheduled"]),
       );
 
-      // Unassign from jobs — trashed jobs INCLUDED, on purpose.
+      // Unassign only live open work from the pool.
       //
-      // This clears a foreign key to a pool that is being archived, and it has
-      // to be exhaustive: a trashed job left pointing at an archived pool is the
-      // one row still holding that link, and restoring it later would hand back
-      // a job attached to a pool that no longer serves anyone. Nulling the
-      // pointer puts a trashed job in exactly the same state as its live
-      // siblings, so a restore is not made any worse by it.
+      // Complete, invoiced and cancelled jobs are the record of work done at
+      // that address, so they keep it. Clearing it unlinked finished and billed
+      // work from its service address for good, since Unarchive only flips the
+      // pool back to active. Trashed jobs stay exactly as they were deleted, so
+      // a restore gives them back unchanged: the same fence as the job cancel
+      // in src/lib/archive-customer.ts.
       //
-      // This is not the same shape as the cancel in src/lib/archive-customer.ts,
-      // which was fenced: that one overwrote the job's OWN status — the value a
-      // restore exists to give back. Clearing a link to a record that is itself
-      // going away destroys nothing a restore needed.
-      /* soft-delete-ok: FK cleanup for a pool being archived must be exhaustive, or a trashed job is left pointing at it */
+      // Unarchive has no record of which open jobs were unassigned here, so it
+      // cannot reassign them; the dialogs say so.
       await eachIdChunk(ids, (c) =>
-        supabase.from("jobs").update({ property_id: null }).in("property_id", c),
+        supabase
+          .from("jobs")
+          .update({ property_id: null })
+          .is("deleted_at", null)
+          .in("property_id", c)
+          .in("status", ["unscheduled", "scheduled", "in_progress"]),
       );
 
-      toast({ title: `${ids.length} location(s) archived`, description: "Removed from routes and unassigned from jobs." });
+      toast({ title: `${ids.length} location(s) archived`, description: "Removed from routes and unassigned from open jobs." });
       setSelectedIds(new Set());
       setBulkArchiveOpen(false);
       invalidatePools();
@@ -1059,7 +1061,7 @@ export default function Pools() {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Archive {selectedIds.size} Location(s)</DialogTitle>
-            <DialogDescription>This will archive the selected location(s), removing them from routes and unassigning them from jobs.</DialogDescription>
+            <DialogDescription>This will archive the selected location(s), removing them from routes and unassigning them from open jobs. Finished, cancelled and trashed jobs keep their service address.</DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setBulkArchiveOpen(false)}>Cancel</Button>
@@ -1076,7 +1078,7 @@ export default function Pools() {
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Unarchive {selectedIds.size} Location(s)</DialogTitle>
-            <DialogDescription>This will restore the selected location(s) back to active status.</DialogDescription>
+            <DialogDescription>This will restore the selected location(s) back to active status. Open jobs that were unassigned when they were archived are not reassigned.</DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => setBulkUnarchiveOpen(false)}>Cancel</Button>
