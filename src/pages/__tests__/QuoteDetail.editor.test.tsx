@@ -19,7 +19,7 @@
  * case asserts on the requests the Save actually sent.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -79,7 +79,7 @@ const LINES: Row[] = [
   { id: "li-2", quote_id: "q-1", description: "Filter: clean", quantity: 1, unit_amount: 5000, amount: 5000, sort_order: 1, product_id: null, image_url: null },
 ];
 
-function servePage(quote: Row, extra?: (call: FakeCall) => FakeResult | undefined) {
+function servePage(quote: Row, extra?: (call: FakeCall) => FakeResult | Promise<FakeResult> | undefined) {
   fakeSupabase.respond((call) => {
     const custom = extra?.(call);
     if (custom) return custom;
@@ -185,6 +185,58 @@ describe("QuoteDetail line editor save (QT-10)", () => {
     ]);
     expect(fakeSupabase.writes("quotes")[0].payload).toMatchObject({ amount_total: 15000 });
     await waitFor(() => expect(screen.queryByRole("button", { name: "Add Line Item" })).toBeNull());
+  });
+
+  it("a double-tap on Save sends one save, and Save and Cancel are disabled while it runs", async () => {
+    // Two saves at once both read the old lines and both insert, so the quote
+    // ended up with every line twice against one total and both said "Line
+    // items updated". The insert is held open so the buttons can be seen mid-save.
+    let releaseInsert: () => void = () => undefined;
+    const insertHeld = new Promise<void>((resolve) => { releaseInsert = resolve; });
+    servePage(QUOTE, (call) =>
+      call.op === "insert" && call.table === "quote_line_items"
+        ? insertHeld.then(() => ok((call.payload as Row[]).map((_, i) => ({ id: `new-${i}` }))))
+        : undefined,
+    );
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    // Both clicks land in one batch, before React re-renders the button as
+    // disabled, so only the handler's own guard can stop the second.
+    const save = screen.getByRole("button", { name: "Save" });
+    act(() => {
+      save.click();
+      save.click();
+    });
+
+    await waitFor(() => expect(fakeSupabase.writes("quote_line_items")).toHaveLength(1));
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement).disabled).toBe(true);
+
+    releaseInsert();
+    await waitFor(() => expect(titles()).toContain("Line items updated"));
+    expect(fakeSupabase.writes("quote_line_items").map((c) => c.op)).toEqual(["insert", "delete"]);
+    expect(fakeSupabase.writes("quotes")).toHaveLength(1);
+    expect(titles().filter((t) => t === "Line items updated")).toHaveLength(1);
+  });
+
+  it("after a failed save, Save can be pressed again", async () => {
+    let failInsert = true;
+    servePage(QUOTE, (call) =>
+      call.op === "insert" && call.table === "quote_line_items" && failInsert ? failed("E2E stubbed failure") : undefined,
+    );
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(titles()).toContain("Error"));
+    await waitFor(() => expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(false));
+
+    failInsert = false;
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(titles()).toContain("Line items updated"));
   });
 });
 

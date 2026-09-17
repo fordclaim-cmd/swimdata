@@ -157,6 +157,31 @@ describe("replaceQuoteLineItems", () => {
     ]);
   });
 
+  it("a removal that finds the old lines already taken by another save, whose lines are still there, says the lines may show twice", async () => {
+    // A double-tap on Save: both saves read [old-1], both insert, the other
+    // save's removal takes old-1, and this one's removes nothing. The quote now
+    // carries both sets against one total, which is not a success.
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    fakeSupabase.respond((call) => {
+      if (call.op === "select") return lineReads(call, ["old-1"], ["other-1", "new-1"]);
+      if (call.op === "insert") return ok([{ id: "new-1" }]);
+      if (isDeleteOf(call, ["old-1"])) return ok([]);
+      return ok([{ id: "new-1" }]);
+    });
+
+    await expect(replaceQuoteLineItems("q-1", ROWS)).rejects.toThrow(LINES_TWICE);
+    // Nothing is taken out. No old line is left to fall back on, so removing
+    // this save's lines could empty the quote if the other save undoes its own.
+    expect(trail()).toEqual([
+      "select quote_line_items",
+      "insert quote_line_items",
+      'delete quote_line_items in ["old-1"]',
+      "select quote_line_items",
+    ]);
+    expect(logged).toHaveBeenCalled();
+    logged.mockRestore();
+  });
+
   it("a removal error with a failed re-check undoes nothing and says the lines may show twice", async () => {
     const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
     fakeSupabase.respond((call) => {

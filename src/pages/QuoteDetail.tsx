@@ -113,6 +113,12 @@ export default function QuoteDetail() {
   const [editDepositMode, setEditDepositMode] = useState<"none" | "deposit" | "schedule">("none");
   const [editDepositType, setEditDepositType] = useState<"percent" | "flat">("percent");
   const [editDepositValue, setEditDepositValue] = useState(0);
+  // A second Save while one is running read the same old lines and inserted
+  // its own set beside the first, so the quote showed every line twice. The
+  // ref stops a double-tap that lands before the disabled button renders; the
+  // state disables Save and Cancel for the rest of the save.
+  const savingLinesRef = useRef(false);
+  const [savingLines, setSavingLines] = useState(false);
   const [depositDialogOpen, setDepositDialogOpen] = useState(false);
   const [dialogDepositType, setDialogDepositType] = useState<"percent" | "flat">("percent");
   const [dialogDepositValue, setDialogDepositValue] = useState(0);
@@ -307,6 +313,9 @@ export default function QuoteDetail() {
       toast({ title: "Deposit exceeds total", description: "The required deposit must not exceed the quote total.", variant: "destructive" });
       return;
     }
+    if (savingLinesRef.current) return;
+    savingLinesRef.current = true;
+    setSavingLines(true);
     try {
       const inserts = await Promise.all(editLineItems.map(async (li, idx) => {
         let imageUrl = li.image_url;
@@ -357,6 +366,9 @@ export default function QuoteDetail() {
       // Refetch so the page shows what is really stored; the editor keeps the edits.
       invalidate();
       toast({ title: "Error", description: err.message, variant: "destructive" });
+    } finally {
+      savingLinesRef.current = false;
+      setSavingLines(false);
     }
   };
 
@@ -1199,8 +1211,8 @@ export default function QuoteDetail() {
                   {/* Cancel / Save */}
                   <Separator />
                   <div className="flex items-center justify-end gap-3">
-                    <Button variant="outline" onClick={() => setEditingLineItems(false)}>Cancel</Button>
-                    <Button onClick={handleSaveLineItems} className="bg-primary hover:bg-primary/90 text-primary-foreground">Save</Button>
+                    <Button variant="outline" onClick={() => setEditingLineItems(false)} disabled={savingLines}>Cancel</Button>
+                    <Button onClick={handleSaveLineItems} disabled={savingLines} className="bg-primary hover:bg-primary/90 text-primary-foreground">Save</Button>
                   </div>
                 </div>
               ) : (
