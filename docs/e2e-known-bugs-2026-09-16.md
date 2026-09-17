@@ -12,8 +12,8 @@ independent reviewers tried to refute it against the code and a rerun. Claims th
 refuted are not listed. The *Confidence* line says how each one survived. Claim ids
 (`T-…` from a failing test, `S-…` from code reading) match the markers in the specs.
 
-**155 bugs:** 8 critical, 44 high, 52 medium, 51 low. Duplicates were merged within each area,
-not across areas, so a few defects appear under two areas. XC-31 was added on
+**156 bugs:** 8 critical, 45 high, 52 medium, 51 low. Duplicates were merged within each area,
+not across areas, so a few defects appear under two areas. XC-31 and XC-32 were added on
 2026-09-17 while verifying the shell-dashboards-exports lane, from code reading and read-only
 production queries.
 
@@ -77,6 +77,7 @@ money, security, migrations or a product decision.
 - **XC-08** (high) Deleting a staff member who has clocked hours fails, but only after their jobs, team spots and activity history are already wiped
 - **XC-09** (high) Editing a work order and saving unlinks it from its pool
 - **XC-10** (high) Internal invoice notes, card-decline reasons and dispute details are shown to the homeowner
+- **XC-32** (high) After signing out, the next person to sign in on the same device is shown the previous person's cached lists, even from another company
 
 ## Work orders
 
@@ -1631,6 +1632,17 @@ The `locations` compat view projects a pool's price as `round(sa.rate_cents / 10
 - **Fix:** The owner picks one unit. Recommended: read `service_cost` as dollars at every reader, converting with `Math.round(x * 100)`, and drop the extra x100 at every writer (property-write, CustomerDetail, LocationDetail, AddCustomer, the imports, manage-invoices price_override), through one tested conversion helper. The alternative is to project cents from the view and fix the triggers. Either way it needs a held data migration for the rows the app wrote since 2026-08-02, found from audit or created_by data rather than by value, and a check of any subscription or invoice created from `service_cost`. Until then, create_subscription should not bill from `service_cost`. *(needs review)*
 - **Confidence:** code reading plus read-only production queries; no failing test yet.
 - **Claims:** `S-review-service-cost-units`
+
+### ~~XC-32 · high · After signing out, the next person to sign in on the same device is shown the previous person's cached lists, even from another company~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** AuthProvider now clears the React Query cache when an auth event names someone other than the person the cache was filled for, or nobody: a sign-out, or someone else signing in with no sign-out in between. It does this on the auth event rather than only in signOut(), because ForcePasswordChange and a revoked refresh token sign out without going through it. A token refresh for the same person, and a refresh that fails out of signal, keep the cache. Search's user-scoped query keys (XC-13) stay as a second fence. New unit test src/hooks/__tests__/useAuth.cache-handover.test.tsx; no e2e, since proving it end to end needs a second company's sign-in in the same tab.
+
+The app keeps one query cache for the life of the tab (data fresh for 5 minutes, kept for 15), and signing in does not reload the page. Sign-out wiped the offline caches, the outboxes and the cached role and company, but never the query cache, and most lists key their cache by what they show rather than by who is looking. On a shared tablet or office PC, company A's owner signs out, a user of company B signs in within a couple of minutes in the same tab, and /customers renders A's whole client list from cache with no refetch, because the data is still fresh. Any page with a static key does the same until its data goes stale. High rather than critical: it is a cross-tenant exposure, but it needs the same browser tab on a shared device within the stale window.
+
+- **Where:** src/lib/query-client.ts (the singleton cache, staleTime 5 min, gcTime 15 min). src/App.tsx:600-610 mounts one QueryClientProvider above AuthProvider. src/hooks/useAuth.tsx: signOut (246-302 before the fix) never cleared it, and the onAuthStateChange handler (199-211) only set state. src/pages/Auth.tsx signs in with signInWithPassword and no reload. src/components/ForcePasswordChange.tsx:130 calls supabase.auth.signOut() directly. src/pages/Customers.tsx:299 and :306 key the client list `["customers-with-locations", "records" | "properties"]` with staleTime 2 min.
+- **Fix:** Clear the query cache in AuthProvider's auth handler when the user id changes from a known person to someone else or nobody. *(safe)*
+- **Confidence:** code reading.
+- **Claims:** `S-review-query-cache-signout`
 
 ## Contested claims with no bug entry
 
