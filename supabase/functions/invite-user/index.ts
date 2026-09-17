@@ -1,5 +1,6 @@
 import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 import { appUrl } from "../_shared/app-url.ts";
+import { staffRemovalBlocker } from "../_shared/staff-removal.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -181,7 +182,7 @@ Deno.serve(async (req) => {
           // another tenant.
           const { data: existingProfile, error: existingProfileErr } = await adminClient
             .from("profiles")
-            .select("id")
+            .select("id, full_name")
             .eq("id", existingUser.id)
             .eq("company_id", caller.companyId)
             .maybeSingle();
@@ -204,24 +205,66 @@ Deno.serve(async (req) => {
 
           if (existingProfile) {
             const userId = existingUser.id;
+            // Back office can clock hours on anyone's behalf, a pending invitee
+            // included, and those hours are payroll that job_time_entries keeps
+            // (its foreign key to profiles is RESTRICT). Resetting this invite
+            // deletes the auth user, which that key refuses, so ask first,
+            // before the cleanup below changes anything. Same rule as
+            // delete-users.
+            const { data: clocked, error: clockedErr } = await adminClient
+              .from("job_time_entries")
+              .select("id")
+              .eq("company_id", caller.companyId)
+              .eq("agent_id", userId)
+              .limit(1);
+            if (clockedErr) {
+              console.error("[invite-user] time entry check failed", { userId, error: clockedErr });
+              return new Response(
+                JSON.stringify({ error: "Could not check this account's hours; invite not sent" }),
+                { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+              );
+            }
+            const blocker = staffRemovalBlocker(
+              [{ id: userId, name: existingProfile.full_name || email, hasTimeEntries: (clocked ?? []).length > 0 }],
+              "reinvite",
+            );
+            if (blocker) {
+              return new Response(
+                JSON.stringify({ error: blocker.message, code: blocker.code }),
+                { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+              );
+            }
+
             // Same argument as supabase/functions/delete-users/index.ts: the
             // auth user is about to be deleted and re-created, so every
             // reference to the old id has to go, TRASHED ROWS INCLUDED. A
             // soft-deleted job left pointing at a user that no longer exists is
             // a dangling FK that surfaces the moment the row is restored.
-            await adminClient.from("locations").update({ assigned_agent_id: null }).eq("company_id", caller.companyId).eq("assigned_agent_id", userId);
-            /* soft-delete-ok: FK cleanup before deleting the auth user must reach trashed jobs too */
-            await adminClient.from("jobs").update({ assigned_agent_id: null }).eq("company_id", caller.companyId).eq("assigned_agent_id", userId);
-            /* soft-delete-ok: FK cleanup before deleting the auth user must reach trashed jobs too */
-            await adminClient.from("jobs").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
-            await adminClient.from("tasks").update({ assigned_to: null }).eq("company_id", caller.companyId).eq("assigned_to", userId);
-            await adminClient.from("tasks").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
-            await adminClient.from("visits").update({ agent_id: null }).eq("company_id", caller.companyId).eq("agent_id", userId);
-            await adminClient.from("work_orders").update({ assigned_to: null }).eq("company_id", caller.companyId).eq("assigned_to", userId);
-            await adminClient.from("work_orders").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
-            await adminClient.from("expenses").update({ entered_by: null }).eq("company_id", caller.companyId).eq("entered_by", userId);
-            await adminClient.from("invoices").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
-            await adminClient.from("quotes").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId);
+            // route_assignments.agent_id is not written through the locations
+            // compat view (whose trigger re-saves the whole pool row): it is
+            // ON DELETE SET NULL, so the delete clears it.
+            const cleanup = await Promise.all([
+              /* soft-delete-ok: FK cleanup before deleting the auth user must reach trashed jobs too */
+              adminClient.from("jobs").update({ assigned_agent_id: null }).eq("company_id", caller.companyId).eq("assigned_agent_id", userId),
+              /* soft-delete-ok: FK cleanup before deleting the auth user must reach trashed jobs too */
+              adminClient.from("jobs").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId),
+              adminClient.from("tasks").update({ assigned_to: null }).eq("company_id", caller.companyId).eq("assigned_to", userId),
+              adminClient.from("tasks").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId),
+              adminClient.from("visits").update({ agent_id: null }).eq("company_id", caller.companyId).eq("agent_id", userId),
+              adminClient.from("work_orders").update({ assigned_to: null }).eq("company_id", caller.companyId).eq("assigned_to", userId),
+              adminClient.from("work_orders").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId),
+              adminClient.from("expenses").update({ entered_by: null }).eq("company_id", caller.companyId).eq("entered_by", userId),
+              adminClient.from("invoices").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId),
+              adminClient.from("quotes").update({ created_by: null }).eq("company_id", caller.companyId).eq("created_by", userId),
+            ]);
+            const cleanupErr = cleanup.find((r) => r.error)?.error;
+            if (cleanupErr) {
+              console.error("[invite-user] reference cleanup failed", { userId, error: cleanupErr });
+              return new Response(
+                JSON.stringify({ error: "Could not reset unconfirmed user; invite not sent" }),
+                { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+              );
+            }
 
             const { error: deleteErr } = await adminClient.auth.admin.deleteUser(userId);
             if (deleteErr) {
