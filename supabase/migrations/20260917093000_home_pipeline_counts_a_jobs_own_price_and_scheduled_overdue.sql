@@ -60,11 +60,18 @@
 --   current_date, so an invoice turns past due 4 to 5 hours early each US
 --   evening. That is older than this and left for a follow-up.
 --
---   XC-17 (who may see this money) will change this function too. It is
---   create-or-replace: whichever lands second must start from the other's
---   body. src/test/db-contracts/workflow-pipeline-summary.test.ts reads the
---   last migration that defines the function and fails if job money, Overdue
---   or the direct time-zone conversion is lost.
+--   XC-17 (who may see this money) landed on main in f7f32ce as a change to
+--   Home and WorkflowPipeline.tsx only, and left this function's body alone.
+--   Any later change to the function is create-or-replace, so it must start
+--   from this body. src/test/db-contracts/workflow-pipeline-summary.test.ts
+--   reads the last migration that defines the function and fails if job
+--   money, Overdue or the direct time-zone conversion is lost.
+--
+--   This file was first committed as 20260917090000_..., the version the
+--   invoices-ui lane also gave its own held migration. The CLI records a
+--   migration by that number alone, so one of the two would have been skipped
+--   or refused; it was renamed before either lane merged. The SQL did not
+--   change, so the dry run below still stands.
 --
 -- WHAT THE OWNER WILL SEE (read-only figures, 2026-09-17 03:58 UTC)
 --   My Pool Company (demo): Requires invoicing $15,139.43 -> $68,375.00;
