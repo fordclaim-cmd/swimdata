@@ -2508,6 +2508,61 @@ test.describe("notes and custom fields", () => {
     await expect(manager.page.getByRole("button", { name: "Delete note" })).toHaveCount(0);
   });
 
+  test("a technician cannot remove, rewrite or sign the owner's note through the API", async ({ browser }, ti) => {
+    test.fail(
+      ti.project.name === "chromium",
+      "Known bug S-wo-notes-delete: work_order_comments lets any staff member delete, rewrite or sign another person's note (fixed by held migration 20260917095000, not yet applied)",
+    );
+    test.skip(phoneProject(ti), DESKTOP_ONLY);
+    test.skip(!hasCreds("tech"), NO_TECH);
+    const { sh, seeds } = await notesBlock.get(browser, ti);
+    const body = `${sh.tag} owner note a technician tries to change`;
+    const seeded = await insertRow<{ id: string; body: string }>(sh.owner.page, "work_order_comments", {
+      work_order_id: seeds.wo.id,
+      user_id: sh.owner.userId,
+      body,
+    });
+    const tech = await session("tech", browser, ti);
+    const stored = async (): Promise<Array<{ body: string; user_id: string }>> =>
+      (await restSelect(sh.owner.page, `work_order_comments?select=body,user_id&id=eq.${seeded.id}`)) as Array<{
+        body: string;
+        user_id: string;
+      }>;
+    const rowsOf = (json: unknown): Array<{ id?: string }> => (Array.isArray(json) ? (json as Array<{ id?: string }>) : []);
+
+    // A write RLS refuses answers 200 with no rows, so the rows and the stored
+    // note are what tell a refusal from a success.
+    const del = await restWrite(tech.page, "DELETE", `work_order_comments?id=eq.${seeded.id}`);
+    expect(del.status, `unexpected transport failure: ${del.text.slice(0, 200)}`).toBeLessThan(300);
+    expect(rowsOf(del.json), "a technician deleted the owner's note").toHaveLength(0);
+    expect(await stored(), "the owner's note is gone after a technician's DELETE").toHaveLength(1);
+
+    const patch = await restWrite(tech.page, "PATCH", `work_order_comments?id=eq.${seeded.id}`, {
+      body: `${sh.tag} rewritten by a technician`,
+    });
+    expect(patch.status, `unexpected transport failure: ${patch.text.slice(0, 200)}`).toBeLessThan(300);
+    expect(rowsOf(patch.json), "a technician rewrote the owner's note").toHaveLength(0);
+    expect((await stored())[0]).toMatchObject({ body, user_id: sh.owner.userId });
+
+    const forged = await restWrite(tech.page, "POST", "work_order_comments", {
+      work_order_id: seeds.wo.id,
+      user_id: sh.owner.userId,
+      body: `${sh.tag} signed as the owner by a technician`,
+    });
+    const forgedId = rowsOf(forged.json)[0]?.id;
+    if (forgedId) disposeRow("work_order_comments", forgedId);
+    expect(forged.status, "a technician posted a note signed as the owner").toBe(403);
+
+    const own = await restWrite(tech.page, "POST", "work_order_comments", {
+      work_order_id: seeds.wo.id,
+      user_id: tech.userId,
+      body: `${sh.tag} a technician's own note`,
+    });
+    const ownId = rowsOf(own.json)[0]?.id;
+    if (ownId) disposeRow("work_order_comments", ownId);
+    expect(own.status, `a technician's own note was refused: ${own.text.slice(0, 200)}`).toBe(201);
+  });
+
   test("typing into a custom field survives the values load, and Save upserts on field_id,entity_id", async ({ browser }, ti) => {
     test.fail(
       test.info().project.name === "chromium",

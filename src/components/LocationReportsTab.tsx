@@ -192,8 +192,13 @@ export default function LocationReportsTab({ locationId, customerId, canEdit }: 
                     <Button variant="ghost" size="icon" className="h-7 w-7" onClick={async () => {
                       if (!window.confirm(`Delete this ${item.kind}?`)) return;
                       const table = item.kind === "note" ? "customer_comments" : "customer_reports";
-                      const { error } = await (supabase as any).from(table).delete().eq("id", r.id);
+                      // A delete that RLS refuses matches no rows and returns no error.
+                      const { data, error } = await (supabase as any).from(table).delete().eq("id", r.id).select("id");
                       if (error) { toast({ title: `Could not delete ${item.kind}`, variant: "destructive" }); return; }
+                      if (!data?.length) {
+                        toast({ title: `Could not delete ${item.kind}`, description: `You may not have permission to remove this ${item.kind}.`, variant: "destructive" });
+                        return;
+                      }
                       if (item.kind === "note") refetchNotes(); else refetchReports();
                     }}>
                       <Trash2 className="h-3.5 w-3.5 text-muted-foreground" />
@@ -219,11 +224,17 @@ export default function LocationReportsTab({ locationId, customerId, canEdit }: 
             <Button disabled={!noteBody.trim() || noteSaving} onClick={async () => {
               if (!user) return;
               setNoteSaving(true);
-              const { error } = editingNoteId
-                ? await (supabase as any).from("customer_comments").update({ body: noteBody.trim() }).eq("id", editingNoteId)
-                : await (supabase as any).from("customer_comments").insert({ customer_id: customerId, property_id: locationId, user_id: user.id, body: noteBody.trim() });
+              // An edit that RLS refuses matches no rows and returns no error, so
+              // both writes return the row and an empty result is a refusal.
+              const { data, error } = editingNoteId
+                ? await (supabase as any).from("customer_comments").update({ body: noteBody.trim() }).eq("id", editingNoteId).select("id")
+                : await (supabase as any).from("customer_comments").insert({ customer_id: customerId, property_id: locationId, user_id: user.id, body: noteBody.trim() }).select("id");
               setNoteSaving(false);
               if (error) { toast({ title: "Could not save note", variant: "destructive" }); return; }
+              if (!data?.length) {
+                toast({ title: "Note not saved", description: "You can only edit your own notes.", variant: "destructive" });
+                return;
+              }
               setNoteOpen(false); setNoteBody(""); setEditingNoteId(null); refetchNotes();
             }}>
               {noteSaving ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : null} Save Note
