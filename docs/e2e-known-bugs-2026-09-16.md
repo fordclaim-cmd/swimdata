@@ -1470,7 +1470,9 @@ Saving a job whose total price (or cost) is $0 sends an empty amount. The databa
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-chain-jobs-money-trigger`
 
-### XC-17 · medium · Technicians, office and read-only staff see the company's revenue, net profit and who owes money on Home
+### ~~XC-17 · medium · Technicians, office and read-only staff see the company's revenue, net profit and who owes money on Home~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** Product decision (owner may override): Home draws the line Quotes, Invoices and Payments already draw. Owners and dispatchers keep everything. Office, technician and read-only seats get no Revenue section, no list_payouts call, and a Workflow pipeline with its counts and links but no dollars. HomeDashboard passes the role into fetchHomeDashboard and its query key, so those seats no longer read invoices, expenses, quotes, jobs or work orders for Home at all, and owners no longer read the three visit counts only the technician card shows. This is presentation, not a fence: workflow_pipeline_summary and RLS still let every staff role read the cents and rows, on purpose (20260827120000_role_fence_in_the_database.sql). Left for the owner: managers still see Net Profit and Expenses on Home although Reports is admin-only, and the pipeline's Quotes and Invoices links still send the other roles to pages that bounce them back to Home. Marker removed.
 
 Home never checks the user's role before showing money. A technician sees company revenue, net profit, a receivables table naming the clients who owe the most, and pipeline dollar figures such as "Approved: 59 Quotes, $244k", even though the Quotes, Invoices, Payments and Reports pages all turn them away. Every Home load for those roles also calls the payouts function, which refuses them (403).
 
@@ -1538,7 +1540,9 @@ For a work order without a client, such as a walk-in lead, Convert to Job and Co
 - **Claims:** `T-chain-conversions-money-12`, `T-chain-conversions-money-13`, `S-wo-convert-to-quote`, `S-wo-convert-to-job`
 - **Tests:** e2e/chain-conversions-money.spec.ts > work order -> job (desktop and phone) > Convert to Job links and closes the work order, and should carry the problem, the booking and the assignee (chromium, mobile)
 
-### XC-24 · low · Home's Open items list doesn't mark partly paid invoices Past due
+### ~~XC-24 · low · Home's Open items list doesn't mark partly paid invoices Past due~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** OUTSTANDING (sent or partial) is now module-scope, and the Open items invoice row marks Past due with `OUTSTANDING.includes(inv.status)`. The same sent-only test in the uninvoiced-monthly exclusion (a customer with a partly paid invoice this month counted as unbilled) is fixed too; that panel is still switched off. src/pages/Index.tsx has the same logic but is not routed anywhere and was left alone. Covered by src/pages/__tests__/HomeDashboard.roles.test.tsx.
 
 The recent-invoices list in Open items includes partly paid invoices, but the red Past due marker only appears on invoices with status Sent. A late, partly paid invoice shows no marker, although the "N past due" count right below includes it.
 
@@ -1547,7 +1551,15 @@ The recent-invoices list in Open items includes partly paid invoices, but the re
 - **Confidence:** reviewers split, tiebreak confirmed. Found by code reading.
 - **Claims:** `S-chain-home-open-items`
 
-### XC-25 · low · Home's Open items section is turned on for two hardcoded people only, but its data loads for everyone
+### ~~XC-25 · low · Home's Open items section is turned on for two hardcoded people only, but its data loads for everyone~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).**
+- Product decision (owner may override): Open items is back on 9b5722e's role gate, so every tenant's owners and dispatchers see it. The two user ids, which matched 0 of 26 production accounts, are gone from src and e2e, and nobody else runs its reads.
+- Its figures are now database counts in workflow_pipeline_summary's buckets, not the lengths of capped or date-windowed lists: draft + sent + viewed quotes and their total (a narrow paged read), scheduled + in_progress and complete jobs not in the trash (head counts), and sent + partial invoices excluding voided and written-off. In My Pool Company the old rules would have printed 20 quotes / $61.1k, 64 active and 41 to invoice beside a pipeline showing 111 / $353.7k, 99 and 75. The five-row lists are for display only.
+- Overdue work orders keep Home's and the Work Orders page's rule, status new past scheduled_date. The held migration 20260917090000 (XC-19, fix/roles-db) moves the pipeline's Overdue to that same rule; until it is applied the pipeline still counts by due_date (141 against 1 in the demo tenant). This departs from the reviewed plan, which would have switched Home to due_date and put it against the XC-19 decision.
+- The Revenue > Upcoming drill footer reads the same active and completed figures and is corrected with it.
+- Alternative: delete the section and its reads, since it overlaps the pipeline. The spec's soft assertion would then have to accept a hidden section.
+- Marker removed.
 
 Open items (new and overdue work orders, pending quotes) appears only for two specific user ids, so no other company's owner ever sees it. Yet every Home load for every user still runs the database reads that only that section uses.
 

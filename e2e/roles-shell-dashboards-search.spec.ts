@@ -102,12 +102,6 @@ const MANAGE_INVOICES = /\/functions\/v1\/manage-invoices(\?|$)/;
 const CHECKOUT_FN = /\/functions\/v1\/create-subscription-checkout(\?|$)/;
 const STUB_CHECKOUT_URL = "https://checkout.stripe.com/c/pay/cs_test_e2e_rs_stub";
 
-/** The two user ids HomeDashboard hardcodes as the only people who see Open items. */
-const OPEN_ITEMS_USER_IDS = [
-  "9c0eac75-93a5-4ead-926b-9ad3930e8ca4",
-  "3e5d3d8b-f5c4-4e2c-b186-1a3e716d2214",
-];
-
 /** Radix toasts and sonner toasts, whichever the screen uses. */
 const toasts = (page: Page): Locator => page.locator("li[data-sonner-toast], li[role='status']");
 
@@ -1244,10 +1238,6 @@ test.describe("Home by role", () => {
   test("a technician is shown no tenant money, and Home makes no payouts call it is refused", async ({
     signedInAsTech: tech,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-roles-shell-dashboards-search-32: Home shows a technician the tenant's quote and invoice dollars, revenue, net profit and receivables by client, and calls list_payouts, which refuses them",
-    );
     const payoutStatuses: number[] = [];
     tech.on("response", (res) => {
       if (!MANAGE_INVOICES.test(res.url()) || res.request().method() !== "POST") return;
@@ -1292,13 +1282,6 @@ test.describe("Home by role", () => {
   });
 
   test("the tenant owner gets Open items, or Home stops paying for reads nobody sees", async ({ signedIn: owner }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-roles-shell-dashboards-search-33: Open items is shown only to two hardcoded user ids, yet Home runs its reads for everyone",
-    );
-    const uid = await sessionUserId(owner);
-    test.skip(OPEN_ITEMS_USER_IDS.includes(uid), "This owner is one of the two hardcoded ids, so the gate cannot be observed");
-
     const openItemReads: string[] = [];
     owner.on("request", (req) => {
       const url = decodeURIComponent(req.url());
