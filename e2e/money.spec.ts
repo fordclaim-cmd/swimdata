@@ -542,6 +542,75 @@ test.describe("Stripe Connect gating — a homeowner's card", () => {
       await restDelete(signedInWithoutConnect, "customer_payment_methods", pm.id);
     }
   });
+
+  test("a draft that cannot be charged stays a draft", async ({ signedInWithoutConnect }) => {
+    // manage-invoices issues a draft (moves it to sent) before it creates any
+    // Stripe object that can move its money, so that a draft with a Checkout
+    // session or an ACH debit in flight can't be deleted (IP-04). That promotion
+    // must come AFTER the Connect gate: a tenant that cannot take card payments
+    // is refused with its draft untouched, not left with it sent.
+    //
+    // The customer has no email, so the Checkout branch makes no Stripe
+    // customer lookup and reaches the issuing step itself. Every row is seeded
+    // here and removed in the finally; the Stripe ids are fiction because the
+    // gate refuses before any of them leaves the function.
+    const page = signedInWithoutConnect;
+    const gate = await gateState(page);
+    requireFailClosed(gate);
+
+    const customer = await restInsert<{ id: string }>(page, "customers", {
+      name: `e2e draft stays draft ${Date.now().toString(36)}`,
+    });
+    let invoiceId: string | null = null;
+    let methodId: string | null = null;
+    try {
+      const inv = await restInsert<{ id: string }>(page, "invoices", {
+        customer_id: customer.id,
+        status: "draft",
+        amount_due: 500,
+        description: "e2e: a refused charge leaves a draft a draft",
+        notes: "Seeded by e2e/money.spec.ts; deleted by the same test.",
+      });
+      invoiceId = inv.id;
+      const pm = await restInsert<{ id: string }>(page, "customer_payment_methods", {
+        customer_id: customer.id,
+        stripe_customer_id: "cus_e2e_never_reaches_stripe",
+        stripe_payment_method_id: "pm_e2e_never_reaches_stripe",
+        payment_type: "ach",
+        autopay_enabled: true,
+      });
+      methodId = pm.id;
+
+      const attempts: Array<{ where: string; body: Record<string, unknown> }> = [
+        ...(["card", "ach"] as const).map((method) => ({
+          where: `collect_payment method="${method}"`,
+          body: { action: "collect_payment", method, allocations: [{ invoice_id: inv.id, amount_cents: 100 }] },
+        })),
+        {
+          where: 'collect_payment method="saved"',
+          body: {
+            action: "collect_payment",
+            method: "saved",
+            payment_method_id: pm.id,
+            allocations: [{ invoice_id: inv.id, amount_cents: 100 }],
+          },
+        },
+        { where: "auto_charge", body: { action: "auto_charge", invoice_id: inv.id } },
+      ];
+      for (const { where, body } of attempts) {
+        const res = await invokeFunction(page, "manage-invoices", body);
+        expectConnectRefusal(res, where, gate.expected!);
+        expect(
+          await invoiceMoney(page, inv.id),
+          `${where} was refused but left the draft changed`,
+        ).toMatchObject({ status: "draft", amount_paid: 0 });
+      }
+    } finally {
+      if (methodId) await restDelete(page, "customer_payment_methods", methodId);
+      if (invoiceId) await restDelete(page, "invoices", invoiceId);
+      await restDelete(page, "customers", customer.id);
+    }
+  });
 });
 
 test.describe("Stripe Connect gating — reading other tenants' money", () => {

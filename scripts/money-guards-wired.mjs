@@ -97,6 +97,12 @@ const MONEY_GUARDS = [
     covers:
       "client-portal, stripe-webhook and ClientPortal call the shared gate, select status, gate before Stripe customer/intent creation, and write held money with invoice_id null.",
   },
+  {
+    test: "src/test/edge-money/invoice-delete.test.ts",
+    module: "supabase/functions/_shared/invoice-delete.ts",
+    covers:
+      "only an owner's draft with nothing paid and no payments row is deleted (IP-04); a draft is issued before any Stripe object can move its money and released only on a charge that moved nothing; sync never demotes an issued invoice; the edit screen offers Delete only where the rule allows it.",
+  },
 ];
 
 /**
@@ -123,6 +129,15 @@ const PAYABLE_GATE_FILES = [
   "supabase/functions/_shared/portal-payment-credit.ts",
 ];
 
+/**
+ * The files invoice-delete.test.ts reads BY PATH to prove the delete rule is
+ * enforced by the action and asked by the screen that offers the button (IP-04).
+ */
+const DELETE_GUARD_FILES = [
+  "supabase/functions/manage-invoices/index.ts",
+  "src/pages/InvoiceCreate.tsx",
+];
+
 for (const g of MONEY_GUARDS) {
   if (!fs.existsSync(path.join(ROOT, g.test))) fail(`missing money guard: ${g.test}`);
   if (!fs.existsSync(path.join(ROOT, g.module))) fail(`missing module under guard: ${g.module}`);
@@ -135,6 +150,11 @@ for (const f of MATCHER_COPIES) {
 for (const f of PAYABLE_GATE_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing payable-gate file: ${f} -- invoice-payable-wiring.test.ts reads it by path.`);
+  }
+}
+for (const f of DELETE_GUARD_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing delete-guard file: ${f} -- invoice-delete.test.ts reads it by path.`);
   }
 }
 

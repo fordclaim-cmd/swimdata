@@ -148,8 +148,8 @@ async function restInsert<T>(page: Page, table: string, row: unknown): Promise<T
 // CI run, which is exactly when throws happen.
 //
 // Registrations are unshifted, so teardown runs newest-first: token, then
-// invoice (whose own delete action clears its line items), then property, then
-// customer. Children before parents; properties.customer_id is ON DELETE
+// invoice (its line items and property links cascade with it), then property,
+// then customer. Children before parents; properties.customer_id is ON DELETE
 // RESTRICT, so the reverse order would fail loudly and leave both behind.
 
 interface Cleanup {
@@ -178,18 +178,12 @@ function registerRow(table: string, id: string): void {
 }
 
 function registerInvoice(id: string): void {
-  cleanups.unshift({
-    label: `invoice ${id}`,
-    run: async (page) => {
-      // The delete ACTION, not a row delete: it clears invoice_line_items and
-      // invoice_properties too, and is Stripe-free while stripe_invoice_id is
-      // NULL — which every assertion in this file depends on staying true.
-      const res = await invokeFunction(page, "manage-invoices", { action: "delete", invoice_id: id });
-      if (res.status >= 400) {
-        throw new Error(`${res.status} ${res.body.slice(0, 200)}`);
-      }
-    },
-  });
+  // A row delete, not the delete ACTION. The action deletes only an owner's
+  // draft with no money on it (IP-04), and this invoice is sent by step 3.
+  // invoice_line_items and invoice_properties cascade with the row, and step 7
+  // asserts the refused charge wrote no payments row, so nothing is left
+  // pointing at it.
+  registerRow("invoices", id);
 }
 
 // ── the customer's side of the wire ─────────────────────────────────────────

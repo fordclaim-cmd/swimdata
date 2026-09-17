@@ -1284,6 +1284,32 @@ test.describe("invoices office: desktop", () => {
     await expect.poll(async () => (await readInvoice(owner, draft.id))?.status).toBe("void");
   });
 
+  test("a manager is offered no Delete and the server refuses a manager's delete", async ({
+    signedIn: owner,
+    signedInAsManager: manager,
+  }) => {
+    test.fail(
+      test.info().project.name === "chromium",
+      "Known bug S-rp-invoice-delete-roles: manage-invoices lets a dispatcher hard-delete invoices the database reserves to the owner",
+    );
+    test.setTimeout(150_000);
+    const cust = await seedCustomer(owner, "mgrdel");
+    const draft = await seedInvoice(owner, cust.id, { description: `${runTag()} manager delete`, cents: 4_200 });
+
+    await manager.goto(`/invoices/new?edit=${draft.id}`);
+    await expect(subjectInput(manager)).toHaveValue(draft.description ?? "", { timeout: 30_000 });
+    await expect(
+      vis(manager.getByRole("button", { name: "Delete", exact: true })),
+      "a manager is offered Delete on the invoice form",
+    ).toHaveCount(0);
+
+    // role_fence_delete keeps invoice deletes to the owner; the service-role
+    // function must not be a way around it.
+    const res = await invokeFunction(manager, "manage-invoices", { action: "delete", invoice_id: draft.id });
+    expect.soft(res.status, `a manager's delete answered: ${res.body.slice(0, 200)}`).toBe(403);
+    expect(await readInvoice(owner, draft.id), "a manager deleted the owner's invoice").toBeTruthy();
+  });
+
   test("a recurring setup is created from the property's rate, then paused, activated and deleted", async ({
     signedIn: page,
   }) => {
@@ -2595,16 +2621,24 @@ test.describe("invoices office: both layouts", () => {
         { description: `${runTag()} part B`, quantity: 1, unit_amount: 3_000 },
       ],
     });
-    await recordCheck(page, inv.id, 3_000);
-    const ledger = await paymentsFor(page, [inv.id]);
-    expect(ledger.length).toBe(1);
     const linesBefore = (await readLines(page, inv.id)).length;
     expect(linesBefore).toBe(2);
     const tap = await installTap(page);
 
+    // The screen is opened while the invoice is still a clean draft, so it
+    // offers Delete. The payment is recorded after it loaded: a stale screen is
+    // the one way Delete can still be pressed on an invoice with money on it,
+    // and the server has to be the one that refuses. (invokeFunction goes
+    // through page.request, which the tap does not see.)
     await page.goto(`/invoices/new?edit=${inv.id}`);
     await expect(subjectInput(page)).toHaveValue(inv.description ?? "", { timeout: 30_000 });
-    await vis(page.getByRole("button", { name: "Delete", exact: true })).click();
+    const deleteButton = vis(page.getByRole("button", { name: "Delete", exact: true }));
+    await expect(deleteButton, "an owner's clean draft is not offered Delete").toBeVisible();
+    await recordCheck(page, inv.id, 3_000);
+    const ledger = await paymentsFor(page, [inv.id]);
+    expect(ledger.length).toBe(1);
+
+    await deleteButton.click();
     const confirm = vis(page.getByRole("button", { name: isPhone(page) ? "Confirm?" : "Confirm Delete?", exact: true }));
     // The confirm resets itself after 3 s, so nothing slow runs between the taps.
     await expect(confirm).toBeVisible();
@@ -2624,6 +2658,13 @@ test.describe("invoices office: both layouts", () => {
         .soft((await readLines(page, inv.id)).length, "the delete failed but took the invoice's line items with it")
         .toBe(linesBefore);
       for (const p of payments) expect(p.invoice_id).toBe(inv.id);
+      // Opened fresh, an invoice with a payment on it offers no Delete at all.
+      await page.goto(`/invoices/new?edit=${inv.id}`);
+      await expect(subjectInput(page)).toHaveValue(inv.description ?? "", { timeout: 30_000 });
+      await expect(
+        vis(page.getByRole("button", { name: "Delete", exact: true })),
+        "a part-paid invoice is still offered Delete",
+      ).toHaveCount(0);
     } else {
       for (const p of payments) {
         expect.soft(p.invoice_id, "the invoice is gone and its payment points at nothing").not.toBeNull();

@@ -239,7 +239,8 @@ async function purgeCustomer(page: Page, customerId: string): Promise<string[]> 
   for (const inv of invoices) {
     // The delete ACTION clears line items and property links too, and is
     // database-only while stripe_invoice_id is null — which every invoice this
-    // file creates must be.
+    // file creates must be. It succeeds only for an owner's draft with no money
+    // on it (IP-04); anything it refuses falls through to the row deletes.
     if (inv.stripe_invoice_id === null) {
       const res = await invokeFunction(page, "manage-invoices", { action: "delete", invoice_id: inv.id }).catch(
         () => null,
