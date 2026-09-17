@@ -72,6 +72,89 @@ export function portalInvoiceStanding(inv: {
   return { kind: "closed", status: status || "unknown" };
 }
 
+/**
+ * ── A BANK PAYMENT STILL CLEARING ON AN INVOICE (IP-07) ──
+ *
+ * A portal bank payment normally comes back "processing" and settles days
+ * later. Until it does, amount_paid is unchanged, so create_payment_intent
+ * charged the whole balance again for anyone who reopened or refreshed the
+ * invoice. The deposit path already subtracts what is clearing (required -
+ * paid - held); these three give the invoice path the same arithmetic, read
+ * from the tenant's own Stripe intent list for the customer the invoice names.
+ *
+ * The list API is used rather than Search because Search is eventually
+ * consistent, and an intent confirmed seconds ago is exactly the one to find.
+ */
+
+/**
+ * The most intents the in-flight read accepts. The read asks for one more than
+ * this, so a longer list means it was cut short, and a sum over a cut list is
+ * too low: it fails open. More than this many intents on one customer since the
+ * invoice was created is not a real homeowner, and answering "try again" to it
+ * costs nothing.
+ */
+export const PORTAL_IN_FLIGHT_LIST_CAP = 500;
+
+/**
+ * The `created[gte]` bound for the intent list, in Unix seconds, or null for no
+ * bound at all.
+ *
+ * PaymentIntents never expire, so a client_secret minted weeks ago can still be
+ * confirmed today, and a window measured back from now would miss it. The bound
+ * comes from the invoice row instead, which no intent for it can predate. A day
+ * of slack covers clock skew between Postgres and Stripe. An unreadable date
+ * lists with no bound rather than a guessed one.
+ */
+export function portalInFlightListCreatedGte(invoiceCreatedAt: string | null | undefined): number | null {
+  if (typeof invoiceCreatedAt !== "string" || !invoiceCreatedAt) return null;
+  // PostgREST writes "2026-08-01T09:30:15.750123+00:00". psql's spelling,
+  // "2026-08-01 09:30:15+00", is normalised first because Date.parse rejects it.
+  const iso = invoiceCreatedAt.replace(" ", "T").replace(/(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?[+-]\d{2})$/, "$1:00");
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  return Math.floor(ms / 1000) - 86400;
+}
+
+/** The fields of a Stripe PaymentIntent the in-flight sum reads. */
+export interface PortalInFlightIntent {
+  status?: string | null;
+  amount?: number | null;
+  metadata?: Record<string, string | undefined> | null;
+}
+
+/**
+ * Cents already clearing for this invoice: the sum over "processing" intents
+ * whose metadata names it, by the base they were minted for (the surcharge is
+ * never credit), else the intent amount. A batch intent's base covers several
+ * invoices and names none, so it is skipped. Null when the list is longer than
+ * the cap, which means the read was truncated and the sum cannot be trusted.
+ */
+export function portalInvoiceInFlightCents(
+  invoiceId: string,
+  intents: ReadonlyArray<PortalInFlightIntent>,
+): number | null {
+  if (intents.length > PORTAL_IN_FLIGHT_LIST_CAP) return null;
+  let cents = 0;
+  for (const intent of intents) {
+    if (intent.status !== "processing") continue;
+    const md = intent.metadata ?? {};
+    if (md.invoice_id !== invoiceId) continue;
+    if (md.type === "invoice_payment_batch") continue;
+    const base = Number(md.base_amount_cents);
+    cents += Number.isInteger(base) && base > 0 ? base : Math.max(0, Math.round(Number(intent.amount) || 0));
+  }
+  return cents;
+}
+
+export type PortalChargeable = { kind: "charge"; cents: number } | { kind: "in_flight"; inFlightCents: number };
+
+/** What may be charged now: the balance less what is clearing, or nothing while all of it is. */
+export function portalChargeableCents(remainingCents: number, inFlightCents: number): PortalChargeable {
+  const clearing = Math.max(0, Math.round(inFlightCents || 0));
+  const cents = Math.round(remainingCents || 0) - clearing;
+  return cents > 0 ? { kind: "charge", cents } : { kind: "in_flight", inFlightCents: clearing };
+}
+
 export type PortalPaymentMethod = "us_bank_account" | "card";
 
 /**

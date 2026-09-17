@@ -12,7 +12,16 @@ import {
   reconcileDepositPaid,
 } from "../_shared/deposit-reconciliation.ts";
 import { decidePortalCredit } from "../_shared/portal-payment-credit.ts";
-import { heldPaymentNotice, portalInvoiceStanding, portalPaymentMethods } from "../_shared/invoice-payable.ts";
+import {
+  heldPaymentNotice,
+  PORTAL_IN_FLIGHT_LIST_CAP,
+  portalChargeableCents,
+  type PortalInFlightIntent,
+  portalInFlightListCreatedGte,
+  portalInvoiceInFlightCents,
+  portalInvoiceStanding,
+  portalPaymentMethods,
+} from "../_shared/invoice-payable.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
 import {
   DEPOSIT_DESCRIPTION_PREFILTER,
@@ -302,6 +311,49 @@ function chargeIdOf(intent: { latest_charge?: unknown }): string | null {
  */
 async function getStripe(companyId: string): Promise<Stripe> {
   return await connectedStripe(supabase, companyId);
+}
+
+/**
+ * Cents of this invoice already clearing at Stripe, on the customer the invoice
+ * names, or null when that could not be established (IP-07).
+ *
+ * A portal bank payment comes back "processing" and settles days later, and
+ * until then amount_paid is unchanged, so a reopened invoice was charged its
+ * whole balance a second time. This lists the customer's intents and sums the
+ * processing ones for this invoice (_shared/invoice-payable.ts decides which).
+ *
+ * The list is bounded by the invoice's own created_at, never by a window back
+ * from now, because an intent minted weeks ago can still be confirmed today. It
+ * asks for one intent past the cap so a truncated list is recognisable. A read
+ * that threw or was cut short answers null, and null must never be read as
+ * "nothing is clearing": that is the answer that charges twice, exactly as with
+ * depositHoldCents.
+ */
+async function portalInvoiceInFlightRead(
+  stripe: Stripe,
+  customer: string,
+  invoice: { id: string; created_at: string | null },
+): Promise<number | null> {
+  const gte = portalInFlightListCreatedGte(invoice.created_at);
+  let intents: PortalInFlightIntent[];
+  try {
+    intents = await stripe.paymentIntents
+      .list({ customer, limit: 100, ...(gte !== null ? { created: { gte } } : {}) })
+      .autoPagingToArray({ limit: PORTAL_IN_FLIGHT_LIST_CAP + 1 });
+  } catch (e) {
+    console.error("[client-portal] in-flight payment read failed; refusing to mint an invoice intent", {
+      invoiceId: invoice.id, customer, error: e instanceof Error ? e.message : String(e),
+    });
+    return null;
+  }
+  const cents = portalInvoiceInFlightCents(invoice.id, intents);
+  if (cents === null) {
+    console.error("[client-portal] in-flight list truncated; refusing to mint an invoice intent", {
+      invoiceId: invoice.id, customer, count: intents.length, cap: PORTAL_IN_FLIGHT_LIST_CAP,
+    });
+    return null;
+  }
+  return cents;
 }
 
 /**
@@ -706,7 +758,8 @@ Deno.serve(async (req) => {
         .from("invoices")
         // accept_card and accept_ach are the invoice's own payment switches
         // (IP-21); without them every method reads as allowed.
-        .select("id, stripe_invoice_id, stripe_customer_id, customer_id, amount_due, amount_paid, currency, status, accept_card, accept_ach")
+        // created_at bounds the in-flight read below (IP-07).
+        .select("id, stripe_invoice_id, stripe_customer_id, customer_id, amount_due, amount_paid, currency, status, accept_card, accept_ach, created_at")
         .eq("id", invoice_id)
         .eq("customer_id", customerId)
         .maybeSingle();
@@ -751,9 +804,20 @@ Deno.serve(async (req) => {
         }, 409);
       }
 
-      // Make sure we have a Stripe customer
-      let stripeCustomerId = invoice.stripe_customer_id;
-      if (!stripeCustomerId) {
+      // ── The Stripe customer, and what is already clearing on it (IP-07) ──
+      //
+      // The in-flight read only sees intents on the customer the invoice names,
+      // so every portal intent must be minted on that customer. The write below
+      // was last-writer-wins: two tabs opened from the same email each created a
+      // customer and each wrote it, and an intent minted on the one overwritten
+      // was invisible to this guard from then on. It is a compare-and-set now,
+      // and the intent is always minted on the customer that is stored.
+      let stripeCustomerId: string;
+      let inFlightCents: number | null;
+      if (invoice.stripe_customer_id) {
+        stripeCustomerId = invoice.stripe_customer_id;
+        inFlightCents = await portalInvoiceInFlightRead(stripe, stripeCustomerId, invoice);
+      } else {
         const { data: cust, error: custErr } = await supabase
           .from("customers")
           .select("name, email")
@@ -773,9 +837,65 @@ Deno.serve(async (req) => {
           return json({ error: "Could not start this payment; please try again" }, 503);
         }
         const sc = await stripe.customers.create({ name: cust?.name, email: cust?.email || undefined });
-        stripeCustomerId = sc.id;
-        await supabase.from("invoices").update({ stripe_customer_id: stripeCustomerId }).eq("id", invoice_id);
+        // Only while the invoice names no customer. Nothing else writes
+        // stripe_customer_id on an existing invoice, so once one is stored it
+        // stays stored.
+        const { data: claimed, error: claimErr } = await supabase
+          .from("invoices")
+          .update({ stripe_customer_id: sc.id })
+          .eq("id", invoice_id)
+          .eq("company_id", portalCompanyId)
+          .is("stripe_customer_id", null)
+          .select("stripe_customer_id");
+        if (claimErr) {
+          console.error("[client-portal] could not store the Stripe customer on the invoice; no intent minted", {
+            companyId: portalCompanyId, customerId, invoiceId: invoice_id, unusedStripeCustomer: sc.id, error: claimErr,
+          });
+          return json({ error: "Could not start this payment; please try again" }, 503);
+        }
+        if (claimed && claimed.length > 0) {
+          // This request created that customer seconds ago and no one else has
+          // its id, so it has no intents and nothing on it can be clearing.
+          stripeCustomerId = sc.id;
+          inFlightCents = 0;
+        } else {
+          // A concurrent request (a second tab) stored its own customer first.
+          // Use that one, never the customer just created, and read what is
+          // clearing on it.
+          const { data: stored, error: storedErr } = await supabase
+            .from("invoices")
+            .select("stripe_customer_id")
+            .eq("id", invoice_id)
+            .eq("company_id", portalCompanyId)
+            .maybeSingle();
+          if (storedErr || !stored?.stripe_customer_id) {
+            console.error("[client-portal] lost the Stripe customer claim and could not read the stored one; no intent minted", {
+              companyId: portalCompanyId, customerId, invoiceId: invoice_id, unusedStripeCustomer: sc.id, error: storedErr,
+            });
+            return json({ error: "Could not start this payment; please try again" }, 503);
+          }
+          console.warn("[client-portal] another request stored this invoice's Stripe customer first; the one just created is unused", {
+            companyId: portalCompanyId, invoiceId: invoice_id, unusedStripeCustomer: sc.id,
+          });
+          stripeCustomerId = stored.stripe_customer_id;
+          inFlightCents = await portalInvoiceInFlightRead(stripe, stripeCustomerId, invoice);
+        }
       }
+      if (inFlightCents === null) {
+        return json({ error: "Could not confirm whether a payment is already clearing; please try again" }, 503);
+      }
+      // What is clearing comes off what is charged, as the deposit path does
+      // with required - paid - held. With all of it clearing there is nothing to
+      // charge, and the page says so instead of offering Pay again.
+      const chargeable = portalChargeableCents(remaining, inFlightCents);
+      if (chargeable.kind === "in_flight") {
+        return json({
+          error: "A bank payment for this invoice is still processing. Bank payments can take a few business days to clear, and nothing more is due until it does.",
+          code: "invoice_payment_in_flight",
+          in_flight_cents: chargeable.inFlightCents,
+        }, 409);
+      }
+      const baseCents = chargeable.cents;
 
       // Credit-card surcharge (configurable in Admin → Settings; ACH stays fee-free)
       // Scoped by company_id, and the default is 0.
@@ -795,8 +915,8 @@ Deno.serve(async (req) => {
         .maybeSingle();
       if (ccSettings1Err) console.error("[client-portal] surcharge lookup failed:", ccSettings1Err);
       const CC_SURCHARGE_PCT = Number(ccSettings1?.cc_surcharge_pct ?? 0) / 100;
-      const surchargeCents = method === "card" ? Math.round(remaining * CC_SURCHARGE_PCT) : 0;
-      const chargeAmount = remaining + surchargeCents;
+      const surchargeCents = method === "card" ? Math.round(baseCents * CC_SURCHARGE_PCT) : 0;
+      const chargeAmount = baseCents + surchargeCents;
 
       const intent = await stripe.paymentIntents.create({
         amount: chargeAmount,
@@ -807,7 +927,7 @@ Deno.serve(async (req) => {
         metadata: {
           invoice_id: invoice.id,
           source: "client_portal",
-          base_amount_cents: String(remaining),
+          base_amount_cents: String(baseCents),
           surcharge_cents: String(surchargeCents),
         },
       });
@@ -815,7 +935,7 @@ Deno.serve(async (req) => {
       return json({
         client_secret: intent.client_secret,
         payment_intent_id: intent.id,
-        base_amount_cents: remaining,
+        base_amount_cents: baseCents,
         surcharge_cents: surchargeCents,
         surcharge_pct: CC_SURCHARGE_PCT * 100,
         total_amount_cents: chargeAmount,

@@ -24,6 +24,22 @@ import {
 const FN_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/client-portal`;
 const ANON = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
 
+/**
+ * A refusal from client-portal, with the body's `code` and the HTTP status, so a
+ * caller can tell an answer it should explain (a payment already clearing) from
+ * a failure it should report.
+ */
+class PortalCallError extends Error {
+  readonly code: string | null;
+  readonly status: number;
+  constructor(message: string, status: number, code: string | null) {
+    super(message);
+    this.name = "PortalCallError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function call(token: string, action: string, extra: Record<string, unknown> = {}) {
   const r = await fetch(FN_URL, {
     method: "POST",
@@ -31,9 +47,15 @@ async function call(token: string, action: string, extra: Record<string, unknown
     body: JSON.stringify({ token, action, ...extra }),
   });
   const j = await r.json();
-  if (!r.ok) throw new Error(j.error || "Request failed");
+  if (!r.ok) throw new PortalCallError(j.error || "Request failed", r.status, typeof j.code === "string" ? j.code : null);
   return j;
 }
+
+/** What Stripe.js reported for a confirmed payment that moved money: settled, or a bank debit still clearing. */
+type PayOutcome = "succeeded" | "processing";
+
+const BANK_PAYMENT_PROCESSING =
+  "Your bank payment is processing. Bank payments can take a few business days to clear, so there's nothing more to pay.";
 
 type Tab = "invoices" | "quotes" | "appointments" | "requests" | "wallet" | "contact" | "refer";
 
@@ -354,6 +376,14 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   // before any server response, for tenants that charge nothing.
   const [surchargePct, setSurchargePct] = useState<number | null>(null);
   const [totalCents, setTotalCents] = useState(0);
+  // The base the server minted the intent for. It is less than the balance when
+  // part of it is already clearing (IP-07).
+  const [baseCents, setBaseCents] = useState<number | null>(null);
+  // Once a payment went through, or the server says one is already clearing,
+  // the pay form is replaced by the message and no further intent is asked for,
+  // so a method switch cannot mint a second charge (IP-07).
+  const [outcome, setOutcome] = useState<PayOutcome | null>(null);
+  const [inFlightNotice, setInFlightNotice] = useState(false);
 
   useEffect(() => {
     setLoadError(null);
@@ -388,8 +418,15 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
       // and unknown is shown as unknown rather than as an invented 3%.
       setSurchargePct(typeof r.surcharge_pct === "number" ? r.surcharge_pct : null);
       setTotalCents(r.total_amount_cents || 0);
-    } catch (e: any) {
-      toast({ title: "Error", description: e.message, variant: "destructive" });
+      setBaseCents(typeof r.base_amount_cents === "number" ? r.base_amount_cents : null);
+    } catch (e: unknown) {
+      // Not a failure: a bank payment for this invoice is still clearing, and
+      // there is nothing more to pay until it does.
+      if (e instanceof PortalCallError && e.code === "invoice_payment_in_flight") {
+        setInFlightNotice(true);
+        return;
+      }
+      toast({ title: "Error", description: e instanceof Error ? e.message : "Could not start this payment", variant: "destructive" });
     } finally {
       setCreatingIntent(false);
     }
@@ -401,7 +438,7 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   // holds whatever `computed` a given deployment of the function sends.
   const standing = data ? portalInvoiceStanding(data.invoice) : null;
   const payable = standing?.kind === "payable";
-  useEffect(() => { if (data && payable && payMethod) ensureIntent(); /* eslint-disable-next-line */ }, [data, payMethod, payable]);
+  useEffect(() => { if (data && payable && payMethod && !outcome && !inFlightNotice) ensureIntent(); /* eslint-disable-next-line */ }, [data, payMethod, payable]);
 
   const unavailable = (
     <div className="max-w-xl">
@@ -520,6 +557,14 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
           <p className="text-sm text-muted-foreground">
             This invoice is closed and can't be paid online. Contact {company?.company_name || "us"} with any questions.
           </p>
+        ) : outcome === "succeeded" ? (
+          <p className="text-success font-semibold">Payment received — thank you!</p>
+        ) : outcome === "processing" ? (
+          <p className="text-sm font-semibold">{BANK_PAYMENT_PROCESSING}</p>
+        ) : inFlightNotice ? (
+          <p className="text-sm font-semibold">
+            A bank payment for this invoice is still processing. Bank payments can take a few business days to clear, and nothing more is due until it does.
+          </p>
         ) : methods.length === 0 ? (
           <p className="text-sm text-muted-foreground">
             Online payment isn't available for this invoice. Please contact {company?.company_name || "us"} to pay.
@@ -561,7 +606,7 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
 
             {surchargeCents > 0 && (
               <div className="mb-3 rounded-lg border border-border bg-secondary px-3 py-2 text-xs space-y-0.5">
-                <div className="flex justify-between"><span>Invoice</span><span>{money(remaining, inv.currency)}</span></div>
+                <div className="flex justify-between"><span>Invoice</span><span>{money(baseCents ?? remaining, inv.currency)}</span></div>
                 <div className="flex justify-between"><span>{surchargePct === null ? "Card Fee" : `${pctLabel(surchargePct)}% Card Fee`}</span><span>{money(surchargeCents, inv.currency)}</span></div>
                 <div className="flex justify-between font-semibold border-t border-border pt-0.5 mt-0.5"><span>Total</span><span>{money(totalCents, inv.currency)}</span></div>
               </div>
@@ -574,7 +619,7 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
             ) : (
               <Elements stripe={stripePromise} options={{ clientSecret, appearance: { theme: "stripe" } }}>
                 <PayForm clientSecret={clientSecret} amountLabel={money(totalCents || remaining, inv.currency)} token={token} intentId={intentId!}
-                         savedMethod={savedMethod} onToggleSave={(v) => setSavedMethod(v)} company={company}
+                         savedMethod={savedMethod} onToggleSave={(v) => setSavedMethod(v)} company={company} onOutcome={setOutcome}
                          billingAddress={cust.address ? { line1: cust.address, city: cust.city, state: cust.state, zip: cust.zip } : null} />
               </Elements>
             )}
@@ -585,12 +630,12 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   );
 }
 
-function PayForm({ clientSecret, amountLabel, token, intentId, savedMethod, onToggleSave, company, billingAddress, action = "confirm_payment", onPaid }:
-  { clientSecret: string; amountLabel: string; token: string; intentId: string; savedMethod: boolean; onToggleSave: (v: boolean) => void; company: any; billingAddress?: any; action?: string; onPaid?: () => void }) {
+function PayForm({ clientSecret, amountLabel, token, intentId, savedMethod, onToggleSave, company, billingAddress, action = "confirm_payment", onPaid, onOutcome }:
+  { clientSecret: string; amountLabel: string; token: string; intentId: string; savedMethod: boolean; onToggleSave: (v: boolean) => void; company: any; billingAddress?: any; action?: string; onPaid?: () => void; onOutcome?: (outcome: PayOutcome) => void }) {
   const stripe = useStripe();
   const elements = useElements();
   const [submitting, setSubmitting] = useState(false);
-  const [done, setDone] = useState(false);
+  const [outcome, setOutcome] = useState<PayOutcome | null>(null);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -606,16 +651,31 @@ function PayForm({ clientSecret, amountLabel, token, intentId, savedMethod, onTo
       setSubmitting(false);
       return;
     }
-    if (paymentIntent?.status === "succeeded") {
-      try { await call(token, action, { payment_intent_id: intentId }); } catch {}
-      setDone(true);
+    // "processing" is a bank debit that has left the homeowner's account and
+    // settles in days (IP-07). It used to fall through with no message and Pay
+    // enabled again. The confirm action runs for it too: for a deposit that is
+    // what places the hold the moment the customer confirms.
+    if (paymentIntent?.status === "succeeded" || paymentIntent?.status === "processing") {
+      const status = paymentIntent.status;
+      try {
+        await call(token, action, { payment_intent_id: intentId });
+      } catch {
+        // The money has moved whatever this answers. Both confirm actions are
+        // idempotent and the webhook writes the same payment down, so a failure
+        // here must not tell the homeowner their payment failed.
+      }
+      setOutcome(status);
+      onOutcome?.(status);
       onPaid?.();
     }
     setSubmitting(false);
   };
 
-  if (done) {
+  if (outcome === "succeeded") {
     return <div className="text-success font-semibold">Payment received — thank you!</div>;
+  }
+  if (outcome === "processing") {
+    return <div className="text-sm font-semibold">{BANK_PAYMENT_PROCESSING}</div>;
   }
 
   return (
