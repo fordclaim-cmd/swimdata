@@ -376,3 +376,65 @@ describe("hosted Stripe invoices reach the payments ledger without undoing refun
     expect(read_).not.toContain('.eq("company_id"');
   });
 });
+
+describe("a refund gives back money the invoice never counted first (XC-06 review)", () => {
+  const LEDGER_SELECT = '.select("id, amount_cents, net_cents, refunded_cents, status")';
+
+  /**
+   * Inside the compare-and-set loop: the invoice is read, THEN its ledger, and
+   * only then is the delta computed. Reading the ledger first could pair a stale
+   * ledger with an invoice another refund already moved, and the compare-and-set
+   * would not catch it.
+   */
+  function ordered(helper: string, what: string): void {
+    const loop = at(helper, "for (let attempt = 0;", what);
+    const invoiceRead = at(helper, '.from("invoices")', what, loop);
+    const ledgerRead = at(helper, '.from("payments")', what, invoiceRead);
+    const select = at(helper, LEDGER_SELECT, what, ledgerRead);
+    const scoped = helper.slice(select, at(helper, "unappliedLedgerCents(", what, select));
+    expect(scoped, `${what}: the ledger read is not fenced to the company`).toMatch(/\.eq\("company_id", companyId\)/);
+    expect(scoped, `${what}: the ledger read is not this invoice's`).toMatch(/\.eq\("invoice_id", invoiceId\)/);
+    const net = at(helper, "refundDeltaNetOfUnapplied(", what, select);
+    expect(at(helper, "invoiceAfterRefund(", what, net), `${what}: the invoice delta is computed before the uncounted money is taken out`).toBeGreaterThan(net);
+    // Only a refund of a row linked to this invoice reads the ledger.
+    expect(helper.slice(loop, ledgerRead)).toMatch(/if \(refunding\)/);
+  }
+
+  it("both writers import the shared rule", () => {
+    for (const f of [MANAGE_INVOICES, WEBHOOK]) {
+      const src = read(f);
+      const from = src.indexOf('from "../_shared/refund-ledger.ts"');
+      expect(from, f).toBeGreaterThan(0);
+      const importBlock = src.slice(src.lastIndexOf("import {", from), from);
+      expect(importBlock, f).toContain("unappliedLedgerCents");
+      expect(importBlock, f).toContain("refundDeltaNetOfUnapplied");
+    }
+  });
+
+  it("manage-invoices applyRefundToInvoice reads this invoice's ledger after the invoice, checks the error, and nets it before the write", () => {
+    const helper = officeApplyRefund();
+    ordered(helper, "applyRefundToInvoice");
+    expect(helper).toMatch(/if \(ledgerRowsErr\) throw ledgerRowsErr;/);
+  });
+
+  it("refund_charge passes the step of the linked row it moved; a refund matched through the Stripe invoice and a manual refund pass none", () => {
+    const block = refundCharge();
+    expect(block).toMatch(/applyRefundToInvoice\(row\.invoice_id, delta, step\)/);
+    expect(block).toMatch(/applyRefundToInvoice\(matchedInvoiceId, \{\s*paidDeltaCents: step\.toCents - step\.fromCents,\s*dueDeltaCents: 0,\s*\}\)/);
+    expect(manualRefund()).toContain("applyRefundToInvoice(inv.id, { paidDeltaCents: refundCents, dueDeltaCents: 0 })");
+  });
+
+  it("stripe-webhook applyRefundDeltaToInvoice does the same, and a failed ledger read applies nothing", () => {
+    const helper = webhookRefundHelper();
+    ordered(helper, "applyRefundDeltaToInvoice");
+    expect(helper).toMatch(/if \(ledgerRowsErr\) \{\s*console\.error\(unapplied, \{ \.\.\.context, error: ledgerRowsErr \}\);\s*return null;/);
+  });
+
+  it("charge.refunded passes the step of the row it moved; the no-row branch passes none", () => {
+    const handler = webhookRefund();
+    expect(count(handler, "applyRefundDeltaToInvoice(")).toBe(2);
+    expect(handler).toMatch(/applyRefundDeltaToInvoice\(\{\s*invoiceId: row\.invoice_id,[^}]*refunding: step,/);
+    const noRow = handler.slice(at(handler, "── No ledger row for this charge. ──", "charge.refunded"));
+    expect(noRow).not.toContain("refunding:");
+  });
+});

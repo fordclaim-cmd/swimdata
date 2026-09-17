@@ -218,7 +218,12 @@ export type HostedInvoiceSettlement =
       kind: "apply";
       /** Stripe's amount_paid less the refunds recorded on its own rows. */
       netStripeCents: number;
-      /** max(local, net): the local ledger can be ahead of Stripe, never behind it once refunds are netted. */
+      /**
+       * max(local, net): the local ledger can be ahead of Stripe, never behind it once refunds are netted.
+       * Not a sum, because the local figure may already hold this money. So a hosted payment on an
+       * invoice another route already paid is booked linked without raising amount_paid, and
+       * refund-ledger.ts unappliedLedgerCents gives that uncounted money back first when it is refunded.
+       */
       amountPaid: number;
       /** True when Stripe's net figure is above the local one, i.e. amount_paid is to be written. */
       raisesPaid: boolean;
