@@ -1121,9 +1121,64 @@ test.describe("phone navigation shell", () => {
 test.describe("workflow pipeline", () => {
   test.skip(({ isMobile }) => isMobile, "Same component and RPC on the phone; asserted once, on desktop");
 
-  // Not asserted: whether Overdue counts work orders by their schedule. The
-  // aggregate is tenant-wide, so in a shared tenant only a before/after count
-  // could show one seeded row moving it, and this file never compares those.
+  // The aggregate is tenant-wide and other files seed work orders into the same
+  // tenant, so this does not count one seeded row moving it. It compares the
+  // pill with the query the Work Orders page and Home's Open items use, on the
+  // company's own date, polling until one read of each agrees.
+  test("counts Overdue work orders the way Home and the Work Orders page do", async ({ signedIn: owner }) => {
+    test.fail(
+      test.info().project.name === "chromium",
+      "Known bug S-chain-pipeline-home: workflow_pipeline_summary counts Overdue work orders by due_date, which nothing writes, instead of by scheduled_date as Home and the Work Orders page do",
+    );
+    const tag = newTag();
+    const customer = await seedCustomer(owner, tag);
+
+    const uid = await sessionUserId(owner);
+    const [profile] = (await restSelect(owner, `profiles?id=eq.${uid}&select=company_id`)) as Array<{ company_id: string }>;
+    const [company] = (await restSelect(owner, `companies?id=eq.${profile.company_id}&select=timezone`)) as Array<{
+      timezone: string;
+    }>;
+    expect(company?.timezone, "the company has no time zone").toBeTruthy();
+    // YYYY-MM-DD in the company's zone, read again on every poll so a run that
+    // crosses the company's midnight compares both sides on the same day.
+    const companyToday = () =>
+      new Intl.DateTimeFormat("en-CA", { timeZone: company.timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(
+        new Date(),
+      );
+    const threeDaysBefore = new Date(Date.parse(`${companyToday()}T12:00:00Z`) - 3 * 86_400_000).toISOString().slice(0, 10);
+
+    const wo = await seedRow<WorkOrderRow>(owner, "work_orders", WO_COLS, {
+      customer_id: customer.id,
+      title: `${tag} overdue work order`,
+      work_order_type: "quote",
+      status: "new",
+      scheduled_date: threeDaysBefore,
+    });
+    expect(wo).toMatchObject({ status: "new", scheduled_date: threeDaysBefore });
+
+    let pageIds: string[] = [];
+    await expect
+      .poll(
+        async () => {
+          const today = companyToday();
+          const [res, rows] = await Promise.all([
+            restWrite(owner, "POST", "rpc/workflow_pipeline_summary", {}),
+            restSelect(owner, `work_orders?select=id&status=eq.new&scheduled_date=lt.${today}&limit=1000`),
+          ]);
+          expect(res.status, `workflow_pipeline_summary failed: ${res.text.slice(0, 200)}`).toBe(200);
+          // A capped read would make the page's count a floor, not a count.
+          expect(rows.length, "more overdue work orders than one read returns").toBeLessThan(1000);
+          pageIds = (rows as Array<{ id: string }>).map((r) => r.id);
+          const pill = (res.json as PipelineSummary).work_orders.overdue;
+          return pill === pageIds.length ? "same" : `Overdue pill ${pill}, Work Orders page ${pageIds.length}`;
+        },
+        { message: "the Overdue pill disagrees with the Work Orders page's Overdue count", timeout: 20_000, intervals: [1_000] },
+      )
+      .toBe("same");
+    // Positive control: the seeded row is one of the work orders being counted.
+    expect(pageIds, "the seeded overdue work order is not in the page's Overdue list").toContain(wo.id);
+  });
+
   test("counts a job's own money, not only the money of a linked quote", async ({ signedIn: owner }) => {
     test.fail(
       test.info().project.name === "chromium",
