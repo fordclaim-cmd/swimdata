@@ -34,6 +34,8 @@ import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
 import React from "react";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { paginateAll } from "@/lib/paginate";
+import { photoStorageObjects, photosOfDeletedJobs } from "@/lib/job-purge";
+import { reportDbError } from "@/lib/db-errors";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
 import { type JobStatus } from "@/components/job/JobOverviewHeader";
 
@@ -412,18 +414,18 @@ export default function Jobs() {
     setBulkDeleting(true);
     let affected = 0;
     if (showTrash) {
-      // Collect linked location_photos storage paths before hard-deleting so we can
-      // best-effort clean the storage bucket after the DB delete succeeds.
-      // Once the jobs are gone the photo rows cascade with them, so this read is
-      // the last chance to learn those paths. An unbound failure here produced an
-      // empty list that looked like "no photos" and the hard delete went ahead
-      // anyway, orphaning every blob permanently. Don't delete on an unknown.
-      // job_id rides along so the sweep can be narrowed to the jobs that the
-      // delete below actually removed.
+      // Collect the photos linked to these jobs before hard-deleting them, so
+      // their rows and files can go with the jobs. Photo rows do NOT cascade:
+      // visit_photos.job_id has no foreign key, so a deleted job's photo row
+      // used to survive pointing at nothing while its file was removed, and the
+      // property gallery showed a broken image (JB-11). An unbound failure here
+      // produced an empty list that looked like "no photos" and the hard delete
+      // went ahead anyway. Don't delete on an unknown. job_id rides along so the
+      // purge can be narrowed to the jobs that the delete below actually removed.
       /* soft-delete-ok: must include trashed photos or their storage blobs are stranded forever with no row left pointing at them */
       const { data: linkedPhotos, error: photoLookupError } = await supabase
         .from("location_photos")
-        .select("photo_url, job_id")
+        .select("id, photo_url, job_id")
         .in("job_id", ids);
       if (photoLookupError) {
         setBulkDeleting(false);
@@ -445,15 +447,49 @@ export default function Jobs() {
       // Sweep storage only for jobs that are genuinely gone. Sweeping the whole
       // selection after a partial refusal would strip the photos off jobs that
       // are still sitting in the trash, and those blobs do not come back.
-      const paths = (linkedPhotos || [])
-        .filter((p) => !!p.job_id && deletedIds.has(p.job_id))
-        .map((p) => p.photo_url)
-        .filter(Boolean);
-      if (paths.length) {
-        const { removeStoredPaths } = await import("@/lib/storage-utils");
-        removeStoredPaths(paths).catch(() => {});
+      const purge = photosOfDeletedJobs(linkedPhotos || [], deletedIds);
+      let photosKept = 0;
+      let photoDeleteError: unknown = null;
+      if (purge.length > 0) {
+        // The base table, not the location_photos view: the view's INSTEAD OF
+        // DELETE trigger reports a row as deleted even when the delete beneath
+        // it removed nothing, and .select() must count only rows that went.
+        /* soft-delete-ok: permanent delete of a permanently deleted job's photos, trashed ones included */
+        const { data: removedPhotos, error: removeError } = await supabase
+          .from("visit_photos")
+          .delete()
+          .in("id", purge.map((p) => p.id))
+          .select("id, storage_path");
+        photoDeleteError = removeError;
+        const removed = removedPhotos ?? [];
+        photosKept = purge.length - removed.length;
+        // Files only for rows that are gone, so a photo whose row survived keeps
+        // its original and both derivatives, and never shows as broken.
+        const paths = removed.flatMap((p) => (p.storage_path ? photoStorageObjects(p.storage_path) : []));
+        if (paths.length) {
+          const { removeStoredPaths } = await import("@/lib/storage-utils");
+          removeStoredPaths(paths).catch(() => {});
+        }
       }
-      toast(bulkOutcomeToast(affected, ids.length, "permanently deleted"));
+      const outcome = bulkOutcomeToast(affected, ids.length, "permanently deleted");
+      if (photoDeleteError || photosKept > 0) {
+        // One toast, not two: the app shows one at a time (TOAST_LIMIT), so a
+        // second would replace the outcome it follows.
+        const kept = photoDeleteError ? purge.length : photosKept;
+        toast({
+          title: `${outcome.title}, but ${kept} photo(s) couldn't be removed`,
+          description: [
+            outcome.description,
+            "Those photos are still in the pool's photos.",
+            photoDeleteError ? reportDbError("job photo purge", photoDeleteError) : null,
+          ]
+            .filter(Boolean)
+            .join(" "),
+          variant: "destructive",
+        });
+      } else {
+        toast(outcome);
+      }
     } else {
       const { data: trashedRows, error } = await supabase
         .from("jobs")
@@ -1060,7 +1096,7 @@ export default function Jobs() {
             <DialogTitle className="text-destructive">{showTrash ? "Permanently Delete" : "Delete"} {selectedIds.size} Job(s)</DialogTitle>
             <DialogDescription>
               {showTrash
-                ? "This will permanently delete the selected job(s). This action cannot be undone."
+                ? "This will permanently delete the selected job(s), with their clocked time entries, notes and photos. This action cannot be undone."
                 : "The selected job(s) will be moved to trash. You can restore them later from the Trash view."}
             </DialogDescription>
           </DialogHeader>

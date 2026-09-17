@@ -1016,7 +1016,7 @@ test.describe("jobs trash", () => {
   }, testInfo) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-jobs-office-6, S-jobs-bulk-delete-forever: Delete Forever leaves the job's scheduled visit pointing at the deleted job (visits.job_id has no foreign key), and can leave its photo row behind the deleted file",
+      "Known bug T-jobs-office-6: Delete Forever leaves the job's scheduled visit pointing at the deleted job (visits.job_id has no foreign key)",
     );
     const page = signedIn;
     test.skip(isPhone(page), "selection, Trash, Restore and Delete Forever are desktop-only");
