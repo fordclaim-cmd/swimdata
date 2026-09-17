@@ -116,6 +116,24 @@ describe("create_setup_intent", () => {
     expect(b).not.toContain("automatic_payment_methods");
     expect(b).toContain("payment_method_types: [...PORTAL_SAVABLE_METHOD_TYPES]");
   });
+
+  // A bank account saved by microdeposits ended in requires_action, which the
+  // page did not report and no webhook records, so it never reached the office.
+  it("offers only instantly verified bank accounts, and the card-only retry carries no bank options", () => {
+    const b = codeOnly(portalAction("create_setup_intent"));
+    const base = at(b, "const baseSetupParams = {", "create_setup_intent");
+    const first = at(b, "const setupParams = {", "create_setup_intent");
+    expect(base).toBeLessThan(first);
+    expect(b.slice(base, first), "the shared params must not carry the bank options").not.toContain("payment_method_options");
+    const firstParams = b.slice(first, b.indexOf("};", first));
+    expect(firstParams).toContain("...baseSetupParams");
+    expect(firstParams).toContain("payment_method_types: [...PORTAL_SAVABLE_METHOD_TYPES]");
+    expect(firstParams).toContain('payment_method_options: portalBankPaymentOptions("us_bank_account")');
+    expect(b).toContain("stripeRefusedPaymentMethodType(e)");
+    expect(b).not.toContain('param.startsWith("payment_method_types")');
+    const retry = at(b, 'stripe.setupIntents.create({ ...baseSetupParams, payment_method_types: ["card"] })', "create_setup_intent");
+    expect(b.slice(retry, b.indexOf(";", retry))).not.toContain("payment_method_options");
+  });
 });
 
 describe("the two payment confirmations", () => {

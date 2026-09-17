@@ -297,6 +297,54 @@ export function portalPaymentMethods(inv: {
   return methods;
 }
 
+/**
+ * Whether Stripe refused a request because this connected account cannot take a
+ * bank method, or cannot verify bank accounts instantly (QT-11, IP-26).
+ *
+ * connect-onboarding asks for the card_payments capability only, so on most
+ * tenants' accounts neither ACH nor its instant verification is active, and
+ * Stripe refuses a request naming them as an invalid request on that parameter.
+ * The portal answers that by offering card. Anything else (an amount, a card
+ * option, a declined card) is not this, and is reported as the failure it is.
+ */
+export function stripeRefusedPaymentMethodType(e: unknown): boolean {
+  if (!e || typeof e !== "object") return false;
+  const err = e as { type?: unknown; rawType?: unknown; param?: unknown };
+  const invalidRequest = err.type === "StripeInvalidRequestError" || err.rawType === "invalid_request_error";
+  if (!invalidRequest || typeof err.param !== "string") return false;
+  return err.param.startsWith("payment_method_types") || err.param.startsWith("payment_method_options[us_bank_account]");
+}
+
+/**
+ * The methods the portal page offers, less bank once Stripe refused it in this
+ * portal session (QT-11). Every document a token opens belongs to one company,
+ * so one refusal holds for all of them.
+ */
+export function portalMethodsOffered(methods: ReadonlyArray<PortalPaymentMethod>, bankRefused: boolean): PortalPaymentMethod[] {
+  return bankRefused ? methods.filter((m) => m !== "us_bank_account") : [...methods];
+}
+
+/**
+ * The payment_method_options for a portal intent or wallet SetupIntent: a bank
+ * account must verify instantly (QT-11, IP-26).
+ *
+ * With Stripe's default (automatic) verification the Payment Element lets a
+ * homeowner type bank details by hand. Those end in microdeposits the page cannot
+ * finish: the confirm comes back requires_action with nothing charged yet, and
+ * nothing cancels a deposit form, so a homeowner who then paid the deposit by
+ * card would be debited twice once they verified. A wallet save waiting on
+ * microdeposits was never recorded for the office. Recorded as a product decision: portal bank payments and wallet
+ * bank saves take instantly verified accounts only.
+ *
+ * Card gets undefined, not an empty object, so a card intent's params, and so
+ * its params-hashed idempotency key, are exactly what they were.
+ */
+export function portalBankPaymentOptions(
+  method: PortalPaymentMethod,
+): { us_bank_account: { verification_method: "instant" } } | undefined {
+  return method === "us_bank_account" ? { us_bank_account: { verification_method: "instant" } } : undefined;
+}
+
 export type PortalInvoiceListGroup = "past_due" | "open" | "paid" | "closed";
 
 /**

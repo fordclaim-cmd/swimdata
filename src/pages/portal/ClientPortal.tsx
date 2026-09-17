@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTelHref } from "@/hooks/use-phone-href";
 import { useParams, useSearchParams, Link } from "react-router-dom";
 
@@ -18,6 +18,7 @@ import {
   type PortalPaymentMethod,
   portalInvoiceListGroup,
   portalInvoiceStanding,
+  portalMethodsOffered,
   portalPaymentMethods,
 } from "../../../supabase/functions/_shared/invoice-payable";
 import { portalDepositPanel, portalQuoteDepositStanding } from "../../../supabase/functions/_shared/quote-deposit-open";
@@ -57,8 +58,13 @@ async function call(token: string, action: string, extra: Record<string, unknown
   return j;
 }
 
-/** What Stripe.js reported for a confirmed payment that moved money: settled, or a bank debit still clearing. */
-type PayOutcome = "succeeded" | "processing";
+/**
+ * What Stripe.js reported for a confirmed payment: settled, a bank debit still
+ * clearing, or ("verifying") a bank payment Stripe holds until microdeposits
+ * verify the account. For "verifying" no money has moved yet and no confirm
+ * action runs, but the payment is still live, so nothing more is offered either.
+ */
+type PayOutcome = "succeeded" | "processing" | "verifying";
 
 /** How long to wait before asking a lost payment confirmation once more. */
 const CONFIRM_RETRY_DELAY_MS = 1000;
@@ -108,6 +114,14 @@ export default function ClientPortal() {
   const [activeTab, setActiveTab] = useState<Tab>(initialQuote ? "quotes" : "invoices");
   const [openInvoiceId, setOpenInvoiceId] = useState<string | null>(initialInvoice);
   const [openQuoteId, setOpenQuoteId] = useState<string | null>(initialQuote);
+  // Whether Stripe refused a bank payment form for this company (QT-11). Learned
+  // once per portal session, here and not in each view, because a token's
+  // documents all belong to one company's Stripe account and the views unmount on
+  // Back: asking again for every invoice or deposit opened spent two of the
+  // ten-per-ten-minutes payment-form budget each time. Not kept past a reload, so
+  // a company that turns bank payments on shows Bank in the next session.
+  const [bankRefused, setBankRefused] = useState(false);
+  const refuseBank = useCallback(() => setBankRefused(true), []);
   const stripePromise = useMemo(() => {
     if (!bootstrap?.stripe_publishable_key) return null;
     // { stripeAccount } is required, not optional. The payment intents this
@@ -245,14 +259,14 @@ export default function ClientPortal() {
       <main className="flex-1 min-w-0 p-4 md:p-8 pt-24 md:pt-8">
         {activeTab === "invoices" && (
           openInvoiceId ? (
-            <InvoiceView token={token} invoiceId={openInvoiceId} onBack={() => setOpenInvoiceId(null)} company={company} stripePromise={stripePromise} />
+            <InvoiceView token={token} invoiceId={openInvoiceId} onBack={() => setOpenInvoiceId(null)} company={company} stripePromise={stripePromise} bankRefused={bankRefused} onBankRefused={refuseBank} />
           ) : (
             <InvoicesList token={token} onOpen={setOpenInvoiceId} />
           )
         )}
         {activeTab === "quotes" && (
           openQuoteId ? (
-            <QuoteView token={token} quoteId={openQuoteId} onBack={() => setOpenQuoteId(null)} company={company} stripePromise={stripePromise} />
+            <QuoteView token={token} quoteId={openQuoteId} onBack={() => setOpenQuoteId(null)} company={company} stripePromise={stripePromise} bankRefused={bankRefused} onBankRefused={refuseBank} />
           ) : (
             <QuotesList token={token} onOpen={setOpenQuoteId} />
           )
@@ -477,7 +491,41 @@ function SaveMethodCheckbox({ checked, onChange, disabled }: { checked: boolean;
   );
 }
 
-function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { token: string; invoiceId: string; onBack: () => void; company: any; stripePromise: Promise<Stripe | null> | null }) {
+/** Why Bank is missing from the picker once Stripe refused it for this company (QT-11). */
+function BankUnavailableNote({ company }: { company: any }) {
+  return (
+    <p className="text-xs text-muted-foreground mb-3">
+      Bank payments aren't available online for {company?.company_name || "us"} yet.
+    </p>
+  );
+}
+
+/**
+ * A bank payment Stripe holds until two small deposits verify the account (QT-11).
+ * Portal bank payments ask for instant verification now, so this is only reached
+ * by a form minted before that, or if Stripe does not honour it. The payment is
+ * still live and goes through once the homeowner verifies, so nothing here offers
+ * another way to pay: a card payment now would take the money twice.
+ */
+function BankVerificationPending({ url, company }: { url: string | null; company: any }) {
+  return (
+    <div className="text-sm space-y-1">
+      <p className="font-semibold">
+        This bank payment hasn't gone through yet. Your bank account has to be verified first: two small deposits will reach it within 1–2 business days.
+      </p>
+      {url ? (
+        <p>
+          <a href={url} target="_blank" rel="noopener noreferrer" className="underline">Verify your bank account</a>
+          {" "}once they arrive, and the payment will then go through.
+        </p>
+      ) : (
+        <p>Contact {company?.company_name || "us"} if you don't receive instructions.</p>
+      )}
+    </div>
+  );
+}
+
+function InvoiceView({ token, invoiceId, onBack, company, stripePromise, bankRefused, onBankRefused }: { token: string; invoiceId: string; onBack: () => void; company: any; stripePromise: Promise<Stripe | null> | null; bankRefused: boolean; onBankRefused: () => void }) {
   const [data, setData] = useState<any>(null);
   // A draft opened by its link answers 404 now, and a failed read 503. The
   // rejection used to go unhandled and the spinner never stopped.
@@ -510,6 +558,8 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   // the pay form is replaced by the message and no further intent is asked for,
   // so a method switch cannot mint a second charge (IP-07).
   const [outcome, setOutcome] = useState<PayOutcome | null>(null);
+  // Stripe's page for verifying the bank account, when a payment is "verifying".
+  const [verifyUrl, setVerifyUrl] = useState<string | null>(null);
   const [inFlightNotice, setInFlightNotice] = useState(false);
 
   useEffect(() => {
@@ -523,8 +573,11 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   // whatever the office had switched off. Read from the invoice row, so it holds
   // against any deployment of get_invoice that returns the two columns. Bank
   // stays first, so an invoice that takes both still defaults to the no-fee
-  // method.
-  const methods: PortalPaymentMethod[] = data ? portalPaymentMethods(data.invoice) : [];
+  // method. Bank is dropped once Stripe refused it for this company (QT-11); the
+  // intent effect then asks for card, and a bank-only invoice says online payment
+  // isn't available.
+  const accepted: PortalPaymentMethod[] = data ? portalPaymentMethods(data.invoice) : [];
+  const methods = portalMethodsOffered(accepted, bankRefused);
   const payMethod: PortalPaymentMethod | null =
     chosenMethod && methods.includes(chosenMethod) ? chosenMethod : methods[0] ?? null;
 
@@ -559,6 +612,12 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
       // there is nothing more to pay until it does.
       if (e instanceof PortalCallError && e.code === "invoice_payment_in_flight") {
         setInFlightNotice(true);
+        return;
+      }
+      // Not a failure either: this company's Stripe account cannot take bank
+      // payments. The whole session offers card from now on (QT-11).
+      if (e instanceof PortalCallError && e.code === "payment_method_unavailable") {
+        onBankRefused();
         return;
       }
       toast({ title: "Error", description: e instanceof Error ? e.message : "Could not start this payment", variant: "destructive" });
@@ -713,6 +772,8 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
           <p className="text-success font-semibold">Payment received — thank you!</p>
         ) : outcome === "processing" ? (
           <p className="text-sm font-semibold">{BANK_PAYMENT_PROCESSING}</p>
+        ) : outcome === "verifying" ? (
+          <BankVerificationPending url={verifyUrl} company={company} />
         ) : inFlightNotice ? (
           <p className="text-sm font-semibold">
             A bank payment for this invoice is still processing. Bank payments can take a few business days to clear, and nothing more is due until it does.
@@ -728,6 +789,7 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
             {/* Payment method picker, only the methods this invoice accepts.
                 ACH first when it is accepted, to avoid the card surcharge. */}
             <MethodPicker methods={methods} payMethod={payMethod} onChoose={setChosenMethod} surchargePct={surchargePct} disabled={paying} />
+            {bankRefused && accepted.includes("us_bank_account") && <BankUnavailableNote company={company} />}
 
             {surchargeCents > 0 && (
               <CardFeeBreakdown
@@ -751,7 +813,7 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
               // and a new intent comes with every change of method or save choice.
               <Elements key={clientSecret} stripe={stripePromise} options={{ clientSecret, appearance: { theme: "stripe" } }}>
                 <PayForm clientSecret={clientSecret} amountLabel={money(totalCents || remaining, inv.currency)} token={token} intentId={intentId!}
-                         company={company} onOutcome={setOutcome} onSubmittingChange={setPaying} onIntentStale={refreshAfterStaleIntent}
+                         company={company} onOutcome={(o, url) => { setOutcome(o); setVerifyUrl(url ?? null); }} onSubmittingChange={setPaying} onIntentStale={refreshAfterStaleIntent}
                          billingAddress={cust.address ? { line1: cust.address, city: cust.city, state: cust.state, zip: cust.zip } : null} />
               </Elements>
             )}
@@ -763,11 +825,12 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
 }
 
 function PayForm({ clientSecret, amountLabel, token, intentId, company, billingAddress, action = "confirm_payment", onPaid, onOutcome, onSubmittingChange, onIntentStale }:
-  { clientSecret: string; amountLabel: string; token: string; intentId: string; company: any; billingAddress?: any; action?: string; onPaid?: () => void; onOutcome?: (outcome: PayOutcome) => void; onSubmittingChange?: (submitting: boolean) => void; onIntentStale?: () => void }) {
+  { clientSecret: string; amountLabel: string; token: string; intentId: string; company: any; billingAddress?: any; action?: string; onPaid?: () => void; onOutcome?: (outcome: PayOutcome, verifyUrl?: string | null) => void; onSubmittingChange?: (submitting: boolean) => void; onIntentStale?: () => void }) {
   const stripe = useStripe();
   const elements = useElements();
   const [submitting, setSubmitting] = useState(false);
   const [outcome, setOutcome] = useState<PayOutcome | null>(null);
+  const [verifyUrl, setVerifyUrl] = useState<string | null>(null);
   // The parent disables everything that would ask for a new intent while this
   // is true, because a new intent unmounts this form mid-confirm (IP-37, QT-11).
   // It is reported through a ref so the unmount below reads the latest callback.
@@ -818,6 +881,20 @@ function PayForm({ clientSecret, amountLabel, token, intentId, company, billingA
         setOutcome(status);
         onOutcome?.(status);
         onPaid?.();
+      } else if (paymentIntent?.status === "requires_action") {
+        // This came back with no error and was ignored: no message, Pay enabled
+        // again (QT-11). A bank payment waiting on microdeposits is still live
+        // and goes through once the account is verified, so the homeowner is told
+        // so and offered nothing more; paying again by card would take the money
+        // twice, and nothing has moved yet for a confirm action to record.
+        if (paymentIntent.next_action?.type === "verify_with_microdeposits") {
+          const url = paymentIntent.next_action.verify_with_microdeposits?.hosted_verification_url ?? null;
+          setVerifyUrl(url);
+          setOutcome("verifying");
+          onOutcome?.("verifying", url);
+        } else {
+          toast({ title: "Payment not completed", description: "This payment couldn't be completed. Please try again.", variant: "destructive" });
+        }
       }
     } finally {
       busy(false);
@@ -829,6 +906,9 @@ function PayForm({ clientSecret, amountLabel, token, intentId, company, billingA
   }
   if (outcome === "processing") {
     return <div className="text-sm font-semibold">{BANK_PAYMENT_PROCESSING}</div>;
+  }
+  if (outcome === "verifying") {
+    return <BankVerificationPending url={verifyUrl} company={company} />;
   }
 
   return (
@@ -941,7 +1021,7 @@ function QuotesList({ token, onOpen }: { token: string; onOpen: (id: string) => 
   );
 }
 
-function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: string; quoteId: string; onBack: () => void; company: any; stripePromise: Promise<Stripe | null> | null }) {
+function QuoteView({ token, quoteId, onBack, company, stripePromise, bankRefused, onBankRefused }: { token: string; quoteId: string; onBack: () => void; company: any; stripePromise: Promise<Stripe | null> | null; bankRefused: boolean; onBankRefused: () => void }) {
   const [data, setData] = useState<any>(null);
   // A draft opened by its link answers 404 now (QT-08), and a failed read 503.
   // The rejection used to go unhandled and the spinner never stopped.
@@ -964,6 +1044,8 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
   // the form is replaced by the message and no further intent is asked for, as
   // on the invoice page (IP-07).
   const [outcome, setOutcome] = useState<PayOutcome | null>(null);
+  // Stripe's page for verifying the bank account, when a payment is "verifying".
+  const [verifyUrl, setVerifyUrl] = useState<string | null>(null);
   const [inFlightNotice, setInFlightNotice] = useState(false);
   // Why the server refused a deposit this page took to be open (QT-02): the
   // quote's job has already been invoiced ("billed"), or the quote closed after
@@ -995,7 +1077,10 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
   // for the same refusal again.
   useEffect(() => { setClosedNotice(null); load(); }, [token, quoteId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const payMethod: PortalPaymentMethod = chosenMethod ?? "us_bank_account";
+  // Bank first, and dropped once Stripe refused it for this company (QT-11); card
+  // is always offered on a deposit, so there is always a method.
+  const depositMethods = portalMethodsOffered(DEPOSIT_METHODS, bankRefused);
+  const payMethod: PortalPaymentMethod = chosenMethod && depositMethods.includes(chosenMethod) ? chosenMethod : depositMethods[0];
 
   // The deposit intent. It is asked for again whenever the quote reloads, the
   // method changes (QT-11) or the save choice changes (IP-37); the params-hashed
@@ -1052,6 +1137,13 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
         // the quote closed since this page read its status.
         if (e instanceof PortalCallError && (e.code === "quote_deposit_billed_on_invoice" || e.code === "quote_not_payable")) {
           setClosedNotice(e.code === "quote_deposit_billed_on_invoice" ? "billed" : "not_payable");
+          return;
+        }
+        // Nor this: the company's Stripe account cannot take bank payments, so
+        // the whole session offers card from now on, and this effect asks for a
+        // card intent as payMethod changes (QT-11).
+        if (e instanceof PortalCallError && e.code === "payment_method_unavailable") {
+          onBankRefused();
           return;
         }
         toast({ title: "Error", description: e instanceof Error ? e.message : "Could not start this payment", variant: "destructive" });
@@ -1229,7 +1321,12 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
               </Button>
             ) : (
               <p className="text-xs text-muted-foreground">
-                A deposit has been paid on this quote. To cancel it, contact {companyName}.
+                {/* A payment waiting on verification has taken nothing yet, but
+                    it goes through once verified, so Decline is withheld for it
+                    too and the copy does not claim money was paid. */}
+                {outcome === "verifying"
+                  ? `A bank payment for this deposit is waiting on verification. To cancel it, contact ${companyName}.`
+                  : `A deposit has been paid on this quote. To cancel it, contact ${companyName}.`}
               </p>
             )}
           </div>
@@ -1282,6 +1379,8 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
               <p className="text-success font-semibold">Payment received — thank you!</p>
             ) : outcome === "processing" ? (
               <p className="text-sm font-semibold">{BANK_PAYMENT_PROCESSING}</p>
+            ) : outcome === "verifying" ? (
+              <BankVerificationPending url={verifyUrl} company={company} />
             ) : inFlightNotice ? (
               <p className="text-sm font-semibold">
                 A bank payment for this deposit is still processing. Bank payments can take a few business days to clear, and nothing more is due until it does.
@@ -1290,7 +1389,8 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
               <p className="text-sm text-muted-foreground">Online payments are not configured yet.</p>
             ) : (
               <>
-                <MethodPicker methods={DEPOSIT_METHODS} payMethod={payMethod} onChoose={setChosenMethod} surchargePct={surchargePct} disabled={paying} />
+                <MethodPicker methods={depositMethods} payMethod={payMethod} onChoose={setChosenMethod} surchargePct={surchargePct} disabled={paying} />
+                {bankRefused && <BankUnavailableNote company={company} />}
                 {showIntentTotal && surchargeCents > 0 && (
                   <CardFeeBreakdown
                     baseLabel="Deposit"
@@ -1315,7 +1415,7 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
                       company={company}
                       billingAddress={cust.address ? { line1: cust.address, city: cust.city, state: cust.state, zip: cust.zip } : null}
                       action="confirm_deposit_payment"
-                      onOutcome={setOutcome}
+                      onOutcome={(o, url) => { setOutcome(o); setVerifyUrl(url ?? null); }}
                       onSubmittingChange={setPaying}
                       onPaid={load}
                     />
@@ -1519,13 +1619,21 @@ function WalletView({ token, company, stripePromise }: { token: string; company:
       .then((r) => setItems(r.methods))
       .catch(() => setItems([]));
 
-  useEffect(() => {
-    refresh();
+  // A fresh SetupIntent for the add form: on load, after a save, and after a
+  // method that was not confirmed, so trying again does not start from the
+  // SetupIntent left waiting (IP-26).
+  const mintSetupIntent = () => {
+    setClientSecret(null);
     setLoadingIntent(true);
     call(token, "create_setup_intent")
       .then((r) => { setClientSecret(r.client_secret); })
       .catch((e) => setIntentError(e.message))
       .finally(() => setLoadingIntent(false));
+  };
+
+  useEffect(() => {
+    refresh();
+    mintSetupIntent();
     // eslint-disable-next-line
   }, [token]);
 
@@ -1579,13 +1687,8 @@ function WalletView({ token, company, stripePromise }: { token: string; company:
             <AddPaymentMethodForm
               token={token}
               companyName={company?.company_name || "us"}
-              onSaved={() => { refresh(); /* mint a fresh SetupIntent for the next add */
-                setClientSecret(null); setLoadingIntent(true);
-                call(token, "create_setup_intent")
-                  .then((r) => { setClientSecret(r.client_secret); })
-                  .catch((e) => setIntentError(e.message))
-                  .finally(() => setLoadingIntent(false));
-              }}
+              onSaved={() => { refresh(); mintSetupIntent(); }}
+              onUnconfirmed={mintSetupIntent}
             />
           </Elements>
         )}
@@ -1614,7 +1717,7 @@ function WalletView({ token, company, stripePromise }: { token: string; company:
   );
 }
 
-function AddPaymentMethodForm({ token, companyName, onSaved }: { token: string; companyName: string; onSaved: () => void }) {
+function AddPaymentMethodForm({ token, companyName, onSaved, onUnconfirmed }: { token: string; companyName: string; onSaved: () => void; onUnconfirmed: () => void }) {
   const stripe = useStripe();
   const elements = useElements();
   const [submitting, setSubmitting] = useState(false);
@@ -1651,6 +1754,18 @@ function AddPaymentMethodForm({ token, companyName, onSaved }: { token: string; 
           : { title: "Payment method saved", description: `We couldn't pass it on to ${companyName} yet; they may ask you to confirm it.` },
       );
       onSaved();
+    } else {
+      // Not saved yet: a bank account waiting on microdeposits (the wallet asks
+      // for instant verification, so this is Stripe not honouring it), or another
+      // step left open. This used to show nothing at all, and nothing records a
+      // method confirmed later, so the office would never have it (IP-26). It is
+      // not reported, and the form starts again on a new SetupIntent.
+      toast({
+        title: "Payment method not saved",
+        description: "This payment method couldn't be confirmed. Please try again, or add a card.",
+        variant: "destructive",
+      });
+      onUnconfirmed();
     }
     setSubmitting(false);
   };
