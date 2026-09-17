@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { resolveOpenPhoneKey } from "../_shared/openphone.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -44,17 +45,16 @@ serve(async (req) => {
       .maybeSingle();
     if (integrationError) throw integrationError;
 
-    const tenantApiKey = (integration?.config as Record<string, unknown> | null | undefined)?.api_key;
     // Transitional: the single shared OpenPhone account keeps working, but only
-    // for the one tenant that actually owns it. Set QUO_SHARED_ACCOUNT_COMPANY_ID
-    // to that company's id; every other tenant must have its own credential row.
-    const sharedAccountCompanyId = Deno.env.get("QUO_SHARED_ACCOUNT_COMPANY_ID");
-    const quoApiKey = typeof tenantApiKey === "string" && tenantApiKey
-      ? tenantApiKey
-      : sharedAccountCompanyId && sharedAccountCompanyId === caller.companyId
-        ? Deno.env.get("QUO_API_KEY")
-        : undefined;
-    if (!quoApiKey) {
+    // for the one tenant that actually owns it (QUO_SHARED_ACCOUNT_COMPANY_ID);
+    // every other tenant must have its own credential row. The rule lives in
+    // _shared/openphone.ts so the send functions use exactly the same one.
+    const credential = resolveOpenPhoneKey({
+      companyId: caller.companyId,
+      integrationConfig: integration?.config,
+      env: Deno.env,
+    });
+    if (!credential.ok) {
       return new Response(JSON.stringify({ error: "QUO_API_KEY not configured" }), {
         status: 500,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -72,7 +72,7 @@ serve(async (req) => {
     }
 
     const quoHeaders = {
-      Authorization: quoApiKey,
+      Authorization: credential.apiKey,
       "Content-Type": "application/json",
     };
 
