@@ -58,7 +58,8 @@ const state = vi.hoisted(() => {
 
 /**
  * What the screen hands PaymentReceiptEmailDialog. The real dialog builds its
- * message body once, when it mounts, from `amountFormatted`, so `mounts` records
+ * message body from `amountFormatted` when it mounts and again whenever it opens
+ * (IP-36); the screen also keys it on the saved invoice, so `mounts` records
  * that prop at every mount and `latest` the props of the last render.
  */
 const dialog = vi.hoisted(() => ({
@@ -567,8 +568,8 @@ describe("CollectDeposit — the deposit ledger gates the office route", () => {
   });
 
   it("the receipt message is rebuilt from a typed partial amount", async () => {
-    // The dialog writes its message once, when it mounts. Mounted with the
-    // page, it would quote the $60.00 outstanding while $30.00 was recorded.
+    // The dialog once wrote its message only when it mounted. Mounted with the
+    // page, it quoted the $60.00 outstanding while $30.00 was recorded.
     state.quote = { ...QUOTE, deposit_paid_cents: 4000 };
     const user = userEvent.setup();
     renderScreen();

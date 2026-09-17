@@ -14,7 +14,9 @@
  *
  * TWO MODES
  *   * `invoice_id` + `amount_cents`: Collect Payment and Collect Deposit, right
- *     after the office recorded a payment.
+ *     after the office recorded a payment. When the caller names that payment
+ *     with a `receipt_key`, the send is keyed per payment, so a second
+ *     instalment of the same amount is not taken for a repeat (IP-36).
  *   * `charge_id`: PaymentDetail's Send Receipt for a Stripe charge (IP-25).
  *     The amount, the invoice reference and the customer come from the payments
  *     rows THIS tenant recorded for that charge; nothing else in the request is
@@ -52,6 +54,7 @@ import {
 } from "../_shared/tenant.ts";
 import { invokeFunction } from "../_shared/invoke-function.ts";
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
+import { invoiceReceiptIdempotencyKey } from "../_shared/payment-receipt.ts";
 
 /** Subject lines are single-line by contract; caps keep a pathological one out of Resend. */
 const MAX_SUBJECT = 200;
@@ -249,12 +252,18 @@ async function receiptForInvoice(caller: TenantCaller, payload: Record<string, u
     return jsonResponse({ error: "That invoice has no customer to send a receipt to" }, 400);
   }
 
+  // Resend holds this key for 24 hours. Keyed on the invoice and the amount
+  // alone, a second instalment of the same amount was deduplicated away and its
+  // receipt never delivered, so the payment the caller names is part of it.
+  const idempotencyKey = invoiceReceiptIdempotencyKey(invoice.id, amountCents, payload.receipt_key);
+  if (!idempotencyKey) return jsonResponse({ error: "receipt_key must be a UUID" }, 400);
+
   return {
     customerId: invoice.customer_id,
     amountCents,
     reference: invoice.invoice_number ? `INV-${invoice.invoice_number}` : "",
     paymentMethod: cleanSubject(payload.payment_method),
-    idempotencyKey: `receipt:${invoice.id}:${amountCents}`,
+    idempotencyKey,
     label: `invoice=${invoice.id}`,
   };
 }

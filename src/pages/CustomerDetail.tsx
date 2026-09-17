@@ -1780,7 +1780,7 @@ export default function CustomerDetail() {
                               <p className="text-sm font-medium text-foreground">{entry.description}</p>
                               {entry.status === "paid" && entry.type === "invoice" && <span className="inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" /> paid</span>}
                               {entry.status === "draft" && entry.type === "invoice" && <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-muted text-muted-foreground">draft</span>}
-                              {entry.status === "open" && entry.type === "invoice" && <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200">sent</span>}
+                              {entry.status === "sent" && entry.type === "invoice" &&<span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200">sent</span>}
                             </div>
                           </div>
                           <span className="text-sm font-semibold whitespace-nowrap text-foreground">

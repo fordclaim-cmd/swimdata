@@ -82,6 +82,7 @@ export default function CollectDeposit() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [paymentMethod, setPaymentMethod] = useState("ach");
+  const [saveCard, setSaveCard] = useState(false);
   const [charging, setCharging] = useState(false);
   const [enteredAmount, setEnteredAmount] = useState<number | null>(null);
   const [receiptDialogOpen, setReceiptDialogOpen] = useState(false);
@@ -448,6 +449,9 @@ export default function CollectDeposit() {
           customer_name: customerName,
           description: `Deposit for Quote #${quoteRef}`,
           payment_method_type: paymentMethod === "ach" ? "us_bank_account" : "card",
+          // Offered for a card to a client with an email on file only; a tick
+          // left over from before switching to ACH asks for nothing (QT-20).
+          save_payment_method: paymentMethod === "card" && saveCard && !!quote.customers?.email,
         },
       });
       // The function refuses an over-collection with a 409 and a specific
@@ -679,7 +683,7 @@ export default function CollectDeposit() {
         {/* Payment method card */}
         <Card>
           <CardContent className="p-6">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {/* Payment method selector */}
               <div>
                 <label className="text-xs text-muted-foreground mb-1 block">Payment method</label>
@@ -710,10 +714,9 @@ export default function CollectDeposit() {
                 </Select>
               </div>
 
-              {/* Name on card */}
-              <div>
-                <Input placeholder="Name on card" defaultValue={customerName} className="h-10" />
-              </div>
+              {/* No "Name on card" field (QT-20): nothing read it, Stripe
+                  Checkout collects the cardholder's name itself, and sending a
+                  typed name would rename the client's Stripe customer. */}
 
               {/* Billing address */}
               <div className="bg-muted/50 rounded-lg p-3 text-sm">
@@ -724,7 +727,15 @@ export default function CollectDeposit() {
                       {billingAddress.trim() || "No address on file"}
                     </p>
                   </div>
-                  <button className="text-primary text-xs font-medium hover:underline">Change</button>
+                  {/* Opens the client record, as on Collect Payment. The address
+                      is the client's and is not sent to Stripe (QT-20). */}
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/customer/${quote.customer_id}`)}
+                    className="text-primary text-xs font-medium hover:underline"
+                  >
+                    Change
+                  </button>
                 </div>
               </div>
             </div>
@@ -761,12 +772,17 @@ export default function CollectDeposit() {
                     </span>
                   </div>
                 </div>
-                <div className="mt-4 flex items-center gap-2">
-                  <Checkbox id="save-card" />
-                  <label htmlFor="save-card" className="text-sm text-foreground cursor-pointer">
-                    Save card for future use
-                  </label>
-                </div>
+                {/* Stripe keeps the card on the client's Stripe customer, which
+                    is found by the email on file; with no email there is nobody
+                    to keep it on. Never offered for a bank payment (QT-20). */}
+                {paymentMethod === "card" && !!quote.customers?.email && (
+                  <div className="mt-4 flex items-center gap-2">
+                    <Checkbox id="save-card" checked={saveCard} onCheckedChange={(v) => setSaveCard(v === true)} />
+                    <label htmlFor="save-card" className="text-sm text-foreground cursor-pointer">
+                      Save card for future use
+                    </label>
+                  </div>
+                )}
               </>
             )}
 
@@ -939,10 +955,10 @@ export default function CollectDeposit() {
         </div>
       </div>
 
-      {/* The dialog writes its message once, when it mounts, and it mounts with
-          the page. Keyed on the saved invoice so the one that opens is built
-          from the amount recorded, not from whatever was outstanding when the
-          page first rendered. */}
+      {/* The dialog writes its message when it opens (IP-36). Keyed on the
+          saved invoice as well, so a second deposit recorded from this page
+          starts from a fresh dialog built from the amount recorded, not from
+          whatever was outstanding when the page first rendered. */}
       <PaymentReceiptEmailDialog
         key={savedInvoice?.id ?? "pending"}
         open={receiptDialogOpen}

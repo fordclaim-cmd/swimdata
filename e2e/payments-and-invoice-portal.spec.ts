@@ -811,10 +811,6 @@ test.describe("collect payment: recording money taken offline", () => {
   test("the list sorts by balance, and an amount above a balance or at zero cannot be saved", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-19: an amount typed above an invoice's balance is capped in the total but the field keeps showing what was typed",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, false);
     const a = await seedInvoice(page, customer.id, { label: `${tag} A`, cents: 9_000, dueInDays: 10 });
@@ -901,10 +897,6 @@ test.describe("collect payment: recording money taken offline", () => {
   test("Save & Email Receipt sends the amount recorded", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-20: the receipt dialog keeps the message it built before the payment was saved, so the customer is emailed 'your payment of $0.00'",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const a = await seedInvoice(page, customer.id, { label: `${tag} A`, cents: 7_000, dueInDays: 10 });
@@ -936,6 +928,10 @@ test.describe("collect payment: recording money taken offline", () => {
     expect(receipt.invoice_id, "the receipt is not about the invoice the payment was taken from").toBe(a.id);
     expect(receipt, "the browser chose a recipient; the server must read it from the customer row").not.toHaveProperty("to");
     expect.soft(receipt.amount_cents, "the receipt reports a different amount than the $100.00 recorded").toBe(10_000);
+    expect(
+      receipt.receipt_key,
+      "the receipt carries no per-payment key, so a second same-amount instalment on this invoice is deduped away",
+    ).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
     expect.soft(String(receipt.message ?? ""), "the emailed message misstates the amount").toMatch(/\$100\.00/);
     // Which invoices a receipt names is a product choice; the receipt is sent
     // for the invoice the screen was opened from.
@@ -1505,6 +1501,37 @@ test.describe("payments ledger", () => {
 
     await rows.first().click();
     await page.waitForURL(new RegExp(`/invoices/${inv.id}(\\?|$)`), { timeout: 15_000 });
+  });
+
+  // IP-48: the Status filter compared invoices to statuses they never have, so
+  // a part-paid invoice was reachable only under All.
+  test("the Status filter lists a part-paid invoice under Partial payment and not under Succeeded", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, false);
+    const inv = await seedInvoice(page, customer.id, { label: `${tag} part paid`, cents: 10_000 });
+    await recordOffline(page, inv.id, 4_000);
+    expect(await readInvoice(page, inv.id)).toMatchObject({ amount_paid: 4_000, status: "partial" });
+
+    await guardOutbound(page);
+    await interceptManageInvoices(page);
+    await page.goto("/payments");
+    await expect(vis(page.getByRole("heading", { name: "All payments" })).first()).toBeVisible({ timeout: 30_000 });
+    await vis(page.getByPlaceholder("Search payments...")).first().fill(customer.name);
+    const rows = page.locator("tbody tr").filter({ hasText: customer.name });
+    await expect(rows.first(), "the part-paid invoice does not appear on the Payments tab").toBeVisible({ timeout: 45_000 });
+
+    const chooseStatus = async (label: string) => {
+      await vis(page.getByRole("button", { name: /^Status/ })).first().click();
+      await page.getByRole("button", { name: label, exact: true }).click();
+    };
+    await chooseStatus("Partial payment");
+    await expect(rows, "a part-paid invoice is not listed under Partial payment").toHaveCount(1);
+    await chooseStatus("Succeeded");
+    await expect(rows, "a part-paid invoice is listed under Succeeded").toHaveCount(0);
+    await chooseStatus("Partially refunded");
+    await expect(rows, "a part-paid invoice is listed under Partially refunded").toHaveCount(0);
   });
 });
 
