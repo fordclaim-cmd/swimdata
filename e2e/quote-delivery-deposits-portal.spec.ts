@@ -718,10 +718,6 @@ test.describe("quote delivery from the office (desktop)", () => {
   test("after Send as Text Message on the create form, later edits and Mark as Awaiting Response still save", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-35, T-quote-builder-7: once Send as Text Message has saved the new quote, handleSave returns early, so later edits and Mark as Awaiting Response are silently dropped",
-    );
     test.setTimeout(120_000);
     const out = await Outbound.install(page);
     const customer = await seedCustomer(page);
