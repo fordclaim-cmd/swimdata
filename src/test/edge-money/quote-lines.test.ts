@@ -113,11 +113,36 @@ describe("Create Invoice from a job", () => {
     expect(invoiceCreate).not.toMatch(/\bqli\.map\(/);
   });
 
-  it("the job prefill credits a paid deposit even when no quote line is billable", () => {
+  it("the job prefill credits the quote's own deposit even when no quote line is billable", () => {
     // A quote of nothing but optional add-ons prefills no line, yet a deposit
-    // can still have been paid on it. The credit must not wait for a line.
-    expect(invoiceCreate).not.toMatch(/if\s*\([^)]*depositPaidCents[^)]*items\.length/);
-    expect(invoiceCreate).not.toMatch(/if\s*\([^)]*items\.length[^)]*depositPaidCents/);
+    // can still have been paid on it. That credit must not wait for a line.
+    expect(invoiceCreate).toMatch(
+      /if\s*\(\s*depositPaidCents\s*>\s*0\s*&&\s*\(\s*items\.length\s*>\s*0\s*\|\|\s*depositFromQuoteLedger\s*\)\s*\)/,
+    );
     expect(invoiceCreate).toContain("Less: Deposit already paid");
+  });
+
+  it("what earlier job invoices paid is credited only beside the prefilled lines it offsets", () => {
+    // depositPaidCents is either the quote's deposit or the sum paid on earlier
+    // invoices for this job. The second only cancels quote lines billed again,
+    // so the flag that lets a credit stand without lines must be raised in the
+    // quote-ledger branch and nowhere else. Raised for the paid-invoices sum, a
+    // later invoice from an options-only job would be billed short by
+    // everything the customer had already paid.
+    const assignments = invoiceCreate.match(/\bdepositFromQuoteLedger\s*=(?!=)[^;]*;/g) ?? [];
+    expect(assignments.map((a) => a.replace(/\s+/g, " "))).toEqual([
+      "depositFromQuoteLedger = false;",
+      "depositFromQuoteLedger = depositPaidCents > 0;",
+    ]);
+
+    const ledgerBranch = invoiceCreate.match(
+      /if\s*\(\s*depositPaidCents\s*===\s*0\s*&&\s*quote\s*\)\s*\{([^}]*)\}/,
+    );
+    expect(ledgerBranch?.[1]).toMatch(/depositPaidCents\s*=\s*Number\(quote\.deposit_paid_cents/);
+    expect(ledgerBranch?.[1]).toContain("depositFromQuoteLedger = depositPaidCents > 0;");
+
+    const paidInvoicesSum = invoiceCreate.match(/if\s*\(\s*paidInvoices\s*&&[^{]*\{([^}]*)\}/);
+    expect(paidInvoicesSum?.[1]).toContain("depositPaidCents = paidInvoices.reduce(");
+    expect(paidInvoicesSum?.[1]).not.toContain("depositFromQuoteLedger");
   });
 });

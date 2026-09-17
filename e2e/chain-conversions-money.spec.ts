@@ -1542,6 +1542,86 @@ test.describe("invoices against job state (desktop)", () => {
     fence.expectQuiet();
   });
 
+  test("a later invoice on a job whose quote is optional add-ons only credits nothing: the deposit came off the first invoice, and what that invoice paid offsets no line", async ({
+    signedIn: page,
+  }, testInfo) => {
+    test.setTimeout(240_000);
+    const fence = await Fence.install(page);
+    const customer = await seedCustomer(page, testInfo, "Options Second");
+
+    const PICKED = 25_000;
+    const DEPOSIT = 5_000;
+    const REPAIR = 40_000;
+
+    const quote = await seedQuote(page, customer.id, {
+      subject: `${customer.tag} Heater options`,
+      status: "approved",
+      lines: [
+        { description: `[OPTIONAL] ${customer.tag} Gas heater: install`, cents: PICKED },
+        { description: `[OPTIONAL] ${customer.tag} Heat pump: install`, cents: 40_000 },
+      ],
+      amountTotal: 0,
+      depositPaidCents: DEPOSIT,
+    });
+    const job = await seed<{ id: string }>(page, "jobs", {
+      customer_id: customer.id,
+      title: `${customer.tag} Heater options`,
+      quote_id: quote.id,
+      status: "complete",
+    });
+
+    // The first invoice is the one the test above makes: the chosen heater less
+    // the deposit. The customer pays it by check.
+    const first = await createDraftInvoice(page, {
+      customerId: customer.id,
+      jobId: job.id,
+      description: `${customer.tag} Gas heater: install, less deposit`,
+      cents: PICKED - DEPOSIT,
+    });
+    const paid = await invokeFunction(page, "manage-invoices", {
+      action: "collect_payment",
+      allocations: [{ invoice_id: first.id, amount_cents: PICKED - DEPOSIT }],
+      method: "check",
+      note: `${customer.tag} check #1002`,
+    });
+    expect(paid.status, `recording the check failed: ${paid.body.slice(0, 300)}`).toBe(200);
+    const firstAfter = await one<{ status: string; amount_paid: number }>(
+      page,
+      `invoices?select=status,amount_paid&id=eq.${first.id}`,
+      "first invoice paid by check",
+    );
+    expect(firstAfter.status).toBe("paid");
+    expect(firstAfter.amount_paid).toBe(PICKED - DEPOSIT);
+
+    // Later the office bills a repair from the same job. The quote bills no line,
+    // so there is nothing for the $200 already paid to cancel, and the deposit
+    // was credited once already.
+    const { body, invoiceId } = await saveInvoiceFromJobPage(page, job.id, fence, (p) =>
+      addInvoiceLine(p, `${customer.tag} Heater: igniter repair`, "400"),
+    );
+    expect(body.draft_only, "Save must be a draft-only create; anything else reaches Stripe").toBe(true);
+
+    const lines = wireLines(body);
+    expect(
+      lines.filter((l) => l.description.startsWith("Less: Deposit already paid")).map(lineCents),
+      `the second invoice credited money that offsets no prefilled line (InvoiceCreate.tsx job prefill): ${JSON.stringify(lines)}`,
+    ).toEqual([]);
+    expect(
+      lines.reduce((sum, l) => sum + lineCents(l), 0),
+      `the second invoice is not the repair the office added: ${JSON.stringify(lines)}`,
+    ).toBe(REPAIR);
+
+    const invoice = await one<{ id: string; amount_due: number }>(
+      page,
+      `invoices?select=id,amount_due&job_id=eq.${job.id}&id=neq.${first.id}`,
+      "second invoice from the options-only job",
+    );
+    expect(invoice.id).toBe(invoiceId);
+    expect(invoice.amount_due).toBe(REPAIR);
+
+    fence.expectQuiet();
+  });
+
   test("invoice outcomes: a deleted draft, a void invoice and a trashed job each leave the job in the right state", async ({
     signedIn: page,
   }, testInfo) => {
