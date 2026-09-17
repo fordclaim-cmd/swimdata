@@ -1161,7 +1161,7 @@ test.describe("job form", () => {
   }, testInfo) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-jobs-office-4, S-jobs-create: the job form drops End time and 'Remind me to invoice', and creating a job writes no audit row",
+      "Known bug T-jobs-office-4: creating a job writes no audit row",
     );
     const page = signedIn;
     test.skip(isPhone(page), "the phone form has its own tests; this one drives the desktop client page and line-item rows");

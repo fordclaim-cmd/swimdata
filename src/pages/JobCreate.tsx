@@ -185,16 +185,13 @@ export default function JobCreate() {
   const [salespersonId, setSalespersonId] = useState("");
   const [teamPopoverOpen, setTeamPopoverOpen] = useState(false);
 
-  // Schedule
+  // Schedule. A job stores a start date and a start time and nothing else; the
+  // End date, End time and "Remind me to invoice" controls this form used to
+  // show were never saved and nothing reads them (JB-13).
   const [scheduledDate, setScheduledDate] = useState(format(new Date(), "yyyy-MM-dd"));
-  const [endDate, setEndDate] = useState("");
   const [startTime, setStartTime] = useState("");
-  const [endTime, setEndTime] = useState("");
   const [scheduleLater, setScheduleLater] = useState(false);
   const [anytime, setAnytime] = useState(false);
-
-  // Billing
-  const [remindInvoice, setRemindInvoice] = useState(true);
 
   // Line items
   const [lineItems, setLineItems] = useState<LineItem[]>([
@@ -1131,6 +1128,8 @@ export default function JobCreate() {
               <h2 className="text-lg font-bold text-foreground">Schedule</h2>
             </div>
 
+            {/* A start date and a start time only: that is all a job stores.
+                The End date and End time inputs here were never saved. */}
             {!scheduleLater && (
               <>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-4">
@@ -1138,14 +1137,10 @@ export default function JobCreate() {
                     <Label className="text-xs text-muted-foreground">Start date</Label>
                     <Input type="date" value={scheduledDate} onChange={(e) => setScheduledDate(e.target.value)} />
                   </div>
-                  <div>
-                    <Label className="text-xs text-muted-foreground">End date</Label>
-                    <Input type="date" value={endDate || scheduledDate} onChange={(e) => setEndDate(e.target.value)} />
-                  </div>
                 </div>
 
                 <div className="mb-4">
-                  <Label className="text-xs text-muted-foreground">Times</Label>
+                  <Label className="text-xs text-muted-foreground">Start time</Label>
                   <div className="flex gap-3 max-w-xs">
                     <Input
                       type="time"
@@ -1153,14 +1148,6 @@ export default function JobCreate() {
                       onChange={(e) => setStartTime(e.target.value)}
                       disabled={anytime}
                       placeholder="Start time"
-                      className="h-9"
-                    />
-                    <Input
-                      type="time"
-                      value={endTime}
-                      onChange={(e) => setEndTime(e.target.value)}
-                      disabled={anytime}
-                      placeholder="End time"
                       className="h-9"
                     />
                   </div>
@@ -1175,8 +1162,9 @@ export default function JobCreate() {
               </label>
               {!scheduleLater && (
                 <label className="flex items-center gap-2 text-sm cursor-pointer">
+                  {/* It clears the start time; it never added a visit. */}
                   <Checkbox checked={anytime} onCheckedChange={(v) => setAnytime(!!v)} />
-                  Add an unscheduled visit to the calendar
+                  Anytime
                 </label>
               )}
             </div>
@@ -1245,15 +1233,10 @@ export default function JobCreate() {
             )}
           </div>
 
-          {/* Invoicing + Job forms row */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 mb-6">
-            <div className="bg-card border border-border rounded-lg p-6">
-              <h2 className="text-lg font-bold text-foreground mb-3">Invoicing</h2>
-              <label className="flex items-center gap-2 text-sm cursor-pointer">
-                <Checkbox checked={remindInvoice} onCheckedChange={(v) => setRemindInvoice(!!v)} />
-                Remind me to invoice when I close the job
-              </label>
-            </div>
+          {/* Job forms. The Invoicing card beside it offered a "Remind me to
+              invoice" box that was never saved; every complete job with no
+              invoice already shows as Requires Invoicing. */}
+          <div className="grid grid-cols-1 gap-6 mb-6">
             <div className="bg-card border border-border rounded-lg p-6">
               <h2 className="text-lg font-bold text-foreground mb-3">Job forms</h2>
               <p className="text-sm text-muted-foreground">No job forms created</p>
@@ -1447,8 +1430,9 @@ export default function JobCreate() {
 
           {!scheduleLater && (
             <>
+              {/* Not "Total visits 1": saving a job books no visit. */}
               <p className="text-sm text-muted-foreground mb-3">
-                Total visits 1 &nbsp;|&nbsp; On {scheduledDate ? format(new Date(scheduledDate + "T12:00:00"), "MMM d, yyyy") : "—"}
+                On {scheduledDate ? format(new Date(scheduledDate + "T12:00:00"), "MMM d, yyyy") : "—"}
               </p>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
@@ -1470,28 +1454,6 @@ export default function JobCreate() {
                               </span>
                             ) : (
                               <span className="flex items-center gap-1.5"><Clock className="h-3.5 w-3.5" /> Start time</span>
-                            )}
-                          </SelectValue>
-                        </SelectTrigger>
-                        <SelectContent>
-                          {TIME_OPTIONS.map((t) => (
-                            <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <div>
-                      <Label className="text-xs text-muted-foreground">End time</Label>
-                      <Select value={endTime} onValueChange={setEndTime}>
-                        <SelectTrigger>
-                          <SelectValue placeholder="End time">
-                            {endTime ? (
-                              <span className="flex items-center gap-1.5">
-                                <Clock className="h-3.5 w-3.5" />
-                                {TIME_OPTIONS.find((t) => t.value === endTime)?.label || endTime}
-                              </span>
-                            ) : (
-                              <span className="flex items-center gap-1.5"><Clock className="h-3.5 w-3.5" /> End time</span>
                             )}
                           </SelectValue>
                         </SelectTrigger>
@@ -1545,15 +1507,6 @@ export default function JobCreate() {
                 <Label htmlFor="anytime" className="text-sm cursor-pointer">Anytime</Label>
               </div>
             )}
-          </div>
-        </div>
-
-        {/* Billing */}
-        <div className="bg-card border border-border rounded-lg p-6 mb-6">
-          <h2 className="text-lg font-bold text-foreground mb-3">Billing</h2>
-          <div className="flex items-center gap-2">
-            <Checkbox id="remind-invoice" checked={remindInvoice} onCheckedChange={(v) => setRemindInvoice(!!v)} />
-            <Label htmlFor="remind-invoice" className="text-sm cursor-pointer">Remind me to invoice when I close this job</Label>
           </div>
         </div>
 
