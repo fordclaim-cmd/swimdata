@@ -36,7 +36,10 @@ const SHARED_MODULE = "supabase/functions/_shared/openphone.ts";
 // and to the grant on purpose.
 const OPEN_COLUMNS = ["active", "company_id", "created_at", "external_id", "id", "provider"];
 
-const read = (rel: string): string => readFileSync(path.join(ROOT, rel), "utf8");
+// CRLF normalised: on a Windows checkout (core.autocrlf) a `--` comment keeps
+// its \r, which `.*$` cannot consume, so the comment was never stripped and
+// the statements this file looks for were glued to it.
+const read = (rel: string): string => readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 
 /** Lower case, `--` comments dropped, whitespace collapsed; one string per statement. */
 function statements(sql: string): string[] {
