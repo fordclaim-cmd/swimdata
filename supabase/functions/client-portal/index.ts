@@ -13,6 +13,7 @@ import {
 } from "../_shared/deposit-reconciliation.ts";
 import { decidePortalCredit } from "../_shared/portal-payment-credit.ts";
 import { heldPaymentNotice, portalInvoiceStanding } from "../_shared/invoice-payable.ts";
+import { sendPaymentEmails } from "../_shared/payment-emails.ts";
 import {
   DEPOSIT_DESCRIPTION_PREFILTER,
   depositDescriptionMatcher,
@@ -1033,7 +1034,8 @@ Deno.serve(async (req) => {
         }
         if (!creditRows || creditRows.length === 0) {
           // Something moved the invoice after it was read. If it now carries this
-          // intent, the webhook credited it and books its own row.
+          // intent, the webhook credited it, books its own row and sends the
+          // payment emails.
           const { data: after, error: afterErr } = await supabase
             .from("invoices")
             .select("id, stripe_payment_intent_id")
@@ -1090,6 +1092,22 @@ Deno.serve(async (req) => {
         if (payErr && payErr.code === "23505") {
           console.log(`[client-portal] payment for charge ${chargeIdOf(intent)} already in the ledger — skipping`);
         } else if (payErr) console.error("[client-portal] payment row insert failed", payErr);
+
+        // The receipt the tenant's "Send email receipts to clients" promises,
+        // and the office's notification. Only the webhook ever sent them, and
+        // only for a credit it made; this action credits nearly every card
+        // payment first, so the webhook finds it recorded and a portal payment
+        // got neither. Sent from here only because this credit matched a row
+        // (every path above that did not has returned), so the webhook and a
+        // refresh of this action, which both find it recorded, send nothing.
+        await sendPaymentEmails(supabase, "client-portal confirm_payment", {
+          companyId: invoice.company_id,
+          amountPaidCents: baseAmount,
+          paymentType: "invoice_payment",
+          reference: invoice.invoice_number ? `Invoice #${invoice.invoice_number}` : null,
+          customerId: invoice.customer_id,
+          customerEmailFallback: null,
+        });
         // Tell the caller the truth about what got written. The charge stands
         // and the invoice is credited, so this is not an error response. The
         // webhook finds the stamp and writes the missing row.

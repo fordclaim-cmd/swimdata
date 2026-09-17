@@ -11,7 +11,8 @@ import {
   overCaptureNote,
   reconcileDepositPaid,
 } from "../_shared/deposit-reconciliation.ts";
-import { heldPaymentNotice, officeNotificationAddress, settledPaymentDisposition } from "../_shared/invoice-payable.ts";
+import { heldPaymentNotice, settledPaymentDisposition } from "../_shared/invoice-payable.ts";
+import { type PaymentEmails, sendPaymentEmails } from "../_shared/payment-emails.ts";
 import { decideIntentCredit, type IntentLedgerRow } from "../_shared/intent-credit.ts";
 import {
   invoiceAfterRefund,
@@ -879,186 +880,11 @@ async function recordUnsettledCheckout(opts: {
   );
 }
 
-// Best-effort dispatch of payment notification & receipt emails, gated by
-// the toggles in company_settings (payment_notification_email + send_payment_receipts).
-async function dispatchPaymentEmails(opts: {
-  companyId: string | null;
-  amountPaidCents: number;
-  paymentType: "invoice_payment" | "quote_deposit" | "lead_autopay";
-  reference?: string | null;
-  customerId?: string | null;
-  customerEmailFallback?: string | null;
-  /** Set for a payment that settled against an invoice it was NOT applied to
-   *  (IP-01). The office is told what happened, and the customer gets no
-   *  receipt: "this confirms your payment" for money the office may refund
-   *  would mislead, and the invoice's notes already tell them. */
-  held?: { officeReference: string; paymentTypeLabel: string };
-}) {
-  try {
-    // company_settings is keyed by company_id (uuid) and always has been —
-    // there is no integer `id`. `.eq("id", 1)` therefore returned
-    // 22P02 invalid input syntax for type uuid: "1" on EVERY call, the error
-    // was discarded, `settings` came back null, and the `if (!settings) return`
-    // below read that as "this tenant has notifications switched off". No
-    // payment receipt and no internal payment notification has ever left this
-    // webhook. Nothing logged, because the only symptom was an early return.
-    //
-    // Scoping it to the event's own tenant also stops one company's branding
-    // and notification address being used for another's payment.
-    if (!opts.companyId) {
-      console.error("dispatchPaymentEmails: no company for this event; skipping receipt/notification", {
-        paymentType: opts.paymentType,
-        reference: opts.reference,
-      });
-      return;
-    }
-
-    const { data: settings, error: settingsError } = await supabase
-      .from("company_settings")
-      .select("company_name, email, payment_notification_email, send_payment_receipts")
-      .eq("company_id", opts.companyId)
-      .maybeSingle();
-    if (settingsError) {
-      console.error("dispatchPaymentEmails: company_settings lookup failed", {
-        companyId: opts.companyId,
-        error: settingsError,
-      });
-      return;
-    }
-    if (!settings) {
-      if (opts.held) {
-        console.error("HELD PAYMENT with no company_settings row; nobody is notified", {
-          companyId: opts.companyId,
-          reference: opts.held.officeReference,
-        });
-      }
-      return;
-    }
-
-    const amount_formatted = new Intl.NumberFormat("en-US", {
-      style: "currency", currency: "USD",
-    }).format(opts.amountPaidCents / 100);
-
-    let customerName: string | null = null;
-    let customerEmail: string | null = opts.customerEmailFallback ?? null;
-    if (opts.customerId) {
-      const { data: cust, error: custError } = await supabase
-        .from("customers")
-        .select("name, email")
-        .eq("id", opts.customerId)
-        .eq("company_id", opts.companyId)
-        .maybeSingle();
-      if (custError) {
-        console.error("dispatchPaymentEmails: customer lookup failed", {
-          companyId: opts.companyId,
-          customerId: opts.customerId,
-          error: custError,
-        });
-      }
-      if (cust) {
-        customerName = cust.name ?? null;
-        customerEmail = customerEmail || cust.email || null;
-      }
-    }
-
-    const readablePaymentType = opts.paymentType === "invoice_payment"
-      ? "Invoice payment"
-      : opts.paymentType === "quote_deposit"
-        ? "Quote deposit"
-        : "Autopay enrollment";
-
-    // Internal notification.
-    //
-    // Through invokeFunction, not `supabase.functions.invoke`. This file imports
-    // supabase-js pinned at 2.57.2, which still falls back to the API key as the
-    // Bearer, so these two hops happened to keep working while every caller on
-    // the unpinned `@2` specifier (resolving to 2.112.4, which does not) sent no
-    // Authorization header and 401'd invisibly. Payment mail should not depend
-    // on which supabase-js version this file happens to name — and a
-    // FunctionsHttpError swallowed by the catch below would have hidden the
-    // failure exactly as it did everywhere else.
-    //
-    // Held money needs a human, and when this was written no tenant had
-    // payment_notification_email set, so for held money only this falls back to
-    // the company's own address.
-    // The template's subject still reads "Payment received"; changing it would
-    // need send-transactional-email redeployed, so NOT APPLIED rides in the
-    // payment type and the reference instead.
-    const officeAddress = officeNotificationAddress({
-      paymentNotificationEmail: settings.payment_notification_email,
-      companyEmail: settings.email,
-      held: Boolean(opts.held),
-    });
-    if (opts.held && !officeAddress) {
-      console.error("HELD PAYMENT with no notification address; only the invoice note and the ledger row record it", {
-        companyId: opts.companyId,
-        reference: opts.held.officeReference,
-      });
-    }
-    if (officeAddress) {
-      try {
-        await invokeFunction(
-          "send-transactional-email",
-          {
-            templateName: "payment-notification-internal",
-            recipientEmail: officeAddress,
-            // A webhook has no caller and no JWT, so the tenant cannot come
-            // from requireTenant. `opts.companyId` is `eventCompanyId`, resolved
-            // from `event.account` -> companies.stripe_connect_account_id --
-            // the one part of a Stripe event we did not write ourselves. An
-            // event with no company never reaches this line: the guard at the
-            // top of this function logs it and returns, so no email is ever
-            // sent under a guessed or absent tenant.
-            companyId: opts.companyId,
-            templateData: {
-              company_name: settings.company_name || "",
-              customer_name: customerName || "Unknown",
-              amount_formatted,
-              reference: opts.held ? opts.held.officeReference : opts.reference || "",
-              payment_type: opts.held ? opts.held.paymentTypeLabel : readablePaymentType,
-            },
-          },
-          { label: `stripe-webhook payment-notification company=${opts.companyId}` },
-        );
-      } catch (err) {
-        console.error("Failed to send internal payment notification:", err);
-      }
-    }
-
-    // Customer receipt. Never for held money; see `held` above.
-    if (!opts.held && settings.send_payment_receipts && customerEmail) {
-      try {
-        const firstName = (customerName || "").split(" ")[0] || undefined;
-        // See the note on the internal notification above for why this no longer
-        // goes through `supabase.functions.invoke`.
-        await invokeFunction(
-          "send-transactional-email",
-          {
-            templateName: "payment-receipt",
-            recipientEmail: customerEmail,
-            // Same tenant the settings and customer above were read under; see
-            // the note on the internal notification just above for where it
-            // comes from and why an event without one never gets here.
-            companyId: opts.companyId,
-            templateData: {
-              company_name: settings.company_name || "",
-              company_email: settings.email || "",
-              customer_first_name: firstName,
-              amount_formatted,
-              reference: opts.reference || "",
-              payment_type: readablePaymentType.toLowerCase(),
-            },
-          },
-          { label: `stripe-webhook payment-receipt company=${opts.companyId}` },
-        );
-      } catch (err) {
-        console.error("Failed to send customer receipt:", err);
-      }
-    }
-  } catch (err) {
-    console.error("dispatchPaymentEmails failed:", err);
-  }
-}
+// Every payment email in this file goes out through the shared sender, which
+// manage-invoices auto_charge and client-portal confirm_payment use too. For an
+// invoice-bound intent the writer whose credit landed sends; see the header of
+// _shared/payment-emails.ts.
+const dispatchPaymentEmails = (opts: PaymentEmails) => sendPaymentEmails(supabase, "stripe-webhook", opts);
 
 serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -2632,6 +2458,9 @@ serve(async (req) => {
             }
           }
 
+          // Only for a credit this delivery made. When auto_charge or the
+          // portal's confirm_payment credited the intent, that writer sent
+          // these, and sending here too would mail the customer twice.
           if (newlyCredited) {
             await dispatchPaymentEmails({
               companyId: invoice.company_id,

@@ -35,6 +35,7 @@ const CLIENT_PORTAL = "supabase/functions/client-portal/index.ts";
 const WEBHOOK = "supabase/functions/stripe-webhook/index.ts";
 const CREDIT = "supabase/functions/_shared/portal-payment-credit.ts";
 const SHARED = "supabase/functions/_shared/invoice-payable.ts";
+const EMAILS = "supabase/functions/_shared/payment-emails.ts";
 const PAGE = "src/pages/portal/ClientPortal.tsx";
 
 /** The lines from the one starting with `start` up to (not including) the next one starting with `end`. */
@@ -148,8 +149,12 @@ describe("stripe-webhook payment_intent, the md.invoice_id branch", () => {
     expect(branch).toContain("held:");
   });
 
-  it("dispatchPaymentEmails reaches a human for held money and sends no receipt for it", () => {
-    const fn = slice(read(WEBHOOK), "async function dispatchPaymentEmails(", "serve(async", WEBHOOK);
+  it("the payment email sender reaches a human for held money and sends no receipt for it", () => {
+    // Shared since the IP-02 review, when Charge Card and the portal began
+    // sending for their own credits. The webhook's held branch still calls it.
+    expect(read(WEBHOOK)).toContain('from "../_shared/payment-emails.ts"');
+    const src = read(EMAILS);
+    const fn = src.slice(at(src, "export async function sendPaymentEmails(", EMAILS));
     expect(fn).toContain("officeNotificationAddress(");
     expect(fn).toMatch(/if \(!opts\.held && settings\.send_payment_receipts && customerEmail\)/);
   });

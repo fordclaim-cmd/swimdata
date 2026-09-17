@@ -12,6 +12,7 @@ import {
 } from "../_shared/stripe-connect.ts";
 import { chargeAttemptLeftNoMoneyInFlight, invoiceDeleteBlocker } from "../_shared/invoice-delete.ts";
 import { decideIntentCredit, type IntentCreditDecision } from "../_shared/intent-credit.ts";
+import { sendPaymentEmails } from "../_shared/payment-emails.ts";
 import {
   invoiceAfterRefund,
   invoiceShareOfRefund,
@@ -1959,7 +1960,8 @@ serve(async (req) => {
           });
           if (decision.kind === "guard_unreadable") throw unreconciled();
           if (decision.kind === "already_recorded") {
-            // The webhook credited it first, and it books its own row.
+            // The webhook credited it first. It books its own row and sends
+            // the payment emails.
             alreadyRecorded = true;
             break;
           }
@@ -2088,6 +2090,22 @@ serve(async (req) => {
               error: payErr,
             });
           }
+
+          // The customer's receipt and the office's notification. Before IP-02
+          // they came from the webhook's second credit of this same charge; now
+          // the webhook finds this credit already recorded and sends nothing, so
+          // they go from here, the one writer whose credit landed. When the
+          // webhook credits first, this block does not run and the webhook
+          // sends. Same figures the webhook would send, so the mail does not
+          // depend on which of the two won.
+          await sendPaymentEmails(supabase, "manage-invoices auto_charge", {
+            companyId,
+            amountPaidCents: credited.creditCents,
+            paymentType: "invoice_payment",
+            reference: inv.invoice_number ? `Invoice #${inv.invoice_number}` : null,
+            customerId: inv.customer_id,
+            customerEmailFallback: null,
+          });
         }
       }
 
