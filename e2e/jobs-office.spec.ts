@@ -1526,7 +1526,7 @@ test.describe("job form", () => {
   test("Update Job keeps what the office did not touch", async ({ signedIn }, testInfo) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-jobs-office-0, S-jobs-edit-save, S-jobs-assign-in-form: saving the job edit form rewrites status, books an undated job for today, cannot save a $0 price, erases a $0 job's description and drops every team chip after the first",
+      "Known bug T-jobs-office-0, S-jobs-edit-save, S-jobs-assign-in-form: saving the job edit form rewrites status, books an undated job for today, cannot save a $0 price and drops every team chip after the first",
     );
     const page = signedIn;
     test.skip(isPhone(page), "the edit form is the same on a phone; the desktop run covers the save path");

@@ -42,3 +42,17 @@ export function catalogRowFromJobLine({
     unit_price_cents: Math.round(unitPrice * 100),
   };
 }
+
+/**
+ * jobs.description as the job form saves it: the Instructions box first, then
+ * each line item's description, one per line.
+ *
+ * The form used to build it from the line items alone and never read
+ * Instructions, although Convert to Job fills that box with the work order's
+ * reported problem and Edit Job lets the office type into it. Both were lost
+ * on Save. Empty parts are skipped, so a form with no instructions saves
+ * exactly the line descriptions it always did.
+ */
+export function jobDescriptionOnSave(instructions: string, lines: readonly { description: string }[]): string | null {
+  return [instructions.trim(), ...lines.map((l) => l.description)].filter(Boolean).join("\n") || null;
+}
