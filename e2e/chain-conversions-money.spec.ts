@@ -700,8 +700,14 @@ interface InvoiceSave {
 /**
  * Job page > Create Invoice > Save Invoice (desktop) or Save (phone). Never
  * "Review and Send": that is draft_only:false and reaches Stripe.
+ * The office's own edits to the prefilled form go in `prepare`.
  */
-async function saveInvoiceFromJobPage(page: Page, jobId: string, fence: Fence): Promise<InvoiceSave> {
+async function saveInvoiceFromJobPage(
+  page: Page,
+  jobId: string,
+  fence: Fence,
+  prepare?: (page: Page) => Promise<void>,
+): Promise<InvoiceSave> {
   await page.goto(`/jobs/${jobId}`);
   await jobPageReady(page);
 
@@ -721,6 +727,7 @@ async function saveInvoiceFromJobPage(page: Page, jobId: string, fence: Fence): 
   await page.waitForURL(new RegExp(`/invoices/new\\?jobId=${jobId}`), { timeout: 30_000 });
   await prefilled;
   await settle(page, 5_000);
+  if (prepare) await prepare(page);
 
   const submit = isPhone(page)
     ? vis(page.getByRole("button", { name: "Save", exact: true })).first()
@@ -741,6 +748,23 @@ async function saveInvoiceFromJobPage(page: Page, jobId: string, fence: Fence): 
   expect(invoiceId, `create returned no invoice: ${res!.body.slice(0, 300)}`).not.toBe("");
   await page.waitForURL(INVOICES_LIST, { timeout: 30_000 });
   return { body, invoiceId };
+}
+
+/** Add a custom line on the desktop invoice form (copied from invoices-office.spec.ts's addCustomLine). */
+async function addInvoiceLine(page: Page, name: string, dollars: string): Promise<void> {
+  await vis(page.getByRole("button", { name: "Add Line Item" })).first().click();
+  const idx = (await vis(page.locator("label").filter({ hasText: /^Name$/ })).count()) - 1;
+  await vis(page.locator("label").filter({ hasText: /^Name$/ }))
+    .nth(idx)
+    .locator("xpath=following-sibling::div[1]//input")
+    .fill(name);
+  // Close the catalogue type-ahead without touching "Create …".
+  await vis(page.getByPlaceholder("For Services Rendered")).first().click();
+  const price = vis(page.locator("label").filter({ hasText: /^Unit price$/ }))
+    .nth(idx)
+    .locator("xpath=following-sibling::div[1]//input");
+  await price.fill(dollars);
+  await price.blur();
 }
 
 function quoteRow(page: Page, subject: string): Locator {
@@ -1303,7 +1327,7 @@ test.describe("job -> invoice (desktop and phone)", () => {
   }, testInfo) => {
     test.fail(
       true,
-      "Known bug T-chain-conversions-money-2, T-chain-conversions-money-3, T-chain-conversions-money-5: the invoice prefill bills the quote's optional lines at full price, and taxes the goods after the paid deposit has already been subtracted",
+      "Known bug T-chain-conversions-money-3, T-chain-conversions-money-5: the invoice prefill taxes the goods after the paid deposit has already been subtracted",
     );
     test.setTimeout(240_000);
     const fence = await Fence.install(page);
@@ -1448,6 +1472,72 @@ test.describe("invoices against job state (desktop)", () => {
       againLines.reduce((sum, c) => sum + c, 0),
       `the second invoice bills the quote again on top of the paid invoice: ${JSON.stringify(wireLines(again.body))}`,
     ).toBe(0);
+
+    fence.expectQuiet();
+  });
+
+  test("a quote of optional add-ons only: the invoice bills none of them and still credits the deposit the customer paid", async ({
+    signedIn: page,
+  }, testInfo) => {
+    test.setTimeout(240_000);
+    const fence = await Fence.install(page);
+    const customer = await seedCustomer(page, testInfo, "Options Deposit");
+
+    const PICKED = 25_000;
+    const OTHER = 40_000;
+    const DEPOSIT = 5_000;
+
+    // An options quote: QuoteCreate leaves every optional line out of
+    // amount_total, so it is 0, yet a flat deposit was still collected on it.
+    // No tax and no discount, so the tax-after-deposit bug cannot move the numbers.
+    const quote = await seedQuote(page, customer.id, {
+      subject: `${customer.tag} Heater options`,
+      status: "approved",
+      lines: [
+        { description: `[OPTIONAL] ${customer.tag} Gas heater: install`, cents: PICKED },
+        { description: `[OPTIONAL] ${customer.tag} Heat pump: install`, cents: OTHER },
+      ],
+      amountTotal: 0,
+      depositPaidCents: DEPOSIT,
+    });
+    const job = await seed<{ id: string }>(page, "jobs", {
+      customer_id: customer.id,
+      title: `${customer.tag} Heater options`,
+      quote_id: quote.id,
+      status: "complete",
+    });
+
+    // Nobody unticked "Mark as optional", so the office types in the add-on the customer chose.
+    const { body, invoiceId } = await saveInvoiceFromJobPage(page, job.id, fence, (p) =>
+      addInvoiceLine(p, `${customer.tag} Gas heater: install`, "250"),
+    );
+    expect(body.draft_only, "Save must be a draft-only create; anything else reaches Stripe").toBe(true);
+
+    const lines = wireLines(body);
+    expect
+      .soft(
+        lines.filter((l) => l.description.includes("[OPTIONAL]")).map((l) => `${l.description} ${lineCents(l)}`),
+        "an optional quote line the customer never ordered was billed (InvoiceCreate.tsx job prefill)",
+      )
+      .toEqual([]);
+    expect
+      .soft(
+        lines.filter((l) => l.description.startsWith("Less: Deposit already paid")).map(lineCents),
+        "the deposit paid on a quote of optional lines only was not credited: the credit was gated on there being billable quote lines",
+      )
+      .toEqual([-DEPOSIT]);
+    expect(
+      lines.reduce((sum, l) => sum + lineCents(l), 0),
+      `the invoice total is not the chosen add-on less the deposit: ${JSON.stringify(lines)}`,
+    ).toBe(PICKED - DEPOSIT);
+
+    const invoice = await one<{ id: string; amount_due: number }>(
+      page,
+      `invoices?select=id,amount_due&job_id=eq.${job.id}`,
+      "invoice from the options-only job",
+    );
+    expect(invoice.id).toBe(invoiceId);
+    expect(invoice.amount_due).toBe(PICKED - DEPOSIT);
 
     fence.expectQuiet();
   });
