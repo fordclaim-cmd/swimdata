@@ -23,6 +23,7 @@ import {
   portalPaymentMethods,
 } from "../_shared/invoice-payable.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
+import { portalQuoteDepositStanding } from "../_shared/quote-deposit-open.ts";
 import {
   DEPOSIT_DESCRIPTION_PREFILTER,
   depositDescriptionMatcher,
@@ -1485,7 +1486,8 @@ Deno.serve(async (req) => {
       if (!quote_id) return json({ error: "quote_id required" }, 400);
       const { data: quote, error: quoteErr } = await supabase
         .from("quotes")
-        .select("id, quote_number, customer_id, amount_total, deposit_mode, deposit_type, deposit_value, deposit_paid_cents")
+        // status decides whether a deposit may be taken at all (QT-02).
+        .select("id, quote_number, customer_id, status, amount_total, deposit_mode, deposit_type, deposit_value, deposit_paid_cents")
         .eq("id", quote_id)
         .eq("customer_id", customerId)
         .maybeSingle();
@@ -1499,6 +1501,21 @@ Deno.serve(async (req) => {
         return json({ error: "Could not load this quote; please try again" }, 503);
       }
       if (!quote) return json({ error: "Quote not found" }, 404);
+      // The quote's status first, before any arithmetic and before Stripe
+      // (QT-02). This judged money only, so a quote the homeowner had declined,
+      // an archived one, a draft and a converted one all got a live deposit
+      // intent. A draft answers as a quote that does not exist. Converted is
+      // closed too: the job's invoice is where that money is billed now, and a
+      // deposit paid after it exists is credited by no invoice.
+      const depositStanding = portalQuoteDepositStanding(quote.status);
+      if (depositStanding.kind === "hidden") return json({ error: "Quote not found" }, 404);
+      if (depositStanding.kind === "closed") {
+        return json({
+          error: "This quote is no longer open, so no deposit can be paid on it. Please contact us.",
+          code: "quote_not_payable",
+          status: depositStanding.status,
+        }, 409);
+      }
       if (quote.deposit_mode !== "deposit" || !quote.deposit_value)
         return json({ error: "No deposit required for this quote" }, 400);
       const required = quote.deposit_type === "percent"

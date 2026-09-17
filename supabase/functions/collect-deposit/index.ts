@@ -4,6 +4,7 @@ import { requireTenant, TenantAuthError, type TenantCaller } from "../_shared/te
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
 import { appUrl } from "../_shared/app-url.ts";
 import { type DepositInvoiceRow, reconcileDepositPaid } from "../_shared/deposit-reconciliation.ts";
+import { officeDepositRefusal } from "../_shared/quote-deposit-open.ts";
 
 // "Does this invoice description record a deposit against THIS quote?" — the
 // ONE implementation, shared with client-portal, stripe-webhook and the office
@@ -134,6 +135,7 @@ interface DepositState {
     id: string;
     quote_number: number | null;
     customer_id: string;
+    status: string | null;
     property_id: string | null;
     amount_total: number | null;
     deposit_mode: string | null;
@@ -174,10 +176,11 @@ async function loadDepositState(
   // and this function -- which never looked -- happily created a second
   // checkout for the full deposit again.
   //
-  // property_id comes back for the manual-record action's invoice.
+  // property_id comes back for the manual-record action's invoice. status
+  // decides whether a deposit may be taken at all (QT-02).
   const { data: quote, error: quoteErr } = await supabaseAdmin
     .from("quotes")
-    .select("id, quote_number, customer_id, property_id, amount_total, deposit_mode, deposit_type, deposit_value, deposit_paid_cents")
+    .select("id, quote_number, customer_id, status, property_id, amount_total, deposit_mode, deposit_type, deposit_value, deposit_paid_cents")
     .eq("id", quoteId)
     .eq("company_id", companyId)
     .maybeSingle();
@@ -193,6 +196,17 @@ async function loadDepositState(
     throw new Error("Could not load this quote; no deposit was attempted");
   }
   if (!quote) throw new Error("Quote not found");
+
+  // ── The quote's status, before anything else is read ──
+  //
+  // This function judged money only, so both actions took a deposit on a quote
+  // the customer had declined or the office had archived (QT-02). It runs here,
+  // ahead of the prior-payment and hold reads, so the manual record and the
+  // Checkout path are refused alike. The office's way back is Mark as Approved,
+  // which the message says. Draft and converted stay collectable; see
+  // _shared/quote-deposit-open.ts for why the portal is narrower.
+  const refusal = officeDepositRefusal(quote.status);
+  if (refusal) throw new DepositRefusal(409, { ...refusal });
 
   const totalCents = Number(quote.amount_total) || 0;
   const depositValue = Number(quote.deposit_value) || 0;

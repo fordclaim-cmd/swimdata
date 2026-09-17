@@ -98,6 +98,18 @@ const MONEY_GUARDS = [
       "client-portal, stripe-webhook and ClientPortal call the shared gate, select status, gate before Stripe customer/intent creation, and write held money with invoice_id null.",
   },
   {
+    test: "src/test/edge-money/quote-deposit-open.test.ts",
+    module: "supabase/functions/_shared/quote-deposit-open.ts",
+    covers:
+      "which quotes take a deposit (QT-02): the portal only on sent, viewed or approved (draft hidden, converted and declined closed); the office refuses declined and expired; the deposit panel says received, clearing, closed or pay in that order.",
+  },
+  {
+    test: "src/test/edge-money/quote-deposit-open-wiring.test.ts",
+    module: "supabase/functions/_shared/quote-deposit-open.ts",
+    covers:
+      "create_deposit_payment_intent and collect-deposit read status and refuse before Stripe or the prior-payment reads; the portal quote page and QuoteDetail's Collect D. ask the same rule.",
+  },
+  {
     test: "src/test/edge-money/intent-credit.test.ts",
     module: "supabase/functions/_shared/intent-credit.ts",
     covers:
@@ -155,6 +167,17 @@ const PAYABLE_GATE_FILES = [
 ];
 
 /**
+ * The files quote-deposit-open-wiring.test.ts reads BY PATH to prove every place
+ * that offers or takes a deposit asks whether the quote still takes one (QT-02).
+ */
+const QUOTE_DEPOSIT_GATE_FILES = [
+  "supabase/functions/client-portal/index.ts",
+  "supabase/functions/collect-deposit/index.ts",
+  "src/pages/portal/ClientPortal.tsx",
+  "src/pages/QuoteDetail.tsx",
+];
+
+/**
  * The files invoice-delete.test.ts reads BY PATH to prove the delete rule is
  * enforced by the action and asked by the screen that offers the button (IP-04).
  */
@@ -189,6 +212,11 @@ for (const f of MATCHER_COPIES) {
 for (const f of PAYABLE_GATE_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing payable-gate file: ${f} -- invoice-payable-wiring.test.ts reads it by path.`);
+  }
+}
+for (const f of QUOTE_DEPOSIT_GATE_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing quote-deposit gate file: ${f} -- quote-deposit-open-wiring.test.ts reads it by path.`);
   }
 }
 for (const f of DELETE_GUARD_FILES) {

@@ -364,7 +364,7 @@ A quote the customer has viewed or turned down shows a grey 'Draft' badge on its
 - **Fix:** Add viewed ('Viewed') and declined ('Declined', red) to QuoteDetail's statusConfig, keyed on the quote_status enum like Quotes.tsx. Show a neutral label for any status it doesn't know instead of Draft. In the Timeline card, show viewed_at, declined_at and decline_reason in place of rejected_at. *(safe)*
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `T-quote-builder-21`, `S-chain-quote-send-status`, `S-quote-detail-view`, `T-quote-delivery-deposits-portal-31`
-- **Tests:** e2e/quote-builder.spec.ts: the quote page labels every status, shows decline and view details, and offers Collect D.; e2e/quote-delivery-deposits-portal.spec.ts: the portal API hides drafts and internal notes, records a view, gates declines, and lets the homeowner approve
+- **Tests:** e2e/quote-builder.spec.ts: the quote page labels every status, shows decline and view details, and offers Collect D. only where a deposit can be taken; e2e/quote-delivery-deposits-portal.spec.ts: the portal API hides drafts and internal notes, records a view, gates declines, and lets the homeowner approve
 
 ### QT-13 · medium · 'Create new item' from a quote line saves the selling price as the item's cost, and doesn't link the line to it
 
