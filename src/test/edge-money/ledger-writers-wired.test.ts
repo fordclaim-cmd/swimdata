@@ -35,6 +35,7 @@ const MANAGE_INVOICES = "supabase/functions/manage-invoices/index.ts";
 const WEBHOOK = "supabase/functions/stripe-webhook/index.ts";
 const CLIENT_PORTAL = "supabase/functions/client-portal/index.ts";
 const PORTAL_CREDIT = "supabase/functions/_shared/portal-payment-credit.ts";
+const PAYMENT_EMAILS = "supabase/functions/_shared/payment-emails.ts";
 
 /** From the first `start` up to (not including) the first `end` after it. */
 function between(src: string, start: string, end: string, where: string): string {
@@ -61,6 +62,16 @@ function eachFollowedBy(block: string, call: string, then: string, what: string)
   expect(parts.length - 1, `${what}: no \`${call}\``).toBeGreaterThan(0);
   parts.slice(1).forEach((after, i) => expect(after, `${what}: \`${call}\` #${i + 1} is not followed by \`${then}\``).toContain(then));
 }
+
+/**
+ * How many blocks `text` opens and does not close. Measured from an `if (...) {`
+ * to a later call, above zero means the call is still inside that block.
+ */
+function openBraces(text: string): number {
+  return (text.match(/\{/g) || []).length - (text.match(/\}/g) || []).length;
+}
+
+const count = (block: string, needle: string): number => block.split(needle).length - 1;
 
 /** The five columns every credit UPDATE takes from the shared patch, never rebuilt. */
 const PATCH_FIELDS = [
@@ -169,6 +180,64 @@ describe("client-portal confirm_payment (IP-02)", () => {
     expect(block.slice(failed, noRows), "a credit UPDATE error must return before the insert").toMatch(returns503);
     expect(block.slice(noRows, insert), "a credit that matched no row must return before the insert").toMatch(returns503);
     expect(block).not.toContain("The payments row below still goes in");
+  });
+});
+
+/**
+ * The receipt and the office notification follow the credit. Before IP-02 the
+ * webhook credited every Charge Card a second time, and that double credit was
+ * what sent them. Once auto_charge stamped its own credit, the webhook found it
+ * already recorded and sent nothing, so card autopay mail stopped while ACH
+ * autopay, where the webhook is the only writer, kept it. The portal's own
+ * credit has never sent any.
+ *
+ * Only one writer's compare-and-set can match for an intent, so "the writer
+ * whose credit landed sends" is "sent once".
+ */
+describe("payment emails go out once, from the writer whose credit landed (IP-02 review)", () => {
+  it("the shared sender sends the customer receipt and the office notification, and all three writers use it", () => {
+    const src = read(PAYMENT_EMAILS);
+    expect(src).toContain('templateName: "payment-receipt"');
+    expect(src).toContain('templateName: "payment-notification-internal"');
+    for (const f of [MANAGE_INVOICES, WEBHOOK, CLIENT_PORTAL]) expect(read(f), f).toContain('from "../_shared/payment-emails.ts"');
+    expect(read(WEBHOOK), "the webhook keeps no copy of its own").not.toContain("async function dispatchPaymentEmails(");
+  });
+
+  it("Charge Card sends them once its own credit lands, and not when the webhook credited first", () => {
+    const block = autoCharge();
+    expect(count(block, "sendPaymentEmails("), "auto_charge sends from one place").toBe(1);
+    const update = at(block, "stripe_payment_intent_id: patch.stripe_payment_intent_id", "auto_charge");
+    const landed = at(block, "if (credited) {", "auto_charge", update);
+    const send = at(block, "sendPaymentEmails(", "auto_charge");
+    expect(send, "sent before its credit could have landed").toBeGreaterThan(landed);
+    expect(openBraces(block.slice(landed, send)), "sent outside `if (credited)`, so also when the webhook credited").toBeGreaterThan(0);
+    const already = at(block, 'if (decision.kind === "already_recorded") {', "auto_charge");
+    expect(block.slice(already, at(block, "break;", "auto_charge", already))).not.toContain("sendPaymentEmails(");
+  });
+
+  it("the webhook sends them only when its own credit UPDATE matched a row", () => {
+    const branch = webhookInvoiceBranch();
+    const credit = branch.slice(at(branch, "held: notice", "webhook hold branch"));
+    expect(count(credit, "dispatchPaymentEmails("), "the credit path sends from one place").toBe(1);
+    const gate = at(credit, "if (newlyCredited) {", "webhook");
+    expect(openBraces(credit.slice(gate, at(credit, "dispatchPaymentEmails(", "webhook", gate)))).toBeGreaterThan(0);
+    expect(count(credit, "newlyCredited = true"), "set in one place").toBe(1);
+    // After the no-rows branch, where the other writer's credit is recognised
+    // and must stay silent, and not in the already-recorded branch before it.
+    const otherWriter = at(credit, "by the other writer while this delivery ran", "webhook");
+    expect(at(credit, "newlyCredited = true", "webhook")).toBeGreaterThan(otherWriter);
+  });
+
+  it("confirm_payment sends them after its own credit matched a row, and from nowhere else", () => {
+    const block = confirmPayment();
+    expect(count(block, "sendPaymentEmails("), "confirm_payment sends from one place").toBe(1);
+    const noRows = at(block, "if (!creditRows || creditRows.length === 0)", "confirm_payment");
+    const send = at(block, "sendPaymentEmails(", "confirm_payment");
+    expect(send, "sent before the credit was known to have landed").toBeGreaterThan(noRows);
+    // Every path inside the no-rows block returns, so a call after that block
+    // closes runs only for a credit that matched.
+    expect(openBraces(block.slice(noRows, send)), "sent inside the no-rows block").toBe(0);
+    expect(send).toBeLessThan(at(block, "if (payUnrecorded)", "confirm_payment"));
   });
 });
 

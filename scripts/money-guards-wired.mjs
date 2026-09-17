@@ -151,6 +151,7 @@ const PAYABLE_GATE_FILES = [
   "supabase/functions/stripe-webhook/index.ts",
   "src/pages/portal/ClientPortal.tsx",
   "supabase/functions/_shared/portal-payment-credit.ts",
+  "supabase/functions/_shared/payment-emails.ts",
 ];
 
 /**
@@ -165,13 +166,15 @@ const DELETE_GUARD_FILES = [
 /**
  * The files ledger-writers-wired.test.ts reads BY PATH to prove every writer of
  * an invoice-bound PaymentIntent credit, and both refund writers, go through the
- * shared decisions (IP-02, IP-05).
+ * shared decisions (IP-02, IP-05), and that the payment emails go out from the
+ * writer whose credit landed.
  */
 const LEDGER_WRITER_FILES = [
   "supabase/functions/manage-invoices/index.ts",
   "supabase/functions/stripe-webhook/index.ts",
   "supabase/functions/client-portal/index.ts",
   "supabase/functions/_shared/portal-payment-credit.ts",
+  "supabase/functions/_shared/payment-emails.ts",
 ];
 
 for (const g of MONEY_GUARDS) {
