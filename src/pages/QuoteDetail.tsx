@@ -52,6 +52,7 @@ import {
   depositDescriptionMatcher,
 } from "../../supabase/functions/_shared/deposit-matcher";
 import { quoteDeleteBlocker } from "@/lib/quote-delete";
+import { existingJobForQuote, isSecondJobForQuote, quoteWasConverted } from "@/lib/quote-conversion";
 import { STATUS_BADGE } from "@/lib/status-colors";
 
 interface EditLineItem {
@@ -244,8 +245,22 @@ export default function QuoteDetail() {
   ) => {
     setActing(true);
     try {
-      const { error } = await supabase.from("quotes").update({ status: newStatus, ...extraFields }).eq("id", id!);
+      const { data: changed, error } = await supabase
+        .from("quotes")
+        .update({ status: newStatus, ...extraFields })
+        .eq("id", id!)
+        // A quote that became a job must keep saying so. Approved or Archive
+        // written over 'converted' turned Convert to Job back on, and one quote
+        // made a second job (XC-02). The fence is in the request, not only on
+        // the buttons, so a page loaded before the conversion can't do it.
+        .neq("status", "converted")
+        .is("converted_at", null)
+        .select("id");
       if (error) throw error;
+      if (!changed || changed.length === 0) {
+        invalidate();
+        throw new Error("This quote became a job, or you don't have permission to change it, so its status was not changed.");
+      }
       toast({ title: `Quote ${newStatus}` });
       logActivity({ action: newStatus === "sent" ? "created" : "updated", entityType: "quote", entityId: id!, entityLabel: quote?.subject || "Quote", metadata: { status: newStatus } });
       invalidate();
@@ -449,12 +464,20 @@ export default function QuoteDetail() {
   };
 
   const handleConvertToJob = async () => {
-    if (quote?.status === "converted") {
+    if (quoteWasConverted(quote)) {
       toast({ title: "Already converted", description: "This quote has already been converted to a job.", variant: "destructive" });
       return;
     }
     setActing(true);
     try {
+      // The status on this page can be stale, or was overwritten before XC-02
+      // fenced the status writes, so the jobs themselves are asked too.
+      const existingJobId = await existingJobForQuote(quote.id);
+      if (existingJobId) {
+        invalidate();
+        toast({ title: "Already converted", description: "This quote already has a job, so a second one was not made.", variant: "destructive" });
+        return;
+      }
       const { data: job, error: jobErr } = await supabase.from("jobs").insert({
         title: quote.subject || `Job from Quote`,
         description: `Converted from quote. ${quote.notes || ""}`,
@@ -468,14 +491,28 @@ export default function QuoteDetail() {
         created_by: user?.id,
       }).select("id").single();
 
-      if (jobErr) throw jobErr;
-      // Check the status flip — if it fails the quote stays convertible and a
-      // retry would insert a duplicate job.
-      const { error: convErr } = await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() }).eq("id", id!);
-      if (convErr) {
+      if (jobErr) {
+        // Another tab converted it between the check above and this insert, and
+        // the one-job-per-quote index (migration 20260917121000) refused ours.
+        if (isSecondJobForQuote(jobErr)) {
+          invalidate();
+          toast({ title: "Already converted", description: "This quote already has a job, so a second one was not made.", variant: "destructive" });
+          return;
+        }
+        throw jobErr;
+      }
+      // Check the status flip, rows included: RLS refusing it answers with no
+      // rows and no error. The job is linked either way, so a retry is refused
+      // by the job check above rather than making a second one.
+      const { data: flipped, error: convErr } = await supabase
+        .from("quotes")
+        .update({ status: "converted", converted_at: new Date().toISOString() })
+        .eq("id", id!)
+        .select("id");
+      if (convErr || !flipped?.length) {
         toast({
           title: "Job created, but quote not marked converted",
-          description: `${convErr.message} — don't convert again or you'll get a duplicate job.`,
+          description: `${convErr?.message ?? "You don't have permission to change this quote"}. The job is linked to it, so converting again is refused.`,
           variant: "destructive",
         });
       } else {
@@ -695,6 +732,8 @@ export default function QuoteDetail() {
   const statusDisplay = quoteStatusDisplay(quote.status);
   const sc = { label: statusDisplay.label, color: STATUS_BADGE[statusDisplay.tone] };
   const isDraft = quote.status === "draft";
+  // Approved, Archive and Convert to Job are all off once the quote became a job (XC-02).
+  const isConverted = quoteWasConverted(quote);
   const isQuoteOwner = !!quote.created_by && user?.id === quote.created_by;
   // Hidden, not just refused, on a quote that money or a job came from (QT-05).
   const canDeleteQuote = (isAdmin || (isQuoteOwner && isDraft && !quote.sent_at)) && !quoteDeleteBlocker(quote);
@@ -727,7 +766,7 @@ export default function QuoteDetail() {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-56">
-                <DropdownMenuItem onClick={handleConvertToJob} disabled={acting || quote.status === "converted"}>
+                <DropdownMenuItem onClick={handleConvertToJob} disabled={acting || isConverted}>
                   <ArrowRightLeft className="h-4 w-4 mr-2" /> Convert to Job
                 </DropdownMenuItem>
                 <DropdownMenuItem onClick={handleCreateSimilar} disabled={acting}>
@@ -743,7 +782,7 @@ export default function QuoteDetail() {
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">Mark as...</DropdownMenuLabel>
-                <DropdownMenuItem onClick={() => updateStatus("approved", { approved_at: new Date().toISOString() })} disabled={acting}>
+                <DropdownMenuItem onClick={() => updateStatus("approved", { approved_at: new Date().toISOString() })} disabled={acting || isConverted}>
                   <CheckCircle2 className="h-4 w-4 mr-2 text-emerald-600" /> Approved
                 </DropdownMenuItem>
                 {/*
@@ -762,7 +801,7 @@ export default function QuoteDetail() {
                 <DropdownMenuItem disabled>
                   <XCircle className="h-4 w-4 mr-2 text-orange-500" /> Changes Requested
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => updateStatus("expired")} disabled={acting}>
+                <DropdownMenuItem onClick={() => updateStatus("expired")} disabled={acting || isConverted}>
                   <Archive className="h-4 w-4 mr-2" /> Archive
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
@@ -789,12 +828,12 @@ export default function QuoteDetail() {
               >
                 <Send className="h-4 w-4" /> Send Quote
               </Button>
-            ) : quote.status === "approved" ? (
+            ) : quote.status === "approved" && !isConverted ? (
               <Button
                 size="sm"
                 className="gap-1.5 h-9 px-3 text-xs bg-primary hover:bg-primary-hover text-white"
                 onClick={handleConvertToJob}
-                disabled={acting || quote.status === "converted"}
+                disabled={acting || isConverted}
               >
                 <ArrowRightLeft className="h-3.5 w-3.5" /> Convert to Job
               </Button>
@@ -829,7 +868,7 @@ export default function QuoteDetail() {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-56">
-                <DropdownMenuItem onClick={handleConvertToJob} disabled={acting || quote.status === "converted"}>
+                <DropdownMenuItem onClick={handleConvertToJob} disabled={acting || isConverted}>
                   <ArrowRightLeft className="h-4 w-4 mr-2" /> Convert to Job
                 </DropdownMenuItem>
                 <DropdownMenuItem onClick={handleCreateSimilar} disabled={acting}>
@@ -845,7 +884,7 @@ export default function QuoteDetail() {
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">Mark as...</DropdownMenuLabel>
-                <DropdownMenuItem onClick={() => updateStatus("approved", { approved_at: new Date().toISOString() })} disabled={acting}>
+                <DropdownMenuItem onClick={() => updateStatus("approved", { approved_at: new Date().toISOString() })} disabled={acting || isConverted}>
                   <CheckCircle2 className="h-4 w-4 mr-2 text-emerald-600" /> Approved
                 </DropdownMenuItem>
                 {/*
@@ -864,7 +903,7 @@ export default function QuoteDetail() {
                 <DropdownMenuItem disabled>
                   <XCircle className="h-4 w-4 mr-2 text-orange-500" /> Changes Requested
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => updateStatus("expired")} disabled={acting}>
+                <DropdownMenuItem onClick={() => updateStatus("expired")} disabled={acting || isConverted}>
                   <Archive className="h-4 w-4 mr-2" /> Archive
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />

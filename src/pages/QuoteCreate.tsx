@@ -35,6 +35,7 @@ import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { useCompanyIdentity } from "@/lib/company";
 import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
 import { replaceQuoteLineItems, type QuoteLineFields } from "@/lib/quote-line-items";
+import { existingJobForQuote, isSecondJobForQuote, quoteWasConverted } from "@/lib/quote-conversion";
 // The one deposit rule every reader uses, edge functions included (QT-06).
 import { configuredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
 
@@ -894,8 +895,14 @@ export default function QuoteCreate() {
                     if (!id) return;
                     setActing(true);
                     try {
-                      const { data: quote, error: quoteError } = await supabase.from("quotes").select("subject, notes, customer_id, property_id, amount_total").eq("id", id).single();
-                      if (quoteError) console.error("Couldn't read quotes", quoteError);
+                      const { data: quote, error: quoteError } = await supabase.from("quotes").select("subject, notes, customer_id, property_id, amount_total, status, converted_at").eq("id", id).single();
+                      // A job built from a read that failed has no client and no
+                      // total, and can't be told apart from a second job (XC-02).
+                      if (quoteError) throw quoteError;
+                      // The quote this form saved can have become a job elsewhere
+                      // since (a second tab, or the quote page after a text).
+                      if (quoteWasConverted(quote)) throw new Error("This quote was already converted to a job.");
+                      if (await existingJobForQuote(id)) throw new Error("This quote already has a job, so a second one was not made.");
                       const { data: job, error: jobErr } = await supabase.from("jobs").insert({
                         title: (quote as any)?.subject || "Job from Quote",
                         description: `Converted from quote. ${(quote as any)?.notes || ""}`,
@@ -908,16 +915,19 @@ export default function QuoteCreate() {
                         estimated_cost: ((quote as any)?.amount_total || 0) / 100,
                         created_by: user?.id,
                       }).select("id").single();
-                      if (jobErr) throw jobErr;
-                      // Check the status flip — if it fails, the quote stays
-                      // convertible and a retry inserts a duplicate job.
-                      const { error: convErr } = await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() }).eq("id", id);
+                      // Refused by the one-job-per-quote index (migration
+                      // 20260917121000) when another tab converted it first.
+                      if (jobErr) throw isSecondJobForQuote(jobErr) ? new Error("This quote already has a job, so a second one was not made.") : jobErr;
+                      // Check the status flip, rows included: RLS refusing it
+                      // answers with no rows and no error. The job is linked
+                      // either way, so a retry is refused rather than duplicated.
+                      const { data: flipped, error: convErr } = await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() }).eq("id", id).select("id");
                       queryClient.invalidateQueries({ queryKey: ["quotes"] });
                       queryClient.invalidateQueries({ queryKey: ["jobs"] });
-                      if (convErr) {
+                      if (convErr || !flipped?.length) {
                         toast({
                           title: "Job created, but quote not marked converted",
-                          description: `${convErr.message} — don't convert again or you'll get a duplicate job.`,
+                          description: `${convErr?.message ?? "You don't have permission to change this quote"}. The job is linked to it, so converting again is refused.`,
                           variant: "destructive",
                         });
                       } else {

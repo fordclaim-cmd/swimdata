@@ -238,13 +238,27 @@ export default function Quotes() {
     if (selectedIds.size === 0) return;
     setBulkArchiving(true);
     const ids = Array.from(selectedIds);
-    const { error } = await supabase.from("quotes").update({ status: "expired" }).in("id", ids);
+    const { data: archived, error } = await supabase
+      .from("quotes")
+      .update({ status: "expired" })
+      .in("id", ids)
+      // A quote that became a job keeps saying so: archiving it overwrote
+      // 'converted', its page offered Convert to Job again, and one quote made
+      // a second job (XC-02). Skipped in the database, then counted below.
+      .neq("status", "converted")
+      .is("converted_at", null)
+      .select("id");
     setBulkArchiving(false);
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       return;
     }
-    toast({ title: `${ids.length} quote(s) archived` });
+    const done = archived?.length ?? 0;
+    const skipped = ids.length - done;
+    toast({
+      title: `${done} quote(s) archived`,
+      ...(skipped > 0 ? { description: `${skipped} not archived: a quote that became a job stays converted.` } : {}),
+    });
     setSelectedIds(new Set());
     queryClient.invalidateQueries({ queryKey: ["quotes"] });
   };
