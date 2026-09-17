@@ -247,11 +247,12 @@ describe("the matcher is a factory, and each predicate is independent", () => {
 
 describe("the PostgREST prefilter", () => {
   /**
-   * client-portal and collect-deposit narrow the invoice read with this before
-   * the JS matcher decides. It is exported from the same module as the matcher
-   * so the two cannot drift: a prefilter that stopped matching a spelling the
-   * matcher still knows would hide those deposits from the route, and the route
-   * would charge the customer again.
+   * Every deposit route (client-portal, collect-deposit, stripe-webhook and the
+   * office screen) narrows the invoice read with this before the JS matcher
+   * decides. It is exported from the same module as the matcher so the two
+   * cannot drift: a prefilter that stopped matching a spelling the matcher still
+   * knows would hide those deposits from the route, and the route would charge
+   * the customer again.
    *
    * A wide `%...%` on the shared prefix rather than an assembled `.or()`: quote
    * numbers and id prefixes are interpolated values and PostgREST's filter
