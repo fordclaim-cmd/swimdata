@@ -1469,10 +1469,6 @@ test.describe("job form", () => {
   test("phone: a catalog line picked in the sheet saves the product's cost, not its price, as the job's cost", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-jobs-office-10, S-jobs-create-line-items: the phone line-item picker saves the product's sale price as the job's cost",
-    );
     const page = signedIn;
     test.skip(!isPhone(page), "LineItemPickerSheet is the phone's line-item path");
     test.setTimeout(150_000);

@@ -15,7 +15,7 @@ import { Wrench, Plus, Trash2, Clock, ChevronDown, Mail, MessageSquare, Copy, X,
 import { cn } from "@/lib/utils";
 import ProductServicePicker from "@/components/ProductServicePicker";
 import LineItemPickerSheet from "@/components/LineItemPickerSheet";
-import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
+import { useProductsServices, useInvalidateProductsServices, productCost, productPrice } from "@/hooks/use-products-services";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import CustomerCombobox from "@/components/CustomerCombobox";
 import { reportDbError } from "@/lib/db-errors";
@@ -1564,7 +1564,9 @@ function JobCreateForm() {
                     name: item.description,
                     description: item.detailDescription,
                     quantity: item.quantity,
-                    unit_cost: item.unit_amount,
+                    // The catalog's cost, not the price again: reusing
+                    // unit_amount saved every picked line at a 0% margin.
+                    unit_cost: item.unit_cost,
                     unit_price: item.unit_amount,
                   })),
                 ]);
@@ -1585,7 +1587,7 @@ function JobCreateForm() {
                       name: product.name,
                       description: product.description || "",
                       quantity: 1,
-                      unit_cost: Number(product.unit_cost) || 0,
+                      unit_cost: productCost(product),
                       unit_price: productPrice(product),
                     },
                   ]);
@@ -1663,7 +1665,7 @@ function JobLineItemRow({
   item, isOnly, products, onUpdate, onRemove, onSaveNewProduct,
 }: {
   item: LineItem; isOnly: boolean;
-  products: { id: string; name: string; description: string | null; type: string; unit_cost: number | null; unit_price?: number | null }[];
+  products: { id: string; name: string; description: string | null; type: string; unit_cost: number | null; unit_price?: number | null; unit_cost_cents?: number | null; unit_price_cents?: number | null }[];
   onUpdate: (field: keyof LineItem, value: any) => void;
   onRemove: () => void;
   onSaveNewProduct: (name: string, description: string, unitCost: number, unitPrice: number) => void;
@@ -1709,7 +1711,7 @@ function JobLineItemRow({
                       onUpdate("name", p.name);
                       onUpdate("description", p.description || "");
                       onUpdate("unit_price", productPrice(p));
-                      onUpdate("unit_cost", Number(p.unit_cost) || 0);
+                      onUpdate("unit_cost", productCost(p));
                       setNameOpen(false);
                     }}
                   >
