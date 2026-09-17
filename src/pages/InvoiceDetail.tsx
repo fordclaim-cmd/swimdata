@@ -277,8 +277,9 @@ export default function InvoiceDetail() {
       const { data, error } = await supabase.functions.invoke("manage-invoices", {
         body: { action: "write_off", invoice_id: id, reason },
       });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
+      // The function's refusal ("This invoice changed while it was being
+      // written off..."), not the SDK's non-2xx status line.
+      if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
       toast({
         title: "Written off as bad debt",
         description: `${formatCents(data?.written_off_cents ?? balance)} recorded as uncollectible.`,

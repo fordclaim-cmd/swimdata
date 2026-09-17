@@ -206,6 +206,20 @@ describe("create: validates first and never leaves an invoice without its lines 
     expect(failure).toContain("stripe.invoices.del(");
     expect(bareSupabaseAwaits(b), "create throws a write's result away").toEqual([]);
   });
+
+  it("refuses a job that is not this company's or is in the trash before Stripe or any write (XC-30)", () => {
+    const b = block();
+    const jobRead = at(b, '.from("jobs")', "create");
+    expect(jobRead, "create reaches Stripe before it checks the job").toBeLessThan(at(b, "stripe.customers", "create"));
+    expect(jobRead, "create writes the invoice before it checks the job").toBeLessThan(at(b, '.from("invoices")', "create"));
+    const guard = b.slice(jobRead, at(b, "if (draft_only) {", "create", jobRead));
+    expect(guard).toContain('.eq("company_id", companyId)');
+    expect(guard).toContain("if (job.deleted_at)");
+    expect(guard).toContain('"job_in_trash"');
+    expect(guard).toContain("status: 409");
+    expect(guard).toContain('"job_not_found"');
+    expect(guard).toContain("status: 404");
+  });
 });
 
 describe("send_portal_email: refuses what it must not send, and changes nothing until the email is out (IP-13)", () => {
@@ -391,6 +405,37 @@ describe("sync: the shared merge decides, and a concurrent write wins (IP-16)", 
   });
 });
 
+describe("write_off: refuses before it touches Stripe or the invoice, and writes only the invoice it judged (IP-41)", () => {
+  const block = () => action("write_off", "delete");
+
+  it("decides from the invoice as read, before the write and before Stripe", () => {
+    const b = block();
+    expect(b).toMatch(/\.select\("id, status, amount_due, amount_paid, stripe_invoice_id, updated_at"\)/);
+    const decide = at(b, "invoiceWriteOffDecision(inv)", "write_off");
+    const update = at(b, ".update({", "write_off");
+    const stripe = at(b, "stripe.invoices.retrieve(", "write_off");
+    expect(decide, "write_off writes before it decides").toBeLessThan(update);
+    expect(decide, "write_off reaches Stripe before it decides").toBeLessThan(stripe);
+    expect(b, "a refusal is not answered as a conflict").toContain("status: 409");
+  });
+
+  it("writes bad_debt as a compare-and-set on updated_at, and voids the Stripe twin only once that landed", () => {
+    const b = block();
+    const update = at(b, ".update({", "write_off");
+    expect([...b.matchAll(/\.update\(/g)].length, "write_off writes the invoice in more than one place").toBe(1);
+    const { binding, statement } = statementAt(b, update);
+    expect(binding).toMatch(/\berror\b/);
+    expect(statement).toContain('.eq("updated_at", inv.updated_at)');
+    expect(statement).toContain('.select("id")');
+    expect(b.slice(update)).toMatch(/code: "changed"[\s\S]*status: 409/);
+    expect(
+      at(b, "stripe.invoices.retrieve(", "write_off"),
+      "the Stripe twin is voided before the write-off is recorded",
+    ).toBeGreaterThan(update);
+    expect(bareSupabaseAwaits(b), "write_off throws a write's result away").toEqual([]);
+  });
+});
+
 describe("a charge never takes a total edited after it was priced (IP-09 review)", () => {
   const issueBlock = () =>
     slice(read(MANAGE_INVOICES), "const issueDraftsForCharge = async", "return issued;", MANAGE_INVOICES);
@@ -446,6 +491,9 @@ describe("InvoiceDetail shows the function's words, not the SDK's status line", 
     const email = slice(src, "<InvoiceEmailDialog", "<InvoiceSmsDialog", INVOICE_DETAIL);
     at(email, "extractEdgeFunctionError(", "the email dialog");
     at(email, "data?.warning", "the email dialog");
+    // A refused write-off (a draft, a payment that landed meanwhile) says why (IP-41).
+    const writeOff = slice(src, "const handleWriteOff = async", "const formatCents =", INVOICE_DETAIL);
+    at(writeOff, "extractEdgeFunctionError(", "handleWriteOff");
   });
 
   it("Sync reports what the sync did, on the invoice page and the customer's billing tab (IP-39)", () => {

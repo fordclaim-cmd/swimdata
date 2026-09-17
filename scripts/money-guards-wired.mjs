@@ -146,10 +146,16 @@ const MONEY_GUARDS = [
       "Sync keeps card fees, counter payments, write-offs and refunds recorded here (IP-16); a draft on either side keeps the local total; an issued invoice is never demoted to draft.",
   },
   {
+    test: "src/test/edge-money/invoice-write-off.test.ts",
+    module: "supabase/functions/_shared/invoice-write-off.ts",
+    covers:
+      "only a sent, part-paid or part-refunded invoice with a balance is written off (IP-41); a draft, void, paid, refunded or unknown status is refused; bad_debt is already done.",
+  },
+  {
     test: "src/test/edge-money/invoice-writes-wired.test.ts",
     module: "supabase/functions/manage-invoices/index.ts",
     covers:
-      "update refuses a non-draft, a draft with money and an issued Stripe twin before any write, and replaces lines insert-then-compare-and-set-then-delete (IP-09, IP-15); create removes an invoice whose lines were refused; send_portal_email marks sent only after the email and finalizes the twin last (IP-13); finalize never overwrites the local total; sync writes only the merge, as a compare-and-set (IP-16).",
+      "update refuses a non-draft, a draft with money and an issued Stripe twin before any write, and replaces lines insert-then-compare-and-set-then-delete (IP-09, IP-15); create removes an invoice whose lines were refused; send_portal_email marks sent only after the email and finalizes the twin last (IP-13); finalize never overwrites the local total; sync writes only the merge, as a compare-and-set (IP-16); write_off refuses before Stripe and writes as a compare-and-set (IP-41); create refuses a job that is not this company's or is in the trash before Stripe or any write (XC-30).",
   },
   {
     test: "src/test/edge-money/charge-invoice-link.test.ts",
