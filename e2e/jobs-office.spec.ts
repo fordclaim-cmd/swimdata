@@ -1291,10 +1291,6 @@ test.describe("job form", () => {
   test("Save and Create Another saves the job and leaves a blank form; Schedule later saves no date", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-office-14, S-jobs-create-save-and-menu: 'Save and Create Another' saves the job and then goes to the Jobs list, not a fresh form",
-    );
     const page = signedIn;
     test.setTimeout(120_000);
     await guardOutbound(page.context());
@@ -1331,10 +1327,6 @@ test.describe("job form", () => {
   test("Save and Email / Text Booking Confirmation either send a confirmation for the job or are not offered", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-office-9, S-rp-job-create-save-and-menu: 'Save and Email/Text Booking Confirmation' save the job and send nothing",
-    );
     const page = signedIn;
     test.setTimeout(150_000);
     await guardOutbound(page.context());

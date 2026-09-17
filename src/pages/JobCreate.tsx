@@ -2,7 +2,7 @@ import { useState, useMemo, useEffect, useRef } from "react";
 import { logActivity } from "@/lib/activity-log";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useTelHref } from "@/hooks/use-phone-href";
-import { useNavigate, useSearchParams, Link } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams, Link } from "react-router-dom";
 
 import { supabase } from "@/integrations/supabase/client";
 import { paginateAll } from "@/lib/paginate";
@@ -30,6 +30,7 @@ import {
 } from "@/lib/job-form";
 import { jobTeam, leadOnSave, teamRowChanges } from "@/lib/job-team";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
+import { JOB_ACTION_UNAVAILABLE } from "@/components/job/job-action-reasons";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -150,7 +151,19 @@ function SalespersonField({
   );
 }
 
+/**
+ * Every navigation to /jobs/new mounts a fresh form, keyed by the location.
+ * The route keeps the same component instance across its own navigations, so
+ * without this "Save and Create Another" (and the notices' "Start a blank job")
+ * would land on a form still holding the last job's title, lines and any
+ * request or quote prefill. Nothing typed for one job carries into the next.
+ */
 export default function JobCreate() {
+  const location = useLocation();
+  return <JobCreateForm key={location.key} />;
+}
+
+function JobCreateForm() {
   const navigate = useNavigate();
   const isMobile = useIsMobile();
   const [searchParams] = useSearchParams();
@@ -600,7 +613,10 @@ export default function JobCreate() {
     }
   };
 
-  const handleSave = async () => {
+  // `next: "another"` is Save and Create Another: after a create it opens a
+  // blank form instead of the Jobs list. Call sites pass options explicitly,
+  // never the click event.
+  const handleSave = async (opts: { next?: "another" } = {}) => {
     // The editor is not rendered for a role that may not edit jobs, but this is
     // the function that writes, so it refuses on its own.
     if (editRefused) {
@@ -843,6 +859,11 @@ export default function JobCreate() {
     }
     if (isEditMode) {
       navigate(`/jobs/${editId}`);
+    } else if (opts.next === "another") {
+      // Blank: no ?customer, ?requestId or ?quoteId, so a work order or quote
+      // is never linked to a second job by accident. replace keeps Back going
+      // to the page the office came from.
+      navigate("/jobs/new", { replace: true });
     } else {
       navigate("/jobs");
     }
@@ -1303,7 +1324,7 @@ export default function JobCreate() {
               Cancel
             </Button>
             <div className="flex ml-auto">
-              <Button onClick={handleSave} disabled={saving} className="gap-1.5">
+              <Button onClick={() => void handleSave()} disabled={saving} className="gap-1.5">
                 {saving ? "Saving..." : "Update Job"}
               </Button>
             </div>
@@ -1597,7 +1618,7 @@ export default function JobCreate() {
         )}>
           <Button variant="outline" onClick={() => navigate(-1)}>Cancel</Button>
           <div className="flex ml-auto">
-            <Button onClick={handleSave} disabled={saving} className="rounded-r-none gap-1.5">
+            <Button onClick={() => void handleSave()} disabled={saving} className="rounded-r-none gap-1.5">
               {saving ? "Saving..." : "Save Job"}
             </Button>
             <DropdownMenu>
@@ -1608,14 +1629,25 @@ export default function JobCreate() {
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-56">
                 <div className="px-2 py-1.5 text-xs font-medium text-muted-foreground">Save and...</div>
-                <DropdownMenuItem onClick={handleSave} className="gap-2 cursor-pointer">
+                <DropdownMenuItem onClick={() => void handleSave({ next: "another" })} className="gap-2 cursor-pointer">
                   <Copy className="h-4 w-4 text-muted-foreground" /> Create Another
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={handleSave} className="gap-2 cursor-pointer">
-                  <Mail className="h-4 w-4 text-muted-foreground" /> Email Booking Confirmation
+                {/* Both used to run the plain save and send nothing. Shown
+                    disabled, with the job page's reasons written out: a phone
+                    cannot hover a tooltip. */}
+                <DropdownMenuItem disabled className="gap-2 items-start">
+                  <Mail className="h-4 w-4 text-muted-foreground mt-0.5" />
+                  <span className="flex flex-col">
+                    <span>Email Booking Confirmation</span>
+                    <span className="text-xs text-muted-foreground">{JOB_ACTION_UNAVAILABLE.email_confirmation}</span>
+                  </span>
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={handleSave} className="gap-2 cursor-pointer">
-                  <MessageSquare className="h-4 w-4 text-muted-foreground" /> Text Booking Confirmation
+                <DropdownMenuItem disabled className="gap-2 items-start">
+                  <MessageSquare className="h-4 w-4 text-muted-foreground mt-0.5" />
+                  <span className="flex flex-col">
+                    <span>Text Booking Confirmation</span>
+                    <span className="text-xs text-muted-foreground">{JOB_ACTION_UNAVAILABLE.text_confirmation}</span>
+                  </span>
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>

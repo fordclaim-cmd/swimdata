@@ -57,6 +57,7 @@ import { JobPhotos } from "@/components/JobPhotos";
 import ScheduleVisitDialog from "@/components/ScheduleVisitDialog";
 import ActivityFeedSheet from "@/components/ActivityFeedSheet";
 import { openTimeEntryKey } from "@/hooks/useOpenJobTimeEntry";
+import { JOB_ACTION_UNAVAILABLE } from "@/components/job/job-action-reasons";
 
 import JobOverviewHeader, {
   type JobClientSummary,
@@ -1567,13 +1568,13 @@ export default function JobDetail() {
         key: "text_confirmation",
         enabled: false,
         visible: true,
-        disabledReason: "This app doesn't send SMS.",
+        disabledReason: JOB_ACTION_UNAVAILABLE.text_confirmation,
       },
       {
         key: "email_confirmation",
         enabled: false,
         visible: true,
-        disabledReason: "There's no booking-confirmation template for jobs yet.",
+        disabledReason: JOB_ACTION_UNAVAILABLE.email_confirmation,
       },
       {
         key: "collect_signature",
