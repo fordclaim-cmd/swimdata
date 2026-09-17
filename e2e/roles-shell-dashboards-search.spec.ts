@@ -1707,6 +1707,64 @@ test.describe("report exports", () => {
     expect(ours[0]?.[dueCol]).toBe("246.00");
     expect(sent.status).toBe("sent");
   });
+
+  test("Work Order → Quote times a conversion to the quote it became, not to the order's last edit", async ({
+    signedIn: owner,
+  }) => {
+    // One converted order, created ten days ago and quoted 51 hours later: two
+    // whole days even across a daylight-saving change. Its updated_at is now,
+    // which is what the figure used to measure (10 days).
+    const createdMs = Date.now() - 10 * 86_400_000;
+    const created = new Date(createdMs).toISOString();
+    const quoted = new Date(createdMs + 51 * 3_600_000).toISOString();
+    const stub = {
+      id: "00000000-0000-4000-8000-00000000e29a",
+      title: "E2E stage timing",
+      status: "converted",
+      customer_id: null,
+      requested_date: null,
+      scheduled_date: null,
+      created_at: created,
+      updated_at: new Date().toISOString(),
+      quotes: [{ created_at: quoted }],
+      jobs: [],
+    };
+
+    // The REAL read runs first, so PostgREST resolves whatever embeds Reports
+    // asks for under the owner's JWT and RLS; only the body the page sees is
+    // replaced. Nothing is seeded and nothing is written.
+    const realReads: Array<{ status: number; body: string }> = [];
+    await owner.route(/\/rest\/v1\/work_orders\?/, async (route) => {
+      const url = decodeURIComponent(route.request().url());
+      if (
+        route.request().method() !== "GET" ||
+        !url.includes("select=id,title,status,customer_id,requested_date,scheduled_date,created_at")
+      ) {
+        return route.fallback();
+      }
+      const real = await route.fetch().catch(() => null);
+      if (!real) return;
+      realReads.push({ status: real.status(), body: real.ok() ? "" : await real.text() });
+      await route.fulfill({ response: real, json: [stub] });
+    });
+
+    await owner.goto("/reports");
+    await expect.poll(() => realReads.length, { timeout: 60_000 }).toBeGreaterThan(0);
+    expect(
+      realReads.filter((r) => r.status < 200 || r.status >= 300),
+      `PostgREST refused the work_orders read with quotes(created_at),jobs(created_at): ${realReads
+        .map((r) => `${r.status} ${r.body}`)
+        .join(" | ")}`,
+    ).toEqual([]);
+    await expect(owner.getByText("Total Revenue", { exact: true }).first()).toBeVisible({ timeout: 60_000 });
+
+    const main = owner.locator("main.app-main");
+    await main.getByRole("button", { name: "Pipeline", exact: true }).click();
+    // The label is unique in Reports.tsx; its row's parent is the KpiCard, so
+    // the Quote → Job card beside it cannot satisfy this by coincidence.
+    const card = main.getByText("Work Order → Quote", { exact: true }).locator("xpath=../..");
+    await expect(card.getByText(/^Avg -?\d+d in stage$/)).toHaveText("Avg 2d in stage");
+  });
 });
 
 /* ══════════════════════════════════════════════════════════════════════════

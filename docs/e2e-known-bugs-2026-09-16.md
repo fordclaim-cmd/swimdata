@@ -1599,7 +1599,9 @@ On a quote, Print or Save PDF asks for a new window, which the iOS app refuses, 
 - **Claims:** `T-roles-shell-dashboards-search-36`, `T-roles-shell-dashboards-search-38`, `S-rp-print-pdf-native`
 - **Tests:** e2e/roles-shell-dashboards-search.spec.ts > iOS shell print and download > Print or Save PDF on a quote tells the person something when no print window opens (mobile); e2e/roles-shell-dashboards-search.spec.ts > iOS shell print and download > the phone work order, job and invoice print entries exist and avoid window.print (mobile)
 
-### XC-29 · low · The Reports figure 'Avg days in stage' for Work Order to Quote grows whenever a converted work order is edited later
+### ~~XC-29 · low · The Reports figure 'Avg days in stage' for Work Order to Quote grows whenever a converted work order is edited later~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** Reports reads each work order with `quotes(created_at), jobs(created_at)` and times a conversion to the first quote or job made from it (new src/lib/work-order-conversion.ts). QuoteCreate and JobCreate record that link before they flip the order to converted, and nothing else converts one, so no column or migration was needed. Converted orders with nothing linked (46 of 57 in production, all seed data) are left out of the average rather than timed by their last edit; a job older than its order counts as 0 days. The Insights 'Lead conversion time' card shows this same work-order figure under a lead label; the label was not changed. New e2e: report exports > Work Order → Quote times a conversion to the quote it became, which runs the real embed through PostgREST before substituting the body.
 
 Time to conversion is measured as last-updated minus created. Any later change to a converted work order, such as a route-order write or an edit, moves its last-updated time, so the average overstates how long conversion took.
 
