@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { jobPrefillDepositCreditCents } from "@/lib/job-invoice-money";
 import {
+  depositBilledOnJobInvoice,
   officeDepositRefusal,
+  officeJobInvoicedRefusal,
   portalDepositPanel,
   portalQuoteDepositStanding,
 } from "../../../supabase/functions/_shared/quote-deposit-open";
@@ -20,6 +23,9 @@ import {
  *     invoice exists is credited by no invoice.
  *   - office: declined and expired (archived) are refused, with the way back
  *     (Mark as Approved) in the message. Draft and converted stay collectable.
+ *   - both: once a job made from the quote has an invoice that is not void, no
+ *     deposit is taken at all. A deposit is credited only by an invoice created
+ *     after it, so one taken then reduces nothing and the homeowner pays twice.
  */
 
 const QUOTE_STATUS_ENUM = ["draft", "sent", "viewed", "approved", "declined", "expired", "converted"] as const;
@@ -117,5 +123,46 @@ describe("portalDepositPanel: what the quote page's deposit panel shows", () => 
     expect(panel({ inFlightCents: 10000, remainingCents: 0 })).toBe("in_flight");
     expect(panel({ paidCents: 4000, inFlightCents: 6000, remainingCents: 0 })).toBe("in_flight");
     expect(panel({ inFlightCents: 10000, remainingCents: 0, status: "converted" })).toBe("in_flight");
+  });
+});
+
+describe("depositBilledOnJobInvoice: whether the quote's job has already billed the work", () => {
+  it("is not billed while the job has no invoice, or only void ones", () => {
+    expect(depositBilledOnJobInvoice([])).toBe(false);
+    expect(depositBilledOnJobInvoice(["void"])).toBe(false);
+    expect(depositBilledOnJobInvoice(["void", "void"])).toBe(false);
+  });
+
+  it("is billed by any live invoice, paid or not, and by one whose status could not be read", () => {
+    for (const list of [["draft"], ["sent"], ["partial"], ["paid"], ["refunded"], ["bad_debt"], ["partially_refunded"], ["void", "sent"], [null], [undefined]]) {
+      expect(depositBilledOnJobInvoice(list), JSON.stringify(list)).toBe(true);
+    }
+  });
+
+  it("agrees with Create Invoice about when a quote's deposit has already been billed", () => {
+    // jobPrefillDepositCreditCents stops crediting the quote's deposit on a job
+    // invoice with no prefilled line once the job has a live invoice. That is the
+    // moment a new deposit would be credited by no invoice, so the portal and the
+    // office refuse from exactly the same point.
+    const lists: Array<Array<string | null>> = [
+      [], ["void"], ["void", "void"], ["draft"], ["sent"], ["partial"], ["paid"], ["refunded"], ["bad_debt"],
+      ["partially_refunded"], ["void", "sent"], ["void", "paid"], [null],
+    ];
+    for (const list of lists) {
+      const jobInvoices = list.map((status) => ({ status, amount_paid: 0 }));
+      const prefillStillCredits = jobPrefillDepositCreditCents({ prefilledLineCount: 0, jobInvoices, quoteDepositPaidCents: 100 }) > 0;
+      expect(depositBilledOnJobInvoice(list), JSON.stringify(list)).toBe(!prefillStillCredits);
+    }
+  });
+});
+
+describe("officeJobInvoicedRefusal: what the office is told", () => {
+  it("refuses with its own code on every status, and says where to collect instead", () => {
+    for (const s of [...QUOTE_STATUS_ENUM, null]) {
+      const r = officeJobInvoicedRefusal(s);
+      expect(r, String(s)).toMatchObject({ code: "quote_job_invoiced", quote_status: s ?? "unknown" });
+      expect(r.error).toMatch(/already been invoiced/);
+      expect(r.error).toMatch(/job's invoice/);
+    }
   });
 });

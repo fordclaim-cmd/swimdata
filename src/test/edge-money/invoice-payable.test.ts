@@ -6,12 +6,16 @@ import {
   heldPaymentNotice,
   isPayableInvoiceStatus,
   officeNotificationAddress,
+  PORTAL_OPEN_INTENT_STATUSES,
   portalChargeableCents,
   portalInFlightListCreatedGte,
   portalInvoiceInFlightCents,
   portalInvoiceListGroup,
   portalInvoiceStanding,
   portalPaymentMethods,
+  portalReplayedIntentUnusable,
+  portalStaleIntentsToCancel,
+  portalSucceededIntentIdsToCheck,
   settledPaymentDisposition,
 } from "../../../supabase/functions/_shared/invoice-payable";
 
@@ -258,6 +262,135 @@ describe("a bank payment still clearing on an invoice (IP-07)", () => {
     it("charges nothing while the whole balance is clearing", () => {
       expect(portalChargeableCents(5000, 5000)).toEqual({ kind: "in_flight", inFlightCents: 5000 });
       expect(portalChargeableCents(5000, 6000)).toEqual({ kind: "in_flight", inFlightCents: 6000 });
+    });
+  });
+
+  // An intent with its id, as the Stripe list returns every one.
+  const pid = (id: string, status: string, amount: number, metadata: Record<string, string> = {}) => ({ id, status, amount, metadata });
+  const portal = (extra: Record<string, string> = {}) => ({ invoice_id: INVOICE, source: "client_portal", base_amount_cents: "5000", ...extra });
+
+  describe("portalInvoiceInFlightCents with what is booked: a succeeded intent counts until it is written down", () => {
+    const none = { bookedIntentIds: new Set<string>(), stampedIntentId: null };
+
+    it("counts an unbooked succeeded intent for this invoice by its base, beside the processing ones", () => {
+      const intents = [pid("pi_ok", "succeeded", 5150, portal({ surcharge_cents: "150" })), pid("pi_ach", "processing", 2000, portal({ base_amount_cents: "2000" }))];
+      expect(portalInvoiceInFlightCents(INVOICE, intents, none)).toBe(7000);
+    });
+
+    it("does not count a succeeded intent that has a payments row, or that the invoice is stamped with", () => {
+      const intents = [pid("pi_booked", "succeeded", 5000, portal()), pid("pi_stamped", "succeeded", 3000, portal({ base_amount_cents: "3000" }))];
+      expect(portalInvoiceInFlightCents(INVOICE, intents, { bookedIntentIds: new Set(["pi_booked"]), stampedIntentId: "pi_stamped" })).toBe(0);
+    });
+
+    it("does not count a succeeded batch intent or one for another invoice", () => {
+      const intents = [
+        pid("pi_batch", "succeeded", 7000, portal({ type: "invoice_payment_batch" })),
+        pid("pi_other", "succeeded", 9000, { invoice_id: OTHER, base_amount_cents: "9000" }),
+        pid("pi_quote", "succeeded", 4000, { quote_id: INVOICE, base_amount_cents: "4000" }),
+      ];
+      expect(portalInvoiceInFlightCents(INVOICE, intents, none)).toBe(0);
+    });
+
+    it("counts an unbooked succeeded intent whatever minted it, since the ledger row is what says it landed", () => {
+      expect(portalInvoiceInFlightCents(INVOICE, [pid("pi_auto", "succeeded", 5000, { invoice_id: INVOICE, source: "autopay" })], none)).toBe(5000);
+    });
+
+    it("counts a succeeded intent with no id, which cannot be shown to be booked", () => {
+      expect(portalInvoiceInFlightCents(INVOICE, [{ status: "succeeded", amount: 2500, metadata: portal({ base_amount_cents: "2500" }) }], none)).toBe(2500);
+    });
+
+    it("without what is booked, counts processing only, as before", () => {
+      const intents = [pid("pi_ok", "succeeded", 5000, portal()), pid("pi_ach", "processing", 2000, portal({ base_amount_cents: "2000" }))];
+      expect(portalInvoiceInFlightCents(INVOICE, intents)).toBe(2000);
+    });
+
+    it("still answers null for a list longer than the cap", () => {
+      const long = Array.from({ length: PORTAL_IN_FLIGHT_LIST_CAP + 1 }, (_, i) => pid(`pi_${i}`, "canceled", 100, portal()));
+      expect(portalInvoiceInFlightCents(INVOICE, long, none)).toBeNull();
+    });
+  });
+
+  describe("portalSucceededIntentIdsToCheck: which succeeded intents to look for in the ledger", () => {
+    it("lists succeeded intents for this invoice once each, never a batch, another invoice or the stamped one", () => {
+      const intents = [
+        pid("pi_a", "succeeded", 5000, portal()),
+        pid("pi_a", "succeeded", 5000, portal()),
+        pid("pi_b", "succeeded", 5000, { invoice_id: INVOICE, source: "autopay" }),
+        pid("pi_stamped", "succeeded", 5000, portal()),
+        pid("pi_batch", "succeeded", 5000, portal({ type: "invoice_payment_batch" })),
+        pid("pi_other", "succeeded", 5000, { invoice_id: OTHER }),
+        pid("pi_proc", "processing", 5000, portal()),
+        pid("pi_open", "requires_payment_method", 5000, portal()),
+        { status: "succeeded", amount: 5000, metadata: portal() },
+      ];
+      expect(portalSucceededIntentIdsToCheck(INVOICE, intents, "pi_stamped")).toEqual(["pi_a", "pi_b"]);
+      expect(portalSucceededIntentIdsToCheck(INVOICE, [], null)).toEqual([]);
+    });
+  });
+
+  describe("portalStaleIntentsToCancel: which open portal forms a payment makes a second debit", () => {
+    it("names the open statuses a client_secret can still be confirmed in", () => {
+      expect([...PORTAL_OPEN_INTENT_STATUSES]).toEqual(["requires_payment_method", "requires_confirmation", "requires_action"]);
+    });
+
+    it("with nothing to keep, cancels every open portal intent for this invoice except the one paying", () => {
+      const intents = [
+        pid("pi_paying", "processing", 5000, portal()),
+        pid("pi_rpm", "requires_payment_method", 5000, portal()),
+        pid("pi_rc", "requires_confirmation", 5150, portal({ surcharge_cents: "150" })),
+        pid("pi_ra", "requires_action", 5000, portal()),
+        pid("pi_rpm", "requires_payment_method", 5000, portal()),
+      ];
+      expect(portalStaleIntentsToCancel(INVOICE, intents, { keepAtOrBelowCents: 0, exceptIntentId: "pi_paying" })).toEqual(["pi_rpm", "pi_rc", "pi_ra"]);
+    });
+
+    it("never cancels the confirming intent, even while it is still open", () => {
+      const intents = [pid("pi_paying", "requires_action", 5000, portal())];
+      expect(portalStaleIntentsToCancel(INVOICE, intents, { keepAtOrBelowCents: 0, exceptIntentId: "pi_paying" })).toEqual([]);
+    });
+
+    it("never cancels an office intent, a batch, a deposit, another invoice's, or one with no id", () => {
+      const intents = [
+        pid("pi_auto", "requires_payment_method", 5000, { invoice_id: INVOICE, source: "autopay", base_amount_cents: "5000" }),
+        pid("pi_unlabelled", "requires_payment_method", 5000, { invoice_id: INVOICE, base_amount_cents: "5000" }),
+        pid("pi_batch", "requires_payment_method", 5000, portal({ type: "invoice_payment_batch" })),
+        pid("pi_deposit", "requires_payment_method", 5000, { quote_id: INVOICE, source: "client_portal_deposit" }),
+        pid("pi_other", "requires_payment_method", 5000, { invoice_id: OTHER, source: "client_portal" }),
+        { status: "requires_payment_method", amount: 5000, metadata: portal() },
+      ];
+      expect(portalStaleIntentsToCancel(INVOICE, intents, { keepAtOrBelowCents: 0, exceptIntentId: null })).toEqual([]);
+    });
+
+    it("never cancels an intent that is processing, succeeded or already canceled", () => {
+      const intents = [pid("pi_p", "processing", 5000, portal()), pid("pi_s", "succeeded", 5000, portal()), pid("pi_c", "canceled", 5000, portal())];
+      expect(portalStaleIntentsToCancel(INVOICE, intents, { keepAtOrBelowCents: 0, exceptIntentId: null })).toEqual([]);
+    });
+
+    it("keeps a form minted for no more than is chargeable now, and cancels one minted for more", () => {
+      const intents = [
+        pid("pi_exact", "requires_payment_method", 3000, portal({ base_amount_cents: "3000" })),
+        pid("pi_less", "requires_payment_method", 2000, portal({ base_amount_cents: "2000" })),
+        pid("pi_more", "requires_payment_method", 5000, portal({ base_amount_cents: "5000" })),
+        // No usable base: judged on the intent amount, as the in-flight sum is.
+        pid("pi_nobase", "requires_payment_method", 3090, { invoice_id: INVOICE, source: "client_portal" }),
+      ];
+      expect(portalStaleIntentsToCancel(INVOICE, intents, { keepAtOrBelowCents: 3000, exceptIntentId: null })).toEqual(["pi_more", "pi_nobase"]);
+    });
+  });
+
+  describe("portalReplayedIntentUnusable: an idempotent create that handed back a dead intent", () => {
+    it("is unusable when the list shows that intent canceled, processing or succeeded", () => {
+      for (const status of ["canceled", "processing", "succeeded"]) {
+        expect(portalReplayedIntentUnusable("pi_1", [pid("pi_1", status, 5000, portal())]), status).toBe(true);
+      }
+    });
+
+    it("is usable when the list shows it open, or does not show it at all", () => {
+      for (const status of PORTAL_OPEN_INTENT_STATUSES) {
+        expect(portalReplayedIntentUnusable("pi_1", [pid("pi_1", status, 5000, portal())]), status).toBe(false);
+      }
+      expect(portalReplayedIntentUnusable("pi_new", [pid("pi_1", "canceled", 5000, portal())])).toBe(false);
+      expect(portalReplayedIntentUnusable("pi_new", [])).toBe(false);
     });
   });
 });

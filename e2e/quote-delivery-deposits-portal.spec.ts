@@ -1244,7 +1244,7 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
 
     for (const [quote, says] of [
       [declined, /You declined this quote, so no deposit is due/],
-      [converted, /already been turned into a job, so no deposit is due/],
+      [converted, /This quote is now a job, so no deposit is due here/],
     ] as const) {
       await page.goto(`/portal/${token}?quote=${quote.id}`);
       await expect(page.getByRole("heading", { name: quote.subject, exact: true })).toBeVisible({ timeout: 30_000 });

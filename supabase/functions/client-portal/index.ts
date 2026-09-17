@@ -17,14 +17,16 @@ import {
   heldPaymentNotice,
   PORTAL_IN_FLIGHT_LIST_CAP,
   portalChargeableCents,
-  type PortalInFlightIntent,
   portalInFlightListCreatedGte,
   portalInvoiceInFlightCents,
   portalInvoiceStanding,
   portalPaymentMethods,
+  portalReplayedIntentUnusable,
+  portalStaleIntentsToCancel,
+  portalSucceededIntentIdsToCheck,
 } from "../_shared/invoice-payable.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
-import { portalQuoteDepositStanding } from "../_shared/quote-deposit-open.ts";
+import { depositBilledOnJobInvoice, portalQuoteDepositStanding } from "../_shared/quote-deposit-open.ts";
 import { portalQuoteAnswer, portalQuoteDepositOnFile, portalQuoteHidden } from "../_shared/portal-quote-answer.ts";
 import {
   PORTAL_SAVABLE_METHOD_TYPES,
@@ -457,13 +459,14 @@ async function getStripe(companyId: string): Promise<Stripe> {
 }
 
 /**
- * Cents of this invoice already clearing at Stripe, on the customer the invoice
- * names, or null when that could not be established (IP-07).
+ * The PaymentIntents on the Stripe customer an invoice names, or null when they
+ * could not all be read (IP-07).
  *
  * A portal bank payment comes back "processing" and settles days later, and
  * until then amount_paid is unchanged, so a reopened invoice was charged its
- * whole balance a second time. This lists the customer's intents and sums the
- * processing ones for this invoice (_shared/invoice-payable.ts decides which).
+ * whole balance a second time. create_payment_intent reads this list to know
+ * what is clearing, and it and confirm_payment read it to find other open forms
+ * for the invoice (_shared/invoice-payable.ts decides which intents count).
  *
  * The list is bounded by the invoice's own created_at, never by a window back
  * from now, because an intent minted weeks ago can still be confirmed today. It
@@ -472,31 +475,90 @@ async function getStripe(companyId: string): Promise<Stripe> {
  * "nothing is clearing": that is the answer that charges twice, exactly as with
  * depositHoldCents.
  */
-async function portalInvoiceInFlightRead(
+async function listPortalInvoiceIntents(
   stripe: Stripe,
   customer: string,
   invoice: { id: string; created_at: string | null },
-): Promise<number | null> {
+): Promise<Stripe.PaymentIntent[] | null> {
   const gte = portalInFlightListCreatedGte(invoice.created_at);
-  let intents: PortalInFlightIntent[];
+  let intents: Stripe.PaymentIntent[];
   try {
     intents = await stripe.paymentIntents
       .list({ customer, limit: 100, ...(gte !== null ? { created: { gte } } : {}) })
       .autoPagingToArray({ limit: PORTAL_IN_FLIGHT_LIST_CAP + 1 });
   } catch (e) {
-    console.error("[client-portal] in-flight payment read failed; refusing to mint an invoice intent", {
+    console.error("[client-portal] could not list this invoice's payment intents", {
       invoiceId: invoice.id, customer, error: e instanceof Error ? e.message : String(e),
     });
     return null;
   }
-  const cents = portalInvoiceInFlightCents(invoice.id, intents);
-  if (cents === null) {
-    console.error("[client-portal] in-flight list truncated; refusing to mint an invoice intent", {
+  if (intents.length > PORTAL_IN_FLIGHT_LIST_CAP) {
+    console.error("[client-portal] this invoice's payment intent list was truncated; not trusting it", {
       invoiceId: invoice.id, customer, count: intents.length, cap: PORTAL_IN_FLIGHT_LIST_CAP,
     });
     return null;
   }
-  return cents;
+  return intents;
+}
+
+/**
+ * Which of these intent ids already have a payments row, or null when the
+ * ledger could not be read (IP-07 review).
+ *
+ * A succeeded intent counts as clearing until it is booked, so a failed read
+ * must never be taken as "none booked" either: that direction would refuse or
+ * shrink a payment rather than double it, but it would do so on a guess.
+ *
+ * Deliberately NOT filtered by company_id, for the reason confirm_payment's
+ * ledger guard gives: an intent id is globally unique, and these were listed
+ * through the tenant's own connected client, so a company filter could only
+ * hide a row and make booked money look unbooked.
+ */
+async function readBookedIntentIds(ids: string[]): Promise<Set<string> | null> {
+  const booked = new Set<string>();
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100);
+    const { data: rows, error: rowsErr } = await supabase
+      .from("payments")
+      .select("stripe_payment_intent_id")
+      .in("stripe_payment_intent_id", chunk);
+    if (rowsErr) {
+      console.error("[client-portal] could not read which payment intents are booked", { count: ids.length, error: rowsErr });
+      return null;
+    }
+    for (const row of (rows || []) as Array<{ stripe_payment_intent_id: string | null }>) {
+      if (row.stripe_payment_intent_id) booked.add(row.stripe_payment_intent_id);
+    }
+  }
+  return booked;
+}
+
+/**
+ * Cancel open portal intents for an invoice, so a form another tab or device
+ * still holds can no longer debit the homeowner (IP-07 review). A
+ * PaymentIntent's client_secret never expires, and stripe.confirmPayment goes
+ * straight to Stripe, so nothing on this server sees that second confirm.
+ *
+ * Best effort, and it never throws. By the time it runs either a payment has
+ * already moved money (confirm_payment) or the answer to the homeowner does not
+ * depend on it (create_payment_intent). An intent confirmed in the moment
+ * between the list and the cancel refuses the cancel, and that is logged.
+ */
+async function cancelPortalIntents(
+  stripe: Stripe,
+  ids: string[],
+  context: { invoiceId: string; via: string },
+): Promise<void> {
+  for (const id of ids) {
+    try {
+      await stripe.paymentIntents.cancel(id, { cancellation_reason: "duplicate" });
+      console.log("[client-portal] cancelled an open payment form for this invoice", { ...context, paymentIntentId: id });
+    } catch (e) {
+      console.warn("[client-portal] could not cancel an open payment form for this invoice", {
+        ...context, paymentIntentId: id, error: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
 }
 
 /**
@@ -903,8 +965,9 @@ Deno.serve(async (req) => {
         .from("invoices")
         // accept_card and accept_ach are the invoice's own payment switches
         // (IP-21); without them every method reads as allowed.
-        // created_at bounds the in-flight read below (IP-07).
-        .select("id, stripe_invoice_id, stripe_customer_id, customer_id, amount_due, amount_paid, currency, status, accept_card, accept_ach, created_at")
+        // created_at bounds the in-flight read below (IP-07), and
+        // stripe_payment_intent_id is the intent a credit already stamped on it.
+        .select("id, stripe_invoice_id, stripe_customer_id, customer_id, amount_due, amount_paid, currency, status, accept_card, accept_ach, created_at, stripe_payment_intent_id")
         .eq("id", invoice_id)
         .eq("customer_id", customerId)
         .maybeSingle();
@@ -958,10 +1021,12 @@ Deno.serve(async (req) => {
       // was invisible to this guard from then on. It is a compare-and-set now,
       // and the intent is always minted on the customer that is stored.
       let stripeCustomerId: string;
-      let inFlightCents: number | null;
+      // The customer's intents. Undefined for a customer this request created
+      // seconds ago, which has none; null when the list could not be read.
+      let listed: Stripe.PaymentIntent[] | null | undefined;
       if (invoice.stripe_customer_id) {
         stripeCustomerId = invoice.stripe_customer_id;
-        inFlightCents = await portalInvoiceInFlightRead(stripe, stripeCustomerId, invoice);
+        listed = await listPortalInvoiceIntents(stripe, stripeCustomerId, invoice);
       } else {
         const { data: cust, error: custErr } = await supabase
           .from("customers")
@@ -1002,7 +1067,7 @@ Deno.serve(async (req) => {
           // This request created that customer seconds ago and no one else has
           // its id, so it has no intents and nothing on it can be clearing.
           stripeCustomerId = sc.id;
-          inFlightCents = 0;
+          listed = undefined;
         } else {
           // A concurrent request (a second tab) stored its own customer first.
           // Use that one, never the customer just created, and read what is
@@ -1023,16 +1088,62 @@ Deno.serve(async (req) => {
             companyId: portalCompanyId, invoiceId: invoice_id, unusedStripeCustomer: sc.id,
           });
           stripeCustomerId = stored.stripe_customer_id;
-          inFlightCents = await portalInvoiceInFlightRead(stripe, stripeCustomerId, invoice);
+          listed = await listPortalInvoiceIntents(stripe, stripeCustomerId, invoice);
         }
       }
-      if (inFlightCents === null) {
+      if (listed === null) {
         return json({ error: "Could not confirm whether a payment is already clearing; please try again" }, 503);
+      }
+      let inFlightCents = 0;
+      if (listed) {
+        // A succeeded intent counts as clearing until it is booked (IP-07
+        // review). For a portal bank payment the webhook is its only writer,
+        // and until a delivery lands amount_paid still shows the whole balance.
+        const toCheck = portalSucceededIntentIdsToCheck(invoice.id, listed, invoice.stripe_payment_intent_id);
+        let bookedIntentIds = new Set<string>();
+        if (toCheck.length > 0) {
+          const booked = await readBookedIntentIds(toCheck);
+          if (!booked) {
+            return json({ error: "Could not confirm whether a payment is already clearing; please try again" }, 503);
+          }
+          bookedIntentIds = booked;
+          const unbooked = toCheck.filter((id) => !bookedIntentIds.has(id));
+          if (unbooked.length > 0) {
+            // Money Stripe says arrived and nothing here has written down. It is
+            // held off the charge until it is, and the office should look.
+            console.warn("[client-portal] a succeeded payment on this invoice is not booked yet; counting it as clearing", {
+              companyId: portalCompanyId, invoiceId: invoice.id, paymentIntentIds: unbooked,
+            });
+          }
+        }
+        const cents = portalInvoiceInFlightCents(invoice.id, listed, {
+          bookedIntentIds,
+          stampedIntentId: invoice.stripe_payment_intent_id ?? null,
+        });
+        if (cents === null) {
+          return json({ error: "Could not confirm whether a payment is already clearing; please try again" }, 503);
+        }
+        inFlightCents = cents;
       }
       // What is clearing comes off what is charged, as the deposit path does
       // with required - paid - held. With all of it clearing there is nothing to
       // charge, and the page says so instead of offering Pay again.
       const chargeable = portalChargeableCents(remaining, inFlightCents);
+      if (listed) {
+        // Another tab's form asking for more than may be charged now would
+        // overpay, so it is cancelled before anything is answered. With the whole
+        // balance clearing that is every open portal form for the invoice. A form
+        // for no more than is chargeable keeps working, so two open tabs do not
+        // cancel each other on every method switch.
+        await cancelPortalIntents(
+          stripe,
+          portalStaleIntentsToCancel(invoice.id, listed, {
+            keepAtOrBelowCents: chargeable.kind === "charge" ? chargeable.cents : 0,
+            exceptIntentId: null,
+          }),
+          { invoiceId: invoice.id, via: "create_payment_intent" },
+        );
+      }
       if (chargeable.kind === "in_flight") {
         return json({
           error: "A bank payment for this invoice is still processing. Bank payments can take a few business days to clear, and nothing more is due until it does.",
@@ -1063,19 +1174,59 @@ Deno.serve(async (req) => {
       const surchargeCents = method === "card" ? Math.round(baseCents * CC_SURCHARGE_PCT) : 0;
       const chargeAmount = baseCents + surchargeCents;
 
-      const intent = await stripe.paymentIntents.create({
+      // One intent per invoice, amount, method, customer and save choice (IP-07
+      // review). Every call here minted a new intent, and each client_secret
+      // stays live, so two tabs opened from the same email held two forms that
+      // could each debit the balance. The key is a hash of the params, as on
+      // create_deposit_payment_intent, so the same request hands back the same
+      // intent and a genuinely different one gets its own.
+      const intentParams = {
         amount: chargeAmount,
         currency: (invoice.currency || "usd").toLowerCase(),
         customer: stripeCustomerId,
         payment_method_types: [method],
-        setup_future_usage: save_method ? "off_session" : undefined,
+        setup_future_usage: save_method ? "off_session" as const : undefined,
         metadata: {
           invoice_id: invoice.id,
           source: "client_portal",
           base_amount_cents: String(baseCents),
           surcharge_cents: String(surchargeCents),
         },
-      });
+      };
+      const intentKey = `portal-invoice-pi-${invoice.id}-${await paramsFingerprint(intentParams)}`;
+      let intent: Stripe.PaymentIntent;
+      try {
+        intent = await stripe.paymentIntents.create(intentParams, { idempotencyKey: intentKey });
+      } catch (e) {
+        if (isIdempotencyConflict(e)) {
+          console.error("[client-portal] invoice intent idempotency key collided even though it is derived from the params; retrying without it", {
+            companyId: portalCompanyId, customerId, invoiceId: invoice.id, key: intentKey,
+            error: e instanceof Error ? e.message : String(e),
+          });
+          intent = await stripe.paymentIntents.create(intentParams);
+        } else {
+          console.error("[client-portal] could not create the invoice payment intent", {
+            companyId: portalCompanyId, customerId, invoiceId: invoice.id, chargeAmount,
+            error: e instanceof Error ? e.message : String(e),
+          });
+          return json({
+            error: "We could not start this payment. Please try again in a moment.",
+            code: "invoice_intent_failed",
+          }, 502);
+        }
+      }
+      // Stripe replays a key's first answer for a day, even when that intent has
+      // since been cancelled (by a payment in another tab, above or in
+      // confirm_payment). A form on it could never be confirmed, so mint a fresh
+      // one. The list read before the cancels above can only show an intent
+      // cancelled earlier; one cancelled just now asked for more than these
+      // params, so it cannot be their replay.
+      if (listed && portalReplayedIntentUnusable(intent.id, listed)) {
+        console.warn("[client-portal] the idempotent create replayed an intent that can no longer be confirmed; minting a new one", {
+          companyId: portalCompanyId, invoiceId: invoice.id, replayedPaymentIntentId: intent.id,
+        });
+        intent = await stripe.paymentIntents.create(intentParams);
+      }
 
       return json({
         client_secret: intent.client_secret,
@@ -1101,8 +1252,9 @@ Deno.serve(async (req) => {
         // where a held payment is written down. Without status every payment
         // here would be held, and nothing but invoice-payable-wiring.test.ts
         // would notice. stripe_payment_intent_id is how a credit the webhook
-        // already made is recognised (IP-02).
-        .select("id, company_id, customer_id, invoice_number, amount_due, amount_paid, status, notes, stripe_payment_intent_id")
+        // already made is recognised (IP-02). stripe_customer_id and created_at
+        // find the invoice's other open payment forms (IP-07 review).
+        .select("id, company_id, customer_id, invoice_number, amount_due, amount_paid, status, notes, stripe_payment_intent_id, stripe_customer_id, created_at")
         .eq("id", invoiceId)
         .eq("customer_id", customerId)
         .maybeSingle();
@@ -1136,6 +1288,28 @@ Deno.serve(async (req) => {
           paymentMethodId: saving.paymentMethodId,
           via: "confirm_payment",
         });
+      }
+      // This payment has moved money, so every other open portal form for the
+      // invoice is now a second debit waiting to happen: a second tab, or the
+      // phone the emailed link was first opened on. Its client_secret never
+      // expires and stripe.confirmPayment would not ask this server, so cancel
+      // them (IP-07 review). Both customers are listed, the one the invoice
+      // names and the one this intent is on, in case an older path left them
+      // different. A list or cancel failure is logged and never changes the
+      // answer: the money has already moved.
+      if (intent.status === "processing" || intent.status === "succeeded") {
+        const intentCustomer = typeof intent.customer === "string" ? intent.customer : intent.customer?.id ?? null;
+        const siblingCustomers = [...new Set([invoice.stripe_customer_id, intentCustomer])]
+          .filter((c): c is string => typeof c === "string" && c !== "");
+        for (const siblingCustomer of siblingCustomers) {
+          const listed = await listPortalInvoiceIntents(stripe, siblingCustomer, invoice);
+          if (!listed) continue;
+          await cancelPortalIntents(
+            stripe,
+            portalStaleIntentsToCancel(invoice.id, listed, { keepAtOrBelowCents: 0, exceptIntentId: intent.id }),
+            { invoiceId: invoice.id, via: "confirm_payment" },
+          );
+        }
       }
       if (intent.status === "succeeded") {
         // This action is re-entrant — a refresh or a double submit calls it
@@ -1783,6 +1957,44 @@ Deno.serve(async (req) => {
           code: "quote_not_payable",
           status: depositStanding.status,
         }, 409);
+      }
+      // A job made from this quote that has already been invoiced (QT-02). A
+      // deposit is credited only by an invoice created after it, so one paid now
+      // would come off no invoice and the homeowner would pay that money twice.
+      // Status cannot tell: an approved or sent quote can have a job without
+      // being converted. Trashed jobs are not excluded, because their invoices
+      // still bill. See _shared/quote-deposit-open.ts.
+      /* soft-delete-ok: a trashed job made from this quote can still have a live invoice that billed its work */
+      const { data: quoteJobs, error: quoteJobsErr } = await supabase
+        .from("jobs")
+        .select("id")
+        .eq("quote_id", quote.id)
+        .eq("company_id", portalCompanyId);
+      if (quoteJobsErr) {
+        console.error("[client-portal] quote's job lookup failed; refusing to create a deposit intent", {
+          companyId: portalCompanyId, customerId, quoteId: quote.id, error: quoteJobsErr,
+        });
+        return json({ error: "Could not load this quote; please try again" }, 503);
+      }
+      if (quoteJobs && quoteJobs.length > 0) {
+        const jobIds = quoteJobs.map((j: { id: string }) => j.id);
+        const { data: jobInvoices, error: jobInvoicesErr } = await supabase
+          .from("invoices")
+          .select("status")
+          .in("job_id", jobIds)
+          .eq("company_id", portalCompanyId);
+        if (jobInvoicesErr) {
+          console.error("[client-portal] quote's job invoice lookup failed; refusing to create a deposit intent", {
+            companyId: portalCompanyId, customerId, quoteId: quote.id, error: jobInvoicesErr,
+          });
+          return json({ error: "Could not load this quote; please try again" }, 503);
+        }
+        if (depositBilledOnJobInvoice((jobInvoices || []).map((i: { status: string | null }) => i.status))) {
+          return json({
+            error: "Work on this quote has already been invoiced, so no deposit is due here. Anything owed is on that invoice.",
+            code: "quote_deposit_billed_on_invoice",
+          }, 409);
+        }
       }
       if (quote.deposit_mode !== "deposit" || !quote.deposit_value)
         return json({ error: "No deposit required for this quote" }, 400);

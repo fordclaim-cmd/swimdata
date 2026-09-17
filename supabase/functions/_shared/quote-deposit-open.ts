@@ -19,12 +19,23 @@
  *   - The OFFICE refuses declined and expired (shown as "Archived") quotes, and
  *     says how to go ahead: mark the quote Approved first. Draft stays
  *     collectable, for a deposit taken in person before the quote is sent, and
- *     so does converted, where the office can see the job and its invoice.
+ *     so does converted, but only while the job has no live invoice (below).
+ *
+ * And one rule both sides share. A deposit is credited only by an invoice
+ * created after it: InvoiceCreate's prefill reads quotes.deposit_paid_cents when
+ * it builds the job's invoice (src/lib/job-invoice-money.ts). Once any job made
+ * from the quote has an invoice that is not void, a new deposit becomes its own
+ * paid "Deposit for Quote" invoice and reduces nothing, so the homeowner pays
+ * that money twice. Status cannot tell: JobCreate gives an approved or sent quote
+ * a job without converting it. So the portal and the office both refuse a
+ * deposit once the quote's job is invoiced, and the remedy is to collect on the
+ * job's invoice. depositBilledOnJobInvoice uses the same billed-or-not test as
+ * the prefill, and quote-deposit-open.test.ts pins that the two agree.
  *
  * It sits under supabase/functions/_shared/ with no imports, so the Deno
  * functions and the Vite pages load the same file, and
  * src/test/edge-money/quote-deposit-open.test.ts tests it directly.
- * quote-deposit-open-wiring.test.ts holds the four callers to asking it.
+ * quote-deposit-open-wiring.test.ts holds the callers to asking it.
  */
 
 export type PortalQuoteDepositStanding =
@@ -77,6 +88,31 @@ export function officeDepositRefusal(status: string | null | undefined): OfficeD
     code: "quote_not_collectable",
     quote_status: typeof status === "string" && status ? status : "unknown",
     error: "This quote's status could not be read; no deposit was taken.",
+  };
+}
+
+/**
+ * Whether a job made from the quote has already billed its work: any invoice on
+ * those jobs that is not void, paid or not. A void invoice billed nothing, so
+ * its replacement will carry the deposit. A status that could not be read counts
+ * as billed, because refusing a deposit is loud where a double bill is silent.
+ */
+export function depositBilledOnJobInvoice(jobInvoiceStatuses: ReadonlyArray<string | null | undefined>): boolean {
+  return jobInvoiceStatuses.some((status) => status !== "void");
+}
+
+export interface OfficeJobInvoicedRefusal {
+  code: "quote_job_invoiced";
+  quote_status: string;
+  error: string;
+}
+
+/** What collect-deposit answers when the quote's job has already been invoiced. */
+export function officeJobInvoicedRefusal(status: string | null | undefined): OfficeJobInvoicedRefusal {
+  return {
+    code: "quote_job_invoiced",
+    quote_status: typeof status === "string" && status ? status : "unknown",
+    error: "This quote's job has already been invoiced, so a deposit taken here would not come off that invoice. Collect the payment on the job's invoice instead.",
   };
 }
 

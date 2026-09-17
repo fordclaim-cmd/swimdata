@@ -29,7 +29,20 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 
-type ConfirmResult = { error?: { message: string }; paymentIntent?: { id: string; status: string } };
+type ConfirmResult = {
+  error?: { message: string; type?: string; code?: string; payment_intent?: { id: string; status: string } };
+  paymentIntent?: { id: string; status: string };
+};
+
+/** What Stripe.js answers for confirming an intent the server has since cancelled. */
+const canceledIntentError = (id: string): ConfirmResult => ({
+  error: {
+    type: "invalid_request_error",
+    code: "payment_intent_unexpected_state",
+    message: "This PaymentIntent's payment_method could not be updated because it has a status of canceled.",
+    payment_intent: { id, status: "canceled" },
+  },
+});
 
 const stripeState = vi.hoisted(() => ({
   confirmPayment: (() => Promise.resolve({})) as () => Promise<ConfirmResult>,
@@ -293,6 +306,15 @@ describe("paying a quote deposit", () => {
     expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
   });
 
+  it("a cancelled deposit intent is still reported as a failed payment: only invoice intents are cancelled for a sibling payment", async () => {
+    installFetch({ get_quote: () => quoteAnswer({}), create_deposit_payment_intent: depositIntent });
+    stripeState.confirmPayment = () => Promise.resolve(canceledIntentError("pi_bank"));
+    await openQuote();
+    await waitFor(() => expect(renderedSecret()).toBe("pi_bank_secret"));
+    await userEvent.click(screen.getByRole("button", { name: "Pay $100.00" }));
+    await waitFor(() => expect(toasts.some((t) => t.title === "Payment failed")).toBe(true));
+  });
+
   it("ticking Save asks for a deposit intent that saves the method, and renders that one", async () => {
     installFetch({ get_quote: () => quoteAnswer({}), create_deposit_payment_intent: depositIntent });
     await openQuote();
@@ -392,6 +414,72 @@ describe("paying an invoice", () => {
     expect(screen.getByTestId("payment-element")).toBeInTheDocument();
     await act(async () => confirming.resolve({ error: { message: "Your card was declined." } }));
     await waitFor(() => expect(cardButton()).not.toBeDisabled());
+  });
+
+  it("a form cancelled because a bank payment from another tab is clearing re-reads the invoice and says so, with no failure", async () => {
+    // The other tab's payment went to processing, and confirm_payment cancelled
+    // this tab's intent. Asked again, create_payment_intent answers that the
+    // whole balance is clearing.
+    let clearing = false;
+    installFetch({
+      get_invoice: invoiceAnswer,
+      create_payment_intent: (b) =>
+        clearing
+          ? {
+              status: 409,
+              json: { error: "A bank payment for this invoice is still processing.", code: "invoice_payment_in_flight", in_flight_cents: 5000 },
+            }
+          : invoiceIntent(b),
+    });
+    stripeState.confirmPayment = () => {
+      clearing = true;
+      return Promise.resolve(canceledIntentError("pi_inv_bank"));
+    };
+    await openInvoice();
+    await waitFor(() => expect(renderedSecret()).toBe("pi_inv_bank_secret"));
+    const readsBefore = callsTo("get_invoice").length;
+    await userEvent.click(screen.getByRole("button", { name: "Pay $50.00" }));
+    await screen.findByText(/A bank payment for this invoice is still processing/);
+    expect(callsTo("get_invoice").length).toBeGreaterThan(readsBefore);
+    expect(callsTo("create_payment_intent")).toHaveLength(2);
+    expect(callsTo("confirm_payment")).toEqual([]);
+    expect(screen.queryByRole("button", { name: /^Pay \$/ })).toBeNull();
+    expect(screen.queryByTestId("payment-element")).toBeNull();
+    expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
+  });
+
+  it("a form cancelled because the invoice was paid elsewhere shows it paid", async () => {
+    let settled = false;
+    installFetch({
+      get_invoice: () => {
+        const answer = invoiceAnswer();
+        if (!settled) return answer;
+        const json = answer.json as { invoice: Json };
+        return ok({ ...json, invoice: { ...json.invoice, status: "paid", amount_paid: 5000 } });
+      },
+      create_payment_intent: (b) => invoiceIntent(b),
+    });
+    stripeState.confirmPayment = () => {
+      settled = true;
+      return Promise.resolve(canceledIntentError("pi_inv_bank"));
+    };
+    await openInvoice();
+    await waitFor(() => expect(renderedSecret()).toBe("pi_inv_bank_secret"));
+    await userEvent.click(screen.getByRole("button", { name: "Pay $50.00" }));
+    await screen.findByText("This invoice has been paid. Thank you!");
+    expect(callsTo("create_payment_intent")).toHaveLength(1);
+    expect(toasts.filter((t) => t.variant === "destructive")).toEqual([]);
+  });
+
+  it("any other confirm error is still reported as a failed payment", async () => {
+    installFetch({ get_invoice: invoiceAnswer, create_payment_intent: (b) => invoiceIntent(b) });
+    stripeState.confirmPayment = () => Promise.resolve({ error: { type: "card_error", code: "card_declined", message: "Your card was declined." } });
+    await openInvoice();
+    await waitFor(() => expect(renderedSecret()).toBe("pi_inv_bank_secret"));
+    const readsBefore = callsTo("get_invoice").length;
+    await userEvent.click(screen.getByRole("button", { name: "Pay $50.00" }));
+    await waitFor(() => expect(toasts.some((t) => t.title === "Payment failed")).toBe(true));
+    expect(callsTo("get_invoice")).toHaveLength(readsBefore);
   });
 });
 

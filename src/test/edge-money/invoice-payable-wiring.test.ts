@@ -126,7 +126,7 @@ describe("client-portal", () => {
 
     const stripeCreate = at(block, "stripe.paymentIntents.create(", "create_payment_intent");
     const gate = at(block, "portalInvoiceStanding(", "create_payment_intent");
-    for (const needle of ["portalInvoiceInFlightRead(", "portalChargeableCents("]) {
+    for (const needle of ["listPortalInvoiceIntents(", "portalInvoiceInFlightCents(", "portalChargeableCents("]) {
       const i = at(block, needle, "create_payment_intent");
       expect(i, `${needle} must come after the payable gate`).toBeGreaterThan(gate);
       expect(i, `${needle} must come before the intent is minted`).toBeLessThan(stripeCreate);
@@ -150,12 +150,82 @@ describe("client-portal", () => {
     expect(block).not.toMatch(/\.update\(\{ stripe_customer_id: stripeCustomerId \}\)\.eq\("id", invoice_id\);/);
   });
 
-  it("the in-flight read is bounded by the invoice, reads one past the cap, and fails closed", () => {
+  it("create_payment_intent counts a succeeded payment as clearing until it is booked, and fails closed when it cannot tell (IP-07 review)", () => {
+    const block = portalAction("create_payment_intent");
+    expect(invoiceSelectColumns(block, "create_payment_intent"), "the stamped intent is not read").toContain("stripe_payment_intent_id");
+    const toCheck = at(block, "portalSucceededIntentIdsToCheck(", "create_payment_intent");
+    const booked = at(block, "readBookedIntentIds(", "create_payment_intent");
+    const sum = at(block, "portalInvoiceInFlightCents(", "create_payment_intent");
+    expect(toCheck).toBeLessThan(booked);
+    expect(booked, "the ledger must be read before the in-flight sum").toBeLessThan(sum);
+    const call = block.slice(sum, block.indexOf(");", sum));
+    expect(call, "the in-flight sum is not told what is booked").toMatch(/\bbookedIntentIds\b/);
+    expect(call).toContain("stampedIntentId: invoice.stripe_payment_intent_id");
+
+    const helper = slice(read(CLIENT_PORTAL), "async function readBookedIntentIds(", "async function cancelPortalIntents(", CLIENT_PORTAL);
+    expect(helper).toContain('.from("payments")');
+    expect(helper).toContain('.select("stripe_payment_intent_id")');
+    expect(helper).toContain('.in("stripe_payment_intent_id"');
+    expect(helper, "the ledger read's error is not checked").toMatch(/const \{ data: \w+, error: (\w+) \} = await supabase[\s\S]*if \(\1\)/);
+    expect(helper).toContain("return null;");
+  });
+
+  it("create_payment_intent cancels forms minted for more than is owed, before it refuses or mints, and mints idempotently (IP-07 review)", () => {
+    const block = portalAction("create_payment_intent");
+    const stale = at(block, "portalStaleIntentsToCancel(", "create_payment_intent");
+    const cancel = at(block, "cancelPortalIntents(", "create_payment_intent");
+    const refuse = at(block, 'code: "invoice_payment_in_flight"', "create_payment_intent");
+    const mint = at(block, "stripe.paymentIntents.create(", "create_payment_intent");
+    expect(at(block, "portalChargeableCents(", "create_payment_intent")).toBeLessThan(stale);
+    for (const i of [stale, cancel]) {
+      expect(i, "the cancel must run before the in-flight refusal").toBeLessThan(refuse);
+      expect(i, "the cancel must run before the intent is minted").toBeLessThan(mint);
+    }
+    const call = block.slice(stale, block.indexOf("})", stale));
+    expect(call).toContain("keepAtOrBelowCents:");
+    expect(call).toContain("exceptIntentId: null");
+
+    // One params object, hashed for the key and sent as is.
+    expect(block).toMatch(/const intentKey = `portal-invoice-pi-\$\{invoice\.id\}-\$\{await paramsFingerprint\(intentParams\)\}`/);
+    expect(block).toContain("stripe.paymentIntents.create(intentParams, { idempotencyKey: intentKey })");
+    expect(block).toContain("isIdempotencyConflict(");
+    expect(block).toContain('code: "invoice_intent_failed"');
+    // A replay of an intent cancelled since is minted again without the key.
+    expect(at(block, "portalReplayedIntentUnusable(", "create_payment_intent")).toBeGreaterThan(mint);
+  });
+
+  it("confirm_payment cancels every other open portal form for the invoice once a payment moved money (IP-07 review)", () => {
+    const block = portalAction("confirm_payment");
+    const columns = invoiceSelectColumns(block, "confirm_payment");
+    expect(columns).toContain("stripe_customer_id");
+    expect(columns).toContain("created_at");
+    const guard = at(block, 'if (intent.status === "processing" || intent.status === "succeeded") {', "confirm_payment");
+    const list = at(block, "listPortalInvoiceIntents(", "confirm_payment");
+    const stale = at(block, "portalStaleIntentsToCancel(", "confirm_payment");
+    const credit = at(block, 'if (intent.status === "succeeded") {', "confirm_payment");
+    expect(guard).toBeLessThan(list);
+    expect(list).toBeLessThan(stale);
+    expect(stale, "the cancel must run before the credit").toBeLessThan(credit);
+    const call = block.slice(stale, block.indexOf("})", stale));
+    expect(call).toContain("keepAtOrBelowCents: 0");
+    expect(call).toContain("exceptIntentId: intent.id");
+    expect(at(block, "cancelPortalIntents(", "confirm_payment")).toBeLessThan(credit);
+  });
+
+  it("a cancel never throws: the money has already moved", () => {
+    const helper = slice(read(CLIENT_PORTAL), "async function cancelPortalIntents(", "async function resolveCustomer(", CLIENT_PORTAL);
+    expect(helper).toContain('paymentIntents.cancel(');
+    expect(helper).toContain('cancellation_reason: "duplicate"');
+    expect(helper).toMatch(/try \{[\s\S]*\} catch/);
+    expect(helper).not.toMatch(/\bthrow\b/);
+  });
+
+  it("the intent list is bounded by the invoice, reads one past the cap, and fails closed", () => {
     const src = read(CLIENT_PORTAL);
-    const helper = slice(src, "async function portalInvoiceInFlightRead(", "async function resolveCustomer(", CLIENT_PORTAL);
+    const helper = slice(src, "async function listPortalInvoiceIntents(", "async function readBookedIntentIds(", CLIENT_PORTAL);
     expect(helper).toContain("portalInFlightListCreatedGte(invoice.created_at)");
     expect(helper).toContain("autoPagingToArray({ limit: PORTAL_IN_FLIGHT_LIST_CAP + 1 })");
-    expect(helper).toContain("portalInvoiceInFlightCents(");
+    expect(helper).toContain("> PORTAL_IN_FLIGHT_LIST_CAP");
     expect(helper).toContain("return null;");
     // PaymentIntents never expire, so a window measured back from now misses an
     // old intent confirmed today.
@@ -242,6 +312,16 @@ describe("the portal page", () => {
     expect(view).toMatch(/<MethodPicker [^>]*disabled=\{paying\}/);
     expect(view).toContain("onSubmittingChange={setPaying}");
     expect(view).toMatch(/\[data, payMethod, payable, savedMethod\]/);
+  });
+
+  it("a form whose intent was cancelled re-reads the invoice instead of reporting a failed payment (IP-07 review)", () => {
+    const page = read(PAGE);
+    const payForm = slice(page, "function PayForm(", "function QuotesList(", PAGE);
+    const branch = at(payForm, '"payment_intent_unexpected_state"', "PayForm");
+    expect(branch, "the stale-intent branch must come before the failure toast").toBeLessThan(at(payForm, 'title: "Payment failed"', "PayForm"));
+    expect(payForm).toContain("onIntentStale()");
+    const view = slice(page, "function InvoiceView(", "function PayForm(", PAGE);
+    expect(view).toContain("onIntentStale=");
   });
 
   it("tells the homeowner a bank payment is processing instead of offering Pay again (IP-07)", () => {
