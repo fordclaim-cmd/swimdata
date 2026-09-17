@@ -2,6 +2,7 @@
  * Rules a work order's conversions and edits follow. Pure, so the detail page,
  * both conversion forms and their tests share one reading of them.
  */
+import type { AppRole } from "@/hooks/useAuth";
 
 /** What a work order already became: its quotes, and its jobs that are not in the trash. */
 export interface WorkOrderConversions {
@@ -110,6 +111,39 @@ export function workOrderConvertPath(
   if (wo.property_id) params.set("location", wo.property_id);
   params.set("requestId", wo.id);
   return `/${kind === "quote" ? "quotes" : "jobs"}/new?${params}`;
+}
+
+/**
+ * Whether the viewer is offered the quote forms: Convert to Quote, and Open
+ * Quote on a converted work order. QuoteCreate and QuoteDetail send anyone but
+ * an admin or a manager to /home, so offering them to anyone else is a dead
+ * end.
+ */
+export function canOpenQuotes(role: AppRole | null | undefined): boolean {
+  return role === "admin" || role === "manager";
+}
+
+// The app roles the database lets delete a work order. Its role fence allows
+// owner, dispatcher and office, which are admin, manager and office here.
+export const WORK_ORDER_DELETE_ROLES: readonly AppRole[] = ["admin", "manager", "office"];
+
+/**
+ * Whether the viewer is offered Delete on a work order.
+ *
+ * Only a role the database lets delete gets it; a technician who created the
+ * work order was offered Delete and always got "You don't have permission".
+ * Within those roles an admin deletes any work order, and a manager or the
+ * office only one they created that has not been converted. That is stricter
+ * than the database on purpose: a converted work order is what its quote or
+ * job points back to.
+ */
+export function canDeleteWorkOrder(
+  viewer: { role: AppRole | null | undefined; userId?: string | null },
+  wo: { created_by: string | null; status: string },
+): boolean {
+  if (!viewer.role || !WORK_ORDER_DELETE_ROLES.includes(viewer.role)) return false;
+  if (viewer.role === "admin") return true;
+  return !!viewer.userId && viewer.userId === wo.created_by && wo.status !== "converted";
 }
 
 /** The service window New Work Order enforces, and every edit and reschedule with it. */

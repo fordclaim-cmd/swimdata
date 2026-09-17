@@ -132,6 +132,13 @@ export default function RequestCreate() {
   // and adding a pool on a client's page does not invalidate this key. So
   // anything that decides which pools a client has waits for the read made on
   // this mount (isFetchedAfterMount), as InvoiceCreate does for its job.
+  //
+  // Active properties only, as in JobCreate: an archived pool (the Pools page,
+  // a bulk archive, or archiving its client) is never offered or preselected.
+  // A client whose pools are all archived is then offered like a client with
+  // no pool, against their billing address. activePropertiesOf still checks
+  // `active`, which costs nothing and keeps that rule in one place if this read
+  // ever widens.
   const {
     data: allLocations = [],
     isSuccess: locationsSucceeded,
@@ -145,7 +152,13 @@ export default function RequestCreate() {
     refetchOnMount: "always",
     queryFn: async () =>
       await paginateAll<any>((from, to) =>
-        supabase.from("locations").select("id, name, address, city, state, zip, customer_id, active").order("name").order("id").range(from, to)
+        supabase
+          .from("locations")
+          .select("id, name, address, city, state, zip, customer_id, active")
+          .eq("active", true)
+          .order("name")
+          .order("id")
+          .range(from, to)
       ),
   });
   // isFetchedAfterMount is true after a failed read too, and while the retry of

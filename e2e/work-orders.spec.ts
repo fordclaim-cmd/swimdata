@@ -1057,10 +1057,6 @@ test.describe("work order list", () => {
   });
 
   test("the list badges, filters, searches, sorts and counts exactly what it loaded", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-0: search ignores the override address the Property column shows",
-    );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh, seeds } = await listBlock.get(browser, ti);
     const page = sh.owner.page;
@@ -1133,7 +1129,7 @@ test.describe("work order list", () => {
       await listSearch(page).fill(seeds.overrideStreet);
       await expect.soft(
         listHeading(page),
-        "searching the address a row displays finds nothing: search (Requests.tsx:164-169) ignores location_override and the customer's own address",
+        "searching the address a row displays finds nothing: search (src/lib/work-order-list-search.ts matchesWorkOrderSearch) ignores location_override and the customer's own address",
       ).toHaveText(resultsText(1), { timeout: 3_000 });
 
       // ── Sorting the seeded rows ───────────────────────────────────────────
@@ -1253,9 +1249,10 @@ test.describe("work order list", () => {
     expect(fresh[col("notes")], "the work order's comment thread").toContain(seeds.commentBody);
     expect(Number(fresh[col("notes_count")])).toBe(1);
     expect(fresh[col("email")]).toBe(sh.client.email);
-    // original_note (Requests.tsx:341) reads r.notes, a column work_orders never
-    // had, so it is always blank; the request text itself is exported in
-    // `description`, asserted above, so nothing is lost from the file.
+    // The request text is exported in `description`, asserted above. The
+    // original_note column read r.notes, which work_orders never had, so it was
+    // always blank and is gone.
+    expect(header, "original_note was always blank").not.toContain("original_note");
 
     const override = byId.get(seeds.wo.override.id) ?? [];
     expect(override[col("property")]).toContain(seeds.overrideStreet);
@@ -1564,10 +1561,6 @@ test.describe("new work order form", () => {
   });
 
   test("Add new property creates the property the form then uses, and an inactive property leaves the picker", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-4: the New Work Order picker still offers a property that has been made inactive (archived pool)",
-    );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh } = await createBlock.get(browser, ti);
     test.skip(!sh.property, PLAN_LIMIT);
@@ -1640,7 +1633,7 @@ test.describe("new work order form", () => {
     await expect(page.getByText("No results found").or(pickerOption(page, nickname).first())).toBeVisible();
     await expect.soft(
       pickerOption(page, nickname),
-      "an inactive property is offered for a new work order: the locations read (RequestCreate.tsx:128) has no active filter",
+      "an inactive property is offered for a new work order: the ['all-locations'] read in RequestCreate.tsx has no active filter",
     ).toHaveCount(0);
     await page.keyboard.press("Escape");
   });
@@ -2220,7 +2213,7 @@ test.describe("detail view and editing", () => {
   test("the detail page shows the work order, its request text, and who created and last updated it", async ({ browser }, ti) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-work-orders-7: every work order's footer reads 'Updated … by System', because work_orders has no updated_by column",
+      "Known bug T-work-orders-7: work_orders records no updated_by until the held migration 20260917150000_work_orders_record_who_last_changed_them.sql is applied; until then the footer names no one for the last change",
     );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh, seeds } = await detailBlock.get(browser, ti);
@@ -2248,12 +2241,11 @@ test.describe("detail view and editing", () => {
       await expect(updated).toBeVisible();
       await expect.soft(
         updated,
-        "every work order reads 'Updated … by System': RequestDetail.tsx:175/:858 read updated_by, which work_orders does not have",
+        "the footer says 'by System' for the last change: RequestDetail.tsx's footer must name someone only when work_orders.updated_by is set",
       ).not.toHaveText(/by System$/, { timeout: 5_000 });
       // The original request text is work_orders.description, asserted visible
-      // above. The separate 'Original note' box (WorkOrderNotes legacyNotes) reads
-      // request.notes, a column this schema never had, so it is dead UI rather than
-      // missing data -- demanding that box would demand the description twice.
+      // above. The 'Original note' box that read request.notes, a column this
+      // schema never had, is gone.
       expect(schemaFaults, schemaFaults.join("\n")).toEqual([]);
     } finally {
       page.off("response", onResponse);
@@ -2670,10 +2662,6 @@ test.describe("roles on the detail page", () => {
   });
 
   test("a technician reschedules only, cannot delete, and can convert to a job", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-15: a technician is offered Delete on their own work order, which the database always refuses, and Convert to Quote, which bounces them to /home",
-    );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     test.skip(!hasCreds("tech"), NO_TECH);
     const { sh } = await rolesBlock.get(browser, ti);
@@ -2723,7 +2711,7 @@ test.describe("roles on the detail page", () => {
     // Every viewer gets the status select.
     await expect(statusTrigger(page)).toHaveText("New");
 
-    // ── Delete: offered by the UI, refused by the database ────────────────────
+    // ── Delete: refused by the database, so not offered either ────────────────
     await moreButton(page).click();
     await expect(page.getByRole("menuitem", { name: "Convert to Job" })).toBeVisible();
     const quoteOffered = (await page.getByRole("menuitem", { name: "Convert to Quote" }).count()) > 0;
@@ -2750,7 +2738,7 @@ test.describe("roles on the detail page", () => {
     ).toBe(1);
     expect.soft(
       deleteOffered,
-      "a technician is offered Delete on their own work order, which the database refuses: RequestDetail.tsx:494 and role_fence disagree",
+      "a technician is offered Delete on their own work order, which the database refuses: canDeleteWorkOrder (src/lib/work-order-rules.ts) and role_fence disagree",
     ).toBe(false);
 
     // ── Convert to Quote ──────────────────────────────────────────────────────
@@ -2887,10 +2875,6 @@ test.describe("notes and custom fields", () => {
   });
 
   test("typing into a custom field survives the values load, and Save upserts on field_id,entity_id", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-19: while a work order's custom field values are still loading, whatever the user types into a custom field is wiped on every render",
-    );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh, seeds } = await notesBlock.get(browser, ti);
     const page = sh.owner.page;
@@ -2935,7 +2919,7 @@ test.describe("notes and custom fields", () => {
       await page.waitForTimeout(1_500);
       expect.soft(
         await field.inputValue().catch(() => ""),
-        "what was typed is wiped while the values load: WorkOrderCustomFields.tsx:234 defaults rows to a fresh [] every render and the effect at :250 resets the form on each one",
+        "what was typed is wiped while the values load: WorkOrderCustomFields.tsx must not reseed the form from a values read that has not landed",
       ).toBe(typed);
 
       await expect.poll(() => firstReadDone, { timeout: 20_000 }).toBe(true);

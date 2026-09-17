@@ -32,6 +32,9 @@ import { fetchWorkOrderConversions } from "@/lib/work-order-conversion";
 import {
   SERVICE_TIME_WINDOW,
   SERVICE_TIME_WINDOW_MESSAGE,
+  WORK_ORDER_DELETE_ROLES,
+  canDeleteWorkOrder,
+  canOpenQuotes,
   isWorkOrderConverted,
   serviceTimeInWindow,
   workOrderConvertPath,
@@ -99,7 +102,7 @@ export default function RequestDetail() {
   const queryClient = useQueryClient();
   // Read-only is decided by the role alone. usePermissions().isReadOnly also
   // covers technicians, who may update a work order, so it is not used here.
-  const { user, isAdmin, isManager, isReporter } = useAuth();
+  const { user, role, isAdmin, isManager, isReporter } = useAuth();
   // Technicians are the only role limited to "reschedule only" — anyone else
   // the work order is assigned to (office, sales, repairman, contractor…) can
   // fully edit it, including linking the property.
@@ -175,13 +178,15 @@ export default function RequestDetail() {
     enabled: !!id,
   });
 
-  // Live customer locations (for picker)
+  // Live customer locations (for picker). Every pool of the client, archived
+  // ones included: the edit form filters on render so the pool this work order
+  // is already linked to stays listed (see the Saved select below).
   const { data: customerLocations = [] } = useQuery({
     queryKey: ["customer-locations-for-request", request?.customer_id],
     queryFn: async () => {
       const { data, error: locationsError } = await supabase
         .from("locations")
-        .select("id, name, address, city, state, zip")
+        .select("id, name, address, city, state, zip, active")
         .eq("customer_id", request.customer_id)
         .order("name");
       if (locationsError) throw locationsError;
@@ -352,12 +357,12 @@ export default function RequestDetail() {
   };
 
   const handleDelete = async () => {
-    const isOwner = !!request?.created_by && user?.id === request.created_by;
-    const isConverted = request?.status === "converted";
-    const allowed = isAdmin || (isOwner && !isConverted);
-    if (!allowed) {
+    if (!request || !canDeleteWorkOrder({ role, userId: user?.id }, request)) {
+      const isOwner = !!request?.created_by && user?.id === request.created_by;
       toast.error(
-        isOwner
+        !role || !WORK_ORDER_DELETE_ROLES.includes(role)
+          ? "Only an owner, a manager or the office can delete a work order."
+          : isOwner
           ? "This work order has been converted. Only an admin can delete it."
           : "Only the work order's owner or an admin can delete it."
       );
@@ -365,10 +370,10 @@ export default function RequestDetail() {
     }
     if (!confirm("Are you sure you want to delete this work order?")) return;
     // .select("id") because a refused delete is a zero-row SUCCESS in
-    // Postgres. The UI guard above lets a tech through when they created the
-    // work order, but the RLS role fence can still say no -- and without
-    // reading the rows back this toasted "Work order deleted" and navigated
-    // away from a work order that was still there.
+    // Postgres. The guard above follows the database's role fence, but a
+    // policy can still say no (the row changed hands, or the fence moved), and
+    // without reading the rows back this toasted "Work order deleted" and
+    // navigated away from a work order that was still there.
     const { data: deleted, error } = await supabase
       .from("work_orders")
       .delete()
@@ -463,13 +468,14 @@ export default function RequestDetail() {
   // one never flashes the item. A failed read offers it; the form's own check
   // just before it saves is the fence and refuses.
   const conversionsKnown = conversions !== undefined || conversionsFailed;
-  const canConvertToQuote = canWrite && conversionsKnown && !isConverted;
+  // QuoteCreate and QuoteDetail send anyone but an admin or a manager to
+  // /home, so only they are offered the way to either.
+  const canConvertToQuote = canWrite && canOpenQuotes(role) && conversionsKnown && !isConverted;
   const canConvertToJob = canWrite && conversionsKnown && !isConverted;
-  // QuoteDetail sends anyone but an admin or a manager to /home, so only they
-  // are offered the way there.
-  const openQuotes = isConverted && (isAdmin || isManager) ? conversions?.quotes ?? [] : [];
+  const openQuotes = isConverted && canOpenQuotes(role) ? conversions?.quotes ?? [] : [];
   const openJobs = isConverted ? conversions?.jobs ?? [] : [];
-  const canDelete = canWrite && (isAdmin || (user?.id === request.created_by && request.status !== "converted"));
+  // Only a role the database lets delete a work order is offered Delete.
+  const canDelete = canWrite && canDeleteWorkOrder({ role, userId: user?.id }, request);
   const hasConvertItems = canConvertToQuote || canConvertToJob || openQuotes.length > 0 || openJobs.length > 0;
   const quoteLabel = (q: { quote_number: number | null }) => (q.quote_number != null ? `Open Quote #${q.quote_number}` : "Open Quote");
   const jobLabel = (j: { job_number: number | null }) => (j.job_number != null ? `Open Job #${j.job_number}` : "Open Job");
@@ -750,11 +756,18 @@ export default function RequestDetail() {
                             {customer.status === "lead" ? "Lead address" : "Customer address"}: {[customer.address, customer.city, customer.state].filter(Boolean).join(", ")}
                           </SelectItem>
                         )}
-                        {customerLocations.map((l: any) => (
-                          <SelectItem key={l.id} value={l.id}>
-                            {l.name} — {[l.address, l.city, l.state].filter(Boolean).join(", ") || "no address"}
-                          </SelectItem>
-                        ))}
+                        {/* An archived pool is not offered for a new link, as in
+                            New Work Order and JobCreate. The pool this work order
+                            already points at stays listed, marked, or the select
+                            would go blank and a title-only edit would read as
+                            unlinking it. */}
+                        {customerLocations
+                          .filter((l) => l.active !== false || l.id === request.property_id)
+                          .map((l) => (
+                            <SelectItem key={l.id} value={l.id}>
+                              {l.name}{l.active === false ? " (archived)" : ""} — {[l.address, l.city, l.state].filter(Boolean).join(", ") || "no address"}
+                            </SelectItem>
+                          ))}
                       </SelectContent>
                     </Select>
                     <p className="text-[11px] text-muted-foreground mt-1">Updates only reflect on this work order. Source records are untouched.</p>
@@ -982,7 +995,7 @@ export default function RequestDetail() {
         {/* Work Order Notes */}
         <div className="md:order-8">
           {!editing && (
-            <WorkOrderNotes requestId={id!} legacyNotes={(request as any).notes} />
+            <WorkOrderNotes requestId={id!} />
           )}
         </div>
 
@@ -993,9 +1006,19 @@ export default function RequestDetail() {
             Created {format(new Date(request.created_at), "MMM d, yyyy 'at' h:mm a")}
             {" · by "}<span className="text-foreground font-medium">{actorName(request.created_by)}</span>
           </p>
+          {/* Names someone only when the work order records who changed it.
+              Until the held migration adding work_orders.updated_by is
+              applied the column does not exist, and after it updated_by is
+              null for a row last changed by the service role, the portal or
+              cron, or before the trigger existed. Neither case means
+              "System", which is what every footer used to say. */}
           <p>
             Updated {format(new Date(request.updated_at), "MMM d, yyyy 'at' h:mm a")}
-            {" · by "}<span className="text-foreground font-medium">{actorName(request.updated_by)}</span>
+            {request.updated_by && (
+              <>
+                {" · by "}<span className="text-foreground font-medium">{actorName(request.updated_by)}</span>
+              </>
+            )}
           </p>
         </div>
       </div>

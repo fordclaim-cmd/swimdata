@@ -8,9 +8,14 @@
  * and a form must read a typed 'null' as "no client chosen".
  * WO-10: an edit or a reschedule keeps to the 6:00 AM to 8:00 PM window the
  * create form enforces.
+ * WO-14: Convert to Quote and Delete are offered only to roles that can finish
+ * them: QuoteCreate admits an admin or a manager, and the database deletes a
+ * work order only for an owner, a dispatcher or the office.
  */
 import { describe, it, expect } from "vitest";
 import {
+  canDeleteWorkOrder,
+  canOpenQuotes,
   conversionRefusal,
   isWorkOrderConverted,
   serviceTimeInWindow,
@@ -139,5 +144,44 @@ describe("serviceTimeInWindow", () => {
 
   it("refuses anything outside the window, and anything that is not a time", () => {
     for (const t of ["05:59", "20:01", "20:00:30", "23:00", "25:00", "abc"]) expect(serviceTimeInWindow(t), t).toBe(false);
+  });
+});
+
+describe("canOpenQuotes", () => {
+  it("is true only for an admin or a manager", () => {
+    expect(canOpenQuotes("admin")).toBe(true);
+    expect(canOpenQuotes("manager")).toBe(true);
+    for (const role of ["office", "agent", "reporter", null] as const) expect(canOpenQuotes(role), String(role)).toBe(false);
+  });
+});
+
+describe("canDeleteWorkOrder", () => {
+  const mine = (status: string) => ({ created_by: "u-1", status });
+  const theirs = (status: string) => ({ created_by: "someone-else", status });
+
+  it("lets an admin delete any work order, converted or not", () => {
+    for (const wo of [mine("new"), theirs("new"), theirs("converted"), { created_by: null, status: "closed" }]) {
+      expect(canDeleteWorkOrder({ role: "admin", userId: "u-1" }, wo)).toBe(true);
+    }
+  });
+
+  it("lets a manager or the office delete only their own unconverted work order", () => {
+    for (const role of ["manager", "office"] as const) {
+      expect(canDeleteWorkOrder({ role, userId: "u-1" }, mine("new")), `${role} own`).toBe(true);
+      expect(canDeleteWorkOrder({ role, userId: "u-1" }, mine("converted")), `${role} own converted`).toBe(false);
+      expect(canDeleteWorkOrder({ role, userId: "u-1" }, theirs("new")), `${role} someone else's`).toBe(false);
+    }
+  });
+
+  it("never offers an agent or a read-only seat a delete the database refuses, even on their own work order", () => {
+    for (const role of ["agent", "reporter", null] as const) {
+      expect(canDeleteWorkOrder({ role, userId: "u-1" }, mine("new")), String(role)).toBe(false);
+      expect(canDeleteWorkOrder({ role, userId: "u-1" }, theirs("new")), String(role)).toBe(false);
+    }
+  });
+
+  it("does not treat a missing creator and a missing viewer as the same person", () => {
+    expect(canDeleteWorkOrder({ role: "office", userId: null }, { created_by: null, status: "new" })).toBe(false);
+    expect(canDeleteWorkOrder({ role: "manager" }, { created_by: null, status: "new" })).toBe(false);
   });
 });

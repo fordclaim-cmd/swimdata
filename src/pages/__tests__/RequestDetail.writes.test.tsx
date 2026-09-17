@@ -10,6 +10,13 @@
  *   Convert.
  * WO-09: a work order with no client links to the job form without customer=.
  * WO-10: an edit or a technician's reschedule keeps to 6:00 AM to 8:00 PM.
+ * WO-11: the footer names who last changed the work order only when that is
+ *   recorded. work_orders had no updated_by, so every footer said "by System".
+ * WO-14: Convert to Quote is offered only to an admin or a manager (QuoteCreate
+ *   sends anyone else to /home), and Delete only to a role the database lets
+ *   delete a work order.
+ * WO-15: the edit form offers no archived pool for a new link, but keeps the
+ *   one the work order is already on.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
@@ -244,5 +251,114 @@ describe("the service time window", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(mocks.toast.error).toHaveBeenCalledWith(SERVICE_TIME_WINDOW_MESSAGE));
     expect(fakeDb.updates.filter((u) => u.table === "work_orders")).toEqual([]);
+  });
+});
+
+describe("the footer", () => {
+  /** The Updated line, once the creator's name has resolved (the actor read has landed). */
+  async function updatedLine() {
+    await waitFor(() => expect(screen.getByText(/^Created /).textContent).toContain("by Owner One"));
+    return screen.getByText(/^Updated /);
+  }
+
+  it("(i) names nobody for the last change when the work order does not record who made it", async () => {
+    seed({ updated_by: null });
+    const first = renderPage();
+    let line = await updatedLine();
+    expect(line.textContent).not.toContain("by System");
+    expect(line.textContent).not.toContain(" · by ");
+    first.unmount();
+
+    // Before the held migration work_orders has no updated_by column at all.
+    seed();
+    delete fakeDb.rows.work_orders[0].updated_by;
+    renderPage();
+    line = await updatedLine();
+    expect(line.textContent).not.toContain("by System");
+    expect(line.textContent).not.toContain(" · by ");
+  });
+
+  it("(ii) names the person when the work order records who last changed it", async () => {
+    seed({ updated_by: "tech-1" });
+    renderPage();
+    await waitFor(() => expect(screen.getByText(/^Updated /).textContent).toContain("· by Tech One"));
+  });
+});
+
+describe("what each role is offered", () => {
+  it("(j) a technician is offered Convert to Job and Archive on their own work order, but not Convert to Quote or Delete", async () => {
+    mocks.auth.current = { user: { id: "tech-1" }, isAdmin: false, isManager: false, isReporter: false, role: "agent" };
+    seed({ created_by: "tech-1", assigned_to: "tech-1" });
+    fakeDb.rpc.get_own_agent_type = "technician";
+    const user = setupUser();
+    renderPage();
+    const sheet = await openSheet(user);
+    expect(await sheet.findByRole("button", { name: /Convert to Job/ })).toBeInTheDocument();
+    expect(sheet.getByRole("button", { name: /Archive/ })).toBeInTheDocument();
+    expect(sheet.queryByRole("button", { name: /Convert to Quote/ })).toBeNull();
+    expect(sheet.queryByRole("button", { name: /Delete/ })).toBeNull();
+  });
+
+  it("(k) the office is offered Delete on its own work order, but not Convert to Quote", async () => {
+    mocks.auth.current = { user: { id: "office-1" }, isAdmin: false, isManager: false, isReporter: false, role: "office" };
+    seed({ created_by: "office-1" });
+    const user = setupUser();
+    renderPage();
+    const sheet = await openSheet(user);
+    expect(await sheet.findByRole("button", { name: /Convert to Job/ })).toBeInTheDocument();
+    expect(sheet.getByRole("button", { name: /Delete/ })).toBeInTheDocument();
+    expect(sheet.queryByRole("button", { name: /Convert to Quote/ })).toBeNull();
+  });
+
+  it("(l) a manager is offered Convert to Quote, and Delete only on a work order they created", async () => {
+    mocks.auth.current = { user: { id: "mgr-1" }, isAdmin: false, isManager: true, isReporter: false, role: "manager" };
+    seed({ created_by: "mgr-1" });
+    const user = setupUser();
+    const own = renderPage();
+    let sheet = await openSheet(user);
+    expect(await sheet.findByRole("button", { name: /Convert to Quote/ })).toBeInTheDocument();
+    expect(sheet.getByRole("button", { name: /Delete/ })).toBeInTheDocument();
+    own.unmount();
+
+    seed({ created_by: "owner-1" });
+    renderPage();
+    sheet = await openSheet(user);
+    expect(await sheet.findByRole("button", { name: /Convert to Quote/ })).toBeInTheDocument();
+    expect(sheet.queryByRole("button", { name: /Delete/ })).toBeNull();
+  });
+});
+
+describe("the edit form's saved locations", () => {
+  it("(m) offers no archived pool, but keeps and marks the archived pool the work order is already on", async () => {
+    seed({ property_id: "p-old" });
+    const place = { customer_id: CLIENT, address: "1 Pool Rd", city: "Jupiter", state: "FL", zip: "33458" };
+    fakeDb.rows.locations = [
+      { id: "p-1", name: "Pool A", active: true, ...place },
+      { id: "p-old", name: "Old Pool", active: false, ...place },
+      { id: "p-gone", name: "Gone Pool", active: false, ...place },
+    ];
+    const user = setupUser();
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: /^Edit$/ }));
+
+    // Selected, not blank: a title-only edit must not read as unlinking it.
+    const picker = await comboboxWith(/Old Pool/);
+    await user.click(picker);
+    expect(await screen.findByRole("option", { name: /^Pool A — / })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /^Old Pool \(archived\) — / })).toBeInTheDocument();
+    expect(screen.queryAllByRole("option").filter((o) => /Gone Pool/.test(o.textContent ?? ""))).toEqual([]);
+    await user.keyboard("{Escape}");
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(mocks.toast.success).toHaveBeenCalledWith("Work order updated"));
+    const saved = fakeDb.updates.filter((u) => u.table === "work_orders");
+    expect(saved).toHaveLength(1);
+    expect(saved[0].values.property_id).toBe("p-old");
+
+    // The harness returns every column whatever is selected, so only the logged
+    // select proves the real read carries the column the filter depends on.
+    const locationReads = fakeDb.log.filter((entry) => entry.startsWith("locations:select:"));
+    expect(locationReads.length).toBeGreaterThan(0);
+    expect(locationReads.every((entry) => /\bactive\b/.test(entry.slice("locations:select:".length)))).toBe(true);
   });
 });
