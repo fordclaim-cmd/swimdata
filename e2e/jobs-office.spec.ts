@@ -1521,6 +1521,11 @@ test.describe("job form", () => {
     const priced = await seedJob(page, cust.id, `${tag} priced`, { scheduled_date: localDate(50), estimated_cost: 150, actual_cost: 50, description: `${tag} priced line` });
     const zero = await seedJob(page, cust.id, `${tag} zero`, { scheduled_date: localDate(55), description: `${tag} keep this description` });
     const team = await seedJob(page, cust.id, `${tag} team`, { scheduled_date: localDate(60) });
+    // A crew with no lead, the shape ScheduleVisitDialog writes.
+    const crew = await crewMember(page);
+    const crewOnly = await seedJob(page, cust.id, `${tag} crew no lead`, { scheduled_date: localDate(65) });
+    await insertRow(page, "job_team_members", { job_id: crewOnly.id, agent_id: crew.user_id });
+    disposeRest(`job_team_members?job_id=eq.${crewOnly.id}`);
 
     const openEdit = async (job: JobRow) => {
       await page.goto(`/jobs/new?edit=${job.id}`);
@@ -1571,6 +1576,17 @@ test.describe("job form", () => {
     await openEdit(zero);
     const zeroAfter = await update(zero, `${zero.title} edited`);
     expect.soft(zeroAfter.description, "editing a zero-priced job erased its description").toBe(zero.description);
+
+    // ── A lead-less crew stays lead-less. The tech already has the visit as a
+    // stop, so promoting them on a title-only save would add the job beside it.
+    await openEdit(crewOnly);
+    const crewOnlyAfter = await update(crewOnly, `${crewOnly.title} edited`);
+    expect.soft(
+      crewOnlyAfter.assigned_agent_id,
+      "a title-only save promoted a lead-less crew to the job's lead, which puts the job on their route next to the visit they already have",
+    ).toBeNull();
+    const crewOnlyRows = (await restSelect(page, `job_team_members?select=agent_id&job_id=eq.${crewOnly.id}`)) as Array<{ agent_id: string }>;
+    expect.soft(crewOnlyRows.map((r) => r.agent_id), "a title-only save changed a lead-less job's crew").toEqual([crew.user_id]);
 
     // ── Every team chip is saved, not just the first.
     await openEdit(team);
@@ -1876,6 +1892,10 @@ test.describe("job assignment", () => {
     expect((await remove).status(), "the team delete was rejected").toBeLessThan(300);
     const removed = await pollUntil(() => teamRows(jobA.id), (r) => r.length === 0, 15_000);
     expect(removed, "unchecking did not delete the job_team_members row").toEqual([]);
+    expect(
+      (await readJob(page, jobA.id))?.assigned_agent_id ?? null,
+      "removing the only team member left the job on their route",
+    ).toBeNull();
     await page.keyboard.press("Escape");
 
     // ── A job assigned in the form.
@@ -1888,6 +1908,54 @@ test.describe("job assignment", () => {
         "a job assigned to a tech in the form shows 'None assigned' — the card reads only job_team_members",
       )
       .toHaveCount(0);
+
+    // ── Removing that lead. They have no crew row, so the lead write is the
+    // whole change and no crew DELETE is sent.
+    const teamDeletes: string[] = [];
+    const noteTeamDelete = (req: Request) => {
+      if (req.method() === "DELETE" && /\/rest\/v1\/job_team_members(\?|$)/.test(req.url())) teamDeletes.push(req.url());
+    };
+    page.on("request", noteTeamDelete);
+    try {
+      await vis(page.getByRole("button", { name: "Edit team" })).first().click();
+      const leadPatch = page.waitForResponse((r) => r.request().method() === "PATCH" && /\/rest\/v1\/jobs\?/.test(r.url()), { timeout: 20_000 });
+      await crewBox().click();
+      expect((await leadPatch).status(), "the lead write was rejected").toBeLessThan(300);
+      const jobBAfter = await pollUntil(() => readJob(page, jobB.id), (j) => (j?.assigned_agent_id ?? null) === null, 15_000);
+      expect(jobBAfter?.assigned_agent_id ?? null, "unchecking a lead assigned in the form left the job on their route").toBeNull();
+      await page.keyboard.press("Escape");
+      await expect(vis(page.getByText("None assigned", { exact: true })).first()).toBeVisible({ timeout: 15_000 });
+    } finally {
+      page.off("request", noteTeamDelete);
+    }
+    expect(teamDeletes, "removing a lead with no crew row sent a job_team_members DELETE").toEqual([]);
+    expect(await teamRows(jobB.id)).toEqual([]);
+
+    // ── A job trashed while its page is open. The lead write is fenced on
+    // deleted_at and matches no row, so the card has to say the job moved
+    // under it rather than flick the checkbox back with nothing said.
+    const jobC = await seedJob(page, cust.id, `${tag} trashed under the page`, { scheduled_date: localDate(42), assigned_agent_id: crew.user_id });
+    await page.goto(`/jobs/${jobC.id}`);
+    await jobPageReady(page);
+    const trashRes = await restWrite(page, "PATCH", `jobs?id=eq.${jobC.id}&select=id`, { deleted_at: new Date().toISOString() });
+    expect(trashRes.status, `could not trash the job: ${trashRes.text.slice(0, 200)}`).toBeLessThan(300);
+    expect(((trashRes.json as unknown[] | null) ?? []).length, "the trash write matched no rows, so the job is still live").toBe(1);
+    const staleWrites: string[] = [];
+    const noteTeamWrite = (req: Request) => {
+      if (req.method() !== "GET" && req.method() !== "HEAD" && /\/rest\/v1\/job_team_members(\?|$)/.test(req.url())) staleWrites.push(req.method());
+    };
+    page.on("request", noteTeamWrite);
+    try {
+      await vis(page.getByRole("button", { name: "Edit team" })).first().click();
+      await crewBox().click();
+      await expect(toast(page, "Couldn't remove them from the team"), "a lead write that matched no row said nothing").toBeVisible({ timeout: 15_000 });
+      await expect(toast(page, /changed since this page loaded, or it is in the trash/)).toBeVisible();
+    } finally {
+      page.off("request", noteTeamWrite);
+    }
+    expect((await readJob(page, jobC.id))?.assigned_agent_id ?? null, "the trashed job's lead changed").toBe(crew.user_id);
+    expect(staleWrites, "the toggle wrote job_team_members for a job that moved under the page").toEqual([]);
+    await page.keyboard.press("Escape");
 
     // ── A failed team read must block writes.
     const writes: string[] = [];
