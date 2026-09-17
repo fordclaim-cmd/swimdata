@@ -21,6 +21,9 @@
  * QT-13. The editor's "Create new item" wrote the line's sale price as the
  * catalog row's unit_cost and never linked the line to the row it made.
  *
+ * QT-19. A photo added in the editor was uploaded, then left off the line, and
+ * a line's existing photo path was dropped by the next save.
+ *
  * Rendered against a recording fake client (src/test/fake-supabase.ts), so each
  * case asserts on the requests the Save actually sent.
  */
@@ -46,6 +49,8 @@ vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }));
 vi.mock("@/components/DocumentCompanyHeader", () => ({ DocumentCompanyHeader: () => null }));
 vi.mock("@/components/RecordProvenance", () => ({ RecordProvenance: () => null }));
 vi.mock("@/lib/activity-log", () => ({ logActivity: () => undefined }));
+vi.mock("@/lib/image-compress", () => ({ compressImage: async (file: File) => file }));
+vi.mock("@/components/StorageImage", () => ({ StorageImage: () => null }));
 
 const toasts = vi.hoisted(() => ({ calls: [] as Array<Record<string, unknown>> }));
 vi.mock("@/hooks/use-toast", () => ({
@@ -391,5 +396,47 @@ describe("QuoteDetail line editor on a payment-schedule quote (QT-03)", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(titles()).toContain("Line items updated"));
     expect(fakeSupabase.writes("quotes")[0].payload).toMatchObject({ deposit_mode: "deposit", deposit_type: "percent", deposit_value: 40 });
+  });
+});
+
+describe("QuoteDetail line editor photos (QT-19)", () => {
+  it("a photo added in the editor is written on its line, and a line's existing image_url survives a save", async () => {
+    URL.createObjectURL = () => "blob:preview";
+    URL.revokeObjectURL = () => undefined;
+    const uploads: string[] = [];
+    (fakeSupabase.client.storage as { from: (bucket: string) => Record<string, unknown> }).from = (bucket: string) => ({
+      upload: (path: string) => {
+        uploads.push(`${bucket}/${path}`);
+        return Promise.resolve({ data: { path }, error: null });
+      },
+      remove: () => Promise.resolve({ data: [], error: null }),
+    });
+    const withPhoto = [LINES[0], { ...LINES[1], image_url: "quote-images/co-1/q-1/old.jpg" }];
+    fakeSupabase.respond((call) => {
+      if (call.op === "select" && call.table === "quote_line_items") {
+        return ok(call.columns === "id" ? withPhoto.map((l) => ({ id: l.id })) : withPhoto);
+      }
+      if (call.op === "select" && call.table === "quotes") return ok(QUOTE);
+      if (call.op === "select") return ok(call.table === "document_settings" ? null : []);
+      if (call.op === "insert") return ok((call.payload as Row[]).map((_, i) => ({ id: `new-${i}` })));
+      if (call.op === "delete") {
+        const ids = call.filters.find((f) => f.method === "in")?.args[1] as string[] | undefined;
+        return ok((ids ?? []).map((id) => ({ id })));
+      }
+      return ok(call.columns ? [{ id: "q-1" }] : null);
+    });
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    const [firstLineFile] = Array.from(document.querySelectorAll('input[type="file"]')) as HTMLInputElement[];
+    await user.upload(firstLineFile, new File(["png"], "pump.png", { type: "image/png" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(titles()).toContain("Line items updated"));
+
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0].startsWith("quote-images/co-1/q-1/0-")).toBe(true);
+    const insert = fakeSupabase.writes("quote_line_items").find((c) => c.op === "insert");
+    expect((insert?.payload as Row[]).map((r) => r.image_url)).toEqual([uploads[0], "quote-images/co-1/q-1/old.jpg"]);
   });
 });

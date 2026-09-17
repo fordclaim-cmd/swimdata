@@ -9,10 +9,68 @@ import { supabase } from "@/integrations/supabase/client";
 export interface QuoteLineFields {
   description: string;
   quantity: number;
-  unit_amount: number;
-  amount: number;
+  /** Cents, as stored. The editors always write a number; a copied line carries what it had. */
+  unit_amount: number | null;
+  amount: number | null;
   sort_order: number;
   product_id: string | null;
+  /**
+   * The line's photo as its stored path (quote-images/<company>/<quote>/<file>),
+   * or null for none. Written only when set; see insertQuoteLineRows for why.
+   */
+  image_url?: string | null;
+}
+
+/** PostgREST's answer to a write naming a column its schema cache does not have. */
+const photoColumnMissing = (error: { code?: string; message?: string }) =>
+  error.code === "PGRST204" && (error.message ?? "").includes("image_url");
+
+/**
+ * Insert `rows` as the lines of one quote, and return their new ids.
+ *
+ * QT-19. Both quote editors uploaded a line's photo but wrote its path on no
+ * line, because quote_line_items lost its image_url column in baseline_04. The
+ * held migration 20260917120000 brings it back. Until that is applied,
+ * PostgREST answers an insert naming the column with PGRST204, so a batch that
+ * carries a photo is inserted once more without it, and `photosDropped` tells
+ * the caller to say so and remove the uploads no line records. A batch with no
+ * photo never names the column, so it behaves the same before and after.
+ *
+ * Nothing may READ image_url by name (a select, filter or order) until the
+ * migration is applied: production would refuse it with 42703 for every
+ * tenant, and `npm run schema:audit` cannot catch it, because the generated
+ * types were edited by hand to carry the column. Reads use select("*"), which
+ * returns the key only once the column exists.
+ */
+export async function insertQuoteLineRows(
+  quoteId: string,
+  rows: QuoteLineFields[],
+): Promise<{ ids: string[]; photosDropped: boolean }> {
+  const insertLines = (withPhotos: boolean) =>
+    supabase
+      .from("quote_line_items")
+      .insert(
+        rows.map((r) => ({
+          quote_id: quoteId,
+          description: r.description,
+          quantity: r.quantity,
+          unit_amount: r.unit_amount,
+          amount: r.amount,
+          sort_order: r.sort_order,
+          product_id: r.product_id,
+          ...(withPhotos && r.image_url ? { image_url: r.image_url } : {}),
+        })),
+      )
+      .select("id");
+
+  const { data: added, error: addErr } = await insertLines(true);
+  if (addErr && photoColumnMissing(addErr) && rows.some((r) => !!r.image_url)) {
+    const { data: withoutPhotos, error: retryErr } = await insertLines(false);
+    if (retryErr) throw new Error(retryErr.message);
+    return { ids: (withoutPhotos ?? []).map((r) => r.id), photosDropped: true };
+  }
+  if (addErr) throw new Error(addErr.message);
+  return { ids: (added ?? []).map((r) => r.id), photosDropped: false };
 }
 
 const LINES_TWICE =
@@ -51,7 +109,7 @@ const NO_PERMISSION = "You don't have permission to change this quote's lines.";
  * own and says so rather than reporting success. The quote page also refuses a
  * second Save while one is running.
  */
-export async function replaceQuoteLineItems(quoteId: string, rows: QuoteLineFields[]): Promise<void> {
+export async function replaceQuoteLineItems(quoteId: string, rows: QuoteLineFields[]): Promise<{ photosDropped: boolean }> {
   const { data: before, error: readErr } = await supabase
     .from("quote_line_items")
     .select("id")
@@ -60,27 +118,15 @@ export async function replaceQuoteLineItems(quoteId: string, rows: QuoteLineFiel
   const oldIds = (before ?? []).map((r) => r.id);
 
   let newIds: string[] = [];
+  // Whether the lines went in without their photos (see insertQuoteLineRows).
+  let photosDropped = false;
   if (rows.length > 0) {
     // A failure here leaves the old lines untouched.
-    const { data: added, error: addErr } = await supabase
-      .from("quote_line_items")
-      .insert(
-        rows.map((r) => ({
-          quote_id: quoteId,
-          description: r.description,
-          quantity: r.quantity,
-          unit_amount: r.unit_amount,
-          amount: r.amount,
-          sort_order: r.sort_order,
-          product_id: r.product_id,
-        })),
-      )
-      .select("id");
-    if (addErr) throw new Error(addErr.message);
-    newIds = (added ?? []).map((r) => r.id);
+    ({ ids: newIds, photosDropped } = await insertQuoteLineRows(quoteId, rows));
   }
+  const replaced = { photosDropped };
 
-  if (oldIds.length === 0) return;
+  if (oldIds.length === 0) return replaced;
 
   const { data: removed, error: removeErr } = await supabase
     .from("quote_line_items")
@@ -90,7 +136,7 @@ export async function replaceQuoteLineItems(quoteId: string, rows: QuoteLineFiel
     .select("id");
   // Fewer rows than asked (but some) only happens when someone else removed a
   // line at the same moment; the old set is gone either way, so that stands.
-  if (!removeErr && removed && removed.length > 0) return;
+  if (!removeErr && removed && removed.length > 0) return replaced;
 
   // Look before undoing: the removal may have landed even though it errored.
   const { data: after, error: recheckErr } = await supabase
@@ -117,7 +163,7 @@ export async function replaceQuoteLineItems(quoteId: string, rows: QuoteLineFiel
     // moment could leave the quote with none. Saving again reads every id.
     const newSet = new Set(newIds);
     const others = [...stillThere].filter((lineId) => !newSet.has(lineId));
-    if (newIds.length === 0 || others.length === 0) return;
+    if (newIds.length === 0 || others.length === 0) return replaced;
     console.error("[quote-line-items] another save's lines are on the quote beside these", {
       quoteId,
       newIds,

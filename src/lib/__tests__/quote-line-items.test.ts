@@ -5,7 +5,7 @@ vi.mock("@/integrations/supabase/client", async () => ({
   supabase: (await import("@/test/fake-supabase")).fakeSupabase.client,
 }));
 
-import { replaceQuoteLineItems } from "@/lib/quote-line-items";
+import { insertQuoteLineRows, replaceQuoteLineItems } from "@/lib/quote-line-items";
 
 /**
  * QT-10. The quote page's line editor deleted every line on the quote, then
@@ -247,5 +247,80 @@ describe("replaceQuoteLineItems", () => {
 
     await replaceQuoteLineItems("q-1", ROWS);
     expect(trail()).toEqual(["select quote_line_items", "insert quote_line_items"]);
+  });
+});
+
+/**
+ * QT-19. Both quote editors uploaded a line's photo but wrote its path on no
+ * line, so the photo was lost. quote_line_items.image_url comes back with the
+ * held migration 20260917120000. Until that is applied, PostgREST answers a
+ * line insert naming the column with PGRST204, so the lines are inserted again
+ * without it and the caller is told the photos were dropped.
+ */
+describe("insertQuoteLineRows (QT-19)", () => {
+  beforeEach(() => {
+    fakeSupabase.reset();
+  });
+
+  const WITH_PHOTO = [
+    { ...ROWS[0], image_url: "quote-images/co-1/q-1/0-1.jpg" },
+    { ...ROWS[1], image_url: null },
+  ];
+  const NO_COLUMN = {
+    data: null,
+    error: { code: "PGRST204", message: "Could not find the 'image_url' column of 'quote_line_items' in the schema cache" },
+  };
+
+  it("a line with a photo is inserted with its image_url, and a batch with no photo sends no image_url key", async () => {
+    fakeSupabase.respond((call) => ok((call.payload as unknown[]).map((_, i) => ({ id: `new-${i}` }))));
+
+    await expect(insertQuoteLineRows("q-1", WITH_PHOTO)).resolves.toEqual({ ids: ["new-0", "new-1"], photosDropped: false });
+    const [withPhoto] = fakeSupabase.calls;
+    expect(withPhoto.columns).toBe("id");
+    expect(withPhoto.payload).toEqual([
+      { quote_id: "q-1", ...ROWS[0], image_url: "quote-images/co-1/q-1/0-1.jpg" },
+      { quote_id: "q-1", ...ROWS[1] },
+    ]);
+
+    await insertQuoteLineRows("q-1", ROWS);
+    const noPhoto = fakeSupabase.calls[1].payload as Array<Record<string, unknown>>;
+    expect(noPhoto.every((r) => !("image_url" in r))).toBe(true);
+  });
+
+  it("when the database has no image_url column yet (PGRST204 naming image_url), the lines are inserted again without it and photosDropped is true", async () => {
+    fakeSupabase.respond((call) => {
+      const rows = call.payload as Array<Record<string, unknown>>;
+      if (rows.some((r) => "image_url" in r)) return NO_COLUMN;
+      return ok(rows.map((_, i) => ({ id: `new-${i}` })));
+    });
+
+    await expect(insertQuoteLineRows("q-1", WITH_PHOTO)).resolves.toEqual({ ids: ["new-0", "new-1"], photosDropped: true });
+    expect(fakeSupabase.calls).toHaveLength(2);
+    expect(fakeSupabase.calls[1].payload).toEqual(ROWS.map((r) => ({ quote_id: "q-1", ...r })));
+  });
+
+  it("any other insert error is thrown with no retry", async () => {
+    fakeSupabase.respond(() => ({ data: null, error: { code: "42501", message: "new row violates row-level security policy" } }));
+
+    await expect(insertQuoteLineRows("q-1", WITH_PHOTO)).rejects.toThrow("new row violates row-level security policy");
+    expect(fakeSupabase.calls).toHaveLength(1);
+  });
+
+  it("replaceQuoteLineItems passes image_url through, reads only ids, and reports dropped photos", async () => {
+    fakeSupabase.respond((call) => {
+      if (call.op === "select") return ok([]);
+      const rows = call.payload as Array<Record<string, unknown>>;
+      if (rows.some((r) => "image_url" in r)) return NO_COLUMN;
+      return ok(rows.map((_, i) => ({ id: `new-${i}` })));
+    });
+
+    await expect(replaceQuoteLineItems("q-1", WITH_PHOTO)).resolves.toEqual({ photosDropped: true });
+    const inserts = fakeSupabase.calls.filter((c) => c.op === "insert");
+    expect((inserts[0].payload as Array<Record<string, unknown>>)[0].image_url).toBe("quote-images/co-1/q-1/0-1.jpg");
+    expect(fakeSupabase.calls.filter((c) => c.op === "select").map((c) => c.columns)).toEqual(["id"]);
+
+    fakeSupabase.reset();
+    fakeSupabase.respond((call) => (call.op === "select" ? ok([]) : ok([{ id: "new-0" }])));
+    await expect(replaceQuoteLineItems("q-1", [WITH_PHOTO[0]])).resolves.toEqual({ photosDropped: false });
   });
 });

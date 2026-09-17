@@ -16,6 +16,8 @@
  * the lines failed: a priced quote with no lines was left, and Save again
  * inserted a second quote beside it.
  *
+ * QT-19. A line's photo was uploaded but its path was written on no line.
+ *
  * Rendered against a recording fake client (src/test/fake-supabase.ts), so each
  * case asserts on the requests the form actually sent.
  */
@@ -382,5 +384,46 @@ describe("QuoteCreate first save when the lines fail (QT-16)", () => {
     await waitFor(() => expect(nav.calls).toContain("/quotes"));
     expect(storage.uploads).toHaveLength(2);
     expect(storage.uploads[1].startsWith("quote-images/co-1/q2/")).toBe(true);
+  });
+});
+
+describe("QuoteCreate line photos (QT-19)", () => {
+  const NO_COLUMN: FakeResult = {
+    data: null,
+    error: { code: "PGRST204", message: "Could not find the 'image_url' column of 'quote_line_items' in the schema cache" },
+  };
+
+  it("a line photo is uploaded under quote-images/co-1/q1/ and its stored path is written on the line", async () => {
+    const user = userEvent.setup();
+    await fillForm(user);
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    await user.upload(fileInput, new File(["png"], "pool.png", { type: "image/png" }));
+
+    await user.click(screen.getByRole("button", { name: "Save Quote" }));
+    await waitFor(() => expect(nav.calls).toContain("/quotes"));
+
+    expect(storage.uploads).toHaveLength(1);
+    expect(storage.uploads[0].startsWith("quote-images/co-1/q1/")).toBe(true);
+    const [lines] = fakeSupabase.writes("quote_line_items");
+    expect((lines.payload as Row[])[0]).toMatchObject({ quote_id: "q1", image_url: storage.uploads[0] });
+    expect(storage.removed).toEqual([]);
+  });
+
+  it("before the image_url column exists, the quote saves without the photo, says so, and removes the upload", async () => {
+    answers.custom = (call) =>
+      call.op === "insert" && call.table === "quote_line_items" && (call.payload as Row[]).some((r) => "image_url" in r)
+        ? NO_COLUMN
+        : undefined;
+    const user = userEvent.setup();
+    await fillForm(user);
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    await user.upload(fileInput, new File(["png"], "pool.png", { type: "image/png" }));
+
+    await user.click(screen.getByRole("button", { name: "Save Quote" }));
+    await waitFor(() => expect(nav.calls).toContain("/quotes"));
+
+    expect(trail()).toEqual(["insert quotes", "insert quote_line_items", "insert quote_line_items"]);
+    expect(toasts.calls).toContainEqual(expect.objectContaining({ title: "Saved without the line photos" }));
+    expect(storage.removed).toEqual(storage.uploads);
   });
 });

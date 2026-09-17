@@ -253,3 +253,17 @@ describe("QuoteDetail Create Similar (QT-16)", () => {
     expect(lines.every((l) => !("image_url" in l))).toBe(true);
   });
 });
+
+describe("QuoteDetail Create Similar line photos (QT-19)", () => {
+  it("a source line with image_url is copied with it, and a source row without the key sends none", async () => {
+    answers.lines = [{ ...LINES[0], image_url: "quote-images/co-1/q-1/0-1.jpg" }, LINES[1]];
+    const user = userEvent.setup();
+    renderPage();
+    await createSimilar(user);
+    await waitFor(() => expect(nav.calls).toEqual(["/quotes/q-copy"]));
+
+    const lines = fakeSupabase.writes("quote_line_items")[0].payload as Row[];
+    expect(lines[0].image_url).toBe("quote-images/co-1/q-1/0-1.jpg");
+    expect("image_url" in lines[1]).toBe(false);
+  });
+});

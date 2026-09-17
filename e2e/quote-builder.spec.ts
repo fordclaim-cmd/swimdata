@@ -1490,7 +1490,7 @@ test.describe("quote builder, desktop", () => {
   test("a line photo is uploaded on save and its path is kept on the line", async ({ browser }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-builder-11: a line photo is uploaded on save, but its path is recorded on no line, so the photo is lost",
+      "Known bug T-quote-builder-11: line photos are kept only once migration 20260917120000 (quote_line_items.image_url) is applied; until then the photo is dropped with a warning",
     );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
@@ -1671,7 +1671,7 @@ test.describe("quote builder, desktop", () => {
   test("the line editor replaces the lines and totals; the footer subtotal leaves out the optional line", async ({ browser }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-builder-14: the line editor's footer Subtotal counts optional lines, and the editor's photo is recorded on no line",
+      "Known bug T-quote-builder-14: the line editor's footer Subtotal counts optional lines, and the editor's photo is kept only once migration 20260917120000 (quote_line_items.image_url) is applied",
     );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
