@@ -12,8 +12,10 @@ independent reviewers tried to refute it against the code and a rerun. Claims th
 refuted are not listed. The *Confidence* line says how each one survived. Claim ids
 (`T-…` from a failing test, `S-…` from code reading) match the markers in the specs.
 
-**154 bugs:** 7 critical, 44 high, 52 medium, 51 low. Duplicates were merged within each area,
-not across areas, so a few defects appear under two areas.
+**156 bugs:** 8 critical, 45 high, 52 medium, 51 low. Duplicates were merged within each area,
+not across areas, so a few defects appear under two areas. XC-31 and XC-32 were added on
+2026-09-17 while verifying the shell-dashboards-exports lane, from code reading and read-only
+production queries.
 
 Severity: *critical* means money moved or recorded wrong, data loss, cross-tenant exposure,
 or a core flow unusable. *high* means a wrong status or link, a missing guard on a real
@@ -30,6 +32,7 @@ money, security, migrations or a product decision.
 - **IP-05** (critical) Refunding one card charge wipes out the invoice's other payments
 - **QT-01** (critical) The Collect Deposit screen won't open for any quote
 - **XC-01** (critical) An invoice made from a job bills the quote's optional add-ons that the customer never chose
+- **XC-31** (critical) A pool's price is stored in dollars but the app reads it as cents, so most pools show, invoice and export 1/100 of their rate
 - **IP-06** (high) A monthly-billing invite completed by the homeowner is never recorded
 - **IP-07** (high) A portal bank payment that is still processing shows nothing and offers Pay again
 - **IP-08** (high) A refund that went out at Stripe but failed to book shows 'Refund failed', inviting a second refund
@@ -74,6 +77,7 @@ money, security, migrations or a product decision.
 - **XC-08** (high) Deleting a staff member who has clocked hours fails, but only after their jobs, team spots and activity history are already wiped
 - **XC-09** (high) Editing a work order and saving unlinks it from its pool
 - **XC-10** (high) Internal invoice notes, card-decline reasons and dispute details are shown to the homeowner
+- **XC-32** (high) After signing out, the next person to sign in on the same device is shown the previous person's cached lists, even from another company
 
 ## Work orders
 
@@ -1453,7 +1457,7 @@ The Read-only role is described as "Can view and run reports. Cannot change anyt
 
 ### ~~XC-15 · medium · Report CSV exports let text starting with = run as a spreadsheet formula~~
 
-**Fixed 2026-09-17 (fix/shell-dashboards-exports).** New shared helper src/lib/csv.ts (`csvCell`, `csvLine`, `stripCsvFormulaGuard`) puts a ' before a cell starting with = + - @, tab or carriage return, leaving plain numbers alone. Reports, the report tabs, Clients, Invoices, the job-costs CSV, the product catalog and both admin import/export screens use it; the importers strip the guard so their own files read back exactly. WO-06 (Requests.tsx, work-orders lane) should import `csvLine` from src/lib/csv.ts rather than add its own helper. Marker removed.
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** New shared helper src/lib/csv.ts (`csvCell`, `csvLine`, `stripCsvFormulaGuard`) puts a ' before a cell starting with = + - @, tab or carriage return, leaving plain numbers alone. Reports, the report tabs, Clients, Invoices, the job-costs CSV, the product catalog and both admin import/export screens use it; the importers strip the guard so their own files read back exactly. WO-06 (Requests.tsx, work-orders lane) should import `csvLine` from src/lib/csv.ts rather than add its own helper. Marker removed. The Service Cost column in the admin and Import Data exports is still wrong for most pools, a separate unit defect filed as XC-31; the formula guard does not change it.
 
 Export Report puts each cell in quotes but doesn't neutralise a leading = + - or @. A work order title, job title or quote subject that starts with "=" runs as a live formula when the file is opened in Excel or Google Sheets. Homeowners can create work orders with any title from the client portal, so text from outside the company reaches the owner's spreadsheet.
 
@@ -1621,6 +1625,30 @@ The invoice screen blocks a trashed job, but the invoice function doesn't check.
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `T-chain-conversions-money-21`, `S-chain-job-to-invoice`
 - **Tests:** e2e/chain-conversions-money.spec.ts > invoices against job state (desktop) > invoice outcomes: a deleted draft, a void invoice and a trashed job should each leave the job in the right state (chromium)
+
+### XC-31 · critical · A pool's price is stored in dollars but the app reads it as cents, so most pools show, invoice and export 1/100 of their rate
+
+The `locations` compat view projects a pool's price as `round(sa.rate_cents / 100.0, 2) as service_cost`, which is dollars, and its triggers write `rate_cents = round(service_cost * 100)`. The app reads and writes `service_cost` as cents everywhere. Production (read-only, 2026-09-17) has 1434 pools with a price; 1350 of them are between 0.01 and 999.99 (tenant b3e9ffcb 1107, 533b743b 231, a76a9451 12) and 84 are 1000 or more. For the 722 pools with an active agreement and invoices, the median invoice amount matches rate_cents read as true cents for 517 and matches a 100x rate for none, in every bucket (below and above 1000, touched before and after the 2026-08-02 compat cutover). So nearly all stored rates are true cents and the view is right to project dollars: the app shows a $150 pool as $1.50 and prefills invoices, forecasts and exports at 1/100. The screens that bill do the same. Payments' Subscribe and Payment link dialogs prefill the monthly price at 1/100 and send it as `price_override`, which manage-invoices bills exactly as entered, so an owner who accepts the prefill sets up a $1.60/month Stripe subscription for a $160 pool. The Recurring form on Invoices prefills 1/100 of the rate, saves it as the config's amount, and generate-recurring-invoices bills that amount every month. With no override, as from the enrollment link on InvoiceCreate, create_subscription and create_subscription_link bill `service_cost` read as cents: 1/100 of the rate, or a non-integer amount Stripe rejects. Rows the app writes itself store rate_cents 100x too large, and they can't be told apart from the rest by value.
+
+Nothing has been billed wrong yet (read-only, 2026-09-17). There are 0 recurring_invoice_configs rows. All 9 customer_subscriptions were created before the 2026-08-02 cutover (the newest on 2026-04-03), and none is under $10 (the smallest is $90.00). Of the 342 invoices created since 2026-08-02, none is under $10 and none is within a cent of 1/100 of its pool's active rate (232 of them have one). A Payment link that was generated but never completed leaves no row, but its Stripe Checkout session expires after 24 hours. So the cleanup is limited to the rate_cents rows the app wrote.
+
+- **Where:** supabase/migrations/20260802195011_baseline_08_locations_compat.sql:78 and 20260802150000_baseline_10_compat_views.sql:86 (the view and its triggers).
+  - Screens that bill: src/pages/Payments.tsx:1625 and :1633 (the Subscribe price prefill and its location label) and :1701 and :1709 (the Payment link price prefill and label). handleCreateSubscription (:441-443) and handleGenerateLink (:471-473) send that price as `price_override`, and supabase/functions/manage-invoices/index.ts bills it as entered: create_subscription at :2531-2535 and create_subscription_link at :2687-2691. Both fall back to `amountCents = location.service_cost` when there is no override, and both write the override back to `service_cost` at :2541-2542 and :2697-2698, which stores rate_cents 100x. src/pages/InvoiceCreate.tsx:667-686 (generateSubscriptionInvite, the enrollment link) sends no override, so it takes that fallback. src/pages/Invoices.tsx:688-690 prefills the Recurring amount, handleSaveRecurring (:447-461) saves it to recurring_invoice_configs.amount, and supabase/functions/generate-recurring-invoices/index.ts:157 (`const amount = cfg.amount`) bills it every month. src/pages/Invoices.tsx:660 links the uninvoiced list to `/invoices/new?amount=<service_cost>`, which src/pages/InvoiceCreate.tsx:64 and :519-534 read as cents and prefill as the line amount.
+  - Other readers and writers that treat it as cents: src/pages/CustomerDetail.tsx:458, 484, 1043, 1340, 1378, 1425, 2301; src/pages/LocationDetail.tsx:400, 953, 1375; src/pages/AddCustomer.tsx:275; src/pages/InvoiceCreate.tsx:515, 668; src/pages/Invoices.tsx:289, 657; src/pages/HomeDashboard.tsx:394, 594; src/components/reports/MonthlyForecastTab.tsx:73; src/lib/route-changes.ts:112 (the Growth and Churn fee); src/components/admin/AdminImportExport.tsx:605, 703, 729 and src/pages/ImportData.tsx:354, 554, 580; src/lib/property-write.ts:168-172 serviceCostToRateCents. supabase/functions/generate-recurring-invoices/index.ts:110 only selects `service_cost` along with the location and does not bill from it.
+- **Fix:** The owner picks one unit. Recommended: read `service_cost` as dollars at every reader, converting with `Math.round(x * 100)`, and drop the extra x100 at every writer (property-write, CustomerDetail, LocationDetail, AddCustomer, the imports, manage-invoices price_override), through one tested conversion helper. The alternative is to project cents from the view and fix the triggers. Either way it needs a held data migration for the rows the app wrote since 2026-08-02, found from audit or created_by data rather than by value, and a check of any subscription or invoice created from `service_cost`. Until that ships, a stopgap has to cover every screen that bills, not only create_subscription with no override. Stop prefilling the Subscribe, Payment link, Recurring and Invoices `amount=` prices from `service_cost`, so the owner types the price. Make create_subscription and create_subscription_link refuse to fall back to `service_cost` and stop writing `price_override` back to it; InvoiceCreate's enrollment link then needs a typed price or has to be hidden. Without that stopgap, the owner must not use Subscribe, Payment link, the enrollment link, Recurring, or the uninvoiced list's Create invoice until XC-31 ships. *(needs review)*
+- **Confidence:** code reading plus read-only production queries; no failing test yet.
+- **Claims:** `S-review-service-cost-units`
+
+### ~~XC-32 · high · After signing out, the next person to sign in on the same device is shown the previous person's cached lists, even from another company~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** AuthProvider now clears the React Query cache when an auth event names someone other than the person the cache was filled for, or nobody: a sign-out, or someone else signing in with no sign-out in between. It does this on the auth event rather than only in signOut(), because ForcePasswordChange and a revoked refresh token sign out without going through it. A token refresh for the same person, and a refresh that fails out of signal, keep the cache. Search's user-scoped query keys (XC-13) stay as a second fence. New unit test src/hooks/__tests__/useAuth.cache-handover.test.tsx; no e2e, since proving it end to end needs a second company's sign-in in the same tab.
+
+The app keeps one query cache for the life of the tab (data fresh for 5 minutes, kept for 15), and signing in does not reload the page. Sign-out wiped the offline caches, the outboxes and the cached role and company, but never the query cache, and most lists key their cache by what they show rather than by who is looking. On a shared tablet or office PC, company A's owner signs out, a user of company B signs in within a couple of minutes in the same tab, and /customers renders A's whole client list from cache with no refetch, because the data is still fresh. Any page with a static key does the same until its data goes stale. High rather than critical: it is a cross-tenant exposure, but it needs the same browser tab on a shared device within the stale window.
+
+- **Where:** src/lib/query-client.ts (the singleton cache, staleTime 5 min, gcTime 15 min). src/App.tsx:600-610 mounts one QueryClientProvider above AuthProvider. src/hooks/useAuth.tsx: signOut (246-302 before the fix) never cleared it, and the onAuthStateChange handler (199-211) only set state. src/pages/Auth.tsx signs in with signInWithPassword and no reload. src/components/ForcePasswordChange.tsx:130 calls supabase.auth.signOut() directly. src/pages/Customers.tsx:299 and :306 key the client list `["customers-with-locations", "records" | "properties"]` with staleTime 2 min.
+- **Fix:** Clear the query cache in AuthProvider's auth handler when the user id changes from a known person to someone else or nobody. *(safe)*
+- **Confidence:** code reading.
+- **Claims:** `S-review-query-cache-signout`
 
 ## Contested claims with no bug entry
 
