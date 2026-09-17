@@ -47,6 +47,11 @@ import { quoteStatusDisplay } from "@/lib/quote-status";
 import { replaceQuoteLineItems } from "@/lib/quote-line-items";
 // The one deposit rule every reader uses, edge functions included (QT-06).
 import { configuredDepositCents, requiredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
+import {
+  DEPOSIT_DESCRIPTION_PREFILTER,
+  depositDescriptionMatcher,
+} from "../../supabase/functions/_shared/deposit-matcher";
+import { quoteDeleteBlocker } from "@/lib/quote-delete";
 import { STATUS_BADGE } from "@/lib/status-colors";
 
 interface EditLineItem {
@@ -534,9 +539,47 @@ export default function QuoteDetail() {
       });
       return;
     }
-    if (!confirm("Are you sure you want to delete this quote?")) return;
+    if (!quote) return;
+    // A quote that money or a job came from is kept, whoever asks (QT-05). The
+    // row alone rules out a converted quote or one with a deposit paid; the
+    // reads below catch a job, a deposit invoice or a deposit still clearing.
+    const firstPass = quoteDeleteBlocker(quote);
+    if (firstPass) {
+      toast({ title: "Cannot delete", description: firstPass.message, variant: "destructive" });
+      return;
+    }
     setActing(true);
     try {
+      /* soft-delete-ok: a job in the trash still points at this quote and can be restored, so it blocks the delete too */
+      const { count: jobCount, error: jobsErr } = await supabase
+        .from("jobs")
+        .select("id", { count: "exact", head: true })
+        .eq("quote_id", id!);
+      // Invoices carry no quote_id; a deposit invoice is recognised by its
+      // description, with the same matcher every deposit route uses. Any of
+      // them counts, void or not: it is still a record of money asked for.
+      const { data: depositInvoices, error: depInvErr } = await supabase
+        .from("invoices")
+        .select("description")
+        .eq("customer_id", quote.customer_id)
+        .ilike("description", DEPOSIT_DESCRIPTION_PREFILTER);
+      const { data: holds, error: holdsErr } = await supabase.rpc("quote_deposit_holds_in_flight", { p_quote_id: id! });
+      if (jobsErr || depInvErr || holdsErr || jobCount === null) {
+        throw new Error("Could not check this quote for a deposit or a job, so it was not deleted. Try again.");
+      }
+      const matchesThisQuote = depositDescriptionMatcher(quote.id, quote.quote_number);
+      const blocker = quoteDeleteBlocker({
+        ...quote,
+        jobs: jobCount,
+        depositInvoices: (depositInvoices ?? []).filter((inv) => matchesThisQuote(inv.description)).length,
+        depositHoldsInFlight: (holds ?? []).length,
+      });
+      if (blocker) {
+        toast({ title: "Cannot delete", description: blocker.message, variant: "destructive" });
+        return;
+      }
+      if (!confirm("Are you sure you want to delete this quote?")) return;
+
       // QUOTE FIRST, and prove it went. This used to delete the line items
       // (unchecked), then the quote (checking only `error`). An RLS-refused
       // quote delete is a ZERO-ROW SUCCESS -- {data: [], error: null} -- so a
@@ -544,14 +587,22 @@ export default function QuoteDetail() {
       // and its line items were already gone: a live quote, emptied, with a
       // green toast. Deleting the parent first with .select() means nothing
       // is touched unless the row actually came back deleted.
+      //
+      // The filters close the stale-page race: a quote converted or paid on
+      // another screen after this page loaded is not deleted. A job or a hold
+      // created in the moment since the reads above is the one case left.
       const { data: deletedQuote, error } = await supabase
         .from("quotes")
         .delete()
         .eq("id", id!)
+        .neq("status", "converted")
+        .is("converted_at", null)
+        .eq("deposit_paid_cents", 0)
         .select("id");
       if (error) throw error;
       if (!deletedQuote || deletedQuote.length === 0) {
-        throw new Error("You don't have permission to delete this quote.");
+        invalidate();
+        throw new Error("This quote changed or you don't have permission to delete it; nothing was deleted.");
       }
       const { error: lineErr } = await supabase.from("quote_line_items").delete().eq("quote_id", id!);
       if (lineErr) {
@@ -629,7 +680,8 @@ export default function QuoteDetail() {
   const sc = { label: statusDisplay.label, color: STATUS_BADGE[statusDisplay.tone] };
   const isDraft = quote.status === "draft";
   const isQuoteOwner = !!quote.created_by && user?.id === quote.created_by;
-  const canDeleteQuote = isAdmin || (isQuoteOwner && isDraft && !quote.sent_at);
+  // Hidden, not just refused, on a quote that money or a job came from (QT-05).
+  const canDeleteQuote = (isAdmin || (isQuoteOwner && isDraft && !quote.sent_at)) && !quoteDeleteBlocker(quote);
   const depositMode = quote.deposit_mode || "none";
   const depositAmountCents = requiredDepositCents(quote) ?? 0;
 

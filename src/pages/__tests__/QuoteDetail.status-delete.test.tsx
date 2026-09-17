@@ -7,14 +7,20 @@
  * rejected_at, which nothing writes, so viewed_at, declined_at and
  * decline_reason (all written by client-portal) were never on the page.
  *
+ * QT-05. An owner could delete any quote, including a converted one with a paid
+ * deposit and a job pointing at it. The quote row is the deposit ledger and the
+ * job's only link to its lines, totals and deposit credit (jobs.quote_id is ON
+ * DELETE SET NULL; deposit holds and lines cascade away with it).
+ *
  * Rendered against a recording fake client (src/test/fake-supabase.ts), so the
  * delete cases below can assert on the DELETE that was, or was not, sent.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { fakeSupabase, ok, type FakeCall, type FakeResult, type Row } from "@/test/fake-supabase";
+import { failed, fakeSupabase, ok, type FakeCall, type FakeResult, type Row } from "@/test/fake-supabase";
 
 vi.mock("@/integrations/supabase/client", async () => ({
   supabase: (await import("@/test/fake-supabase")).fakeSupabase.client,
@@ -155,5 +161,111 @@ describe("QuoteDetail status badge and timeline (QT-12)", () => {
     servePage({ ...BASE_QUOTE });
     renderPage();
     expect((await screen.findAllByText("● Draft")).length).toBeGreaterThan(0);
+  });
+});
+
+describe("QuoteDetail delete (QT-05)", () => {
+  type User = ReturnType<typeof userEvent.setup>;
+
+  async function openMore(user: User) {
+    await screen.findAllByText(/^● /);
+    await user.click(screen.getAllByRole("button", { name: "More" })[0]);
+    await screen.findByRole("menuitem", { name: "Convert to Job" });
+  }
+
+  const quoteDeletes = () => fakeSupabase.writes("quotes").filter((c) => c.op === "delete");
+
+  beforeEach(() => {
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+  });
+
+  it("does not offer Delete on a converted quote with a paid deposit", async () => {
+    servePage({
+      ...BASE_QUOTE,
+      status: "converted",
+      converted_at: "2026-09-10T12:00:00Z",
+      deposit_mode: "deposit",
+      deposit_type: "percent",
+      deposit_value: 50,
+      deposit_paid_cents: 5000,
+    });
+    const user = userEvent.setup();
+    renderPage();
+    await openMore(user);
+
+    expect(screen.queryByRole("menuitem", { name: "Delete" })).toBeNull();
+  });
+
+  it("an approved quote a job points at: Delete refuses and sends no DELETE", async () => {
+    servePage({ ...BASE_QUOTE, status: "approved", approved_at: "2026-09-10T12:00:00Z" }, (call) =>
+      call.table === "jobs" && call.op === "select" ? ok(null, 1) : undefined,
+    );
+    const user = userEvent.setup();
+    renderPage();
+    await openMore(user);
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+
+    await waitFor(() => expect(toasts.calls).toContainEqual(expect.objectContaining({ title: "Cannot delete" })));
+    expect(quoteDeletes()).toEqual([]);
+    expect(String(toasts.calls[0].description)).toMatch(/became a job/);
+    expect(window.confirm).not.toHaveBeenCalled();
+  });
+
+  it("a deposit invoice for this quote refuses the delete", async () => {
+    servePage({ ...BASE_QUOTE, status: "sent", sent_at: "2026-09-10T12:00:00Z" }, (call) => {
+      if (call.table === "jobs" && call.op === "select") return ok(null, 0);
+      if (call.table === "invoices" && call.op === "select") {
+        return ok([{ description: "Deposit for Quote #042 (Q-1)" }, { description: "Deposit for Quote #9999 (ABCDEF12)" }]);
+      }
+      return undefined;
+    });
+    const user = userEvent.setup();
+    renderPage();
+    await openMore(user);
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+
+    await waitFor(() => expect(toasts.calls).toContainEqual(expect.objectContaining({ title: "Cannot delete" })));
+    expect(quoteDeletes()).toEqual([]);
+  });
+
+  it("a failed jobs read refuses the delete", async () => {
+    servePage({ ...BASE_QUOTE, status: "approved" }, (call) =>
+      call.table === "jobs" && call.op === "select" ? failed("statement timeout") : undefined,
+    );
+    const user = userEvent.setup();
+    renderPage();
+    await openMore(user);
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+
+    await waitFor(() =>
+      expect(toasts.calls).toContainEqual(
+        expect.objectContaining({
+          title: "Error",
+          description: "Could not check this quote for a deposit or a job, so it was not deleted. Try again.",
+        }),
+      ),
+    );
+    expect(quoteDeletes()).toEqual([]);
+  });
+
+  it("a draft with nothing attached is deleted, with the delete itself fenced against conversion and deposits", async () => {
+    servePage({ ...BASE_QUOTE }, (call) => (call.table === "jobs" && call.op === "select" ? ok(null, 0) : undefined));
+    const user = userEvent.setup();
+    renderPage();
+    await openMore(user);
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+
+    await waitFor(() => expect(quoteDeletes()).toHaveLength(1));
+    const filters = quoteDeletes()[0].filters.map((f) => [f.method, ...f.args]);
+    expect(filters).toEqual(
+      expect.arrayContaining([
+        ["eq", "id", "q-1"],
+        ["neq", "status", "converted"],
+        ["is", "converted_at", null],
+        ["eq", "deposit_paid_cents", 0],
+      ]),
+    );
+    expect(fakeSupabase.rpcCalls).toEqual([{ fn: "quote_deposit_holds_in_flight", args: { p_quote_id: "q-1" } }]);
+    await waitFor(() => expect(toasts.calls).toContainEqual(expect.objectContaining({ title: "Quote deleted" })));
   });
 });

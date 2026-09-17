@@ -2024,10 +2024,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("an owner cannot delete a converted quote that holds a paid deposit and a linked job", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Unconfirmed bug T-quote-builder-20: an owner can delete a converted quote that holds a paid deposit, which removes the deposit record and unlinks its job",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const quote = await seedQuote(
