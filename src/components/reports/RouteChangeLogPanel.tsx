@@ -16,6 +16,7 @@ import {
 import { History, Loader2, Download } from "lucide-react";
 import { format } from "date-fns";
 import { cn } from "@/lib/utils";
+import { csvLine } from "@/lib/csv";
 
 const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
@@ -117,16 +118,14 @@ export default function RouteChangeLogPanel() {
     const lines = [["When", "Pool", "Change", "Details", "Changed by", "Type"].join(",")];
     rows.forEach((r) =>
       lines.push(
-        [
+        csvLine([
           format(new Date(r.changed_at), "yyyy-MM-dd HH:mm"),
           r.location_label || "",
           ACTION_LABELS[r.action] || r.action,
           describe(r),
           nameOf(r.actor_id),
           r.source === "cascade" ? "Automatic" : "Direct edit",
-        ]
-          .map((v) => `"${String(v).replace(/"/g, '""')}"`)
-          .join(","),
+        ]),
       ),
     );
     const blob = new Blob([lines.join("\n")], { type: "text/csv" });

@@ -1449,7 +1449,9 @@ The Read-only role is described as "Can view and run reports. Cannot change anyt
 - **Claims:** `T-roles-shell-dashboards-search-26`, `T-roles-shell-dashboards-search-27`, `S-rp-desktop-create-menu`, `S-rp-reporter-role-write-controls`, `S-roles-office-reporter-permission`
 - **Tests:** e2e/roles-shell-dashboards-search.spec.ts > role resolution in the browser > a read-only seat is not offered creates the database refuses (chromium); e2e/roles-shell-dashboards-search.spec.ts > read-only seat > is not offered writes the database refuses, and a refused status change is not reported as saved (chromium)
 
-### XC-15 · medium · Report CSV exports let text starting with = run as a spreadsheet formula
+### ~~XC-15 · medium · Report CSV exports let text starting with = run as a spreadsheet formula~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** New shared helper src/lib/csv.ts (`csvCell`, `csvLine`, `stripCsvFormulaGuard`) puts a ' before a cell starting with = + - @, tab or carriage return, leaving plain numbers alone. Reports, the report tabs, Clients, Invoices, the job-costs CSV, the product catalog and both admin import/export screens use it; the importers strip the guard so their own files read back exactly. WO-06 (Requests.tsx, work-orders lane) should import `csvLine` from src/lib/csv.ts rather than add its own helper. Marker removed.
 
 Export Report puts each cell in quotes but doesn't neutralise a leading = + - or @. A work order title, job title or quote subject that starts with "=" runs as a live formula when the file is opened in Excel or Google Sheets. Homeowners can create work orders with any title from the client portal, so text from outside the company reaches the owner's spreadsheet.
 

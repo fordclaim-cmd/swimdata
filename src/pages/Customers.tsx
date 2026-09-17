@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
+import { csvCell } from "@/lib/csv";
 import MobileHeader from "@/components/MobileHeader";
 import ArchiveCustomerDialog from "@/components/ArchiveCustomerDialog";
 import LeadCreatePanel from "@/components/LeadCreatePanel";
@@ -500,7 +501,7 @@ export default function Customers() {
   // stays disabled until it is in.
   const handleExportClients = () => {
     if (!propertiesLoaded) return;
-    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const esc = (v: unknown) => csvCell(v);
     const rows = [
       ["Name", "Status", "Type", "Email", "Phone", "Business Name", "Properties"].map(esc).join(","),
       ...filtered.map((c) =>

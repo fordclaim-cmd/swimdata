@@ -1617,10 +1617,6 @@ test.describe("report exports", () => {
   test("Export Report writes the four CSVs with the seeded rows, and no cell runs as a spreadsheet formula", async ({
     signedIn: owner,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-roles-shell-dashboards-search-35: the Reports CSV export does not neutralise a leading = + - @, so a title typed by a user runs as a formula in a spreadsheet",
-    );
     test.setTimeout(240_000);
     const tag = newTag();
     const customer = await seedCustomer(owner, tag);
