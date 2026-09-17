@@ -43,16 +43,8 @@ import MobileHeader from "@/components/MobileHeader";
 import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { parseDateOnly } from "@/lib/date-only";
 import { useCompanyIdentity } from "@/lib/company";
-
-const statusConfig: Record<string, { label: string; color: string }> = {
-  draft: { label: "Draft", color: "bg-muted text-muted-foreground border-border" },
-  sent: { label: "Awaiting response", color: "bg-amber-50 text-amber-700 border-amber-200" },
-  approved: { label: "Approved", color: "bg-emerald-50 text-emerald-700 border-emerald-200" },
-  converted: { label: "Converted", color: "bg-primary/10 text-primary border-primary/20" },
-  rejected: { label: "Rejected", color: "bg-destructive/10 text-destructive border-destructive/20" },
-  changes_requested: { label: "Changes Requested", color: "bg-orange-50 text-orange-700 border-orange-200" },
-  expired: { label: "Archived", color: "bg-muted text-muted-foreground border-border" },
-};
+import { quoteStatusDisplay } from "@/lib/quote-status";
+import { STATUS_BADGE } from "@/lib/status-colors";
 
 interface EditLineItem {
   id: string;
@@ -606,7 +598,10 @@ export default function QuoteDetail() {
   if (isLoading) return <div className="flex min-h-[50vh] items-center justify-center"><div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" /></div>;
   if (!quote) return <div className="text-center py-20 text-muted-foreground">Quote not found</div>;
 
-  const sc = statusConfig[quote.status] || statusConfig.draft;
+  // The same map the Quotes list reads, so a viewed or declined quote is not
+  // badged "Draft" here while the list calls it something else.
+  const statusDisplay = quoteStatusDisplay(quote.status);
+  const sc = { label: statusDisplay.label, color: STATUS_BADGE[statusDisplay.tone] };
   const isDraft = quote.status === "draft";
   const isQuoteOwner = !!quote.created_by && user?.id === quote.created_by;
   const canDeleteQuote = isAdmin || (isQuoteOwner && isDraft && !quote.sent_at);
@@ -940,6 +935,24 @@ export default function QuoteDetail() {
                       <span className="text-muted-foreground">Sent</span>
                       <span>{format(new Date(quote.sent_at), "MMM dd, yyyy")}</span>
                     </div>
+                  )}
+                  {/* Written by client-portal when the homeowner opens or declines
+                      the quote. They are what tells the office whether to follow
+                      up, so they sit beside Sent rather than only in the timeline. */}
+                  {quote.viewed_at && (
+                    <div className="flex justify-between">
+                      <span className="text-muted-foreground">Viewed</span>
+                      <span>{format(new Date(quote.viewed_at), "MMM dd, yyyy")}</span>
+                    </div>
+                  )}
+                  {quote.declined_at && (
+                    <div className="flex justify-between">
+                      <span className="text-muted-foreground">Declined</span>
+                      <span>{format(new Date(quote.declined_at), "MMM dd, yyyy")}</span>
+                    </div>
+                  )}
+                  {quote.decline_reason && (
+                    <p className="text-sm text-destructive whitespace-pre-wrap">Reason: {quote.decline_reason}</p>
                   )}
                   {!editingLineItems && depositMode === "deposit" && depositAmountCents > 0 && (
                     <div className="flex justify-between">
@@ -1374,9 +1387,12 @@ export default function QuoteDetail() {
               <div className="space-y-2 text-xs text-muted-foreground">
                 <p>Created: {format(new Date(quote.created_at), "MMM d, yyyy h:mm a")}</p>
                 {quote.sent_at && <p>Sent: {format(new Date(quote.sent_at), "MMM d, yyyy h:mm a")}</p>}
+                {quote.viewed_at && <p>Viewed: {format(new Date(quote.viewed_at), "MMM d, yyyy h:mm a")}</p>}
                 {quote.approved_at && <p className="text-emerald-600">Approved: {format(new Date(quote.approved_at), "MMM d, yyyy h:mm a")}</p>}
+                {/* declined_at, not rejected_at: the portal writes the former and
+                    nothing writes the latter. The reason is shown once, above. */}
+                {quote.declined_at && <p className="text-destructive">Declined: {format(new Date(quote.declined_at), "MMM d, yyyy h:mm a")}</p>}
                 {quote.converted_at && <p className="text-primary">Converted: {format(new Date(quote.converted_at), "MMM d, yyyy h:mm a")}</p>}
-                {quote.rejected_at && <p className="text-destructive">Rejected: {format(new Date(quote.rejected_at), "MMM d, yyyy h:mm a")}</p>}
                 <RecordProvenance record={quote as any} createdLabel="Created" />
               </div>
             </CardContent>
