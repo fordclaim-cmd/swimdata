@@ -30,6 +30,7 @@ import {
   stripeTwinTotalsAgree,
 } from "../_shared/invoice-send.ts";
 import { mergeStripeInvoiceSync } from "../_shared/invoice-sync.ts";
+import { invoiceWriteOffDecision } from "../_shared/invoice-write-off.ts";
 import { ledgerInvoiceForCharge } from "../_shared/charge-invoice-link.ts";
 import {
   enrollmentFields,
@@ -570,6 +571,42 @@ serve(async (req) => {
       }
       const totalAmount = lineCheck.totalCents;
 
+      // The job an invoice bills must be this company's and not in the trash,
+      // judged before Stripe or the database is touched. Only Create Invoice
+      // refused a trashed job, so a direct call, or the form left open while
+      // someone trashed the job, billed deleted work (XC-30). A job that is not
+      // this company's is answered as not found; it used to fail the insert
+      // only after the Stripe invoice had been made.
+      if (job_id) {
+        const { data: job, error: jobErr } = await supabase
+          .from("jobs")
+          /* soft-delete-ok: reads deleted_at on purpose, to refuse a trashed job by name rather than as not found */
+          .select("id, deleted_at")
+          .eq("id", job_id)
+          .eq("company_id", companyId)
+          .maybeSingle();
+        if (jobErr) {
+          console.error("[manage-invoices] create: could not read the job being invoiced; nothing was created", {
+            companyId,
+            jobId: job_id,
+            error: jobErr,
+          });
+          throw new Error("Could not check the job this invoice is for, so nothing was created. Try again.");
+        }
+        if (!job) {
+          return new Response(
+            JSON.stringify({ error: "The job this invoice is for was not found, so nothing was created.", code: "job_not_found" }),
+            { status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
+        }
+        if (job.deleted_at) {
+          return new Response(
+            JSON.stringify({ error: "This job is in the trash. Restore it before invoicing it.", code: "job_in_trash" }),
+            { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
+        }
+      }
+
       let stripeCustomerId: string | null = null;
       let stripeInvoiceId: string | null = null;
 
@@ -736,9 +773,9 @@ serve(async (req) => {
           .eq("company_id", companyId)
           // Do not advance a job the operator has trashed. A zero-row UPDATE is
           // a success in Postgres, so this stays silent by design: the invoice
-          // is already written and the caller must not be made to retry. The
-          // real fence is in src/pages/InvoiceCreate.tsx, which no longer loads
-          // a trashed job to invoice in the first place.
+          // is already written and the caller must not be made to retry. A
+          // trashed job is refused above, before anything is written; this only
+          // covers a job trashed in the moments since.
           .is("deleted_at", null);
         if (jobStatusError) {
           console.error("[manage-invoices] invoice created but job not marked invoiced", {
@@ -1471,9 +1508,11 @@ serve(async (req) => {
         throw new Error("A reason is required to write off an invoice");
       }
 
+      // updated_at is read so the write below lands only on the invoice as it
+      // was judged here.
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
-        .select("id, status, amount_due, amount_paid, stripe_invoice_id")
+        .select("id, status, amount_due, amount_paid, stripe_invoice_id, updated_at")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
@@ -1483,22 +1522,63 @@ serve(async (req) => {
       }
       if (!inv) throw new Error("Invoice not found");
 
-      const outstanding = (inv.amount_due || 0) - (inv.amount_paid || 0);
-      if (outstanding <= 0) {
-        throw new Error("Nothing to write off — this invoice is fully paid.");
-      }
-      if (inv.status === "void") {
-        throw new Error("This invoice was voided, so there is no debt to write off.");
-      }
-      if (inv.status === "bad_debt") {
+      // Refused before Stripe or the invoice is touched. This used to let a
+      // draft that was never sent be booked as a loss, and a fully refunded
+      // invoice too, since a refund leaves amount_due in place (IP-41). The rule
+      // is _shared/invoice-write-off.ts.
+      const decision = invoiceWriteOffDecision(inv);
+      if (decision.kind === "already") {
         return new Response(JSON.stringify({ success: true, already: true }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
+      if (decision.kind === "refuse") {
+        return new Response(JSON.stringify({ error: decision.message, code: decision.code }), {
+          status: 409,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      // amount_paid is preserved deliberately: a partly-paid invoice written off
+      // is a loss of the REMAINDER, and zeroing it would erase money actually
+      // collected.
+      //
+      // A compare-and-set on updated_at, which touch_updated_at bumps on every
+      // write, as update and sync do. This wrote bad_debt with no condition, so
+      // a payment that settled between the read above and this write (and
+      // marked the invoice paid) was overwritten with a loss.
+      const { data: woRows, error: woErr } = await supabase
+        .from("invoices")
+        .update({
+          status: "bad_debt",
+          written_off_at: new Date().toISOString(),
+          write_off_reason: String(reason).slice(0, 500),
+          written_off_by: userId,
+        })
+        .eq("id", invoice_id)
+        .eq("company_id", companyId)
+        .eq("updated_at", inv.updated_at)
+        .select("id");
+      if (woErr) throw woErr;
+      if (!woRows?.length) {
+        return new Response(
+          JSON.stringify({
+            error:
+              "This invoice changed while it was being written off, so nothing was written off. Reload it and check whether a payment was just recorded.",
+            code: "changed",
+          }),
+          { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
 
       // Stop Stripe chasing a debt we have given up on. Best-effort: the
       // write-off is our accounting decision and must not fail because Stripe
-      // is unreachable or the invoice was already voided there.
+      // is unreachable or the invoice was already voided there. It runs only
+      // once the write-off is recorded: voiding first could leave an invoice
+      // still open here whose Stripe copy could no longer be paid, when the
+      // write failed or lost the race. Money that still settles against the
+      // twin lands as a recovery, because SETTLED_PAYMENT_APPLIES_TO includes
+      // bad_debt.
       if (inv.stripe_invoice_id) {
         try {
           const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
@@ -1510,23 +1590,8 @@ serve(async (req) => {
         }
       }
 
-      // amount_paid is preserved deliberately: a partly-paid invoice written off
-      // is a loss of the REMAINDER, and zeroing it would erase money actually
-      // collected.
-      const { error: woErr } = await supabase
-        .from("invoices")
-        .update({
-          status: "bad_debt",
-          written_off_at: new Date().toISOString(),
-          write_off_reason: String(reason).slice(0, 500),
-          written_off_by: userId,
-        })
-        .eq("id", invoice_id)
-        .eq("company_id", companyId);
-      if (woErr) throw woErr;
-
       return new Response(
-        JSON.stringify({ success: true, written_off_cents: outstanding }),
+        JSON.stringify({ success: true, written_off_cents: decision.outstandingCents }),
         { headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
