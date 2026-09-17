@@ -1676,10 +1676,6 @@ test.describe("job form", () => {
     signedIn,
     signedInAsTech,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-office-3, S-rp-job-create-edit-no-role-gate, S-chain-job-trash-single: /jobs/new?edit= has no role check, so a technician gets the editor, can save and can trash the job, and its Delete confirm says the restorable trash cannot be undone",
-    );
     const page = signedIn;
     const tech = signedInAsTech;
     test.setTimeout(240_000);

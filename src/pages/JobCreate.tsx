@@ -11,7 +11,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { format } from "date-fns";
-import { Wrench, Plus, Trash2, Clock, ChevronDown, Mail, MessageSquare, Copy, X, MapPin, Phone as PhoneIcon, Check, AlertTriangle, Loader2 } from "lucide-react";
+import { Wrench, Plus, Trash2, Clock, ChevronDown, Mail, MessageSquare, Copy, X, MapPin, Phone as PhoneIcon, Check, AlertTriangle, Loader2, Lock } from "lucide-react";
 import { cn } from "@/lib/utils";
 import ProductServicePicker from "@/components/ProductServicePicker";
 import LineItemPickerSheet from "@/components/LineItemPickerSheet";
@@ -147,12 +147,19 @@ export default function JobCreate() {
   const navigate = useNavigate();
   const isMobile = useIsMobile();
   const [searchParams] = useSearchParams();
-  const { user } = useAuth();
+  const { user, isAdmin, isManager } = useAuth();
   const { toast } = useToast();
 
   const editId = searchParams.get("edit") || "";
   const cloneId = searchParams.get("clone") || "";
   const isEditMode = !!editId;
+  // Changing an EXISTING job is for admins and managers, the same rule as the
+  // job page's Edit Job. This route used to hand any role the full editor from
+  // a typed URL, with Save and Delete. Creating and copying stay open to staff:
+  // a technician converts a work order to a job and makes a similar job from
+  // the field.
+  const canManage = isAdmin || isManager;
+  const editRefused = isEditMode && !canManage;
   const preselectedCustomerId = searchParams.get("customer") || "";
   const preselectedLocationId = searchParams.get("location") || "";
   const requestId = searchParams.get("requestId") || "";
@@ -376,7 +383,9 @@ export default function JobCreate() {
       if (error) throw error;
       return data;
     },
-    enabled: !!sourceId,
+    // A form that is not shown is not filled from the job either, for the
+    // reason the prefill below refuses a trashed one.
+    enabled: !!sourceId && !editRefused,
   });
 
   /* ── THE TRASH FENCE ──────────────────────────────────────────────────────
@@ -495,7 +504,16 @@ export default function JobCreate() {
 
   const handleDelete = async () => {
     if (!editId) return;
-    const confirmed = window.confirm("Are you sure you want to delete this job? This action cannot be undone.");
+    // Moving a job to the trash is admin-only, as bulk Trash and Restore are on
+    // the Jobs list. The button is not rendered for anyone else; this is the
+    // function that writes.
+    if (!isAdmin) {
+      toast({ title: "Only an admin can move a job to the trash", variant: "destructive" });
+      return;
+    }
+    // It is a soft delete an admin can undo from the Trash view, so the
+    // confirm says that instead of "cannot be undone".
+    const confirmed = window.confirm("Move this job to the trash? An admin can restore it from the Trash view on Jobs.");
     if (!confirmed) return;
     setDeleting(true);
     // .select() for the same reason the save below has one, and with more at
@@ -527,13 +545,20 @@ export default function JobCreate() {
         variant: "destructive",
       });
     } else {
-      toast({ title: "Job deleted" });
+      toast({ title: "Job moved to the trash" });
       await queryClient.invalidateQueries({ queryKey: ["jobs"] });
       navigate("/jobs");
     }
   };
 
   const handleSave = async () => {
+    // The editor is not rendered for a role that may not edit jobs, but this is
+    // the function that writes, so it refuses on its own.
+    if (editRefused) {
+      toast({ title: "You can't edit jobs", description: "Nothing was saved.", variant: "destructive" });
+      return;
+    }
+
     // Belt and braces. The render guard below means this form is not on screen
     // for a trashed or unreadable source job, but this is the function that
     // writes, and it must not depend on a `return` a few hundred lines away
@@ -699,6 +724,37 @@ export default function JobCreate() {
    * Placed after every hook in this component, so the early returns cannot
    * change the hook order between renders.
    */
+  // First, because nothing about the job is read for a role that may not edit
+  // it: no spinner waiting on a read that never starts, no trash notice.
+  if (editRefused) {
+    return (
+      <div className="min-h-screen bg-background">
+        <div className="w-full max-w-2xl px-4 md:px-8 py-8">
+          <div className="rounded-lg border border-border bg-card p-5 flex flex-col sm:flex-row gap-4">
+            <Lock className="h-5 w-5 text-muted-foreground shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1 space-y-3">
+              <div>
+                <p className="text-sm font-bold text-foreground">You can&apos;t edit jobs</p>
+                <p className="text-sm text-muted-foreground">
+                  Changing a job&apos;s price, schedule, team or status, or moving it to the trash,
+                  is for admins and managers. You can still open the job and work on it.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button onClick={() => navigate(`/jobs/${editId}`)} className="h-10">
+                  Open the job
+                </Button>
+                <Button variant="ghost" onClick={() => navigate(-1)} className="h-10">
+                  Go back
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (sourceId && sourceJobLoading) {
     return (
       <div className="flex items-center justify-center min-h-[60vh]">
@@ -1080,9 +1136,12 @@ export default function JobCreate() {
               ? "fixed left-0 right-0 z-40 mobile-keyboard-safe-footer bg-card border-t border-border px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] shadow-[0_-2px_10px_0_hsl(210_20%_50%/0.08)]"
               : "pb-8"
           )}>
-            <Button variant="link" className="text-destructive hover:text-destructive/80 px-0" onClick={handleDelete} disabled={deleting}>
-              {deleting ? "Deleting..." : "Delete"}
-            </Button>
+            {/* Admin-only, matching the Jobs list's Trash and Restore. */}
+            {isAdmin && (
+              <Button variant="link" className="text-destructive hover:text-destructive/80 px-0" onClick={handleDelete} disabled={deleting}>
+                {deleting ? "Deleting..." : "Delete"}
+              </Button>
+            )}
             <Button variant="outline" onClick={() => navigate(-1)}>
               Cancel
             </Button>
