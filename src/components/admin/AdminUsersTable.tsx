@@ -3,6 +3,7 @@ import PhoneInput from "@/components/PhoneInput";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/useAuth";
+import { extractEdgeFunctionError } from "@/lib/edge-errors";
 import { UserPlus, Pencil, Loader2, Trash2, ArrowLeft, Save, MoreHorizontal, MailCheck, KeyRound } from "lucide-react";
 import { PERMISSION_GROUPS, type PermissionKey } from "@/lib/permission-keys";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -495,7 +496,15 @@ export default function AdminUsersTable() {
     setDeleting(true);
     try {
       const { data, error } = await supabase.functions.invoke("delete-users", { body: { user_ids: Array.from(selectedIds) } });
-      if (error || data?.error) throw new Error(data?.error || error?.message);
+      // A refusal (someone has clocked hours) comes back as a non-2xx, where
+      // supabase-js hands over data = null and a generic message; the reason
+      // is in the response body.
+      if (error || data?.error) {
+        const message = await extractEdgeFunctionError(error, data);
+        // A run that failed part way may still have removed some people.
+        loadUsers();
+        throw new Error(message);
+      }
       toast({ title: "Users deleted", description: `${selectedIds.size} user(s) deleted.` });
       setSelectedIds(new Set());
       setDeleteConfirmOpen(false);
@@ -509,7 +518,7 @@ export default function AdminUsersTable() {
       const { data, error } = await supabase.functions.invoke("invite-user", {
         body: { email: u.email, full_name: u.full_name, agent_type: u.agent_type, role: u.role || "agent" },
       });
-      if (error || data?.error) throw new Error(data?.error || error?.message);
+      if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
       toast({ title: "Verification resent", description: `Invite re-sent to ${u.email}` });
     } catch (err: any) {
       toast({ title: "Failed to resend", description: err.message, variant: "destructive" });
