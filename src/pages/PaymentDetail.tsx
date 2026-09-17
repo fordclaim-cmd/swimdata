@@ -28,6 +28,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useToast } from "@/hooks/use-toast";
 import { openExternal } from "@/lib/open-external";
+import { edgeFunctionErrorBody } from "@/lib/edge-errors";
 
 const formatCents = (c: number) =>
   `$${(Math.abs(c) / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
@@ -133,13 +134,28 @@ export default function PaymentDetail() {
       // invoice could not be written down. Reporting that as "Refund failed"
       // invites the obvious response — issue it again — and refund the customer
       // twice. Say plainly that it succeeded and needs a human.
-      const detail = (res ?? {}) as { error?: string; requires_reconciliation?: boolean };
+      //
+      // refund_charge sends that flag with a 500, and supabase-js leaves `res`
+      // null for every non-2xx, so the body has to be read off the error. Read
+      // from `res` alone, the flag never arrived and this branch never ran.
+      const detail = (res ?? (error ? await edgeFunctionErrorBody(error) : null) ?? {}) as {
+        error?: string;
+        requires_reconciliation?: boolean;
+        refund?: { amount?: number };
+      };
       if (detail.requires_reconciliation) {
+        const refundedCents = typeof detail.refund?.amount === "number" ? detail.refund.amount : cents;
+        // The amount is in the TITLE and the description carries no digits.
+        // use-toast humanizes the description of every destructive toast, and
+        // friendly-errors' status-code rules match digits inside an amount
+        // ($500.00, $401.xx, $403.xx, $404.xx, $429.xx), which would replace
+        // "Do NOT refund again" with "please try again". The title is left alone
+        // whenever a string description exists.
         toast({
-          title: "Refund sent — but not recorded",
+          title: `Refund sent — but not recorded (${formatCents(refundedCents)})`,
           description:
-            `$${(cents / 100).toFixed(2)} was refunded at Stripe, but the invoice could not be updated. ` +
-            `Do NOT refund again; correct the invoice by hand.`,
+            "Stripe returned the money, but the invoice could not be updated. " +
+            "Do NOT refund again; correct the invoice by hand.",
           variant: "destructive",
         });
         setRefundOpen(false);
@@ -152,6 +168,10 @@ export default function PaymentDetail() {
       setRefundOpen(false);
       refetch();
     } catch (err: any) {
+      // A refund can land at Stripe and its answer still be lost on the way
+      // back. Refetching shows it in amount_refunded and lowers the dialog's
+      // refundable cap, so a second attempt cannot exceed what is left.
+      refetch();
       toast({ title: "Refund failed", description: err.message || "Unknown error", variant: "destructive" });
     } finally {
       setRefunding(false);
