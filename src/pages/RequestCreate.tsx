@@ -134,6 +134,7 @@ export default function RequestCreate() {
   // this mount (isFetchedAfterMount), as InvoiceCreate does for its job.
   const {
     data: allLocations = [],
+    isSuccess: locationsSucceeded,
     isFetchedAfterMount: locationsFetchedAfterMount,
     isError: locationsFailed,
     error: locationsError,
@@ -147,6 +148,12 @@ export default function RequestCreate() {
         supabase.from("locations").select("id, name, address, city, state, zip, customer_id, active").order("name").order("id").range(from, to)
       ),
   });
+  // isFetchedAfterMount is true after a failed read too, and while the retry of
+  // a read that has never succeeded runs, React Query puts the query back to
+  // pending with no error, so isError is false in that window and the list is
+  // still the empty default. Only a read on this mount that succeeded says
+  // which pools a client has.
+  const locationsReady = locationsFetchedAfterMount && locationsSucceeded;
 
   const { data: agents = [] } = useQuery({
     queryKey: ["route-techs"],
@@ -176,12 +183,12 @@ export default function RequestCreate() {
   // had a second pool added would otherwise get the first one picked for them.
   const [presetPropertyApplied, setPresetPropertyApplied] = useState(false);
   useEffect(() => {
-    if (presetPropertyApplied || !preCustomer || leadId || !locationsFetchedAfterMount || locationsFailed) return;
+    if (presetPropertyApplied || !preCustomer || leadId || !locationsReady) return;
     setPresetPropertyApplied(true);
     if (locationId || customerId !== preCustomer) return;
     const props = activePropertiesOf(preCustomer);
     if (props.length === 1) setLocationId(props[0].id);
-  }, [presetPropertyApplied, preCustomer, leadId, locationsFetchedAfterMount, locationsFailed, activePropertiesOf, locationId, customerId]);
+  }, [presetPropertyApplied, preCustomer, leadId, locationsReady, activePropertiesOf, locationId, customerId]);
 
   // Build combined customer-location list for search (clients with no property
   // of their own, leads included, appear as customer-only entries).
@@ -244,13 +251,14 @@ export default function RequestCreate() {
     if (!locationId) {
       // Whether this client has a pool is known only from this mount's read.
       // An empty, failed or cached list here let Save through with the billing
-      // address for a client who has pools.
+      // address for a client who has pools, and so did the retry below while it
+      // was still running.
       if (locationsFailed) {
         toast.error("Couldn't load this client's properties", { description: locationsError?.message });
         void refetchLocations();
         return;
       }
-      if (!locationsFetchedAfterMount) {
+      if (!locationsReady) {
         toast.error("Still loading this client's properties", { description: "Try again in a moment." });
         return;
       }

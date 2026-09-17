@@ -12,6 +12,11 @@
  * (gcTime is 15 minutes), and adding a pool on a client's page does not
  * invalidate it. A preselect that trusted that list would pick the old single
  * pool for a client who now has two.
+ *
+ * So is the window after a failed read, while the retry Save starts is still
+ * running: React Query puts a query that has never held data back to pending
+ * with no error, so neither isError nor isFetchedAfterMount tells that window
+ * apart from a read that landed with no pools.
  */
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
@@ -19,6 +24,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 
 type Row = Record<string, unknown>;
+type Rows = Array<Record<string, unknown>>;
 interface Result {
   data: Row[] | null;
   error: { message: string } | null;
@@ -26,8 +32,8 @@ interface Result {
 
 const state = vi.hoisted(() => ({
   customers: [] as Array<Record<string, unknown>>,
-  /** Resolves the locations read; replaced per test. */
-  locations: Promise.resolve([] as Array<Record<string, unknown>>),
+  /** Resolves the locations read, to its rows or to the error it fails with; replaced per test. */
+  locations: Promise.resolve([] as Array<Record<string, unknown>> | { message: string }),
 }));
 
 vi.mock("@/integrations/supabase/client", () => {
@@ -46,6 +52,7 @@ vi.mock("@/integrations/supabase/client", () => {
     let to = Number.MAX_SAFE_INTEGER;
     const settle = async (): Promise<Result> => {
       const rows = table === "customers" ? state.customers : table === "locations" ? await state.locations : [];
+      if (!Array.isArray(rows)) return { data: null, error: rows };
       return { data: rows.slice(from, to + 1), error: null };
     };
     const api: Builder = {
@@ -98,9 +105,9 @@ const CLIENT = {
 const POOL_A = { id: "p-1", name: "Pool A", address: "2 Pool Rd", city: "Jupiter", state: "FL", zip: "33458", customer_id: "c-1", active: true };
 const POOL_B = { id: "p-2", name: "Pool B", address: "3 Spa Ln", city: "Jupiter", state: "FL", zip: "33458", customer_id: "c-1", active: true };
 
-function held(): { promise: Promise<Array<Record<string, unknown>>>; release: (rows: Array<Record<string, unknown>>) => void } {
-  let release: (rows: Array<Record<string, unknown>>) => void = () => undefined;
-  const promise = new Promise<Array<Record<string, unknown>>>((resolve) => {
+function held(): { promise: Promise<Rows>; release: (rows: Rows) => void } {
+  let release: (rows: Rows) => void = () => undefined;
+  const promise = new Promise<Rows>((resolve) => {
     release = resolve;
   });
   return { promise, release };
@@ -158,5 +165,31 @@ describe("New Work Order from a client", () => {
     // Two pools now: nothing is guessed.
     expect(screen.queryByText("Client One — Pool A")).toBeNull();
     expect(screen.queryByText("Client One — Pool B")).toBeNull();
+  });
+
+  it("a failed read decides nothing, and neither does the retry while it runs; the pool is picked when the retry lands", async () => {
+    const client = freshClient();
+    state.locations = Promise.resolve({ message: "locations read failed" });
+    renderForm(client);
+    await waitFor(() => expect(client.getQueryState(["all-locations"])?.status).toBe("error"));
+
+    // The retry Save starts after a failed read, held open.
+    const retry = held();
+    state.locations = retry.promise;
+    let retrying: Promise<unknown> = Promise.resolve();
+    await act(async () => {
+      retrying = client.refetchQueries({ queryKey: ["all-locations"] });
+    });
+    await waitFor(() => expect(client.getQueryState(["all-locations"])?.fetchStatus).toBe("fetching"));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(screen.queryByText("Client One — Pool A")).toBeNull();
+
+    await act(async () => {
+      retry.release([POOL_A]);
+      await retrying;
+    });
+    expect(await screen.findByText("Client One — Pool A")).toBeInTheDocument();
   });
 });
