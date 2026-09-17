@@ -92,6 +92,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { cn } from "@/lib/utils";
 import { toDateOnlyString } from "@/lib/date-only";
 import { paginateAll } from "@/lib/paginate";
+import { routeOrderSaveProblem } from "@/lib/route-order-save";
 import { useTechNames, type TechNameMap } from "@/hooks/useTechNames";
 
 /** "Added Aug 7, 2026 by Brian Reilly" — creation provenance for a route stop. */
@@ -320,10 +321,10 @@ function RouteMapView({ apiKey, visits, mapCenter, selectedMapPin, setSelectedMa
 }
 
 // Sortable Stop Card
-function SortableStopCard({ visit, index, canEditRoute, onStatusChange, onRemove, onClick, selectMode, selected, onToggleSelect }: {
+function SortableStopCard({ visit, index, canReorder, onStatusChange, onRemove, onClick, selectMode, selected, onToggleSelect }: {
   visit: VisitWithLocation;
   index: number;
-  canEditRoute: boolean;
+  canReorder: boolean;
   onStatusChange: (id: string, status: string) => void;
   onRemove: (id: string) => void;
   onClick: (visit: VisitWithLocation) => void;
@@ -334,7 +335,9 @@ function SortableStopCard({ visit, index, canEditRoute, onStatusChange, onRemove
   const isLocked = visit.status === "completed";
   const techNames = useTechNames();
   const addedLabel = stopCreatedLabel(visit, techNames);
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: visit.id, disabled: isLocked });
+  // A handle that could not save its drop is not offered as a handle at all.
+  const dragDisabled = isLocked || !canReorder;
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: visit.id, disabled: dragDisabled });
   const style = { transform: CSS.Transform.toString(transform), transition, opacity: isDragging ? 0.5 : 1 };
 
   const statusColor = {
@@ -362,11 +365,11 @@ function SortableStopCard({ visit, index, canEditRoute, onStatusChange, onRemove
         ) : null}
         {!selectMode && (
           <div
-            {...(isLocked ? {} : attributes)}
-            {...(isLocked ? {} : listeners)}
-            title={isLocked ? "Completed stops can't be reordered" : "Drag to reorder"}
+            {...(dragDisabled ? {} : attributes)}
+            {...(dragDisabled ? {} : listeners)}
+            title={isLocked ? "Completed stops can't be reordered" : !canReorder ? "You can't reorder this route" : "Drag to reorder"}
             className={`-my-3 mr-1 flex w-12 shrink-0 select-none items-center justify-center self-stretch text-xl font-bold transition-colors ${
-              isLocked
+              dragDisabled
                 ? "bg-muted/60 text-muted-foreground/50 cursor-not-allowed"
                 : "bg-muted text-muted-foreground hover:bg-muted/80 hover:text-foreground cursor-grab active:cursor-grabbing"
             }`}
@@ -576,7 +579,7 @@ function UnscheduledCard({ location, onAssign, selectedTechId, techName, techs }
 }
 
 export default function RouteDashboard() {
-  const { user, isAdmin, isManager, loading: authLoading } = useAuth();
+  const { user, isAdmin, isManager, isOffice, isReporter, loading: authLoading } = useAuth();
   // Auth already hydrates the last verified role from local storage. A second
   // role query here used to block every route read (including cache hydration)
   // whenever cellular service was weak.
@@ -594,6 +597,16 @@ export default function RouteDashboard() {
   const [bulkMoveOpen, setBulkMoveOpen] = useState(false);
   const [reassignTech, setReassignTech] = useState<{ user_id: string; full_name: string; count: number } | null>(null);
   const [selectedTechId, setSelectedTechId] = useState<string | null>(null);
+  // Who may drag the stops of the route on screen: only where the database will
+  // save the new order. The visits role fence lets a technician change only
+  // their own (or unassigned) visits and gives the read-only seat nothing, while
+  // jobs and work orders take updates from every staff role but read-only. A
+  // drag the fence refuses comes back as zero rows, not an error, so without
+  // this gate a read-only seat or a technician on someone else's route was told
+  // "Route order updated" over writes that never landed. The own-route rule is
+  // TechRouteDetail's; office is added because the database treats it as back
+  // office. Every drag that saved before still does.
+  const canReorderStops = canEditRoute || isOffice || (!isReporter && !!user && selectedTechId === user.id);
   // True once the manager taps a tech: their choice is then never auto-overridden.
   const techSelectedByUserRef = useRef(false);
   const [expandedTechIds, setExpandedTechIds] = useState<Set<string>>(new Set());
@@ -1097,6 +1110,9 @@ export default function RouteDashboard() {
 
   // Drag and drop handler
   const handleDragEnd = async (event: DragEndEvent) => {
+    // The handles are already inert without the right; this keeps a drop that
+    // slipped through (a role that changed mid-drag) from writing anything.
+    if (!canReorderStops) return;
     const { active, over } = event;
     if (!over || active.id === over.id) return;
 
@@ -1128,22 +1144,24 @@ export default function RouteDashboard() {
         .sort((a, b) => (a.route_order ?? 9999) - (b.route_order ?? 9999));
     });
 
-    // Save one shared order across visits, jobs, and work orders.
+    // Save one shared order across visits, jobs, and work orders. Each write
+    // asks for its row back: a write the role fence refuses returns no error
+    // and no row, and only the row count tells it apart from a save.
     const updates = reordered.map((v, i) => {
       if ((v as any)._isJob) {
         // Trashed jobs no longer reach this list, but a board loaded before the
         // delete still holds the old row; refuse to write route_order onto it.
-        return supabase.from("jobs").update({ route_order: i }).eq("id", String(v.id).replace(/^job-/, "")).is("deleted_at", null);
+        return supabase.from("jobs").update({ route_order: i }).eq("id", String(v.id).replace(/^job-/, "")).is("deleted_at", null).select("id");
       }
       if ((v as any)._isRequest) {
-        return supabase.from("work_orders").update({ route_order: i }).eq("id", String(v.id).replace(/^request-/, ""));
+        return supabase.from("work_orders").update({ route_order: i }).eq("id", String(v.id).replace(/^request-/, "")).select("id");
       }
-      return supabase.from("visits").update({ route_order: i }).eq("id", v.id);
+      return supabase.from("visits").update({ route_order: i }).eq("id", v.id).select("id");
     });
     const results = await Promise.all(updates);
-    const failed = results.find((result) => result.error);
-    if (failed?.error) {
-      toast({ title: "Couldn't save route order", description: failed.error.message, variant: "destructive" });
+    const problem = routeOrderSaveProblem(results);
+    if (problem) {
+      toast({ title: "Couldn't save route order", description: problem, variant: "destructive" });
       isReorderingRef.current = false;
       await loadVisits();
       return;
@@ -1487,22 +1505,23 @@ export default function RouteDashboard() {
     setVisits(final);
 
     // Persist per entity kind — job/request ids written against `visits`
-    // matched zero rows silently and the order snapped back after reload.
+    // matched zero rows silently and the order snapped back after reload. The
+    // rows come back for the same reason as the manual reorder's: a write that
+    // matched nothing, or that the role fence refused, is not a save.
     const updates = final.map((v, i) => {
       if ((v as any)._isJob) {
         // Same fence as the manual reorder above: never write onto a trashed job.
-        return supabase.from("jobs").update({ route_order: i }).eq("id", String(v.id).replace(/^job-/, "")).is("deleted_at", null);
+        return supabase.from("jobs").update({ route_order: i }).eq("id", String(v.id).replace(/^job-/, "")).is("deleted_at", null).select("id");
       }
       if ((v as any)._isRequest) {
-        return supabase.from("work_orders").update({ route_order: i }).eq("id", String(v.id).replace(/^request-/, ""));
+        return supabase.from("work_orders").update({ route_order: i }).eq("id", String(v.id).replace(/^request-/, "")).select("id");
       }
-      return supabase.from("visits").update({ route_order: i }).eq("id", v.id).eq("agent_id", selectedTechId).eq("scheduled_date", dateStr);
+      return supabase.from("visits").update({ route_order: i }).eq("id", v.id).eq("agent_id", selectedTechId).eq("scheduled_date", dateStr).select("id");
     });
     let failedMsg: string | null = null;
     try {
       const results = await Promise.all(updates);
-      const failedUpdate = results.find((r) => (r as { error?: { message?: string } | null }).error);
-      if (failedUpdate) failedMsg = (failedUpdate as { error?: { message?: string } }).error?.message || "Some stops kept their old order.";
+      failedMsg = routeOrderSaveProblem(results);
     } catch (err) {
       failedMsg = err instanceof Error ? err.message : "Please try again.";
     }
@@ -2311,7 +2330,7 @@ export default function RouteDashboard() {
                           key={visit.id}
                           visit={visit}
                           index={i}
-                          canEditRoute={canEditRoute}
+                          canReorder={canReorderStops}
                           selectMode={selectMode}
                           selected={selectedStopIds.has(visit.id)}
                           onToggleSelect={toggleStopSelected}
