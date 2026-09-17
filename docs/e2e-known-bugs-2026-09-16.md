@@ -326,6 +326,7 @@ The homeowner's portal lists every draft quote the office is still working on, o
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `S-portal-list-quotes`, `S-chain-portal-view-quote`, `S-portal-view-quote`, `T-quote-delivery-deposits-portal-31`, `T-quote-delivery-deposits-portal-32`, `T-quote-delivery-deposits-portal-33`
 - **Tests:** e2e/quote-delivery-deposits-portal.spec.ts: the portal API hides drafts and internal notes, records a view, gates declines, and lets the homeowner approve; e2e/quote-delivery-deposits-portal.spec.ts: the portal quote screen: no deposit intent on a declined quote, readable lines and totals, approve and decline, print (chromium and mobile)
+- **Status (fix/portal):** Fixed; the server half needs client-portal deployed. list_quotes lists every status but draft, fenced to the token's tenant. get_quote answers a draft as not found before it records a view. decline_quote answers only a sent or viewed quote, refuses while deposit money is paid or clearing (409 `deposit_on_file`, read by the same helper get_quote uses), and writes a compare-and-set on the status and the deposit ledger it read. The portal page hides drafts even from a server that still sends them, and a quote that fails to load says it isn't available instead of spinning. The T-31 marker stays for QT-12 and until the deploy; the T-32/33 marker stays for QT-23 (its draft check now passes from the page).
 
 ### QT-09 · high · Paying a deposit doesn't mark the quote approved once the homeowner has opened it
 
@@ -355,6 +356,7 @@ For a company with a card surcharge set, the homeowner's 'Deposit due' and 'Pay 
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `S-portal-pay-deposit`, `T-quote-delivery-deposits-portal-32`, `T-quote-delivery-deposits-portal-33`
 - **Tests:** e2e/quote-delivery-deposits-portal.spec.ts: the portal quote screen: no deposit intent on a declined quote, readable lines and totals, approve and decline, print (chromium and mobile)
+- **Status (fix/portal):** Fixed on the page; no deploy needed. The deposit offers Bank (ACH, no fee) and Card, sends `payment_method_type`, and shows the fee and total of the intent the server minted on the headline, in a breakdown and on the Pay button. Figures from an earlier intent are cleared before every new request, a reload after a payment never clears the form or asks for another intent, and the method and save controls are disabled while a payment is being confirmed. The save choice is IP-37. Product decision: Bank is offered on portal deposits, as Collect Deposit and the portal invoice already do. Covered by the new intercepted test in e2e/payments-and-invoice-portal.spec.ts (portal: paying a quote deposit, intercepted).
 
 ### QT-12 · high · The quote page labels quotes the homeowner opened or declined as 'Draft'
 
@@ -415,6 +417,7 @@ The email and text dialogs tell the office the customer gets a link to 'view and
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `S-portal-approve-quote`, `T-quote-delivery-deposits-portal-31`, `T-quote-delivery-deposits-portal-32`, `T-quote-delivery-deposits-portal-33`
 - **Tests:** e2e/quote-delivery-deposits-portal.spec.ts: the portal API hides drafts and internal notes, records a view, gates declines, and lets the homeowner approve; e2e/quote-delivery-deposits-portal.spec.ts: the portal quote screen: no deposit intent on a declined quote, readable lines and totals, approve and decline, print
+- **Status (fix/portal):** Fixed; needs client-portal deployed. A new `approve_quote` action approves a sent or viewed quote with a compare-and-set and `approved_at`, and the portal quote page has Approve and Decline buttons, each behind a confirmation (Decline takes an optional reason). Decline is withheld on the page, and refused by decline_quote, once any deposit money is paid or clearing, and the homeowner is told to contact the company to cancel. The no-deposit panel now follows the status, so a declined quote is no longer told the work will be scheduled. Product defaults, for the owner to confirm: Approve is offered with a deposit still outstanding; a declined, expired or converted quote cannot be approved online; there is no e-signature; valid_until is not enforced; the office is not notified of a portal approve or decline. The dialog and template wording is now true and is unchanged. The Approve and Decline checks in T-32/33 pass from the page; T-31's approve check passes once client-portal is deployed.
 
 ### QT-18 · medium · Jobs made from quotes show a $0.00 subtotal and never show the required deposit
 
@@ -1069,6 +1072,7 @@ The Wallet tells homeowners that saving details lets the company pay future invo
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `T-payments-and-invoice-portal-41`, `S-portal-wallet`
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — portal: the wallet, intercepted > a method saved in the wallet is handed to the office, as the page promises
+- **Status (fix/portal):** Fixed; needs client-portal deployed. After confirmSetup the wallet reports the SetupIntent to a new `record_saved_method` action. It reads the SetupIntent back from the tenant's Stripe account, checks it is the wallet's own for this customer, and records a card or US bank account attached to that Stripe customer in customer_payment_methods, with autopay off and not the default. create_setup_intent now names card and us_bank_account (card only when ACH is not active on the connected account), so Link and Cash App methods, which the office would book as bank payments, are no longer saved. Removing a method in the wallet also removes the office's row. Not covered: a bank account verified by microdeposits, or a browser that closes before reporting; those need a stripe-webhook setup_intent.succeeded case and the Connect endpoint subscribed to it. Marker T-41 removed (the test is intercepted).
 
 ### IP-27 · medium · A company without a finished Stripe account can't send a new invoice from the invoice form
 
@@ -1178,6 +1182,7 @@ The checkbox appears only after the payment form is ready, and by then the payme
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `T-payments-and-invoice-portal-38`, `S-portal-pay-invoice`
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — portal: paying an invoice, intercepted > choosing to save the payment method after the form is ready reaches the server
+- **Status (fix/portal):** Fixed. The save box now sits above the pay form on invoices and deposits, and changing it asks for a new intent carrying the choice; only the latest answer reaches the form, and the box and the method buttons are disabled while a payment is being confirmed. confirm_payment and confirm_deposit_payment now record a method the homeowner chose to save in customer_payment_methods (autopay off), which needs client-portal deployed. Marker T-38 removed (the test is intercepted).
 
 ### IP-38 · low · 'Mark as Sent' can email the customer through Stripe while saying no email was sent
 

@@ -23,9 +23,10 @@ import { NetworkWatcher, settle } from "./fixtures/network";
  * records the body the app sent. The assertions are on those bodies.
  *
  * invokeFunction goes around page.route, so it is used ONLY for database-only
- * actions: client-portal list_quotes / get_quote / decline_quote (and an
- * approve_quote probe that no handler implements), and collect-deposit
- * record_manual_deposit.
+ * actions: client-portal list_quotes / get_quote / decline_quote /
+ * approve_quote, and collect-deposit record_manual_deposit. It reaches the
+ * DEPLOYED client-portal, so those checks follow what is deployed, not the
+ * branch under test.
  *
  * Because the sends are stubbed, the server-side draft->sent flip inside
  * send-quote-email and send-document-sms never runs. Only writes the BROWSER
@@ -143,6 +144,8 @@ const PORTAL_STRIPE_ACTIONS = new Set([
   "delete_payment_method",
   "create_deposit_payment_intent",
   "confirm_deposit_payment",
+  // Retrieves a SetupIntent from Stripe and writes customer_payment_methods.
+  "record_saved_method",
 ]);
 
 /**
@@ -844,7 +847,7 @@ test.describe("quote delivery from the office (desktop)", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-31: the client portal serves unsent drafts, lets a draft be declined, has no approve action, and the quote page badges a viewed quote Draft",
+      "Known bug T-quote-delivery-deposits-portal-31: the quote page badges a viewed quote Draft (the client-portal checks for internal notes, drafts, declines and approve pass once client-portal from fix/portal is deployed)",
     );
     test.setTimeout(180_000);
     const out = await Outbound.install(page);
@@ -972,8 +975,7 @@ test.describe("quote delivery from the office (desktop)", () => {
     expect(approvedAfter.status, "a refused decline still changed the quote").toBe("approved");
 
     // The email and SMS both promise the link lets the client "view and
-    // approve" the quote. There is no approve handler (client-portal falls
-    // through to 400 Unknown action) and no control in ClientPortal.tsx.
+    // approve" the quote. approve_quote records it from sent or viewed.
     const approve = await invokeFunction(page, "client-portal", { token, action: "approve_quote", quote_id: formQuote.id });
     expect
       .soft(approve.status, `the homeowner has no way to approve a quote through the portal: ${approve.body.slice(0, 200)}`)
@@ -1062,7 +1064,7 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
   }) => {
     test.fail(
       true,
-      "Known bug T-quote-delivery-deposits-portal-32, T-quote-delivery-deposits-portal-33: the portal shows the raw '[OPTIONAL] ' prefix and an id-prefix quote number, never shows discount or tax, lists drafts, files a declined quote under Awaiting Response, and has no Approve or Decline control",
+      "Known bug T-quote-delivery-deposits-portal-32, T-quote-delivery-deposits-portal-33: the portal shows the raw '[OPTIONAL] ' prefix and an id-prefix quote number, never shows discount or tax, and files a declined quote under Awaiting Response",
     );
     test.setTimeout(150_000);
     const out = await Outbound.install(page);

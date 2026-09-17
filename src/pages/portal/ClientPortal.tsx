@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTelHref } from "@/hooks/use-phone-href";
 import { useParams, useSearchParams, Link } from "react-router-dom";
 
@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "@/hooks/use-toast";
 import { parseDateOnly } from "@/lib/date-only";
 import {
@@ -21,6 +21,11 @@ import {
   portalPaymentMethods,
 } from "../../../supabase/functions/_shared/invoice-payable";
 import { portalDepositPanel, portalQuoteDepositStanding } from "../../../supabase/functions/_shared/quote-deposit-open";
+import {
+  portalQuoteAnswerable,
+  portalQuoteDepositOnFile,
+  portalQuoteHidden,
+} from "../../../supabase/functions/_shared/portal-quote-answer";
 
 const FN_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/client-portal`;
 const ANON = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
@@ -57,6 +62,16 @@ type PayOutcome = "succeeded" | "processing";
 
 const BANK_PAYMENT_PROCESSING =
   "Your bank payment is processing. Bank payments can take a few business days to clear, so there's nothing more to pay.";
+
+/**
+ * How a quote deposit may be paid in the portal (QT-11). Quotes have no Card or
+ * Bank switches of their own, and the office's Collect Deposit already takes
+ * both, so both are offered, bank first as on an invoice so the no-fee method is
+ * the default. The deposit page asked for its intent with no method at all, so
+ * the server built a card intent with the tenant's surcharge while the page
+ * showed the deposit alone.
+ */
+const DEPOSIT_METHODS: PortalPaymentMethod[] = ["us_bank_account", "card"];
 
 type Tab = "invoices" | "quotes" | "appointments" | "requests" | "wallet" | "contact" | "refer";
 
@@ -359,6 +374,87 @@ function InvoicesList({ token, onOpen }: { token: string; onOpen: (id: string) =
   );
 }
 
+/**
+ * Bank or card, for an invoice and for a quote deposit alike. Only the methods
+ * passed are offered, bank first so the no-fee method is the default. It is
+ * disabled while a payment is being confirmed: choosing asks for a new intent,
+ * and that unmounts the form stripe.confirmPayment is still using.
+ */
+function MethodPicker({ methods, payMethod, onChoose, surchargePct, disabled }: {
+  methods: PortalPaymentMethod[];
+  payMethod: PortalPaymentMethod | null;
+  onChoose: (method: PortalPaymentMethod) => void;
+  surchargePct: number | null;
+  disabled: boolean;
+}) {
+  return (
+    <div className={`grid ${methods.length > 1 ? "grid-cols-2" : "grid-cols-1"} gap-2 mb-3`}>
+      {methods.includes("us_bank_account") && (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => onChoose("us_bank_account")}
+          className={`text-left rounded-lg border px-3 py-2 text-xs transition disabled:cursor-not-allowed disabled:opacity-60 ${payMethod === "us_bank_account" ? "border-primary bg-accent" : "border-border hover:border-foreground/30"}`}
+        >
+          <div className="font-semibold">Bank (ACH)</div>
+          <div className="text-success font-medium">No fee</div>
+        </button>
+      )}
+      {methods.includes("card") && (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => onChoose("card")}
+          className={`text-left rounded-lg border px-3 py-2 text-xs transition disabled:cursor-not-allowed disabled:opacity-60 ${payMethod === "card" ? "border-warning bg-warning-surface" : "border-border hover:border-foreground/30"}`}
+        >
+          <div className="font-semibold">Credit/Debit Card</div>
+          <div className="text-warning-on-surface font-medium">
+            {surchargePct === null
+              ? "Fee shown before you pay"
+              : surchargePct > 0
+                ? `+${pctLabel(surchargePct)}% fee`
+                : "No fee"}
+          </div>
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** What is being paid, the card fee on top of it, and the total charged, from the intent the server minted. */
+function CardFeeBreakdown({ baseLabel, baseCents, surchargeCents, surchargePct, totalCents, currency }: {
+  baseLabel: string;
+  baseCents: number;
+  surchargeCents: number;
+  surchargePct: number | null;
+  totalCents: number;
+  currency?: string;
+}) {
+  return (
+    <div className="mb-3 rounded-lg border border-border bg-secondary px-3 py-2 text-xs space-y-0.5">
+      <div className="flex justify-between"><span>{baseLabel}</span><span>{money(baseCents, currency)}</span></div>
+      <div className="flex justify-between"><span>{surchargePct === null ? "Card Fee" : `${pctLabel(surchargePct)}% Card Fee`}</span><span>{money(surchargeCents, currency)}</span></div>
+      <div className="flex justify-between font-semibold border-t border-border pt-0.5 mt-0.5"><span>Total</span><span>{money(totalCents, currency)}</span></div>
+    </div>
+  );
+}
+
+/**
+ * "Save payment method for future services". It sits above the pay form, not in
+ * it (IP-37): the form mounts only once an intent exists, and whether to save is
+ * decided when the intent is created, so a box inside the form could never reach
+ * Stripe. Changing it asks for a new intent, so it is disabled while a payment is
+ * being confirmed.
+ */
+function SaveMethodCheckbox({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled: boolean }) {
+  return (
+    <label className="flex items-center gap-2 text-sm mb-3">
+      <Checkbox checked={checked} disabled={disabled} onCheckedChange={(v) => onChange(!!v)} />
+      Save payment method for future services
+    </label>
+  );
+}
+
 function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { token: string; invoiceId: string; onBack: () => void; company: any; stripePromise: Promise<Stripe | null> | null }) {
   const [data, setData] = useState<any>(null);
   // A draft opened by its link answers 404 now, and a failed read 503. The
@@ -367,7 +463,15 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   const [clientSecret, setClientSecret] = useState<string | null>(null);
   const [savedMethod, setSavedMethod] = useState(false);
   const [intentId, setIntentId] = useState<string | null>(null);
-  const [creatingIntent, setCreatingIntent] = useState(false);
+  // Which request for an intent is the latest. A toggle or a method switch made
+  // while an earlier request is still out asks again (IP-37), and only the
+  // latest answer may reach the form: an older one landing last would show a
+  // form for the choice the homeowner just changed.
+  const intentSeq = useRef(0);
+  // True while PayForm is confirming a payment. Asking for a new intent then
+  // would unmount the form stripe.confirmPayment is still using, so nothing
+  // that asks for one can be used and the effect below does not run.
+  const [paying, setPaying] = useState(false);
   // What the homeowner clicked, if anything. The method actually used is derived
   // below from what the invoice accepts, so a choice the invoice does not allow
   // can never reach create_payment_intent.
@@ -403,15 +507,22 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
     chosenMethod && methods.includes(chosenMethod) ? chosenMethod : methods[0] ?? null;
 
   const ensureIntent = async () => {
-    if (creatingIntent) return;
-    setCreatingIntent(true);
+    // Every figure from the previous intent goes first, so a request that fails
+    // cannot leave the other method's fee and total on screen.
+    const seq = ++intentSeq.current;
     setClientSecret(null);
+    setIntentId(null);
+    setSurchargeCents(0);
+    setSurchargePct(null);
+    setTotalCents(0);
+    setBaseCents(null);
     try {
       const r = await call(token, "create_payment_intent", {
         invoice_id: invoiceId,
         save_method: savedMethod,
         payment_method_type: payMethod,
       });
+      if (seq !== intentSeq.current) return;
       setClientSecret(r.client_secret);
       setIntentId(r.payment_intent_id);
       setSurchargeCents(r.surcharge_cents || 0);
@@ -421,6 +532,7 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
       setTotalCents(r.total_amount_cents || 0);
       setBaseCents(typeof r.base_amount_cents === "number" ? r.base_amount_cents : null);
     } catch (e: unknown) {
+      if (seq !== intentSeq.current) return;
       // Not a failure: a bank payment for this invoice is still clearing, and
       // there is nothing more to pay until it does.
       if (e instanceof PortalCallError && e.code === "invoice_payment_in_flight") {
@@ -428,8 +540,6 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
         return;
       }
       toast({ title: "Error", description: e instanceof Error ? e.message : "Could not start this payment", variant: "destructive" });
-    } finally {
-      setCreatingIntent(false);
     }
   };
   // The same rule get_invoice and create_payment_intent use (IP-01). This page
@@ -439,7 +549,12 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   // holds whatever `computed` a given deployment of the function sends.
   const standing = data ? portalInvoiceStanding(data.invoice) : null;
   const payable = standing?.kind === "payable";
-  useEffect(() => { if (data && payable && payMethod && !outcome && !inFlightNotice) ensureIntent(); /* eslint-disable-next-line */ }, [data, payMethod, payable]);
+  // savedMethod is a dependency (IP-37): whether to save is fixed when the intent
+  // is created, so a change asks for a new one. This used to guard on a request
+  // already being out, which dropped a change made while one was.
+  useEffect(() => {
+    if (data && payable && payMethod && !outcome && !inFlightNotice && !paying) ensureIntent();
+  }, [data, payMethod, payable, savedMethod]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const unavailable = (
     <div className="max-w-xl">
@@ -576,51 +691,31 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
           <>
             {/* Payment method picker, only the methods this invoice accepts.
                 ACH first when it is accepted, to avoid the card surcharge. */}
-            <div className={`grid ${methods.length > 1 ? "grid-cols-2" : "grid-cols-1"} gap-2 mb-3`}>
-              {methods.includes("us_bank_account") && (
-                <button
-                  type="button"
-                  onClick={() => setChosenMethod("us_bank_account")}
-                  className={`text-left rounded-lg border px-3 py-2 text-xs transition ${payMethod === "us_bank_account" ? "border-primary bg-accent" : "border-border hover:border-foreground/30"}`}
-                >
-                  <div className="font-semibold">Bank (ACH)</div>
-                  <div className="text-success font-medium">No fee</div>
-                </button>
-              )}
-              {methods.includes("card") && (
-                <button
-                  type="button"
-                  onClick={() => setChosenMethod("card")}
-                  className={`text-left rounded-lg border px-3 py-2 text-xs transition ${payMethod === "card" ? "border-warning bg-warning-surface" : "border-border hover:border-foreground/30"}`}
-                >
-                  <div className="font-semibold">Credit/Debit Card</div>
-                  <div className="text-warning-on-surface font-medium">
-                    {surchargePct === null
-                      ? "Fee shown before you pay"
-                      : surchargePct > 0
-                        ? `+${pctLabel(surchargePct)}% fee`
-                        : "No fee"}
-                  </div>
-                </button>
-              )}
-            </div>
+            <MethodPicker methods={methods} payMethod={payMethod} onChoose={setChosenMethod} surchargePct={surchargePct} disabled={paying} />
 
             {surchargeCents > 0 && (
-              <div className="mb-3 rounded-lg border border-border bg-secondary px-3 py-2 text-xs space-y-0.5">
-                <div className="flex justify-between"><span>Invoice</span><span>{money(baseCents ?? remaining, inv.currency)}</span></div>
-                <div className="flex justify-between"><span>{surchargePct === null ? "Card Fee" : `${pctLabel(surchargePct)}% Card Fee`}</span><span>{money(surchargeCents, inv.currency)}</span></div>
-                <div className="flex justify-between font-semibold border-t border-border pt-0.5 mt-0.5"><span>Total</span><span>{money(totalCents, inv.currency)}</span></div>
-              </div>
+              <CardFeeBreakdown
+                baseLabel="Invoice"
+                baseCents={baseCents ?? remaining}
+                surchargeCents={surchargeCents}
+                surchargePct={surchargePct}
+                totalCents={totalCents}
+                currency={inv.currency}
+              />
             )}
+
+            <SaveMethodCheckbox checked={savedMethod} onChange={setSavedMethod} disabled={paying} />
 
             {!clientSecret ? (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin" /> Preparing secure payment…
               </div>
             ) : (
-              <Elements stripe={stripePromise} options={{ clientSecret, appearance: { theme: "stripe" } }}>
+              // Keyed on the secret: Elements cannot take a changed clientSecret,
+              // and a new intent comes with every change of method or save choice.
+              <Elements key={clientSecret} stripe={stripePromise} options={{ clientSecret, appearance: { theme: "stripe" } }}>
                 <PayForm clientSecret={clientSecret} amountLabel={money(totalCents || remaining, inv.currency)} token={token} intentId={intentId!}
-                         savedMethod={savedMethod} onToggleSave={(v) => setSavedMethod(v)} company={company} onOutcome={setOutcome}
+                         company={company} onOutcome={setOutcome} onSubmittingChange={setPaying}
                          billingAddress={cust.address ? { line1: cust.address, city: cust.city, state: cust.state, zip: cust.zip } : null} />
               </Elements>
             )}
@@ -631,45 +726,58 @@ function InvoiceView({ token, invoiceId, onBack, company, stripePromise }: { tok
   );
 }
 
-function PayForm({ clientSecret, amountLabel, token, intentId, savedMethod, onToggleSave, company, billingAddress, action = "confirm_payment", onPaid, onOutcome }:
-  { clientSecret: string; amountLabel: string; token: string; intentId: string; savedMethod: boolean; onToggleSave: (v: boolean) => void; company: any; billingAddress?: any; action?: string; onPaid?: () => void; onOutcome?: (outcome: PayOutcome) => void }) {
+function PayForm({ clientSecret, amountLabel, token, intentId, company, billingAddress, action = "confirm_payment", onPaid, onOutcome, onSubmittingChange }:
+  { clientSecret: string; amountLabel: string; token: string; intentId: string; company: any; billingAddress?: any; action?: string; onPaid?: () => void; onOutcome?: (outcome: PayOutcome) => void; onSubmittingChange?: (submitting: boolean) => void }) {
   const stripe = useStripe();
   const elements = useElements();
   const [submitting, setSubmitting] = useState(false);
   const [outcome, setOutcome] = useState<PayOutcome | null>(null);
+  // The parent disables everything that would ask for a new intent while this
+  // is true, because a new intent unmounts this form mid-confirm (IP-37, QT-11).
+  // It is reported through a ref so the unmount below reads the latest callback.
+  const reportSubmitting = useRef(onSubmittingChange);
+  reportSubmitting.current = onSubmittingChange;
+  const busy = (v: boolean) => {
+    setSubmitting(v);
+    reportSubmitting.current?.(v);
+  };
+  // A form that goes away mid-confirm must not leave its parent disabled for good.
+  useEffect(() => () => reportSubmitting.current?.(false), []);
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!stripe || !elements) return;
-    setSubmitting(true);
-    const { error, paymentIntent } = await stripe.confirmPayment({
-      elements,
-      redirect: "if_required",
-      confirmParams: {},
-    });
-    if (error) {
-      toast({ title: "Payment failed", description: error.message, variant: "destructive" });
-      setSubmitting(false);
-      return;
-    }
-    // "processing" is a bank debit that has left the homeowner's account and
-    // settles in days (IP-07). It used to fall through with no message and Pay
-    // enabled again. The confirm action runs for it too: for a deposit that is
-    // what places the hold the moment the customer confirms.
-    if (paymentIntent?.status === "succeeded" || paymentIntent?.status === "processing") {
-      const status = paymentIntent.status;
-      try {
-        await call(token, action, { payment_intent_id: intentId });
-      } catch {
-        // The money has moved whatever this answers. Both confirm actions are
-        // idempotent and the webhook writes the same payment down, so a failure
-        // here must not tell the homeowner their payment failed.
+    busy(true);
+    try {
+      const { error, paymentIntent } = await stripe.confirmPayment({
+        elements,
+        redirect: "if_required",
+        confirmParams: {},
+      });
+      if (error) {
+        toast({ title: "Payment failed", description: error.message, variant: "destructive" });
+        return;
       }
-      setOutcome(status);
-      onOutcome?.(status);
-      onPaid?.();
+      // "processing" is a bank debit that has left the homeowner's account and
+      // settles in days (IP-07). It used to fall through with no message and Pay
+      // enabled again. The confirm action runs for it too: for a deposit that is
+      // what places the hold the moment the customer confirms.
+      if (paymentIntent?.status === "succeeded" || paymentIntent?.status === "processing") {
+        const status = paymentIntent.status;
+        try {
+          await call(token, action, { payment_intent_id: intentId });
+        } catch {
+          // The money has moved whatever this answers. Both confirm actions are
+          // idempotent and the webhook writes the same payment down, so a failure
+          // here must not tell the homeowner their payment failed.
+        }
+        setOutcome(status);
+        onOutcome?.(status);
+        onPaid?.();
+      }
+    } finally {
+      busy(false);
     }
-    setSubmitting(false);
   };
 
   if (outcome === "succeeded") {
@@ -682,10 +790,6 @@ function PayForm({ clientSecret, amountLabel, token, intentId, savedMethod, onTo
   return (
     <form onSubmit={submit} className="space-y-4" key={clientSecret}>
       <PaymentElement options={{ layout: "tabs" }} />
-      <label className="flex items-center gap-2 text-sm">
-        <Checkbox checked={savedMethod} onCheckedChange={(v) => onToggleSave(!!v)} />
-        Save payment method for future services
-      </label>
       {billingAddress && (
         <div className="text-xs">
           <div className="font-semibold mb-1">Billing address</div>
@@ -717,8 +821,11 @@ function QuotesList({ token, onOpen }: { token: string; onOpen: (id: string) => 
     if (s === "archived" || s === "rejected" || s === "expired") return "archived";
     return "awaiting";
   };
+  // A draft is the office still working on it (QT-08). list_quotes leaves them
+  // out now; this holds against a deployment of it that still sends them.
+  const visible = items.filter((q) => !portalQuoteHidden(q.status));
   const groups: Record<string, any[]> = { approved: [], awaiting: [], converted: [], archived: [] };
-  items.forEach((q) => groups[classify(q)].push(q));
+  visible.forEach((q) => groups[classify(q)].push(q));
 
   const fmtDate = (d: string) =>
     new Date(d).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
@@ -771,7 +878,7 @@ function QuotesList({ token, onOpen }: { token: string; onOpen: (id: string) => 
   return (
     <div className="max-w-3xl">
       <h1 className="text-2xl font-bold mb-6">Your quotes</h1>
-      {items.length === 0 && <p className="text-sm text-muted-foreground">No quotes yet.</p>}
+      {visible.length === 0 && <p className="text-sm text-muted-foreground">No quotes yet.</p>}
       <div className="space-y-8">
         {(["approved", "awaiting", "converted", "archived"] as const).map((key) =>
           groups[key].length === 0 ? null : (
@@ -792,35 +899,154 @@ function QuotesList({ token, onOpen }: { token: string; onOpen: (id: string) => 
 
 function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: string; quoteId: string; onBack: () => void; company: any; stripePromise: Promise<Stripe | null> | null }) {
   const [data, setData] = useState<any>(null);
+  // A draft opened by its link answers 404 now (QT-08), and a failed read 503.
+  // The rejection used to go unhandled and the spinner never stopped.
+  const [loadError, setLoadError] = useState<string | null>(null);
+  // Whether a quote has been on screen. A reload that fails after that (after a
+  // payment, an approve or a decline) must not replace what the homeowner is
+  // reading, least of all "Payment received", with "not available".
+  const loaded = useRef(false);
   const [clientSecret, setClientSecret] = useState<string | null>(null);
   const [intentId, setIntentId] = useState<string | null>(null);
   const [savedMethod, setSavedMethod] = useState(false);
-  const [creating, setCreating] = useState(false);
+  const [chosenMethod, setChosenMethod] = useState<PortalPaymentMethod | null>(null);
+  // The fee and total of the intent the server minted, as on the invoice page.
+  // surchargePct starts unknown rather than at a number nobody sent.
+  const [surchargeCents, setSurchargeCents] = useState(0);
+  const [surchargePct, setSurchargePct] = useState<number | null>(null);
+  const [totalCents, setTotalCents] = useState(0);
+  const [baseCents, setBaseCents] = useState<number | null>(null);
+  // Once a payment went through, or the server says one is already clearing,
+  // the form is replaced by the message and no further intent is asked for, as
+  // on the invoice page (IP-07).
+  const [outcome, setOutcome] = useState<PayOutcome | null>(null);
+  const [inFlightNotice, setInFlightNotice] = useState(false);
+  // True while PayForm is confirming a payment; see InvoiceView.
+  const [paying, setPaying] = useState(false);
+  const intentSeq = useRef(0);
+  // Approve or Decline, while its confirmation is open (QT-17).
+  const [answering, setAnswering] = useState<"approve" | "decline" | null>(null);
+  const [answerBusy, setAnswerBusy] = useState(false);
+  const [declineReason, setDeclineReason] = useState("");
 
-  const load = () => call(token, "get_quote", { quote_id: quoteId }).then(setData);
-  useEffect(() => { load(); /* eslint-disable-next-line */ }, [token, quoteId]);
+  const load = () =>
+    call(token, "get_quote", { quote_id: quoteId })
+      .then((r) => {
+        loaded.current = true;
+        setLoadError(null);
+        setData(r);
+      })
+      .catch((e: unknown) => {
+        const message = e instanceof Error ? e.message : "Could not load this quote";
+        if (loaded.current) toast({ title: "Could not refresh this quote", description: message, variant: "destructive" });
+        else setLoadError(message);
+      });
+  useEffect(() => { load(); }, [token, quoteId]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const payMethod: PortalPaymentMethod = chosenMethod ?? "us_bank_account";
+
+  // The deposit intent. It is asked for again whenever the quote reloads, the
+  // method changes (QT-11) or the save choice changes (IP-37); the params-hashed
+  // idempotency key in create_deposit_payment_intent hands back the same intent
+  // for the same quote, amount, method and choice, so switching back does not
+  // mint another.
   useEffect(() => {
     if (!data) return;
+    // First, and before anything is reset. After a payment went through or while
+    // one is clearing, the reload from onPaid must never clear the form or ask
+    // for a second intent: when the confirm action failed the balance still
+    // shows as owed, and the other method would charge the deposit again. Nor
+    // while a payment is being confirmed, which a new intent would unmount.
+    if (outcome || inFlightNotice || paying) return;
+    // Every figure from the previous intent goes, before the exits below, so a
+    // total from an earlier answer is never shown for a panel that moved on,
+    // and a late answer (the sequence moved past it) is dropped.
+    const seq = ++intentSeq.current;
+    setClientSecret(null);
+    setIntentId(null);
+    setSurchargeCents(0);
+    setSurchargePct(null);
+    setTotalCents(0);
+    setBaseCents(null);
     // Only on a quote a deposit may still be paid on (QT-02). This asked Stripe
     // for an intent whenever a deposit was outstanding, so a quote the homeowner
     // had declined got "Deposit due" and a live pay form. Judged from the row's
     // own status, so it holds against any deployment of get_quote.
     if (portalQuoteDepositStanding(data.quote?.status).kind !== "open") return;
-    if (data.deposit?.remaining_cents > 0 && !clientSecret && !creating) {
-      setCreating(true);
-      call(token, "create_deposit_payment_intent", { quote_id: quoteId, save_method: savedMethod })
-        .then((r) => { setClientSecret(r.client_secret); setIntentId(r.payment_intent_id); })
-        .catch((e) => toast({ title: "Error", description: e.message, variant: "destructive" }))
-        .finally(() => setCreating(false));
-    }
-  }, [data]); // eslint-disable-line
+    if (!(Number(data.deposit?.remaining_cents) > 0)) return;
+    if (!stripePromise) return;
+    call(token, "create_deposit_payment_intent", { quote_id: quoteId, save_method: savedMethod, payment_method_type: payMethod })
+      .then((r) => {
+        if (seq !== intentSeq.current) return;
+        setClientSecret(r.client_secret);
+        setIntentId(r.payment_intent_id);
+        setSurchargeCents(r.surcharge_cents || 0);
+        setSurchargePct(typeof r.surcharge_pct === "number" ? r.surcharge_pct : null);
+        setTotalCents(r.total_amount_cents || 0);
+        setBaseCents(typeof r.base_amount_cents === "number" ? r.base_amount_cents : null);
+      })
+      .catch((e: unknown) => {
+        if (seq !== intentSeq.current) return;
+        // Not a failure: a bank payment for this deposit is still clearing, and
+        // nothing more is due until it does.
+        if (e instanceof PortalCallError && e.code === "deposit_payment_in_flight") {
+          setInFlightNotice(true);
+          return;
+        }
+        toast({ title: "Error", description: e instanceof Error ? e.message : "Could not start this payment", variant: "destructive" });
+      });
+  }, [data, payMethod, savedMethod]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (!data) return <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />;
+  // Approve or decline, then show the quote as it now stands. A refusal
+  // (deposit_on_file, quote_changed, not_approvable) carries a message written
+  // for the homeowner, and the reload shows what changed.
+  const answer = async (kind: "approve" | "decline") => {
+    setAnswerBusy(true);
+    try {
+      if (kind === "approve") {
+        await call(token, "approve_quote", { quote_id: quoteId });
+        toast({ title: "Quote approved" });
+      } else {
+        await call(token, "decline_quote", { quote_id: quoteId, reason: declineReason.trim() });
+        toast({ title: "Quote declined" });
+      }
+    } catch (e: unknown) {
+      toast({
+        title: kind === "approve" ? "Could not approve this quote" : "Could not decline this quote",
+        description: e instanceof Error ? e.message : undefined,
+        variant: "destructive",
+      });
+    } finally {
+      setAnswerBusy(false);
+      setAnswering(null);
+    }
+    await load();
+  };
+
+  const unavailable = (
+    <div className="max-w-xl">
+      <button onClick={onBack} className="mb-3 text-sm inline-flex items-center gap-1 text-muted-foreground hover:text-foreground">
+        <ArrowLeft className="h-4 w-4" /> Back
+      </button>
+      <div className="bg-card border rounded-xl p-6">
+        <h1 className="text-lg font-bold">This quote isn't available</h1>
+        {loadError && loadError !== "Quote not found" && (
+          <p className="text-sm text-muted-foreground mt-1">{loadError}</p>
+        )}
+        <p className="text-sm text-muted-foreground mt-1">
+          If you expected to see it, contact {company?.company_name || "us"}.
+        </p>
+      </div>
+    </div>
+  );
+  if (!data) return loadError ? unavailable : <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />;
+  // A server from before the status gate still returns drafts.
+  if (portalQuoteHidden(data.quote?.status)) return unavailable;
   const q = data.quote;
   const cust = data.customer || {};
   const dep = data.deposit || { required_cents: 0, paid_cents: 0, remaining_cents: 0 };
   const needsDeposit = dep.required_cents > 0;
+  const remainingCents = Number(dep.remaining_cents) || 0;
   // What the deposit panel shows, in the shared order: settled money first, then
   // a bank payment still clearing (never "received" while the bank can return
   // it, IP-07), then whether the quote is still open (QT-02).
@@ -828,10 +1054,30 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
     requiredCents: Number(dep.required_cents) || 0,
     paidCents: Number(dep.paid_cents) || 0,
     inFlightCents: Number(dep.in_flight_cents) || 0,
-    remainingCents: Number(dep.remaining_cents) || 0,
+    remainingCents,
     status: q.status,
   });
   const companyName = company?.company_name || "us";
+  // Approve and Decline on a sent or viewed quote (QT-17). Decline is withheld
+  // while deposit money is paid or clearing, or a payment was just made: nothing
+  // online refunds it, so the homeowner is told to contact the company, and
+  // decline_quote refuses the same case. The server is the authority.
+  const answerable = portalQuoteAnswerable(q.status);
+  const canDecline = answerable && !outcome && !inFlightNotice &&
+    !portalQuoteDepositOnFile(Number(dep.paid_cents) || 0, Number(dep.in_flight_cents) || 0);
+  // The intent's total, card fee included, only while it is the intent for what
+  // is on screen now. Any other time the deposit itself is the figure.
+  const showIntentTotal = panel === "pay" && !inFlightNotice && clientSecret !== null && totalCents > 0;
+  const noDepositCopy =
+    q.status === "approved"
+      ? "You approved this quote. We'll be in touch to schedule the work."
+      : q.status === "declined"
+        ? `You declined this quote. If you'd like to go ahead, contact ${companyName}.`
+        : q.status === "converted"
+          ? "This quote has been turned into a job."
+          : answerable
+            ? "No deposit is required."
+            : `This quote is no longer open. Contact ${companyName} with any questions.`;
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[1fr_380px] gap-6 max-w-6xl">
@@ -894,11 +1140,41 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
       </div>
 
       <aside className="bg-card border rounded-xl p-5 h-fit lg:sticky lg:top-6">
+        {answerable && (
+          <div className="mb-5 pb-5 border-b space-y-2">
+            <Button
+              type="button"
+              onClick={() => setAnswering("approve")}
+              disabled={answerBusy || paying}
+              className="w-full bg-primary hover:bg-primary-hover text-white"
+            >
+              Approve quote
+            </Button>
+            {canDecline ? (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setDeclineReason("");
+                  setAnswering("decline");
+                }}
+                disabled={answerBusy || paying}
+                className="w-full"
+              >
+                Decline
+              </Button>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                A deposit has been paid on this quote. To cancel it, contact {companyName}.
+              </p>
+            )}
+          </div>
+        )}
         {panel === "none" ? (
           <>
             <div className="text-xs text-muted-foreground">Quote total</div>
             <div className="text-3xl font-bold mb-3">{money(q.amount_total)}</div>
-            <p className="text-sm text-muted-foreground">No deposit required. We'll be in touch to schedule the work.</p>
+            <p className="text-sm text-muted-foreground">{noDepositCopy}</p>
           </>
         ) : panel === "closed" ? (
           <>
@@ -914,39 +1190,121 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise }: { token: 
           </>
         ) : (
           <>
-            <div className="text-xs text-muted-foreground">Deposit due</div>
-            <div className="text-3xl font-bold mb-4">{money(dep.remaining_cents)}</div>
+            {/* Not once a payment went through or is clearing: a reload that
+                has not caught up would show a balance beside the message
+                saying nothing more is due. */}
+            {!outcome && !inFlightNotice && (
+              <>
+                <div className="text-xs text-muted-foreground">Deposit due</div>
+                <div className="text-3xl font-bold">{money(showIntentTotal ? totalCents : dep.remaining_cents)}</div>
+                {showIntentTotal && surchargeCents > 0 ? (
+                  <div className="text-xs text-warning-on-surface mb-3">
+                    {surchargePct === null ? "includes a card fee" : `includes ${pctLabel(surchargePct)}% card fee`}
+                  </div>
+                ) : (
+                  <div className="mb-4" />
+                )}
+              </>
+            )}
             {panel === "received" ? (
               <p className="text-success font-semibold">Deposit received — thank you!</p>
             ) : panel === "in_flight" ? (
               <p className="text-sm font-semibold">
                 Your bank payment for this deposit is processing. Bank payments can take a few business days to clear, so there's nothing more to pay.
               </p>
-            ) : !clientSecret ? (
-              <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                <Loader2 className="h-4 w-4 animate-spin" /> Preparing secure payment…
-              </div>
+            ) : outcome === "succeeded" ? (
+              <p className="text-success font-semibold">Payment received — thank you!</p>
+            ) : outcome === "processing" ? (
+              <p className="text-sm font-semibold">{BANK_PAYMENT_PROCESSING}</p>
+            ) : inFlightNotice ? (
+              <p className="text-sm font-semibold">
+                A bank payment for this deposit is still processing. Bank payments can take a few business days to clear, and nothing more is due until it does.
+              </p>
             ) : !stripePromise ? (
               <p className="text-sm text-muted-foreground">Online payments are not configured yet.</p>
             ) : (
-              <Elements stripe={stripePromise} options={{ clientSecret, appearance: { theme: "stripe" } }}>
-                <PayForm
-                  clientSecret={clientSecret}
-                  amountLabel={money(dep.remaining_cents)}
-                  token={token}
-                  intentId={intentId!}
-                  savedMethod={savedMethod}
-                  onToggleSave={setSavedMethod}
-                  company={company}
-                  billingAddress={cust.address ? { line1: cust.address, city: cust.city, state: cust.state, zip: cust.zip } : null}
-                  action="confirm_deposit_payment"
-                  onPaid={load}
-                />
-              </Elements>
+              <>
+                <MethodPicker methods={DEPOSIT_METHODS} payMethod={payMethod} onChoose={setChosenMethod} surchargePct={surchargePct} disabled={paying} />
+                {showIntentTotal && surchargeCents > 0 && (
+                  <CardFeeBreakdown
+                    baseLabel="Deposit"
+                    baseCents={baseCents ?? remainingCents}
+                    surchargeCents={surchargeCents}
+                    surchargePct={surchargePct}
+                    totalCents={totalCents}
+                  />
+                )}
+                <SaveMethodCheckbox checked={savedMethod} onChange={setSavedMethod} disabled={paying} />
+                {!clientSecret ? (
+                  <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                    <Loader2 className="h-4 w-4 animate-spin" /> Preparing secure payment…
+                  </div>
+                ) : (
+                  <Elements key={clientSecret} stripe={stripePromise} options={{ clientSecret, appearance: { theme: "stripe" } }}>
+                    <PayForm
+                      clientSecret={clientSecret}
+                      amountLabel={money(totalCents || remainingCents)}
+                      token={token}
+                      intentId={intentId!}
+                      company={company}
+                      billingAddress={cust.address ? { line1: cust.address, city: cust.city, state: cust.state, zip: cust.zip } : null}
+                      action="confirm_deposit_payment"
+                      onOutcome={setOutcome}
+                      onSubmittingChange={setPaying}
+                      onPaid={load}
+                    />
+                  </Elements>
+                )}
+              </>
             )}
           </>
         )}
       </aside>
+
+      <Dialog open={answering === "approve"} onOpenChange={(open) => { if (!open && !answerBusy) setAnswering(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Approve this quote?</DialogTitle>
+            <DialogDescription>
+              {q.subject || "This quote"}, for a total of {money(q.amount_total)}.
+              {panel === "pay" && !outcome && !inFlightNotice && ` A deposit of ${money(dep.remaining_cents)} is due on this quote.`}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setAnswering(null)} disabled={answerBusy}>Cancel</Button>
+            <Button type="button" onClick={() => answer("approve")} disabled={answerBusy} className="bg-primary hover:bg-primary-hover text-white">
+              {answerBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Approve"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={answering === "decline"} onOpenChange={(open) => { if (!open && !answerBusy) setAnswering(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Decline this quote?</DialogTitle>
+            <DialogDescription>
+              {companyName === "us" ? "We'll" : `${companyName} will`} see that you declined. If you'd like, tell them why.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-1">
+            <Label htmlFor="portal-decline-reason">Reason (optional)</Label>
+            <Textarea
+              id="portal-decline-reason"
+              rows={3}
+              maxLength={500}
+              value={declineReason}
+              onChange={(e) => setDeclineReason(e.target.value)}
+            />
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setAnswering(null)} disabled={answerBusy}>Cancel</Button>
+            <Button type="button" variant="destructive" onClick={() => answer("decline")} disabled={answerBusy}>
+              {answerBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : "Decline quote"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -1087,7 +1445,6 @@ function Requests({ token }: { token: string }) {
 function WalletView({ token, company, stripePromise }: { token: string; company: any; stripePromise: Promise<Stripe | null> | null }) {
   const [items, setItems] = useState<any[] | null>(null);
   const [clientSecret, setClientSecret] = useState<string | null>(null);
-  const [setupIntentId, setSetupIntentId] = useState<string | null>(null);
   const [loadingIntent, setLoadingIntent] = useState(false);
   const [intentError, setIntentError] = useState<string | null>(null);
 
@@ -1100,7 +1457,7 @@ function WalletView({ token, company, stripePromise }: { token: string; company:
     refresh();
     setLoadingIntent(true);
     call(token, "create_setup_intent")
-      .then((r) => { setClientSecret(r.client_secret); setSetupIntentId(r.setup_intent_id); })
+      .then((r) => { setClientSecret(r.client_secret); })
       .catch((e) => setIntentError(e.message))
       .finally(() => setLoadingIntent(false));
     // eslint-disable-next-line
@@ -1154,11 +1511,12 @@ function WalletView({ token, company, stripePromise }: { token: string; company:
         ) : (
           <Elements stripe={stripePromise} options={{ clientSecret, appearance: { theme: "stripe" } }}>
             <AddPaymentMethodForm
-              setupIntentId={setupIntentId!}
+              token={token}
+              companyName={company?.company_name || "us"}
               onSaved={() => { refresh(); /* mint a fresh SetupIntent for the next add */
                 setClientSecret(null); setLoadingIntent(true);
                 call(token, "create_setup_intent")
-                  .then((r) => { setClientSecret(r.client_secret); setSetupIntentId(r.setup_intent_id); })
+                  .then((r) => { setClientSecret(r.client_secret); })
                   .catch((e) => setIntentError(e.message))
                   .finally(() => setLoadingIntent(false));
               }}
@@ -1190,7 +1548,7 @@ function WalletView({ token, company, stripePromise }: { token: string; company:
   );
 }
 
-function AddPaymentMethodForm({ setupIntentId, onSaved }: { setupIntentId: string; onSaved: () => void }) {
+function AddPaymentMethodForm({ token, companyName, onSaved }: { token: string; companyName: string; onSaved: () => void }) {
   const stripe = useStripe();
   const elements = useElements();
   const [submitting, setSubmitting] = useState(false);
@@ -1210,7 +1568,22 @@ function AddPaymentMethodForm({ setupIntentId, onSaved }: { setupIntentId: strin
       return;
     }
     if (setupIntent?.status === "succeeded") {
-      toast({ title: "Payment method saved" });
+      // Stripe has the method now; the office does not until client-portal
+      // records it, and autopay and Collect Payment read only that record
+      // (IP-26). It is saved either way, so the homeowner is told so, and told
+      // when the company may not have it yet.
+      let recorded = false;
+      try {
+        const r = await call(token, "record_saved_method", { setup_intent_id: setupIntent.id });
+        recorded = r?.recorded === true;
+      } catch {
+        recorded = false;
+      }
+      toast(
+        recorded
+          ? { title: "Payment method saved" }
+          : { title: "Payment method saved", description: `We couldn't pass it on to ${companyName} yet; they may ask you to confirm it.` },
+      );
       onSaved();
     }
     setSubmitting(false);
