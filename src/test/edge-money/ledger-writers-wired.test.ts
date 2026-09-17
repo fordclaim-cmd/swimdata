@@ -334,7 +334,15 @@ describe("hosted Stripe invoices reach the payments ledger without undoing refun
     expect(block).toContain("stripeAccount: event.account");
     // A void invoice holds the money off the invoice, as IP-01 does for intents.
     expect(block).toContain('origin: "Stripe-hosted invoice"');
-    expect(block).toContain("invoiceId: null");
+    // IP-01: held money is never linked to a void invoice. Pinned inside the hold
+    // branch itself, which comes before the apply compare-and-set, so an
+    // `invoiceId: null` elsewhere in the handler cannot stand in for it.
+    const holdAt = at(block, 'if (settlement.kind === "hold")', "invoice.paid", settle);
+    expect(holdAt, "invoice.paid: the hold branch is not before the apply compare-and-set").toBeLessThan(update);
+    const holdBranch = block.slice(holdAt, update);
+    expect(holdBranch).toMatch(/bookHostedInvoicePayments\(supabase, "stripe-webhook", \{\s*companyId: inv\.company_id,\s*invoiceId: null,/);
+    // invoice.paid and invoice.payment_succeeded both arrive; only the delivery whose insert landed emails the office.
+    expect(holdBranch).toContain("booked > 0");
   });
 
   it("sync nets recorded refunds before it writes, and never takes Stripe's gross as the floor", () => {
@@ -350,6 +358,13 @@ describe("hosted Stripe invoices reach the payments ledger without undoing refun
     at(block, 'if (nextStatus === "paid")', "sync");
     const saved = at(block, "syncUpdateErr", "sync");
     expect(at(block, "bookHostedInvoicePayments(", "sync", saved)).toBeGreaterThan(saved);
+    // IP-01: held money is never linked to a void invoice. The hold branch books
+    // with invoice_id null and the apply branch links to this invoice.
+    const hold = at(block, 'if (settlement.kind === "hold")', "sync", saved);
+    const holdBranch = block.slice(hold, at(block, "} else {", "sync", hold));
+    expect(holdBranch).toContain('origin: "Stripe-hosted invoice"');
+    expect(holdBranch).toMatch(/bookHostedInvoicePayments\(supabase, "manage-invoices", \{\s*companyId,\s*invoiceId: null,/);
+    expect(block.slice(hold)).toMatch(/\} else \{\s*await bookHostedInvoicePayments\(supabase, "manage-invoices", \{\s*companyId,\s*invoiceId: invoice_id,/);
   });
 
   it("the ledger writer lists the invoice's paid payments and guards on a read wider than it writes", () => {
