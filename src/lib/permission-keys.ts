@@ -1,14 +1,17 @@
-// Central registry of permission keys stored in the user_permissions table.
+// Central registry of permission keys stored in public.user_grants and read
+// through the user_permissions view (one row per grant; `granted` is always
+// true, so the presence of a row is the grant).
 //
-// This list is deliberately small: it contains ONLY the permissions that are
-// actually enforced, both in the UI and — critically — in the database via the
-// `public.has_permission()` predicate baked into the RLS INSERT policies for
-// customers, quotes, jobs, invoices and expenses.
+// These are app-side switches only. No RLS policy reads them: the
+// has_permission() INSERT policies went with the pre-baseline tables, and
+// role_fence (20260827120000) decides every write by role. Admins and managers
+// bypass every key in usePermissions, and a missing row is denied.
 //
-// Fail-closed: a user with no `granted = true` row for a key is DENIED. Admins
-// and managers bypass every check. Do NOT add a key here until it is enforced
-// in RLS — an unenforced checkbox is worse than no checkbox, because it
-// manufactures false confidence about who can touch money.
+// Only customers.create and expenses.create change anything today, and only
+// which desktop create button someone who is not an owner or manager sees.
+// The other keys are checked on pages that only owners and managers can open,
+// so Manage Team does not offer them. Enforcing any key in the database is an
+// owner decision (XC-20).
 
 export const PERMISSION_KEYS = {
   CUSTOMERS_CREATE: "customers.create",
@@ -29,23 +32,10 @@ export interface PermissionGroup {
 
 export const PERMISSION_GROUPS: PermissionGroup[] = [
   {
-    label: "Create records",
+    label: "Create buttons",
     keys: [
       { key: PERMISSION_KEYS.CUSTOMERS_CREATE, label: "Create clients" },
-      { key: PERMISSION_KEYS.QUOTES_CREATE, label: "Create quotes" },
-      { key: PERMISSION_KEYS.JOBS_CREATE, label: "Create jobs" },
-      { key: PERMISSION_KEYS.INVOICES_CREATE, label: "Create invoices" },
       { key: PERMISSION_KEYS.EXPENSES_CREATE, label: "Log expenses" },
-    ],
-  },
-  {
-    label: "Reporting",
-    keys: [
-      {
-        key: PERMISSION_KEYS.REPORTS_VIEW,
-        label: "View reports",
-        description: "Hides the Reports page. Underlying data access is governed by role.",
-      },
     ],
   },
 ];
