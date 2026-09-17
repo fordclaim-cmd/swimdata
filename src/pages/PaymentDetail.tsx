@@ -28,6 +28,9 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useToast } from "@/hooks/use-toast";
 import { openExternal } from "@/lib/open-external";
+import { edgeFunctionErrorBody } from "@/lib/edge-errors";
+import { useCompanyName } from "@/lib/company";
+import PaymentReceiptEmailDialog from "@/components/PaymentReceiptEmailDialog";
 
 const formatCents = (c: number) =>
   `$${(Math.abs(c) / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
@@ -41,6 +44,10 @@ export default function PaymentDetail() {
   const [refundOpen, setRefundOpen] = useState(false);
   const [refundAmount, setRefundAmount] = useState("");
   const [refunding, setRefunding] = useState(false);
+  const [receiptOpen, setReceiptOpen] = useState(false);
+  // The tenant's own name for the receipt's sign-off. Never DEFAULT_COMPANY_NAME:
+  // that is another tenant of this platform (see src/lib/company.ts).
+  const companyName = useCompanyName();
 
   const { data, isLoading, refetch } = useQuery({
     queryKey: ["payment-detail", id],
@@ -133,13 +140,28 @@ export default function PaymentDetail() {
       // invoice could not be written down. Reporting that as "Refund failed"
       // invites the obvious response — issue it again — and refund the customer
       // twice. Say plainly that it succeeded and needs a human.
-      const detail = (res ?? {}) as { error?: string; requires_reconciliation?: boolean };
+      //
+      // refund_charge sends that flag with a 500, and supabase-js leaves `res`
+      // null for every non-2xx, so the body has to be read off the error. Read
+      // from `res` alone, the flag never arrived and this branch never ran.
+      const detail = (res ?? (error ? await edgeFunctionErrorBody(error) : null) ?? {}) as {
+        error?: string;
+        requires_reconciliation?: boolean;
+        refund?: { amount?: number };
+      };
       if (detail.requires_reconciliation) {
+        const refundedCents = typeof detail.refund?.amount === "number" ? detail.refund.amount : cents;
+        // The amount is in the TITLE and the description carries no digits.
+        // use-toast humanizes the description of every destructive toast, and
+        // friendly-errors' status-code rules match digits inside an amount
+        // ($500.00, $401.xx, $403.xx, $404.xx, $429.xx), which would replace
+        // "Do NOT refund again" with "please try again". The title is left alone
+        // whenever a string description exists.
         toast({
-          title: "Refund sent — but not recorded",
+          title: `Refund sent — but not recorded (${formatCents(refundedCents)})`,
           description:
-            `$${(cents / 100).toFixed(2)} was refunded at Stripe, but the invoice could not be updated. ` +
-            `Do NOT refund again; correct the invoice by hand.`,
+            "Stripe returned the money, but the invoice could not be updated. " +
+            "Do NOT refund again; correct the invoice by hand.",
           variant: "destructive",
         });
         setRefundOpen(false);
@@ -152,9 +174,39 @@ export default function PaymentDetail() {
       setRefundOpen(false);
       refetch();
     } catch (err: any) {
+      // A refund can land at Stripe and its answer still be lost on the way
+      // back. Refetching shows it in amount_refunded and lowers the dialog's
+      // refundable cap, so a second attempt cannot exceed what is left.
+      refetch();
       toast({ title: "Refund failed", description: err.message || "Unknown error", variant: "destructive" });
     } finally {
       setRefunding(false);
+    }
+  };
+
+  // Send Receipt used to open Stripe's receipt page, the same thing Download PDF
+  // does, and send the customer nothing (IP-25). The server builds the receipt
+  // from this tenant's payments rows for the charge, so the page names the
+  // charge and nothing else: no amount, no recipient.
+  const sendReceipt = async (subject: string, body: string) => {
+    const { data: sent, error } = await supabase.functions.invoke("send-payment-receipt", {
+      body: { charge_id: charge.id, subject, message: body },
+    });
+    if (error || sent?.error) {
+      const detail = error ? await edgeFunctionErrorBody(error) : null;
+      const reason = String(detail?.error ?? sent?.error ?? error?.message ?? "The receipt could not be sent");
+      toast({ title: "Receipt not sent", description: reason, variant: "destructive" });
+      // Thrown so the dialog stays open with what the office typed.
+      throw new Error(reason);
+    }
+    if (sent?.suppressed) {
+      toast({
+        title: "Receipt not sent",
+        description: `${sent.recipient} has unsubscribed from these emails.`,
+        variant: "destructive",
+      });
+    } else {
+      toast({ title: "Receipt emailed", description: `Receipt sent to ${sent?.recipient ?? charge.customer_email}` });
     }
   };
 
@@ -247,16 +299,12 @@ export default function PaymentDetail() {
                       </DropdownMenuContent>
                     </DropdownMenu>
 
+                    {/* Kept immediately after More: the refund e2e test finds More as this button's preceding sibling. */}
                     <Button
                       size="sm"
                       className=""
-                      onClick={() => {
-                        if (charge.receipt_url) {
-                          openExternal(charge.receipt_url);
-                        } else {
-                          toast({ title: "No receipt available" });
-                        }
-                      }}
+                      disabled={!isSucceeded || isRefunded}
+                      onClick={() => setReceiptOpen(true)}
                     >
                       Send Receipt
                     </Button>
@@ -428,6 +476,21 @@ export default function PaymentDetail() {
           </div>
         </div>
       </div>
+      {/* Mounted only while open: the dialog builds its message when it opens,
+          so it must open after the charge and the company name load. */}
+      {receiptOpen && (
+        <PaymentReceiptEmailDialog
+          open
+          onOpenChange={setReceiptOpen}
+          onSend={sendReceipt}
+          customerName={charge.customer_name || "Customer"}
+          customerEmail={charge.customer_email}
+          amountFormatted={formatCents(charge.amount)}
+          paymentMethod={paidWithLabel}
+          invoiceNumber={Number(charge.invoice_number) || 0}
+          companyName={companyName}
+        />
+      )}
       <Dialog open={refundOpen} onOpenChange={setRefundOpen}>
         <DialogContent>
           <DialogHeader>

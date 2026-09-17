@@ -36,7 +36,10 @@ const SHARED_MODULE = "supabase/functions/_shared/openphone.ts";
 // and to the grant on purpose.
 const OPEN_COLUMNS = ["active", "company_id", "created_at", "external_id", "id", "provider"];
 
-const read = (rel: string): string => readFileSync(path.join(ROOT, rel), "utf8");
+// CRLF normalised: a checkout with core.autocrlf=true ends each line in \r,
+// which `--.*$` cannot match past, so the comments stay glued to the statements
+// and the migration's revoke and grant are never found.
+const read = (rel: string): string => readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 
 /** Lower case, `--` comments dropped, whitespace collapsed; one string per statement. */
 function statements(sql: string): string[] {

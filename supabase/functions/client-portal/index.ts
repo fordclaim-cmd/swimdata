@@ -14,6 +14,7 @@ import {
 import { decidePortalCredit } from "../_shared/portal-payment-credit.ts";
 import { heldPaymentNotice, portalInvoiceStanding } from "../_shared/invoice-payable.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
+import { approveQuoteForPaidDeposit } from "../_shared/quote-deposit-approval.ts";
 import {
   DEPOSIT_DESCRIPTION_PREFILTER,
   depositDescriptionMatcher,
@@ -1839,6 +1840,15 @@ Deno.serve(async (req) => {
             isAch: (intent.payment_method_types || []).includes("us_bank_account"),
           });
         }
+        // The writer that banked this deposit first may have been one that
+        // never approved the quote, so a refresh of the success page asks too.
+        if (quoteId) {
+          await approveQuoteForPaidDeposit(supabase, "client-portal", {
+            quoteId,
+            companyId: portalCompanyId,
+            customerId,
+          });
+        }
         return json({ status: "succeeded", recorded: true, already_recorded: true });
       }
       if (depErr) {
@@ -1948,6 +1958,18 @@ Deno.serve(async (req) => {
             });
           }
         }
+      }
+
+      // A paid deposit is the customer's yes (QT-09). This action never
+      // approved the quote, so a homeowner who paid their deposit here left it
+      // waiting for the office. Asked of the ledger now that it carries this
+      // payment; a deposit that only part-covers the quote approves nothing.
+      if (quoteId) {
+        await approveQuoteForPaidDeposit(supabase, "client-portal", {
+          quoteId,
+          companyId: portalCompanyId,
+          customerId,
+        });
       }
 
       // The money landed and the ledger has been credited, so the hold placed

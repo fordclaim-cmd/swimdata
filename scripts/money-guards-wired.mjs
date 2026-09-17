@@ -107,7 +107,7 @@ const MONEY_GUARDS = [
     test: "src/test/edge-money/refund-ledger.test.ts",
     module: "supabase/functions/_shared/refund-ledger.ts",
     covers:
-      "a Stripe refund moves payments.refunded_cents to the cumulative figure and only the difference comes off the invoice (IP-05): other payments survive, a replay or the second writer records nothing, the fee share follows the surcharge, and a deposit is un-credited exactly once.",
+      "a Stripe refund moves payments.refunded_cents to the cumulative figure and only the difference comes off the invoice (IP-05): other payments survive, a replay or the second writer records nothing, the fee share follows the surcharge, a deposit is un-credited exactly once, and money the invoice never counted (a hosted payment on an invoice already paid) goes back before amount_paid moves (XC-06 review).",
   },
   {
     test: "src/test/edge-money/ledger-writers-wired.test.ts",
@@ -119,13 +119,37 @@ const MONEY_GUARDS = [
     test: "src/test/edge-money/ledger-writers-wired.test.ts",
     module: "supabase/functions/_shared/refund-ledger.ts",
     covers:
-      "charge.refunded and refund_charge go through the shared refund plan and un-credit deposits; no min() recompute.",
+      "charge.refunded and refund_charge go through the shared refund plan and un-credit deposits; no min() recompute; a refund of a linked row reads its invoice, then that invoice's ledger, and nets out uncounted money.",
   },
   {
     test: "src/test/edge-money/invoice-delete.test.ts",
     module: "supabase/functions/_shared/invoice-delete.ts",
     covers:
       "only an owner's draft with nothing paid and no payments row is deleted (IP-04); a draft is issued before any Stripe object can move its money and released only on a charge that moved nothing; sync never demotes an issued invoice; the edit screen offers Delete only where the rule allows it.",
+  },
+  {
+    test: "src/test/edge-money/deposit-approval.test.ts",
+    module: "supabase/functions/_shared/deposit-approval.ts",
+    covers:
+      "a paid deposit approves a quote that is sent OR viewed (QT-09), judged on the quote's deposit ledger rather than one payment; draft and every decided status are never approved; no deposit configured means the whole quote.",
+  },
+  {
+    test: "src/test/edge-money/deposit-approval-wiring.test.ts",
+    module: "supabase/functions/_shared/quote-deposit-approval.ts",
+    covers:
+      "the checkout and PaymentIntent webhook branches and portal confirm_deposit_payment approve through the shared writer after their ledger credit, on the already-recorded path too; the writer is a tenant-fenced compare-and-set on the approvable statuses.",
+  },
+  {
+    test: "src/test/edge-money/hosted-invoice-payments.test.ts",
+    module: "supabase/functions/_shared/hosted-invoice-payments.ts",
+    covers:
+      "a Stripe-hosted invoice's paid payments become payments rows (XC-06); an existing row by intent OR charge id is not booked twice and another company's is never counted; Stripe's amount_paid is netted of the refunds recorded on its own linked rows, so a late invoice.paid or Sync never writes a refunded invoice back to paid; void is held.",
+  },
+  {
+    test: "src/test/edge-money/ledger-writers-wired.test.ts",
+    module: "supabase/functions/_shared/hosted-invoice-ledger.ts",
+    covers:
+      "stripe-webhook invoice.paid and manage-invoices sync read the invoice, then the ledger, write by compare-and-set through the refund-netted settlement, and book the payments rows after; the ledger read is not company-filtered.",
   },
 ];
 
@@ -175,6 +199,17 @@ const LEDGER_WRITER_FILES = [
   "supabase/functions/client-portal/index.ts",
   "supabase/functions/_shared/portal-payment-credit.ts",
   "supabase/functions/_shared/payment-emails.ts",
+  "supabase/functions/_shared/hosted-invoice-ledger.ts",
+];
+
+/**
+ * The files deposit-approval-wiring.test.ts reads BY PATH to prove every online
+ * deposit writer approves its quote through the shared rule (QT-09).
+ */
+const DEPOSIT_APPROVAL_FILES = [
+  "supabase/functions/stripe-webhook/index.ts",
+  "supabase/functions/client-portal/index.ts",
+  "supabase/functions/_shared/quote-deposit-approval.ts",
 ];
 
 for (const g of MONEY_GUARDS) {
@@ -199,6 +234,11 @@ for (const f of DELETE_GUARD_FILES) {
 for (const f of LEDGER_WRITER_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing ledger-writer file: ${f} -- ledger-writers-wired.test.ts reads it by path.`);
+  }
+}
+for (const f of DEPOSIT_APPROVAL_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing deposit-approval file: ${f} -- deposit-approval-wiring.test.ts reads it by path.`);
   }
 }
 
