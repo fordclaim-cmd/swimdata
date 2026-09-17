@@ -166,6 +166,10 @@ export default function InvoiceCreate() {
       if (error) throw error;
       let items: LineItemInput[] = [];
       let depositPaidCents = 0;
+      // Whether depositPaidCents is the deposit taken on the quote itself rather
+      // than what earlier invoices on this job paid. The two credits are seeded
+      // under different rules; see the prefill effect below.
+      let depositFromQuoteLedger = false;
       let quoteTotal = 0;
       let quoteTaxRate = 0;
       let quoteDiscountCents = 0;
@@ -205,10 +209,11 @@ export default function InvoiceCreate() {
           quoteDiscountCents = Math.round(toNumber((quote as any).discount_amount, 0));
         }
 
-        // Check for existing paid invoices linked to this job (deposits already
-        // collected). This is the deposit CREDIT: an unbound failure left the
-        // list empty, depositPaidCents at 0, and the customer was billed the
-        // full amount a second time for a deposit they had already paid.
+        // Check for existing paid invoices linked to this job. A deposit invoice
+        // is never among them (its writers set no job_id), so this is what
+        // earlier invoices for the job collected. This is a CREDIT: an unbound
+        // failure left the list empty, depositPaidCents at 0, and the customer
+        // was billed the full amount a second time for money already paid.
         const { data: paidInvoices, error: paidError } = await supabase
           .from("invoices")
           .select("amount_paid")
@@ -224,6 +229,7 @@ export default function InvoiceCreate() {
         // quote_id, so the quote row itself is the deposit ledger.
         if (depositPaidCents === 0 && quote) {
           depositPaidCents = Number(quote.deposit_paid_cents || 0);
+          depositFromQuoteLedger = depositPaidCents > 0;
         }
       }
       // Only a positive estimate becomes a line. A quote of nothing but optional
@@ -234,7 +240,7 @@ export default function InvoiceCreate() {
       if (items.length === 0 && Number(job.estimated_cost) > 0) {
         items = [{ description: job.title, detailDescription: "", quantity: 1, unit_amount: Number(job.estimated_cost) }];
       }
-      return { job, items, depositPaidCents, quoteTotal, quoteId, quoteTaxRate, quoteDiscountCents };
+      return { job, items, depositPaidCents, depositFromQuoteLedger, quoteTotal, quoteId, quoteTaxRate, quoteDiscountCents };
     },
     enabled: !!jobId && canAccess,
   });
@@ -261,7 +267,7 @@ export default function InvoiceCreate() {
     // job's line items and deposit credit is one refactor away from sending
     // them.
     if (jobData && !prepopulated && !jobData.job.deleted_at) {
-      const { job, items, depositPaidCents, quoteId, quoteTaxRate, quoteDiscountCents } = jobData;
+      const { job, items, depositPaidCents, depositFromQuoteLedger, quoteId, quoteTaxRate, quoteDiscountCents } = jobData;
       setSelectedCustomerId(job.customer_id || "");
       setSelectedLocationId(job.property_id || "");
       setSubject(`Invoice for Job #${job.job_number}`);
@@ -280,14 +286,19 @@ export default function InvoiceCreate() {
         setShowDiscount(true);
       }
 
-      // Credit what the customer already paid whether or not any quote line is
+      // A deposit taken on the quote is credited whether or not any quote line is
       // billable. A quote of nothing but optional add-ons prefills no line, yet a
       // flat deposit can still have been collected on it (client-portal and
-      // collect-deposit do not cap one at amount_total), or an invoice on this
-      // job already paid. Gating the credit on `items` dropped it without a word,
-      // and the office then billed the add-on the customer picked with the
-      // deposit uncredited.
-      if (depositPaidCents > 0) {
+      // collect-deposit do not cap one at amount_total). Gating that credit on
+      // `items` dropped it without a word, and the office billed the add-on the
+      // customer picked with the deposit uncredited.
+      //
+      // What earlier invoices on this job paid is credited only beside prefilled
+      // lines. It exists to cancel the quote lines this prefill bills a second
+      // time; with no line prefilled there is nothing for it to cancel, and the
+      // deposit already came off the first invoice. Crediting it anyway billed a
+      // later invoice short by everything the customer had paid before.
+      if (depositPaidCents > 0 && (items.length > 0 || depositFromQuoteLedger)) {
         // Add a credit line item for the deposit already paid
         const depositDollars = depositPaidCents / 100;
         setLineItems([
