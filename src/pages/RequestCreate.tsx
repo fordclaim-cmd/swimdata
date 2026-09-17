@@ -23,6 +23,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { Calendar } from "@/components/ui/calendar";
+import { SERVICE_TIME_WINDOW, SERVICE_TIME_WINDOW_MESSAGE, serviceTimeInWindow } from "@/lib/work-order-rules";
 
 // Whether a client is still a lead. customers.status, not lead_pipeline_status:
 // converting a lead (LeadDetail) sets status 'active' and leaves the pipeline
@@ -270,13 +271,10 @@ export default function RequestCreate() {
       toast.error("Please select a service date");
       return;
     }
-    if (scheduledTime) {
-      const [hh, mm] = scheduledTime.split(":").map(Number);
-      const mins = hh * 60 + mm;
-      if (mins < 6 * 60 || mins > 20 * 60) {
-        toast.error("Service time must be between 6:00 AM and 8:00 PM");
-        return;
-      }
+    // The same window the detail page's edit and reschedule enforce.
+    if (!serviceTimeInWindow(scheduledTime)) {
+      toast.error(SERVICE_TIME_WINDOW_MESSAGE);
+      return;
     }
     if (!assignedTo) {
       toast.error("Please assign a tech");
@@ -706,8 +704,8 @@ export default function RequestCreate() {
                 <Input
                   type="time"
                   step={60}
-                  min="06:00"
-                  max="20:00"
+                  min={SERVICE_TIME_WINDOW.min}
+                  max={SERVICE_TIME_WINDOW.max}
                   value={scheduledTime}
                   onChange={(e) => setScheduledTime(e.target.value)}
                   disabled={!scheduledDate}

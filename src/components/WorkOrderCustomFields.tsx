@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import { useAuth } from "@/hooks/useAuth";
 
 import { toast } from "sonner";
 import { Card, CardContent } from "@/components/ui/card";
@@ -228,6 +229,9 @@ export function RequestCustomFieldInputs({
 /** Card shown on the work order detail page. */
 export default function WorkOrderCustomFields({ requestId, requestType }: { requestId: string; requestType: string | null }) {
   const qc = useQueryClient();
+  // A read-only seat sees the values but cannot change them: custom_field_values
+  // refuses its writes.
+  const { isReporter } = useAuth();
   const { data: defs = [] } = useRequestFieldDefs(requestType);
   const defIds = useMemo(() => defs.map((d) => d.id), [defs]);
 
@@ -282,8 +286,12 @@ export default function WorkOrderCustomFields({ requestId, requestType }: { requ
     <Card>
       <CardContent className="p-3 space-y-3">
         <div className="text-sm font-semibold text-foreground">{requestType || "Type"} Details</div>
-        <RequestCustomFieldInputs defs={defs} values={values} onChange={(id, v) => setValues((p) => ({ ...p, [id]: v }))} />
-        <Button className="w-full" onClick={handleSave} disabled={saving}>{saving ? "Saving..." : "Save"}</Button>
+        <fieldset disabled={isReporter} className="min-w-0 space-y-3">
+          <RequestCustomFieldInputs defs={defs} values={values} onChange={(id, v) => setValues((p) => ({ ...p, [id]: v }))} />
+        </fieldset>
+        {!isReporter && (
+          <Button className="w-full" onClick={handleSave} disabled={saving}>{saving ? "Saving..." : "Save"}</Button>
+        )}
       </CardContent>
     </Card>
   );

@@ -25,7 +25,9 @@ export default function WorkOrderNotes({
   requestId: string;
   legacyNotes?: string | null;
 }) {
-  const { user } = useAuth();
+  // A read-only seat can read the thread but not add to it: the database's role
+  // fence refuses its insert into work_order_comments.
+  const { user, isReporter } = useAuth();
   const names = useTechNames();
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState("");
@@ -112,15 +114,19 @@ export default function WorkOrderNotes({
           !legacyNotes?.trim() && <p className="text-sm text-muted-foreground">No notes yet.</p>
         )}
 
-        <Textarea
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          placeholder="Add notes about this work order..."
-          className="min-h-[90px]"
-        />
-        <Button className="w-full" size="sm" disabled={saving || !draft.trim()} onClick={save}>
-          {saving ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : null} Save
-        </Button>
+        {!isReporter && (
+          <>
+            <Textarea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              placeholder="Add notes about this work order..."
+              className="min-h-[90px]"
+            />
+            <Button className="w-full" size="sm" disabled={saving || !draft.trim()} onClick={save}>
+              {saving ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : null} Save
+            </Button>
+          </>
+        )}
       </CardContent>
     </Card>
   );

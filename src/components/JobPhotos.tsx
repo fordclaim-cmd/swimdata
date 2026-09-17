@@ -19,7 +19,9 @@ interface Props {
 }
 
 export function JobPhotos({ jobId, locationId, location }: Props) {
-  const { user, companyId } = useAuth();
+  // A read-only seat can add no photo (visit_photos refuses its insert), so it
+  // is shown the gallery without Camera or Upload.
+  const { user, companyId, isReporter } = useAuth();
   const { toast } = useToast();
   const qc = useQueryClient();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -160,8 +162,9 @@ export function JobPhotos({ jobId, locationId, location }: Props) {
                 <span className="text-xs font-normal text-muted-foreground">({photos.length})</span>
               )}
             </h2>
-            <p className="text-xs text-muted-foreground mt-0.5">Attach photos to this job.</p>
+            {!isReporter && <p className="text-xs text-muted-foreground mt-0.5">Attach photos to this job.</p>}
           </div>
+          {!isReporter && (
           <div className="flex items-center gap-2">
             <Button
               size="sm"
@@ -185,30 +188,37 @@ export function JobPhotos({ jobId, locationId, location }: Props) {
               )}
             </Button>
           </div>
+          )}
         </div>
 
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/*,video/*"
-          multiple
-          className="hidden"
-          onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }}
-        />
-        <input
-          ref={cameraInputRef}
-          type="file"
-          accept="image/*"
-          capture="environment"
-          className="hidden"
-          onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }}
-        />
+        {!isReporter && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*,video/*"
+              multiple
+              className="hidden"
+              onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }}
+            />
+            <input
+              ref={cameraInputRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              className="hidden"
+              onChange={(e) => { handleFiles(e.target.files); e.target.value = ""; }}
+            />
+          </>
+        )}
 
         {photos.length === 0 ? (
           <div className="border-2 border-dashed border-border rounded-lg p-8 text-center">
             <ImageIcon className="h-8 w-8 text-muted-foreground mx-auto mb-2" strokeWidth={2} />
             <p className="text-sm text-muted-foreground">No photos yet.</p>
-            <p className="text-xs text-muted-foreground mt-0.5">Upload from your device or take one with your camera.</p>
+            {!isReporter && (
+              <p className="text-xs text-muted-foreground mt-0.5">Upload from your device or take one with your camera.</p>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2">

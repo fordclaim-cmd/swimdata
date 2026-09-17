@@ -66,6 +66,12 @@ export interface JobInsightsRailProps {
   /** true when the notes query FAILED (distinct from an empty list). */
   notesError: boolean;
   savingNote: boolean;
+  /**
+   * false for a read-only seat, whose job_notes insert the database refuses:
+   * the notes are shown, with no composer and no Add note. Required, so a new
+   * call site has to decide.
+   */
+  canAddNotes: boolean;
   onAddNote: (body: string) => void;
   onDeleteNote: (noteId: string) => void;
 }
@@ -199,6 +205,7 @@ export default function JobInsightsRail({
   notesEnabled,
   notesError,
   savingNote,
+  canAddNotes,
   onAddNote,
   onDeleteNote,
 }: JobInsightsRailProps): JSX.Element | null {
@@ -419,11 +426,13 @@ export default function JobInsightsRail({
                   <div className="mx-auto w-10 h-10 border-2 border-dashed border-border rounded-lg flex items-center justify-center mb-2">
                     <StickyNote className="h-4 w-4" />
                   </div>
-                  <p className="text-xs">Leave an internal note for yourself or a team member</p>
+                  <p className="text-xs">
+                    {canAddNotes ? "Leave an internal note for yourself or a team member" : "No notes yet."}
+                  </p>
                 </div>
               )}
 
-              {composerOpen ? (
+              {!canAddNotes ? null : composerOpen ? (
                 <div className="space-y-3">
                   <Textarea
                     value={draft}

@@ -71,10 +71,12 @@ import { settle } from "./fixtures/network";
  *   locally and reported as a failure if any work-order screen calls it.
  *   client-portal create_request is called exactly once per run, for a
  *   customer whose email is on example.test.
- * - Zero-row writes are not stubbed here: the one real role that hits one (a
- *   read-only seat's status change) is driven in
- *   roles-shell-dashboards-search.spec.ts, and the phone sheet's missing Print
- *   is asserted there too.
+ * - One zero-row write is stubbed here: 'a status change the database refuses
+ *   is reported as refused' answers the status PATCH with 200 [], exactly what
+ *   RLS gives a refused update. A read-only seat is no longer offered the
+ *   status select, so roles-shell-dashboards-search.spec.ts can no longer drive
+ *   that write; it still asserts what the seat is offered, and the phone
+ *   sheet's missing Print.
  *
  * ── WHY THIS FILE SIGNS IN ITS OWN WAY ───────────────────────────────────────
  * The `signedIn*` fixtures log in once per TEST. Supabase rate-limits password
@@ -755,7 +757,7 @@ async function shownStats(page: Page): Promise<Stats> {
       .locator("xpath=following-sibling::span[1]")
       .textContent()) ?? "").trim();
   return {
-    triaged: await count("Assessment complete"),
+    triaged: await count("Triaged"),
     overdue: await count("Overdue"),
     today: await count("Today"),
     upcoming: await count("Upcoming"),
@@ -1057,7 +1059,7 @@ test.describe("work order list", () => {
   test("the list badges, filters, searches, sorts and counts exactly what it loaded", async ({ browser }, ti) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-work-orders-0, T-work-orders-12: the list has no badge and no Status filter option for 'scheduled' or 'cancelled' work orders (both show 'Please Select'), and search ignores the override address the Property column shows",
+      "Known bug T-work-orders-0: search ignores the override address the Property column shows",
     );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh, seeds } = await listBlock.get(browser, ti);
@@ -1116,52 +1118,8 @@ test.describe("work order list", () => {
         )
         .toBe("match");
 
-      // ── Status filter vocabulary ──────────────────────────────────────────
-      const statusOptions = await filterOptions(page, "Status");
-      expect(statusOptions).toContain("All");
-      expect(statusOptions).toContain("Archived");
-      expect.soft(
-        statusOptions.some((o) => /schedul/i.test(o) && o !== "Unscheduled"),
-        `the Status filter (${statusOptions.join(", ")}) has no Scheduled option (Requests.tsx:48-57), so a scheduled work order can only be found under All`,
-      ).toBe(true);
-      expect.soft(
-        statusOptions.some((o) => /cancel/i.test(o)),
-        `the Status filter (${statusOptions.join(", ")}) has no Cancelled option`,
-      ).toBe(true);
-
-      // ── A scheduled work order gets a real badge ──────────────────────────
-      await listSearch(page).fill(seeds.wo.scheduled.title);
-      await expect(listHeading(page)).toHaveText(resultsText(1));
-      await expect.soft(
-        statusBadge(page),
-        "a 'scheduled' work order is badged 'Please Select': statusConfig has no scheduled entry and falls back to statusConfig.new (Requests.tsx:622)",
-      ).not.toHaveText("Please Select", { timeout: 3_000 });
-
-      // ── A cancelled work order gets a real badge wherever it is listed ────
-      // Whether 'All' should also list it is a product call (with no Cancelled
-      // option it is the only place to find one), so either view is accepted.
-      const cancelOption = statusOptions.find((o) => /cancel/i.test(o));
-      if (cancelOption) await chooseFilter(page, "Status", cancelOption);
-      await listSearch(page).fill(seeds.wo.cancelled.title);
-      await expect.soft(
-        listHeading(page),
-        `a cancelled work order is not listed under ${cancelOption ?? "All"}`,
-      ).toHaveText(resultsText(1));
-      if ((await resultsCount(page)) === 1) {
-        await expect.soft(
-          statusBadge(page),
-          "a 'cancelled' work order is badged 'Please Select' (Requests.tsx:622)",
-        ).not.toHaveText("Please Select", { timeout: 3_000 });
-      }
-      await chooseFilter(page, "Status", "All");
-
-      // ── Archived rows leave All and appear under Archived ─────────────────
-      await listSearch(page).fill(seeds.wo.closed.title);
-      await expect(listHeading(page)).toHaveText(resultsText(0));
-      await chooseFilter(page, "Status", "Archived");
-      await expect(listHeading(page)).toHaveText(resultsText(1));
-      await expect(statusBadge(page)).toHaveText("Archived");
-      await chooseFilter(page, "Status", "All");
+      // Badges, the Status filter and what All lists are asserted in the next
+      // test, which carries no known-bug marker.
 
       // ── The Property column's fallbacks, and searching what it shows ──────
       await listSearch(page).fill(seeds.wo.override.title);
@@ -1220,6 +1178,47 @@ test.describe("work order list", () => {
     }
   });
 
+  test("every stored status has its own badge and Status filter option, and All lists only active work orders", async ({ browser }, ti) => {
+    test.skip(phoneProject(ti), DESKTOP_ONLY);
+    const { sh, seeds } = await listBlock.get(browser, ti);
+    const page = sh.owner.page;
+
+    await openList(page);
+
+    // ── The Status filter names every stored status, and nothing it cannot hold
+    const statusOptions = await filterOptions(page, "Status");
+    for (const option of ["All", "Triaged", "Scheduled", "Cancelled", "Archived"]) {
+      expect(statusOptions, `the Status filter (${statusOptions.join(", ")}) has no ${option} option`).toContain(option);
+    }
+    expect(statusOptions).not.toContain("Please Select");
+    expect(statusOptions).not.toContain("Assessment complete");
+    await expect(vis(page.getByText(/^Triaged \(\d+\)$/)).first(), "the Overview card calls triaged work orders Triaged").toBeVisible();
+
+    // ── Triaged and scheduled work orders are badged by name under All
+    await listSearch(page).fill(seeds.wo.triaged.title);
+    await expect(listHeading(page)).toHaveText(resultsText(1));
+    await expect(statusBadge(page)).toHaveText("Triaged");
+    await listSearch(page).fill(seeds.wo.scheduled.title);
+    await expect(listHeading(page)).toHaveText(resultsText(1));
+    await expect(statusBadge(page), "a scheduled work order fell back to another status's badge").toHaveText("Scheduled");
+
+    // ── A cancelled work order leaves All and is found under Cancelled
+    await listSearch(page).fill(seeds.wo.cancelled.title);
+    await expect(listHeading(page), "a cancelled work order is listed under All").toHaveText(resultsText(0));
+    await chooseFilter(page, "Status", "Cancelled");
+    await expect(listHeading(page)).toHaveText(resultsText(1));
+    await expect(statusBadge(page)).toHaveText("Cancelled");
+    await chooseFilter(page, "Status", "All");
+
+    // ── Archived rows leave All and appear under Archived
+    await listSearch(page).fill(seeds.wo.closed.title);
+    await expect(listHeading(page)).toHaveText(resultsText(0));
+    await chooseFilter(page, "Status", "Archived");
+    await expect(listHeading(page)).toHaveText(resultsText(1));
+    await expect(statusBadge(page)).toHaveText("Archived");
+    await chooseFilter(page, "Status", "All");
+  });
+
   test("Export writes one row per listed work order, with its comments, and cannot inject a formula", async ({ browser }, ti) => {
     test.skip(phoneProject(ti), "Export lives in the page header, which is hidden md:flex -- a phone has no export control");
     const { sh, seeds } = await listBlock.get(browser, ti);
@@ -1245,6 +1244,7 @@ test.describe("work order list", () => {
       expect(byId.has(seeds.wo[key].id), `the ${key} work order is missing from the export`).toBe(true);
     }
     expect(byId.has(seeds.wo.closed.id), "an archived work order is not in the All list, so not in its export").toBe(false);
+    expect(byId.has(seeds.wo.cancelled.id), "a cancelled work order is not in the All list, so not in its export").toBe(false);
 
     const fresh = byId.get(seeds.wo.fresh.id) ?? [];
     expect(fresh[col("title")]).toBe(seeds.wo.fresh.title);
@@ -2246,10 +2246,6 @@ test.describe("detail view and editing", () => {
   });
 
   test("an edited time outside 6:00 AM to 8:00 PM is refused, as it is on create", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-10: editing or rescheduling a work order accepts a time outside the 6:00 AM to 8:00 PM window the create form enforces",
-    );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh, seeds } = await detailBlock.get(browser, ti);
     const page = sh.owner.page;
@@ -2257,8 +2253,15 @@ test.describe("detail view and editing", () => {
     await openDetail(page, seeds.linked.id);
     await vis(page.getByRole("button", { name: "Edit", exact: true })).first().click();
     await editInput(page, "Scheduled Time").fill("23:00");
-    await saveEdit(page, 10_000);
-    await page.waitForTimeout(1_000);
+    // The refusal toast is read while the save's write wait is still running:
+    // a refused save sends no PATCH, so that wait only ends at its timeout,
+    // after the toast has gone.
+    const saving = saveEdit(page, 10_000);
+    await expect(
+      vis(page.getByText("Service time must be between 6:00 AM and 8:00 PM")).first(),
+      "Save gave no refusal for an 11:00 PM visit",
+    ).toBeVisible();
+    await saving;
     const row = await workOrder(page, seeds.linked.id);
     // scheduled_time is text: the edit stores "23:00" as typed, not "23:00:00".
     expect.soft(
@@ -2278,6 +2281,7 @@ test.describe("detail view and editing", () => {
 interface StatusSeeds {
   triage: WorkOrderRow;
   archive: WorkOrderRow;
+  refused: WorkOrderRow;
   doomed: WorkOrderRow;
   quoteId: string;
   jobId: string;
@@ -2307,6 +2311,7 @@ const statusBlock = new Block<StatusSeeds>(async (sh) => {
   return {
     triage: await seedWorkOrder(sh, "status triage", { scheduled_date: daysAhead(45) }),
     archive: await seedWorkOrder(sh, "status archive", { scheduled_date: daysAhead(45) }),
+    refused: await seedWorkOrder(sh, "status refused", { scheduled_date: daysAhead(45) }),
     doomed,
     quoteId: quote.id,
     jobId: job.id,
@@ -2345,6 +2350,33 @@ test.describe("status controls on the detail page", () => {
     // How the list badges a scheduled row is asserted in the list test.
     expect((await chooseStatus(page, /^scheduled$/i))?.status()).toBeLessThan(300);
     await expect.poll(async () => (await workOrder(page, id))?.status).toBe("scheduled");
+  });
+
+  test("a status change the database refuses is reported as refused, not as saved", async ({ browser }, ti) => {
+    test.skip(phoneProject(ti), DESKTOP_ONLY);
+    const { sh, seeds } = await statusBlock.get(browser, ti);
+    const page = sh.owner.page;
+    const id = seeds.refused.id;
+
+    // 200 [] is exactly what RLS answers a refused UPDATE: no error, no rows.
+    const WORK_ORDER_PATCH = new RegExp(`/rest/v1/work_orders\\?.*id=eq\\.${id}`);
+    let refusedPatches = 0;
+    await page.route(WORK_ORDER_PATCH, async (route) => {
+      if (route.request().method() !== "PATCH") return route.fallback();
+      refusedPatches += 1;
+      await route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
+    });
+    try {
+      await openDetail(page, id);
+      await expect(statusTrigger(page)).toHaveText("New");
+      await chooseStatus(page, "Closed", 10_000);
+      await expect.poll(() => refusedPatches, { message: "the status change never sent its PATCH" }).toBe(1);
+      await expect(vis(page.getByText("Couldn't update status")).first(), "a zero-row status update gave no refusal").toBeVisible();
+      await expect(page.getByText("Status updated", { exact: true }), "a zero-row status update was reported as saved").toHaveCount(0);
+    } finally {
+      await page.unroute(WORK_ORDER_PATCH);
+    }
+    expect((await workOrder(page, id))?.status, "the stubbed write reached the database").toBe("new");
   });
 
   test("More > Archive closes the work order, and Assigned writes and clears the tech", async ({ browser }, ti) => {

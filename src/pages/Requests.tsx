@@ -19,6 +19,11 @@ import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
 import { format } from "date-fns";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
+import {
+  inAllWorkOrdersView,
+  workOrderListBadge,
+  workOrderStatusFilterOptions,
+} from "@/lib/work-order-list-status";
 import { parseDateOnly } from "@/lib/date-only";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { formatPhoneNumber } from "@/components/PhoneInput";
@@ -31,6 +36,10 @@ type WorkOrderComment = {
   created_at: string | null;
   user_id: string | null;
 };
+
+// What a refused bulk write says. RLS refuses with a zero-row success, not an
+// error, so the rows are read back and this is shown when none came back.
+const NOTHING_CHANGED = "You may not have permission, or they were already changed.";
 
 // Ids per comments read in the export. The ids travel in the URL, and the
 // gateway accepts 600 uuids but refuses 700 (measured, see
@@ -60,23 +69,12 @@ const requestTypeConfig: Record<string, { label: string; color: string; dot: str
   "Filter Clean": { label: "Filter Clean", color: STATUS_BADGE.cyan, dot: STATUS_DOT.cyan },
 };
 
-const statusConfig: Record<string, { label: string; color: string; dot: string }> = {
-  new: { label: "Please Select", color: STATUS_BADGE.info, dot: STATUS_DOT.info },
-  triaged: { label: "Assessment complete", color: STATUS_BADGE.success, dot: STATUS_DOT.success },
-  overdue: { label: "Overdue", color: STATUS_BADGE.destructive, dot: STATUS_DOT.destructive },
-  today: { label: "Today", color: STATUS_BADGE.warning, dot: STATUS_DOT.warning },
-  upcoming: { label: "Upcoming", color: STATUS_BADGE.info, dot: STATUS_DOT.info },
-  unscheduled: { label: "Unscheduled", color: STATUS_BADGE.warning, dot: STATUS_DOT.warning },
-  converted: { label: "Converted", color: STATUS_BADGE.primary, dot: STATUS_DOT.primary },
-  closed: { label: "Archived", color: STATUS_BADGE.neutral, dot: STATUS_DOT.neutral },
-};
-
 type SortKey = "client" | "title" | "scheduled" | "status" | "type";
 type SortDir = "asc" | "desc";
 
 export default function Requests() {
   const navigate = useNavigate();
-  const { user, isAdmin } = useAuth();
+  const { user, isAdmin, isReporter } = useAuth();
   const queryClient = useQueryClient();
   // Mass actions (multi-select / select all) are admin-only.
   const canBulk = isAdmin;
@@ -128,8 +126,11 @@ export default function Requests() {
 
 
 
-  // Compute an effective status client-side because the stored data only ever
-  // holds "new" / "closed" — mirrors the Invoices page pattern.
+  // Compute an effective status client-side -- mirrors the Invoices page
+  // pattern. All six work_order_status values occur in stored data, but only
+  // 'new' is split by date into overdue / today / upcoming / unscheduled. A
+  // 'scheduled' work order keeps its own badge and is not counted in those
+  // cards (see src/lib/work-order-list-status.ts).
   const withEffective = useMemo(() => {
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
@@ -177,9 +178,7 @@ export default function Requests() {
   const filtered = useMemo(() => {
     let list = withEffective;
     if (statusFilter !== "all") list = list.filter((r) => r._effectiveStatus === statusFilter);
-    // "All" means all *active* work orders — archived ones stay out of the
-    // working list and are only reachable via Status → Archived.
-    else list = list.filter((r) => r._effectiveStatus !== "closed");
+    else list = list.filter((r) => inAllWorkOrdersView(r._effectiveStatus));
     if (typeFilter !== "all") list = list.filter((r) => r.work_order_type === typeFilter);
     if (search.trim()) {
       const q = search.toLowerCase();
@@ -221,18 +220,25 @@ export default function Requests() {
     if (bulkArchiving || selectedIds.size === 0) return;
     setBulkArchiving(true);
     const ids = Array.from(selectedIds);
-    const { error } = await supabase
+    // .select("id"): a refused update is a zero-row success, so the count
+    // reported is the rows that actually changed, not the rows ticked.
+    const { data: changed, error } = await supabase
       .from("work_orders")
       .update({ status: "closed" })
-      .in("id", ids);
+      .in("id", ids)
+      .select("id");
     setBulkArchiving(false);
     invalidateWorkOrderRelated(queryClient);
     if (error) {
       toast.error("Failed to archive work orders", { description: error.message });
       return;
     }
+    if (!changed || changed.length === 0) {
+      toast.error("No work orders were archived", { description: NOTHING_CHANGED });
+      return;
+    }
     setSelectedIds(new Set());
-    toast.success(`${ids.length} work order(s) archived`);
+    toast.success(`${changed.length} work order(s) archived`);
   };
 
   // True when every selected work order is archived — the Archive button then
@@ -245,32 +251,41 @@ export default function Requests() {
     if (bulkArchiving || selectedIds.size === 0) return;
     setBulkArchiving(true);
     const ids = Array.from(selectedIds);
-    const { error } = await supabase
+    const { data: changed, error } = await supabase
       .from("work_orders")
       .update({ status: "new" })
-      .in("id", ids);
+      .in("id", ids)
+      .select("id");
     setBulkArchiving(false);
     invalidateWorkOrderRelated(queryClient);
     if (error) {
       toast.error("Failed to activate work orders", { description: error.message });
       return;
     }
+    if (!changed || changed.length === 0) {
+      toast.error("No work orders were reactivated", { description: NOTHING_CHANGED });
+      return;
+    }
     setSelectedIds(new Set());
-    toast.success(`${ids.length} work order(s) reactivated`);
+    toast.success(`${changed.length} work order(s) reactivated`);
   };
 
   const handleBulkDelete = async () => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
-    const { error } = await supabase.from("work_orders").delete().in("id", ids);
+    const { data: deleted, error } = await supabase.from("work_orders").delete().in("id", ids).select("id");
     invalidateWorkOrderRelated(queryClient);
     if (error) {
       toast.error("Failed to delete work orders", { description: error.message });
       return;
     }
+    if (!deleted || deleted.length === 0) {
+      toast.error("No work orders were deleted", { description: NOTHING_CHANGED });
+      return;
+    }
     setDeleteOpen(false);
     setSelectedIds(new Set());
-    toast.success(`${ids.length} work order(s) deleted`);
+    toast.success(`${deleted.length} work order(s) deleted`);
   };
 
   const toggleSort = (key: SortKey) => {
@@ -312,9 +327,12 @@ export default function Requests() {
           subtitle="Incoming requests and quote-to-job pipeline"
           className="hidden md:flex mb-0"
           actions={<>
-          <Button onClick={() => navigate("/requests/new")} className="gap-2">
-            <Plus className="h-4 w-4" /> New Work Order
-          </Button>
+          {/* A read-only seat can create nothing; the database refuses it. */}
+          {!isReporter && (
+            <Button onClick={() => navigate("/requests/new")} className="gap-2">
+              <Plus className="h-4 w-4" /> New Work Order
+            </Button>
+          )}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="outline" className="gap-1">
@@ -421,7 +439,7 @@ export default function Requests() {
           <div className="space-y-1 text-sm">
             <div className="flex items-center gap-2">
               <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              Assessment complete ({stats.assessmentCount})
+              Triaged ({stats.assessmentCount})
             </div>
             <div className="flex items-center gap-2">
               <span className="h-2 w-2 rounded-full bg-destructive" />
@@ -470,14 +488,9 @@ export default function Requests() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All</SelectItem>
-                {Object.entries(statusConfig)
-                  // "new" is never an effective status (it always resolves to
-                  // overdue / today / upcoming / unscheduled), so filtering by
-                  // it would always return an empty list.
-                  .filter(([key]) => key !== "new")
-                  .map(([key, cfg]) => (
-                    <SelectItem key={key} value={key}>{cfg.label}</SelectItem>
-                  ))}
+                {workOrderStatusFilterOptions().map(({ value, label }) => (
+                  <SelectItem key={value} value={value}>{label}</SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>
@@ -523,7 +536,7 @@ export default function Requests() {
           </div>
         ) : (
           visibleRequests.map((req) => {
-              const cfg = statusConfig[req._effectiveStatus] || statusConfig[req.status] || statusConfig.new;
+            const cfg = workOrderListBadge(req._effectiveStatus, req.status);
             const typeCfg = requestTypeConfig[req.work_order_type] || null;
             return (
               <div
@@ -660,7 +673,7 @@ export default function Requests() {
             ) : (
 
               visibleRequests.map((req) => {
-                const cfg = statusConfig[req._effectiveStatus] || statusConfig[req.status] || statusConfig.new;
+                const cfg = workOrderListBadge(req._effectiveStatus, req.status);
                 const typeCfg = requestTypeConfig[req.work_order_type] || null;
                 return (
                   <TableRow
