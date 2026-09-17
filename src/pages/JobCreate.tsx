@@ -21,7 +21,13 @@ import CustomerCombobox from "@/components/CustomerCombobox";
 import { reportDbError } from "@/lib/db-errors";
 import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { fetchRouteTechs } from "@/lib/route-techs";
-import { catalogRowFromJobLine, jobDescriptionOnSave } from "@/lib/job-form";
+import {
+  catalogRowFromJobLine,
+  jobDescriptionOnSave,
+  jobMoneyCentsOnSave,
+  jobStatusOnSave,
+  summaryLineFromJob,
+} from "@/lib/job-form";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -369,6 +375,7 @@ export default function JobCreate() {
   const {
     data: sourceJob,
     isLoading: sourceJobLoading,
+    isFetching: sourceJobFetching,
     isError: sourceJobReadFailed,
     refetch: refetchSourceJob,
   } = useQuery({
@@ -386,6 +393,12 @@ export default function JobCreate() {
     // A form that is not shown is not filled from the job either, for the
     // reason the prefill below refuses a trashed one.
     enabled: !!sourceId && !editRefused,
+    // Always the row as it is NOW. The edit form writes every field back, so
+    // prefilling from a cached copy meant that reopening Edit Job within the
+    // app-wide five minutes showed the pre-save values, and a second save put
+    // them back over the first.
+    staleTime: 0,
+    refetchOnMount: "always",
   });
 
   /* ── THE TRASH FENCE ──────────────────────────────────────────────────────
@@ -419,7 +432,8 @@ export default function JobCreate() {
     // in that case, but a form that is merely hidden and already holds a
     // deleted job's client, price and schedule is one refactor away from
     // saving them.
-    if (!sourceJob || loaded || sourceJob.deleted_at) return;
+    // Nor from a cached copy while the fresh read is still on its way.
+    if (!sourceJob || loaded || sourceJob.deleted_at || sourceJobFetching) return;
     setTitle(sourceJob.title || "");
     setCustomerId(sourceJob.customer_id || "");
     setLocationId(sourceJob.property_id || "");
@@ -432,7 +446,10 @@ export default function JobCreate() {
     if (sourceJob.scheduled_date) {
       setScheduledDate(sourceJob.scheduled_date);
     }
-    setScheduleLater(false);
+    // An undated job opens undated. Forcing this off booked every undated job
+    // for today (the date field's default) on its first save, and a copy of an
+    // undated job keeps the source's schedule like any other copy.
+    setScheduleLater(!sourceJob.scheduled_date);
     if (sourceJob.scheduled_time) {
       setStartTime(sourceJob.scheduled_time);
     }
@@ -444,18 +461,12 @@ export default function JobCreate() {
     // first. It used to ride on the summary line instead, and only when the job
     // had a price, so a $0 job lost it on its first edit.
     setInstructions(sourceJob.description || "");
-    if (sourceJob.estimated_cost) {
-      setLineItems([{
-        id: crypto.randomUUID(),
-        name: sourceJob.title || "",
-        description: "",
-        quantity: 1,
-        unit_cost: Number(sourceJob.actual_cost) || 0,
-        unit_price: Number(sourceJob.estimated_cost) || 0,
-      }]);
-    }
+    // One line carrying the job's totals, keyed on cents and on the cost as
+    // well as the price (summaryLineFromJob says why).
+    const summary = summaryLineFromJob(sourceJob);
+    if (summary) setLineItems([{ id: crypto.randomUUID(), ...summary }]);
     setLoaded(true);
-  }, [sourceJob, loaded]);
+  }, [sourceJob, loaded, sourceJobFetching]);
 
   const filteredLocations = customerId
     ? locations.filter((l) => l.customer_id === customerId)
@@ -600,6 +611,11 @@ export default function JobCreate() {
     setSaving(true);
     const finalDate = scheduleLater ? null : scheduledDate || null;
     const finalStartTime = scheduleLater || anytime ? null : startTime || null;
+    const money = jobMoneyCentsOnSave(lineItems);
+    // Undefined leaves the job's status alone: the form has no status control,
+    // so it only writes one for a new job, or when the office set or cleared
+    // the date of a job that is still scheduled or unscheduled.
+    const status = jobStatusOnSave(isEditMode ? sourceJob ?? null : null, finalDate);
 
     const jobData = {
       title,
@@ -621,9 +637,12 @@ export default function JobCreate() {
       priority: priority as Database["public"]["Enums"]["job_priority"],
       scheduled_date: finalDate,
       scheduled_time: finalStartTime,
-      estimated_cost: totalPrice || null,
-      actual_cost: totalCost || null,
-      status: (finalDate ? "scheduled" : "unscheduled") as Database["public"]["Enums"]["job_status"],
+      // Cents, 0 included. The dollar columns are mirrored from them by
+      // jobs_reconcile_money; sending dollars as `total || null` could never
+      // save a $0 price.
+      estimated_cost_cents: money.estimated_cost_cents,
+      actual_cost_cents: money.actual_cost_cents,
+      ...(status ? { status } : {}),
       // Where this job came from. Previously the id was read off the URL, used
       // to prefill the form and to flip the source to "converted", and then
       // thrown away -- so a request was marked converted with no record of what
@@ -691,7 +710,12 @@ export default function JobCreate() {
     toast({ title: isEditMode ? "Job updated" : "Job created" });
     logActivity({ action: isEditMode ? "updated" : "created", entityType: "job", entityId: isEditMode ? editId : undefined, entityLabel: title || "Job" });
     await queryClient.invalidateQueries({ queryKey: ["jobs"] });
-    if (isEditMode) await queryClient.invalidateQueries({ queryKey: ["job", editId] });
+    if (isEditMode) {
+      // The keys the job page and this form actually read. ["job", id] named
+      // nothing, so the job page showed the pre-edit values for five minutes.
+      await queryClient.invalidateQueries({ queryKey: ["job-detail", editId] });
+      await queryClient.invalidateQueries({ queryKey: ["job-source", editId] });
+    }
 
     if (!isEditMode && requestId) {
       // Bound and row-checked like every other write here. This one was fully
@@ -762,7 +786,9 @@ export default function JobCreate() {
     );
   }
 
-  if (sourceId && sourceJobLoading) {
+  // Also while a cached source job is being re-read: the form must not show
+  // (or prefill from) the old copy.
+  if (sourceId && (sourceJobLoading || (!loaded && sourceJobFetching))) {
     return (
       <div className="flex items-center justify-center min-h-[60vh]">
         <Loader2 className="h-6 w-6 animate-spin text-primary" />
