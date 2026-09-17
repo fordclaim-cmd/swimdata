@@ -46,7 +46,10 @@ const NO_PERMISSION = "You don't have permission to change this quote's lines.";
  * show twice, with an error on screen, instead of vanishing. Visible and
  * fixable by saving again, since the next save reads every current id, which
  * is the better of the two ways to fail. Making it atomic needs an RPC and a
- * migration.
+ * migration. Two saves of one quote at once end the same way: both insert,
+ * one removes the old lines, and the other finds a stranger's lines beside its
+ * own and says so rather than reporting success. The quote page also refuses a
+ * second Save while one is running.
  */
 export async function replaceQuoteLineItems(quoteId: string, rows: QuoteLineFields[]): Promise<void> {
   const { data: before, error: readErr } = await supabase
@@ -104,9 +107,24 @@ export async function replaceQuoteLineItems(quoteId: string, rows: QuoteLineFiel
     throw new Error(removeErr?.message ?? NO_PERMISSION);
   }
   const stillThere = new Set((after ?? []).map((r) => r.id));
-  // The old lines are gone (the removal's answer was lost, or another save took
-  // them), so the new lines are the quote's lines and nothing is wrong.
-  if (!oldIds.some((oldId) => stillThere.has(oldId))) return;
+  if (!oldIds.some((oldId) => stillThere.has(oldId))) {
+    // The old lines are gone. When the removal's answer was simply lost, the
+    // new lines are all that is left and nothing is wrong. But when another
+    // save took them (a double-tap on Save, or a second tab), that save's lines
+    // are on the quote beside these ones, every line shown twice against one
+    // total, and that is not a success. Neither set is taken out: with no old
+    // line to fall back on, the other save undoing its own lines at the same
+    // moment could leave the quote with none. Saving again reads every id.
+    const newSet = new Set(newIds);
+    const others = [...stillThere].filter((lineId) => !newSet.has(lineId));
+    if (newIds.length === 0 || others.length === 0) return;
+    console.error("[quote-line-items] another save's lines are on the quote beside these", {
+      quoteId,
+      newIds,
+      otherIds: others,
+    });
+    throw new Error(LINES_TWICE);
+  }
 
   // An old line is verifiably still on the quote, so taking the new ones back
   // out cannot leave it empty.
