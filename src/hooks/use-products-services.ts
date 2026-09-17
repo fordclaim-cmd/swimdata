@@ -26,6 +26,33 @@ export function productPrice(p: { unit_price_cents?: number | null; unit_cost?: 
   return Number(p?.unit_cost ?? 0) || 0;
 }
 
+/**
+ * Cost to the company, in dollars, with 0 meaning UNKNOWN.
+ *
+ * `unit_cost_cents` is the only column today's writers keep a real cost in
+ * (Settings > Products & Services, its CSV import, and the job form's Create
+ * new item all write it beside `unit_cost`), so it wins whenever it is set.
+ *
+ * The legacy dollar `unit_cost` counts only when the row also has its own
+ * price and the two differ. Otherwise it is not a cost at all: either
+ * productPrice above already reads it as the PRICE (unit_price_cents is 0,
+ * as on ten legacy catalog rows that keep their sale price there), or the old
+ * phone sheet mirrored the price into it. Counting either as the cost too is
+ * what saved picked job lines at cost = price, a 0% margin (JB-10).
+ */
+export function productCost(p: {
+  unit_cost_cents?: number | null;
+  unit_cost?: number | string | null;
+  unit_price_cents?: number | null;
+}): number {
+  const costCents = Number(p?.unit_cost_cents ?? 0);
+  if (costCents > 0) return costCents / 100;
+  const priceCents = Number(p?.unit_price_cents ?? 0);
+  const legacyCost = Number(p?.unit_cost ?? 0) || 0;
+  if (priceCents > 0 && Math.round(legacyCost * 100) !== priceCents) return legacyCost;
+  return 0;
+}
+
 export function useProductsServices(enabled = true) {
   return useQuery({
     queryKey: PRODUCTS_SERVICES_QUERY_KEY,
