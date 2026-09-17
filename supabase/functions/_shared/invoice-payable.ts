@@ -72,6 +72,32 @@ export function portalInvoiceStanding(inv: {
   return { kind: "closed", status: status || "unknown" };
 }
 
+export type PortalPaymentMethod = "us_bank_account" | "card";
+
+/**
+ * The ways the portal may take payment on this invoice, bank first.
+ *
+ * IP-21. The invoice form saves "Accept card payments" and "Accept bank
+ * payments (ACH)", and the Stripe-hosted invoice honours them, but the portal
+ * offered both methods whatever they said and create_payment_intent took the
+ * method straight from the request. Both columns are nullable with no default,
+ * and every invoice on production carried NULL for both when this was written,
+ * so only an explicit false switches a method off.
+ *
+ * This binds what the portal offers a homeowner. Office-run collection (Charge
+ * Card, Checkout from Collect Payment) does not consult it: the office picks the
+ * method with the customer. That is a recorded product decision, not an oversight.
+ */
+export function portalPaymentMethods(inv: {
+  accept_card?: boolean | null;
+  accept_ach?: boolean | null;
+}): PortalPaymentMethod[] {
+  const methods: PortalPaymentMethod[] = [];
+  if (inv.accept_ach !== false) methods.push("us_bank_account");
+  if (inv.accept_card !== false) methods.push("card");
+  return methods;
+}
+
 export type PortalInvoiceListGroup = "past_due" | "open" | "paid" | "closed";
 
 /**

@@ -12,7 +12,7 @@ import {
   reconcileDepositPaid,
 } from "../_shared/deposit-reconciliation.ts";
 import { decidePortalCredit } from "../_shared/portal-payment-credit.ts";
-import { heldPaymentNotice, portalInvoiceStanding } from "../_shared/invoice-payable.ts";
+import { heldPaymentNotice, portalInvoiceStanding, portalPaymentMethods } from "../_shared/invoice-payable.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
 import {
   DEPOSIT_DESCRIPTION_PREFILTER,
@@ -704,7 +704,9 @@ Deno.serve(async (req) => {
       if (!invoice_id) return json({ error: "invoice_id required" }, 400);
       const { data: invoice, error: invoiceErr } = await supabase
         .from("invoices")
-        .select("id, stripe_invoice_id, stripe_customer_id, customer_id, amount_due, amount_paid, currency, status")
+        // accept_card and accept_ach are the invoice's own payment switches
+        // (IP-21); without them every method reads as allowed.
+        .select("id, stripe_invoice_id, stripe_customer_id, customer_id, amount_due, amount_paid, currency, status, accept_card, accept_ach")
         .eq("id", invoice_id)
         .eq("customer_id", customerId)
         .maybeSingle();
@@ -733,6 +735,21 @@ Deno.serve(async (req) => {
         return json({ error: "This invoice can no longer be paid online", code: "invoice_not_payable" }, 409);
       }
       const remaining = standing.remainingCents;
+
+      // The method is judged against the invoice's own switches, also before a
+      // Stripe customer exists (IP-21). The office can switch Card or Bank off on
+      // the invoice form, and the portal offered both anyway and minted whatever
+      // the request named. The page offers only the accepted methods; this is
+      // the boundary for a request that did not come from the page.
+      const method = payment_method_type === "us_bank_account" ? "us_bank_account" : "card";
+      const accepted = portalPaymentMethods(invoice);
+      if (!accepted.includes(method)) {
+        return json({
+          error: accepted.length ? "This invoice can't be paid that way online" : "This invoice can't be paid online",
+          code: "payment_method_not_accepted",
+          accepted_methods: accepted,
+        }, 409);
+      }
 
       // Make sure we have a Stripe customer
       let stripeCustomerId = invoice.stripe_customer_id;
@@ -778,7 +795,6 @@ Deno.serve(async (req) => {
         .maybeSingle();
       if (ccSettings1Err) console.error("[client-portal] surcharge lookup failed:", ccSettings1Err);
       const CC_SURCHARGE_PCT = Number(ccSettings1?.cc_surcharge_pct ?? 0) / 100;
-      const method = payment_method_type === "us_bank_account" ? "us_bank_account" : "card";
       const surchargeCents = method === "card" ? Math.round(remaining * CC_SURCHARGE_PCT) : 0;
       const chargeAmount = remaining + surchargeCents;
 
