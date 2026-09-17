@@ -22,6 +22,21 @@ import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
 import { parseDateOnly } from "@/lib/date-only";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { formatPhoneNumber } from "@/components/PhoneInput";
+import { paginateAll } from "@/lib/paginate";
+import { csvCell } from "@/lib/csv";
+
+type WorkOrderComment = {
+  work_order_id: string;
+  body: string | null;
+  created_at: string | null;
+  user_id: string | null;
+};
+
+// Ids per comments read in the export. The ids travel in the URL, and the
+// gateway accepts 600 uuids but refuses 700 (measured, see
+// src/lib/archive-customer.ts), so a long list is read in the same chunks of
+// 200 that file uses.
+const COMMENT_ID_CHUNK = 200;
 
 // Display helper: only pretty-print values that are actually a single US
 // number. Junk values (two numbers pasted together, international, etc.) are
@@ -74,17 +89,24 @@ export default function Requests() {
   const [sortKey, setSortKey] = useState<SortKey>("scheduled");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
 
+  // Every work order, paged past PostgREST's 1000-row cap. The counts, the
+  // filters, search and the export are all worked out from this list in the
+  // browser, so the .limit(500) this replaced silently dropped the oldest open
+  // work orders from every one of them once a company passed 500. id breaks
+  // created_at ties so no row repeats or goes missing across a page boundary
+  // (see src/lib/paginate.ts). route-data-prefetch.ts fills the same key the
+  // same way.
   const { data: requests = [], isLoading } = useQuery({
     queryKey: ["requests"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("work_orders")
-        .select("*, customers(name, email, phone, address, city, state, zip), locations(name, address, city, state, zip)")
-        .order("created_at", { ascending: false })
-        .limit(500);
-      if (error) throw error;
-      return data as any[];
-    },
+    queryFn: async () =>
+      await paginateAll<any>((from, to) =>
+        supabase
+          .from("work_orders")
+          .select("*, customers(name, email, phone, address, city, state, zip), locations(name, address, city, state, zip)")
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      ),
   });
 
   const { data: profiles = [] } = useQuery({
@@ -302,27 +324,44 @@ export default function Requests() {
             <DropdownMenuContent align="end">
               <DropdownMenuItem onClick={async () => {
                 const ids = filtered.map((r) => r.id);
-                let commentsByRequest = new Map<string, string>();
+                const commentsByRequest = new Map<string, string>();
                 if (ids.length) {
-                  const { data: comments, error: commentsError } = await supabase
-                    .from("work_order_comments")
-                    .select("work_order_id, body, created_at, user_id")
-                    .in("work_order_id", ids)
-                    .order("created_at", { ascending: true });
-                  // A CSV that quietly omits a column reads as "there were no
-                  // comments", and it leaves the app for a spreadsheet where
-                  // nobody can tell the difference. Stop rather than export it.
-                  if (commentsError) {
+                  // One read per chunk of ids, each paged: a single .in() over
+                  // every listed work order outgrew the URL the gateway accepts,
+                  // and one request stops at PostgREST's 1000-row cap, which
+                  // silently cut long threads out of the file. A chunk holds
+                  // whole work orders, so each thread stays in created_at order.
+                  const comments: WorkOrderComment[] = [];
+                  try {
+                    for (let i = 0; i < ids.length; i += COMMENT_ID_CHUNK) {
+                      const chunk = ids.slice(i, i + COMMENT_ID_CHUNK);
+                      comments.push(
+                        ...(await paginateAll<WorkOrderComment>((from, to) =>
+                          supabase
+                            .from("work_order_comments")
+                            .select("work_order_id, body, created_at, user_id")
+                            .in("work_order_id", chunk)
+                            .order("created_at", { ascending: true })
+                            .order("id", { ascending: true })
+                            .range(from, to)
+                        )),
+                      );
+                    }
+                  } catch (commentsError) {
+                    // A CSV that quietly omits a column reads as "there were no
+                    // comments", and it leaves the app for a spreadsheet where
+                    // nobody can tell the difference. Stop rather than export it.
                     console.error("Couldn't read work_order_comments", commentsError);
-                    toast.error("Export cancelled", { description: `Couldn't load request comments: ${commentsError.message}` });
+                    const message = (commentsError as { message?: string } | null)?.message ?? "Please try again.";
+                    toast.error("Export cancelled", { description: `Couldn't load request comments: ${message}` });
                     return;
                   }
-                  for (const c of comments || []) {
-                    const author = profileMap.get((c as any).user_id) || "Unknown";
-                    const when = (c as any).created_at ? format(new Date((c as any).created_at), "yyyy-MM-dd HH:mm") : "";
-                    const line = `[${when}] ${author}: ${(c as any).body || ""}`;
-                    const prev = commentsByRequest.get((c as any).work_order_id);
-                    commentsByRequest.set((c as any).work_order_id, prev ? `${prev}\n${line}` : line);
+                  for (const c of comments) {
+                    const author = (c.user_id && profileMap.get(c.user_id)) || "Unknown";
+                    const when = c.created_at ? format(new Date(c.created_at), "yyyy-MM-dd HH:mm") : "";
+                    const line = `[${when}] ${author}: ${c.body || ""}`;
+                    const prev = commentsByRequest.get(c.work_order_id);
+                    commentsByRequest.set(c.work_order_id, prev ? `${prev}\n${line}` : line);
                   }
                 }
                 const rows = filtered.map((r) => ({
@@ -350,13 +389,15 @@ export default function Requests() {
                   toast.error("No work orders to export");
                   return;
                 }
-                const headers = Object.keys(rows[0]);
+                const headers = Object.keys(rows[0]) as Array<keyof (typeof rows)[number]>;
 
-                const escape = (v: any) => {
-                  const s = String(v ?? "");
-                  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-                };
-                const csv = [headers.join(","), ...rows.map((r) => headers.map((h) => escape((r as any)[h])).join(","))].join("\n");
+                // csvCell also stops a customer name or title that starts with
+                // = + - or @ from running as a formula in the spreadsheet; some
+                // of this text arrives from the public lead form and the portal.
+                const csv = [
+                  headers.map(csvCell).join(","),
+                  ...rows.map((r) => headers.map((h) => csvCell(r[h])).join(",")),
+                ].join("\n");
                 const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement("a");

@@ -214,6 +214,11 @@ Deno.serve(async (req) => {
       .from('location_photos')
       .select('id, photo_url, caption, created_at')
       .eq('property_id', visit.property_id)
+      // A photo taken on a work order at this pool belongs to that work order,
+      // not to whichever service visit shares its day. request_id is the view's
+      // name for visit_photos.work_order_id. VisitDetail's isThisVisit leaves
+      // these out of the same fallback, so the customer sees what staff see.
+      .is('request_id', null)
       // Same fence as the visit-scoped read above, and it matters MORE here:
       // this fallback has dropped `visit_id`, so it sweeps every photo on the
       // property for the day. Without the fence, deleting a photo from one

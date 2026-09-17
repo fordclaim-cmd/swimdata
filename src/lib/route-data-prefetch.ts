@@ -84,17 +84,20 @@ const dataPrefetchers: Record<string, Prefetcher[]> = {
     () =>
       queryClient.prefetchQuery({
         queryKey: ["requests"],
-        // Mirrors src/pages/Requests.tsx — the customers embed there also
-        // carries the address, which the list renders.
+        // Mirrors src/pages/Requests.tsx — every work order, paged the same
+        // way, and the customers embed there also carries the address, which
+        // the list renders. The page used to stop at 500; a prefetch still
+        // stopping there would hand the page that short list again.
         queryFn: async () =>
-          rows(
-            await supabase
+          await paginateAll<Record<string, unknown>>((from, to) =>
+            supabase
               .from("work_orders")
               .select(
                 "*, customers(name, email, phone, address, city, state, zip), locations(name, address, city, state, zip)"
               )
               .order("created_at", { ascending: false })
-              .limit(500)
+              .order("id", { ascending: false })
+              .range(from, to)
           ),
       }),
   ],

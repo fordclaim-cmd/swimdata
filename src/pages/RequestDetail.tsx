@@ -289,7 +289,7 @@ export default function RequestDetail() {
       location_override: override,
     }).eq("id", id!);
     if (error) {
-      toast.error("Failed to save changes");
+      toast.error("Failed to save changes", { description: error.message });
     } else {
       toast.success("Work order updated");
       invalidateWorkOrderRelated(queryClient, id);
@@ -356,7 +356,9 @@ export default function RequestDetail() {
       setEditLocationId("");
     } else {
       setLocMode("existing");
-      setEditLocationId(request.location_id || "");
+      // property_id: work_orders has no location_id, so this seeded "" and
+      // every save, even a title-only edit, unlinked the work order's pool.
+      setEditLocationId(request.property_id || "");
       setOvName(""); setOvAddress(""); setOvCity(""); setOvState(""); setOvZip("");
     }
     setEditing(true);
@@ -438,14 +440,14 @@ export default function RequestDetail() {
                       <Button
                         variant="ghost"
                         className="justify-start h-12 text-base"
-                        onClick={() => { setMoreOpen(false); navigate(`/quotes/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`); }}
+                        onClick={() => { setMoreOpen(false); navigate(`/quotes/new?customer=${request.customer_id}${request.property_id ? `&location=${request.property_id}` : ''}&requestId=${request.id}`); }}
                       >
                         <FileText className="h-5 w-5 mr-3" /> Convert to Quote
                       </Button>
                       <Button
                         variant="ghost"
                         className="justify-start h-12 text-base"
-                        onClick={() => { setMoreOpen(false); navigate(`/jobs/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`); }}
+                        onClick={() => { setMoreOpen(false); navigate(`/jobs/new?customer=${request.customer_id}${request.property_id ? `&location=${request.property_id}` : ''}&requestId=${request.id}`); }}
                       >
                         <Briefcase className="h-5 w-5 mr-3" /> Convert to Job
                       </Button>
@@ -477,10 +479,10 @@ export default function RequestDetail() {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-48">
-                <DropdownMenuItem onClick={() => navigate(`/quotes/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`)}>
+                <DropdownMenuItem onClick={() => navigate(`/quotes/new?customer=${request.customer_id}${request.property_id ? `&location=${request.property_id}` : ''}&requestId=${request.id}`)}>
                   <FileText className="h-4 w-4 mr-2" /> Convert to Quote
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => navigate(`/jobs/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`)}>
+                <DropdownMenuItem onClick={() => navigate(`/jobs/new?customer=${request.customer_id}${request.property_id ? `&location=${request.property_id}` : ''}&requestId=${request.id}`)}>
                   <Briefcase className="h-4 w-4 mr-2" /> Convert to Job
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
@@ -615,7 +617,7 @@ export default function RequestDetail() {
                       <SelectContent>
                         {customer?.address && (
                           <SelectItem value="none">
-                            {customer.lead_pipeline_status && customer.lead_pipeline_status !== "won" ? "Lead address" : "Customer address"}: {[customer.address, customer.city, customer.state].filter(Boolean).join(", ")}
+                            {customer.status === "lead" ? "Lead address" : "Customer address"}: {[customer.address, customer.city, customer.state].filter(Boolean).join(", ")}
                           </SelectItem>
                         )}
                         {customerLocations.map((l: any) => (
@@ -826,7 +828,7 @@ export default function RequestDetail() {
           <div className="md:order-4">
             <RequestPhotos
               requestId={request.id}
-              locationId={request.location_id || null}
+              locationId={request.property_id || null}
               location={displayLocation as any}
             />
           </div>
