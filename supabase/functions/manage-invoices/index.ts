@@ -431,9 +431,10 @@ serve(async (req) => {
     //
     // Basil removed Charge.invoice (IP-17). A payment made on a Stripe-hosted
     // invoice is found through Stripe's invoice payments instead, by the payment
-    // intent that settled it. A Stripe error is not handled here: each caller
-    // decides what a failed lookup means. A receipt page can show no link, but a
-    // refund that has already settled cannot treat a failure as "no invoice".
+    // intent that settled it. A Stripe error is not handled here, so its one
+    // caller, crmInvoiceForCharge, decides what a failed lookup means.
+    // refund_charge never asks: a payments row with no invoice_id is unlinked on
+    // purpose.
     const stripeInvoiceIdForPaymentIntent = async (paymentIntentId: string | null): Promise<string | null> => {
       if (!paymentIntentId) return null;
       const { data } = await stripe.invoicePayments.list({
@@ -4405,56 +4406,20 @@ serve(async (req) => {
               context: { charge_id, refund_id: refund.id },
             });
           } else {
-            // Rows written before payments.invoice_id was populated only know the
-            // Stripe invoice, so fall back to matching on that. Basil removed
-            // Charge.invoice (IP-17), so the Stripe invoice is the one Stripe's
-            // invoice payments name for the charge's payment intent. A held
-            // payment's row has invoice_id null on purpose and no Stripe invoice,
-            // so it never reaches the invoice it was held off.
-            //
-            // A failed lookup is not handled here, on purpose. The refund has
-            // settled at Stripe and the ledger row has moved, so the failure has
-            // to reach the reconciliation response below (ledger_recorded true).
-            // Read as "no linked invoice", it would answer 200 with the invoice
-            // still showing the refunded money as paid, and the webhook would
-            // find the ledger recorded and never repair it.
-            const charge = expandedCharge ?? await stripe.charges.retrieve(charge_id);
-            const pi = typeof charge.payment_intent === "string" ? charge.payment_intent : charge.payment_intent?.id ?? null;
-            const stripeInvoiceId = await stripeInvoiceIdForPaymentIntent(pi);
-            let matchedInvoiceId: string | null = null;
-            if (stripeInvoiceId) {
-              const { data, error } = await supabase
-                .from("invoices")
-                .select("id")
-                .eq("stripe_invoice_id", stripeInvoiceId)
-                .eq("company_id", companyId)
-                .maybeSingle();
-              if (error) throw error;
-              matchedInvoiceId = data?.id ?? null;
-            }
-            if (matchedInvoiceId) {
-              const applied = await applyRefundToInvoice(matchedInvoiceId, {
-                paidDeltaCents: step.toCents - step.fromCents,
-                dueDeltaCents: 0,
-              });
-              invoiceStatus = applied.status;
-              await uncreditRefundedDeposit({
-                invoiceId: matchedInvoiceId,
-                customerId: applied.customer_id,
-                description: applied.description,
-                refundedCents: applied.appliedBaseCents,
-                context: { charge_id, refund_id: refund.id },
-              });
-            } else {
-              // A charge need not belong to an invoice -- a deposit taken at the
-              // door does not -- so this is not a failure. It is still worth
-              // seeing, because it means the refund has no invoice trail.
-              console.warn("[manage-invoices] refund has no linked invoice", {
-                companyId,
-                charge_id,
-                refund_id: refund.id,
-              });
-            }
+            // A payments row with no invoice_id is unlinked on purpose: money held
+            // off an invoice that could not take it (IP-01, XC-06), or a deposit
+            // whose invoice could not be made. Its refund is recorded in the ledger
+            // only, as stripe-webhook's charge.refunded records it, so the invoice
+            // ends the same whichever writer gets here first. Stripe is not asked
+            // which invoice the charge paid: for money held off a void Stripe-hosted
+            // invoice it names that invoice, and the refund would turn the void
+            // invoice "refunded" (IP-17 review). No writer leaves invoice_id null for
+            // any other reason, and production had no such row on 2026-09-17.
+            console.warn("[manage-invoices] refund has no linked invoice", {
+              companyId,
+              charge_id,
+              refund_id: refund.id,
+            });
           }
         }
         if (!settled) {

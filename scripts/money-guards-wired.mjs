@@ -155,7 +155,7 @@ const MONEY_GUARDS = [
     test: "src/test/edge-money/charge-invoice-link.test.ts",
     module: "supabase/functions/_shared/charge-invoice-link.ts",
     covers:
-      "a Stripe charge is linked to the CRM invoice its payments row names, never read from the Charge.invoice basil removed (IP-17); the transaction page and the charge list read the ledger, and refund_charge's fallback lets a failed Stripe lookup reach the reconciliation response.",
+      "a Stripe charge is linked to the CRM invoice its payments row names, never read from the Charge.invoice basil removed (IP-17); the transaction page and the charge list read the ledger, and refund_charge records the refund of a payments row with no invoice_id in the ledger only, never asking Stripe which invoice it paid.",
   },
   {
     test: "src/test/edge-money/recurring-invoice-run.test.ts",

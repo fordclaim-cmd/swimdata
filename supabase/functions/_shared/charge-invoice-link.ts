@@ -6,6 +6,7 @@
  * transaction page asked Stripe to expand the removed field, so Stripe refused
  * and every charge read "Payment not found". The list of charges and
  * refund_charge's fallback read the same field and always found nothing.
+ * refund_charge no longer looks: a row with no invoice_id is unlinked on purpose.
  *
  * The payments ledger is the better answer anyway: its invoice_id is the CRM
  * invoice the money was credited to, which is the one the office can open,
