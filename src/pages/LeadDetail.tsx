@@ -54,10 +54,13 @@ const pipelineRank = (s: string) => {
   return i === -1 ? -1 : i;
 };
 
+// Work Order passes the lead as ?lead=, like the page's Schedule Work Order
+// button: that prefills the inspection and moves the pipeline, which ?customer=
+// did not. Expense carries new=1 because Expenses opens its form only on that.
 const FAB_ITEMS = [
-  { label: "Work Order", icon: Inbox, color: "text-[hsl(25,80%,50%)]", bg: "bg-[hsl(25,80%,50%)]/10", path: "/requests/new" },
+  { label: "Work Order", icon: Inbox, color: "text-[hsl(25,80%,50%)]", bg: "bg-[hsl(25,80%,50%)]/10", path: "/requests/new", param: "lead" },
   { label: "Task", icon: ClipboardCheck, color: "text-[hsl(210,60%,40%)]", bg: "bg-[hsl(210,60%,40%)]/10", path: "/tasks" },
-  { label: "Expense", icon: Receipt, color: "text-[hsl(25,60%,40%)]", bg: "bg-[hsl(25,60%,40%)]/10", path: "/expenses" },
+  { label: "Expense", icon: Receipt, color: "text-[hsl(25,60%,40%)]", bg: "bg-[hsl(25,60%,40%)]/10", path: "/expenses?new=1" },
   { label: "Invoice", icon: CircleDollarSign, color: "text-[hsl(200,60%,35%)]", bg: "bg-[hsl(200,60%,35%)]/10", path: "/invoices/new" },
   { label: "Quote", icon: FileText, color: "text-[hsl(345,40%,40%)]", bg: "bg-[hsl(345,40%,40%)]/10", path: "/quotes/new" },
   { label: "Job", icon: Wrench, color: "text-[hsl(120,50%,35%)]", bg: "bg-[hsl(120,50%,35%)]/10", path: "/jobs/new" },
@@ -929,7 +932,7 @@ export default function LeadDetail({ leadId, embedded = false }: { leadId?: stri
             {FAB_ITEMS.map((item) => (
               <button
                 key={item.label}
-                onClick={() => { setFabOpen(false); navigate(`${item.path}${item.path.includes('?') ? '&' : '?'}customer=${id}`); }}
+                onClick={() => { setFabOpen(false); navigate(`${item.path}${item.path.includes('?') ? '&' : '?'}${item.param ?? "customer"}=${id}`); }}
                 className="flex items-center gap-3"
               >
                 <span className="text-sm font-semibold text-foreground">{item.label}</span>

@@ -2416,7 +2416,7 @@ export default function CustomerDetail() {
             {[
               { label: "Work Order", icon: Inbox, color: "text-[hsl(25,80%,50%)]", path: `/requests/new?customer=${id}` },
               { label: "Task", icon: ClipboardCheck, color: "text-[hsl(210,60%,40%)]", path: `/tasks?customer=${id}` },
-              { label: "Expense", icon: Receipt, color: "text-[hsl(25,60%,40%)]", path: `/expenses?customer=${id}` },
+              { label: "Expense", icon: Receipt, color: "text-[hsl(25,60%,40%)]", path: `/expenses?new=1&customer=${id}` },
               { label: "Invoice", icon: CircleDollarSign, color: "text-[hsl(200,60%,35%)]", path: `/invoices/new?customer=${id}` },
               { label: "Quote", icon: FileText, color: "text-[hsl(345,40%,40%)]", path: `/quotes/new?customer=${id}` },
               { label: "Job", icon: Wrench, color: "text-[hsl(120,50%,35%)]", path: `/jobs/new?customer=${id}` },
