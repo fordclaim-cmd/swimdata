@@ -377,7 +377,7 @@ const OUTBOUND =
 /**
  * Reads that a signed-in landing page fires on its own. HomeDashboard asks
  * manage-invoices for `list_payouts` whenever an owner or dispatcher lands on
- * /home (the login redirect, or InvoiceCreate bouncing a technician there). It
+ * /home (the login redirect). A technician's Home no longer asks. It
  * moves no money and sends nothing, and it is still aborted like every other
  * function call; it just is not evidence that a jobs screen tried to charge or
  * message anyone.
