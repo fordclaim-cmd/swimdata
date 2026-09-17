@@ -1195,10 +1195,6 @@ test.describe("desktop", () => {
     signedIn,
     signedInAsManager,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-field-schedule-photos-20, S-jobs-schedule-calendar, S-wo-schedule-calendar: the Unscheduled bin lists scheduled jobs and converted work orders, and a dispatcher's Schedule shows only their own lane with no Unassigned row",
-    );
     test.setTimeout(300_000);
     adoptCleanupPage(signedIn);
     await fenceFunctions(signedIn, signedInAsManager);
@@ -1215,8 +1211,8 @@ test.describe("desktop", () => {
     const customer = await seedCustomer(page, TAG);
     const property = await seedProperty(page, customer.id, TAG);
     // Dated, scheduled AND assigned: on the owner's own row of the grid, so by
-    // no reading an "unscheduled" item. The bin query filters neither assignee
-    // nor date, only status.
+    // no reading an "unscheduled" item. The bin lists undated jobs only, so a
+    // job with a date stays out of it whoever it is assigned to.
     const assignedJob = await seedJob(
       page,
       {
@@ -1278,7 +1274,7 @@ test.describe("desktop", () => {
     // query elsewhere on the page cannot feed ids into these sets.
     const binJobs = collect(
       page,
-      (u) => /\/rest\/v1\/jobs\?/.test(u) && /status=in\.\(/.test(u) && u.includes("order=scheduled_date"),
+      (u) => /\/rest\/v1\/jobs\?/.test(u) && /status=in\.\(/.test(u) && u.includes("scheduled_date=is.null"),
     );
     const binWos = collect(
       page,
