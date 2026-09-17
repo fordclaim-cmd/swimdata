@@ -979,7 +979,7 @@ test.describe("quote builder, desktop", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-builder-1: the create form never writes quotes.subtotal_cents or tax_cents, and 'Create new item' writes the sale price as the catalog cost without linking the line to the new item",
+      "Known bug T-quote-builder-1: the create form never writes quotes.subtotal_cents or tax_cents",
     );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
@@ -1675,7 +1675,7 @@ test.describe("quote builder, desktop", () => {
   test("the line editor replaces the lines and totals; the footer subtotal leaves out the optional line", async ({ browser }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-builder-14: the line editor's footer Subtotal counts optional lines, 'Create new item' writes the price as the catalog cost and links no line, and the editor's photo is recorded on no line",
+      "Known bug T-quote-builder-14: the line editor's footer Subtotal counts optional lines, and the editor's photo is recorded on no line",
     );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");

@@ -18,6 +18,9 @@
  * QT-15. The editor took a discount above the subtotal and saved a negative
  * amount_total.
  *
+ * QT-13. The editor's "Create new item" wrote the line's sale price as the
+ * catalog row's unit_cost and never linked the line to the row it made.
+ *
  * Rendered against a recording fake client (src/test/fake-supabase.ts), so each
  * case asserts on the requests the Save actually sent.
  */
@@ -325,6 +328,35 @@ describe("QuoteDetail line editor totals (QT-15)", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(titles()).toContain("Line items updated"));
     expect(fakeSupabase.writes("quotes")[0].payload).toMatchObject({ amount_total: 0, discount_amount: 15000 });
+  });
+});
+
+describe("QuoteDetail line editor Create new item (QT-13)", () => {
+  it("Create new item in the line editor writes no cost, and the saved lines carry the new item's id", async () => {
+    servePage(QUOTE, (call) =>
+      call.op === "insert" && call.table === "products_services" ? ok(call.columns ? { id: "p-new" } : null) : undefined,
+    );
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    await user.click(screen.getByRole("button", { name: "Add Line Item" }));
+    const names = screen.getAllByPlaceholderText("Search or type product/service name");
+    await user.type(names[2], "Skimmer lid");
+    await user.type(screen.getAllByPlaceholderText("0.00")[2], "45.25");
+    await user.tab();
+    await user.click(names[2]);
+    await user.click(await screen.findByRole("button", { name: "Create new item" }));
+
+    await waitFor(() => expect(titles()).toContain("Saved to catalog"));
+    const [catalog] = fakeSupabase.writes("products_services");
+    expect(catalog.payload).toMatchObject({ name: "Skimmer lid", unit_price_cents: 4525 });
+    expect(catalog.payload).not.toHaveProperty("unit_cost");
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(titles()).toContain("Line items updated"));
+    const insert = fakeSupabase.writes("quote_line_items").find((c) => c.op === "insert");
+    expect((insert?.payload as Row[]).map((r) => r.product_id)).toEqual([null, null, "p-new"]);
   });
 });
 

@@ -4,6 +4,10 @@
  *
  * QT-15. A discount above the subtotal saved a negative amount_total.
  *
+ * QT-13. "Create new item" wrote the line's sale price into the catalog row's
+ * unit_cost, and never put the new row's id on the line, so the job page could
+ * find no cost for it and the catalog showed cost equal to price.
+ *
  * Rendered against a recording fake client (src/test/fake-supabase.ts), so each
  * case asserts on the requests the form actually sent.
  */
@@ -62,6 +66,7 @@ function serve() {
       return ok([]);
     }
     if (op === "insert" && table === "quotes") return ok({ id: "q1" });
+    if (op === "insert" && table === "products_services") return ok(call.columns ? { id: "p-new" } : null);
     if (op === "insert" && table === "quote_line_items") {
       return ok((call.payload as Row[]).map((_, i) => ({ id: `li-new-${i}` })));
     }
@@ -124,5 +129,45 @@ describe("QuoteCreate totals (QT-15)", () => {
     );
     expect(trail()).toEqual([]);
     expect(nav.calls).toEqual([]);
+  });
+});
+
+describe("QuoteCreate Create new item (QT-13)", () => {
+  it("Create new item writes the typed price as unit_price_cents with no cost, and Save Quote links the line to the new item", async () => {
+    const user = userEvent.setup();
+    await fillForm(user, "Skimmer lid", "45.25");
+    await user.click(screen.getByPlaceholderText("Search or type product/service name"));
+    await user.click(await screen.findByRole("button", { name: "Create new item" }));
+
+    await waitFor(() => expect(toasts.calls).toContainEqual(expect.objectContaining({ title: "Saved to catalog" })));
+    const [catalog] = fakeSupabase.writes("products_services");
+    expect(catalog.payload).toMatchObject({ name: "Skimmer lid", unit_price_cents: 4525, type: "service" });
+    expect(catalog.payload).not.toHaveProperty("unit_cost");
+    expect(catalog.payload).not.toHaveProperty("unit_cost_cents");
+
+    await user.click(screen.getByRole("button", { name: "Save Quote" }));
+    await waitFor(() => expect(nav.calls).toContain("/quotes"));
+    const [lines] = fakeSupabase.writes("quote_line_items");
+    expect((lines.payload as Row[])[0]).toMatchObject({ product_id: "p-new", unit_amount: 4525 });
+  });
+
+  it("a name retyped after Create new item leaves the line unlinked", async () => {
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    answers.custom = (call) =>
+      call.op === "insert" && call.table === "products_services" ? held.then(() => ok({ id: "p-new" })) : undefined;
+    const user = userEvent.setup();
+    await fillForm(user, "Skimmer lid", "45.25");
+    const name = screen.getByPlaceholderText("Search or type product/service name");
+    await user.click(name);
+    await user.click(await screen.findByRole("button", { name: "Create new item" }));
+    await user.type(name, " cover");
+    release();
+    await waitFor(() => expect(toasts.calls).toContainEqual(expect.objectContaining({ title: "Saved to catalog" })));
+
+    await user.click(screen.getByRole("button", { name: "Save Quote" }));
+    await waitFor(() => expect(nav.calls).toContain("/quotes"));
+    const [lines] = fakeSupabase.writes("quote_line_items");
+    expect((lines.payload as Row[])[0]).toMatchObject({ product_id: null });
   });
 });

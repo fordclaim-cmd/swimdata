@@ -21,7 +21,8 @@ vi.mock("@/integrations/supabase/client", () => ({
     from: () => ({
       insert: (row: Record<string, unknown>) => {
         h.inserts.push(row);
-        return Promise.resolve({ data: null, error: h.insertError });
+        const result = { data: h.insertError ? null : { id: "p-new" }, error: h.insertError };
+        return Object.assign(Promise.resolve(result), { select: () => ({ single: () => Promise.resolve(result) }) });
       },
     }),
   },
