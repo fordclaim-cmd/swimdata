@@ -17,7 +17,6 @@ import QuoteSmsDialog from "@/components/QuoteSmsDialog";
 import QuoteEmailDialog from "@/components/QuoteEmailDialog";
 import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import CustomerCombobox from "@/components/CustomerCombobox";
 import { Button } from "@/components/ui/button";
@@ -100,15 +99,14 @@ export default function QuoteCreate() {
   const [taxRate, setTaxRate] = useState(0);
   const [showTax, setShowTax] = useState(false);
   const [depositDialogOpen, setDepositDialogOpen] = useState(false);
-  const [depositMode, setDepositMode] = useState<"none" | "deposit" | "schedule">("none");
-  const [dialogDepositMode, setDialogDepositMode] = useState<"deposit" | "schedule">("deposit");
+  // A deposit or nothing. The form used to offer a payment schedule too, but its
+  // rows were kept in React state only: the save wrote deposit_mode 'schedule'
+  // with no rows, and every deposit reader treats 'schedule' as no deposit, so
+  // the homeowner was asked for the whole quote. It stays out until a schedule
+  // can be stored and honoured (QT-03).
+  const [depositMode, setDepositMode] = useState<"none" | "deposit">("none");
   const [depositType, setDepositType] = useState<"percent" | "flat">("percent");
   const [depositValue, setDepositValue] = useState(0);
-  const [scheduleType, setScheduleType] = useState<"percent" | "flat">("percent");
-  const [schedulePayments, setSchedulePayments] = useState([
-    { amount: 0, description: "Payment 1", isDeposit: false },
-    { amount: 0, description: "Payment 2", isDeposit: false },
-  ]);
   const [lineItems, setLineItems] = useState<LineItem[]>([
     { id: makeLineId(), name: "", description: "", quantity: 1, unit_amount: 0, optional: false, image_file: null, image_preview: null, product_id: null },
   ]);
@@ -366,7 +364,7 @@ export default function QuoteCreate() {
       discount_amount: discountCents,
       tax_rate: taxRate,
       deposit_mode: depositMode,
-      deposit_type: depositMode === "deposit" ? depositType : depositMode === "schedule" ? scheduleType : "percent",
+      deposit_type: depositMode === "deposit" ? depositType : "percent",
       deposit_value: depositMode === "deposit" ? depositValue : 0,
     };
     const lineFields = (li: LineItem, i: number): QuoteLineFields => ({
@@ -772,7 +770,7 @@ export default function QuoteCreate() {
                   <span className="text-foreground">{formatDollars(totalCents / 100)}</span>
                 </div>
 
-                {/* Deposit / Payment Schedule */}
+                {/* Deposit */}
                 <Separator />
                 {depositMode !== "none" ? (
                   <div className="space-y-2">
@@ -812,28 +810,10 @@ export default function QuoteCreate() {
                         </>
                       );
                     })()}
-                    {depositMode === "schedule" && (
-                      <div className="flex items-center justify-between">
-                        <button onClick={() => setDepositDialogOpen(true)} className="text-primary underline text-sm font-medium">
-                          Payment Schedule
-                        </button>
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs text-muted-foreground">Split into {schedulePayments.length} invoices</span>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 text-destructive hover:text-destructive"
-                            onClick={() => { setDepositMode("none"); setSchedulePayments([{ amount: 0, description: "Payment 1", isDeposit: false }, { amount: 0, description: "Payment 2", isDeposit: false }]); }}
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </Button>
-                        </div>
-                      </div>
-                    )}
                   </div>
                 ) : (companySettings?.allow_deposits ?? true) ? (
-                  <button onClick={() => { setDialogDepositMode("deposit"); setDepositDialogOpen(true); }} className="text-primary underline text-xs font-medium">
-                    Add Deposit or Payment Schedule
+                  <button onClick={() => setDepositDialogOpen(true)} className="text-primary underline text-xs font-medium">
+                    Add Deposit
                   </button>
                 ) : (
                   <span className="text-xs text-muted-foreground">Deposits are disabled in Online payments settings.</span>
@@ -1045,209 +1025,62 @@ export default function QuoteCreate() {
         </>
       )}
 
-      {/* Deposit / Payment Schedule Dialog */}
+      {/* Deposit Dialog: a deposit only, see depositMode (QT-03) */}
       <Dialog open={depositDialogOpen} onOpenChange={setDepositDialogOpen}>
         <DialogContent className="mobile-keyboard-safe-dialog sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle className="text-xl font-bold">Deposit or Payment Schedule</DialogTitle>
+            <DialogTitle className="text-xl font-bold">Required Deposit</DialogTitle>
           </DialogHeader>
 
-          <RadioGroup
-            value={dialogDepositMode}
-            onValueChange={(v: "deposit" | "schedule") => setDialogDepositMode(v)}
-            className="space-y-4 py-4"
-          >
-            <label className="flex items-start gap-3 cursor-pointer">
-              <RadioGroupItem value="deposit" className="mt-1" />
-              <div>
-                <p className="font-medium text-foreground">Deposit only</p>
-                <p className="text-sm text-muted-foreground">Collect an upfront payment on quote approval</p>
-              </div>
-            </label>
-
-            {dialogDepositMode === "deposit" && (
-              <div className="ml-7 flex items-center justify-between gap-4">
-                {/* Segmented toggle */}
-                <div className="inline-flex rounded-md border border-border overflow-hidden">
-                  <button
-                    type="button"
-                    onClick={() => setDepositType("percent")}
-                    className={`px-5 py-2 text-sm font-medium transition-colors ${
-                      depositType === "percent"
-                        ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
-                        : "text-muted-foreground hover:bg-muted/50"
-                    }`}
-                  >
-                    %
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDepositType("flat")}
-                    className={`px-5 py-2 text-sm font-medium transition-colors ${
-                      depositType === "flat"
-                        ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
-                        : "text-muted-foreground hover:bg-muted/50"
-                    }`}
-                  >
-                    $
-                  </button>
-                </div>
-                {/* Value input */}
-                {depositType === "percent" ? (
-                  <Input
-                    type="number"
-                    min={0}
-                    max={100}
-                    step={1}
-                    value={depositValue || ""}
-                    onChange={e => setDepositValue(toNumber(e.target.value, 0))}
-                    className="h-10 w-32 text-sm text-right"
-                    placeholder="0%"
-                  />
-                ) : (
-                  <MoneyInput
-                    valueCents={toCents(depositValue)}
-                    onChangeCents={c => setDepositValue(toDollars(c))}
-                    className="h-10 w-32 text-sm text-right"
-                  />
-                )}
-              </div>
-            )}
-
-            <label className="flex items-start gap-3 cursor-pointer">
-              <RadioGroupItem value="schedule" className="mt-1" />
-              <div>
-                <p className="font-medium text-foreground">Payment Schedule</p>
-                <p className="text-sm text-muted-foreground">Split the job into multiple invoices</p>
-              </div>
-            </label>
-
-            {dialogDepositMode === "schedule" && (
-              <div className="ml-7 space-y-4">
-                {/* Split by toggle */}
-                <div className="flex items-center gap-3">
-                  <span className="text-sm text-muted-foreground">Split payments by</span>
-                  <div className="inline-flex rounded-md border border-border overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() => setScheduleType("percent")}
-                      className={`px-5 py-2 text-sm font-medium transition-colors ${
-                        scheduleType === "percent"
-                          ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
-                          : "text-muted-foreground hover:bg-muted/50"
-                      }`}
-                    >
-                      %
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setScheduleType("flat")}
-                      className={`px-5 py-2 text-sm font-medium transition-colors ${
-                        scheduleType === "flat"
-                          ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
-                          : "text-muted-foreground hover:bg-muted/50"
-                      }`}
-                    >
-                      $
-                    </button>
-                  </div>
-                </div>
-
-                {/* Table header */}
-                <div className="grid grid-cols-[80px_1fr_100px_32px] gap-2 text-xs font-semibold text-muted-foreground uppercase tracking-wide">
-                  <span>Amount</span>
-                  <span>Description</span>
-                  <span>Total</span>
-                  <span />
-                </div>
-
-                {/* Payment rows */}
-                {schedulePayments.map((payment, idx) => {
-                  const paymentTotal = scheduleType === "percent"
-                    ? (totalCents * payment.amount / 100) / 100
-                    : payment.amount;
-                  return (
-                    <div key={idx} className="space-y-2">
-                      <div className="grid grid-cols-[80px_1fr_100px_32px] gap-2 items-center">
-                        <Input
-                          type="number"
-                          min={0}
-                          value={payment.amount || ""}
-                          onChange={e => {
-                            const val = toNumber(e.target.value, 0);
-                            setSchedulePayments(prev => prev.map((p, i) => i === idx ? { ...p, amount: val } : p));
-                          }}
-                          className="h-9 text-sm"
-                          placeholder={scheduleType === "percent" ? "0%" : "$0"}
-                        />
-                        <Input
-                          value={payment.description}
-                          onChange={e => {
-                            const val = e.target.value;
-                            setSchedulePayments(prev => prev.map((p, i) => i === idx ? { ...p, description: val } : p));
-                          }}
-                          className="h-9 text-sm"
-                        />
-                        <Input
-                          value={formatDollars(paymentTotal)}
-                          disabled
-                          className="h-9 text-sm bg-muted/30"
-                        />
-                        {schedulePayments.length > 2 ? (
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-8 w-8 text-destructive hover:text-destructive"
-                            onClick={() => setSchedulePayments(prev => prev.filter((_, i) => i !== idx))}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
-                        ) : <span />}
-                      </div>
-                      {idx === 0 && (
-                        <div className="flex items-center gap-2 ml-1">
-                          <Checkbox
-                            id={`deposit-check-${idx}`}
-                            checked={payment.isDeposit}
-                            onCheckedChange={(checked) => {
-                              setSchedulePayments(prev => prev.map((p, i) => i === idx ? { ...p, isDeposit: !!checked } : p));
-                            }}
-                          />
-                          <label htmlFor={`deposit-check-${idx}`} className="text-sm text-muted-foreground cursor-pointer">
-                            Required quote deposit
-                          </label>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-
-                {/* Progress bar */}
-                <div className="flex items-center gap-2">
-                  <span className="text-muted-foreground text-xs">◂</span>
-                  <div className="flex-1 h-2 bg-muted rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-foreground rounded-full transition-all"
-                      style={{
-                        width: `${Math.min(100, schedulePayments.reduce((sum, p) => sum + (scheduleType === "percent" ? p.amount : (totalCents > 0 ? (p.amount / (totalCents / 100)) * 100 : 0)), 0))}%`
-                      }}
-                    />
-                  </div>
-                  <span className="text-muted-foreground text-xs">▸</span>
-                </div>
-
-                {/* Add invoice button */}
-                <Button
+          <div className="space-y-4 py-4">
+            <p className="text-sm text-muted-foreground">Collect an upfront payment on quote approval</p>
+            <div className="flex items-center justify-between gap-4">
+              {/* Segmented toggle */}
+              <div className="inline-flex rounded-md border border-border overflow-hidden">
+                <button
                   type="button"
-                  variant="outline"
-                  className="w-full gap-1.5 text-primary border-primary/30 hover:bg-primary/5"
-                  onClick={() => setSchedulePayments(prev => [...prev, { amount: 0, description: `Payment ${prev.length + 1}`, isDeposit: false }])}
+                  onClick={() => setDepositType("percent")}
+                  className={`px-5 py-2 text-sm font-medium transition-colors ${
+                    depositType === "percent"
+                      ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
+                      : "text-muted-foreground hover:bg-muted/50"
+                  }`}
                 >
-                  <Plus className="h-3.5 w-3.5" /> Add Invoice to Payment Schedule
-                </Button>
+                  %
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDepositType("flat")}
+                  className={`px-5 py-2 text-sm font-medium transition-colors ${
+                    depositType === "flat"
+                      ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
+                      : "text-muted-foreground hover:bg-muted/50"
+                  }`}
+                >
+                  $
+                </button>
               </div>
-            )}
-          </RadioGroup>
+              {/* Value input */}
+              {depositType === "percent" ? (
+                <Input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={depositValue || ""}
+                  onChange={e => setDepositValue(toNumber(e.target.value, 0))}
+                  className="h-10 w-32 text-sm text-right"
+                  placeholder="0%"
+                />
+              ) : (
+                <MoneyInput
+                  valueCents={toCents(depositValue)}
+                  onChangeCents={c => setDepositValue(toDollars(c))}
+                  className="h-10 w-32 text-sm text-right"
+                />
+              )}
+            </div>
+          </div>
 
           <DialogFooter className="flex items-center justify-between sm:justify-between">
             <Button
@@ -1266,7 +1099,7 @@ export default function QuoteCreate() {
               <Button
                 className="bg-primary hover:bg-primary/90 text-primary-foreground"
                 onClick={() => {
-                  setDepositMode(dialogDepositMode);
+                  setDepositMode("deposit");
                   setDepositDialogOpen(false);
                 }}
               >
