@@ -1389,7 +1389,18 @@ serve(async (req) => {
       Object.assign(updateData, notePlan.columns);
 
       if (Object.keys(updateData).length > 0) {
-        await supabase.from("invoices").update(updateData).eq("id", invoice_id).eq("company_id", companyId);
+        // This write carries internal_notes and contract_text, and the page
+        // takes note_columns: true below as proof they were stored. Its result
+        // was ignored, so a failed write answered "updated" over a lost note.
+        const { error: headerErr } = await supabase.from("invoices").update(updateData).eq("id", invoice_id).eq("company_id", companyId);
+        if (headerErr) {
+          console.error("[manage-invoices] invoice header update failed; nothing else was changed", {
+            companyId,
+            invoiceId: invoice_id,
+            error: headerErr,
+          });
+          throw new Error("Could not save the invoice; nothing was changed");
+        }
       }
 
       // Replace line items if provided
@@ -1940,13 +1951,29 @@ serve(async (req) => {
       // lands, or while Stripe retries a webhook that threw) leaves the balance
       // owed just the same, so the scan also refuses one that is neither this
       // invoice's stamp nor in the payments ledger.
+      //
+      // Collect Payment's saved-method debit names the customer, not the
+      // invoice, and can come from any of the customer's saved methods, each
+      // possibly on its own Stripe customer. So every saved method's Stripe
+      // customer is listed too, and the scan is given invoices.customer_id to
+      // match that debit by.
       assertStripeReady();
       let inFlight: InFlightDecision;
       try {
+        const { data: savedMethods, error: savedMethodsErr } = await supabase
+          .from("customer_payment_methods")
+          .select("stripe_customer_id")
+          .eq("customer_id", inv.customer_id)
+          .eq("company_id", companyId);
+        if (savedMethodsErr) throw savedMethodsErr;
+        const savedStripeCustomerIds = (savedMethods ?? []).map(
+          (row: { stripe_customer_id: string | null }) => row.stripe_customer_id,
+        );
         const createdGte = Math.floor(Date.now() / 1000) - IN_FLIGHT_LOOKBACK_SECONDS;
         inFlight = await scanForInFlightInvoicePayment({
           invoiceId: inv.id,
-          customerIds: [pm.stripe_customer_id, inv.stripe_customer_id],
+          crmCustomerId: inv.customer_id,
+          customerIds: [pm.stripe_customer_id, inv.stripe_customer_id, ...savedStripeCustomerIds],
           createdGte,
           invoiceStampIntentId: inv.stripe_payment_intent_id ?? null,
           listPage: (customer, startingAfter) =>
@@ -1972,9 +1999,10 @@ serve(async (req) => {
           },
         });
       } catch (lookupErr) {
-        // Stripe or the ledger could not be read. Not knowing is not "clear":
-        // refuse with the same 409 as a scan cut short, which the invoice page
-        // shows as "Charge not attempted" rather than a generic failure.
+        // Stripe, the saved methods or the ledger could not be read. Not
+        // knowing is not "clear": refuse with the same 409 as a scan cut short,
+        // which the invoice page shows as "Charge not attempted" rather than a
+        // generic failure.
         console.error("[manage-invoices] autopay: in-flight payment lookup failed; charge not attempted", {
           companyId,
           invoiceId: inv.id,

@@ -152,6 +152,25 @@ describe("manage-invoices writes the note columns only through the plan", () => 
     expect(update).toContain("notePlan.columns");
     expect(update).toContain("note_columns:");
   });
+
+  it("update stops on a failed header write instead of answering note_columns over a note that was lost", () => {
+    // The header write carries internal_notes and contract_text, and the page
+    // reads note_columns: true as proof both were stored.
+    const write = at(update, '.from("invoices").update(updateData)', "update");
+    const end = update.indexOf(";", write) + 1;
+    const statement = update.slice(update.lastIndexOf("\n", write), end);
+    const taken = /const \{ error: (\w+) \} = await supabase/.exec(statement);
+    expect(taken, "the header write's error is taken").not.toBeNull();
+    const after = update.slice(end);
+    const check = after.indexOf(`if (${taken![1]}) {`);
+    expect(check, "the header write's error is checked").toBeGreaterThanOrEqual(0);
+    expect(after.slice(check), "a failed header write stops the update").toMatch(
+      /^if \(\w+\) \{\n(?:[^\n]*\n){0,6}?\s*throw new Error\(/,
+    );
+    // Checked before the line items are replaced, and before anything answers.
+    expect(check).toBeLessThan(after.indexOf('.from("invoice_line_items").delete()'));
+    expect(check).toBeLessThan(after.indexOf("note_columns:"));
+  });
 });
 
 describe("what reaches the homeowner", () => {

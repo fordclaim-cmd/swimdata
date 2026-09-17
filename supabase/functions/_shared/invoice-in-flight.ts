@@ -29,6 +29,19 @@
  * an intent the moment it exists, and paymentIntents.search can lag, up to an
  * hour during incidents, which the ten-minute key does not cover.
  *
+ * Collect Payment's saved-method debit is the third, and it names no invoice:
+ * manage-invoices collect_payment writes only type "invoice_payment_batch", the
+ * CRM customer_id and the amounts, on the saved method's Stripe customer. A bank
+ * debit there answers "processing" exactly like auto_charge's, so while one is
+ * clearing for this invoice's customer it may be paying this invoice, and the
+ * charge is refused. That can hold up Charge ACH on the customer's other
+ * invoices for the few days the debit takes; a second debit of somebody's bank
+ * account is worse. Only a clearing batch refuses. Once it settles nothing
+ * credits it today and nothing says which invoices it paid, so refusing on it
+ * would block every invoice of the customer for thirty days with no way to clear
+ * the refusal. Crediting that debit, and collect_payment running this check
+ * itself, is IP-57.
+ *
  * Fail closed. A scan cut short by the page cap answers "unknown", and a list or
  * ledger read that throws propagates, so the caller refuses the charge rather
  * than guessing.
@@ -70,6 +83,12 @@ export type InFlightDecision =
       kind: "in_flight";
       /** clearing: processing or held. unrecorded: succeeded, not yet on the invoice. */
       state: "clearing" | "unrecorded";
+      /**
+       * invoice: the intent's metadata names this invoice. customer: a Collect
+       * Payment debit for this invoice's customer that names no invoice (always
+       * clearing).
+       */
+      matchedBy: "invoice" | "customer";
       intentId: string;
       cents: number;
       isAch: boolean;
@@ -77,9 +96,26 @@ export type InFlightDecision =
     }
   | { kind: "unknown" };
 
+function isClearing(intent: IntentSummary): boolean {
+  return (IN_FLIGHT_INTENT_STATUSES as readonly string[]).includes(intent.status);
+}
+
 function isClearingFor(intent: IntentSummary, invoiceId: string): boolean {
+  return isClearing(intent) && intent.metadata?.invoice_id === invoiceId;
+}
+
+/**
+ * A Collect Payment batch for this CRM customer, still clearing. The type is
+ * required: auto_charge's own intents carry customer_id too, and one of those
+ * for another invoice names that invoice, so it says nothing about this one.
+ */
+function isClearingBatchFor(intent: IntentSummary, crmCustomerId: string | null | undefined): boolean {
   return (
-    (IN_FLIGHT_INTENT_STATUSES as readonly string[]).includes(intent.status) && intent.metadata?.invoice_id === invoiceId
+    typeof crmCustomerId === "string" &&
+    crmCustomerId !== "" &&
+    isClearing(intent) &&
+    intent.metadata?.type === "invoice_payment_batch" &&
+    intent.metadata?.customer_id === crmCustomerId
   );
 }
 
@@ -92,13 +128,19 @@ function newest(intents: IntentSummary[]): IntentSummary {
   return intents.reduce((a, b) => (b.created > a.created ? b : a));
 }
 
-function inFlight(state: "clearing" | "unrecorded", intent: IntentSummary): InFlightDecision {
+function inFlight(
+  state: "clearing" | "unrecorded",
+  matchedBy: "invoice" | "customer",
+  intent: IntentSummary,
+): InFlightDecision {
   // base_amount_cents is what autopay credits (the balance, without the card
-  // fee); a portal intent carries no such key and its amount is the figure.
+  // fee), and a batch's total across its invoices without the fee; a portal
+  // intent carries no such key and its amount is the figure.
   const base = Number(intent.metadata?.base_amount_cents);
   return {
     kind: "in_flight",
     state,
+    matchedBy,
     intentId: intent.id,
     cents: Number.isFinite(base) && base > 0 ? base : intent.amount,
     isAch: (intent.payment_method_types ?? []).includes("us_bank_account"),
@@ -108,9 +150,11 @@ function inFlight(state: "clearing" | "unrecorded", intent: IntentSummary): InFl
 
 /**
  * Of the intents carrying this invoice's id, the newest one still clearing is
- * reported; failing that, the newest succeeded one that is neither the invoice's
- * stamp nor in `recordedIntentIds` (the payments ledger's answer). A clearing
- * intent wins because its outcome is still open.
+ * reported; failing that, the newest Collect Payment batch still clearing for
+ * the invoice's customer; failing that, the newest succeeded intent for the
+ * invoice that is neither its stamp nor in `recordedIntentIds` (the payments
+ * ledger's answer). A clearing intent wins because its outcome is still open,
+ * and one that names the invoice wins because it certainly pays it.
  *
  * `recordedIntentIds` null means the ledger was not read, so an unstamped
  * succeeded intent is "unknown". `complete` false means some intents were never
@@ -118,20 +162,25 @@ function inFlight(state: "clearing" | "unrecorded", intent: IntentSummary): InFl
  */
 export function decideInFlightCharge(input: {
   invoiceId: string;
+  /** invoices.customer_id, which a Collect Payment batch names instead of an invoice. */
+  crmCustomerId: string | null | undefined;
   intents: IntentSummary[];
   complete: boolean;
   invoiceStampIntentId: string | null;
   recordedIntentIds: ReadonlySet<string> | null;
 }): InFlightDecision {
   const clearing = input.intents.filter((i) => isClearingFor(i, input.invoiceId));
-  if (clearing.length > 0) return inFlight("clearing", newest(clearing));
+  if (clearing.length > 0) return inFlight("clearing", "invoice", newest(clearing));
+
+  const batches = input.intents.filter((i) => isClearingBatchFor(i, input.crmCustomerId));
+  if (batches.length > 0) return inFlight("clearing", "customer", newest(batches));
 
   const succeeded = unstampedSucceeded(input.intents, input.invoiceId, input.invoiceStampIntentId);
   if (succeeded.length > 0) {
     const recorded = input.recordedIntentIds;
     if (recorded === null) return { kind: "unknown" };
     const unrecorded = succeeded.filter((i) => !recorded.has(i.id));
-    if (unrecorded.length > 0) return inFlight("unrecorded", newest(unrecorded));
+    if (unrecorded.length > 0) return inFlight("unrecorded", "invoice", newest(unrecorded));
   }
   return input.complete ? { kind: "clear" } : { kind: "unknown" };
 }
@@ -139,15 +188,20 @@ export function decideInFlightCharge(input: {
 /**
  * Page through each Stripe customer's intents created since `createdGte` and
  * decide. Empty and repeated customer ids are listed once. The scan stops at
- * the first clearing match, which refuses on its own; a succeeded match does
- * not stop it, because a clearing one may still follow. A customer still
- * `has_more` after `maxPages` makes the answer "unknown" unless a match refuses.
+ * the first clearing intent that names this invoice, which refuses on its own.
+ * A clearing batch does not stop it, so that a debit naming the invoice is still
+ * the one reported, and neither does a succeeded match, because a clearing one
+ * may still follow. A customer still `has_more` after `maxPages` makes the
+ * answer "unknown" unless a match refuses.
  *
  * The payments ledger is read only when an unstamped succeeded intent for this
- * invoice turned up, and then only about those intents, a hundred at a time.
+ * invoice turned up and no clearing batch did (a clearing batch refuses whatever
+ * the ledger says), and then only about those intents, a hundred at a time.
  */
 export async function scanForInFlightInvoicePayment(input: {
   invoiceId: string;
+  /** invoices.customer_id, which a Collect Payment batch names instead of an invoice. */
+  crmCustomerId: string | null | undefined;
   customerIds: Array<string | null | undefined>;
   createdGte: number;
   maxPages?: number;
@@ -177,6 +231,7 @@ export async function scanForInFlightInvoicePayment(input: {
         // A clearing match refuses whatever the ledger says, so it is not read.
         return decideInFlightCharge({
           invoiceId: input.invoiceId,
+          crmCustomerId: input.crmCustomerId,
           intents: seen,
           complete,
           invoiceStampIntentId: input.invoiceStampIntentId,
@@ -188,6 +243,17 @@ export async function scanForInFlightInvoicePayment(input: {
     }
   }
 
+  if (seen.some((i) => isClearingBatchFor(i, input.crmCustomerId))) {
+    return decideInFlightCharge({
+      invoiceId: input.invoiceId,
+      crmCustomerId: input.crmCustomerId,
+      intents: seen,
+      complete,
+      invoiceStampIntentId: input.invoiceStampIntentId,
+      recordedIntentIds: null,
+    });
+  }
+
   const toAsk = [...new Set(unstampedSucceeded(seen, input.invoiceId, input.invoiceStampIntentId).map((i) => i.id))];
   const recorded = new Set<string>();
   for (let at = 0; at < toAsk.length; at += LEDGER_READ_CHUNK) {
@@ -195,6 +261,7 @@ export async function scanForInFlightInvoicePayment(input: {
   }
   return decideInFlightCharge({
     invoiceId: input.invoiceId,
+    crmCustomerId: input.crmCustomerId,
     intents: seen,
     complete,
     invoiceStampIntentId: input.invoiceStampIntentId,
@@ -225,6 +292,19 @@ export function inFlightChargeRefusal(
         `A ${d.isAch ? "bank" : "card"} payment of ${dollars(d.cents)} for ${ref} went through in Stripe ` +
         "but is not recorded on the invoice yet, so nothing was charged. It is normally recorded within minutes; " +
         "if the balance has not changed, reconcile that payment before charging again.",
+    };
+  }
+  if (d.kind === "in_flight" && d.matchedBy === "customer") {
+    // A Collect Payment debit. It may be paying this invoice, another of the
+    // customer's, or several, and Stripe cannot say which.
+    return {
+      status: 409,
+      code: "payment_in_flight",
+      error:
+        `A ${d.isAch ? "bank" : "card"} payment of ${dollars(d.cents)} for this customer is still clearing` +
+        `${d.isAch ? "; bank payments usually take a few business days" : ""}. ` +
+        `It was taken with Collect Payment and does not say which invoices it pays, so it may include ${ref}. ` +
+        "Nothing was charged. Wait until it clears or fails before charging again.",
     };
   }
   if (d.kind === "in_flight") {

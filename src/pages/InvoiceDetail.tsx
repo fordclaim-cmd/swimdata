@@ -12,7 +12,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
 import {
   ArrowLeft, MoreHorizontal, Mail, CheckCircle, Eye, Download, Printer,
-  Ban, Send, Loader2, FileText, Pencil, MessageSquare, CreditCard,
+  Ban, Send, Loader2, FileText, Pencil, MessageSquare, CreditCard, AlertTriangle,
 } from "lucide-react";
 import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
 import { Button } from "@/components/ui/button";
@@ -399,8 +399,14 @@ export default function InvoiceDetail() {
 
           <div className="flex items-center gap-2">
             {/* Collect payment — the primary action while money is still owed */}
+            {/* Not disabled while a charge is in progress: recording cash or a
+                check there cannot take the money twice. See the warning below. */}
             {canTakePayment && (
-              <Button onClick={() => navigate(`/invoices/${id}/collect-payment`)} className="gap-1.5">
+              <Button
+                onClick={() => navigate(`/invoices/${id}/collect-payment`)}
+                title={chargeSubmittedFor === id ? "A payment for this invoice is already in progress" : undefined}
+                className="gap-1.5"
+              >
                 <CreditCard className="h-4 w-4" />
                 Collect Payment
               </Button>
@@ -500,6 +506,23 @@ export default function InvoiceDetail() {
             </DropdownMenu>
           </div>
         </div>
+
+        {/* IP-11. Charge is locked once a payment for this invoice is found in
+            progress, but Collect Payment runs no such check yet (IP-57): a saved
+            method or a payment link there would take the money a second time. */}
+        {chargeSubmittedFor === id && canTakePayment && (
+          <div
+            role="status"
+            data-testid="payment-in-progress-warning"
+            className="rounded-xl border border-warning-surface bg-warning-surface/40 p-4 flex gap-3 print:hidden"
+          >
+            <AlertTriangle className="h-5 w-5 text-warning-on-surface shrink-0 mt-0.5" />
+            <p className="text-sm text-foreground">
+              A payment for this invoice is already in progress. You can still record cash or a check with Collect
+              Payment, but don't charge a saved card or bank account or send a payment link until the balance updates.
+            </p>
+          </div>
+        )}
 
         {/* Invoice document card — Jobber: plain white sheet, no accent stripe */}
         <Card className="border-border overflow-hidden print:shadow-none print:border-0">

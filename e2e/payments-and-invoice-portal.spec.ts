@@ -1234,6 +1234,20 @@ test.describe("autopay: Charge Card on the invoice page", () => {
       /Payment collected successfully!/,
     );
 
+    // The debit is still clearing, so the page must not invite a second one.
+    // Charge locks; Collect Payment stays open, because recording cash or a
+    // check there is still right, but warns against charging from it (its own
+    // server check is IP-57).
+    await expect(
+      vis(page.getByRole("button", { name: /Charge ACH •••• 6789/ })).first(),
+      "Charge ACH still invites a second debit while the first is clearing",
+    ).toBeDisabled();
+    await expect(
+      vis(page.getByTestId("payment-in-progress-warning")),
+      "nothing warns against charging again from Collect Payment",
+    ).toBeVisible();
+    await expect(vis(page.getByRole("button", { name: /^Collect Payment$/ })).first()).toBeEnabled();
+
     expect(await readInvoice(page, inv.id), "an uncollected charge moved the books").toMatchObject({ amount_paid: 0, status: "sent" });
     expect(await paymentsFor(page, customer.id)).toEqual([]);
   });
