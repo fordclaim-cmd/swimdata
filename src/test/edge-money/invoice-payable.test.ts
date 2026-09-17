@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   PAYABLE_INVOICE_STATUSES,
+  PORTAL_IN_FLIGHT_LIST_CAP,
   SETTLED_PAYMENT_APPLIES_TO,
   heldPaymentNotice,
   isPayableInvoiceStatus,
   officeNotificationAddress,
+  portalChargeableCents,
+  portalInFlightListCreatedGte,
+  portalInvoiceInFlightCents,
   portalInvoiceListGroup,
   portalInvoiceStanding,
   portalPaymentMethods,
@@ -179,6 +183,82 @@ describe("portalPaymentMethods: which ways the portal may take payment on an inv
 
   it("offers nothing when both are switched off", () => {
     expect(portalPaymentMethods({ accept_card: false, accept_ach: false })).toEqual([]);
+  });
+});
+
+describe("a bank payment still clearing on an invoice (IP-07)", () => {
+  const INVOICE = "9ccb3431-72cd-eafa-639a-5f60d92db034";
+  const OTHER = "11111111-2222-3333-4444-555555555555";
+  const pi = (status: string, amount: number, metadata: Record<string, string> = {}) => ({ status, amount, metadata });
+
+  describe("portalInFlightListCreatedGte: how far back the intent list reaches", () => {
+    it("starts a day before the invoice was created, in whole seconds", () => {
+      const created = Date.UTC(2026, 7, 1, 9, 30, 15, 750);
+      const expected = Math.floor(created / 1000) - 86400;
+      expect(portalInFlightListCreatedGte("2026-08-01T09:30:15.750Z")).toBe(expected);
+      // PostgREST's own spelling of a timestamptz, microseconds and all.
+      expect(portalInFlightListCreatedGte("2026-08-01T09:30:15.750123+00:00")).toBe(expected);
+      expect(portalInFlightListCreatedGte("2026-08-01 09:30:15.750123+00")).toBe(expected);
+    });
+
+    it("is not a fixed window: an invoice from last year still reaches back to last year", () => {
+      const gte = portalInFlightListCreatedGte("2025-06-01T00:00:00Z");
+      expect(gte).toBe(Date.UTC(2025, 5, 1) / 1000 - 86400);
+    });
+
+    it("answers null, meaning no created filter at all, when there is no usable date", () => {
+      for (const v of [null, undefined, "", "not a date"]) expect(portalInFlightListCreatedGte(v), String(v)).toBeNull();
+    });
+  });
+
+  describe("portalInvoiceInFlightCents: what is already clearing for this invoice", () => {
+    it("counts only processing intents for this invoice, by their base amount", () => {
+      const intents = [
+        pi("processing", 5000, { invoice_id: INVOICE, base_amount_cents: "5000" }),
+        pi("processing", 2575, { invoice_id: INVOICE, base_amount_cents: "2500", surcharge_cents: "75" }),
+        pi("succeeded", 5000, { invoice_id: INVOICE, base_amount_cents: "5000" }),
+        pi("canceled", 5000, { invoice_id: INVOICE, base_amount_cents: "5000" }),
+        pi("requires_payment_method", 5000, { invoice_id: INVOICE, base_amount_cents: "5000" }),
+        pi("processing", 9000, { invoice_id: OTHER, base_amount_cents: "9000" }),
+        pi("processing", 4000, { quote_id: INVOICE, base_amount_cents: "4000" }),
+        pi("processing", 7000, { type: "invoice_payment_batch", invoice_id: INVOICE, base_amount_cents: "7000" }),
+      ];
+      expect(portalInvoiceInFlightCents(INVOICE, intents)).toBe(7500);
+    });
+
+    it("falls back to the intent amount when the base is missing or not a positive whole number", () => {
+      expect(portalInvoiceInFlightCents(INVOICE, [pi("processing", 3000, { invoice_id: INVOICE })])).toBe(3000);
+      expect(portalInvoiceInFlightCents(INVOICE, [pi("processing", 3000, { invoice_id: INVOICE, base_amount_cents: "0" })])).toBe(3000);
+      expect(portalInvoiceInFlightCents(INVOICE, [pi("processing", 3000, { invoice_id: INVOICE, base_amount_cents: "12.5" })])).toBe(3000);
+      expect(portalInvoiceInFlightCents(INVOICE, [{ status: "processing", amount: 3000, metadata: null }])).toBe(0);
+    });
+
+    it("answers integer cents, and zero when nothing is clearing", () => {
+      expect(portalInvoiceInFlightCents(INVOICE, [])).toBe(0);
+      const n = portalInvoiceInFlightCents(INVOICE, [pi("processing", 1999.6, { invoice_id: INVOICE })]);
+      expect(Number.isInteger(n)).toBe(true);
+    });
+
+    it("sums a full list, and answers null for one longer than the cap, which was cut short", () => {
+      expect(PORTAL_IN_FLIGHT_LIST_CAP).toBe(500);
+      const full = Array.from({ length: PORTAL_IN_FLIGHT_LIST_CAP }, (_, i) =>
+        i === PORTAL_IN_FLIGHT_LIST_CAP - 1 ? pi("processing", 100, { invoice_id: INVOICE }) : pi("succeeded", 100, { invoice_id: OTHER }),
+      );
+      expect(portalInvoiceInFlightCents(INVOICE, full)).toBe(100);
+      expect(portalInvoiceInFlightCents(INVOICE, [...full, pi("succeeded", 100, { invoice_id: OTHER })])).toBeNull();
+    });
+  });
+
+  describe("portalChargeableCents: what may be charged now", () => {
+    it("charges the balance less what is clearing", () => {
+      expect(portalChargeableCents(5000, 0)).toEqual({ kind: "charge", cents: 5000 });
+      expect(portalChargeableCents(5000, 2000)).toEqual({ kind: "charge", cents: 3000 });
+    });
+
+    it("charges nothing while the whole balance is clearing", () => {
+      expect(portalChargeableCents(5000, 5000)).toEqual({ kind: "in_flight", inFlightCents: 5000 });
+      expect(portalChargeableCents(5000, 6000)).toEqual({ kind: "in_flight", inFlightCents: 6000 });
+    });
   });
 });
 

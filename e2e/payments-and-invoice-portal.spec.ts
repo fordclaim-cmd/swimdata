@@ -1895,10 +1895,6 @@ test.describe("portal: paying an invoice, intercepted", () => {
   test("a bank payment that comes back processing tells the homeowner so and does not offer Pay again", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-39: a bank payment that comes back 'processing' shows the homeowner nothing and turns Pay back on",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const token = await seedPortalToken(page, customer.id);
@@ -1943,6 +1939,51 @@ test.describe("portal: paying an invoice, intercepted", () => {
     await page.waitForTimeout(1_000);
     const offeredAgain = (await pay.count()) > 0 && (await pay.first().isEnabled());
     expect.soft(offeredAgain, "Pay is offered again for a bank payment that is already processing").toBe(false);
+    expect(outbound.stripeLeaks).toEqual([]);
+  });
+
+  test("reopening an invoice whose bank payment is still clearing explains it instead of an error", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, true);
+    const token = await seedPortalToken(page, customer.id);
+    const inv = await seedInvoice(page, customer.id, { label: `${tag} clearing`, cents: 5_000 });
+
+    const outbound = await guardOutbound(page);
+    // What create_payment_intent answers while a processing intent covers the
+    // whole balance. The Stripe list behind it cannot be driven from here.
+    const portal = await interceptClientPortal(page, {
+      handlers: {
+        create_payment_intent: () => ({
+          status: 409,
+          json: {
+            error:
+              "A bank payment for this invoice is still processing. Bank payments can take a few business days to clear, and nothing more is due until it does.",
+            code: "invoice_payment_in_flight",
+            in_flight_cents: 5_000,
+          },
+        }),
+        confirm_payment: refused,
+      },
+    });
+
+    await openPortalInvoice(page, token, inv);
+    await expect.poll(() => intentsFor(portal, inv.id).length, { timeout: 15_000 }).toBeGreaterThan(0);
+    // In the invoice's own pay panel, not a toast: the old page put the same
+    // server text in an "Error" toast and left the panel spinning.
+    await expect
+      .soft(
+        vis(page.locator("aside").getByText(/still processing/i)).first(),
+        "an invoice whose bank payment is clearing does not say so",
+      )
+      .toBeVisible({ timeout: 10_000 });
+    await page.waitForTimeout(1_500);
+    await expect.soft(vis(page.getByRole("button", { name: /^Pay \$/ })), "Pay is offered while a payment is clearing").toHaveCount(0);
+    await expect
+      .soft(vis(page.getByText("Preparing secure payment…")), "the page spins for ever on a payment that is clearing")
+      .toHaveCount(0);
+    await expect.soft(vis(page.getByText("Error", { exact: true })), "a clearing payment is reported as an error").toHaveCount(0);
     expect(outbound.stripeLeaks).toEqual([]);
   });
 });

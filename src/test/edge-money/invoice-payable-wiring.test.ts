@@ -120,6 +120,50 @@ describe("client-portal", () => {
     expect(block).toContain('code: "payment_method_not_accepted"');
   });
 
+  it("create_payment_intent charges only what is not already clearing, read off the customer the invoice names (IP-07)", () => {
+    const block = portalAction("create_payment_intent");
+    expect(invoiceSelectColumns(block, "create_payment_intent"), "the list bound needs the invoice's created_at").toContain("created_at");
+
+    const stripeCreate = at(block, "stripe.paymentIntents.create(", "create_payment_intent");
+    const gate = at(block, "portalInvoiceStanding(", "create_payment_intent");
+    for (const needle of ["portalInvoiceInFlightRead(", "portalChargeableCents("]) {
+      const i = at(block, needle, "create_payment_intent");
+      expect(i, `${needle} must come after the payable gate`).toBeGreaterThan(gate);
+      expect(i, `${needle} must come before the intent is minted`).toBeLessThan(stripeCreate);
+    }
+    // The charge, the surcharge and the recorded base are all the chargeable
+    // figure, never the whole balance.
+    expect(block).not.toContain("String(remaining)");
+    expect(block).not.toMatch(/Math\.round\(remaining \*/);
+    expect(block).toContain('code: "invoice_payment_in_flight"');
+
+    // A compare-and-set, so two tabs cannot each write their own Stripe
+    // customer and leave an intent on one the invoice no longer names.
+    const claim = at(block, '.is("stripe_customer_id", null)', "create_payment_intent");
+    const update = block.lastIndexOf(".update({ stripe_customer_id:", claim);
+    expect(update, "the claim is not the stripe_customer_id update").toBeGreaterThanOrEqual(0);
+    const claimStatement = block.slice(block.lastIndexOf("const {", update), claim);
+    expect(claimStatement, "the claim's error is not checked").toMatch(/error: \w+/);
+    const reRead = block.indexOf('.select("stripe_customer_id")', block.indexOf('.select("stripe_customer_id")', claim) + 1);
+    expect(reRead, "a lost claim must re-read the stored customer").toBeGreaterThan(claim);
+    expect(reRead, "the re-read must come before the intent is minted").toBeLessThan(stripeCreate);
+    expect(block).not.toMatch(/\.update\(\{ stripe_customer_id: stripeCustomerId \}\)\.eq\("id", invoice_id\);/);
+  });
+
+  it("the in-flight read is bounded by the invoice, reads one past the cap, and fails closed", () => {
+    const src = read(CLIENT_PORTAL);
+    const helper = slice(src, "async function portalInvoiceInFlightRead(", "async function resolveCustomer(", CLIENT_PORTAL);
+    expect(helper).toContain("portalInFlightListCreatedGte(invoice.created_at)");
+    expect(helper).toContain("autoPagingToArray({ limit: PORTAL_IN_FLIGHT_LIST_CAP + 1 })");
+    expect(helper).toContain("portalInvoiceInFlightCents(");
+    expect(helper).toContain("return null;");
+    // PaymentIntents never expire, so a window measured back from now misses an
+    // old intent confirmed today.
+    for (const block of [helper, portalAction("create_payment_intent")]) {
+      expect(block).not.toMatch(/created:\s*\{\s*gte:[^}]*Date\.now/);
+    }
+  });
+
   it("confirm_payment reads status, passes the source, and holds before it can credit", () => {
     const block = portalAction("confirm_payment");
     expect(invoiceSelectColumns(block, "confirm_payment")).toContain("status");
@@ -179,8 +223,18 @@ describe("the portal page", () => {
   it("asks for a payment intent only for a payable invoice", () => {
     const page = read(PAGE);
     expect(page).toContain("portalInvoiceStanding(");
-    // payMethod is null when the invoice accepts no online method (IP-21).
-    expect(page).toMatch(/if \(data && payable && payMethod\) ensureIntent\(\)/);
+    // payMethod is null when the invoice accepts no online method (IP-21); no
+    // second intent once a payment went through or is already clearing (IP-07).
+    expect(page).toMatch(/if \(data && payable && payMethod && !outcome && !inFlightNotice\) ensureIntent\(\)/);
+  });
+
+  it("tells the homeowner a bank payment is processing instead of offering Pay again (IP-07)", () => {
+    const page = read(PAGE);
+    const payForm = slice(page, "function PayForm(", "function QuotesList(", PAGE);
+    expect(payForm).toMatch(/paymentIntent\?\.status === "processing"/);
+    const view = slice(page, "function InvoiceView(", "function PayForm(", PAGE);
+    expect(view).toContain('"invoice_payment_in_flight"');
+    expect(view).toContain("onOutcome=");
   });
 
   it("offers only the payment methods the invoice accepts (IP-21)", () => {
