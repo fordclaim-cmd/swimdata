@@ -172,6 +172,25 @@ describe("manage-invoices enforces the delete rule", () => {
     expect(stripeDelete, "the Stripe draft is deleted before the local row is").toBeGreaterThan(localDelete);
   });
 
+  it("delete puts the job back to complete when its last billing invoice is gone, and only after the delete landed (XC-07)", () => {
+    // create moves a job to invoiced; a job whose only invoice was deleted has
+    // to show Requires Invoicing again, which only 'complete' does.
+    const block = action("delete", "update");
+    const where = "manage-invoices delete";
+    at(block, '.select("stripe_invoice_id, status, amount_paid, job_id")', where);
+    const count = at(block, '.eq("job_id", inv.job_id)', where);
+    at(block, '.neq("status", "void")', where);
+    const jobs = at(block, '.from("jobs")', where);
+    at(block, 'status: "complete"', where);
+    at(block, '.eq("status", "invoiced")', where);
+    at(block, '.is("deleted_at", null)', where);
+
+    // Nothing touches the job for a refused delete or one that lost a race.
+    expect(count, "the job is looked at before the invoice is deleted").toBeGreaterThan(at(block, ".delete()", where));
+    expect(count, "the job is looked at before a raced delete is refused").toBeGreaterThan(at(block, 'code: "changed"', where));
+    expect(jobs, "the job is written before its remaining invoices are counted").toBeGreaterThan(count);
+  });
+
   it("the Stripe readiness checks can run before anything is written, and the client still runs them", () => {
     const src = read(MANAGE_INVOICES);
     const ready = slice(src, "const assertStripeReady = () => {", "let _stripe: Stripe | null = null;", MANAGE_INVOICES);
@@ -193,7 +212,9 @@ describe("manage-invoices enforces the delete rule", () => {
     const update = at(issue, ".update(", "issueDraftsForCharge");
     expect(ready, "drafts are issued before a tenant without Connect is refused").toBeLessThan(update);
     at(issue, '.eq("status", "draft")', "issueDraftsForCharge");
-    at(issue, '.select("id, updated_at")', "issueDraftsForCharge");
+    // The amounts ride along so a charge can tell an edit landed after it was
+    // priced (invoice-writes-wired.test.ts).
+    at(issue, '.select("id, updated_at', "issueDraftsForCharge");
 
     const release = slice(src, "const releaseIssuedDrafts = async", "const issueDraftsForCharge = async", MANAGE_INVOICES);
     at(release, '.eq("status", "sent")', "releaseIssuedDrafts");
@@ -224,12 +245,15 @@ describe("manage-invoices enforces the delete rule", () => {
   });
 
   it("sync never demotes an issued invoice back to draft", () => {
+    // The rule itself is _shared/invoice-sync.ts (IP-16), pinned by
+    // invoice-sync.test.ts: "an issued invoice is never demoted to draft".
+    // Here: sync writes nothing but that merge's patch.
     const block = action("sync", "void");
-    expect(block).toMatch(/const keepIssuedStatus\s*=\s*mappedStatus === "draft" && inv\.status !== "draft"/);
-    const writes = [...block.matchAll(/updateData\.status =/g)];
-    expect(writes.length, "sync writes the status in more than one place").toBe(1);
-    const guard = /if \(([^)]*)\)\s*\{\s*updateData\.status = /.exec(block);
-    expect(guard?.[1], "the status write is not guarded").toContain("!keepIssuedStatus");
+    expect(block).toMatch(/const merge = mergeStripeInvoiceSync\(/);
+    const writes = [...block.matchAll(/\.update\(/g)];
+    expect(writes.length, "sync writes the invoice in more than one place").toBe(1);
+    expect(block).toMatch(/\.update\(\{[^}]*status: merge\.patch\.status,/);
+    expect(block).not.toMatch(/status:\s*"draft"/);
   });
 });
 
