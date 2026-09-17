@@ -82,6 +82,21 @@ describe("the invoice page uses it", () => {
     expect(handler).not.toMatch(/toast\(\{\s*title:\s*"Payment collected successfully!"\s*\}\)/);
   });
 
+  it("a check that could not finish says nothing was charged and leaves the button free for another try", () => {
+    const check = handler.indexOf('code === "in_flight_check_incomplete"');
+    expect(check, "the handler maps in_flight_check_incomplete").toBeGreaterThanOrEqual(0);
+    const branch = handler.slice(check, handler.indexOf("return;", check));
+    expect(branch).toContain("Charge not attempted");
+    // Stripe or the ledger may answer next time, so this must not lock Charge
+    // the way a payment already in progress does.
+    expect(branch).not.toContain("setChargeSubmittedFor(");
+  });
+
+  it("a refusal for a payment already in progress is worded for one still clearing and one not yet recorded", () => {
+    expect(handler).toContain('"Not charged: a payment for this invoice is already in progress"');
+    expect(handler).not.toContain('"A payment is already clearing"');
+  });
+
   it("logs a completed payment only for money collected, and locks the button after a submitted one", () => {
     const collected = handler.indexOf('outcome.kind === "collected"');
     const logged = handler.indexOf('logActivity({ action: "completed"');

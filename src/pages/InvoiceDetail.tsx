@@ -187,10 +187,17 @@ export default function InvoiceDetail() {
       if (error || data?.error) {
         const { message, code } = await extractEdgeFunctionErrorDetails(error, data);
         if (code === "payment_in_flight") {
-          // The server found an earlier payment for this invoice still clearing
-          // and charged nothing. Not a failure the office should retry.
+          // The server found an earlier payment for this invoice still clearing,
+          // or one that went through and is not recorded yet, and charged
+          // nothing. Not a failure the office should retry.
           setChargeSubmittedFor(id);
-          toast({ title: "A payment is already clearing", description: message });
+          toast({ title: "Not charged: a payment for this invoice is already in progress", description: message });
+          return;
+        }
+        if (code === "in_flight_check_incomplete") {
+          // Stripe or the payments ledger could not be read, so the server did
+          // not charge. The button stays free: the check may succeed next time.
+          toast({ title: "Charge not attempted", description: message, variant: "destructive" });
           return;
         }
         throw new Error(message);

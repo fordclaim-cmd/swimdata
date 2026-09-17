@@ -131,7 +131,7 @@ const MONEY_GUARDS = [
     test: "src/test/edge-money/invoice-in-flight.test.ts",
     module: "supabase/functions/_shared/invoice-in-flight.ts",
     covers:
-      "a payment still clearing for the invoice blocks another Charge Card / Charge ACH (IP-11): both Stripe customers are listed, paging is followed, a cut-short scan is unknown not clear, and auto_charge scans after the Connect check and before it issues a draft or mints an intent.",
+      "a payment still clearing (processing or requires_capture), or one that succeeded and is neither booked in payments nor stamped on the invoice, blocks another Charge Card / Charge ACH (IP-11): both Stripe customers are listed, paging is followed, a cut-short scan or a failed Stripe or ledger read refuses with a 409 rather than clearing, and auto_charge scans after the Connect check and before it issues a draft or mints an intent.",
   },
   {
     test: "src/test/edge-money/invoice-notes.test.ts",
