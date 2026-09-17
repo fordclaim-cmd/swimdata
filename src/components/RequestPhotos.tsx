@@ -33,31 +33,27 @@ export function RequestPhotos({ requestId, locationId, location }: Props) {
 
   
 
-  // Photos are scoped to the work order's PROPERTY, not the work order itself.
+  // This card is this work order's photos: the ones taken on it, the same way
+  // JobPhotos shows a job's photos by job_id. location_photos.request_id is the
+  // compat view's name for visit_photos.work_order_id.
   //
-  // The previous comment here claimed no such column existed. It did, and still
-  // does -- visit_photos.work_order_id, surfaced as location_photos.request_id
-  // (the compat view keeps the old name). So this is a deliberate-looking choice
-  // resting on a false premise: every photo ever taken at the property is shown,
-  // not the ones belonging to this job, which on a long-standing account means
-  // hundreds of unrelated images.
+  // It used to read every photo at the property, keyed on a property id that
+  // RequestDetail read from a column work_orders does not have. That id was
+  // always null, so the card never showed a single photo and nothing a tech
+  // could see is lost by narrowing it; the property's whole history is still on
+  // the pool page. A work order with no property shows its photos too.
   //
-  // Left as-is rather than changed here: narrowing it alters what techs see on
-  // a screen they use daily, which is a product call, not a rename cleanup.
-  // `location_id` is a select alias over property_id purely to satisfy
-  // LightboxPhoto, which is shared with call sites outside this file.
+  // What customers see does not change: both visit reports leave work order
+  // photos out of their same-day fallback, as VisitDetail does in the app.
   const { data: allMedia = [] } = useQuery({
-    queryKey: ["request-photos", requestId, locationId],
+    queryKey: ["request-photos", requestId],
     queryFn: async () => {
-      if (!locationId) return [] as LightboxPhoto[];
       const { data, error } = await supabase
         .from("location_photos")
         .select("id, photo_url, caption, category, created_at, property_id:property_id, uploaded_by, media_type, taken_at, lat, lng")
-        .eq("property_id", locationId)
-        // Trashed photos are not part of the work order's gallery. The comment
-        // above is about how WIDE this read is (whole property, not this job);
-        // that stays a product call, but a withdrawn photo should not be in it
-        // either way -- techs use this screen daily.
+        .eq("request_id", requestId)
+        // Trashed photos are not part of the work order's gallery -- techs use
+        // this screen daily, and a withdrawn photo should not come back on it.
         .is("deleted_at", null)
         .order("created_at", { ascending: false });
       if (error) throw error;
@@ -103,9 +99,13 @@ export function RequestPhotos({ requestId, locationId, location }: Props) {
     for (const f of list) {
       try {
         const r = await uploadPhotoWithOutbox(f, {
+          // The pool (or null): the row's property_id and the storage folder.
           locationId,
           uploadedBy: user?.id ?? null,
           companyId,
+          // Without it the photo was saved against no work order, so this
+          // card, which reads by work order, could never show it.
+          workOrderId: requestId,
         }, geoP);
         if (r.queued) queued++;
         else if (r.ok) ok++;
