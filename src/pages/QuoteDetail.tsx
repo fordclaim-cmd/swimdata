@@ -108,7 +108,9 @@ export default function QuoteDetail() {
   const [editShowDiscount, setEditShowDiscount] = useState(false);
   const [editTaxRate, setEditTaxRate] = useState(0);
   const [editShowTax, setEditShowTax] = useState(false);
-  const [editDepositMode, setEditDepositMode] = useState<"none" | "deposit">("none");
+  // 'schedule' is carried, not offered: the editor cannot build a schedule, but
+  // a quote saved with one keeps it across a Save that did not touch the deposit.
+  const [editDepositMode, setEditDepositMode] = useState<"none" | "deposit" | "schedule">("none");
   const [editDepositType, setEditDepositType] = useState<"percent" | "flat">("percent");
   const [editDepositValue, setEditDepositValue] = useState(0);
   const [depositDialogOpen, setDepositDialogOpen] = useState(false);
@@ -333,7 +335,7 @@ export default function QuoteDetail() {
         amount_total: editTotalCents,
         discount_amount: editDiscountCents,
         tax_rate: editTaxRate,
-        deposit_mode: editDepositMode === "deposit" ? "deposit" : "none",
+        deposit_mode: editDepositMode,
         deposit_type: editDepositType,
         deposit_value: editDepositValue,
       }).eq("id", id!).select("id");
@@ -396,7 +398,9 @@ export default function QuoteDetail() {
     setEditShowDiscount((quote?.discount_amount || 0) > 0);
     setEditTaxRate(Number(quote?.tax_rate) || 0);
     setEditShowTax((Number(quote?.tax_rate) || 0) > 0);
-    setEditDepositMode(quote?.deposit_mode === "deposit" ? "deposit" : "none");
+    // Loaded as stored. Reading 'schedule' as 'none' made every Save on a
+    // payment-schedule quote rewrite it to 'none' (QT-03).
+    setEditDepositMode(quote?.deposit_mode === "deposit" || quote?.deposit_mode === "schedule" ? quote.deposit_mode : "none");
     setEditDepositType(quote?.deposit_type === "percent" ? "percent" : "flat");
     setEditDepositValue(Number(quote?.deposit_value) || 0);
     setEditingLineItems(true);

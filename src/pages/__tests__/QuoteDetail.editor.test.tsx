@@ -11,6 +11,10 @@
  * asked the homeowner for. The new-quote form already refused it. Its link also
  * offered a "Payment Schedule" the dialog has no way to set.
  *
+ * QT-03. The editor loaded a quote's deposit_mode as 'deposit' or 'none' and
+ * wrote it back the same way, so pressing Save on a payment-schedule quote,
+ * with nothing changed, rewrote 'schedule' to 'none'.
+ *
  * Rendered against a recording fake client (src/test/fake-supabase.ts), so each
  * case asserts on the requests the Save actually sent.
  */
@@ -226,5 +230,39 @@ describe("QuoteDetail line editor deposit (QT-06)", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(titles()).toContain("Line items updated"));
     expect(fakeSupabase.writes("quotes")[0].payload).toMatchObject({ deposit_mode: "deposit", deposit_type: "flat", deposit_value: 150 });
+  });
+});
+
+describe("QuoteDetail line editor on a payment-schedule quote (QT-03)", () => {
+  const SCHEDULE_QUOTE: Row = { ...QUOTE, deposit_mode: "schedule", deposit_type: "percent", deposit_value: 0 };
+
+  it("saving the line editor on a schedule quote writes deposit_mode schedule", async () => {
+    servePage(SCHEDULE_QUOTE);
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(titles()).toContain("Line items updated"));
+
+    expect(fakeSupabase.writes("quotes")).toHaveLength(1);
+    expect(fakeSupabase.writes("quotes")[0].payload).toMatchObject({ deposit_mode: "schedule", deposit_type: "percent", deposit_value: 0 });
+  });
+
+  it("a deposit added in the editor still replaces the schedule", async () => {
+    servePage(SCHEDULE_QUOTE);
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    await user.click(screen.getByRole("button", { name: "Add Deposit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Required Deposit" });
+    await user.type(within(dialog).getByPlaceholderText("0%"), "40");
+    await user.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(titles()).toContain("Line items updated"));
+    expect(fakeSupabase.writes("quotes")[0].payload).toMatchObject({ deposit_mode: "deposit", deposit_type: "percent", deposit_value: 40 });
   });
 });

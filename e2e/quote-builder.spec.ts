@@ -1403,7 +1403,7 @@ test.describe("quote builder, desktop", () => {
 
     // A $250 deposit on a $200 quote.
     await depositLink.click();
-    let dialog = page.getByRole("dialog", { name: "Deposit or Payment Schedule" });
+    let dialog = page.getByRole("dialog", { name: "Required Deposit" });
     await dialog.getByRole("button", { name: "$", exact: true }).click();
     await dialog.locator('input[inputmode="decimal"]').fill("250.00");
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
@@ -1418,7 +1418,7 @@ test.describe("quote builder, desktop", () => {
     // Back to 50%. The toast sits over the totals column until it times out.
     await blockedToast.waitFor({ state: "hidden", timeout: 15_000 }).catch(() => undefined);
     await depositLink.click();
-    dialog = page.getByRole("dialog", { name: "Deposit or Payment Schedule" });
+    dialog = page.getByRole("dialog", { name: "Required Deposit" });
     await dialog.getByRole("button", { name: "%", exact: true }).click();
     await dialog.locator('input[type="number"]').fill("50");
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
@@ -1436,19 +1436,17 @@ test.describe("quote builder, desktop", () => {
       .toBe(10000);
   });
 
-  test("a two-row payment schedule with a required deposit is stored, not dropped", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-10: the create form saves deposit_mode 'schedule' but writes the schedule's rows and required-deposit flag nowhere",
-    );
+  // QT-03. The form offered a payment schedule whose rows were saved nowhere, so
+  // the quote was stored as 'schedule' with no deposit and the homeowner was
+  // asked for the whole price. Until a schedule can be stored, the form offers
+  // only a deposit, and that deposit is what gets saved.
+  test("the new-quote form offers only a required deposit, never a payment schedule it cannot store", async ({ browser }) => {
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const page = await openPage(browser, "owner");
     const writes = recordWrites(page);
     await stubCompanySettings(page, { allow_deposits: true, default_deposit_type: "percent", default_deposit_value: 0 });
     const subject = `${fx.tag} Schedule ${rand()}`;
-    const milestoneA = `${fx.tag} Milestone A`;
-    const milestoneB = `${fx.tag} Milestone B`;
     disposeAfter(`quotes?subject=eq.${enc(subject)}`);
 
     await openNewQuote(page, fx);
@@ -1456,30 +1454,29 @@ test.describe("quote builder, desktop", () => {
     await pickProperty(page, fx);
     await fillLine(page, 0, { name: `${fx.tag} Schedule line`, dollars: "300.00" });
 
-    await page.getByRole("button", { name: "Add Deposit or Payment Schedule" }).click();
-    const dialog = page.getByRole("dialog", { name: "Deposit or Payment Schedule" });
-    await dialog.getByText("Payment Schedule", { exact: true }).click();
-    const amounts = dialog.locator('input[type="number"]');
-    await expect(amounts).toHaveCount(2);
-    await amounts.nth(0).fill("40");
-    await amounts.nth(0).locator("xpath=following-sibling::input[1]").fill(milestoneA);
-    await amounts.nth(1).fill("60");
-    await amounts.nth(1).locator("xpath=following-sibling::input[1]").fill(milestoneB);
-    await dialog.getByRole("checkbox", { name: "Required quote deposit" }).click();
+    await page.getByRole("button", { name: "Add Deposit", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Required Deposit" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("radio"), "the dialog still offers a choice between a deposit and a schedule").toHaveCount(0);
+    await expect(dialog.getByRole("checkbox", { name: "Required quote deposit" })).toHaveCount(0);
+    await expect(page.getByText(/Payment Schedule/), "the form offers a payment schedule it cannot store").toHaveCount(0);
+    await dialog.getByRole("button", { name: "%", exact: true }).click();
+    await dialog.locator('input[type="number"]').fill("40");
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
     await expect(dialog).toBeHidden();
-    await expect(page.getByRole("button", { name: "Payment Schedule" })).toBeVisible();
-    await expect(page.getByText("Split into 2 invoices")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Required Deposit" })).toBeVisible();
+    await expect(page.getByText(/Split into \d+ invoices/)).toHaveCount(0);
 
     const saved = await pressSaveQuote(page);
     expect(saved.quote).toBe(201);
-    await settle(page, 5_000);
 
     const [quote] = await quotesBySubject(owner.api, subject);
-    expect(quote.deposit_mode).toBe("schedule");
-    expect(Number(quote.deposit_value)).toBe(0);
-    const carried = writes.filter((w) => w.body.includes(milestoneA) && w.body.includes(milestoneB));
-    expect(carried.length, "the payment schedule rows (and their required-deposit flag) were saved nowhere").toBeGreaterThan(0);
+    expect(quote.deposit_mode).toBe("deposit");
+    expect(quote.deposit_type).toBe("percent");
+    expect(Number(quote.deposit_value)).toBe(40);
+    expect(quote.amount_total).toBe(30000);
+    const scheduleWrites = writes.filter((w) => /\/rest\/v1\/quotes(\?|$)/.test(w.url) && w.body.includes('"schedule"'));
+    expect(scheduleWrites, "the form still saved deposit_mode 'schedule'").toEqual([]);
   });
 
   test("with deposits switched off for the company, the form offers no deposit link", async ({ browser }) => {
@@ -1488,7 +1485,8 @@ test.describe("quote builder, desktop", () => {
     await stubCompanySettings(page, { allow_deposits: false, default_deposit_value: 0 });
     await openNewQuote(page, fx);
     await expect(page.getByText("Deposits are disabled in Online payments settings.")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Add Deposit or Payment Schedule" })).toHaveCount(0);
+    // Exact, so a renamed link cannot pass this by no longer matching.
+    await expect(page.getByRole("button", { name: "Add Deposit", exact: true })).toHaveCount(0);
   });
 
   /* ── Line photos and the non-atomic save ──────────────────────────────── */
@@ -1826,10 +1824,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("saving a payment-schedule quote in the line editor keeps its schedule", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-16: saving the quote page's line editor rewrites deposit_mode 'schedule' to 'none'",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const quote = await seedQuote(
