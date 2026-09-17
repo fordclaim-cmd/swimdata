@@ -428,6 +428,69 @@ export default function QuoteCreate() {
         return lineFields(li, i);
       }));
 
+    // Only Mark as Awaiting Response writes sent. A caller that continues is
+    // about to send, and the send functions move a draft to sent only once the
+    // message is actually away; writing sent first marked a quote sent that may
+    // never arrive, which is what a failed create-form email did (QT-14).
+    const markSent = andSend && !callerContinues;
+
+    // What a quote's first finished save records: from the insert below, or
+    // from a later save that finishes a quote kept when its lines failed. Later
+    // saves update this quote (and the SMS dialog targets it), the unmount
+    // cleanup leaves its photos alone, and its work order is converted.
+    const completeFirstSave = async (quoteId: string, sent: boolean) => {
+      quoteSavedRef.current = true;
+      lastSavedSnapshotRef.current = formSnapshot;
+      setSavedQuoteId(quoteId);
+      logActivity({ action: "created", entityType: "quote", entityId: quoteId, entityLabel: title || "Quote", metadata: { sent } });
+      queryClient.invalidateQueries({ queryKey: ["quotes"] });
+
+      if (requestId) {
+        await supabase.from("work_orders").update({ status: "converted" as any }).eq("id", requestId);
+        invalidateWorkOrderRelated(queryClient, requestId);
+      }
+    };
+
+    // Takes back a first save whose lines failed, so no priced quote is left
+    // with no lines and Save again inserts one quote, not a second beside it
+    // (QT-16). The lines cascade with the quote, and only a draft is touched,
+    // which is all the insert below makes.
+    const takeBackUnsavedQuote = async (quoteId: string, uploadsBefore: Set<string>): Promise<"removed" | "kept" | "kept-priced"> => {
+      const { data: removed, error: removeErr } = await supabase
+        .from("quotes")
+        .delete()
+        .eq("id", quoteId)
+        .eq("status", "draft")
+        .select("id");
+      if (!removeErr && removed && removed.length > 0) {
+        // Its photos go with it, and are forgotten, so a retry uploads them again
+        // under the quote it inserts next.
+        const added = [...uploadedImagePathsRef.current].filter((path) => !uploadsBefore.has(path));
+        if (added.length > 0) {
+          await removeStoredPaths(added).catch(() => {});
+          for (const path of added) uploadedImagePathsRef.current.delete(path);
+          for (const li of validItems) {
+            const storedPath = li.image_file ? imageFilesRef.current.stored.get(li.image_file) : undefined;
+            if (li.image_file && storedPath && added.includes(storedPath)) imageFilesRef.current.stored.delete(li.image_file);
+          }
+        }
+        return "removed";
+      }
+      // Only the owner may delete a quote, so on every manager seat the delete
+      // removes nothing, and one that errored may still have landed. Rather than
+      // leave a priced quote with no lines, its money is cleared: the next Save
+      // rewrites every field, totals included, so nothing is lost. It keeps its
+      // work_order_id, so the work order points at a quote the office can finish.
+      const { data: zeroed, error: zeroErr } = await supabase
+        .from("quotes")
+        .update({ amount_total: 0, discount_amount: 0 })
+        .eq("id", quoteId)
+        .eq("status", "draft")
+        .select("id");
+      setSavedQuoteId(quoteId);
+      return !zeroErr && zeroed && zeroed.length > 0 ? "kept" : "kept-priced";
+    };
+
     setSaving(true);
     try {
       // THE QUOTE ALREADY EXISTS (Send as Text Message saved it and left the
@@ -442,14 +505,23 @@ export default function QuoteCreate() {
       // holds a link to. An UNCHANGED form is let through after that, though,
       // because Convert to Job, Send as Email and a repeat text all worked on
       // the sent quote before this and have nothing to save.
+      let current: { status: string } | null = null;
       if (savedQuoteId) {
-        const { data: current, error: statusErr } = await supabase
+        const { data: row, error: statusErr } = await supabase
           .from("quotes")
           .select("status")
           .eq("id", savedQuoteId)
           .maybeSingle();
         if (statusErr) throw statusErr;
-        if (!current) throw new Error("This quote no longer exists; nothing was saved.");
+        current = row;
+        // A quote kept after its first save's lines failed (takeBackUnsavedQuote)
+        // never finished saving, so lastSavedSnapshotRef is still empty. If it is
+        // gone after all, because the delete that seemed to fail had landed, this
+        // is the first save again rather than an error.
+        if (!current && lastSavedSnapshotRef.current !== null) throw new Error("This quote no longer exists; nothing was saved.");
+        if (!current) setSavedQuoteId(null);
+      }
+      if (savedQuoteId && current) {
         const unchanged = formSnapshot === lastSavedSnapshotRef.current;
 
         if (current.status !== "draft") {
@@ -469,10 +541,6 @@ export default function QuoteCreate() {
           return savedQuoteId;
         }
 
-        // A caller that continues is about to send, and the send functions move
-        // a draft to sent only once the message is actually away. Writing sent
-        // here first would mark a quote sent that may never arrive.
-        const markSent = andSend && !callerContinues;
         if (!unchanged) {
           await replaceQuoteLineItems(savedQuoteId, await buildLineRows(savedQuoteId));
         }
@@ -490,9 +558,15 @@ export default function QuoteCreate() {
           if (!updated || updated.length === 0) {
             throw new Error("The quote was sent or changed elsewhere before these edits saved.");
           }
-          lastSavedSnapshotRef.current = formSnapshot;
-          logActivity({ action: "updated", entityType: "quote", entityId: savedQuoteId, entityLabel: title || "Quote", metadata: { sent: markSent } });
-          queryClient.invalidateQueries({ queryKey: ["quotes"] });
+          if (lastSavedSnapshotRef.current === null) {
+            // The kept quote is whole now: record it as created, as the insert does.
+            await completeFirstSave(savedQuoteId, markSent);
+          } else {
+            lastSavedSnapshotRef.current = formSnapshot;
+            quoteSavedRef.current = true;
+            logActivity({ action: "updated", entityType: "quote", entityId: savedQuoteId, entityLabel: title || "Quote", metadata: { sent: markSent } });
+            queryClient.invalidateQueries({ queryKey: ["quotes"] });
+          }
           toast({ title: markSent ? "Quote saved and marked sent" : "Quote saved" });
         } else if (!callerContinues) {
           toast({ title: "Quote saved" });
@@ -501,11 +575,14 @@ export default function QuoteCreate() {
         return savedQuoteId;
       }
 
+      // Always a draft first. Mark as Awaiting Response marks it sent below, once
+      // its lines are stored (QT-16), and the send buttons leave that to the
+      // functions that send (QT-14).
       const { data: quote, error: qErr } = await supabase.from("quotes").insert({
         ...quoteFields,
         created_by: user?.id,
-        status: andSend ? "sent" : "draft",
-        sent_at: andSend ? new Date().toISOString() : null,
+        status: "draft",
+        sent_at: null,
         // The originating request. Was read from the URL and used to mark the
         // request "converted" (below) without ever recording WHAT it converted
         // into, leaving quotes.work_order_id permanently null.
@@ -514,30 +591,47 @@ export default function QuoteCreate() {
 
       if (qErr) throw qErr;
 
-      // Upload images and insert line items
-      const items = await buildLineRows(quote.id);
-      const { error: liErr } = await supabase.from("quote_line_items").insert(items.map((r) => ({
-        quote_id: quote.id,
-        description: r.description,
-        quantity: r.quantity,
-        unit_amount: r.unit_amount,
-        amount: r.amount,
-        sort_order: r.sort_order,
-        product_id: r.product_id,
-      })));
-      if (liErr) throw liErr;
-
-      quoteSavedRef.current = true;
-      lastSavedSnapshotRef.current = formSnapshot;
-      setSavedQuoteId(quote.id); // later saves update this quote; also the SMS dialog target
-      toast({ title: andSend ? "Quote created and sent" : "Quote saved as draft" });
-      logActivity({ action: "created", entityType: "quote", entityId: quote.id, entityLabel: title || "Quote", metadata: { sent: andSend } });
-      queryClient.invalidateQueries({ queryKey: ["quotes"] });
-
-      if (requestId) {
-        await supabase.from("work_orders").update({ status: "converted" as any }).eq("id", requestId);
-        invalidateWorkOrderRelated(queryClient, requestId);
+      // Upload images and insert line items. When either fails the quote is taken
+      // back; the photos this attempt uploaded are whatever joins the ref from here.
+      const uploadsBefore = new Set(uploadedImagePathsRef.current);
+      try {
+        const items = await buildLineRows(quote.id);
+        const { error: liErr } = await supabase.from("quote_line_items").insert(items.map((r) => ({
+          quote_id: quote.id,
+          description: r.description,
+          quantity: r.quantity,
+          unit_amount: r.unit_amount,
+          amount: r.amount,
+          sort_order: r.sort_order,
+          product_id: r.product_id,
+        })));
+        if (liErr) throw liErr;
+      } catch (lineErr: unknown) {
+        const reason = (lineErr as { message?: string } | null)?.message ?? String(lineErr);
+        const outcome = await takeBackUnsavedQuote(quote.id, uploadsBefore);
+        if (outcome === "removed") throw new Error(`Nothing was saved: ${reason}`);
+        if (outcome === "kept") {
+          throw new Error(`The quote's lines couldn't be saved: ${reason}. It was kept as a $0 draft; press Save again to finish it.`);
+        }
+        throw new Error(`The quote's lines couldn't be saved: ${reason}, and its total couldn't be cleared. Press Save again to finish it.`);
       }
+
+      if (markSent) {
+        const { data: marked, error: markErr } = await supabase
+          .from("quotes")
+          .update({ status: "sent", sent_at: new Date().toISOString() })
+          .eq("id", quote.id)
+          .eq("status", "draft")
+          .select("id");
+        if (markErr || !marked || marked.length === 0) {
+          // The quote and its lines are stored; only the status is not.
+          await completeFirstSave(quote.id, false);
+          throw new Error("The quote was saved as a draft but not marked sent. Press Mark as Awaiting Response again.");
+        }
+      }
+
+      await completeFirstSave(quote.id, markSent);
+      toast({ title: markSent ? "Quote created and sent" : "Quote saved as draft" });
 
       if (!stayOnPage) navigate("/quotes");
       return quote.id as string;
@@ -1027,9 +1121,13 @@ export default function QuoteCreate() {
             onOpenChange={setEmailDialogOpen}
             onSend={async ({ subject, message, sendCopy }) => {
               // Save first (so the quote exists), then actually email it via
-              // the same edge function QuoteDetail uses. Previously this only
-              // flipped status to "sent" and never sent an email.
-              const savedId = await handleSave(true, false, true);
+              // the same edge function QuoteDetail uses. The save is a draft that
+              // stays on the form: send-quote-email moves it to sent once the
+              // email is away. Saving it as sent and leaving for the list first
+              // left an "Awaiting response" quote nobody received whenever the
+              // email failed (QT-14). A failed send keeps the dialog open, and a
+              // retry finds the same quote unchanged, so nothing is written twice.
+              const savedId = await handleSave(false, true, true);
               if (!savedId) throw new Error("Quote could not be saved");
               const { data, error } = await supabase.functions.invoke("send-quote-email", {
                 body: {
@@ -1046,6 +1144,8 @@ export default function QuoteCreate() {
                 throw new Error(msg);
               }
               toast({ title: `Quote emailed to ${(data as any)?.recipient || "client"}` });
+              queryClient.invalidateQueries({ queryKey: ["quotes"] });
+              navigate("/quotes");
             }}
             customerName={selectedCustomer.name}
             customerEmail={selectedCustomer.email || null}

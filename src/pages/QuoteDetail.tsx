@@ -549,6 +549,18 @@ export default function QuoteDetail() {
     if (!quote) return;
     setActing(true);
     try {
+      // The original's lines, read now rather than taken from the page's line
+      // query, whose error is not kept: a copy made while that read had failed
+      // or was still loading was a priced quote with no lines (QT-16). "*" is
+      // the shape that query reads. Never name image_url here until migration
+      // 20260917120000 is applied: production has no such column yet (QT-19).
+      const { data: sourceLines, error: srcErr } = await supabase
+        .from("quote_line_items")
+        .select("*")
+        .eq("quote_id", quote.id)
+        .order("sort_order");
+      if (srcErr) throw srcErr;
+
       const { data: newQuote, error: qErr } = await supabase.from("quotes").insert({
         subject: `${quote.subject || "Quote"} (Copy)`,
         customer_id: quote.customer_id,
@@ -567,8 +579,8 @@ export default function QuoteDetail() {
       }).select("id").single();
       if (qErr) throw qErr;
 
-      if (lineItems.length > 0) {
-        const rows = lineItems.map((li: any) => ({
+      if (sourceLines && sourceLines.length > 0) {
+        const rows = sourceLines.map((li) => ({
           quote_id: newQuote.id,
           description: li.description,
           quantity: li.quantity,
@@ -581,7 +593,36 @@ export default function QuoteDetail() {
           product_id: li.product_id ?? null,
         }));
         const { error: liErr } = await supabase.from("quote_line_items").insert(rows);
-        if (liErr) throw liErr;
+        if (liErr) {
+          // Take the copy back, so no '(Copy)' is left carrying the original's
+          // total with no lines (QT-16).
+          const { data: removed, error: removeErr } = await supabase
+            .from("quotes")
+            .delete()
+            .eq("id", newQuote.id)
+            .eq("status", "draft")
+            .select("id");
+          if (!removeErr && removed && removed.length > 0) throw liErr;
+          // Only the owner may delete a quote, so on a manager seat the copy
+          // stays (and a delete that errored may have landed). Its money is
+          // cleared, and the office is taken to it and told what is missing.
+          const { data: zeroed, error: zeroErr } = await supabase
+            .from("quotes")
+            .update({ amount_total: 0, discount_amount: 0 })
+            .eq("id", newQuote.id)
+            .eq("status", "draft")
+            .select("id");
+          queryClient.invalidateQueries({ queryKey: ["quotes"] });
+          toast({
+            title: "Copy saved without its lines",
+            description: !zeroErr && zeroed && zeroed.length > 0
+              ? `${liErr.message}. It was kept as a $0 draft; add its lines and discount on the copy, or ask the owner to delete it.`
+              : `${liErr.message}. Its total couldn't be cleared either, so it still shows the original's total; fix it on the copy or ask the owner to delete it.`,
+            variant: "destructive",
+          });
+          navigate(`/quotes/${newQuote.id}`);
+          return;
+        }
       }
 
       toast({ title: "Quote duplicated" });
