@@ -14,6 +14,8 @@ import {
 import { heldPaymentNotice, settledPaymentDisposition } from "../_shared/invoice-payable.ts";
 import { type PaymentEmails, sendPaymentEmails } from "../_shared/payment-emails.ts";
 import { approveQuoteForPaidDeposit } from "../_shared/quote-deposit-approval.ts";
+import { hostedInvoiceSettlement } from "../_shared/hosted-invoice-payments.ts";
+import { bookHostedInvoicePayments, readHostedInvoiceLedger } from "../_shared/hosted-invoice-ledger.ts";
 import { decideIntentCredit, type IntentLedgerRow } from "../_shared/intent-credit.ts";
 import {
   invoiceAfterRefund,
@@ -2953,6 +2955,15 @@ serve(async (req) => {
     // `finalize` sends a real Stripe Invoice; its payments emit invoice.paid /
     // invoice.payment_succeeded. Without these handlers the emailed-invoice
     // path never auto-marked paid — someone had to press Sync.
+    //
+    // XC-06. This branch used to set status and amount_paid and write NO
+    // payments row, so the money could not be refunded in the app: refund_charge
+    // and charge.refunded find money only through payments. It now books the
+    // row. That makes a refund recordable, and Stripe's Invoice.amount_paid does
+    // not move on a refund, so the invoice write below takes Stripe's figure net
+    // of the refunds already recorded on this Stripe invoice's own rows
+    // (_shared/hosted-invoice-payments.ts). A late or redelivered event can no
+    // longer write a refunded invoice back to paid.
     if (event.type === "invoice.paid" || event.type === "invoice.payment_succeeded") {
       const stripeInv = event.data.object as Stripe.Invoice;
       // Our rows store the Stripe Invoice id in stripe_invoice_id (the
@@ -2964,48 +2975,169 @@ serve(async (req) => {
       // the four, and the only one that writes money. "Stripe ids are globally
       // unique" was already rejected as an argument at the deposit dedup read;
       // being consistent about it is the whole point of the rule.
+      //
+      // customer_id, invoice_number and notes are for the payments row and for
+      // the note a held payment leaves on the invoice.
       const invQuery = supabase
         .from("invoices")
-        .select("id, amount_due, amount_paid, status")
+        .select("id, company_id, customer_id, invoice_number, notes, amount_due, amount_paid, status")
         .eq("stripe_invoice_id", stripeInv.id);
       if (eventCompanyId) invQuery.eq("company_id", eventCompanyId);
       const { data: inv, error: invError } = await invQuery.maybeSingle();
 
-      // Without this branch a failed read printed the reassuring "unknown
-      // Stripe invoice — skipping" at log level LOG, and a real emailed
-      // invoice stayed unpaid in the CRM forever. Stripe has already been
-      // answered 200 by the time anyone notices.
+      // Nothing is written yet, so a failed read THROWS: the catch below
+      // releases this event's dedup claim and Stripe redelivers. It used to log
+      // and answer 200, which left a real emailed invoice unpaid in the CRM for
+      // good.
       if (invError) {
-        console.error(
-          `${event.type}: lookup failed for Stripe invoice ${stripeInv.id}; payment of ${stripeInv.amount_paid || 0} cents NOT applied`,
-          { error: invError },
+        throw new Error(
+          `${event.type}: lookup failed for Stripe invoice ${stripeInv.id}; payment of ${stripeInv.amount_paid || 0} cents NOT applied (${invError.message})`,
         );
-      } else if (!inv) {
+      }
+      if (!inv) {
         console.log(`invoice.paid for unknown Stripe invoice ${stripeInv.id} — skipping`);
-      } else if (inv.status === "paid") {
-        console.log(`Invoice ${inv.id} already paid — skipping`);
       } else {
-        const paidCents = stripeInv.amount_paid || 0;
-        const newPaid = Math.max(inv.amount_paid || 0, paidCents);
-        const newStatus = paidCents >= (stripeInv.amount_due || inv.amount_due || 0) ? "paid" : "partial";
-        const { data: marked, error } = await supabase
-          .from("invoices")
-          .update({
-            status: newStatus,
-            amount_paid: newPaid,
-            paid_at: new Date().toISOString(),
-          })
-          .eq("id", inv.id)
-          .select("id");
-        // Row count CHECKED — an emailed invoice that stays unpaid in the CRM
-        // because a zero-row UPDATE reported success is the "someone had to
-        // press Sync" bug this branch was added to remove.
-        if (error) console.error(`Error marking invoice ${inv.id} paid from webhook:`, error);
-        else if (!marked || marked.length === 0) {
-          console.error(
-            `${event.type}: the UPDATE matched NO ROWS for invoice ${inv.id}; ${paidCents} cents paid on Stripe invoice ${stripeInv.id} are NOT applied`,
-          );
-        } else console.log(`Invoice ${inv.id} marked ${newStatus} via Stripe hosted invoice (${paidCents} cents)`);
+        // INVOICE FIRST, LEDGER SECOND. Both refund writers move
+        // payments.refunded_cents before they move the invoice, so reading in
+        // this order, and compare-and-setting on the invoice figures read above,
+        // never pairs a refunded invoice with a ledger that does not show the
+        // refund yet. A Stripe or ledger read that fails throws here, with
+        // nothing written.
+        const ledger = await readHostedInvoiceLedger(supabase, getStripe(), {
+          companyId: inv.company_id,
+          invoiceId: inv.id,
+          stripeInvoiceId: stripeInv.id,
+          // The webhook's client is the platform's; a connected account's
+          // invoice payments are read on that account.
+          requestOptions: event.account ? { stripeAccount: event.account } : undefined,
+        });
+        const settlement = hostedInvoiceSettlement({
+          localStatus: inv.status,
+          localPaidCents: inv.amount_paid,
+          amountDueCents: stripeInv.amount_due || inv.amount_due || 0,
+          stripePaidCents: stripeInv.amount_paid || 0,
+          stripeSaysPaid: stripeInv.status === "paid",
+          refundedCents: ledger.refundedCents,
+        });
+
+        if (settlement.kind === "hold") {
+          // IP-01's rule for a void invoice, the same one the PaymentIntent
+          // branch asks: the invoice's figures and status never move, the cash
+          // goes in the ledger with invoice_id null (linked, a refund would turn
+          // the void invoice "refunded"), and the office is told once.
+          const heldCents = ledger.planned.reduce((sum, r) => sum + r.net_cents, 0);
+          if (ledger.planned.length === 0) {
+            console.error(
+              `${event.type}: Stripe invoice ${stripeInv.id} reports payment but invoice ${inv.id} is ${settlement.invoiceStatus} and no settled Stripe payment was found to hold; nothing recorded`,
+              { companyId: inv.company_id, stripePaidCents: stripeInv.amount_paid || 0 },
+            );
+          } else {
+            const notice = heldPaymentNotice({
+              cents: heldCents,
+              invoiceStatus: settlement.invoiceStatus,
+              origin: "Stripe-hosted invoice",
+              invoiceNumber: inv.invoice_number,
+              invoiceId: inv.id,
+              paidAtUnix: stripeInv.status_transitions?.paid_at ?? event.created,
+            });
+            console.error(
+              `PAID A STRIPE-HOSTED INVOICE THAT IS ${settlement.invoiceStatus.toUpperCase()} -- ${heldCents} cents NOT applied to invoice ${inv.id}`,
+              { stripeInvoice: stripeInv.id, companyId: inv.company_id },
+            );
+
+            const { booked } = await bookHostedInvoicePayments(supabase, "stripe-webhook", {
+              companyId: inv.company_id,
+              invoiceId: null,
+              customerId: inv.customer_id,
+              rows: ledger.toInsert,
+              notes: notice.ledgerNote,
+            });
+
+            const heldPrior = inv.notes?.trim();
+            if (heldPrior && heldPrior.includes(notice.invoiceNote)) {
+              console.log(`Invoice ${inv.id} already notes the held hosted-invoice payment`);
+            } else {
+              const { data: heldNoted, error: heldNoteErr } = await supabase
+                .from("invoices")
+                .update({ notes: heldPrior ? `${heldPrior}\n${notice.invoiceNote}` : notice.invoiceNote })
+                .eq("id", inv.id)
+                .eq("company_id", inv.company_id)
+                .select("id");
+              if (heldNoteErr) {
+                console.error(`Could not note the held hosted-invoice payment on invoice ${inv.id}`, heldNoteErr);
+              } else if (!heldNoted || heldNoted.length === 0) {
+                console.error(
+                  `Held hosted-invoice payment note matched NO ROWS on invoice ${inv.id} in company ${inv.company_id}`,
+                  { stripeInvoice: stripeInv.id },
+                );
+              }
+            }
+
+            // invoice.paid and invoice.payment_succeeded both arrive for one
+            // payment, each with its own event id. Only the delivery whose insert
+            // landed tells the office.
+            if (booked > 0) {
+              await dispatchPaymentEmails({
+                companyId: inv.company_id,
+                amountPaidCents: ledger.toInsert.reduce((sum, r) => sum + r.net_cents, 0),
+                paymentType: "invoice_payment",
+                reference: null,
+                customerId: inv.customer_id,
+                customerEmailFallback: null,
+                held: notice,
+              });
+            }
+          }
+        } else {
+          if (settlement.changed) {
+            // A compare-and-set on what was read. A refund, a counter payment or
+            // the other hosted event landing in between changes one of these, and
+            // the throw below lets the redelivery read it all again.
+            const { data: marked, error } = await supabase
+              .from("invoices")
+              .update({
+                status: settlement.status ?? inv.status,
+                amount_paid: settlement.amountPaid,
+                ...(settlement.status === "paid" ? { paid_at: new Date().toISOString() } : {}),
+              })
+              .eq("id", inv.id)
+              .eq("company_id", inv.company_id)
+              .eq("amount_paid", inv.amount_paid)
+              .eq("status", inv.status)
+              .select("id");
+            // Row count CHECKED — an emailed invoice that stays unpaid in the CRM
+            // because a zero-row UPDATE reported success is the "someone had to
+            // press Sync" bug this branch was added to remove. Nothing is booked
+            // yet on either throw.
+            if (error) {
+              throw new Error(`${event.type}: could not apply Stripe invoice ${stripeInv.id} to invoice ${inv.id} (${error.message})`);
+            }
+            if (!marked || marked.length === 0) {
+              throw new Error(
+                `${event.type}: invoice ${inv.id} changed while Stripe invoice ${stripeInv.id} was being applied; the redelivery re-reads it`,
+              );
+            }
+            console.log(
+              `Invoice ${inv.id} marked ${settlement.status} via Stripe hosted invoice (${settlement.amountPaid} cents paid, ${ledger.refundedCents} refunded here)`,
+            );
+          } else {
+            console.log(
+              `Invoice ${inv.id} already reflects Stripe invoice ${stripeInv.id} (${ledger.refundedCents} cents refunded here are kept)`,
+            );
+          }
+
+          // The row refund_charge and charge.refunded need. A throw here, after
+          // the invoice write, is deliberate: the redelivery finds the invoice
+          // already reflecting Stripe (changed false) and only books the ledger,
+          // and a redelivery after a refund nets it out and writes nothing.
+          await bookHostedInvoicePayments(supabase, "stripe-webhook", {
+            companyId: inv.company_id,
+            invoiceId: inv.id,
+            customerId: inv.customer_id,
+            rows: ledger.toInsert,
+            notes: "Paid on the Stripe-hosted invoice",
+          });
+        }
       }
     }
 

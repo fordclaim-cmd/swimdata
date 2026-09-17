@@ -13,6 +13,13 @@ import {
 import { chargeAttemptLeftNoMoneyInFlight, invoiceDeleteBlocker } from "../_shared/invoice-delete.ts";
 import { decideIntentCredit, type IntentCreditDecision } from "../_shared/intent-credit.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
+import { heldPaymentNotice } from "../_shared/invoice-payable.ts";
+import { hostedInvoiceSettlement, hostedInvoiceSyncStatus } from "../_shared/hosted-invoice-payments.ts";
+import {
+  bookHostedInvoicePayments,
+  type HostedInvoiceLedger,
+  readHostedInvoiceLedger,
+} from "../_shared/hosted-invoice-ledger.ts";
 import {
   invoiceAfterRefund,
   invoiceShareOfRefund,
@@ -890,9 +897,10 @@ serve(async (req) => {
       // compare against. Without it `inv.amount_paid` is undefined, Number()
       // makes that 0, and Math.max(0, stripe) is exactly the overwrite being
       // fixed -- the same bug, one layer down and invisible.
+      // customer_id and invoice_number are for the payments rows this books.
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
-        .select("stripe_invoice_id, status, amount_paid")
+        .select("stripe_invoice_id, status, amount_paid, amount_due, customer_id, invoice_number")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .maybeSingle();
@@ -913,22 +921,59 @@ serve(async (req) => {
 
       const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
 
+      // ── THE HOSTED INVOICE'S OWN PAYMENTS, AND THE REFUNDS RECORDED ON THEM (XC-06) ──
+      //
+      // Sync marked a hosted invoice paid from Stripe's figure and wrote no
+      // payments row, so the payment could not be refunded in the app. It books
+      // the rows now, and that makes a refund recordable, which Stripe's
+      // Invoice.amount_paid never reflects. Pressing Sync right after a refund
+      // would otherwise write the refunded money back as collected. The invoice
+      // was read above, BEFORE this ledger read: both refund writers move the
+      // ledger first, so this order cannot see a refunded invoice beside a ledger
+      // that does not show the refund yet.
+      let ledger: HostedInvoiceLedger = { planned: [], skipped: [], toInsert: [], refundedCents: 0, foreign: [] };
+      if (stripeInv.amount_paid > 0) {
+        try {
+          ledger = await readHostedInvoiceLedger(supabase, stripe, {
+            companyId,
+            invoiceId: invoice_id,
+            stripeInvoiceId: inv.stripe_invoice_id,
+          });
+        } catch (ledgerReadErr) {
+          console.error("[manage-invoices] sync: could not read the hosted invoice's payments", {
+            companyId,
+            invoiceId: invoice_id,
+            stripeInvoiceId: inv.stripe_invoice_id,
+            error: ledgerReadErr instanceof Error ? ledgerReadErr.message : String(ledgerReadErr),
+          });
+          throw new Error("Could not read the payments on this Stripe invoice; sync not attempted");
+        }
+      }
+      const settlement = hostedInvoiceSettlement({
+        localStatus: inv.status,
+        localPaidCents: Number(inv.amount_paid) || 0,
+        amountDueCents: stripeInv.amount_due,
+        stripePaidCents: stripeInv.amount_paid || 0,
+        stripeSaysPaid: stripeInv.status === "paid",
+        refundedCents: ledger.refundedCents,
+      });
+
       // Money first: these two are the reason anyone presses Sync, and they are
       // written whether or not Stripe's status maps onto ours. Bundling an
       // unmapped status in with them is what made Postgres reject the entire
       // UPDATE and take amount_due/amount_paid down with it.
-      // Stripe's figure is a FLOOR, not the truth. This overwrote amount_paid
-      // with what the hosted Stripe invoice had collected, which erased every
-      // payment recorded locally -- cash, check, Collect Payment -- that Stripe
-      // never saw. Two sources of truth for one balance, and Sync was the
-      // button that picked the wrong one. The local ledger can only ever be
-      // ahead of Stripe (it knows everything Stripe knows plus what was taken
-      // at the counter), so the merged value is the larger of the two.
-      const localPaid = Number(inv.amount_paid) || 0;
+      // Stripe's figure is a FLOOR, not the truth -- and the floor is Stripe's
+      // amount_paid LESS the refunds recorded on its own payments rows. This
+      // overwrote amount_paid with what the hosted Stripe invoice had collected,
+      // which erased every payment recorded locally -- cash, check, Collect
+      // Payment -- that Stripe never saw. The local ledger can only ever be
+      // ahead of that net figure (it knows everything Stripe knows plus what was
+      // taken at the counter), so amount_paid is written only when Stripe's net
+      // figure is the larger.
       const updateData: Record<string, unknown> = {
         amount_due: stripeInv.amount_due,
-        amount_paid: Math.max(localPaid, stripeInv.amount_paid),
       };
+      if (settlement.kind === "apply" && settlement.raisesPaid) updateData.amount_paid = settlement.amountPaid;
 
       let mappedStatus:
         | "draft"
@@ -958,9 +1003,14 @@ serve(async (req) => {
       // it would make it deletable again, which is exactly what issuing it
       // prevents.
       const keepIssuedStatus = mappedStatus === "draft" && inv.status !== "draft";
+      // Stripe's non-money decisions (void, uncollectible, draft) pass through.
+      // The money statuses come from the merged, refund-netted figures, so a
+      // partially refunded invoice stays partially refunded and an invoice paid
+      // at the counter is not demoted to sent. Null means leave it alone.
+      const nextStatus = hostedInvoiceSyncStatus(mappedStatus, settlement);
 
-      if (mappedStatus && !keepIssuedStatus) {
-        updateData.status = mappedStatus;
+      if (nextStatus && !keepIssuedStatus) {
+        updateData.status = nextStatus;
       } else if (!mappedStatus) {
         // Never pass an unmapped value through. The local status stays put and
         // the caller is told the sync was partial, instead of the whole write
@@ -973,15 +1023,23 @@ serve(async (req) => {
         });
       }
 
-      if (stripeInv.status === "paid") {
+      // Only when this sync writes "paid". A refunded invoice keeps its paid_at,
+      // as applyRefundToInvoice leaves it.
+      if (nextStatus === "paid") {
         updateData.paid_at = new Date((stripeInv as any).status_transitions?.paid_at * 1000 || Date.now()).toISOString();
       }
 
-      const { error: syncUpdateErr } = await supabase
+      // A compare-and-set on the figures read above: a refund, a counter payment
+      // or the webhook landing while this ran would otherwise be overwritten
+      // with a merge computed from the state before it.
+      const { data: synced, error: syncUpdateErr } = await supabase
         .from("invoices")
         .update(updateData)
         .eq("id", invoice_id)
-        .eq("company_id", companyId);
+        .eq("company_id", companyId)
+        .eq("amount_paid", inv.amount_paid)
+        .eq("status", inv.status)
+        .select("id");
       // An unchecked result here is how the 22P02 stayed invisible: the office
       // saw "Synced" over an invoice whose amounts had not moved.
       if (syncUpdateErr) {
@@ -993,17 +1051,70 @@ serve(async (req) => {
         });
         throw new Error("Could not save the synced invoice status or amounts");
       }
+      if (!synced || synced.length === 0) {
+        throw new Error("This invoice changed while it was syncing; nothing was saved. Press Sync again.");
+      }
+
+      const messages: string[] = [];
+      if (keepIssuedStatus) {
+        messages.push("Amounts synced. Stripe still has this invoice as a draft, but it has already been issued here, so the status was left unchanged.");
+      } else if (!mappedStatus) {
+        messages.push(`Amounts synced. Stripe status "${stripeInv.status ?? "unknown"}" has no equivalent here, so the status was left unchanged.`);
+      }
+
+      // The payments rows, after the amounts are saved. A failure here does not
+      // fail the sync, because the amounts are right; it is reported, and the
+      // next Sync or the webhook books what is still missing.
+      let ledgerSynced = true;
+      try {
+        if (settlement.kind === "hold") {
+          // Money on a void invoice is held, as IP-01 holds it: booked with
+          // invoice_id null and never applied. The webhook leaves the note on
+          // the invoice; the office is told here in the response.
+          if (ledger.planned.length > 0) {
+            const notice = heldPaymentNotice({
+              cents: ledger.planned.reduce((sum, r) => sum + r.net_cents, 0),
+              invoiceStatus: settlement.invoiceStatus,
+              origin: "Stripe-hosted invoice",
+              invoiceNumber: inv.invoice_number,
+              invoiceId: invoice_id,
+              paidAtUnix: stripeInv.status_transitions?.paid_at ?? stripeInv.created,
+            });
+            messages.push(notice.officeReference);
+            await bookHostedInvoicePayments(supabase, "manage-invoices", {
+              companyId,
+              invoiceId: null,
+              customerId: inv.customer_id,
+              rows: ledger.toInsert,
+              notes: notice.ledgerNote,
+            });
+          }
+        } else {
+          await bookHostedInvoicePayments(supabase, "manage-invoices", {
+            companyId,
+            invoiceId: invoice_id,
+            customerId: inv.customer_id,
+            rows: ledger.toInsert,
+            notes: "Paid on the Stripe-hosted invoice",
+          });
+        }
+      } catch (bookErr) {
+        ledgerSynced = false;
+        console.error("[manage-invoices] sync: amounts saved but the hosted payments were NOT booked", {
+          companyId,
+          invoiceId: invoice_id,
+          error: bookErr instanceof Error ? bookErr.message : String(bookErr),
+        });
+        messages.push("The payments on this Stripe invoice could not be added to Payments yet; press Sync again.");
+      }
 
       return new Response(
         JSON.stringify({
-          status: keepIssuedStatus ? inv.status : (mappedStatus ?? inv.status),
+          status: keepIssuedStatus ? inv.status : (nextStatus ?? inv.status),
           stripe_status: stripeInv.status ?? null,
-          status_synced: mappedStatus !== null && !keepIssuedStatus,
-          ...(keepIssuedStatus
-            ? { message: "Amounts synced. Stripe still has this invoice as a draft, but it has already been issued here, so the status was left unchanged." }
-            : mappedStatus
-            ? {}
-            : { message: `Amounts synced. Stripe status "${stripeInv.status ?? "unknown"}" has no equivalent here, so the status was left unchanged.` }),
+          status_synced: nextStatus !== null && !keepIssuedStatus,
+          ...(ledgerSynced ? {} : { ledger_synced: false }),
+          ...(messages.length > 0 ? { message: messages.join(" ") } : {}),
         }),
         {
           headers: { ...corsHeaders, "Content-Type": "application/json" },

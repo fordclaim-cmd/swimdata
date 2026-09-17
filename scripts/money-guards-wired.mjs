@@ -139,6 +139,18 @@ const MONEY_GUARDS = [
     covers:
       "the checkout and PaymentIntent webhook branches and portal confirm_deposit_payment approve through the shared writer after their ledger credit, on the already-recorded path too; the writer is a tenant-fenced compare-and-set on the approvable statuses.",
   },
+  {
+    test: "src/test/edge-money/hosted-invoice-payments.test.ts",
+    module: "supabase/functions/_shared/hosted-invoice-payments.ts",
+    covers:
+      "a Stripe-hosted invoice's paid payments become payments rows (XC-06); an existing row by intent OR charge id is not booked twice and another company's is never counted; Stripe's amount_paid is netted of the refunds recorded on its own linked rows, so a late invoice.paid or Sync never writes a refunded invoice back to paid; void is held.",
+  },
+  {
+    test: "src/test/edge-money/ledger-writers-wired.test.ts",
+    module: "supabase/functions/_shared/hosted-invoice-ledger.ts",
+    covers:
+      "stripe-webhook invoice.paid and manage-invoices sync read the invoice, then the ledger, write by compare-and-set through the refund-netted settlement, and book the payments rows after; the ledger read is not company-filtered.",
+  },
 ];
 
 /**
@@ -187,6 +199,7 @@ const LEDGER_WRITER_FILES = [
   "supabase/functions/client-portal/index.ts",
   "supabase/functions/_shared/portal-payment-credit.ts",
   "supabase/functions/_shared/payment-emails.ts",
+  "supabase/functions/_shared/hosted-invoice-ledger.ts",
 ];
 
 /**
