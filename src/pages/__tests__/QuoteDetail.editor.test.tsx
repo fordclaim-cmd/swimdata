@@ -15,6 +15,9 @@
  * wrote it back the same way, so pressing Save on a payment-schedule quote,
  * with nothing changed, rewrote 'schedule' to 'none'.
  *
+ * QT-15. The editor took a discount above the subtotal and saved a negative
+ * amount_total.
+ *
  * Rendered against a recording fake client (src/test/fake-supabase.ts), so each
  * case asserts on the requests the Save actually sent.
  */
@@ -282,6 +285,46 @@ describe("QuoteDetail line editor deposit (QT-06)", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(titles()).toContain("Line items updated"));
     expect(fakeSupabase.writes("quotes")[0].payload).toMatchObject({ deposit_mode: "deposit", deposit_type: "flat", deposit_value: 150 });
+  });
+});
+
+describe("QuoteDetail line editor totals (QT-15)", () => {
+  it("the line editor refuses a discount above the subtotal and writes nothing, keeping the editor open", async () => {
+    servePage(QUOTE);
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    await user.click(screen.getByRole("button", { name: "Add Discount" }));
+    // The two line prices come first; the discount box is the last money input.
+    const inputs = screen.getAllByPlaceholderText("0.00");
+    await user.type(inputs[inputs.length - 1], "200.00");
+    await user.tab();
+    expect(screen.getByText("⚠ Discount must not exceed subtotal")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(toasts.calls).toContainEqual(expect.objectContaining({ title: "Discount exceeds subtotal", variant: "destructive" })),
+    );
+    expect(fakeSupabase.writes()).toEqual([]);
+    expect(screen.getByRole("button", { name: "Add Line Item" })).toBeTruthy();
+  });
+
+  it("a discount equal to the subtotal still saves a $0.00 quote", async () => {
+    servePage(QUOTE);
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    await user.click(screen.getByRole("button", { name: "Add Discount" }));
+    const inputs = screen.getAllByPlaceholderText("0.00");
+    await user.type(inputs[inputs.length - 1], "150.00");
+    await user.tab();
+    expect(screen.queryByText("⚠ Discount must not exceed subtotal")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(titles()).toContain("Line items updated"));
+    expect(fakeSupabase.writes("quotes")[0].payload).toMatchObject({ amount_total: 0, discount_amount: 15000 });
   });
 });
 

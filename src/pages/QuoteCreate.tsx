@@ -36,6 +36,7 @@ import { useCompanyIdentity } from "@/lib/company";
 import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
 import { replaceQuoteLineItems, type QuoteLineFields } from "@/lib/quote-line-items";
 import { existingJobForQuote, isSecondJobForQuote, quoteWasConverted } from "@/lib/quote-conversion";
+import { quoteTotalProblem } from "@/lib/quote-totals";
 // The one deposit rule every reader uses, edge functions included (QT-06).
 import { configuredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
 
@@ -333,6 +334,14 @@ export default function QuoteCreate() {
     if (selectedCustomerId && locations.length > 0 && !selectedLocationId) errors.location = true;
     const hasEmptyName = lineItems.some(li => !li.name.trim());
     if (hasEmptyName || lineItems.length === 0) errors.lineItemName = true;
+
+    // A discount can take a quote to $0, never below (QT-15). First, because the
+    // deposit check below says the wrong thing about a negative total.
+    const totalProblem = quoteTotalProblem(subtotalCents, discountCents, totalCents);
+    if (totalProblem) {
+      toast({ ...totalProblem, variant: "destructive" });
+      return;
+    }
 
     // Validate deposit doesn't exceed total
     const configuredDeposit = configuredDepositCents(
@@ -745,6 +754,11 @@ export default function QuoteCreate() {
                     <button onClick={() => setShowDiscount(true)} className="text-primary underline text-xs font-medium">Add Discount</button>
                   )}
                 </div>
+                {discountCents > subtotalCents && (
+                  <p className="text-destructive text-xs flex items-center gap-1 justify-end">
+                    ⚠ Discount must not exceed subtotal
+                  </p>
+                )}
 
                 <div className="flex justify-between text-sm items-center">
                   <span className="text-muted-foreground">Tax</span>
