@@ -10,6 +10,7 @@ import {
   bindStripeToAccount,
   ConnectNotReadyError,
 } from "../_shared/stripe-connect.ts";
+import { chargeAttemptLeftNoMoneyInFlight, invoiceDeleteBlocker } from "../_shared/invoice-delete.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -296,34 +297,120 @@ serve(async (req) => {
     // lookup is a cheap price for that not being possible.
     const connect = await getConnectStatus(supabase, companyId);
 
+    // The checks the client below runs before it will exist, callable on their
+    // own so an action can be refused before it writes anything. The order is
+    // the order the office is told about problems in, and money.spec pins the
+    // refusal codes it produces.
+    const assertStripeReady = () => {
+      if (!Deno.env.get("STRIPE_SECRET_KEY")) throw new Error("STRIPE_SECRET_KEY not configured");
+      // Fail closed: no connected account means no client, so there is no
+      // path that charges a card without a destination.
+      if (!connect.accountId) {
+        throw new ConnectNotReadyError(
+          "not_connected",
+          "Connect a Stripe account before taking card payments.",
+        );
+      }
+      if (!connect.chargesEnabled) {
+        throw new ConnectNotReadyError(
+          "charges_disabled",
+          "Your Stripe account is not finished verifying, so it cannot accept payments yet.",
+        );
+      }
+    };
+
     let _stripe: Stripe | null = null;
     const stripe = new Proxy({} as Stripe, {
       get(_target, prop) {
         if (!_stripe) {
-          const stripeKey = Deno.env.get("STRIPE_SECRET_KEY");
-          if (!stripeKey) throw new Error("STRIPE_SECRET_KEY not configured");
-          // Fail closed: no connected account means no client, so there is no
-          // path that charges a card without a destination.
-          if (!connect.accountId) {
-            throw new ConnectNotReadyError(
-              "not_connected",
-              "Connect a Stripe account before taking card payments.",
-            );
-          }
-          if (!connect.chargesEnabled) {
-            throw new ConnectNotReadyError(
-              "charges_disabled",
-              "Your Stripe account is not finished verifying, so it cannot accept payments yet.",
-            );
-          }
+          assertStripeReady();
           _stripe = bindStripeToAccount(
-            new Stripe(stripeKey, { apiVersion: "2025-08-27.basil" }),
-            connect.accountId,
+            new Stripe(Deno.env.get("STRIPE_SECRET_KEY")!, { apiVersion: "2025-08-27.basil" }),
+            connect.accountId!,
           );
         }
         return Reflect.get(_stripe as object, prop);
       },
     });
+
+    // ── A DRAFT THAT IS BEING CHARGED IS NO LONGER A DRAFT ──
+    //
+    // Only a draft can be deleted (see the delete action), because a draft is
+    // the one kind of invoice that has never asked anybody for money. A charge
+    // breaks that without leaving a trace on the row: a Checkout session stays
+    // payable for up to 24 hours, and an ACH debit answers "processing" and
+    // books nothing for days. Throughout, the invoice reads draft, amount_paid
+    // 0, no payments row. Deleted in that window, the money settles against an
+    // invoice that no longer exists and the webhook has nothing to credit. So a
+    // draft is issued (moved to sent, as finalize does) before any Stripe
+    // object that can move its money is created, and it goes back to draft only
+    // when the attempt provably moved nothing.
+    const releaseIssuedDrafts = async (issued: Array<{ id: string; updated_at: string }>) => {
+      for (const row of issued) {
+        // updated_at is set by touch_updated_at on every write, so matching it
+        // releases only a row nobody has touched since it was issued. A
+        // concurrent Send, a recorded payment or an edit makes this match
+        // nothing, and the invoice stays sent.
+        const { error: releaseErr } = await supabase
+          .from("invoices")
+          .update({ status: "draft" })
+          .eq("id", row.id)
+          .eq("company_id", companyId)
+          .eq("status", "sent")
+          .eq("amount_paid", 0)
+          .eq("updated_at", row.updated_at);
+        if (releaseErr) {
+          // Not thrown: the caller is already reporting the failed charge, and
+          // an invoice left sent is only harder to delete, never lost money.
+          console.error("[manage-invoices] a declined charge's draft could not be put back; it stays sent", {
+            companyId,
+            invoiceId: row.id,
+            error: releaseErr,
+          });
+        }
+      }
+    };
+
+    const issueDraftsForCharge = async (draftIds: string[]): Promise<Array<{ id: string; updated_at: string }>> => {
+      if (draftIds.length === 0) return [];
+      // A tenant that cannot take card payments is refused with its drafts
+      // untouched, not one line later with them already issued.
+      assertStripeReady();
+      const { data: issuedRows, error: issueErr } = await supabase
+        .from("invoices")
+        .update({ status: "sent", issued_at: new Date().toISOString() })
+        .in("id", draftIds)
+        .eq("company_id", companyId)
+        .eq("status", "draft")
+        .select("id, updated_at");
+      if (issueErr) {
+        console.error("[manage-invoices] could not issue a draft before charging it", { companyId, draftIds, error: issueErr });
+        throw new Error("Could not mark the draft invoice as issued; no payment was attempted");
+      }
+      const issued = (issuedRows ?? []) as Array<{ id: string; updated_at: string }>;
+      if (issued.length < draftIds.length) {
+        // A row that is still here but was not ours to issue was moved past
+        // draft by someone else, so it is just as undeletable. A row that is
+        // gone was deleted between the read and now, and must not be charged.
+        const { data: present, error: presentErr } = await supabase
+          .from("invoices")
+          .select("id")
+          .in("id", draftIds)
+          .eq("company_id", companyId);
+        if (presentErr) {
+          console.error("[manage-invoices] could not confirm the charged invoices still exist", { companyId, draftIds, error: presentErr });
+          await releaseIssuedDrafts(issued);
+          throw new Error("Could not confirm the invoices in this payment still exist; no payment was attempted");
+        }
+        if ((present ?? []).length < draftIds.length) {
+          await releaseIssuedDrafts(issued);
+          throw new Error(
+            "An invoice in this payment was deleted while the payment was being prepared, so no payment was attempted. Reload and try again.",
+          );
+        }
+      }
+      return issued;
+    };
 
     // ── CREATE INVOICE ──
     if (action === "create") {
@@ -854,9 +941,16 @@ serve(async (req) => {
         mappedStatus = "partial";
       }
 
-      if (mappedStatus) {
+      // collect_payment and auto_charge issue a draft locally without
+      // finalizing its Stripe invoice, so Stripe can still say "draft" for an
+      // invoice that has a Checkout session or an ACH debit in flight. Demoting
+      // it would make it deletable again, which is exactly what issuing it
+      // prevents.
+      const keepIssuedStatus = mappedStatus === "draft" && inv.status !== "draft";
+
+      if (mappedStatus && !keepIssuedStatus) {
         updateData.status = mappedStatus;
-      } else {
+      } else if (!mappedStatus) {
         // Never pass an unmapped value through. The local status stays put and
         // the caller is told the sync was partial, instead of the whole write
         // dying on a 22P02 that nothing read.
@@ -891,10 +985,12 @@ serve(async (req) => {
 
       return new Response(
         JSON.stringify({
-          status: mappedStatus ?? inv.status,
+          status: keepIssuedStatus ? inv.status : (mappedStatus ?? inv.status),
           stripe_status: stripeInv.status ?? null,
-          status_synced: mappedStatus !== null,
-          ...(mappedStatus
+          status_synced: mappedStatus !== null && !keepIssuedStatus,
+          ...(keepIssuedStatus
+            ? { message: "Amounts synced. Stripe still has this invoice as a draft, but it has already been issued here, so the status was left unchanged." }
+            : mappedStatus
             ? {}
             : { message: `Amounts synced. Stripe status "${stripeInv.status ?? "unknown"}" has no equivalent here, so the status was left unchanged.` }),
         }),
@@ -1050,14 +1146,25 @@ serve(async (req) => {
       );
     }
 
-    // ── UPDATE INVOICE ──
+    // ── DELETE INVOICE ──
+    //
+    // A delete is for a draft made by mistake: one that never took money and
+    // never started taking it. Anything else is voided, so the record of what
+    // the customer was asked to pay, and what they paid, survives. This used to
+    // refuse only an invoice Stripe said was paid, so a sent or paid invoice
+    // with a cash or check payment was hard-deleted and its payments row was
+    // left pointing at nothing. The rule is _shared/invoice-delete.ts, shared
+    // with the edit screen that offers the button; only here can it count the
+    // payments rows.
     if (action === "delete") {
       const { invoice_id } = body;
       if (!invoice_id) throw new Error("invoice_id required");
-      // amount_paid is selected so the merge below has the LOCAL figure to
-      // compare against. Without it `inv.amount_paid` is undefined, Number()
-      // makes that 0, and Math.max(0, stripe) is exactly the overwrite being
-      // fixed -- the same bug, one layer down and invisible.
+      // role_fence_delete keeps invoice deletes to the owner, and this
+      // service-role client bypasses it, so the fence is restated here.
+      if (caller.role !== "owner") {
+        throw new Error("Forbidden: only the account owner can delete an invoice");
+      }
+
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
         .select("stripe_invoice_id, status, amount_paid")
@@ -1070,34 +1177,99 @@ serve(async (req) => {
       }
       if (!inv) throw new Error("Invoice not found");
 
-      // If there is a Stripe invoice that isn't a draft, void it first so
-      // Stripe stays consistent. Paid invoices cannot be voided — surface
-      // that so the caller can refund instead.
-      if (inv.stripe_invoice_id) {
-        try {
-          const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
-          if (stripeInv.status === "paid") {
-            throw new Error("Cannot delete a paid invoice. Refund it first.");
-          }
-          if (stripeInv.status !== "draft" && stripeInv.status !== "void") {
-            await stripe.invoices.voidInvoice(inv.stripe_invoice_id);
-          } else if (stripeInv.status === "draft") {
-            // Drafts can be deleted from Stripe directly
-            try { await stripe.invoices.del(inv.stripe_invoice_id); } catch (_) { /* ignore */ }
-          }
-        } catch (e) {
-          const msg = e instanceof Error ? e.message : String(e);
-          if (msg.includes("Cannot delete a paid invoice")) throw e;
-          if (!msg.toLowerCase().includes("no such") && !msg.toLowerCase().includes("already")) {
-            throw e;
-          }
-        }
+      // Every status counts: a failed or refunded attempt is still a ledger row
+      // the delete would leave attached to nothing.
+      const { count: paymentRows, error: payCountErr } = await supabase
+        .from("payments")
+        .select("id", { count: "exact", head: true })
+        .eq("invoice_id", invoice_id)
+        .eq("company_id", companyId);
+      if (payCountErr || paymentRows === null) {
+        console.error("[manage-invoices] Could not count this invoice's payments; delete not attempted", {
+          companyId,
+          invoiceId: invoice_id,
+          error: payCountErr,
+        });
+        throw new Error("Could not check this invoice's payments; delete not attempted");
       }
 
-      await supabase.from("invoice_line_items").delete().eq("invoice_id", invoice_id).eq("company_id", companyId);
-      await supabase.from("invoice_locations").delete().eq("invoice_id", invoice_id).eq("company_id", companyId);
-      const { error: delErr } = await supabase.from("invoices").delete().eq("id", invoice_id).eq("company_id", companyId);
+      // Refused before anything is written or asked of Stripe.
+      const blocker = invoiceDeleteBlocker(inv, paymentRows);
+      if (blocker) {
+        return new Response(JSON.stringify({ error: blocker.message, code: blocker.code }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+          status: 409,
+        });
+      }
+
+      // Stripe is only READ before the local delete. A local draft whose Stripe
+      // invoice is already open or paid means finalize's local write failed, and
+      // the customer may be paying the hosted invoice right now: that is not a
+      // draft, whatever the row says. This used to void the Stripe invoice and
+      // then delete the row, which could leave Stripe voided and the row alive.
+      let stripeDraftId: string | null = null;
+      if (inv.stripe_invoice_id) {
+        let stripeStatus: string | null = null;
+        let stripeExists = true;
+        try {
+          stripeStatus = (await stripe.invoices.retrieve(inv.stripe_invoice_id)).status ?? null;
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          if (!msg.toLowerCase().includes("no such")) throw e;
+          stripeExists = false;
+        }
+        if (stripeExists && stripeStatus !== "draft" && stripeStatus !== "void") {
+          return new Response(
+            JSON.stringify({
+              error: "Stripe has already issued this invoice, so it can't be deleted here. Sync it, then void it instead.",
+              code: "not_draft",
+            }),
+            { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 409 },
+          );
+        }
+        if (stripeExists && stripeStatus === "draft") stripeDraftId = inv.stripe_invoice_id;
+      }
+
+      // One conditional statement. Line items, property links and automation
+      // enrollments cascade with the invoice. The WHERE clause re-checks draft
+      // and nothing paid, because settle() and issueDraftsForCharge both move
+      // an invoice off draft before any payments row or Stripe charge exists, so
+      // a payment that raced this request makes it match nothing.
+      const { data: deleted, error: delErr } = await supabase
+        .from("invoices")
+        .delete()
+        .eq("id", invoice_id)
+        .eq("company_id", companyId)
+        .eq("status", "draft")
+        .eq("amount_paid", 0)
+        .select("id");
       if (delErr) throw delErr;
+      if (!deleted || deleted.length === 0) {
+        return new Response(
+          JSON.stringify({
+            error:
+              "This invoice changed while it was being deleted, so nothing was deleted. Reload it and check whether a payment was just recorded or started.",
+            code: "changed",
+          }),
+          { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 409 },
+        );
+      }
+
+      // Best-effort, and only once the local row is gone: an orphaned Stripe
+      // draft cannot charge anyone, while a local row that outlived its Stripe
+      // twin could still be sent and paid.
+      if (stripeDraftId) {
+        try {
+          await stripe.invoices.del(stripeDraftId);
+        } catch (e) {
+          console.error("[manage-invoices] invoice deleted, but its Stripe draft was not", {
+            companyId,
+            invoiceId: invoice_id,
+            stripeInvoiceId: stripeDraftId,
+            error: describeError(e),
+          });
+        }
+      }
 
       return new Response(JSON.stringify({ success: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -1670,24 +1842,41 @@ serve(async (req) => {
       const surchargeCents = isCard ? Math.round(balance * CC_SURCHARGE_PCT) : 0;
       const chargeAmount = balance + surchargeCents;
 
+      // A draft is issued before it is charged, and goes back only when the
+      // charge provably moved nothing. An ACH debit answers "processing" and
+      // books nothing here for days; a draft in that state must not be
+      // deletable. See issueDraftsForCharge.
+      const issued = inv.status === "draft" ? await issueDraftsForCharge([inv.id]) : [];
+
       // Create a PaymentIntent and charge off-session
-      const paymentIntent = await stripe.paymentIntents.create({
-        amount: chargeAmount,
-        currency: inv.currency || "usd",
-        customer: pm.stripe_customer_id,
-        payment_method: pm.stripe_payment_method_id,
-        off_session: true,
-        confirm: true,
-        description: isCard
-          ? `Invoice #${inv.invoice_number || inv.id.slice(0, 6)} (incl. ${surchargePctLabel}% card fee)`
-          : `Invoice #${inv.invoice_number || inv.id.slice(0, 6)}`,
-        metadata: {
-          invoice_id: inv.id,
-          customer_id: inv.customer_id,
-          base_amount_cents: String(balance),
-          surcharge_cents: String(surchargeCents),
-        },
-      });
+      let paymentIntent: Stripe.PaymentIntent;
+      try {
+        paymentIntent = await stripe.paymentIntents.create({
+          amount: chargeAmount,
+          currency: inv.currency || "usd",
+          customer: pm.stripe_customer_id,
+          payment_method: pm.stripe_payment_method_id,
+          off_session: true,
+          confirm: true,
+          description: isCard
+            ? `Invoice #${inv.invoice_number || inv.id.slice(0, 6)} (incl. ${surchargePctLabel}% card fee)`
+            : `Invoice #${inv.invoice_number || inv.id.slice(0, 6)}`,
+          metadata: {
+            invoice_id: inv.id,
+            customer_id: inv.customer_id,
+            base_amount_cents: String(balance),
+            surcharge_cents: String(surchargeCents),
+          },
+        });
+      } catch (chargeErr) {
+        if (chargeAttemptLeftNoMoneyInFlight("off_session_payment_intent", { error: chargeErr })) {
+          await releaseIssuedDrafts(issued);
+        }
+        throw chargeErr;
+      }
+      if (chargeAttemptLeftNoMoneyInFlight("off_session_payment_intent", { status: paymentIntent.status })) {
+        await releaseIssuedDrafts(issued);
+      }
 
       if (paymentIntent.status === "succeeded") {
         // The card fee raises the invoice's TOTAL as well as its paid amount.
@@ -1838,6 +2027,12 @@ serve(async (req) => {
       const baseCents = priced.reduce((s, p) => s + p.amount_cents, 0);
       if (baseCents <= 0) throw new Error("Nothing to charge");
 
+      // The drafts in this payment. The saved-method and Checkout branches issue
+      // them before Stripe can move money against them (see
+      // issueDraftsForCharge); a record-only payment needs nothing, because
+      // settle() moves each invoice off draft before it writes a payments row.
+      const draftIds = [...new Set(priced.filter((p) => p.invoice.status === "draft").map((p) => p.invoice.id))];
+
       // A saved method decides card-vs-ACH, and therefore the surcharge, so it
       // has to be resolved before anything is priced.
       let savedPm:
@@ -1948,31 +2143,46 @@ serve(async (req) => {
 
       // ── 1. Charge a payment method already on file ──
       if (isSaved) {
-        const paymentIntent = await stripe.paymentIntents.create({
-          amount: totalCents,
-          currency: invRows[0].currency || "usd",
-          customer: savedPm!.stripe_customer_id,
-          payment_method: savedPm!.stripe_payment_method_id,
-          off_session: true,
-          confirm: true,
-          description: priced.length === 1
-            ? `Invoice #${priced[0].invoice.invoice_number ?? priced[0].invoice.id.slice(0, 6)}`
-            : `Payment across ${priced.length} invoices`,
-          metadata: {
-            type: "invoice_payment_batch",
-            customer_id: payerId,
-            base_amount_cents: String(baseCents),
-            surcharge_cents: String(surchargeCents),
-          },
-        }, {
-          // A retried request (network timeout, double submit) must not charge
-          // the card twice. Keyed on the exact allocation set, so a genuine
-          // second payment for a different amount still goes through — and a
-          // repeat of the SAME amount would fail the balance check above
-          // anyway, since the first one already reduced it.
-          idempotencyKey:
-            `inv-pay-saved-${savedPm!.id}-${baseCents}-${surchargeCents}-${priced.map((p) => p.invoice.id).sort().join("-").slice(0, 128)}`,
-        });
+        const issued = await issueDraftsForCharge(draftIds);
+        let paymentIntent: Stripe.PaymentIntent;
+        try {
+          paymentIntent = await stripe.paymentIntents.create({
+            amount: totalCents,
+            currency: invRows[0].currency || "usd",
+            customer: savedPm!.stripe_customer_id,
+            payment_method: savedPm!.stripe_payment_method_id,
+            off_session: true,
+            confirm: true,
+            description: priced.length === 1
+              ? `Invoice #${priced[0].invoice.invoice_number ?? priced[0].invoice.id.slice(0, 6)}`
+              : `Payment across ${priced.length} invoices`,
+            metadata: {
+              type: "invoice_payment_batch",
+              customer_id: payerId,
+              base_amount_cents: String(baseCents),
+              surcharge_cents: String(surchargeCents),
+            },
+          }, {
+            // A retried request (network timeout, double submit) must not charge
+            // the card twice. Keyed on the exact allocation set, so a genuine
+            // second payment for a different amount still goes through — and a
+            // repeat of the SAME amount would fail the balance check above
+            // anyway, since the first one already reduced it.
+            idempotencyKey:
+              `inv-pay-saved-${savedPm!.id}-${baseCents}-${surchargeCents}-${priced.map((p) => p.invoice.id).sort().join("-").slice(0, 128)}`,
+          });
+        } catch (chargeErr) {
+          if (chargeAttemptLeftNoMoneyInFlight("off_session_payment_intent", { error: chargeErr })) {
+            await releaseIssuedDrafts(issued);
+          }
+          throw chargeErr;
+        }
+        // A saved bank account answers "processing" and is booked nowhere here,
+        // so its drafts stay issued. Only a charge that moved nothing gives them
+        // back.
+        if (chargeAttemptLeftNoMoneyInFlight("off_session_payment_intent", { status: paymentIntent.status })) {
+          await releaseIssuedDrafts(issued);
+        }
 
         if (paymentIntent.status !== "succeeded") {
           return new Response(
@@ -2063,65 +2273,77 @@ serve(async (req) => {
       const firstInvoice = priced[0].invoice;
       const returnPath = `/invoices/${firstInvoice.id}`;
 
-      const session = await stripe.checkout.sessions.create({
-        customer: payerStripeId,
-        customer_email: payerStripeId ? undefined : payer?.email || undefined,
-        line_items: [
-          ...priced.map((p) => ({
-            price_data: {
-              currency: "usd",
-              unit_amount: p.amount_cents,
-              product_data: {
-                name: `Invoice #${p.invoice.invoice_number ?? p.invoice.id.slice(0, 6).toUpperCase()}`,
-                description:
-                  p.amount_cents < (p.invoice.amount_due || 0) - (p.invoice.amount_paid || 0)
-                    ? "Partial payment"
-                    : "Payment in full",
-              },
-            },
-            quantity: 1,
-          })),
-          ...(surchargeCents > 0
-            ? [{
+      // The session URL stays payable for up to 24 hours and writes nothing to
+      // the invoice until the webhook, so its drafts are issued first and stay
+      // issued once the URL has been handed back.
+      const issued = await issueDraftsForCharge(draftIds);
+      let session: Stripe.Checkout.Session;
+      try {
+        session = await stripe.checkout.sessions.create({
+          customer: payerStripeId,
+          customer_email: payerStripeId ? undefined : payer?.email || undefined,
+          line_items: [
+            ...priced.map((p) => ({
               price_data: {
                 currency: "usd",
-                unit_amount: surchargeCents,
+                unit_amount: p.amount_cents,
                 product_data: {
-                  name: feeDescription,
-                  description: "Avoid this fee by paying with a bank account (ACH).",
+                  name: `Invoice #${p.invoice.invoice_number ?? p.invoice.id.slice(0, 6).toUpperCase()}`,
+                  description:
+                    p.amount_cents < (p.invoice.amount_due || 0) - (p.invoice.amount_paid || 0)
+                      ? "Partial payment"
+                      : "Payment in full",
                 },
               },
               quantity: 1,
-            }]
-            : []),
-        ],
-        mode: "payment",
-        payment_method_types: method === "ach" ? ["us_bank_account"] : ["card"],
-        // Keeping the method on file is opt-in per charge. `setup_future_usage`
-        // is what makes Stripe retain it; the webhook copies it into
-        // customer_payment_methods once the charge succeeds.
-        ...(save_payment_method && payerStripeId
-          ? { payment_intent_data: { setup_future_usage: "off_session" as const } }
-          : {}),
-        success_url: `${origin}${returnPath}?payment=success`,
-        cancel_url: `${origin}${returnPath}/collect-payment`,
-        metadata: {
-          type: "invoice_payment_batch",
-          company_id: companyId,
-          save_pm: save_payment_method && payerStripeId ? "1" : "",
-          customer_id: payerId,
-          invoice_id: firstInvoice.id,
-          base_amount_cents: String(baseCents),
-          surcharge_cents: String(surchargeCents),
-          surcharge_invoice_id: surchargeCents > 0 ? firstInvoice.id : "",
-          surcharge_label: feeDescription,
-          alloc_count: String(allocChunks.length),
-          ...allocMeta,
-        },
-      }, {
-        idempotencyKey:
-          `inv-pay-${firstInvoice.id}-${baseCents}-${surchargeCents}-${method}-${save_payment_method ? "save" : "nosave"}-${userId}`,
-      });
+            })),
+            ...(surchargeCents > 0
+              ? [{
+                price_data: {
+                  currency: "usd",
+                  unit_amount: surchargeCents,
+                  product_data: {
+                    name: feeDescription,
+                    description: "Avoid this fee by paying with a bank account (ACH).",
+                  },
+                },
+                quantity: 1,
+              }]
+              : []),
+          ],
+          mode: "payment",
+          payment_method_types: method === "ach" ? ["us_bank_account"] : ["card"],
+          // Keeping the method on file is opt-in per charge. `setup_future_usage`
+          // is what makes Stripe retain it; the webhook copies it into
+          // customer_payment_methods once the charge succeeds.
+          ...(save_payment_method && payerStripeId
+            ? { payment_intent_data: { setup_future_usage: "off_session" as const } }
+            : {}),
+          success_url: `${origin}${returnPath}?payment=success`,
+          cancel_url: `${origin}${returnPath}/collect-payment`,
+          metadata: {
+            type: "invoice_payment_batch",
+            company_id: companyId,
+            save_pm: save_payment_method && payerStripeId ? "1" : "",
+            customer_id: payerId,
+            invoice_id: firstInvoice.id,
+            base_amount_cents: String(baseCents),
+            surcharge_cents: String(surchargeCents),
+            surcharge_invoice_id: surchargeCents > 0 ? firstInvoice.id : "",
+            surcharge_label: feeDescription,
+            alloc_count: String(allocChunks.length),
+            ...allocMeta,
+          },
+        }, {
+          idempotencyKey:
+            `inv-pay-${firstInvoice.id}-${baseCents}-${surchargeCents}-${method}-${save_payment_method ? "save" : "nosave"}-${userId}`,
+        });
+      } catch (sessionErr) {
+        if (chargeAttemptLeftNoMoneyInFlight("checkout_session", { error: sessionErr })) {
+          await releaseIssuedDrafts(issued);
+        }
+        throw sessionErr;
+      }
 
       return new Response(
         JSON.stringify({ success: true, settled: false, url: session.url, amount_cents: totalCents }),

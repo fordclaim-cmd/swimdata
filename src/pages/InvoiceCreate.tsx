@@ -38,6 +38,8 @@ import NewClientDialog from "@/components/NewClientDialog";
 import { MoneyInput } from "@/components/ui/money-input";
 import { toCents, toDollars, toNumber } from "@/lib/money";
 import { billableQuoteLines } from "../../supabase/functions/_shared/quote-lines";
+// The delete rule manage-invoices enforces, so the button is offered only where the server allows it.
+import { invoiceDeleteBlocker } from "../../supabase/functions/_shared/invoice-delete";
 
 interface LineItemInput {
   description: string;
@@ -854,6 +856,12 @@ export default function InvoiceCreate() {
     return null;
   };
 
+  // Delete is only for the owner's draft that never took or started taking
+  // money. A draft that has been charged is issued, so it reads as sent here.
+  // Anything else is voided from the invoice page, which keeps the record. The
+  // server re-checks, including payments rows this screen cannot see.
+  const canDeleteInvoice = !!editId && !!editData && isAdmin && invoiceDeleteBlocker(editData) === null;
+
   const handleDelete = async () => {
     if (!editId) return;
     try {
@@ -868,6 +876,9 @@ export default function InvoiceCreate() {
       navigate("/invoices");
     } catch (err: any) {
       toast({ title: "Error", description: err.message, variant: "destructive" });
+      // A refused delete usually means this screen is stale (a payment was
+      // recorded since it loaded), so reload the invoice, which hides Delete.
+      queryClient.invalidateQueries({ queryKey: ["invoice-edit", editId] });
     }
   };
 
@@ -928,7 +939,7 @@ export default function InvoiceCreate() {
             {editId ? "Edit Invoice" : "New Invoice"}
           </span>
         </div>
-        {editId && (
+        {canDeleteInvoice && (
           <button
             onClick={() => {
               if (deleteConfirm) { handleDelete(); } else { setDeleteConfirm(true); setTimeout(() => setDeleteConfirm(false), 3000); }
@@ -1869,7 +1880,7 @@ export default function InvoiceCreate() {
       )}>
         <div className="w-full px-8 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            {editId && (
+            {canDeleteInvoice && (
               <button
                 onClick={() => {
                   if (deleteConfirm) { handleDelete(); } else { setDeleteConfirm(true); setTimeout(() => setDeleteConfirm(false), 3000); }
