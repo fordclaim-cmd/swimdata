@@ -347,15 +347,21 @@ describe("hosted Stripe invoices reach the payments ledger without undoing refun
 
   it("sync nets recorded refunds before it writes, and never takes Stripe's gross as the floor", () => {
     const block = sync();
-    const update = at(block, ".update(updateData)", "sync");
-    expect(at(block, "readHostedInvoiceLedger(", "sync")).toBeLessThan(update);
-    expect(at(block, "hostedInvoiceSettlement(", "sync")).toBeLessThan(update);
+    const update = at(block, ".update({", "sync");
+    // The invoice is read first, then its ledger (see ORDERING in hosted-invoice-payments.ts).
+    const ledgerRead = at(block, "readHostedInvoiceLedger(", "sync", at(block, '.from("invoices")', "sync"));
+    const settle = at(block, "hostedInvoiceSettlement(", "sync", ledgerRead);
+    // Sync writes only the shared merge's patch (IP-16, pinned by invoice-writes-wired.test.ts),
+    // and the merge is handed Stripe's figure NET of the recorded refunds, or nothing for held money.
+    const merge = at(block, "mergeStripeInvoiceSync(", "sync", settle);
+    expect(merge).toBeLessThan(update);
+    const mergeCall = block.slice(merge, block.indexOf("});", merge));
+    expect(mergeCall).toContain('amount_paid: settlement.kind === "apply" ? settlement.netStripeCents : 0,');
+    expect(mergeCall).toContain("refunds_netted: true");
+    expect(mergeCall, "sync hands the merge Stripe's gross").not.toContain("stripeInv.amount_paid");
     expect(block).not.toContain("Math.max(localPaid, stripeInv.amount_paid)");
-    expect(block.slice(update)).toContain('.eq("amount_paid", inv.amount_paid)');
-    expect(block.slice(update)).toContain('.eq("status", inv.status)');
-    at(block, "hostedInvoiceSyncStatus(", "sync");
-    // paid_at only when this sync writes "paid". (Spelled on nextStatus: invoice-delete.test.ts counts `updateData.status =`.)
-    at(block, 'if (nextStatus === "paid")', "sync");
+    // A compare-and-set on the invoice as read: a refund or payment since moves updated_at.
+    expect(block.slice(update)).toContain('.eq("updated_at", inv.updated_at)');
     const saved = at(block, "syncUpdateErr", "sync");
     expect(at(block, "bookHostedInvoicePayments(", "sync", saved)).toBeGreaterThan(saved);
     // IP-01: held money is never linked to a void invoice. The hold branch books

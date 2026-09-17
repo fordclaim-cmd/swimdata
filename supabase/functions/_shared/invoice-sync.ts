@@ -26,6 +26,11 @@
  * collected and a total it finalized, and can move a status forward where the
  * two agree; it never takes away what was recorded here.
  *
+ * Sync hands this Stripe's amount_paid NET of the refunds recorded on the
+ * hosted invoice's own payments rows, and nothing for money held off a void
+ * invoice (XC-06, hosted-invoice-payments.ts), with refunds_netted set. Only
+ * then may new money land on a refunded or written-off invoice.
+ *
  * No imports, like invoice-payable.ts, so src/test/edge-money/invoice-sync.test.ts
  * can test it directly.
  */
@@ -96,6 +101,18 @@ export interface StripeInvoiceForSync {
   amount_paid: number | null | undefined;
   /** status_transitions.paid_at, unix seconds. */
   paid_at_unix: number | null | undefined;
+  /**
+   * True when amount_paid is already NET of the refunds recorded here on this
+   * Stripe invoice's own payments rows (hosted-invoice-payments.ts
+   * hostedInvoiceSettlement, XC-06), and nothing when the money is held.
+   *
+   * Stripe's gross amount_paid never goes down for a refund, which is why a
+   * refunded invoice keeps its own figure against it. A netted figure does go
+   * down, so money it shows above the figure here is a NEW payment Stripe
+   * collected: it lands, and a refunded or written-off invoice's status follows
+   * the money again, as the webhook's invoice.paid applies it.
+   */
+  refunds_netted?: boolean;
 }
 
 export interface InvoiceSyncPatch {
@@ -136,14 +153,20 @@ export function mergeStripeInvoiceSync(local: LocalInvoiceForSync, stripe: Strip
   // nothing; a twin that is open or paid can hold money even when the invoice
   // here is still a draft, because the write that would have issued it here
   // failed after Stripe finalized it. A refund recorded here is the other
-  // exception, since Stripe's amount_paid never goes down for one.
+  // exception, since Stripe's gross amount_paid never goes down for one; a
+  // figure already netted of the recorded refunds does (XC-06).
+  const netted = stripe.refunds_netted === true;
+  const stripePaid = cents(stripe.amount_paid);
   const eitherDraft = localStatus === "draft" || stripeStatus === "draft";
   const amount_due = eitherDraft ? localDue : Math.max(localDue, cents(stripe.amount_due));
   const amount_paid =
-    stripeStatus === "draft" || (typeof localStatus === "string" && REFUND_STATUSES.has(localStatus))
+    stripeStatus === "draft" || (typeof localStatus === "string" && REFUND_STATUSES.has(localStatus) && !netted)
       ? localPaid
-      : Math.max(localPaid, cents(stripe.amount_paid));
+      : Math.max(localPaid, stripePaid);
   const patch: InvoiceSyncPatch = { amount_due, amount_paid };
+  // A new payment on a refunded or written-off invoice: Stripe's netted figure
+  // is above the one here. Void never recovers; its money is held (IP-01).
+  const recovered = netted && stripeStatus !== "draft" && stripePaid > localPaid && localStatus !== "void";
 
   const unchanged = (message: string): InvoiceSyncMerge => ({
     patch,
@@ -157,7 +180,7 @@ export function mergeStripeInvoiceSync(local: LocalInvoiceForSync, stripe: Strip
   };
 
   // ── Status ──
-  if (typeof localStatus === "string" && LOCAL_ONLY_STATUSES.has(localStatus)) {
+  if (typeof localStatus === "string" && LOCAL_ONLY_STATUSES.has(localStatus) && !recovered) {
     return unchanged(
       `Amounts synced. This invoice is ${localStatus.replace("_", " ")} here, which Stripe does not track, so the status was left unchanged.`,
     );

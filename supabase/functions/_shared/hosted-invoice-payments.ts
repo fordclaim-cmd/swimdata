@@ -20,6 +20,9 @@
  * the refunds recorded on this Stripe invoice's own payments rows. Only those:
  * a portal payment or a Charge Card on the same invoice is not in Stripe's
  * hosted figure, and its refund is already out of the local amount_paid.
+ * Sync hands that net figure to invoice-sync.ts mergeStripeInvoiceSync
+ * (refunds_netted), which decides the status Sync writes (IP-16); the webhook
+ * writes hostedInvoiceSettlement's own status.
  *
  * ORDERING. Both refund writers move the ledger before the invoice. A hosted
  * writer that reads the invoice FIRST, then the ledger, and compare-and-sets on
@@ -272,19 +275,4 @@ export function hostedInvoiceSettlement(input: {
     : null;
   const changed = raisesPaid || (status !== null && status !== input.localStatus);
   return { kind: "apply", netStripeCents, amountPaid, raisesPaid, status, changed };
-}
-
-/**
- * The status Sync writes. Stripe's non-money decisions (void, uncollectible,
- * draft) pass through as they always have; the caller still refuses to demote
- * an issued invoice to draft. The money statuses (sent, partial, paid) come
- * from the merged, refund-netted figures and never from Stripe's word alone.
- */
-export function hostedInvoiceSyncStatus(
-  mappedStatus: "draft" | "sent" | "partial" | "paid" | "void" | "bad_debt" | null,
-  settlement: HostedInvoiceSettlement,
-): "draft" | "sent" | "partial" | "paid" | "void" | "bad_debt" | null {
-  if (settlement.kind === "hold" || mappedStatus === null) return null;
-  if (mappedStatus === "void" || mappedStatus === "bad_debt" || mappedStatus === "draft") return mappedStatus;
-  return settlement.status;
 }
