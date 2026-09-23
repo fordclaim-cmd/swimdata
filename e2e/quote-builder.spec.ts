@@ -1104,10 +1104,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("a fractional quantity is saved as typed", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Unconfirmed bug T-quote-builder-2: the Quantity field parses with parseInt, so a quantity of 1.5 is saved as 1",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const page = await openPage(browser, "owner");
@@ -1603,7 +1599,7 @@ test.describe("quote builder, desktop", () => {
   test("assigning a sales person is saved without rewriting who created the quote", async ({ browser }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-builder-13: the Sales person select saves by rewriting quotes.created_by, which moves the Created by filter to the sales person",
+      "Known bug T-quote-builder-13: a sales person is saved (without touching quotes.created_by) only once migration 20260923120000 (quotes.salesperson_id) is applied",
     );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
@@ -2091,10 +2087,6 @@ test.describe("quote builder, desktop", () => {
   test("the quote page shows the draft, Print or Save PDF carries the whole quote, View as Client previews it, and the client link opens the client", async ({
     browser,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-22: Print or Save PDF prints the raw '[OPTIONAL] ' prefix and leaves out the contract, the required deposit and the company name",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const contract = `${fx.tag} print contract`;

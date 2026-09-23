@@ -898,7 +898,7 @@ test.describe("work order -> quote (desktop)", () => {
   }, testInfo) => {
     test.fail(
       testInfo.project.name === "chromium",
-      "Known bug T-chain-conversions-money-15, T-chain-conversions-money-16: an already-converted work order can be converted into a second quote, and a failed 'converted' update after the quote saves is not reported",
+      "Known bug T-chain-conversions-money-15: an already-converted work order can be converted into a second quote",
     );
     test.setTimeout(240_000);
     const fence = await Fence.install(page);

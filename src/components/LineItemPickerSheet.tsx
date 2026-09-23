@@ -35,9 +35,11 @@ interface LineItemPickerSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onItemsSelected: (items: PickedLineItem[]) => void;
+  /** Passed to the create sheet: quotes keep a fractional quantity (QT-30). */
+  allowDecimalQuantity?: boolean;
 }
 
-export default function LineItemPickerSheet({ open, onOpenChange, onItemsSelected }: LineItemPickerSheetProps) {
+export default function LineItemPickerSheet({ open, onOpenChange, onItemsSelected, allowDecimalQuantity = false }: LineItemPickerSheetProps) {
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [showCreate, setShowCreate] = useState(false);
@@ -192,6 +194,7 @@ export default function LineItemPickerSheet({ open, onOpenChange, onItemsSelecte
         open={showCreate}
         onOpenChange={setShowCreate}
         onSave={handleCreateSave}
+        allowDecimalQuantity={allowDecimalQuantity}
       />
     </>
   );

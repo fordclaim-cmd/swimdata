@@ -1555,10 +1555,6 @@ test.describe("deposits in the office (desktop)", () => {
   });
 
   test("the quote page and Collect Deposit agree on what has been paid", async ({ signedIn: page }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-29: the quote page reads quotes.deposit_paid_cents alone and misses a paid deposit invoice",
-    );
     test.setTimeout(120_000);
     await Outbound.install(page);
     const customer = await seedCustomer(page);

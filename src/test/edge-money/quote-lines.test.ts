@@ -6,6 +6,7 @@ import {
   OPTIONAL_QUOTE_LINE_PREFIX,
   billableQuoteLines,
   isOptionalQuoteLine,
+  splitQuoteLineDescription,
 } from "../../../supabase/functions/_shared/quote-lines";
 
 /**
@@ -112,5 +113,28 @@ describe("Create Invoice from a job", () => {
     );
     expect(invoiceCreate).toContain("billableQuoteLines(qli)");
     expect(invoiceCreate).not.toMatch(/\bqli\.map\(/);
+  });
+});
+
+describe("splitQuoteLineDescription (QT-31)", () => {
+  it("splits the name from the description on the first ': '", () => {
+    expect(splitQuoteLineDescription("Pump 2:1 Ratio: mounted on pad")).toEqual({
+      name: "Pump 2:1 Ratio",
+      description: "mounted on pad",
+      optional: false,
+    });
+  });
+
+  it("an add-on loses exactly one prefix, and keeps one written in its description", () => {
+    expect(splitQuoteLineDescription("[OPTIONAL] Heater: see [OPTIONAL] note")).toEqual({
+      name: "Heater",
+      description: "see [OPTIONAL] note",
+      optional: true,
+    });
+  });
+
+  it("a line with no ': ' is all name, and nothing is an empty name", () => {
+    expect(splitQuoteLineDescription("Labour")).toEqual({ name: "Labour", description: "", optional: false });
+    expect(splitQuoteLineDescription(null)).toEqual({ name: "", description: "", optional: false });
   });
 });
