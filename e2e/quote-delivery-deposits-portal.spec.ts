@@ -1197,7 +1197,7 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
   }) => {
     test.fail(
       true,
-      "Known bug T-quote-delivery-deposits-portal-25, T-quote-delivery-deposits-portal-26: Collect Deposit ignores Name on card, Save card and Change, loses the card fee after in-app navigation, and the phone quote page has no way to reach it",
+      "Known bug T-quote-delivery-deposits-portal-25: on this branch Collect Deposit still predates the QT-20 card-control fix on main (Name on card, Save card, Change); take main's test body and remove this marker when the lane merges",
     );
     test.setTimeout(150_000);
     await Outbound.install(owner);
@@ -1241,10 +1241,10 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
       await manager.getByRole("button", { name: "Collect D." }).click();
       await manager.waitForURL(new RegExp(`/quotes/${quote.id}/collect-deposit$`), { timeout: 30_000 });
       // Arriving from the quote page: QuoteDetail and DocumentCompanyHeader
-      // cache ["company-settings"] with narrow selects, and CollectDeposit
-      // reads the same key expecting `*` (cc_surcharge_pct above all). Checked
-      // softly here, then the page is reloaded so the charge itself runs on a
-      // fresh read either way.
+      // used to cache narrow company_settings selects under the key
+      // CollectDeposit reads expecting `*`, which lost cc_surcharge_pct (QT-21).
+      // Checked softly here, then the page is reloaded so the charge itself
+      // runs on a fresh read either way.
       const arrived = await manager
         .getByRole("heading", { name: `Collect Deposit for ${customer.name}` })
         .waitFor({ timeout: 20_000 })
@@ -1326,7 +1326,7 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
  * ══════════════════════════════════════════════════════════════════════════ */
 
 test.describe("deposits in the office (desktop)", () => {
-  test.skip(({ isMobile }) => isMobile, "Collect Deposit has no phone entry point; the phone path is covered by the checkout test.");
+  test.skip(({ isMobile }) => isMobile, "Desktop office flows; the phone path is covered by the checkout test.");
 
   test("a cash deposit writes one paid invoice, credits the quote, refuses a second, and shows on the quote page", async ({
     signedIn: page,

@@ -48,6 +48,7 @@ import { insertQuoteLineRows, replaceQuoteLineItems } from "@/lib/quote-line-ite
 import { removeStoredPaths } from "@/lib/storage-utils";
 // The one deposit rule every reader uses, edge functions included (QT-06).
 import { configuredDepositCents, requiredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
+import { billableQuoteLines } from "../../supabase/functions/_shared/quote-lines";
 import {
   DEPOSIT_DESCRIPTION_PREFILTER,
   depositDescriptionMatcher,
@@ -176,7 +177,10 @@ export default function QuoteDetail() {
   });
 
   const { data: companySettings } = useQuery({
-    queryKey: ["company-settings"],
+    // Not the bare ["company-settings"] key: that one holds the whole row for
+    // Collect Deposit and the invoice pages, and this narrow select stored
+    // under it cost Collect Deposit its card surcharge.
+    queryKey: ["company-settings", "quote-email"],
     queryFn: async () => {
       const { data, error: companySettingsError } = await supabase.from("company_settings").select("company_name, email").limit(1).single();
       if (companySettingsError) throw companySettingsError;
@@ -667,15 +671,13 @@ export default function QuoteDetail() {
   };
 
   const handleDelete = async () => {
-    const isOwner = quote?.created_by && user?.id === quote.created_by;
-    const isQuoteDraft = quote?.status === "draft";
-    const allowed = isAdmin || (isOwner && isQuoteDraft && !quote?.sent_at);
-    if (!allowed) {
+    // The database lets only the account owner delete a quote (role_fence_delete
+    // on quotes, 20260827120000). Offering Delete to the quote's creator on a
+    // manager seat only ever produced a refusal after the confirm (QT-28).
+    if (!isAdmin) {
       toast({
         title: "Cannot delete",
-        description: isOwner
-          ? "This quote has already been sent. Only an admin can delete it."
-          : "Only the quote's owner or an admin can delete it.",
+        description: "Only the account owner can delete a quote.",
         variant: "destructive",
       });
       return;
@@ -822,9 +824,10 @@ export default function QuoteDetail() {
   const isDraft = quote.status === "draft";
   // Approved, Archive and Convert to Job are all off once the quote became a job (XC-02).
   const isConverted = quoteWasConverted(quote);
-  const isQuoteOwner = !!quote.created_by && user?.id === quote.created_by;
-  // Hidden, not just refused, on a quote that money or a job came from (QT-05).
-  const canDeleteQuote = (isAdmin || (isQuoteOwner && isDraft && !quote.sent_at)) && !quoteDeleteBlocker(quote);
+  // Hidden, not just refused, on a quote that money or a job came from (QT-05),
+  // and offered to the account owner only, the one role the database lets
+  // delete a quote (QT-28).
+  const canDeleteQuote = isAdmin && !quoteDeleteBlocker(quote);
   const depositMode = quote.deposit_mode || "none";
   const depositAmountCents = requiredDepositCents(quote) ?? 0;
 
@@ -859,6 +862,12 @@ export default function QuoteDetail() {
                 </DropdownMenuItem>
                 <DropdownMenuItem onClick={handleCreateSimilar} disabled={acting}>
                   <Copy className="h-4 w-4 mr-2" /> Create Similar Quote
+                </DropdownMenuItem>
+                {/* The phone's only way to Collect Deposit (the desktop bar's
+                    button is hidden here); that screen says what can still be
+                    collected. */}
+                <DropdownMenuItem onClick={() => navigate(`/quotes/${id}/collect-deposit`)}>
+                  <CreditCard className="h-4 w-4 mr-2" /> Collect Deposit
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">Send as...</DropdownMenuLabel>
@@ -1249,9 +1258,9 @@ export default function QuoteDetail() {
                         }]);
                       }}
                     />
-                    <Button type="button" variant="outline" onClick={addEditLineItem} className="gap-1.5 text-primary border-primary/30 hover:bg-primary/5">
-                      Add Text
-                    </Button>
+                    {/* No "Add Text": a quote line is always priced (quantity > 0),
+                        so it only added another priced line. Free text belongs
+                        in the client message or the contract (QT-27). */}
                   </div>
 
                   {/* Totals area */}
@@ -1417,7 +1426,9 @@ export default function QuoteDetail() {
                     <div className="flex flex-col md:items-end gap-1.5">
                       <div className="flex justify-between w-full md:w-48 text-sm">
                         <span className="text-muted-foreground">Subtotal</span>
-                        <span>{formatCents(lineItems.reduce((s, li) => s + li.amount, 0))}</span>
+                        {/* Optional add-ons are listed but are not in amount_total,
+                            so they are not in the subtotal either (QT-24). */}
+                        <span>{formatCents(billableQuoteLines(lineItems).reduce((s, li) => s + li.amount, 0))}</span>
                       </div>
                       {quote.discount_amount > 0 && (
                         <div className="flex justify-between w-full md:w-48 text-sm">

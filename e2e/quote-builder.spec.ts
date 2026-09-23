@@ -1160,10 +1160,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("the Client view preview lists the lines being typed", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-4: the create form's Client view preview shows no lines and no discount, and 'Add Text' adds another priced line",
-    );
     const fx = await ensureFixture(browser);
     const page = await openPage(browser, "owner");
     const lineA = `${fx.tag} Preview pump`;
@@ -1178,14 +1174,12 @@ test.describe("quote builder, desktop", () => {
     await totalsInput(page, "Discount").fill("2.00");
     await totalsInput(page, "Discount").blur();
 
-    // "Add Text" promises a text-only line, not a third priced one.
-    await page.getByRole("button", { name: "Add Text" }).click();
-    await expect(page.getByPlaceholder(NAME_PH)).toHaveCount(3);
-    await expect
-      .soft(lineRow(page, 2).locator('input[type="number"], input[inputmode="decimal"]'), "'Add Text' adds an ordinary priced line")
-      .toHaveCount(0);
-    await lineRow(page, 2).getByRole("button", { name: "Remove" }).click();
-    await expect(page.getByPlaceholder(NAME_PH)).toHaveCount(2);
+    // A quote line is always priced, so there is no text-only line to offer:
+    // "Add Text" only ever added another priced line, and was removed (QT-27).
+    await expect(
+      page.getByRole("button", { name: "Add Text" }),
+      "'Add Text' offered a text line the quote can only store as a priced one",
+    ).toHaveCount(0);
 
     await page.getByRole("button", { name: "Change" }).click();
     const preview = page.getByRole("dialog").filter({ hasText: "Client Preview" });
@@ -1198,10 +1192,6 @@ test.describe("quote builder, desktop", () => {
   test("'Apply to all future quotes' saves the contract as the tenant default, without this run changing document_settings", async ({
     browser,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-5: 'Apply to all future quotes' is a checkbox wired to nothing, so ticking it never saves the contract as the default",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const page = await openPage(browser, "owner");
@@ -1613,7 +1603,7 @@ test.describe("quote builder, desktop", () => {
   test("assigning a sales person is saved without rewriting who created the quote", async ({ browser }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-builder-13: the Sales person select saves by rewriting quotes.created_by, which moves the Created by filter and Delete to the sales person",
+      "Known bug T-quote-builder-13: the Sales person select saves by rewriting quotes.created_by, which moves the Created by filter to the sales person",
     );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
@@ -1671,7 +1661,7 @@ test.describe("quote builder, desktop", () => {
   test("the line editor replaces the lines and totals; the footer subtotal leaves out the optional line", async ({ browser }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-builder-14: the line editor's footer Subtotal counts optional lines, and the editor's photo is kept only once migration 20260917120000 (quote_line_items.image_url) is applied",
+      "Known bug T-quote-builder-14: the editor's photo is kept only once migration 20260917120000 (quote_line_items.image_url) is applied",
     );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
@@ -1966,10 +1956,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("a manager offered Delete on their own unsent draft can actually delete it", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-19: the quote page offers Delete to the creator of an unsent draft whatever their role, but the database lets only the owner delete",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const managerSession = await session(browser, "manager");
