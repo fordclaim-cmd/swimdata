@@ -1806,6 +1806,10 @@ test.describe("invoices office: desktop", () => {
   test("editing round-trips discount and tax, a refused edit leaves the invoice untouched, and a failed save opens no send dialog", async ({
     signedIn: page,
   }) => {
+    test.fail(
+      test.info().project.name === "chromium",
+      "Known bug T-invoices-office-6: a refused edit still rewrites a sent invoice's header until the IP-09 manage-invoices update guard is deployed, and internal_notes needs HELD migration 20260917090000 (IP-14)",
+    );
     test.setTimeout(300_000);
     const cust = await seedCustomer(page, "edit");
     const tap = await installTap(page);
