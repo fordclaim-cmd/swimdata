@@ -44,7 +44,9 @@ const read = (rel: string): string => readFileSync(path.join(ROOT, rel), "utf8")
 /** Lower case, `--` comments dropped, whitespace collapsed; one string per statement. */
 function statements(sql: string): string[] {
   return sql
-    .split("\n")
+    // A CRLF checkout leaves \r on every line, and `.` stops short of it, so a
+    // comment would survive into the `;` split below.
+    .split(/\r?\n/)
     .map((line) => line.replace(/--.*$/, ""))
     .join(" ")
     .toLowerCase()

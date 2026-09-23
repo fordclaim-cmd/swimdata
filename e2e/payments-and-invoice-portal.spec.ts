@@ -44,9 +44,9 @@ import { invokeFunction, restSelect, restWrite } from "./fixtures/api";
  *
  * Each test creates its own customer named `E2E-PP-<project>-<run>-<n> ...`,
  * registers it for purging the instant it exists, and hangs every invoice,
- * payment, portal token and saved-method row off it. afterEach deletes
- * children first (payments, line items, tokens, methods, invoices) and the
- * customer last, whether the test passed or not. No assertion reads anything
+ * quote, payment, portal token and saved-method row off it. afterEach deletes
+ * children first (payments, line items, tokens, methods, quotes, invoices) and
+ * the customer last, whether the test passed or not. No assertion reads anything
  * this file did not create. Due dates are always in the future, so the hourly
  * reminder automation never picks a seeded invoice up.
  *
@@ -194,6 +194,7 @@ async function purgeCustomer(page: Page, customerId: string): Promise<string[]> 
       : []),
     { path: `client_portal_tokens?customer_id=eq.${customerId}`, fatal: true },
     { path: `customer_payment_methods?customer_id=eq.${customerId}`, fatal: true },
+    { path: `quotes?customer_id=eq.${customerId}`, fatal: true },
     { path: `invoices?customer_id=eq.${customerId}`, fatal: true },
     { path: `properties?customer_id=eq.${customerId}`, fatal: false },
     { path: `customers?id=eq.${customerId}`, fatal: true },
@@ -504,8 +505,17 @@ const GUARDED_FUNCTIONS: Record<string, { status: number; json: unknown }> = {
 interface StripeStubOptions {
   /** What stripe.confirmPayment reports. ACH commonly comes back "processing". */
   confirmStatus?: string;
-  /** The SetupIntent id stripe.confirmSetup reports as succeeded. */
+  /** The next_action stripe.confirmPayment reports with it, as for a "requires_action" bank payment. */
+  confirmNextAction?: unknown;
+  /**
+   * An error stripe.confirmPayment answers instead, as Stripe.js does for an
+   * intent that can no longer be confirmed (payment_intent_unexpected_state).
+   */
+  confirmError?: { code: string; message: string; paymentIntentStatus?: string };
+  /** The SetupIntent id stripe.confirmSetup reports. */
   setupIntentId?: string;
+  /** The status stripe.confirmSetup reports; "succeeded" unless a test says otherwise. */
+  setupStatus?: string;
 }
 
 /**
@@ -530,11 +540,34 @@ function stripeJsStub(o: StripeStubOptions): string {
       retrievePaymentIntent: () => Promise.resolve({}),
       confirmPayment: () => {
         window.__e2eConfirmPayment = (window.__e2eConfirmPayment || 0) + 1;
-        return Promise.resolve({ paymentIntent: { id: "pi_e2e_stub", status: ${JSON.stringify(o.confirmStatus ?? "processing")} } });
+        const confirmError = ${JSON.stringify(o.confirmError ?? null)};
+        if (confirmError) {
+          return Promise.resolve({
+            error: {
+              type: "invalid_request_error",
+              code: confirmError.code,
+              message: confirmError.message,
+              payment_intent: { id: "pi_e2e_stub", status: confirmError.paymentIntentStatus || "canceled" },
+            },
+          });
+        }
+        return Promise.resolve({
+          paymentIntent: {
+            id: "pi_e2e_stub",
+            status: ${JSON.stringify(o.confirmStatus ?? "processing")},
+            next_action: ${JSON.stringify(o.confirmNextAction ?? null)},
+          },
+        });
       },
       confirmSetup: () => {
         window.__e2eConfirmSetup = (window.__e2eConfirmSetup || 0) + 1;
-        return Promise.resolve({ setupIntent: { id: ${JSON.stringify(o.setupIntentId ?? "seti_e2e_stub")}, status: "succeeded", payment_method: "pm_e2e_stub" } });
+        return Promise.resolve({
+          setupIntent: {
+            id: ${JSON.stringify(o.setupIntentId ?? "seti_e2e_stub")},
+            status: ${JSON.stringify(o.setupStatus ?? "succeeded")},
+            payment_method: "pm_e2e_stub",
+          },
+        });
       },
       registerAppInfo: noop,
       _registerWrapper: noop,
@@ -719,6 +752,31 @@ async function portalSettled(calls: FnCall[], inFlight: () => number, quietMs = 
 
 const bankOption = (page: Page): Locator => vis(page.getByRole("button", { name: /Bank \(ACH\)/ }));
 const cardOption = (page: Page): Locator => vis(page.getByRole("button", { name: /Credit\/Debit Card/ }));
+
+/**
+ * What client-portal answers when the company's Stripe account refuses a bank
+ * intent (QT-11). Connected accounts are created asking for card payments only,
+ * so this is the ordinary answer on most tenants.
+ */
+const bankUnavailable = (): Reply => ({
+  status: 409,
+  json: {
+    error: "Bank payments aren't available online yet. Please pay by card.",
+    code: "payment_method_unavailable",
+    method: "us_bank_account",
+  },
+});
+
+const MICRODEPOSIT_URL = "https://payments.stripe.com/microdeposit/pacs_e2e";
+
+/** The next_action Stripe.js reports for a bank payment held until microdeposits verify the account. */
+const MICRODEPOSIT_NEXT_ACTION = {
+  type: "verify_with_microdeposits",
+  verify_with_microdeposits: { hosted_verification_url: MICRODEPOSIT_URL },
+};
+
+const confirmPaymentCount = (page: Page): Promise<number> =>
+  page.evaluate(() => (window as unknown as { __e2eConfirmPayment?: number }).__e2eConfirmPayment ?? 0);
 
 function portalSection(page: Page, heading: "Past due" | "Open" | "Paid"): Locator {
   return page.getByRole("heading", { name: heading, exact: true }).locator("xpath=ancestor::section[1]");
@@ -1549,10 +1607,6 @@ test.describe("portal: the homeowner's invoice list and invoice page", () => {
   test("the list groups invoices by what is actually owed and shows each card's balance", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-payments-and-invoice-portal-29, T-payments-and-invoice-portal-30: the portal lists fully refunded and written-off invoices under Open as money owed, and a part-paid card shows its total instead of its balance",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const token = await seedPortalToken(page, customer.id);
@@ -1733,10 +1787,6 @@ test.describe("portal: paying an invoice, intercepted", () => {
   test("switching Card off on the invoice form saves it, and the portal then offers no card", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-36: the portal ignores accept_card and accept_ach, so it offers and requests a card payment on an invoice with cards switched off",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const inv = await seedInvoice(page, customer.id, {
@@ -1801,6 +1851,37 @@ test.describe("portal: paying an invoice, intercepted", () => {
       .toEqual([]);
   });
 
+  test("an invoice with bank payments switched off offers only Card and asks for a card intent", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, true);
+    const token = await seedPortalToken(page, customer.id);
+    const inv = await seedInvoice(page, customer.id, {
+      label: `${tag} card only`,
+      cents: 6_000,
+      extra: { accept_card: true, accept_ach: false },
+    });
+
+    const outbound = await guardOutbound(page);
+    const portal = await interceptClientPortal(page, { handlers: { create_payment_intent: refused, confirm_payment: refused } });
+
+    await openPortalInvoice(page, token, inv);
+    await expect(cardOption(page).first(), "card payment should still be offered").toBeVisible({ timeout: 20_000 });
+    await expect.soft(bankOption(page), "the portal offers Bank on an invoice with bank payments switched off").toHaveCount(0);
+    await expect.poll(() => intentsFor(portal, inv.id).length, { timeout: 15_000 }).toBeGreaterThan(0);
+    expect(intentsFor(portal, inv.id)[0].body, "the first intent is not for the only accepted method").toMatchObject({
+      payment_method_type: "card",
+    });
+    expect
+      .soft(
+        intentsFor(portal, inv.id).filter((c) => c.body.payment_method_type === "us_bank_account").map((c) => c.body),
+        "a BANK payment intent was requested for an invoice that does not accept bank payments",
+      )
+      .toEqual([]);
+    expect(outbound.stripeLeaks).toEqual([]);
+  });
+
   test("a paid invoice asks for no payment intent, while an open one asks for a bank intent by default", async ({
     signedIn: page,
   }, testInfo) => {
@@ -1834,10 +1915,6 @@ test.describe("portal: paying an invoice, intercepted", () => {
   test("choosing to save the payment method after the form is ready reaches the server", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-38: ticking 'Save payment method' after the pay form loads sends nothing, so the intent never asks to save the method",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const token = await seedPortalToken(page, customer.id);
@@ -1894,10 +1971,6 @@ test.describe("portal: paying an invoice, intercepted", () => {
   test("a bank payment that comes back processing tells the homeowner so and does not offer Pay again", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-39: a bank payment that comes back 'processing' shows the homeowner nothing and turns Pay back on",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const token = await seedPortalToken(page, customer.id);
@@ -1944,6 +2017,399 @@ test.describe("portal: paying an invoice, intercepted", () => {
     expect.soft(offeredAgain, "Pay is offered again for a bank payment that is already processing").toBe(false);
     expect(outbound.stripeLeaks).toEqual([]);
   });
+
+  test("a second tab whose form was cancelled because a bank payment is clearing explains it instead of failing", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, true);
+    const token = await seedPortalToken(page, customer.id);
+    const inv = await seedInvoice(page, customer.id, { label: `${tag} second tab`, cents: 5_000 });
+
+    // This page stands in for the second tab. The first tab's bank payment went
+    // to processing, and confirm_payment cancelled every other open portal intent
+    // for the invoice, including the one this form holds, so Stripe.js refuses
+    // to confirm it. Asked again, create_payment_intent answers that the whole
+    // balance is clearing. The cancel itself happens inside client-portal against
+    // Stripe and is pinned by invoice-payable.test.ts and its wiring test.
+    const outbound = await guardOutbound(page, {
+      confirmError: {
+        code: "payment_intent_unexpected_state",
+        message: "This PaymentIntent's payment_method could not be updated because it has a status of canceled.",
+        paymentIntentStatus: "canceled",
+      },
+    });
+    let cancelled = false;
+    const portal = await interceptClientPortal(page, {
+      handlers: {
+        create_payment_intent: () =>
+          cancelled
+            ? {
+                status: 409,
+                json: {
+                  error:
+                    "A bank payment for this invoice is still processing. Bank payments can take a few business days to clear, and nothing more is due until it does.",
+                  code: "invoice_payment_in_flight",
+                  in_flight_cents: 5_000,
+                },
+              }
+            : {
+                status: 200,
+                json: {
+                  client_secret: `pi_e2e_${RUN}_secret_stub`,
+                  payment_intent_id: `pi_e2e_${RUN}`,
+                  base_amount_cents: 5_000,
+                  surcharge_cents: 0,
+                  surcharge_pct: 0,
+                  total_amount_cents: 5_000,
+                },
+              },
+        confirm_payment: refused,
+      },
+    });
+
+    const inFlight = trackPortalInFlight(page);
+    await openPortalInvoice(page, token, inv);
+    const pay = vis(page.getByRole("button", { name: /^Pay \$50\.00$/ }));
+    await expect(pay.first(), "the pay form never rendered").toBeEnabled({ timeout: 20_000 });
+    await portalSettled(portal, inFlight);
+    const intentsBefore = intentsFor(portal, inv.id).length;
+    const readsBefore = portal.filter((c) => c.action === "get_invoice").length;
+
+    cancelled = true;
+    await pay.first().click();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __e2eConfirmPayment?: number }).__e2eConfirmPayment ?? 0), {
+        message: "Pay did not reach stripe.confirmPayment",
+      })
+      .toBe(1);
+
+    await expect
+      .soft(
+        vis(page.locator("aside").getByText(/still processing/i)).first(),
+        "a form cancelled because a bank payment is clearing does not say so",
+      )
+      .toBeVisible({ timeout: 15_000 });
+    expect.soft(portal.filter((c) => c.action === "get_invoice").length, "the invoice was not read again").toBeGreaterThan(readsBefore);
+    expect.soft(intentsFor(portal, inv.id).length, "no new intent was asked for after the cancelled one").toBeGreaterThan(intentsBefore);
+    await page.waitForTimeout(1_500);
+    await expect.soft(vis(page.getByText("Payment failed", { exact: true })), "a cancelled form is reported as a failed payment").toHaveCount(0);
+    await expect.soft(vis(page.getByRole("button", { name: /^Pay \$/ })), "Pay is offered again while a payment is clearing").toHaveCount(0);
+    expect(callsOf(portal, "confirm_payment"), "a refused confirm was reported to the server").toEqual([]);
+    expect(outbound.stripeLeaks).toEqual([]);
+  });
+
+  test("reopening an invoice whose bank payment is still clearing explains it instead of an error", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, true);
+    const token = await seedPortalToken(page, customer.id);
+    const inv = await seedInvoice(page, customer.id, { label: `${tag} clearing`, cents: 5_000 });
+
+    const outbound = await guardOutbound(page);
+    // What create_payment_intent answers while a processing intent covers the
+    // whole balance. The Stripe list behind it cannot be driven from here.
+    const portal = await interceptClientPortal(page, {
+      handlers: {
+        create_payment_intent: () => ({
+          status: 409,
+          json: {
+            error:
+              "A bank payment for this invoice is still processing. Bank payments can take a few business days to clear, and nothing more is due until it does.",
+            code: "invoice_payment_in_flight",
+            in_flight_cents: 5_000,
+          },
+        }),
+        confirm_payment: refused,
+      },
+    });
+
+    await openPortalInvoice(page, token, inv);
+    await expect.poll(() => intentsFor(portal, inv.id).length, { timeout: 15_000 }).toBeGreaterThan(0);
+    // In the invoice's own pay panel, not a toast: the old page put the same
+    // server text in an "Error" toast and left the panel spinning.
+    await expect
+      .soft(
+        vis(page.locator("aside").getByText(/still processing/i)).first(),
+        "an invoice whose bank payment is clearing does not say so",
+      )
+      .toBeVisible({ timeout: 10_000 });
+    await page.waitForTimeout(1_500);
+    await expect.soft(vis(page.getByRole("button", { name: /^Pay \$/ })), "Pay is offered while a payment is clearing").toHaveCount(0);
+    await expect
+      .soft(vis(page.getByText("Preparing secure payment…")), "the page spins for ever on a payment that is clearing")
+      .toHaveCount(0);
+    await expect.soft(vis(page.getByText("Error", { exact: true })), "a clearing payment is reported as an error").toHaveCount(0);
+    expect(outbound.stripeLeaks).toEqual([]);
+  });
+
+  test("a company that cannot take bank payments is offered the invoice by card instead of an error", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, true);
+    const token = await seedPortalToken(page, customer.id);
+    const inv = await seedInvoice(page, customer.id, { label: `${tag} bank refused`, cents: 5_000 });
+
+    const outbound = await guardOutbound(page);
+    // The card answer carries a 3% fee so the Pay button proves it is the card
+    // intent's total on screen.
+    const portal = await interceptClientPortal(page, {
+      handlers: {
+        create_payment_intent: (body) =>
+          body.payment_method_type === "us_bank_account"
+            ? bankUnavailable()
+            : {
+                status: 200,
+                json: {
+                  client_secret: `pi_e2e_${RUN}_card_secret_stub`,
+                  payment_intent_id: `pi_e2e_${RUN}_card`,
+                  base_amount_cents: 5_000,
+                  surcharge_cents: 150,
+                  surcharge_pct: 3,
+                  total_amount_cents: 5_150,
+                },
+              },
+        confirm_payment: refused,
+      },
+    });
+
+    await openPortalInvoice(page, token, inv);
+    await expect
+      .poll(() => intentsFor(portal, inv.id).filter((c) => c.body.payment_method_type === "card").length, {
+        timeout: 20_000,
+        message: "a refused bank intent was not followed by a card intent, so the panel spins for ever",
+      })
+      .toBeGreaterThan(0);
+    await expect(vis(page.getByRole("button", { name: /^Pay \$51\.50$/ })).first(), "the card pay form never rendered").toBeVisible({
+      timeout: 20_000,
+    });
+    await expect(bankOption(page), "Bank is still offered after Stripe refused it").toHaveCount(0);
+    await expect(vis(page.getByText(/Bank payments aren't available online for/)).first()).toBeVisible();
+    await expect(vis(page.getByText("Preparing secure payment…"))).toHaveCount(0);
+    await expect(vis(page.getByText("Error", { exact: true })), "a refused bank method is reported as an error").toHaveCount(0);
+    expect(outbound.stripeLeaks).toEqual([]);
+  });
+
+  test("a bank payment waiting on microdeposit verification says so and posts no confirm", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, true);
+    const token = await seedPortalToken(page, customer.id);
+    const inv = await seedInvoice(page, customer.id, { label: `${tag} microdeposits`, cents: 5_000 });
+
+    const outbound = await guardOutbound(page, { confirmStatus: "requires_action", confirmNextAction: MICRODEPOSIT_NEXT_ACTION });
+    const portal = await interceptClientPortal(page, {
+      handlers: {
+        create_payment_intent: () => ({
+          status: 200,
+          json: {
+            client_secret: `pi_e2e_${RUN}_secret_stub`,
+            payment_intent_id: `pi_e2e_${RUN}`,
+            base_amount_cents: 5_000,
+            surcharge_cents: 0,
+            surcharge_pct: 0,
+            total_amount_cents: 5_000,
+          },
+        }),
+        confirm_payment: refused,
+      },
+    });
+
+    await openPortalInvoice(page, token, inv);
+    const pay = vis(page.getByRole("button", { name: /^Pay \$50\.00$/ }));
+    await expect(pay.first(), "the pay form never rendered").toBeEnabled({ timeout: 20_000 });
+    await pay.first().click();
+    await expect.poll(() => confirmPaymentCount(page), { message: "Pay did not reach stripe.confirmPayment" }).toBe(1);
+
+    await expect(
+      vis(page.getByText(/This bank payment hasn't gone through yet/)).first(),
+      "a bank payment waiting on microdeposits shows the homeowner nothing",
+    ).toBeVisible({ timeout: 6_000 });
+    await expect(vis(page.getByRole("link", { name: "Verify your bank account" })).first()).toHaveAttribute("href", MICRODEPOSIT_URL);
+    await page.waitForTimeout(1_500);
+    expect(callsOf(portal, "confirm_payment"), "a payment that moved no money was confirmed to the server").toEqual([]);
+    await expect(pay, "Pay is offered again for a payment waiting on verification").toHaveCount(0);
+    await expect(bankOption(page)).toHaveCount(0);
+    await expect(cardOption(page), "Card is offered beside a bank payment that will still go through").toHaveCount(0);
+    expect(outbound.stripeLeaks).toEqual([]);
+  });
+});
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * 7b. The homeowner paying a quote deposit, intercepted
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+test.describe("portal: paying a quote deposit, intercepted", () => {
+  test.skip(({ isMobile }) => isMobile, "desktop portal flow in the coverage plan");
+
+  test.afterEach(async ({ page }) => {
+    await drain(page);
+  });
+
+  /**
+   * A sent quote with a 25% deposit of $400.00, so $100.00 is due. Only get_quote
+   * reaches the real function; it reads this row and the tenant's deposit ledger.
+   */
+  async function seedDepositQuote(page: Page, customerId: string, subject: string): Promise<string> {
+    const seeded = await restWrite(page, "POST", "quotes?select=id", {
+      customer_id: customerId,
+      subject,
+      status: "sent",
+      sent_at: new Date().toISOString(),
+      amount_total: 40_000,
+      deposit_mode: "deposit",
+      deposit_type: "percent",
+      deposit_value: 25,
+    });
+    expect(seeded.status, `could not seed a quote: ${seeded.status} ${seeded.text.slice(0, 300)}`).toBeLessThan(300);
+    return (seeded.json as Array<{ id: string }>)[0].id;
+  }
+
+  // What create_deposit_payment_intent answers at a 3% card surcharge. The
+  // tenant's own rate cannot be set from here, so the figures are the server's
+  // shape with a fee in it.
+  const depositIntentReply = (body: JsonObject): Reply => {
+    const card = body.payment_method_type === "card";
+    return {
+      status: 200,
+      json: {
+        client_secret: `pi_e2e_${RUN}_${card ? "card" : "bank"}_secret_stub`,
+        payment_intent_id: `pi_e2e_${RUN}_${card ? "card" : "bank"}`,
+        amount: 10_000,
+        base_amount_cents: 10_000,
+        surcharge_cents: card ? 300 : 0,
+        surcharge_pct: 3,
+        total_amount_cents: card ? 10_300 : 10_000,
+      },
+    };
+  };
+
+  const depositConfirmRefused = (): Reply => ({ status: 409, json: { error: "Payments are paused in this test run", code: "e2e_blocked" } });
+
+  async function openPortalQuote(page: Page, token: string, quoteId: string, subject: string): Promise<void> {
+    await page.goto(`/portal/${token}?quote=${quoteId}`);
+    await expect(vis(page.getByRole("heading", { name: subject, exact: true })).first()).toBeVisible({ timeout: 30_000 });
+  }
+
+  test("a deposit asks for a bank intent by default, and choosing Card shows and charges the card fee", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, true);
+    const token = await seedPortalToken(page, customer.id);
+    const subject = `${tag} Deposit quote`;
+    const quoteId = await seedDepositQuote(page, customer.id, subject);
+
+    const outbound = await guardOutbound(page);
+    const portal = await interceptClientPortal(page, {
+      handlers: {
+        get_quote: () => "fallback",
+        create_deposit_payment_intent: depositIntentReply,
+        confirm_deposit_payment: depositConfirmRefused,
+      },
+    });
+    const depositIntents = () => callsOf(portal, "create_deposit_payment_intent").filter((c) => c.body.quote_id === quoteId);
+
+    await openPortalQuote(page, token, quoteId, subject);
+    await expect.poll(() => depositIntents().length, { timeout: 15_000 }).toBeGreaterThan(0);
+    expect(depositIntents()[0].body, "the deposit intent was asked for with no method, so the server charged a card").toMatchObject({
+      payment_method_type: "us_bank_account",
+      save_method: false,
+    });
+    await expect(vis(page.getByRole("button", { name: /^Pay \$100\.00$/ })).first(), "the bank pay form never rendered").toBeVisible({
+      timeout: 20_000,
+    });
+
+    await cardOption(page).first().click();
+    await expect.poll(() => depositIntents().filter((c) => c.body.payment_method_type === "card").length, { timeout: 15_000 }).toBeGreaterThan(0);
+    await expect(
+      vis(page.getByRole("button", { name: /^Pay \$103\.00$/ })).first(),
+      "the card pay form does not say it charges the card fee",
+    ).toBeVisible({ timeout: 20_000 });
+    await expect(vis(page.getByText("3% Card Fee", { exact: true })).first()).toBeVisible();
+    expect(outbound.stripeLeaks).toEqual([]);
+  });
+
+  test("a company that cannot take bank payments is offered the deposit by card instead of an error", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, true);
+    const token = await seedPortalToken(page, customer.id);
+    const subject = `${tag} Deposit quote, bank refused`;
+    const quoteId = await seedDepositQuote(page, customer.id, subject);
+
+    const outbound = await guardOutbound(page);
+    const portal = await interceptClientPortal(page, {
+      handlers: {
+        get_quote: () => "fallback",
+        create_deposit_payment_intent: (body) =>
+          body.payment_method_type === "us_bank_account" ? bankUnavailable() : depositIntentReply(body),
+        confirm_deposit_payment: depositConfirmRefused,
+      },
+    });
+    const depositIntents = () => callsOf(portal, "create_deposit_payment_intent").filter((c) => c.body.quote_id === quoteId);
+
+    await openPortalQuote(page, token, quoteId, subject);
+    await expect
+      .poll(() => depositIntents().filter((c) => c.body.payment_method_type === "card").length, {
+        timeout: 20_000,
+        message: "a refused bank intent was not followed by a card intent, so the deposit panel spins for ever",
+      })
+      .toBeGreaterThan(0);
+    await expect(vis(page.getByRole("button", { name: /^Pay \$103\.00$/ })).first(), "the card pay form never rendered").toBeVisible({
+      timeout: 20_000,
+    });
+    await expect(bankOption(page), "Bank is still offered after Stripe refused it").toHaveCount(0);
+    await expect(vis(page.getByText(/Bank payments aren't available online for/)).first()).toBeVisible();
+    await expect(vis(page.getByText("Preparing secure payment…"))).toHaveCount(0);
+    await expect(vis(page.getByText("Error", { exact: true })), "a refused bank method is reported as an error").toHaveCount(0);
+    expect(outbound.stripeLeaks).toEqual([]);
+  });
+
+  // Bank is the deposit default, and nothing cancels a deposit form. A bank
+  // payment held for microdeposits that the page ignored left Pay and Card on
+  // screen, and paying by card then would take the deposit twice once the bank
+  // account was verified (QT-11).
+  test("a bank deposit waiting on microdeposit verification says so and posts no confirm", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, true);
+    const token = await seedPortalToken(page, customer.id);
+    const subject = `${tag} Deposit quote, microdeposits`;
+    const quoteId = await seedDepositQuote(page, customer.id, subject);
+
+    const outbound = await guardOutbound(page, { confirmStatus: "requires_action", confirmNextAction: MICRODEPOSIT_NEXT_ACTION });
+    const portal = await interceptClientPortal(page, {
+      handlers: {
+        get_quote: () => "fallback",
+        create_deposit_payment_intent: depositIntentReply,
+        confirm_deposit_payment: depositConfirmRefused,
+      },
+    });
+
+    await openPortalQuote(page, token, quoteId, subject);
+    const pay = vis(page.getByRole("button", { name: /^Pay \$100\.00$/ }));
+    await expect(pay.first(), "the bank pay form never rendered").toBeEnabled({ timeout: 20_000 });
+    await pay.first().click();
+    await expect.poll(() => confirmPaymentCount(page), { message: "Pay did not reach stripe.confirmPayment" }).toBe(1);
+
+    await expect(
+      vis(page.getByText(/This bank payment hasn't gone through yet/)).first(),
+      "a bank deposit waiting on microdeposits shows the homeowner nothing",
+    ).toBeVisible({ timeout: 6_000 });
+    await expect(vis(page.getByRole("link", { name: "Verify your bank account" })).first()).toHaveAttribute("href", MICRODEPOSIT_URL);
+    await page.waitForTimeout(1_500);
+    expect(callsOf(portal, "confirm_deposit_payment"), "a payment that moved no money was confirmed to the server").toEqual([]);
+    await expect(pay, "Pay is offered again for a deposit waiting on verification").toHaveCount(0);
+    await expect(bankOption(page)).toHaveCount(0);
+    await expect(cardOption(page), "Card is offered beside a bank deposit that will still go through").toHaveCount(0);
+    expect(outbound.stripeLeaks).toEqual([]);
+  });
 });
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -1970,10 +2436,6 @@ test.describe("portal: the wallet, intercepted", () => {
   const setupRefused = (): Reply => ({ status: 409, json: { error: "Adding a method is switched off in this test run", code: "e2e_blocked" } });
 
   test("a wallet that fails to load says so instead of looking empty", async ({ signedIn: page }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-40: a failed wallet read is shown as an empty wallet",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const token = await seedPortalToken(page, customer.id);
@@ -2051,10 +2513,6 @@ test.describe("portal: the wallet, intercepted", () => {
   test("a method saved in the wallet is handed to the office, as the page promises", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-41: a method saved in the portal wallet is never recorded in customer_payment_methods, so autopay and Collect Payment can never use it",
-    );
     // This checks that the browser reports the saved SetupIntent. A fix that
     // records the method from a setup_intent webhook instead would not be seen
     // here (no real Stripe traffic), so this check would need rewriting then.
@@ -2104,6 +2562,44 @@ test.describe("portal: the wallet, intercepted", () => {
           "to the server, so no customer_payment_methods row exists for autopay or Collect Payment to use",
       })
       .toBeGreaterThan(0);
+    expect(outbound.stripeLeaks).toEqual([]);
+  });
+
+  // A bank account entered by hand ends in microdeposits, and nothing records it
+  // once verified, so it never reaches the office. The page said nothing at all
+  // (IP-26).
+  test("a bank account that still needs verifying is not called saved", async ({ signedIn: page }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, true);
+    const token = await seedPortalToken(page, customer.id);
+    const setupIntentId = `seti_e2e_${RUN}_${sequence}`;
+
+    const outbound = await guardOutbound(page, { setupIntentId, setupStatus: "requires_action" });
+    const portal = await interceptClientPortal(page, {
+      handlers: {
+        wallet: () => ({ status: 200, json: { methods: [] } }),
+        create_setup_intent: () => ({
+          status: 200,
+          json: { client_secret: `${setupIntentId}_secret_stub`, setup_intent_id: setupIntentId },
+        }),
+        record_saved_method: () => ({ status: 200, json: { status: "succeeded", recorded: true, reason: "recorded" } }),
+      },
+    });
+    await openWallet(page, token);
+
+    const save = vis(page.getByRole("button", { name: "Save Payment Method" })).first();
+    await expect(save, "the add form never rendered").toBeEnabled({ timeout: 20_000 });
+    await save.click();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as { __e2eConfirmSetup?: number }).__e2eConfirmSetup ?? 0))
+      .toBe(1);
+    await expect(
+      vis(page.getByText("Payment method not saved", { exact: true })).first(),
+      "a method that is not confirmed shows the homeowner nothing",
+    ).toBeVisible({ timeout: 6_000 });
+    await page.waitForTimeout(1_000);
+    await expect(vis(page.getByText("Payment method saved", { exact: true })), "an unconfirmed method is called saved").toHaveCount(0);
+    expect(callsOf(portal, "record_saved_method"), "an unconfirmed method was reported to the office").toEqual([]);
     expect(outbound.stripeLeaks).toEqual([]);
   });
 });

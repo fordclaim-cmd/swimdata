@@ -1,12 +1,28 @@
 import { describe, expect, it } from "vitest";
 import {
   PAYABLE_INVOICE_STATUSES,
+  PORTAL_IN_FLIGHT_LIST_CAP,
   SETTLED_PAYMENT_APPLIES_TO,
   heldPaymentNotice,
   isPayableInvoiceStatus,
   officeNotificationAddress,
+  PORTAL_OPEN_INTENT_STATUSES,
+  portalBankPaymentOptions,
+  portalChargeableCents,
+  portalHostedInvoiceInFlightCents,
+  portalInFlightListCreatedGte,
+  portalInvoiceInFlightCents,
+  portalInvoiceListGroup,
   portalInvoiceStanding,
+  portalMethodsOffered,
+  portalPaymentMethods,
+  portalReplayedIntentUnusable,
+  portalStaleIntentsToCancel,
+  portalSucceededIntentIdsToCheck,
   settledPaymentDisposition,
+  stripeInvoiceIdIsHosted,
+  stripeRefusedPaymentMethodType,
+  stripeResourceMissing,
 } from "../../../supabase/functions/_shared/invoice-payable";
 
 /**
@@ -113,6 +129,404 @@ describe("portalInvoiceStanding: what the homeowner is offered", () => {
     const s = portalInvoiceStanding(inv("sent", 5000.4, 1000.6));
     expect(s.kind).toBe("payable");
     if (s.kind === "payable") expect(Number.isInteger(s.remainingCents)).toBe(true);
+  });
+});
+
+describe("portalInvoiceListGroup: where the homeowner's invoice list files an invoice (IP-19)", () => {
+  // 2026-09-16T12:00:00Z; "yesterday" and "tomorrow" are due dates either side.
+  const now = Date.UTC(2026, 8, 16, 12, 0, 0);
+  const yesterday = Date.UTC(2026, 8, 15);
+  const tomorrow = Date.UTC(2026, 8, 17);
+
+  it("files a fully refunded invoice under closed, not as money owed", () => {
+    expect(portalInvoiceListGroup(inv("refunded", 9000, 0), yesterday, now)).toBe("closed");
+    expect(portalInvoiceListGroup(inv("refunded", 9000, 0), null, now)).toBe("closed");
+  });
+
+  it("files a written-off invoice under closed even when its due date has passed", () => {
+    expect(portalInvoiceListGroup(inv("bad_debt", 7000, 0), yesterday, now)).toBe("closed");
+  });
+
+  it("files a part-paid invoice under open, and past due only once its due date has passed", () => {
+    expect(portalInvoiceListGroup(inv("partial", 10000, 4000), tomorrow, now)).toBe("open");
+    expect(portalInvoiceListGroup(inv("partial", 10000, 4000), null, now)).toBe("open");
+    expect(portalInvoiceListGroup(inv("sent", 12000, 0), yesterday, now)).toBe("past_due");
+  });
+
+  it("files paid, and a partially refunded invoice with nothing left to pay, under paid", () => {
+    expect(portalInvoiceListGroup(inv("paid", 3000, 3000), yesterday, now)).toBe("paid");
+    expect(portalInvoiceListGroup(inv("partially_refunded", 9000, 9000), yesterday, now)).toBe("paid");
+    expect(portalInvoiceListGroup(inv("partially_refunded", 9000, 3000), tomorrow, now)).toBe("open");
+  });
+
+  it("files void and unknown statuses under closed, and leaves a draft out of the list", () => {
+    expect(portalInvoiceListGroup(inv("void", 6000, 0), yesterday, now)).toBe("closed");
+    expect(portalInvoiceListGroup(inv("overdue", 6000, 0), yesterday, now)).toBe("closed");
+    expect(portalInvoiceListGroup(inv(null, 6000, 0), null, now)).toBe("closed");
+    expect(portalInvoiceListGroup(inv("draft", 5000, 0), yesterday, now)).toBeNull();
+  });
+
+  it("agrees with portalInvoiceStanding on every invoice_status value", () => {
+    for (const s of INVOICE_STATUS_ENUM) {
+      const standing = portalInvoiceStanding(inv(s, 5000, 0)).kind;
+      const group = portalInvoiceListGroup(inv(s, 5000, 0), tomorrow, now);
+      const expected = standing === "hidden" ? null : standing === "payable" ? "open" : standing === "paid" ? "paid" : "closed";
+      expect(group, s).toBe(expected);
+    }
+  });
+});
+
+describe("portalPaymentMethods: which ways the portal may take payment on an invoice (IP-21)", () => {
+  it("offers bank then card when neither switch is set, which is every invoice on production today", () => {
+    expect(portalPaymentMethods({ accept_card: null, accept_ach: null })).toEqual(["us_bank_account", "card"]);
+    expect(portalPaymentMethods({})).toEqual(["us_bank_account", "card"]);
+    expect(portalPaymentMethods({ accept_card: undefined, accept_ach: undefined })).toEqual(["us_bank_account", "card"]);
+    expect(portalPaymentMethods({ accept_card: true, accept_ach: true })).toEqual(["us_bank_account", "card"]);
+  });
+
+  it("drops only a method switched off explicitly", () => {
+    expect(portalPaymentMethods({ accept_card: false, accept_ach: null })).toEqual(["us_bank_account"]);
+    expect(portalPaymentMethods({ accept_card: false, accept_ach: true })).toEqual(["us_bank_account"]);
+    expect(portalPaymentMethods({ accept_card: true, accept_ach: false })).toEqual(["card"]);
+    expect(portalPaymentMethods({ accept_card: null, accept_ach: false })).toEqual(["card"]);
+  });
+
+  it("offers nothing when both are switched off", () => {
+    expect(portalPaymentMethods({ accept_card: false, accept_ach: false })).toEqual([]);
+  });
+});
+
+describe("bank payments a connected account refuses, and bank accounts that need microdeposits (QT-11, IP-26)", () => {
+  // Most tenants' connected accounts are created asking for card payments only,
+  // so Stripe refuses a request naming us_bank_account, or its instant
+  // verification, as an invalid request on that parameter.
+  describe("stripeRefusedPaymentMethodType: Stripe refused the bank method, not the payment", () => {
+    it("is true for an invalid request on the method types or the bank options, on either spelling of the type", () => {
+      expect(stripeRefusedPaymentMethodType({ type: "StripeInvalidRequestError", param: "payment_method_types" })).toBe(true);
+      expect(stripeRefusedPaymentMethodType({ rawType: "invalid_request_error", param: "payment_method_types[0]" })).toBe(true);
+      expect(
+        stripeRefusedPaymentMethodType({
+          type: "StripeInvalidRequestError",
+          param: "payment_method_options[us_bank_account][verification_method]",
+        }),
+      ).toBe(true);
+    });
+
+    it("is false for anything else, which is reported as the failure it is", () => {
+      expect(stripeRefusedPaymentMethodType({ type: "StripeCardError", rawType: "card_error", param: "payment_method_types" })).toBe(false);
+      expect(stripeRefusedPaymentMethodType({ type: "StripeInvalidRequestError", param: "amount" })).toBe(false);
+      expect(
+        stripeRefusedPaymentMethodType({
+          type: "StripeInvalidRequestError",
+          param: "payment_method_options[card][request_three_d_secure]",
+        }),
+      ).toBe(false);
+      expect(stripeRefusedPaymentMethodType({ type: "StripeInvalidRequestError" })).toBe(false);
+      expect(stripeRefusedPaymentMethodType(null)).toBe(false);
+      expect(stripeRefusedPaymentMethodType(undefined)).toBe(false);
+      expect(stripeRefusedPaymentMethodType("payment_method_types")).toBe(false);
+    });
+  });
+
+  describe("portalMethodsOffered: what the page offers once bank was refused this session", () => {
+    it("drops bank once it was refused", () => {
+      expect(portalMethodsOffered(["us_bank_account", "card"], true)).toEqual(["card"]);
+      expect(portalMethodsOffered(["us_bank_account"], true)).toEqual([]);
+      expect(portalMethodsOffered(["card"], true)).toEqual(["card"]);
+    });
+
+    it("leaves the list as it is otherwise", () => {
+      expect(portalMethodsOffered(["us_bank_account", "card"], false)).toEqual(["us_bank_account", "card"]);
+      expect(portalMethodsOffered(["us_bank_account"], false)).toEqual(["us_bank_account"]);
+      expect(portalMethodsOffered([], false)).toEqual([]);
+    });
+  });
+
+  describe("portalBankPaymentOptions: bank accounts verify instantly or not at all", () => {
+    it("asks for instant verification on a bank intent", () => {
+      expect(portalBankPaymentOptions("us_bank_account")).toEqual({ us_bank_account: { verification_method: "instant" } });
+    });
+
+    it("adds nothing to a card intent, so its params and idempotency key are unchanged", () => {
+      expect(portalBankPaymentOptions("card")).toBeUndefined();
+    });
+  });
+});
+
+describe("a bank payment still clearing on an invoice (IP-07)", () => {
+  const INVOICE = "9ccb3431-72cd-eafa-639a-5f60d92db034";
+  const OTHER = "11111111-2222-3333-4444-555555555555";
+  const pi = (status: string, amount: number, metadata: Record<string, string> = {}) => ({ status, amount, metadata });
+
+  describe("portalInFlightListCreatedGte: how far back the intent list reaches", () => {
+    it("starts a day before the invoice was created, in whole seconds", () => {
+      const created = Date.UTC(2026, 7, 1, 9, 30, 15, 750);
+      const expected = Math.floor(created / 1000) - 86400;
+      expect(portalInFlightListCreatedGte("2026-08-01T09:30:15.750Z")).toBe(expected);
+      // PostgREST's own spelling of a timestamptz, microseconds and all.
+      expect(portalInFlightListCreatedGte("2026-08-01T09:30:15.750123+00:00")).toBe(expected);
+      expect(portalInFlightListCreatedGte("2026-08-01 09:30:15.750123+00")).toBe(expected);
+    });
+
+    it("is not a fixed window: an invoice from last year still reaches back to last year", () => {
+      const gte = portalInFlightListCreatedGte("2025-06-01T00:00:00Z");
+      expect(gte).toBe(Date.UTC(2025, 5, 1) / 1000 - 86400);
+    });
+
+    it("answers null, meaning no created filter at all, when there is no usable date", () => {
+      for (const v of [null, undefined, "", "not a date"]) expect(portalInFlightListCreatedGte(v), String(v)).toBeNull();
+    });
+  });
+
+  describe("portalInvoiceInFlightCents: what is already clearing for this invoice", () => {
+    it("counts only processing intents for this invoice, by their base amount", () => {
+      const intents = [
+        pi("processing", 5000, { invoice_id: INVOICE, base_amount_cents: "5000" }),
+        pi("processing", 2575, { invoice_id: INVOICE, base_amount_cents: "2500", surcharge_cents: "75" }),
+        pi("succeeded", 5000, { invoice_id: INVOICE, base_amount_cents: "5000" }),
+        pi("canceled", 5000, { invoice_id: INVOICE, base_amount_cents: "5000" }),
+        pi("requires_payment_method", 5000, { invoice_id: INVOICE, base_amount_cents: "5000" }),
+        pi("processing", 9000, { invoice_id: OTHER, base_amount_cents: "9000" }),
+        pi("processing", 4000, { quote_id: INVOICE, base_amount_cents: "4000" }),
+        pi("processing", 7000, { type: "invoice_payment_batch", invoice_id: INVOICE, base_amount_cents: "7000" }),
+      ];
+      expect(portalInvoiceInFlightCents(INVOICE, intents)).toBe(7500);
+    });
+
+    it("falls back to the intent amount when the base is missing or not a positive whole number", () => {
+      expect(portalInvoiceInFlightCents(INVOICE, [pi("processing", 3000, { invoice_id: INVOICE })])).toBe(3000);
+      expect(portalInvoiceInFlightCents(INVOICE, [pi("processing", 3000, { invoice_id: INVOICE, base_amount_cents: "0" })])).toBe(3000);
+      expect(portalInvoiceInFlightCents(INVOICE, [pi("processing", 3000, { invoice_id: INVOICE, base_amount_cents: "12.5" })])).toBe(3000);
+      expect(portalInvoiceInFlightCents(INVOICE, [{ status: "processing", amount: 3000, metadata: null }])).toBe(0);
+    });
+
+    it("answers integer cents, and zero when nothing is clearing", () => {
+      expect(portalInvoiceInFlightCents(INVOICE, [])).toBe(0);
+      const n = portalInvoiceInFlightCents(INVOICE, [pi("processing", 1999.6, { invoice_id: INVOICE })]);
+      expect(Number.isInteger(n)).toBe(true);
+    });
+
+    it("sums a full list, and answers null for one longer than the cap, which was cut short", () => {
+      expect(PORTAL_IN_FLIGHT_LIST_CAP).toBe(500);
+      const full = Array.from({ length: PORTAL_IN_FLIGHT_LIST_CAP }, (_, i) =>
+        i === PORTAL_IN_FLIGHT_LIST_CAP - 1 ? pi("processing", 100, { invoice_id: INVOICE }) : pi("succeeded", 100, { invoice_id: OTHER }),
+      );
+      expect(portalInvoiceInFlightCents(INVOICE, full)).toBe(100);
+      expect(portalInvoiceInFlightCents(INVOICE, [...full, pi("succeeded", 100, { invoice_id: OTHER })])).toBeNull();
+    });
+  });
+
+  describe("portalChargeableCents: what may be charged now", () => {
+    it("charges the balance less what is clearing", () => {
+      expect(portalChargeableCents(5000, 0)).toEqual({ kind: "charge", cents: 5000 });
+      expect(portalChargeableCents(5000, 2000)).toEqual({ kind: "charge", cents: 3000 });
+    });
+
+    it("charges nothing while the whole balance is clearing", () => {
+      expect(portalChargeableCents(5000, 5000)).toEqual({ kind: "in_flight", inFlightCents: 5000 });
+      expect(portalChargeableCents(5000, 6000)).toEqual({ kind: "in_flight", inFlightCents: 6000 });
+    });
+  });
+
+  // An intent with its id, as the Stripe list returns every one.
+  const pid = (id: string, status: string, amount: number, metadata: Record<string, string> = {}) => ({ id, status, amount, metadata });
+  const portal = (extra: Record<string, string> = {}) => ({ invoice_id: INVOICE, source: "client_portal", base_amount_cents: "5000", ...extra });
+
+  describe("portalInvoiceInFlightCents with what is booked: a succeeded intent counts until it is written down", () => {
+    const none = { bookedIntentIds: new Set<string>(), stampedIntentId: null };
+
+    it("counts an unbooked succeeded intent for this invoice by its base, beside the processing ones", () => {
+      const intents = [pid("pi_ok", "succeeded", 5150, portal({ surcharge_cents: "150" })), pid("pi_ach", "processing", 2000, portal({ base_amount_cents: "2000" }))];
+      expect(portalInvoiceInFlightCents(INVOICE, intents, none)).toBe(7000);
+    });
+
+    it("does not count a succeeded intent that has a payments row, or that the invoice is stamped with", () => {
+      const intents = [pid("pi_booked", "succeeded", 5000, portal()), pid("pi_stamped", "succeeded", 3000, portal({ base_amount_cents: "3000" }))];
+      expect(portalInvoiceInFlightCents(INVOICE, intents, { bookedIntentIds: new Set(["pi_booked"]), stampedIntentId: "pi_stamped" })).toBe(0);
+    });
+
+    it("does not count a succeeded batch intent or one for another invoice", () => {
+      const intents = [
+        pid("pi_batch", "succeeded", 7000, portal({ type: "invoice_payment_batch" })),
+        pid("pi_other", "succeeded", 9000, { invoice_id: OTHER, base_amount_cents: "9000" }),
+        pid("pi_quote", "succeeded", 4000, { quote_id: INVOICE, base_amount_cents: "4000" }),
+      ];
+      expect(portalInvoiceInFlightCents(INVOICE, intents, none)).toBe(0);
+    });
+
+    it("counts an unbooked succeeded intent whatever minted it, since the ledger row is what says it landed", () => {
+      expect(portalInvoiceInFlightCents(INVOICE, [pid("pi_auto", "succeeded", 5000, { invoice_id: INVOICE, source: "autopay" })], none)).toBe(5000);
+    });
+
+    it("counts a succeeded intent with no id, which cannot be shown to be booked", () => {
+      expect(portalInvoiceInFlightCents(INVOICE, [{ status: "succeeded", amount: 2500, metadata: portal({ base_amount_cents: "2500" }) }], none)).toBe(2500);
+    });
+
+    it("without what is booked, counts processing only, as before", () => {
+      const intents = [pid("pi_ok", "succeeded", 5000, portal()), pid("pi_ach", "processing", 2000, portal({ base_amount_cents: "2000" }))];
+      expect(portalInvoiceInFlightCents(INVOICE, intents)).toBe(2000);
+    });
+
+    it("still answers null for a list longer than the cap", () => {
+      const long = Array.from({ length: PORTAL_IN_FLIGHT_LIST_CAP + 1 }, (_, i) => pid(`pi_${i}`, "canceled", 100, portal()));
+      expect(portalInvoiceInFlightCents(INVOICE, long, none)).toBeNull();
+    });
+  });
+
+  describe("portalSucceededIntentIdsToCheck: which succeeded intents to look for in the ledger", () => {
+    it("lists succeeded intents for this invoice once each, never a batch, another invoice or the stamped one", () => {
+      const intents = [
+        pid("pi_a", "succeeded", 5000, portal()),
+        pid("pi_a", "succeeded", 5000, portal()),
+        pid("pi_b", "succeeded", 5000, { invoice_id: INVOICE, source: "autopay" }),
+        pid("pi_stamped", "succeeded", 5000, portal()),
+        pid("pi_batch", "succeeded", 5000, portal({ type: "invoice_payment_batch" })),
+        pid("pi_other", "succeeded", 5000, { invoice_id: OTHER }),
+        pid("pi_proc", "processing", 5000, portal()),
+        pid("pi_open", "requires_payment_method", 5000, portal()),
+        { status: "succeeded", amount: 5000, metadata: portal() },
+      ];
+      expect(portalSucceededIntentIdsToCheck(INVOICE, intents, "pi_stamped")).toEqual(["pi_a", "pi_b"]);
+      expect(portalSucceededIntentIdsToCheck(INVOICE, [], null)).toEqual([]);
+    });
+  });
+
+  describe("portalStaleIntentsToCancel: which open portal forms a payment makes a second debit", () => {
+    it("names the open statuses a client_secret can still be confirmed in", () => {
+      expect([...PORTAL_OPEN_INTENT_STATUSES]).toEqual(["requires_payment_method", "requires_confirmation", "requires_action"]);
+    });
+
+    it("with nothing to keep, cancels every open portal intent for this invoice except the one paying", () => {
+      const intents = [
+        pid("pi_paying", "processing", 5000, portal()),
+        pid("pi_rpm", "requires_payment_method", 5000, portal()),
+        pid("pi_rc", "requires_confirmation", 5150, portal({ surcharge_cents: "150" })),
+        pid("pi_ra", "requires_action", 5000, portal()),
+        pid("pi_rpm", "requires_payment_method", 5000, portal()),
+      ];
+      expect(portalStaleIntentsToCancel(INVOICE, intents, { keepAtOrBelowCents: 0, exceptIntentId: "pi_paying" })).toEqual(["pi_rpm", "pi_rc", "pi_ra"]);
+    });
+
+    it("never cancels the confirming intent, even while it is still open", () => {
+      const intents = [pid("pi_paying", "requires_action", 5000, portal())];
+      expect(portalStaleIntentsToCancel(INVOICE, intents, { keepAtOrBelowCents: 0, exceptIntentId: "pi_paying" })).toEqual([]);
+    });
+
+    it("never cancels an office intent, a batch, a deposit, another invoice's, or one with no id", () => {
+      const intents = [
+        pid("pi_auto", "requires_payment_method", 5000, { invoice_id: INVOICE, source: "autopay", base_amount_cents: "5000" }),
+        pid("pi_unlabelled", "requires_payment_method", 5000, { invoice_id: INVOICE, base_amount_cents: "5000" }),
+        pid("pi_batch", "requires_payment_method", 5000, portal({ type: "invoice_payment_batch" })),
+        pid("pi_deposit", "requires_payment_method", 5000, { quote_id: INVOICE, source: "client_portal_deposit" }),
+        pid("pi_other", "requires_payment_method", 5000, { invoice_id: OTHER, source: "client_portal" }),
+        { status: "requires_payment_method", amount: 5000, metadata: portal() },
+      ];
+      expect(portalStaleIntentsToCancel(INVOICE, intents, { keepAtOrBelowCents: 0, exceptIntentId: null })).toEqual([]);
+    });
+
+    it("never cancels an intent that is processing, succeeded or already canceled", () => {
+      const intents = [pid("pi_p", "processing", 5000, portal()), pid("pi_s", "succeeded", 5000, portal()), pid("pi_c", "canceled", 5000, portal())];
+      expect(portalStaleIntentsToCancel(INVOICE, intents, { keepAtOrBelowCents: 0, exceptIntentId: null })).toEqual([]);
+    });
+
+    it("keeps a form minted for no more than is chargeable now, and cancels one minted for more", () => {
+      const intents = [
+        pid("pi_exact", "requires_payment_method", 3000, portal({ base_amount_cents: "3000" })),
+        pid("pi_less", "requires_payment_method", 2000, portal({ base_amount_cents: "2000" })),
+        pid("pi_more", "requires_payment_method", 5000, portal({ base_amount_cents: "5000" })),
+        // No usable base: judged on the intent amount, as the in-flight sum is.
+        pid("pi_nobase", "requires_payment_method", 3090, { invoice_id: INVOICE, source: "client_portal" }),
+      ];
+      expect(portalStaleIntentsToCancel(INVOICE, intents, { keepAtOrBelowCents: 3000, exceptIntentId: null })).toEqual(["pi_more", "pi_nobase"]);
+    });
+  });
+
+  describe("portalReplayedIntentUnusable: an idempotent create that handed back a dead intent", () => {
+    it("is unusable when the list shows that intent canceled, processing or succeeded", () => {
+      for (const status of ["canceled", "processing", "succeeded"]) {
+        expect(portalReplayedIntentUnusable("pi_1", [pid("pi_1", status, 5000, portal())]), status).toBe(true);
+      }
+    });
+
+    it("is usable when the list shows it open, or does not show it at all", () => {
+      for (const status of PORTAL_OPEN_INTENT_STATUSES) {
+        expect(portalReplayedIntentUnusable("pi_1", [pid("pi_1", status, 5000, portal())]), status).toBe(false);
+      }
+      expect(portalReplayedIntentUnusable("pi_new", [pid("pi_1", "canceled", 5000, portal())])).toBe(false);
+      expect(portalReplayedIntentUnusable("pi_new", [])).toBe(false);
+    });
+  });
+});
+
+describe("portalHostedInvoiceInFlightCents: a bank payment on the emailed Stripe invoice (IP-07 review)", () => {
+  // Stripe mints the hosted invoice's intent itself, with no invoice_id in its
+  // metadata, so the portal's own in-flight sum never sees it. What it may still
+  // take is read off the Stripe invoice's payments instead.
+  const open = (amount: number, intentStatus: string | null | undefined) => ({ status: "open", amount_requested: amount, intentStatus });
+
+  it("counts an open payment whose intent is processing", () => {
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments: [open(12000, "processing")] })).toBe(12000);
+  });
+
+  it("counts an open payment whose intent succeeded before invoice.paid landed", () => {
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments: [open(12000, "succeeded")] })).toBe(12000);
+  });
+
+  it("counts nothing for a hosted page the homeowner merely opened", () => {
+    for (const status of PORTAL_OPEN_INTENT_STATUSES) {
+      expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments: [open(12000, status)] }), status).toBe(0);
+    }
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments: [open(12000, "canceled")] })).toBe(0);
+  });
+
+  it("counts nothing for a canceled payment, whatever its intent says", () => {
+    expect(portalHostedInvoiceInFlightCents({
+      stripeAmountPaidCents: 0, localAmountPaidCents: 0,
+      payments: [{ status: "canceled", amount_requested: 12000, intentStatus: "processing" }],
+    })).toBe(0);
+  });
+
+  it("counts what Stripe collected and the webhook has not booked yet", () => {
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 12000, localAmountPaidCents: 0, payments: [] })).toBe(12000);
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 12000, localAmountPaidCents: 5000, payments: [] })).toBe(7000);
+  });
+
+  it("counts nothing once the webhook booked it", () => {
+    expect(portalHostedInvoiceInFlightCents({
+      stripeAmountPaidCents: 12000, localAmountPaidCents: 12000,
+      payments: [{ status: "paid", amount_requested: 12000, intentStatus: "succeeded" }],
+    })).toBe(0);
+    // Money booked here that Stripe never saw (a portal payment, cash) is not a
+    // negative figure.
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 9000, payments: [] })).toBe(0);
+  });
+
+  it("adds the unbooked figure and what is clearing", () => {
+    expect(portalHostedInvoiceInFlightCents({
+      stripeAmountPaidCents: 3000, localAmountPaidCents: 0,
+      payments: [
+        { status: "paid", amount_requested: 3000, intentStatus: "succeeded" },
+        open(9000, "processing"),
+      ],
+    })).toBe(12000);
+  });
+
+  it("fails closed on an open payment whose intent could not be read", () => {
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments: [open(12000, null)] })).toBeNull();
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments: [open(12000, undefined)] })).toBeNull();
+  });
+
+  it("fails closed on a list longer than the cap", () => {
+    const payments = Array.from({ length: PORTAL_IN_FLIGHT_LIST_CAP + 1 }, () => open(100, "canceled"));
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments })).toBeNull();
+  });
+
+  it("always answers whole cents", () => {
+    const cents = portalHostedInvoiceInFlightCents({
+      stripeAmountPaidCents: 1000.4, localAmountPaidCents: 0.2,
+      payments: [open(99.6, "processing")],
+    });
+    expect(Number.isInteger(cents)).toBe(true);
   });
 });
 
@@ -270,5 +684,49 @@ describe("officeNotificationAddress", () => {
     );
     expect(officeNotificationAddress({ paymentNotificationEmail: "", companyEmail: "n/a", held: true })).toBeNull();
     expect(officeNotificationAddress({ paymentNotificationEmail: null, companyEmail: null, held: true })).toBeNull();
+  });
+});
+
+describe("the emailed Stripe invoice the portal reads for payments clearing on it (IP-07 review)", () => {
+  // invoices.stripe_invoice_id is not always an in_ id: the webhook's checkout
+  // credit stamps the Checkout PaymentIntent (pi_) there, and that invoice can
+  // stay partial and payable. Reading it as an invoice threw every time, and the
+  // portal answered 503 on every attempt to pay the balance.
+  describe("stripeInvoiceIdIsHosted: only an in_ id names a Stripe invoice", () => {
+    it("is true for an in_ id", () => {
+      expect(stripeInvoiceIdIsHosted("in_1PqRsT")).toBe(true);
+    });
+
+    it("is false for a pi_ the checkout credit stamped, and for nothing at all", () => {
+      expect(stripeInvoiceIdIsHosted("pi_3AbC")).toBe(false);
+      expect(stripeInvoiceIdIsHosted("")).toBe(false);
+      expect(stripeInvoiceIdIsHosted(null)).toBe(false);
+      expect(stripeInvoiceIdIsHosted(undefined)).toBe(false);
+      expect(stripeInvoiceIdIsHosted("IN_1PqRsT")).toBe(false);
+    });
+  });
+
+  // A Stripe invoice that does not exist on this connected account (deleted, or
+  // made on an account the company has since reconnected away from) cannot
+  // collect anything, so it has nothing clearing. Any other failure still fails
+  // closed.
+  describe("stripeResourceMissing: Stripe says the thing is not there", () => {
+    it("is true for resource_missing and for the 'No such' message, on either spelling of the type", () => {
+      expect(stripeResourceMissing({ type: "StripeInvalidRequestError", code: "resource_missing" })).toBe(true);
+      expect(stripeResourceMissing({ rawType: "invalid_request_error", code: "resource_missing" })).toBe(true);
+      expect(
+        stripeResourceMissing({ type: "StripeInvalidRequestError", message: "No such invoice: 'in_123'" }),
+      ).toBe(true);
+    });
+
+    it("is false for anything else, which still fails closed", () => {
+      expect(stripeResourceMissing({ type: "StripeConnectionError", message: "socket hang up" })).toBe(false);
+      expect(stripeResourceMissing({ type: "StripeAPIError", code: "resource_missing" })).toBe(false);
+      expect(stripeResourceMissing({ type: "StripeRateLimitError", code: "rate_limit" })).toBe(false);
+      expect(stripeResourceMissing({ type: "StripeInvalidRequestError", code: "parameter_invalid_integer" })).toBe(false);
+      expect(stripeResourceMissing(new Error("No such invoice: 'in_123'"))).toBe(false);
+      expect(stripeResourceMissing(null)).toBe(false);
+      expect(stripeResourceMissing("resource_missing")).toBe(false);
+    });
   });
 });

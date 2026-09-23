@@ -6,6 +6,9 @@ import {
   OPTIONAL_QUOTE_LINE_PREFIX,
   billableQuoteLines,
   isOptionalQuoteLine,
+  quoteDisplayNumber,
+  quoteLineParts,
+  quoteTotalsBreakdown,
 } from "../../../supabase/functions/_shared/quote-lines";
 
 /**
@@ -112,5 +115,64 @@ describe("Create Invoice from a job", () => {
     );
     expect(invoiceCreate).toContain("billableQuoteLines(qli)");
     expect(invoiceCreate).not.toMatch(/\bqli\.map\(/);
+  });
+});
+
+describe("how the portal shows a quote line and its totals (QT-23)", () => {
+  it("quoteLineParts strips the storage prefix and splits the name from the detail on the first ': '", () => {
+    expect(quoteLineParts("[OPTIONAL] Heater: upgrade")).toEqual({ name: "Heater", detail: "upgrade", optional: true });
+    expect(quoteLineParts("Filter: clean")).toEqual({ name: "Filter", detail: "clean", optional: false });
+    // A colon with no space after it is part of the name, not the separator.
+    expect(quoteLineParts("Pump 2:1 Ratio: mounted")).toEqual({ name: "Pump 2:1 Ratio", detail: "mounted", optional: false });
+    // Only the leading prefix is storage; a second one is the office's own text.
+    expect(quoteLineParts("[OPTIONAL] Heater: [OPTIONAL] bypass")).toEqual({
+      name: "Heater",
+      detail: "[OPTIONAL] bypass",
+      optional: true,
+    });
+    expect(quoteLineParts("Chlorine")).toEqual({ name: "Chlorine", detail: "", optional: false });
+    expect(quoteLineParts(null)).toEqual({ name: "", detail: "", optional: false });
+  });
+
+  it("quoteDisplayNumber is the office's padded quote number, and an id prefix only when there is none", () => {
+    expect(quoteDisplayNumber(824, "82fdd4e2-7eaa")).toBe("824");
+    expect(quoteDisplayNumber(7, "82fdd4e2-7eaa")).toBe("007");
+    expect(quoteDisplayNumber("12", "82fdd4e2-7eaa")).toBe("012");
+    expect(quoteDisplayNumber(null, "82fdd4e2-7eaa")).toBe("82FDD4E2");
+    expect(quoteDisplayNumber(undefined, "abcdef12-0000")).toBe("ABCDEF12");
+  });
+
+  it("quoteTotalsBreakdown rebuilds the writers' subtotal, discount and tax, leaving the optional add-on out", () => {
+    const lines = [
+      { description: "Pump: rebuild", amount: 40000 },
+      { description: "[OPTIONAL] Heater: upgrade", amount: 15000 },
+    ];
+    expect(quoteTotalsBreakdown({ lines, amountTotalCents: 39600, discountCents: 4000, taxRate: 10 })).toEqual({
+      subtotalCents: 40000,
+      discountCents: 4000,
+      taxRate: 10,
+      taxCents: 3600,
+      totalCents: 39600,
+      reconciles: true,
+    });
+  });
+
+  it("a quote whose lines do not add up to its stored total says so, rather than showing a wrong subtotal", () => {
+    const b = quoteTotalsBreakdown({
+      lines: [{ description: "Resurface", amount: 68000 }],
+      amountTotalCents: 0,
+      discountCents: 0,
+      taxRate: 0,
+    });
+    expect(b.reconciles).toBe(false);
+    expect(b.totalCents).toBe(0);
+    // A missing or unreadable figure counts as zero rather than NaN.
+    const junk = quoteTotalsBreakdown({
+      lines: [{ description: "x", amount: null as unknown as number }],
+      amountTotalCents: Number.NaN,
+      discountCents: Number.NaN,
+      taxRate: Number.NaN,
+    });
+    expect(junk).toEqual({ subtotalCents: 0, discountCents: 0, taxRate: 0, taxCents: 0, totalCents: 0, reconciles: true });
   });
 });
