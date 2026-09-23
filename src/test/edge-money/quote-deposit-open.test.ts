@@ -2,11 +2,14 @@ import { describe, expect, it } from "vitest";
 import { jobPrefillDepositCreditCents } from "@/lib/job-invoice-money";
 import {
   depositBilledOnJobInvoice,
+  portalDepositIntentsOnDecline,
+  portalDepositSucceededIntentIds,
   officeDepositRefusal,
   officeJobInvoicedRefusal,
   portalDepositPanel,
   portalQuoteDepositStanding,
 } from "../../../supabase/functions/_shared/quote-deposit-open";
+import { PORTAL_IN_FLIGHT_LIST_CAP } from "../../../supabase/functions/_shared/invoice-payable";
 
 /**
  * WHICH QUOTES A DEPOSIT MAY STILL BE TAKEN ON (QT-02).
@@ -164,5 +167,64 @@ describe("officeJobInvoicedRefusal: what the office is told", () => {
       expect(r.error).toMatch(/already been invoiced/);
       expect(r.error).toMatch(/job's invoice/);
     }
+  });
+});
+
+describe("portalDepositIntentsOnDecline: deposit forms still open when the homeowner declines", () => {
+  // A deposit intent minted while the quote was open keeps a live client_secret,
+  // because PaymentIntents never expire. A form left open in another tab could
+  // still pay a deposit on the quote after it was declined.
+  const dep = (id: string | null, status: string, over: Record<string, string> = {}) => ({
+    id, status, amount: 5000,
+    metadata: { quote_id: "q1", type: "quote_deposit", source: "client_portal_deposit", ...over },
+  });
+  const none = new Set<string>();
+
+  it("cancels this quote's open portal deposit forms and ignores everything else", () => {
+    const intents = [
+      dep("pi_open1", "requires_payment_method"),
+      dep("pi_open2", "requires_confirmation"),
+      dep("pi_open3", "requires_action"),
+      dep("pi_other_quote", "requires_payment_method", { quote_id: "q2" }),
+      { id: "pi_invoice", status: "requires_payment_method", amount: 5000, metadata: { invoice_id: "inv1", source: "client_portal" } },
+      dep("pi_not_deposit", "requires_payment_method", { type: "invoice_payment" }),
+      dep("pi_office", "requires_payment_method", { source: "office" }),
+      { id: "pi_bare", status: "requires_payment_method", amount: 5000, metadata: null },
+    ];
+    expect(portalDepositIntentsOnDecline("q1", intents, none)).toEqual({ blocked: false, toCancel: ["pi_open1", "pi_open2", "pi_open3"] });
+  });
+
+  it("is blocked by a deposit still processing, from any source", () => {
+    expect(portalDepositIntentsOnDecline("q1", [dep("pi_1", "processing")], none)?.blocked).toBe(true);
+    expect(portalDepositIntentsOnDecline("q1", [dep("pi_1", "processing", { source: "office" })], none)?.blocked).toBe(true);
+    expect(portalDepositIntentsOnDecline("q1", [dep("pi_1", "processing", { quote_id: "q2" })], none)?.blocked).toBe(false);
+  });
+
+  it("is blocked by a succeeded deposit nothing has booked yet", () => {
+    expect(portalDepositIntentsOnDecline("q1", [dep("pi_1", "succeeded")], none)?.blocked).toBe(true);
+    expect(portalDepositIntentsOnDecline("q1", [dep(null, "succeeded")], new Set([""]))?.blocked).toBe(true);
+  });
+
+  it("leaves a booked succeeded deposit to the ledger read, which knows about refunds", () => {
+    expect(portalDepositIntentsOnDecline("q1", [dep("pi_1", "succeeded")], new Set(["pi_1"]))).toEqual({ blocked: false, toCancel: [] });
+  });
+
+  it("ignores a canceled deposit", () => {
+    expect(portalDepositIntentsOnDecline("q1", [dep("pi_1", "canceled")], none)).toEqual({ blocked: false, toCancel: [] });
+  });
+
+  it("fails closed on a list longer than the cap", () => {
+    const intents = Array.from({ length: PORTAL_IN_FLIGHT_LIST_CAP + 1 }, (_, i) => dep(`pi_${i}`, "canceled"));
+    expect(portalDepositIntentsOnDecline("q1", intents, none)).toBeNull();
+  });
+
+  it("names the succeeded deposits a decline has to look up in the ledger, each once", () => {
+    expect(portalDepositSucceededIntentIds("q1", [
+      dep("pi_1", "succeeded"),
+      dep("pi_1", "succeeded"),
+      dep("pi_2", "processing"),
+      dep("pi_3", "succeeded", { quote_id: "q2" }),
+      dep(null, "succeeded"),
+    ])).toEqual(["pi_1"]);
   });
 });

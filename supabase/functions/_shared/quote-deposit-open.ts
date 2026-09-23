@@ -32,11 +32,18 @@
  * job's invoice. depositBilledOnJobInvoice uses the same billed-or-not test as
  * the prefill, and quote-deposit-open.test.ts pins that the two agree.
  *
- * It sits under supabase/functions/_shared/ with no imports, so the Deno
- * functions and the Vite pages load the same file, and
+ * It sits under supabase/functions/_shared/ with no Deno or npm imports (only
+ * ./invoice-payable.ts, for the intent list's shared cap and types), so the
+ * Deno functions and the Vite pages load the same file, and
  * src/test/edge-money/quote-deposit-open.test.ts tests it directly.
  * quote-deposit-open-wiring.test.ts holds the callers to asking it.
  */
+
+import {
+  PORTAL_IN_FLIGHT_LIST_CAP,
+  PORTAL_OPEN_INTENT_STATUSES,
+  type PortalInFlightIntent,
+} from "./invoice-payable.ts";
 
 export type PortalQuoteDepositStanding =
   | { kind: "hidden" }
@@ -142,4 +149,71 @@ export function portalDepositPanel(input: {
   if (portalQuoteDepositStanding(input.status).kind !== "open") return "closed";
   if (input.remainingCents > 0) return "pay";
   return "received";
+}
+
+/** Whether this intent is a deposit for this one quote, from whichever route minted it. */
+function depositForQuote(intent: PortalInFlightIntent, quoteId: string): boolean {
+  const md = intent.metadata ?? {};
+  return md.quote_id === quoteId && md.type === "quote_deposit";
+}
+
+/**
+ * The succeeded deposit intents for this quote whose ledger rows a decline has
+ * to look for, each once. One with no id cannot have a row.
+ */
+export function portalDepositSucceededIntentIds(quoteId: string, intents: ReadonlyArray<PortalInFlightIntent>): string[] {
+  const ids = new Set<string>();
+  for (const intent of intents) {
+    if (intent.status !== "succeeded" || !depositForQuote(intent, quoteId)) continue;
+    if (typeof intent.id === "string" && intent.id !== "") ids.add(intent.id);
+  }
+  return [...ids];
+}
+
+/**
+ * What the portal's decline has to do about deposit intents still on Stripe
+ * (QT-02 review), or null when the list was cut short and cannot be trusted.
+ *
+ * A deposit intent minted while the quote was sent, viewed or approved keeps a
+ * live client_secret, because a PaymentIntent never expires, and
+ * stripe.confirmPayment goes straight to Stripe. So a pay form left open in
+ * another tab, or opened before the decline, could still pay the deposit, and
+ * confirm_deposit_payment and the webhook would then record it on a DECLINED
+ * quote, which is what QT-02 exists to prevent.
+ *
+ *   - blocked: a deposit for the quote is processing, or has succeeded and no
+ *     deposit invoice carries its id yet. Money is moving, so the decline is
+ *     refused as a deposit on file is. A booked succeeded intent is left to the
+ *     ledger read (readPortalQuoteDeposit), which knows about refunds: an
+ *     intent stays "succeeded" after a refund, and counting it here would block
+ *     the decline for ever.
+ *   - toCancel: the open portal deposit forms for the quote, cancelled before
+ *     the decline is written. Only the portal's own: an office Checkout intent
+ *     belongs to its session and cannot be cancelled directly.
+ */
+export function portalDepositIntentsOnDecline(
+  quoteId: string,
+  intents: ReadonlyArray<PortalInFlightIntent>,
+  bookedIntentIds: ReadonlySet<string>,
+): { blocked: boolean; toCancel: string[] } | null {
+  if (intents.length > PORTAL_IN_FLIGHT_LIST_CAP) return null;
+  let blocked = false;
+  const toCancel = new Set<string>();
+  for (const intent of intents) {
+    if (!depositForQuote(intent, quoteId)) continue;
+    const id = typeof intent.id === "string" ? intent.id : "";
+    if (intent.status === "processing") {
+      blocked = true;
+    } else if (intent.status === "succeeded") {
+      if (id === "" || !bookedIntentIds.has(id)) blocked = true;
+    } else if (
+      typeof intent.status === "string" &&
+      (PORTAL_OPEN_INTENT_STATUSES as readonly string[]).includes(intent.status) &&
+      intent.metadata?.source === "client_portal_deposit" &&
+      id !== ""
+    ) {
+      toCancel.add(id);
+    }
+  }
+  return { blocked, toCancel: [...toCancel] };
 }

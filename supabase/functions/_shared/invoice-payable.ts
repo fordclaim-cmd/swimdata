@@ -262,6 +262,55 @@ export function portalReplayedIntentUnusable(intentId: string, listed: ReadonlyA
   return listed.some((intent) => intent.id === intentId && !isOpenIntentStatus(intent.status));
 }
 
+/** One payment on the emailed Stripe invoice, with the status of the intent behind it. */
+export interface PortalHostedInvoicePayment {
+  status?: string | null;
+  amount_requested?: number | null;
+  intentStatus?: string | null;
+}
+
+/**
+ * Cents the emailed Stripe-hosted invoice has taken, or is taking, that the
+ * invoice row does not show yet; null when that cannot be told (IP-07 review).
+ *
+ * manage-invoices sends a Stripe invoice alongside the portal link, and Stripe
+ * mints that invoice's PaymentIntent itself. It carries no invoice_id in its
+ * metadata, so portalInvoiceInFlightCents never counts it, and a bank payment
+ * made through the emailed link stays "processing" for days while the portal
+ * would mint a second intent for the whole balance.
+ *
+ * Two parts. First, what Stripe says it collected beyond the row's amount_paid:
+ * the webhook's invoice.paid books max(local, stripe), so this is exactly what
+ * it will book. Second, every open payment whose intent is processing, or has
+ * succeeded before invoice.paid landed. An open payment whose intent still asks
+ * for a method is a page the homeowner opened and nothing more, and a canceled
+ * one moved nothing. An open payment whose intent status is unknown answers
+ * null, as does a list longer than the cap.
+ *
+ * The portal never cancels any of these intents: they belong to Stripe's
+ * invoice, and cancelling one would break the link the homeowner was sent.
+ */
+export function portalHostedInvoiceInFlightCents(input: {
+  stripeAmountPaidCents: number | null | undefined;
+  localAmountPaidCents: number | null | undefined;
+  payments: ReadonlyArray<PortalHostedInvoicePayment>;
+}): number | null {
+  if (input.payments.length > PORTAL_IN_FLIGHT_LIST_CAP) return null;
+  const unbooked = Math.max(
+    0,
+    Math.round(Number(input.stripeAmountPaidCents) || 0) - Math.round(Number(input.localAmountPaidCents) || 0),
+  );
+  let clearing = 0;
+  for (const payment of input.payments) {
+    if (payment.status !== "open") continue;
+    if (typeof payment.intentStatus !== "string" || payment.intentStatus === "") return null;
+    if (payment.intentStatus === "processing" || payment.intentStatus === "succeeded") {
+      clearing += Math.max(0, Math.round(Number(payment.amount_requested) || 0));
+    }
+  }
+  return unbooked + clearing;
+}
+
 export type PortalChargeable = { kind: "charge"; cents: number } | { kind: "in_flight"; inFlightCents: number };
 
 /** What may be charged now: the balance less what is clearing, or nothing while all of it is. */

@@ -103,6 +103,55 @@ describe("client-portal create_deposit_payment_intent", () => {
   });
 });
 
+describe("client-portal decline_quote", () => {
+  const block = () => slice(read(CLIENT_PORTAL), 'if (action === "decline_quote") {', 'if (action === "', CLIENT_PORTAL);
+
+  it("cancels the quote's open deposit forms, and refuses while one is clearing, before the decline is written (QT-02 review)", () => {
+    const b = block();
+    expect(quoteSelectColumns(b, "decline_quote"), "the list bound needs the quote's created_at").toContain("created_at");
+    const onFile = at(b, "portalQuoteDepositOnFile(", "decline_quote");
+    const list = at(b, "listPortalQuoteDepositIntents(", "decline_quote");
+    const booked = at(b, "readBookedDepositIntentIds(", "decline_quote");
+    const rule = at(b, "portalDepositIntentsOnDecline(", "decline_quote");
+    const cancel = at(b, "paymentIntents.cancel(", "decline_quote");
+    const write = at(b, 'status: "declined",', "decline_quote");
+    expect(onFile).toBeLessThan(list);
+    expect(list).toBeLessThan(booked);
+    expect(booked).toBeLessThan(rule);
+    expect(rule).toBeLessThan(cancel);
+    expect(cancel, "the forms must be cancelled before the decline is written").toBeLessThan(write);
+
+    // A read that failed, a truncated list and a cancel that failed all refuse
+    // with a retryable 503 and write nothing.
+    const between = b.slice(list, write);
+    expect((between.match(/, 503\)/g) || []).length, "every failure between the list and the write must 503").toBeGreaterThanOrEqual(4);
+    const cancelBlock = b.slice(b.lastIndexOf("try {", cancel), write);
+    expect(cancelBlock).toMatch(/\} catch[\s\S]*503/);
+    expect(b.slice(rule, cancel)).toContain('code: "deposit_on_file"');
+  });
+
+  it("the deposit list is bounded by the quote, capped, reads the email's customers, and fails closed", () => {
+    const helper = slice(read(CLIENT_PORTAL), "async function listPortalQuoteDepositIntents(", "async function readBookedDepositIntentIds(", CLIENT_PORTAL);
+    expect(helper).toContain("portalInFlightListCreatedGte(quote.created_at)");
+    expect(helper).toContain("stripe.customers.list({ email");
+    expect(helper).toContain("PORTAL_IN_FLIGHT_LIST_CAP + 1");
+    expect(helper).toContain("> PORTAL_IN_FLIGHT_LIST_CAP");
+    expect(helper).toMatch(/try \{[\s\S]*\} catch/);
+    expect(helper).toContain("return null;");
+    expect(helper).not.toMatch(/\bthrow\b/);
+  });
+
+  it("the booked read is scoped to the tenant and checks its error", () => {
+    const helper = slice(read(CLIENT_PORTAL), "async function readBookedDepositIntentIds(", "async function readBookedIntentIds(", CLIENT_PORTAL);
+    expect(helper).toContain('.from("invoices")');
+    expect(helper).toContain('.select("stripe_payment_intent_id")');
+    expect(helper).toContain('.eq("company_id", companyId)');
+    expect(helper).toContain('.in("stripe_payment_intent_id"');
+    expect(helper, "the booked read's error is not checked").toMatch(/const \{ data: \w+, error: (\w+) \} = await supabase[\s\S]*if \(\1\)/);
+    expect(helper).toContain("return null;");
+  });
+});
+
 describe("collect-deposit loadDepositState", () => {
   const block = () =>
     slice(read(COLLECT_DEPOSIT), "async function loadDepositState(", "function refuseIfNothingRemains(", COLLECT_DEPOSIT);

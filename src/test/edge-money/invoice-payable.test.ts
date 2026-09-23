@@ -9,6 +9,7 @@ import {
   PORTAL_OPEN_INTENT_STATUSES,
   portalBankPaymentOptions,
   portalChargeableCents,
+  portalHostedInvoiceInFlightCents,
   portalInFlightListCreatedGte,
   portalInvoiceInFlightCents,
   portalInvoiceListGroup,
@@ -452,6 +453,78 @@ describe("a bank payment still clearing on an invoice (IP-07)", () => {
       expect(portalReplayedIntentUnusable("pi_new", [pid("pi_1", "canceled", 5000, portal())])).toBe(false);
       expect(portalReplayedIntentUnusable("pi_new", [])).toBe(false);
     });
+  });
+});
+
+describe("portalHostedInvoiceInFlightCents: a bank payment on the emailed Stripe invoice (IP-07 review)", () => {
+  // Stripe mints the hosted invoice's intent itself, with no invoice_id in its
+  // metadata, so the portal's own in-flight sum never sees it. What it may still
+  // take is read off the Stripe invoice's payments instead.
+  const open = (amount: number, intentStatus: string | null | undefined) => ({ status: "open", amount_requested: amount, intentStatus });
+
+  it("counts an open payment whose intent is processing", () => {
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments: [open(12000, "processing")] })).toBe(12000);
+  });
+
+  it("counts an open payment whose intent succeeded before invoice.paid landed", () => {
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments: [open(12000, "succeeded")] })).toBe(12000);
+  });
+
+  it("counts nothing for a hosted page the homeowner merely opened", () => {
+    for (const status of PORTAL_OPEN_INTENT_STATUSES) {
+      expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments: [open(12000, status)] }), status).toBe(0);
+    }
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments: [open(12000, "canceled")] })).toBe(0);
+  });
+
+  it("counts nothing for a canceled payment, whatever its intent says", () => {
+    expect(portalHostedInvoiceInFlightCents({
+      stripeAmountPaidCents: 0, localAmountPaidCents: 0,
+      payments: [{ status: "canceled", amount_requested: 12000, intentStatus: "processing" }],
+    })).toBe(0);
+  });
+
+  it("counts what Stripe collected and the webhook has not booked yet", () => {
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 12000, localAmountPaidCents: 0, payments: [] })).toBe(12000);
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 12000, localAmountPaidCents: 5000, payments: [] })).toBe(7000);
+  });
+
+  it("counts nothing once the webhook booked it", () => {
+    expect(portalHostedInvoiceInFlightCents({
+      stripeAmountPaidCents: 12000, localAmountPaidCents: 12000,
+      payments: [{ status: "paid", amount_requested: 12000, intentStatus: "succeeded" }],
+    })).toBe(0);
+    // Money booked here that Stripe never saw (a portal payment, cash) is not a
+    // negative figure.
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 9000, payments: [] })).toBe(0);
+  });
+
+  it("adds the unbooked figure and what is clearing", () => {
+    expect(portalHostedInvoiceInFlightCents({
+      stripeAmountPaidCents: 3000, localAmountPaidCents: 0,
+      payments: [
+        { status: "paid", amount_requested: 3000, intentStatus: "succeeded" },
+        open(9000, "processing"),
+      ],
+    })).toBe(12000);
+  });
+
+  it("fails closed on an open payment whose intent could not be read", () => {
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments: [open(12000, null)] })).toBeNull();
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments: [open(12000, undefined)] })).toBeNull();
+  });
+
+  it("fails closed on a list longer than the cap", () => {
+    const payments = Array.from({ length: PORTAL_IN_FLIGHT_LIST_CAP + 1 }, () => open(100, "canceled"));
+    expect(portalHostedInvoiceInFlightCents({ stripeAmountPaidCents: 0, localAmountPaidCents: 0, payments })).toBeNull();
+  });
+
+  it("always answers whole cents", () => {
+    const cents = portalHostedInvoiceInFlightCents({
+      stripeAmountPaidCents: 1000.4, localAmountPaidCents: 0.2,
+      payments: [open(99.6, "processing")],
+    });
+    expect(Number.isInteger(cents)).toBe(true);
   });
 });
 
