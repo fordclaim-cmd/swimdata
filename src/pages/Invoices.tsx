@@ -26,6 +26,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
 import { parseDateOnly } from "@/lib/date-only";
+import { saveCsv } from "@/lib/save-file";
 
 // Jobber invoice status language: Draft, Awaiting Payment (sent/open/partial),
 // Paid, Past due. Colors follow Atlantis status semantics. "partial" is the
@@ -566,14 +567,8 @@ export default function Invoices() {
                       esc((balance/100).toFixed(2)),
                     ].join(","));
                   });
-                  const blob = new Blob([rows.join("\n")], { type: "text/csv" });
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement("a");
-                  a.href = url;
-                  a.download = "invoices.csv";
-                  a.click();
-                  // Release the blob so it doesn't leak for the tab lifetime.
-                  setTimeout(() => URL.revokeObjectURL(url), 0);
+                  // saveCsv, because the iOS app ignores a bare <a download>.
+                  void saveCsv(rows.join("\n"), "invoices.csv");
                 }}>
                   <FileText className="h-3.5 w-3.5 mr-2" /> Export CSV
                 </DropdownMenuItem>

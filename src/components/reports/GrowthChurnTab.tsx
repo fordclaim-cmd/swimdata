@@ -13,6 +13,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { saveCsv } from "@/lib/save-file";
 
 type Row = RouteChangeItem;
 
@@ -109,13 +110,9 @@ function toCsv(rows: Row[], kind: "lost" | "gained") {
     .join("\n");
 }
 
+// saveCsv, because the iOS app ignores a bare <a download>.
 function download(name: string, csv: string) {
-  const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = name;
-  a.click();
-  URL.revokeObjectURL(url);
+  void saveCsv(csv, name);
 }
 
 export default function GrowthChurnTab() {

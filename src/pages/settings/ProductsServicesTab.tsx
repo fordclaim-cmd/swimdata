@@ -39,6 +39,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import BrandingTab from "@/pages/settings/BrandingTab";
 import ExpenseTrackingTab from "@/pages/settings/ExpenseTrackingTab";
 import { productPrice } from "@/hooks/use-products-services";
+import { saveCsv } from "@/lib/save-file";
 
 /**
  * Internal cost in dollars. The catalog stores `unit_cost_cents`; `unit_cost`
@@ -171,10 +172,8 @@ function ProductsServicesContent() {
 
   const handleExport = () => {
     const csv = ["Name,Description,Type,Unit Cost,Unit Price", ...items.map((i: any) => `"${i.name}","${i.description || ""}","${i.type}","${productCost(i)}","${productPrice(i)}"`)].join("\n");
-    const blob = new Blob([csv], { type: "text/csv" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a"); a.href = url; a.download = "products_services.csv"; a.click();
-    URL.revokeObjectURL(url);
+    // saveCsv, because the iOS app ignores a bare <a download>.
+    void saveCsv(csv, "products_services.csv");
   };
 
   const fileInputRef = useRef<HTMLInputElement>(null);
