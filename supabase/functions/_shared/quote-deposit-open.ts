@@ -171,6 +171,22 @@ export function portalDepositSucceededIntentIds(quoteId: string, intents: Readon
 }
 
 /**
+ * Whether the intent a keyed deposit mint handed back must be minted again
+ * (QT-02 review).
+ *
+ * The deposit key is a hash of the intent's params, and none of them change
+ * when a declined quote goes back to sent, so for a day Stripe replays the
+ * first answer for that key. decline_quote cancels the quote's open deposit
+ * forms, so that answer can be a cancelled intent, whose form can never be
+ * confirmed. Only cancelled is re-minted: an open intent still works, and a
+ * succeeded or processing one is money that moved, which a second form would
+ * charge again.
+ */
+export function depositReplayNeedsRemint(status: string | null | undefined): boolean {
+  return status === "canceled";
+}
+
+/**
  * What the portal's decline has to do about deposit intents still on Stripe
  * (QT-02 review), or null when the list was cut short and cannot be trusted.
  *

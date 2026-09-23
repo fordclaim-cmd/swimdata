@@ -101,6 +101,26 @@ describe("client-portal create_deposit_payment_intent", () => {
     expect(rule).toBeLessThan(at(b, "stripe.paymentIntents.create(", "create_deposit_payment_intent"));
     expect(b.slice(rule)).toMatch(/^depositBilledOnJobInvoice\([\s\S]{0,400}code: "quote_deposit_billed_on_invoice"/);
   });
+  it("re-mints a cancelled intent the keyed create replayed, so a quote declined and re-sent can still take its deposit (QT-02 review)", () => {
+    const b = block();
+    const keyed = at(b, "stripe.paymentIntents.create(intentParams, { idempotencyKey: depositIntentKey })", "create_deposit_payment_intent");
+    const check = at(b, "remintCancelledDepositReplay(", "create_deposit_payment_intent");
+    expect(check).toBeGreaterThan(keyed);
+    // Inside the same try, so a failed re-mint answers the homeowner like any failed mint.
+    expect(check).toBeLessThan(at(b, "} catch (e) {", "create_deposit_payment_intent"));
+    expect(b.slice(check, check + 200)).toContain("depositIntentKey");
+
+    const src = read(CLIENT_PORTAL);
+    const helper = slice(src, "async function remintCancelledDepositReplay(", "/** More Stripe customers than this", CLIENT_PORTAL);
+    // A replay reports the status at creation, so the intent is read again.
+    const retrieve = at(helper, "stripe.paymentIntents.retrieve(current.id)", "remintCancelledDepositReplay");
+    const rule = at(helper, "depositReplayNeedsRemint(status)", "remintCancelledDepositReplay");
+    expect(retrieve).toBeLessThan(rule);
+    expect(helper).toContain("idempotencyKey: `${depositIntentKey}-remint-${current.id}`");
+    expect(helper).toMatch(/for \(let attempt = 0; attempt < PORTAL_DEPOSIT_REMINT_CAP; attempt\+\+\)/);
+    expect(src).toMatch(/const PORTAL_DEPOSIT_REMINT_CAP = \d+;/);
+    expect(helper).not.toContain("paymentIntents.cancel(");
+  });
 });
 
 describe("client-portal decline_quote", () => {

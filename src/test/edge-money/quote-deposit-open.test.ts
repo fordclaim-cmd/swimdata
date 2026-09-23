@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { jobPrefillDepositCreditCents } from "@/lib/job-invoice-money";
 import {
   depositBilledOnJobInvoice,
+  depositReplayNeedsRemint,
   portalDepositIntentsOnDecline,
   portalDepositSucceededIntentIds,
   officeDepositRefusal,
@@ -226,5 +227,23 @@ describe("portalDepositIntentsOnDecline: deposit forms still open when the homeo
       dep("pi_3", "succeeded", { quote_id: "q2" }),
       dep(null, "succeeded"),
     ])).toEqual(["pi_1"]);
+  });
+});
+
+describe("depositReplayNeedsRemint: a deposit form Stripe replayed after it was cancelled (QT-02 review)", () => {
+  // The deposit mint is keyed on its params, which do not change when a
+  // declined quote goes back to sent. For a day Stripe replays the first
+  // answer for that key, including a cancelled intent's client_secret, and a
+  // form on it can never be confirmed.
+  it("re-mints a cancelled intent", () => {
+    expect(depositReplayNeedsRemint("canceled")).toBe(true);
+  });
+
+  it("keeps every other status: an open form still works, and a succeeded one is money that moved", () => {
+    for (const status of ["requires_payment_method", "requires_confirmation", "requires_action", "processing", "requires_capture", "succeeded"]) {
+      expect(depositReplayNeedsRemint(status), status).toBe(false);
+    }
+    expect(depositReplayNeedsRemint(null)).toBe(false);
+    expect(depositReplayNeedsRemint(undefined)).toBe(false);
   });
 });
