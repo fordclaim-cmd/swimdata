@@ -31,6 +31,7 @@ import { isOfficePayableInvoiceStatus } from "../../supabase/functions/_shared/i
 // Which invoices may be voided, shared with the invoice page and manage-invoices (IP-22).
 import { officeOffersVoid } from "../../supabase/functions/_shared/invoice-void";
 import { extractEdgeFunctionError } from "@/lib/edge-errors";
+import { finalizeActionLabel, finalizeOutcomeToast } from "@/lib/invoice-finalize-outcome";
 import {
   invoiceListStats,
   invoiceListStatus,
@@ -155,7 +156,7 @@ export default function Invoices() {
       for (let from = 0; from < 50000; from += PAGE) {
         let q = supabase
           .from("invoices")
-          .select("id, status, description, invoice_number, amount_due, amount_paid, due_date, created_at, customer_id, customers(name, email)");
+          .select("id, status, description, invoice_number, amount_due, amount_paid, due_date, created_at, customer_id, stripe_invoice_id, customers(name, email)");
         if (dateFrom) q = q.gte("created_at", dateFrom.toISOString());
         if (dateTo) q = q.lte("created_at", dateTo.toISOString());
         const { data, error } = await q
@@ -359,7 +360,7 @@ export default function Invoices() {
     return sortDir === "asc" ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />;
   };
 
-  const handleAction = async (invoiceId: string, action: "finalize" | "sync" | "void") => {
+  const handleAction = async (invoiceId: string, action: "finalize" | "sync" | "void", stripeInvoiceId?: string | null) => {
     if (actionPendingId) return;
     setActionPendingId(invoiceId);
     try {
@@ -368,15 +369,12 @@ export default function Invoices() {
       });
       // A refused void answers 409 with its reason (IP-22); show that, not "non-2xx".
       if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
-      // IP-24. finalize only records that the invoice went out; on a draft with
-      // no Stripe invoice nobody is emailed or texted. The old toast, Invoice
-      // sent, told the office a customer had been billed when nobody had been
-      // contacted. The invoice page already says Marked as sent for this call.
+      // IP-24. finalize only records that the invoice went out on a draft with
+      // no Stripe invoice; on one with a Stripe invoice, Stripe emails the
+      // customer. The toast says which, so the office neither thinks a customer
+      // was billed when nobody was contacted nor contacts them a second time.
       if (action === "finalize") {
-        toast({
-          title: "Marked as sent",
-          description: "No email or text was sent. Open the invoice to email or text it to the customer.",
-        });
+        toast(finalizeOutcomeToast(data, stripeInvoiceId));
       } else {
         toast({ title: action === "sync" ? "Status synced" : "Invoice voided" });
       }
@@ -1077,12 +1075,12 @@ export default function Invoices() {
                               {inv.status === "draft" && (
                                 <DropdownMenuItem
                                   disabled={actionPendingId === inv.id}
-                                  onClick={() => handleAction(inv.id, "finalize")}
+                                  onClick={() => handleAction(inv.id, "finalize", inv.stripe_invoice_id)}
                                 >
                                   {actionPendingId === inv.id
                                     ? <Loader2 className="h-3.5 w-3.5 mr-2 animate-spin" />
                                     : <CheckCircle className="h-3.5 w-3.5 mr-2" />}
-                                  Mark as Sent
+                                  {finalizeActionLabel(inv.stripe_invoice_id)}
                                 </DropdownMenuItem>
                               )}
                               {/* The invoice page's rule: sent or part-paid, nothing settled (IP-22, IP-24). */}
@@ -1137,8 +1135,8 @@ export default function Invoices() {
                     {(inv.status === "draft" || officeOffersVoid(inv)) && (
                       <div className="flex gap-2 pt-1 border-t border-border" onClick={e => e.stopPropagation()}>
                         {inv.status === "draft" && (
-                          <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => handleAction(inv.id, "finalize")} className="gap-1 text-xs h-11 px-3">
-                            {actionPendingId === inv.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckCircle className="h-3 w-3" />} Mark as Sent
+                          <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => handleAction(inv.id, "finalize", inv.stripe_invoice_id)} className="gap-1 text-xs h-11 px-3">
+                            {actionPendingId === inv.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckCircle className="h-3 w-3" />} {finalizeActionLabel(inv.stripe_invoice_id)}
                           </Button>
                         )}
                         {officeOffersVoid(inv) && (

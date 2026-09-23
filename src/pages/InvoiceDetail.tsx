@@ -36,6 +36,7 @@ import { WifiOff } from "lucide-react";
 import { parseDateOnly } from "@/lib/date-only";
 import { extractEdgeFunctionError, extractEdgeFunctionErrorDetails } from "@/lib/edge-errors";
 import { autoChargeOutcome } from "@/lib/auto-charge-outcome";
+import { finalizeOutcomeToast } from "@/lib/invoice-finalize-outcome";
 // Which invoices the office may take money on, and which a customer is still
 // asked to pay: the rules manage-invoices and the portal enforce.
 import { isOfficePayableInvoiceStatus, isPayableInvoiceStatus } from "../../supabase/functions/_shared/invoice-payable";
@@ -304,16 +305,16 @@ export default function InvoiceDetail() {
       });
       // A refused void answers 409 with its reason (IP-22); show that, not "non-2xx".
       if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
-      toast({
-        // "Marked as sent", not "Invoice sent". finalize does NOT email anyone —
-        // it records that the invoice went out. Saying "sent" here is how the
-        // office ends up believing a customer was contacted when they were not.
-        title:
-          action === "finalize" ? "Marked as sent"
-          : action === "sync" ? "Status synced"
-          : "Invoice voided",
-        description: action === "finalize" ? "No email was sent — use Send to email the customer." : undefined,
-      });
+      // finalize on a draft with no Stripe invoice emails nobody; it records
+      // that the invoice went out. On a draft with a Stripe invoice, Stripe
+      // emails the customer. The toast says which, so the office neither
+      // believes a customer was contacted when they were not nor contacts
+      // them twice (IP-24).
+      if (action === "finalize") {
+        toast(finalizeOutcomeToast(data, invoice?.stripe_invoice_id, "No email was sent — use Send to email the customer."));
+      } else {
+        toast({ title: action === "sync" ? "Status synced" : "Invoice voided" });
+      }
       queryClient.invalidateQueries({ queryKey: ["invoice", id] });
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
     } catch (err: any) {
@@ -493,7 +494,8 @@ export default function InvoiceDetail() {
                     finalize is the no-send path: status='sent' + issued_at. */}
                 {status === "draft" && (
                   <DropdownMenuItem onClick={() => handleAction("finalize")} disabled={!!actionLoading}>
-                    <CheckCircle className="h-4 w-4 mr-2" /> Sent
+                    {/* With a Stripe invoice, finalize has Stripe email the customer (IP-24). */}
+                    <CheckCircle className="h-4 w-4 mr-2" /> {invoice.stripe_invoice_id ? "Sent (Stripe emails the customer)" : "Sent"}
                   </DropdownMenuItem>
                 )}
 

@@ -216,20 +216,22 @@ describe("the screens offer Void only where the rule allows it", () => {
 });
 
 describe("the list's Send says what it does (IP-24)", () => {
-  it("finalize is 'Mark as Sent' and its toast says nothing was delivered", () => {
+  // The wording itself lives in src/lib/invoice-finalize-outcome.ts and is
+  // unit-tested there: "Marked as sent" when nobody was contacted, "Invoice
+  // sent" only when Stripe emailed the customer.
+  it("finalize toasts through the shared outcome and is labelled by what it will do", () => {
     for (const file of [INVOICES_LIST, CUSTOMER_DETAIL]) {
       const src = read(file);
       expect(src, file).not.toContain('"Invoice sent"');
       const handler = src.slice(src.indexOf("const handleAction = async"));
-      expect(handler.slice(0, 1200), file).toContain('"Marked as sent"');
-      expect(handler.slice(0, 1200), file).toContain("No email or text was sent.");
+      expect(handler.slice(0, 1400), file).toContain("finalizeOutcomeToast(data, stripeInvoiceId)");
     }
     const list = read(INVOICES_LIST);
-    const finalizeSites = [...list.matchAll(/handleAction\(inv\.id, "finalize"\)/g)];
+    const finalizeSites = [...list.matchAll(/handleAction\(inv\.id, "finalize", inv\.stripe_invoice_id\)/g)];
     expect(finalizeSites.length, "the list no longer has a row and a card finalize").toBe(2);
     for (const site of finalizeSites) {
-      const after = list.slice(site.index, (site.index ?? 0) + 400);
-      expect(after, "a finalize entry point is not labelled Mark as Sent").toMatch(/Mark as Sent/);
+      const after = list.slice(site.index, (site.index ?? 0) + 600);
+      expect(after, "a finalize entry point is not labelled by finalizeActionLabel").toMatch(/finalizeActionLabel\(inv\.stripe_invoice_id\)/);
       expect(after).not.toMatch(/Send Invoice|\/>\s*Send\s*</);
     }
   });
