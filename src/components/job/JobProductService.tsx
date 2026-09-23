@@ -44,7 +44,12 @@ export interface JobLineItem {
 }
 
 export interface JobTotals {
-  subtotalCents: number;
+  /**
+   * Integer cents, or NULL while a quote's lines are loading or failed to load.
+   * A quote-linked job's subtotal is its non-optional lines, so until those are
+   * read there is no honest figure to show.
+   */
+  subtotalCents: number | null;
   totalPriceCents: number;
   /** Integer cents, or NULL when no cost is tracked. */
   totalCostCents: number | null;
@@ -312,13 +317,14 @@ export default function JobProductService({
           </>
         )}
 
-        {/* TOTALS. Sourced from the quote/job header rows, not summed from the
-            column above — optional lines show their own total but are excluded
-            from the subtotal, so the visible column deliberately does not add
-            up to this block. */}
+        {/* TOTALS. Subtotal is the quote's NON-OPTIONAL lines (the job's own
+            estimate when there is no quote), and Total price comes from the
+            quote/job header row. Optional lines show their own total but are
+            excluded from the subtotal, so the visible column deliberately does
+            not add up to this block. */}
         <div className="flex md:justify-end p-4 md:p-6 border-t border-border">
           <div className="w-full md:w-72 space-y-2 text-sm">
-            <TotalsRow label="Subtotal" value={formatCents(totals.subtotalCents)} />
+            <TotalsRow label="Subtotal" value={formatMoneyOrDash(totals.subtotalCents)} />
 
             <Separator />
 

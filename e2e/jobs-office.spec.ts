@@ -59,8 +59,9 @@ import { NetworkWatcher, settle } from "./fixtures/network";
  *   - messaging and Stripe-creating edge functions are intercepted on every
  *     context this file opens; company_settings and document_settings are
  *     stubbed on the GET, never written;
- *   - the one storage object this file uploads lives under the tenant prefix,
- *     is tagged by its own uuid, and is removed in cleanup;
+ *   - the storage objects this file uploads (a photo and its two derivatives)
+ *     live under the tenant prefix, are named by their own uuid, and are
+ *     removed in cleanup;
  *   - activity_log is the one exception: the role fence lets nobody update or
  *     delete the audit log, so the rows the app (and the Job history check)
  *     write about this file's jobs stay behind, recognisable by their tagged
@@ -317,9 +318,9 @@ const TINY_JPEG = Buffer.from(
   "base64",
 );
 
-async function uploadTestPhoto(page: Page, companyId: string, folder: string): Promise<string> {
+/** Uploads TINY_JPEG to `path` in location-photos and registers its removal. */
+async function uploadTestObject(page: Page, path: string): Promise<string> {
   const conn = await storageConn(page);
-  const path = `${companyId}/${folder}/${randomUUID()}.jpg`;
   const res = await page.request.post(`${conn.url}/storage/v1/object/location-photos/${path}`, {
     headers: { ...conn.headers, "Content-Type": "image/jpeg", "x-upsert": "true" },
     data: TINY_JPEG,
@@ -424,6 +425,20 @@ async function crewMember(page: Page): Promise<Profile & { user_id: string; full
   expect(who?.user_id, "neither the technician nor the owner has a profile in this tenant").toBeTruthy();
   expect(who?.full_name, "the assignable profile has no full_name to pick it by").toBeTruthy();
   return who as Profile & { user_id: string; full_name: string };
+}
+
+/** Somebody else assignable, told apart from `crew` on screen by name: the owner, or else the manager. */
+async function secondMember(
+  page: Page,
+  crew: { user_id: string; full_name: string },
+): Promise<Profile & { user_id: string; full_name: string }> {
+  for (const role of ["owner", "manager"] as const) {
+    const who = await profileFor(page, role);
+    if (who?.user_id && who.full_name && who.user_id !== crew.user_id && who.full_name !== crew.full_name) {
+      return who as Profile & { user_id: string; full_name: string };
+    }
+  }
+  throw new Error("no second assignable profile with its own full_name in this tenant (owner or manager)");
 }
 
 /** Insert one row through the signed-in session, registering its removal before any assertion. */
@@ -762,10 +777,6 @@ test.describe("jobs list", () => {
   test("desktop: counters, derived filters, Job Type and the four sort headers agree with the rows the page loaded", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-office-12, S-jobs-list-status-filter: the Status popover lists 'Unscheduled' twice, and its count is not the number of rows it shows",
-    );
     const page = signedIn;
     test.skip(isPhone(page), "Overview cards, the Status pill, Job Type and sort headers are desktop-only; the phone list has its own test");
     test.setTimeout(240_000);
@@ -1011,12 +1022,12 @@ test.describe("jobs list", () => {
  * ══════════════════════════════════════════════════════════════════════════ */
 
 test.describe("jobs trash", () => {
-  test("bulk Delete sets deleted_at, Trash lists it, Restore clears it, Delete Forever takes the job's entries, notes, photo and visit link with it", async ({
+  test("bulk Delete sets deleted_at, Trash lists it, Restore clears it, Delete Forever takes the job's entries, notes and visit link with it", async ({
     signedIn,
   }, testInfo) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-jobs-office-6, S-jobs-bulk-delete-forever: Delete Forever leaves the job's scheduled visit pointing at the deleted job (visits.job_id has no foreign key), and can leave its photo row behind the deleted file",
+      "Known bug T-jobs-office-6: Delete Forever leaves the job's scheduled visit pointing at the deleted job (visits.job_id has no foreign key)",
     );
     const page = signedIn;
     test.skip(isPhone(page), "selection, Trash, Restore and Delete Forever are desktop-only");
@@ -1032,7 +1043,8 @@ test.describe("jobs trash", () => {
     const jobA = await seedJob(page, cust.id, `${tag} restore me`, { scheduled_date: localDate(40), property_id: prop.id });
     const jobB = await seedJob(page, cust.id, `${tag} purge me`, { scheduled_date: localDate(42), property_id: prop.id });
 
-    // What hangs off job B: payroll, a note, a visit, and a photo with its file.
+    // What hangs off job B: payroll, a note and a visit. Its photos have a test
+    // of their own below.
     await insertRow(page, "job_time_entries", { job_id: jobB.id, agent_id: crew.id, note: `${tag} shift`, ...closedShift(45) });
     await insertRow(page, "job_notes", { job_id: jobB.id, body: `${tag} note`, user_id: owner!.user_id });
     const visit = await insertRow<{ id: string }>(page, "visits", {
@@ -1043,15 +1055,6 @@ test.describe("jobs trash", () => {
       status: "scheduled",
       title: `${tag} visit`,
     });
-    const objectPath = await uploadTestPhoto(page, owner!.company_id!, owner!.user_id!);
-    const photo = await insertRow<{ id: string }>(page, "visit_photos", {
-      property_id: prop.id,
-      job_id: jobB.id,
-      storage_path: `location-photos/${objectPath}`,
-      media_type: "photo",
-      caption: `${tag} photo`,
-    });
-    expect(await objectExists(page, objectPath), "the uploaded test photo is not in the bucket").toBe(true);
 
     await page.goto("/jobs");
     await settle(page);
@@ -1096,33 +1099,95 @@ test.describe("jobs trash", () => {
     const confirm = purge.getByRole("button", { name: "Delete Forever" });
     await expect(confirm).toBeDisabled();
     await purge.getByPlaceholder('Type "delete" here...').fill("delete");
-    const storageSweep = page
-      .waitForResponse((r) => r.request().method() === "DELETE" && /\/storage\/v1\/object\/location-photos\/?$/.test(new URL(r.url()).pathname), { timeout: 20_000 })
-      .catch(() => null);
     await confirm.click();
 
     const gone = await pollUntil(() => readJob(page, jobB.id), (r) => r === null, 20_000);
     expect(gone, "Delete Forever left the jobs row in place").toBeNull();
-    await storageSweep;
 
     const entries = (await restSelect(page, `job_time_entries?select=id&job_id=eq.${jobB.id}`)) as unknown[];
     const notes = (await restSelect(page, `job_notes?select=id&job_id=eq.${jobB.id}`)) as unknown[];
     expect(entries, "time entries outlived their job").toEqual([]);
     expect(notes, "notes outlived their job").toEqual([]);
 
-    const photoRows = (await restSelect(page, `visit_photos?select=id,job_id&id=eq.${photo.id}`)) as Array<{ job_id: string | null }>;
-    const fileKept = await objectExists(page, objectPath);
-    expect.soft(
-      photoRows.length === 0 || fileKept,
-      `Delete Forever removed the photo FILE but left its visit_photos row (job_id now ${photoRows[0]?.job_id ?? "null"}, ` +
-        `deleted job was ${jobB.id}) — Jobs.tsx assumes photo rows cascade with the job; the property gallery now shows a broken photo`,
-    ).toBe(true);
-
     const visits = (await restSelect(page, `visits?select=id,status,job_id&id=eq.${visit.id}`)) as Array<{ status: string; job_id: string | null }>;
     expect.soft(
       visits.length === 0 || visits[0].job_id === null || visits[0].status !== "scheduled",
       `a scheduled visit still references job ${jobB.id}, which no longer exists (visits.job_id has no foreign key)`,
     ).toBe(true);
+  });
+
+  // JB-11. visit_photos.job_id has no foreign key, so nothing in the database
+  // takes a job's photos with it; Jobs.tsx has to. Unmarked on purpose: the test
+  // above is marked for the visit link, and a failure inside it would pass.
+  test("Delete Forever takes the job's photo row, its original and both derivatives with it", async ({
+    signedIn,
+  }, testInfo) => {
+    const page = signedIn;
+    test.skip(isPhone(page), "the Trash view and Delete Forever are desktop-only");
+    test.setTimeout(180_000);
+    await guardOutbound(page.context());
+
+    const owner = await profileFor(page, "owner");
+    expect(owner?.company_id, "the owner has no profile or company").toBeTruthy();
+    const company = owner!.company_id!;
+    const tag = makeTag(testInfo, "PURGEPHOTO");
+    const cust = await seedCustomer(page, tag);
+    const prop = await seedProperty(page, cust.id, tag);
+    const job = await seedJob(page, cust.id, `${tag} purge photos`, { scheduled_date: localDate(44), property_id: prop.id });
+
+    // Stored the way upload-location-photo.ts stores a photo: the original under
+    // <company>/<property>/, and the ladder under the company folder only.
+    const photoId = randomUUID();
+    const original = await uploadTestObject(page, `${company}/${prop.id}/${photoId}.jpg`);
+    const d320 = await uploadTestObject(page, `${company}/d320/${photoId}.jpg`);
+    const d1200 = await uploadTestObject(page, `${company}/d1200/${photoId}.jpg`);
+    await insertRow(page, "visit_photos", {
+      id: photoId,
+      property_id: prop.id,
+      job_id: job.id,
+      storage_path: `location-photos/${original}`,
+      media_type: "photo",
+      caption: `${tag} photo`,
+    });
+    for (const object of [original, d320, d1200]) {
+      expect(await objectExists(page, object), `control: ${object} is not in the bucket`).toBe(true);
+    }
+
+    const trashed = await restWrite(page, "PATCH", `jobs?id=eq.${job.id}&select=id`, { deleted_at: new Date().toISOString() });
+    expect(trashed.status, `could not trash the job: ${trashed.status} ${trashed.text.slice(0, 200)}`).toBeLessThan(300);
+
+    await page.goto("/jobs");
+    await settle(page);
+    await vis(page.getByRole("button", { name: "Trash", exact: true })).first().click();
+    await expect(vis(page.getByRole("heading", { level: 2 }).filter({ hasText: /^Trash/ })).first()).toBeVisible();
+    await searchJobs(page, tag);
+    await expect(vis(page.getByText(job.title, { exact: true })).first()).toBeVisible({ timeout: 30_000 });
+
+    await page.getByRole("checkbox", { name: `Select job ${job.title}` }).click();
+    await vis(page.getByRole("button", { name: "Delete Forever", exact: true })).first().click();
+    const purge = page.getByRole("dialog");
+    await expect.soft(purge, "the confirmation does not say the photos go with the job").toContainText(/time entries, notes and photos/);
+    await purge.getByPlaceholder('Type "delete" here...').fill("delete");
+    await purge.getByRole("button", { name: "Delete Forever" }).click();
+
+    const gone = await pollUntil(() => readJob(page, job.id), (r) => r === null, 20_000);
+    expect(gone, "Delete Forever left the jobs row in place").toBeNull();
+
+    const photoRows = await pollUntil(
+      async () => (await restSelect(page, `visit_photos?select=id,job_id&id=eq.${photoId}`)) as Array<{ job_id: string | null }>,
+      (rows) => rows.length === 0,
+      20_000,
+    );
+    expect(
+      photoRows,
+      `Delete Forever left the photo's visit_photos row pointing at the deleted job ${job.id}; the property gallery shows it as a broken image`,
+    ).toEqual([]);
+
+    // The storage sweep is fire-and-forget after the rows go, so poll for it.
+    for (const object of [original, d320, d1200]) {
+      const kept = await pollUntil(() => objectExists(page, object), (exists) => !exists, 20_000);
+      expect(kept, `Delete Forever left location-photos/${object} in the bucket`).toBe(false);
+    }
   });
 
   // A dispatcher's REST DELETE of a job is allowed by the role fence on purpose
@@ -1159,10 +1224,6 @@ test.describe("job form", () => {
   test("New > Job from a client books a fully specified job, and every field reaches the row", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-office-4, S-jobs-create: the job form drops End time and 'Remind me to invoice', and creating a job writes no audit row",
-    );
     const page = signedIn;
     test.skip(isPhone(page), "the phone form has its own tests; this one drives the desktop client page and line-item rows");
     test.setTimeout(180_000);
@@ -1282,19 +1343,14 @@ test.describe("job form", () => {
     await expect(fieldValue(page, "Salesperson")).toContainText(crew.full_name);
     await expect(vis(page.getByText("High priority", { exact: true })).first()).toBeVisible();
 
-    // Last, so a missing audit row does not hide the checks above. The insert
-    // is meant to be audited by the database trigger ("create"); logActivity
-    // skips creates for DB-audited entities.
+    // Last, so a missing audit row does not hide the checks above. No database
+    // trigger audits the insert; the form's logActivity writes "created".
     await expectActivity(page, row.id, ["create", "created"]);
   });
 
   test("Save and Create Another saves the job and leaves a blank form; Schedule later saves no date", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-office-14, S-jobs-create-save-and-menu: 'Save and Create Another' saves the job and then goes to the Jobs list, not a fresh form",
-    );
     const page = signedIn;
     test.setTimeout(120_000);
     await guardOutbound(page.context());
@@ -1331,10 +1387,6 @@ test.describe("job form", () => {
   test("Save and Email / Text Booking Confirmation either send a confirmation for the job or are not offered", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-office-9, S-rp-job-create-save-and-menu: 'Save and Email/Text Booking Confirmation' save the job and send nothing",
-    );
     const page = signedIn;
     test.setTimeout(150_000);
     await guardOutbound(page.context());
@@ -1387,10 +1439,6 @@ test.describe("job form", () => {
   });
 
   test("Create new item saves the typed line to the catalog at its PRICE", async ({ signedIn }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-office-2, S-jobs-create-save-new-product: the job form's 'Create new item' saves the line's unit cost as the catalog price",
-    );
     const page = signedIn;
     test.setTimeout(120_000);
     await guardOutbound(page.context());
@@ -1439,10 +1487,6 @@ test.describe("job form", () => {
     signedIn,
     signedInAsTech,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-office-15: when the catalog insert from the job form is refused, the form shows nothing (saveNewProduct has no onError)",
-    );
     const tech = signedInAsTech;
     test.setTimeout(120_000);
     await guardOutbound(tech.context());
@@ -1481,10 +1525,6 @@ test.describe("job form", () => {
   test("phone: a catalog line picked in the sheet saves the product's cost, not its price, as the job's cost", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-jobs-office-10, S-jobs-create-line-items: the phone line-item picker saves the product's sale price as the job's cost",
-    );
     const page = signedIn;
     test.skip(!isPhone(page), "LineItemPickerSheet is the phone's line-item path");
     test.setTimeout(150_000);
@@ -1528,10 +1568,6 @@ test.describe("job form", () => {
   // Not asserted: a job converted from a quote has no desktop link to this form
   // (its pencil opens the quote). That is a missing shortcut, not lost data.
   test("Update Job keeps what the office did not touch", async ({ signedIn }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-office-0, S-jobs-edit-save, S-jobs-assign-in-form: saving the job edit form rewrites status, books an undated job for today, cannot save a $0 price, erases a $0 job's description and drops every team chip after the first",
-    );
     const page = signedIn;
     test.skip(isPhone(page), "the edit form is the same on a phone; the desktop run covers the save path");
     test.setTimeout(300_000);
@@ -1546,6 +1582,11 @@ test.describe("job form", () => {
     const priced = await seedJob(page, cust.id, `${tag} priced`, { scheduled_date: localDate(50), estimated_cost: 150, actual_cost: 50, description: `${tag} priced line` });
     const zero = await seedJob(page, cust.id, `${tag} zero`, { scheduled_date: localDate(55), description: `${tag} keep this description` });
     const team = await seedJob(page, cust.id, `${tag} team`, { scheduled_date: localDate(60) });
+    // A crew with no lead, the shape ScheduleVisitDialog writes.
+    const crew = await crewMember(page);
+    const crewOnly = await seedJob(page, cust.id, `${tag} crew no lead`, { scheduled_date: localDate(65) });
+    await insertRow(page, "job_team_members", { job_id: crewOnly.id, agent_id: crew.user_id });
+    disposeRest(`job_team_members?job_id=eq.${crewOnly.id}`);
 
     const openEdit = async (job: JobRow) => {
       await page.goto(`/jobs/new?edit=${job.id}`);
@@ -1596,6 +1637,17 @@ test.describe("job form", () => {
     await openEdit(zero);
     const zeroAfter = await update(zero, `${zero.title} edited`);
     expect.soft(zeroAfter.description, "editing a zero-priced job erased its description").toBe(zero.description);
+
+    // ── A lead-less crew stays lead-less. The tech already has the visit as a
+    // stop, so promoting them on a title-only save would add the job beside it.
+    await openEdit(crewOnly);
+    const crewOnlyAfter = await update(crewOnly, `${crewOnly.title} edited`);
+    expect.soft(
+      crewOnlyAfter.assigned_agent_id,
+      "a title-only save promoted a lead-less crew to the job's lead, which puts the job on their route next to the visit they already have",
+    ).toBeNull();
+    const crewOnlyRows = (await restSelect(page, `job_team_members?select=agent_id&job_id=eq.${crewOnly.id}`)) as Array<{ agent_id: string }>;
+    expect.soft(crewOnlyRows.map((r) => r.agent_id), "a title-only save changed a lead-less job's crew").toEqual([crew.user_id]);
 
     // ── Every team chip is saved, not just the first.
     await openEdit(team);
@@ -1680,10 +1732,6 @@ test.describe("job form", () => {
     signedIn,
     signedInAsTech,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-office-3, S-rp-job-create-edit-no-role-gate, S-chain-job-trash-single: /jobs/new?edit= has no role check, so a technician gets the editor, can save and can trash the job, and its Delete confirm says the restorable trash cannot be undone",
-    );
     const page = signedIn;
     const tech = signedInAsTech;
     test.setTimeout(240_000);
@@ -1763,10 +1811,6 @@ test.describe("job header", () => {
   test("the status select, Reopen Job and the title pencil write the row and the activity log", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-office-5, S-jobs-status-change: the header status select keys completed_at on the OLD status being 'complete', so complete → invoiced wipes it and invoiced → scheduled keeps a stale one",
-    );
     const page = signedIn;
     test.setTimeout(300_000);
     await guardOutbound(page.context());
@@ -1863,10 +1907,6 @@ test.describe("job assignment", () => {
   test("the team toggle writes job_team_members, should set the route assignment, and refuses to write blind", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-office-1, S-jobs-team-toggle: the job page's Assignment card writes only job_team_members, so a tech added there is not on their route, and a job assigned in the form shows 'None assigned'",
-    );
     const page = signedIn;
     test.skip(isPhone(page), "the Assignment card is the same on a phone; the desktop run covers it");
     test.setTimeout(240_000);
@@ -1880,12 +1920,34 @@ test.describe("job assignment", () => {
 
     const teamRows = async (jobId: string) =>
       (await restSelect(page, `job_team_members?select=agent_id&job_id=eq.${jobId}`)) as Array<{ agent_id: string }>;
-    const crewBox = () =>
+    const memberBox = (name: string) =>
       vis(page.getByRole("dialog").filter({ hasText: "Assign team members" }))
         .first()
-        .getByText(crew.full_name, { exact: true })
+        .getByText(name, { exact: true })
         .locator("xpath=ancestor::label[1]")
         .getByRole("checkbox");
+    const crewBox = () => memberBox(crew.full_name);
+    const isTeamWrite = (req: Request) =>
+      req.method() !== "GET" && req.method() !== "HEAD" && /\/rest\/v1\/job_team_members(\?|$)/.test(req.url());
+    /** The job_team_members writes the page sends while `run` drives it. */
+    const teamWritesDuring = async (run: () => Promise<void>): Promise<string[]> => {
+      const seen: string[] = [];
+      const note = (req: Request) => {
+        if (isTeamWrite(req)) seen.push(req.method());
+      };
+      page.on("request", note);
+      try {
+        await run();
+      } finally {
+        page.off("request", note);
+      }
+      return seen;
+    };
+    const writeBehindPage = async (jobId: string, body: Record<string, unknown>) => {
+      const res = await restWrite(page, "PATCH", `jobs?id=eq.${jobId}&select=id`, body);
+      expect(res.status, `could not change the job behind the page: ${res.text.slice(0, 200)}`).toBeLessThan(300);
+      expect(((res.json as unknown[] | null) ?? []).length, "the write behind the page matched no rows").toBe(1);
+    };
 
     // ── Add.
     await page.goto(`/jobs/${jobA.id}`);
@@ -1909,6 +1971,10 @@ test.describe("job assignment", () => {
     expect((await remove).status(), "the team delete was rejected").toBeLessThan(300);
     const removed = await pollUntil(() => teamRows(jobA.id), (r) => r.length === 0, 15_000);
     expect(removed, "unchecking did not delete the job_team_members row").toEqual([]);
+    expect(
+      (await readJob(page, jobA.id))?.assigned_agent_id ?? null,
+      "removing the only team member left the job on their route",
+    ).toBeNull();
     await page.keyboard.press("Escape");
 
     // ── A job assigned in the form.
@@ -1921,6 +1987,110 @@ test.describe("job assignment", () => {
         "a job assigned to a tech in the form shows 'None assigned' — the card reads only job_team_members",
       )
       .toHaveCount(0);
+
+    // ── Removing that lead. They have no crew row, so the lead write is the
+    // whole change and no crew DELETE is sent.
+    const teamDeletes: string[] = [];
+    const noteTeamDelete = (req: Request) => {
+      if (req.method() === "DELETE" && /\/rest\/v1\/job_team_members(\?|$)/.test(req.url())) teamDeletes.push(req.url());
+    };
+    page.on("request", noteTeamDelete);
+    try {
+      await vis(page.getByRole("button", { name: "Edit team" })).first().click();
+      const leadPatch = page.waitForResponse((r) => r.request().method() === "PATCH" && /\/rest\/v1\/jobs\?/.test(r.url()), { timeout: 20_000 });
+      await crewBox().click();
+      expect((await leadPatch).status(), "the lead write was rejected").toBeLessThan(300);
+      const jobBAfter = await pollUntil(() => readJob(page, jobB.id), (j) => (j?.assigned_agent_id ?? null) === null, 15_000);
+      expect(jobBAfter?.assigned_agent_id ?? null, "unchecking a lead assigned in the form left the job on their route").toBeNull();
+      await page.keyboard.press("Escape");
+      await expect(vis(page.getByText("None assigned", { exact: true })).first()).toBeVisible({ timeout: 15_000 });
+    } finally {
+      page.off("request", noteTeamDelete);
+    }
+    expect(teamDeletes, "removing a lead with no crew row sent a job_team_members DELETE").toEqual([]);
+    expect(await teamRows(jobB.id)).toEqual([]);
+
+    // ── A job trashed while its page is open. The lead write is fenced on
+    // deleted_at and matches no row, so the card has to say the job moved
+    // under it rather than flick the checkbox back with nothing said.
+    const jobC = await seedJob(page, cust.id, `${tag} trashed under the page`, { scheduled_date: localDate(42), assigned_agent_id: crew.user_id });
+    await page.goto(`/jobs/${jobC.id}`);
+    await jobPageReady(page);
+    await writeBehindPage(jobC.id, { deleted_at: new Date().toISOString() });
+    const staleWrites = await teamWritesDuring(async () => {
+      await vis(page.getByRole("button", { name: "Edit team" })).first().click();
+      await crewBox().click();
+      await expect(toast(page, "Couldn't remove them from the team"), "a lead write that matched no row said nothing").toBeVisible({ timeout: 15_000 });
+      await expect(toast(page, /moved to the trash or deleted after this page loaded/)).toBeVisible();
+    });
+    expect((await readJob(page, jobC.id))?.assigned_agent_id ?? null, "the trashed job's lead changed").toBe(crew.user_id);
+    expect(staleWrites, "the toggle wrote job_team_members for a job that moved under the page").toEqual([]);
+    await page.keyboard.press("Escape");
+
+    // ── Adding to a job with no lead, trashed while its page is open. The lead
+    // write matches no row, and the crew insert must not land on the trashed
+    // job.
+    const second = await secondMember(page, crew);
+    const jobD = await seedJob(page, cust.id, `${tag} lead-less trashed under the page`, { scheduled_date: localDate(43) });
+    disposeRest(`job_team_members?job_id=eq.${jobD.id}`);
+    await page.goto(`/jobs/${jobD.id}`);
+    await jobPageReady(page);
+    await expect(vis(page.getByText("None assigned", { exact: true })).first()).toBeVisible();
+    await writeBehindPage(jobD.id, { deleted_at: new Date().toISOString() });
+    const leadlessTrashWrites = await teamWritesDuring(async () => {
+      await vis(page.getByRole("button", { name: "Edit team" })).first().click();
+      await crewBox().click();
+      await expect(toast(page, "Couldn't add them to the team"), "adding to a lead-less job trashed under the page said nothing").toBeVisible({ timeout: 15_000 });
+      await expect(toast(page, /moved to the trash or deleted after this page loaded/)).toBeVisible();
+    });
+    expect(leadlessTrashWrites, "the toggle inserted a crew row on a lead-less job trashed under the page").toEqual([]);
+    expect(await teamRows(jobD.id)).toEqual([]);
+    expect((await readJob(page, jobD.id))?.assigned_agent_id ?? null, "the trashed job was given a lead").toBeNull();
+    await page.keyboard.press("Escape");
+
+    // ── Adding a second person to a job WITH a lead, trashed while its page is
+    // open. The lead write was never meant to land here, so zero rows alone
+    // does not show the job moved; the page has to look before the insert.
+    const jobE = await seedJob(page, cust.id, `${tag} led trashed under the page`, { scheduled_date: localDate(44), assigned_agent_id: crew.user_id });
+    disposeRest(`job_team_members?job_id=eq.${jobE.id}`);
+    await page.goto(`/jobs/${jobE.id}`);
+    await jobPageReady(page);
+    await writeBehindPage(jobE.id, { deleted_at: new Date().toISOString() });
+    const ledTrashWrites = await teamWritesDuring(async () => {
+      await vis(page.getByRole("button", { name: "Edit team" })).first().click();
+      await expect(crewBox(), "the page did not show the job's lead").toBeChecked();
+      await memberBox(second.full_name).click();
+      await expect(toast(page, "Couldn't add them to the team"), "adding to a led job trashed under the page said nothing").toBeVisible({ timeout: 15_000 });
+      await expect(toast(page, /moved to the trash or deleted after this page loaded/)).toBeVisible();
+    });
+    expect(ledTrashWrites, "the toggle inserted a crew row on a led job trashed under the page").toEqual([]);
+    expect(await teamRows(jobE.id)).toEqual([]);
+    expect((await readJob(page, jobE.id))?.assigned_agent_id ?? null, "the trashed job's lead changed").toBe(crew.user_id);
+    await page.keyboard.press("Escape");
+
+    // ── A job with no lead, given one behind the open page. The page still
+    // shows no lead, so its lead write matches no row; but the job is live and
+    // simply has a lead now, so the person ticked joins the crew and the lead
+    // stays. Two quick ticks, or a second tick before the page has re-read the
+    // job after the first, reach the same state.
+    const jobF = await seedJob(page, cust.id, `${tag} lead set behind the page`, { scheduled_date: localDate(46) });
+    disposeRest(`job_team_members?job_id=eq.${jobF.id}`);
+    await page.goto(`/jobs/${jobF.id}`);
+    await jobPageReady(page);
+    await expect(vis(page.getByText("None assigned", { exact: true })).first()).toBeVisible();
+    await writeBehindPage(jobF.id, { assigned_agent_id: crew.user_id });
+    await vis(page.getByRole("button", { name: "Edit team" })).first().click();
+    await expect(crewBox(), "the page re-read the job, so this step no longer tests a stale page").not.toBeChecked();
+    const crewInsert = page.waitForResponse((r) => isTeamWrite(r.request()) && r.request().method() === "POST", { timeout: 20_000 });
+    await memberBox(second.full_name).click();
+    expect((await crewInsert).status(), "adding to a job whose lead was set behind the page sent no crew insert, or it was rejected").toBeLessThan(300);
+    const joined = await pollUntil(() => teamRows(jobF.id), (r) => r.length === 1, 15_000);
+    expect(joined.map((r) => r.agent_id), "the person ticked did not join the crew").toEqual([second.user_id]);
+    expect((await readJob(page, jobF.id))?.assigned_agent_id ?? null, "adding a crew member moved the lead").toBe(crew.user_id);
+    await expect(crewBox(), "the card does not show the lead set behind the page").toBeChecked({ timeout: 15_000 });
+    await expect(memberBox(second.full_name)).toBeChecked();
+    await expect(toast(page, "Couldn't add them to the team"), "a live job with a lead refused a crew member").toHaveCount(0);
+    await page.keyboard.press("Escape");
 
     // ── A failed team read must block writes.
     const writes: string[] = [];
@@ -2095,10 +2265,6 @@ test.describe("job page panels", () => {
   test("extras: costs CSV, print, View as Client, the client card, controls shipped disabled, and Job history", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-office-11, S-jobs-history: 'Job history' opens the whole company's activity feed, and the Reminders tab says reminders are sent automatically when nothing sends one",
-    );
     const page = signedIn;
     test.skip(isPhone(page), "history, the rail and the desktop More menu are md+; the phone menu is covered in jobs.spec.ts");
     test.setTimeout(300_000);
@@ -2260,15 +2426,10 @@ test.describe("job page panels", () => {
     await hoverUntilShown(openInRoute.locator("xpath=ancestor::span[1]"), vis(page.getByText(/A job doesn.t know which route day/)).first());
     await page.keyboard.press("Escape");
 
-    // ── The Reminders tab must not promise reminders nothing sends.
+    // ── The Reminders tab opens. Its copy was reviewed under JB-16 and judged
+    // deliberate, not a bug.
     await vis(page.getByRole("tab", { name: "Reminders" })).first().click();
     await expect(vis(page.getByRole("tabpanel")).filter({ hasText: "When the job is marked closed" }).first()).toBeVisible();
-    await expect
-      .soft(
-        vis(page.getByText(/Reminders are sent automatically/)),
-        "the Reminders tab says reminders are sent automatically, but no automation row carries a job_id and nothing sends a job reminder",
-      )
-      .toHaveCount(0);
 
     // ── Job history: this job's activity, and only this job's.
     const renamed = `${job.title} history`;

@@ -143,6 +143,11 @@ export interface JobOverviewHeaderProps {
    * off for a trashed job.
    */
   trashed: boolean;
+  /**
+   * /invoices/new admits owners and dispatchers only, so the button is
+   * withdrawn for anyone else instead of bouncing them to /home.
+   */
+  canCreateInvoice: boolean;
   updating: boolean;
   savingTitle: boolean;
   railCollapsed: boolean;
@@ -302,6 +307,7 @@ export default function JobOverviewHeader({
   quote,
   canEdit,
   trashed,
+  canCreateInvoice,
   updating,
   savingTitle,
   railCollapsed,
@@ -584,7 +590,7 @@ export default function JobOverviewHeader({
               button next to it would only ask the reader to work that out
               twice.
             */}
-            {!trashed && (
+            {!trashed && canCreateInvoice && (
               <Button size="sm" className="gap-1.5" onClick={onCreateInvoice}>
                 <Receipt className="h-4 w-4" />
                 Create Invoice

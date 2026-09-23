@@ -29,6 +29,7 @@ import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { formatPhoneNumber } from "@/components/PhoneInput";
 import { paginateAll } from "@/lib/paginate";
 import { csvLine } from "@/lib/csv";
+import { saveCsv } from "@/lib/save-file";
 import {
   formatWorkOrderAddress,
   matchesWorkOrderSearch,
@@ -391,14 +392,11 @@ export default function Requests() {
                 // = + - or @ from running as a formula in the spreadsheet; some
                 // of this text arrives from the public lead form and the portal.
                 const csv = [csvLine(headers), ...rows.map((r) => csvLine(headers.map((h) => r[h])))].join("\n");
-                const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = `work-orders-${format(new Date(), "yyyy-MM-dd")}.csv`;
-                a.click();
-                URL.revokeObjectURL(url);
-                toast.success(`Exported ${rows.length} work orders`);
+                // saveCsv, because the iOS app ignores a bare <a download>.
+                void saveCsv(csv, `work-orders-${format(new Date(), "yyyy-MM-dd")}.csv`).then((ok) => {
+                  if (ok) toast.success(`Exported ${rows.length} work orders`);
+                  else toast.error("Couldn't save the CSV");
+                });
               }}>
                 Export work orders
               </DropdownMenuItem>

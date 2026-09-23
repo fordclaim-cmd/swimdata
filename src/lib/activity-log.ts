@@ -1,14 +1,17 @@
 import { supabase } from "@/integrations/supabase/client";
 
-/** Entity types whose create/delete events are recorded automatically by database triggers. */
-const DB_AUDITED = new Set([
-  "request", "work_order", "customer", "lead", "location", "pool",
-  "visit", "job", "quote", "invoice", "task", "expense",
-]);
-
 /**
  * Log a user action to the activity_log table.
  * Non-blocking — fire and forget.
+ *
+ * Every action is written, creates and deletes included. This used to skip
+ * creates and deletes for jobs, clients, quotes, invoices, requests and more,
+ * on the belief that a database audit trigger (tg_audit_row) wrote those rows.
+ * No such trigger exists in production (checked 2026-09-17: no audit function,
+ * no audit_* trigger on any table, and not one create or delete row in
+ * activity_log), so creating a job left no trace at all. This function is the
+ * only writer of those rows. If a database audit trigger is ever restored, it
+ * must not also log what the app logs, or every create is recorded twice.
  */
 export function logActivity(params: {
   action: string;
@@ -17,12 +20,6 @@ export function logActivity(params: {
   entityLabel?: string;
   metadata?: Record<string, unknown>;
 }) {
-  // Avoid duplicates: creates/deletes for these entities are logged by DB triggers.
-  const a = params.action.toLowerCase();
-  if ((a.startsWith("create") || a.startsWith("delete")) && DB_AUDITED.has(params.entityType.toLowerCase())) {
-    return;
-  }
-
   supabase.auth.getUser().then(({ data, error }) => {
     // The audit trail is the thing that answers "who changed this"; a silent
     // gap in it is worse than a noisy one.
@@ -40,6 +37,8 @@ export function logActivity(params: {
         entity_label: params.entityLabel || null,
         metadata: (params.metadata as any) || null,
       }])
-      .then(() => {});
+      .then(({ error: insertError }) => {
+        if (insertError) console.error("Activity not logged", insertError);
+      });
   });
 }

@@ -10,6 +10,7 @@ import { Loader2, TrendingUp, Users, DollarSign, CalendarRange, Download } from 
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts";
+import { saveCsv } from "@/lib/save-file";
 
 const WEEK_OPTIONS = [
   { value: "8", label: "Last 8 weeks" },
@@ -108,12 +109,8 @@ export default function MonthlyForecastTab() {
       ];
     });
     const csv = [head, ...body].map((c) => csvLine(c)).join("\n");
-    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8;" }));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `monthly-revenue-forecast-${format(new Date(), "yyyy-MM-dd")}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    // saveCsv, because the iOS app ignores a bare <a download>.
+    void saveCsv(csv, `monthly-revenue-forecast-${format(new Date(), "yyyy-MM-dd")}.csv`);
   };
 
   return (

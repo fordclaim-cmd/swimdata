@@ -40,6 +40,8 @@ import GrowthChurnTab from "@/components/reports/GrowthChurnTab";
 import MonthlyForecastTab from "@/components/reports/MonthlyForecastTab";
 import { parseDateOnly } from "@/lib/date-only";
 import { averageDaysToConversion } from "@/lib/work-order-conversion";
+import { saveCsv } from "@/lib/save-file";
+import { toast } from "sonner";
 
 type DateRangePreset = "7d" | "30d" | "90d" | "this_month" | "this_quarter" | "this_year" | "all" | "custom";
 
@@ -784,13 +786,11 @@ export default function Reports() {
   // as a formula when the file is opened in a spreadsheet.
   const exportCSV = (filename: string, headers: string[], rows: string[][]) => {
     const csv = [headers.join(","), ...rows.map((r) => csvLine(r))].join("\n");
-    const blob = new Blob([csv], { type: "text/csv" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${filename}_${format(new Date(), "yyyy-MM-dd")}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    // saveCsv hands the file to the share sheet in the iOS app, which ignores
+    // a bare <a download>; the web still gets a plain download.
+    void saveCsv(csv, `${filename}_${format(new Date(), "yyyy-MM-dd")}.csv`).then((ok) => {
+      if (!ok) toast.error("Couldn't save the CSV");
+    });
   };
 
   const handleExportReport = (reportType: string, dateRange: string) => {

@@ -15,7 +15,7 @@
  * broke" and "this table has not been migrated yet" are three different
  * screens, never one.
  */
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
@@ -32,6 +32,8 @@ import { paginateAll } from "@/lib/paginate";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { reportDbError } from "@/lib/db-errors";
 import { toDollars } from "@/lib/money";
+import { clockInRefusal, jobTakesNewTime } from "@/lib/job-clock";
+import { jobTeam, nextLead } from "@/lib/job-team";
 import { cn } from "@/lib/utils";
 import { csvLine } from "@/lib/csv";
 
@@ -55,7 +57,11 @@ import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
 import { JobPhotos } from "@/components/JobPhotos";
 import ScheduleVisitDialog from "@/components/ScheduleVisitDialog";
 import ActivityFeedSheet from "@/components/ActivityFeedSheet";
+import { completedAtOnStatusChange, jobNeedsInvoice } from "@/lib/job-status";
+import { saveCsv } from "@/lib/save-file";
 import { openTimeEntryKey } from "@/hooks/useOpenJobTimeEntry";
+import { JOB_ACTION_UNAVAILABLE } from "@/components/job/job-action-reasons";
+import { jobQuoteTotals } from "@/lib/job-quote-totals";
 
 import JobOverviewHeader, {
   type JobClientSummary,
@@ -137,6 +143,9 @@ const RAIL_STORAGE_KEY = "job-detail:rail-collapsed";
 
 const EXPENSE_EXCLUDED_STATUSES = new Set(["rejected", "denied", "archived"]);
 
+/** A stable empty crew, so the team memo below does not rebuild on every render before the read lands. */
+const NO_TEAM_ROWS: string[] = [];
+
 /* ──────────────────────────────────────────────────────────────────────────
  * Row shapes. The embeds are named explicitly so nothing in this file needs
  * `any` — src/components/job/* has no lint baseline and this page's own
@@ -188,11 +197,9 @@ interface QuoteRow {
   quote_number: number | null;
   subject: string | null;
   amount_total: number;
-  subtotal_cents: number;
   deposit_mode: string | null;
   deposit_type: string | null;
   deposit_value: number | null;
-  deposit_required_cents: number;
   deposit_paid_cents: number;
 }
 
@@ -345,6 +352,8 @@ export default function JobDetail() {
   /** The ROLE half of "may edit". The record half — whether this job is in the
    *  trash — is folded in below, once the job itself has loaded. */
   const canManage = isAdmin || isManager;
+  // The same rule as InvoiceCreate's canAccess: anyone else is sent to /home.
+  const canCreateInvoice = canManage;
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const keyboardVisible = useKeyboardVisible();
@@ -463,7 +472,7 @@ export default function JobDetail() {
       const { data, error } = await supabase
         .from("quotes")
         .select(
-          "id, quote_number, subject, amount_total, subtotal_cents, deposit_mode, deposit_type, deposit_value, deposit_required_cents, deposit_paid_cents",
+          "id, quote_number, subject, amount_total, deposit_mode, deposit_type, deposit_value, deposit_paid_cents",
         )
         .eq("id", quoteId!)
         .single();
@@ -473,7 +482,7 @@ export default function JobDetail() {
   });
 
   /* ── Quote line items ──────────────────────────────────────────────────── */
-  const { data: quoteLineItems = [], isError: lineItemsFailed } = useQuery({
+  const { data: quoteLineItems = [], isError: lineItemsFailed, isPending: lineItemsPending } = useQuery({
     queryKey: ["job-quote-line-items", quoteId],
     enabled: !!quoteId,
     queryFn: async (): Promise<QuoteLineItemRow[]> => {
@@ -604,19 +613,29 @@ export default function JobDetail() {
    * Swallowing this error resolved the query to an empty array, react-query
    * treated that as "nobody is assigned", and every toggle became an INSERT —
    * including for people already on the job. Do not remove the guard.
+   *
+   * These rows are the CREW. The job's lead is jobs.assigned_agent_id, the
+   * column every route and list reads to put a job on someone's day; the card
+   * used to show and write only the crew, so a tech added here was on no
+   * route, and a job assigned in the form showed "None assigned". The team
+   * shown and toggled is both, lead first (src/lib/job-team.ts). Ordered, so
+   * the member promoted when the lead is removed is always the one shown next.
    */
-  const { data: teamMembers = [], isError: teamMembersFailed } = useQuery({
+  const { data: teamRows = NO_TEAM_ROWS, isError: teamMembersFailed } = useQuery({
     queryKey: ["job-team-members", id],
     enabled: !!id,
     queryFn: async (): Promise<string[]> => {
       const { data, error } = await supabase
         .from("job_team_members")
         .select("agent_id")
-        .eq("job_id", id!);
+        .eq("job_id", id!)
+        .order("agent_id");
       if (error) throw error;
       return (data || []).map((r) => r.agent_id);
     },
   });
+  const jobLeadId = job?.assigned_agent_id ?? null;
+  const teamMembers = useMemo(() => jobTeam(jobLeadId, teamRows), [jobLeadId, teamRows]);
 
   /* ── Notes ─────────────────────────────────────────────────────────────── */
   const {
@@ -818,31 +837,28 @@ export default function JobDetail() {
     lineCostCoverage,
   };
 
-  /* ── Derived: deposit ──────────────────────────────────────────────────
-   * deposit_required_cents is READ DIRECTLY. The old page recomputed it and
-   * DIVIDED a flat deposit by 100 while CollectDeposit, QuoteDetail and
-   * ClientPreviewDialog all MULTIPLY, so a configured $500 flat deposit
-   * rendered here as $5.00. It also gated on `deposit_mode !== "none"`, which
-   * disagreed with every other deposit site in the app.
+  /* ── Derived: quote subtotal and deposit ───────────────────────────────
+   * The quote row's stored subtotal and required-deposit columns are written
+   * by no app path, so reading them showed Subtotal $0.00 and no deposit for
+   * every job made from a quote built in the app (QT-18). The page derives both instead:
+   * the subtotal from the quote's non-optional lines, the deposit from the
+   * shared rule every other deposit reader uses (capped at the quote total,
+   * "deposit" mode only). The subtotal is a dash, not a guess, until the lines
+   * have loaded; job-quote-totals.ts says why.
    */
-  const depositActive = !!linkedQuote && linkedQuote.deposit_mode === "deposit";
-  const requiredDepositCents =
-    depositActive && linkedQuote.deposit_required_cents > 0
-      ? linkedQuote.deposit_required_cents
-      : null;
-  const depositLabel =
-    requiredDepositCents === null
-      ? null
-      : linkedQuote && linkedQuote.deposit_type === "percent" && linkedQuote.deposit_value
-        ? `Required deposit (${Number(linkedQuote.deposit_value)}%)`
-        : "Required deposit";
-  const outstandingDepositCents =
-    requiredDepositCents === null
-      ? null
-      : Math.max(0, requiredDepositCents - (linkedQuote?.deposit_paid_cents ?? 0));
+  const quoteTotals = linkedQuote
+    ? jobQuoteTotals(linkedQuote, {
+        status: lineItemsFailed ? "failed" : lineItemsPending ? "loading" : "loaded",
+        count: quoteLineItems.length,
+        nonOptionalSubtotalCents,
+      })
+    : null;
+  const requiredDepositCents = quoteTotals?.requiredDepositCents ?? null;
+  const depositLabel = quoteTotals?.depositLabel ?? null;
+  const outstandingDepositCents = quoteTotals?.outstandingDepositCents ?? null;
 
   const totals: JobTotals = {
-    subtotalCents: linkedQuote ? linkedQuote.subtotal_cents : revenueCents,
+    subtotalCents: quoteTotals ? quoteTotals.subtotalCents : revenueCents,
     totalPriceCents: linkedQuote ? linkedQuote.amount_total : estimatedCents,
     // Job-level, never a line cost.
     totalCostCents: actualCostCents > 0 ? actualCostCents : null,
@@ -958,12 +974,7 @@ export default function JobDetail() {
     async (next: JobStatus) => {
       if (!id || !job) return;
       setUpdating(true);
-      const completedAt =
-        next === "complete"
-          ? new Date().toISOString()
-          : job.status === "complete"
-            ? null
-            : job.completed_at;
+      const completedAt = completedAtOnStatusChange(job, next, new Date().toISOString());
       const { data, error } = await supabase
         .from("jobs")
         .update({ status: next, completed_at: completedAt })
@@ -1164,8 +1175,23 @@ export default function JobDetail() {
     });
   }, [toast]);
 
-  const toggleTeamMember = useCallback(
-    async (agentId: string) => {
+  /**
+   * A team toggle in flight, and the re-read of the card that follows it.
+   *
+   * Every toggle decides what to write from the page's copy of the team and
+   * the lead: which branch to take, and who nextLead hands the job to. A tick
+   * that lands before that copy is re-read acts on a team that is no longer
+   * true. Unticking the lead hands the job to the next member; unticking that
+   * member straight after, while the page still shows the old lead, hands it
+   * back to the person the office just took off. So the boxes are disabled
+   * until the write AND the re-read are done, and the ref refuses a tick that
+   * arrives before React has rendered them disabled.
+   */
+  const teamBusyRef = useRef(false);
+  const [teamBusy, setTeamBusy] = useState(false);
+
+  const applyTeamToggle = useCallback(
+    async (agentId: string): Promise<unknown> => {
       if (!id) return;
       // The default `[]` above is also what a failed load looks like, and the
       // branch below is DELETE-or-INSERT off exactly that value. Never write
@@ -1178,36 +1204,146 @@ export default function JobDetail() {
         });
         return;
       }
-      const isAssigned = teamMembers.includes(agentId);
-      if (isAssigned) {
-        // The DELETE half needs `.select()`: an INSERT refused by RLS raises
-        // 42501, but a refused DELETE comes back `{ data: [], error: null }`,
-        // so the un-assign would have been silently dropped — the checkbox
-        // flicked off, the refetch put it straight back, and nothing said why.
-        const { data, error } = await supabase
-          .from("job_team_members")
-          .delete()
-          .eq("job_id", id)
-          .eq("agent_id", agentId)
-          .select("agent_id");
+      // Every branch that refreshes RETURNS this, so toggleTeamMember below
+      // keeps the boxes disabled until the card shows the job as it now is.
+      const refreshTeam = () =>
+        Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["job-team-members", id] }),
+          queryClient.invalidateQueries({ queryKey: ["job-detail", id] }),
+          queryClient.invalidateQueries({ queryKey: ["jobs"] }),
+        ]);
+      const leadFailed = (error: unknown) =>
+        toast({
+          title: "Couldn't update team",
+          description: reportDbError("job team", error, {
+            fallback: "The team wasn't changed. Reload the job and try again.",
+          }),
+          variant: "destructive",
+        });
+      // A lead write that matched no row proves nothing on its own. It is what
+      // removing a crew member who is not the lead looks like, and adding to a
+      // job that already has a lead; it is also what a job trashed since the
+      // page loaded looks like, and a write the database refused. The page's
+      // copy of the job cannot tell these apart, because it goes stale under
+      // the page's own writes (a second tick before the first one's re-read
+      // lands), not only under someone else's. So zero rows re-reads the job,
+      // and the crew write goes ahead only on a job that is still live and did
+      // not refuse the lead write. `leadRefused` says, from the lead the job
+      // has now, whether the lead write should have landed.
+      const crewWriteRefused = async (
+        title: string,
+        leadRefused: (currentLead: string | null) => boolean,
+      ): Promise<boolean> => {
+        /* soft-delete-ok: reads deleted_at ON PURPOSE, to refuse the crew write on a job trashed since the page loaded */
+        const { data: current, error } = await supabase
+          .from("jobs")
+          .select("id, deleted_at, assigned_agent_id")
+          .eq("id", id)
+          .maybeSingle();
         if (error) {
+          leadFailed(error);
+          return true;
+        }
+        if (!current || current.deleted_at) {
           toast({
-            title: "Couldn't update team",
-            description: error.message,
+            title,
+            description: "This job was moved to the trash or deleted after this page loaded.",
             variant: "destructive",
           });
-          return;
+          return true;
         }
-        if (!data || data.length === 0) {
+        if (leadRefused(current.assigned_agent_id)) {
           toast({
-            title: "Couldn't remove them from the team",
+            title,
             description: "You may not have permission to change this job's team.",
             variant: "destructive",
           });
-          queryClient.invalidateQueries({ queryKey: ["job-team-members", id] });
+          return true;
+        }
+        return false;
+      };
+
+      // The lead is written BEFORE the crew row in both directions, so by the
+      // time the crew write returns, the route assignment has already landed.
+      // Each lead write is bound in the database on the person and on
+      // deleted_at, not on this page's copy of the job.
+      if (teamMembers.includes(agentId)) {
+        // Removing the lead hands the job to the next member shown, or leaves
+        // it unassigned, so it does not stay on the route of someone who is no
+        // longer on it.
+        const { data: leadRows, error: leadError } = await supabase
+          .from("jobs")
+          .update({ assigned_agent_id: nextLead(teamMembers, agentId) })
+          .eq("id", id)
+          .eq("assigned_agent_id", agentId)
+          .is("deleted_at", null)
+          .select("id");
+        if (leadError) {
+          leadFailed(leadError);
           return;
         }
+        // A live job that still names them as lead refused the write. Deleting
+        // their crew row then would leave the job on their route with the box
+        // saying they are off it.
+        if (
+          (leadRows?.length ?? 0) === 0 &&
+          (await crewWriteRefused("Couldn't remove them from the team", (lead) => lead === agentId))
+        ) {
+          return refreshTeam();
+        }
+        // A lead assigned in the job form has no crew row, so there is nothing
+        // to delete for them.
+        if (teamRows.includes(agentId)) {
+          // The DELETE half needs `.select()`: an INSERT refused by RLS raises
+          // 42501, but a refused DELETE comes back `{ data: [], error: null }`,
+          // so the un-assign would have been silently dropped — the checkbox
+          // flicked off, the refetch put it straight back, and nothing said why.
+          const { data, error } = await supabase
+            .from("job_team_members")
+            .delete()
+            .eq("job_id", id)
+            .eq("agent_id", agentId)
+            .select("agent_id");
+          if (error) {
+            toast({
+              title: "Couldn't update team",
+              description: error.message,
+              variant: "destructive",
+            });
+            return refreshTeam();
+          }
+          if (!data || data.length === 0) {
+            toast({
+              title: "Couldn't remove them from the team",
+              description: "You may not have permission to change this job's team.",
+              variant: "destructive",
+            });
+            return refreshTeam();
+          }
+        }
       } else {
+        // Someone added to a job with no lead becomes its lead, which puts the
+        // job on their route. A job that already has a lead keeps it, and they
+        // join the crew.
+        const { data: leadRows, error: leadError } = await supabase
+          .from("jobs")
+          .update({ assigned_agent_id: agentId })
+          .eq("id", id)
+          .is("assigned_agent_id", null)
+          .is("deleted_at", null)
+          .select("id");
+        if (leadError) {
+          leadFailed(leadError);
+          return;
+        }
+        // A live job that still has no lead refused the write. A crew row on
+        // its own would put them on the team and on nobody's route.
+        if (
+          (leadRows?.length ?? 0) === 0 &&
+          (await crewWriteRefused("Couldn't add them to the team", (lead) => lead === null))
+        ) {
+          return refreshTeam();
+        }
         const { error } = await supabase
           .from("job_team_members")
           .insert({ job_id: id, agent_id: agentId });
@@ -1217,20 +1353,39 @@ export default function JobDetail() {
             description: error.message,
             variant: "destructive",
           });
-          return;
+          return refreshTeam();
         }
       }
-      // Invalidate on SUCCESS only — the UI used to refresh regardless and
-      // show a team state that never actually saved.
-      queryClient.invalidateQueries({ queryKey: ["job-team-members", id] });
+      // Invalidate on SUCCESS — the UI used to refresh regardless and show a
+      // team state that never actually saved. The failure branches above
+      // refresh too, except a lead write that errored, so the card shows what
+      // did change or what the job has become since the page loaded.
+      return refreshTeam();
     },
-    [id, teamMembers, teamMembersFailed, queryClient, toast],
+    [id, teamMembers, teamRows, teamMembersFailed, queryClient, toast],
+  );
+
+  const toggleTeamMember = useCallback(
+    async (agentId: string) => {
+      if (teamBusyRef.current) return;
+      teamBusyRef.current = true;
+      setTeamBusy(true);
+      try {
+        await applyTeamToggle(agentId);
+      } finally {
+        teamBusyRef.current = false;
+        setTeamBusy(false);
+      }
+    },
+    [applyTeamToggle],
   );
 
   const handleAddNote = useCallback(
-    async (body: string) => {
+    // Resolves whether the note saved, so the composer keeps the typed text
+    // when it did not.
+    async (body: string): Promise<boolean> => {
       const trimmed = body.trim();
-      if (!id || !trimmed || !user?.id) return;
+      if (!id || !trimmed || !user?.id) return false;
       setSavingNote(true);
       const { error } = await supabase
         .from("job_notes")
@@ -1244,10 +1399,11 @@ export default function JobDetail() {
           }),
           variant: "destructive",
         });
-        return;
+        return false;
       }
       queryClient.invalidateQueries({ queryKey: ["job-notes", id] });
       toast({ title: "Note added" });
+      return true;
     },
     [id, user?.id, queryClient, toast],
   );
@@ -1296,6 +1452,44 @@ export default function JobDetail() {
   const handleClockIn = useCallback(async () => {
     if (!id || !myProfileId) return;
     setClockBusy(true);
+    // Re-read the job before starting a clock. `trashed` and the status this
+    // page rendered with were loaded when it opened, and a phone left on this
+    // page keeps them: that is how a stale tab booked payroll onto a job the
+    // office had since put in the trash. The database does not refuse it
+    // either, because a soft-deleted job still satisfies the foreign key.
+    /* soft-delete-ok: reads deleted_at ON PURPOSE and refuses on it -- the page-load trashed flag is what let a stale tab book payroll onto a deleted job */
+    const { data: current, error: currentError } = await supabase
+      .from("jobs")
+      .select("id, deleted_at, status")
+      .eq("id", id)
+      .maybeSingle();
+    if (currentError) {
+      // A read that failed is not "the job is fine". Not starting a clock is
+      // recoverable; starting one on a deleted job is money.
+      setClockBusy(false);
+      toast({
+        title: "Couldn't clock in",
+        description: reportDbError("job clock-in", currentError, {
+          fallback: "Your time wasn't started. Please try again.",
+        }),
+        variant: "destructive",
+      });
+      return;
+    }
+    const refusal = clockInRefusal(current);
+    if (refusal) {
+      setClockBusy(false);
+      toast({
+        title: "Can't clock in on this job",
+        description:
+          refusal.reason === "missing" ? "This job isn't available any more. Reload the page." : refusal.message,
+        variant: "destructive",
+      });
+      // Bring the page up to date, so the trash banner or the closed status
+      // explains the refusal instead of the stale controls that allowed it.
+      void refetchJob();
+      return;
+    }
     const { data, error } = await supabase
       .from("job_time_entries")
       .insert({ job_id: id, agent_id: myProfileId })
@@ -1336,7 +1530,7 @@ export default function JobDetail() {
     }
     toast({ title: "Clocked in" });
     invalidateClock();
-  }, [id, myProfileId, toast, invalidateClock]);
+  }, [id, myProfileId, toast, invalidateClock, refetchJob]);
 
   const handleClockOut = useCallback(
     async (entryId: string) => {
@@ -1438,14 +1632,12 @@ export default function JobDetail() {
     }
     // Quoted only where needed, as before; the cost file's exact text is pinned.
     const csv = rows.map((r) => csvLine(r, "when-needed")).join("\r\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `job-${job?.job_number ?? id}-costs.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-  }, [lineItems, expenseRows, timeEntries, job?.job_number, id]);
+    // Through saveCsv, not a bare <a download>: the iOS app ignores that, so
+    // the button did nothing there.
+    void saveCsv(csv, `job-${job?.job_number ?? id}-costs.csv`).then((ok) => {
+      if (!ok) toast({ title: "Couldn't save the CSV", variant: "destructive" });
+    });
+  }, [lineItems, expenseRows, timeEntries, job?.job_number, id, toast]);
 
   /* ── More menu ─────────────────────────────────────────────────────────── */
   const moreActions = useMemo<JobMoreAction[]>(() => {
@@ -1463,13 +1655,13 @@ export default function JobDetail() {
         key: "text_confirmation",
         enabled: false,
         visible: true,
-        disabledReason: "This app doesn't send SMS.",
+        disabledReason: JOB_ACTION_UNAVAILABLE.text_confirmation,
       },
       {
         key: "email_confirmation",
         enabled: false,
         visible: true,
-        disabledReason: "There's no booking-confirmation template for jobs yet.",
+        disabledReason: JOB_ACTION_UNAVAILABLE.email_confirmation,
       },
       {
         key: "collect_signature",
@@ -1638,8 +1830,15 @@ export default function JobDetail() {
       }
     : null;
 
+  // A void invoice billed nothing, so it does not clear the flag: the Jobs list
+  // and the Home pipeline count such a job as still needing an invoice. The
+  // Billing card keeps listing the void invoice; only this label ignores it.
   const derivedStatusLabel =
-    job.status === "complete" && !invoicesFailed && invoices.length === 0
+    !invoicesFailed &&
+    jobNeedsInvoice(
+      job.status,
+      invoices.map((i) => i.status),
+    )
       ? "Requires Invoicing"
       : null;
 
@@ -1653,13 +1852,22 @@ export default function JobDetail() {
 
   // A tech clocks in from the job page because the job page IS the field
   // surface for a job: RouteStopRow navigates job stops to /jobs/:id.
-  const jobOpen = job.status !== "complete" && job.status !== "cancelled";
+  // Only complete and cancelled close the clock (jobTakesNewTime says why
+  // invoiced does not). handleClockIn re-checks the same rule against the job
+  // as it is now, so the button and the refusal cannot disagree.
+  const jobOpen = jobTakesNewTime(job.status);
 
   // Guarded HERE rather than at each button, because three surfaces call it:
   // the header, the mobile bar and the Schedule & Billing card.
   const goToInvoiceCreate = () => {
     if (trashed) {
       refuseWhileTrashed();
+      return;
+    }
+    // Every entry point already hides for these roles; this stops a future one
+    // from bouncing a technician off /invoices/new to /home without a word.
+    if (!canCreateInvoice) {
+      toast({ title: "Only owners and dispatchers can create invoices", variant: "destructive" });
       return;
     }
     navigate(`/invoices/new?jobId=${job.id}`);
@@ -1693,15 +1901,19 @@ export default function JobDetail() {
   const clockedInHere = !!myOpenEntry && myOpenEntry.jobId === job.id;
 
   /**
-   * A trashed job takes no NEW time — the entry is payroll and the total feeds
-   * the margin card. But a clock ALREADY running on it must stay stoppable:
+   * A trashed, completed or cancelled job takes no NEW time — the entry is
+   * payroll and the total feeds the margin card. But a clock ALREADY running on
+   * it must stay stoppable, whichever of those happened after clock-in:
    * `canClock` is the single flag JobCostTracking uses for both directions, so
    * dropping it outright would leave the tech with a running timer and no
-   * control to end it, which is the one failure the clock cannot have.
+   * control to end it, which is the one failure the clock cannot have. The old
+   * `jobOpen && ...` did exactly that when the office completed or cancelled
+   * the job under a running clock.
    */
   // A read-only seat can never have a running entry (its job_time_entries
-  // insert is refused), so leaving it out cannot strand a running clock.
-  const canClock = !isReporter && jobOpen && !!myProfileId && (!trashed || clockedInHere);
+  // insert is refused), so leaving it out cannot strand a running clock. A
+  // running clock stays stoppable whatever the job's status (JB-03).
+  const canClock = !isReporter && !!myProfileId && (clockedInHere || (jobOpen && !trashed));
 
   const trashedOnLabel = (() => {
     if (!job.deleted_at) return null;
@@ -1766,6 +1978,7 @@ export default function JobDetail() {
         quote={quoteLink}
         canEdit={canEdit}
         trashed={trashed}
+        canCreateInvoice={canCreateInvoice}
         updating={updating}
         savingTitle={savingTitle}
         railCollapsed={railCollapsed}
@@ -1788,8 +2001,8 @@ export default function JobDetail() {
       >
         <div className="min-w-0 space-y-6">
           {/* Instructions, not notes — jobs.description is written by JobCreate
-              from the line-item descriptions. The whole card is omitted when
-              empty, exactly as before. */}
+              from its Instructions box plus the line-item descriptions. The
+              whole card is omitted when empty, exactly as before. */}
           {job.description && (
             <Card>
               <CardContent className="p-4 md:p-6">
@@ -1868,6 +2081,7 @@ export default function JobDetail() {
                             >
                               <Checkbox
                                 checked={teamMembers.includes(t.user_id)}
+                                disabled={teamBusy}
                                 onCheckedChange={() => void toggleTeamMember(t.user_id)}
                               />
                               <span>{t.full_name || "Unnamed"}</span>
@@ -1899,7 +2113,7 @@ export default function JobDetail() {
               notesError={notesError}
               savingNote={savingNote}
               canAddNotes={!isReporter}
-              onAddNote={(body) => void handleAddNote(body)}
+              onAddNote={handleAddNote}
               onDeleteNote={(noteId) => void handleDeleteNote(noteId)}
             />
           </div>
@@ -1969,6 +2183,7 @@ export default function JobDetail() {
             reminderSentence={REMINDER_SENTENCE}
             invoices={invoiceRows}
             invoicesError={invoicesFailed}
+            canCreateInvoice={canCreateInvoice}
             onCreateInvoice={goToInvoiceCreate}
             onOpenInvoice={(invoiceId) => navigate(`/invoices/${invoiceId}`)}
           />
@@ -2055,7 +2270,7 @@ export default function JobDetail() {
               notesError={notesError}
               savingNote={savingNote}
               canAddNotes={!isReporter}
-              onAddNote={(body) => void handleAddNote(body)}
+              onAddNote={handleAddNote}
               onDeleteNote={(noteId) => void handleDeleteNote(noteId)}
             />
           </div>
@@ -2105,12 +2320,21 @@ export default function JobDetail() {
           >
             <Play className="h-4 w-4" /> Clock In
           </Button>
-        ) : (
+        ) : canCreateInvoice ? (
           <Button
             className="flex-1 h-11 gap-2 text-sm font-semibold"
             onClick={goToInvoiceCreate}
           >
             Create Invoice
+          </Button>
+        ) : (
+          // Only owners and dispatchers can open /invoices/new, so everyone else
+          // gets the next thing they can do on a live job.
+          <Button
+            className="flex-1 h-11 gap-2 text-sm font-semibold"
+            onClick={openScheduleVisit}
+          >
+            Schedule Visit
           </Button>
         )}
         <DropdownMenu>
@@ -2130,7 +2354,7 @@ export default function JobDetail() {
                 Edit Job
               </DropdownMenuItem>
             )}
-            {!trashed && (
+            {!trashed && canCreateInvoice && (
               <DropdownMenuItem onClick={goToInvoiceCreate}>Create Invoice</DropdownMenuItem>
             )}
             <DropdownMenuItem onClick={() => setClientPreviewOpen(true)}>
@@ -2158,7 +2382,11 @@ export default function JobDetail() {
         docSettings={docSettings}
       />
 
-      <ActivityFeedSheet open={historyOpen} onOpenChange={setHistoryOpen} />
+      <ActivityFeedSheet
+        open={historyOpen}
+        onOpenChange={setHistoryOpen}
+        entity={job ? { type: "job", id: job.id } : undefined}
+      />
     </div>
   );
 }

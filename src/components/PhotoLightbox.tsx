@@ -13,7 +13,7 @@ import { Separator } from "@/components/ui/separator";
 import {
   Tag, X, MapPin, Send, Trash2, Pencil, Check, MessageCircle,
   Maximize2, ZoomIn, ZoomOut, Download, ChevronLeft, ChevronRight,
-  RotateCcw, RotateCw, Loader2, PlusCircle, CheckSquare,
+  RotateCcw, RotateCw, Loader2,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { toast as sonnerToast } from "sonner";
@@ -452,14 +452,15 @@ export function PhotoLightbox({
 
   async function deletePhoto() {
     if (!photo || readOnly) return;
-    if (!confirm("Delete this photo? You can undo this right after.")) return;
+    const isVideo = photo.media_type === "video";
+    if (!confirm(`Delete this ${isVideo ? "video" : "photo"}? You can undo this right after.`)) return;
     const { error } = await softDeletePhotos([photo.id], photo.uploaded_by ?? null);
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       return;
     }
     const deletedId = photo.id;
-    sonnerToast.success("Photo deleted", {
+    sonnerToast.success(isVideo ? "Video deleted" : "Photo deleted", {
       description: "It's kept in trash — nothing is erased.",
       action: {
         label: "Undo",
@@ -597,37 +598,41 @@ export function PhotoLightbox({
             onPointerUp={onPointerUp}
             onPointerCancel={() => { swipeStartX.current = null; }}
           >
-            {photo.media_type === "photo" && (
-              <div className="absolute top-4 left-4 z-20 opacity-100 md:opacity-0 md:group-hover/media:opacity-100 transition-opacity">
-                <div className="flex items-center gap-1 bg-slate-900/90 backdrop-blur rounded-full shadow-2xl border border-white/10 px-2 py-1 text-white/80">
-                  <ToolbarBtn label="Rotate left" onClick={() => rotatePhoto(-90)}>
-                    <RotateCcw className="h-4 w-4 text-white/90" strokeWidth={2.2} />
-                  </ToolbarBtn>
-                  <ToolbarBtn label="Rotate right" onClick={() => rotatePhoto(90)}>
-                    <RotateCw className="h-4 w-4 text-white/90" strokeWidth={2.2} />
-                  </ToolbarBtn>
-                  <div className="w-px h-3.5 bg-white/20 mx-0.5" />
-                  <ToolbarBtn label="Zoom in" onClick={() => setZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))}>
-                    <ZoomIn className="h-4 w-4 text-white/90" strokeWidth={2.2} />
-                  </ToolbarBtn>
-                  <ToolbarBtn label="Zoom out" onClick={() => setZoom((z) => Math.max(1, +(z - 0.25).toFixed(2)))}>
-                    <ZoomOut className="h-4 w-4 text-white/90" strokeWidth={2.2} />
-                  </ToolbarBtn>
-                  <ToolbarBtn label="Fullscreen" onClick={toggleFullscreen}>
-                    <Maximize2 className="h-4 w-4 text-white/90" strokeWidth={2.2} />
-                  </ToolbarBtn>
-                  <div className="w-px h-3.5 bg-white/20 mx-0.5" />
-                  <ToolbarBtn label="Download" onClick={downloadPhoto}>
-                    <Download className="h-4 w-4 text-white/90" strokeWidth={2.2} />
-                  </ToolbarBtn>
-                  {!readOnly && (
-                    <ToolbarBtn label="Delete" onClick={deletePhoto} danger>
-                      <Trash2 className="h-4 w-4 text-rose-400" strokeWidth={2.2} />
+            {/* The toolbar is the only place Download and Delete are offered,
+                so it shows for videos too; rotate and zoom are image-only. */}
+            <div className="absolute top-4 left-4 z-20 opacity-100 md:opacity-0 md:group-hover/media:opacity-100 transition-opacity">
+              <div className="flex items-center gap-1 bg-slate-900/90 backdrop-blur rounded-full shadow-2xl border border-white/10 px-2 py-1 text-white/80">
+                {photo.media_type === "photo" && (
+                  <>
+                    <ToolbarBtn label="Rotate left" onClick={() => rotatePhoto(-90)}>
+                      <RotateCcw className="h-4 w-4 text-white/90" strokeWidth={2.2} />
                     </ToolbarBtn>
-                  )}
-                </div>
+                    <ToolbarBtn label="Rotate right" onClick={() => rotatePhoto(90)}>
+                      <RotateCw className="h-4 w-4 text-white/90" strokeWidth={2.2} />
+                    </ToolbarBtn>
+                    <div className="w-px h-3.5 bg-white/20 mx-0.5" />
+                    <ToolbarBtn label="Zoom in" onClick={() => setZoom((z) => Math.min(4, +(z + 0.25).toFixed(2)))}>
+                      <ZoomIn className="h-4 w-4 text-white/90" strokeWidth={2.2} />
+                    </ToolbarBtn>
+                    <ToolbarBtn label="Zoom out" onClick={() => setZoom((z) => Math.max(1, +(z - 0.25).toFixed(2)))}>
+                      <ZoomOut className="h-4 w-4 text-white/90" strokeWidth={2.2} />
+                    </ToolbarBtn>
+                  </>
+                )}
+                <ToolbarBtn label="Fullscreen" onClick={toggleFullscreen}>
+                  <Maximize2 className="h-4 w-4 text-white/90" strokeWidth={2.2} />
+                </ToolbarBtn>
+                <div className="w-px h-3.5 bg-white/20 mx-0.5" />
+                <ToolbarBtn label="Download" onClick={downloadPhoto}>
+                  <Download className="h-4 w-4 text-white/90" strokeWidth={2.2} />
+                </ToolbarBtn>
+                {!readOnly && (
+                  <ToolbarBtn label="Delete" onClick={deletePhoto} danger>
+                    <Trash2 className="h-4 w-4 text-rose-400" strokeWidth={2.2} />
+                  </ToolbarBtn>
+                )}
               </div>
-            )}
+            </div>
 
             {/* Rotation status */}
             {rotating && (
@@ -808,27 +813,6 @@ export function PhotoLightbox({
                       + {t.label}
                     </button>
                   ))}
-                </div>
-              </div>
-
-              {/* Tasks Section (CompanyCam style) */}
-              <div className="pt-2 border-t border-border/60">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-xs font-bold text-foreground flex items-center gap-1">
-                    <CheckSquare className="h-3.5 w-3.5 text-primary" strokeWidth={2.2} />
-                    Tasks
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => toast({ title: "Tasks", description: "Attach task to location" })}
-                    className="text-xs font-bold text-primary hover:underline inline-flex items-center gap-1"
-                  >
-                    <PlusCircle className="h-3.5 w-3.5" />
-                    New Task
-                  </button>
-                </div>
-                <div className="text-xs text-muted-foreground italic bg-muted/40 p-2.5 rounded-lg border border-dashed border-border text-center">
-                  No tasks attached to this photo.
                 </div>
               </div>
 

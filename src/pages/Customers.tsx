@@ -55,6 +55,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { saveCsv } from "@/lib/save-file";
 
 interface CustomerWithLocations {
   id: string;
@@ -509,13 +510,8 @@ export default function Customers() {
           .map(esc).join(",")
       ),
     ];
-    const blob = new Blob([rows.join("\n")], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `clients-${format(new Date(), "yyyy-MM-dd")}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    // saveCsv, because the iOS app ignores a bare <a download>.
+    void saveCsv(rows.join("\n"), `clients-${format(new Date(), "yyyy-MM-dd")}.csv`);
   };
   const { visibleItems: desktopItems, hasMore: desktopHasMore, sentinelRef: desktopSentinel } = useInfiniteScroll(filtered);
   const { visibleItems: mobileItems, hasMore: mobileHasMore, sentinelRef: mobileSentinel } = useInfiniteScroll(filtered);

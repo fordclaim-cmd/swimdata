@@ -11,6 +11,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { supabase } from "@/integrations/supabase/client";
 import { useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
+import { reportDbError } from "@/lib/db-errors";
 import { format } from "date-fns";
 
 interface AddLineItemSheetProps {
@@ -71,18 +72,27 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLine
 
     // Optionally save to products_services catalog
     if (saveToCatalog) {
-      try {
-        await supabase.from("products_services").insert({
-          name: name.trim(),
-          description: description.trim() || null,
-          type,
-          unit_cost: parsedPrice,
-          unit_price_cents: Math.round(parsedPrice * 100),
+      // The price only. This sheet collects no cost, and it used to write the
+      // sale price into unit_cost as well, so every later pick of the item
+      // recorded its price as its cost (JB-10). An unknown cost stays unknown.
+      const { error: catalogError } = await supabase.from("products_services").insert({
+        name: name.trim(),
+        description: description.trim() || null,
+        type,
+        unit_price_cents: Math.round(parsedPrice * 100),
+      });
+      if (catalogError) {
+        // The line still reaches the form below; only the catalog copy failed,
+        // and a technician's insert is refused by design. Say so rather than
+        // letting them look for the item later.
+        toast({
+          title: "Added to this form, but not saved to your catalog",
+          description: reportDbError("AddLineItemSheet catalog insert", catalogError),
+          variant: "destructive",
         });
+      } else {
         queryClient.invalidateQueries({ queryKey: ["products-services-picker"] });
         queryClient.invalidateQueries({ queryKey: ["products-services"] });
-      } catch {
-        // silently continue — item still gets added to the form
       }
     }
 

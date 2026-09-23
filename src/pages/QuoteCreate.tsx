@@ -825,8 +825,10 @@ export default function QuoteCreate() {
                     try {
                       const { data: quote, error: quoteError } = await supabase.from("quotes").select("subject, notes, customer_id, property_id, amount_total").eq("id", id).single();
                       if (quoteError) console.error("Couldn't read quotes", quoteError);
+                      // Named once: the job's title and its activity row's label are the same text.
+                      const jobTitle = (quote as any)?.subject || "Job from Quote";
                       const { data: job, error: jobErr } = await supabase.from("jobs").insert({
-                        title: (quote as any)?.subject || "Job from Quote",
+                        title: jobTitle,
                         description: `Converted from quote. ${(quote as any)?.notes || ""}`,
                         customer_id: (quote as any)?.customer_id,
                         property_id: (quote as any)?.property_id,
@@ -838,6 +840,10 @@ export default function QuoteCreate() {
                         created_by: user?.id,
                       }).select("id").single();
                       if (jobErr) throw jobErr;
+                      // The job's own "created" row. This insert is how the job came to exist, and no
+                      // database trigger records it (JB-08). Logged before the status flip, so a failed
+                      // flip still leaves the job on the record.
+                      logActivity({ action: "created", entityType: "job", entityId: job.id, entityLabel: jobTitle, metadata: { quote_id: id } });
                       // Check the status flip — if it fails, the quote stays
                       // convertible and a retry inserts a duplicate job.
                       const { error: convErr } = await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() }).eq("id", id);

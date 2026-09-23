@@ -33,7 +33,8 @@
  * it. The route screen no longer offers the button on a trashed job, but that
  * is a render-time fact on a phone that may have loaded its route before the
  * office pressed delete. This is the function that writes payroll, so it reads
- * the job and refuses out loud rather than trusting its caller.
+ * the job and refuses out loud rather than trusting its caller. The same read
+ * refuses a job the office has since completed or cancelled.
  */
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
@@ -48,6 +49,7 @@ import {
 import { useAuth } from "@/hooks/useAuth";
 import { Button } from "@/components/ui/button";
 import { reportDbError } from "@/lib/db-errors";
+import { clockInRefusal } from "@/lib/job-clock";
 import { cn } from "@/lib/utils";
 
 /** `HH:MM:SS` since `startedAt`, re-rendered once a second. */
@@ -106,26 +108,24 @@ function useClockMutations() {
       //
       // `jobs` is soft-deleted: the row stays and `deleted_at` is set, so the
       // insert below would have succeeded — the foreign key is still satisfied.
-      // Only an explicit check catches it.
+      // Only an explicit check catches it. The same stale route also still
+      // offers a stop the office has since completed or cancelled, so the
+      // status is read here too; clockInRefusal is the rule the job page uses.
       /* soft-delete-ok: reads deleted_at ON PURPOSE and refuses on it below, so the tech is told the job is in the trash rather than the generic "not available" */
       const { data: job, error: jobErr } = await supabase
         .from("jobs")
-        .select("id, deleted_at")
+        .select("id, deleted_at, status")
         .eq("id", jobId)
         .maybeSingle();
       // A read that FAILED is not "the job is fine". Refusing to start a clock
       // is recoverable; starting one against a deleted job is money.
       if (jobErr) throw jobErr;
-      if (!job) {
-        // No row: either it is gone, or RLS will not show it to this tech.
-        // Neither is something to accrue hours against.
+      const refusal = clockInRefusal(job);
+      if (refusal) {
         throw new ClockRefusedError(
-          "That job isn't available any more. Pull down to refresh your route.",
-        );
-      }
-      if (job.deleted_at) {
-        throw new ClockRefusedError(
-          "This job is in the trash. It has to be restored before time can be logged against it.",
+          refusal.reason === "missing"
+            ? "That job isn't available any more. Pull down to refresh your route."
+            : refusal.message,
         );
       }
       // company_id is filled by the table's own default/trigger (tenantize());

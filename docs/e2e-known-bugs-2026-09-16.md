@@ -602,7 +602,7 @@ If the office moves a job to the trash while a technician has it open, the tech'
 - **Fix:** Before inserting, re-read jobs.deleted_at (and status) the way JobClockControl does and refuse with the same message. Better still, add a BEFORE INSERT trigger on job_time_entries that refuses a job with deleted_at set, so every client is covered. Decide whether invoiced jobs should take new time. *(needs review)*
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `T-jobs-field-schedule-photos-24`, `S-jobs-clock-in-detail`
-- **Tests:** e2e/jobs-field-schedule-photos.spec.ts: phone › a job trashed while the technician has it open: the stale tab's clock, the route, and the linked visit
+- **Tests:** e2e/jobs-field-schedule-photos.spec.ts: phone › a job trashed or closed while the technician has it open: the stale job tab and the stale route stop refuse Clock In, and a running clock can still be stopped
 
 ### JB-04 · high · Assigning a tech on the job page does not put the job on their route, and the two assignment screens disagree
 
@@ -664,7 +664,7 @@ When a job is moved to the trash, or permanently deleted, the visits booked for 
 - **Fix:** In a held migration, add visits.job_id -> jobs(company_id, id) ON DELETE SET NULL (clean up dangling ids first). Then either cancel a job's future scheduled visits when it is trashed and restore them on Restore, or fence visits whose job has deleted_at set in v_route_map_stops and the route reads. *(needs review)*
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `T-jobs-office-3`, `T-jobs-field-schedule-photos-24`, `T-jobs-office-6`, `S-chain-trash-fence-route-clock`, `S-chain-job-trash-single`
-- **Tests:** e2e/jobs-office.spec.ts: jobs trash > bulk Delete sets deleted_at, Trash lists it, Restore clears it, Delete Forever cascades — and the photo it strands; e2e/jobs-field-schedule-photos.spec.ts: phone › a job trashed while the technician has it open: the stale tab's clock, the route, and the linked visit
+- **Tests:** e2e/jobs-office.spec.ts: jobs trash > bulk Delete sets deleted_at, Trash lists it, Restore clears it, Delete Forever cascades — and the photo it strands; e2e/jobs-field-schedule-photos.spec.ts: phone › a job trashed while the technician has it open: it leaves today's route, and so does its linked visit
 
 ### JB-10 · medium · On a phone, picking a catalog item for a job records its selling price as the job's cost
 
