@@ -111,7 +111,7 @@ export default function MobileTabBar() {
   }
 
   return (
-    <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-card border-t border-border flex items-center justify-around pb-[env(safe-area-inset-bottom)] min-h-[4.25rem]" style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 0.25rem)' }}>
+    <nav className="md:hidden print:hidden fixed bottom-0 left-0 right-0 z-40 bg-card border-t border-border flex items-center justify-around pb-[env(safe-area-inset-bottom)] min-h-[4.25rem]" style={{ paddingBottom: 'max(env(safe-area-inset-bottom), 0.25rem)' }}>
       {tabs.map((tab) => {
         const active = isActive(tab.path);
         return (

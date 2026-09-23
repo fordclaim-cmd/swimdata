@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { jobPrefillDepositCreditCents } from "@/lib/job-invoice-money";
+import { jobInvoicePrefill } from "@/lib/job-invoice-money";
 import {
   depositBilledOnJobInvoice,
   depositReplayNeedsRemint,
@@ -144,8 +144,8 @@ describe("depositBilledOnJobInvoice: whether the quote's job has already billed 
   });
 
   it("agrees with Create Invoice about when a quote's deposit has already been billed", () => {
-    // jobPrefillDepositCreditCents stops crediting the quote's deposit on a job
-    // invoice with no prefilled line once the job has a live invoice. That is the
+    // jobInvoicePrefill stops crediting the quote's deposit on a job invoice
+    // once the job has a live invoice (IP-51). That is the
     // moment a new deposit would be credited by no invoice, so the portal and the
     // office refuse from exactly the same point.
     const lists: Array<Array<string | null>> = [
@@ -153,8 +153,15 @@ describe("depositBilledOnJobInvoice: whether the quote's job has already billed 
       ["partially_refunded"], ["void", "sent"], ["void", "paid"], [null],
     ];
     for (const list of lists) {
-      const jobInvoices = list.map((status) => ({ status, amount_paid: 0 }));
-      const prefillStillCredits = jobPrefillDepositCreditCents({ prefilledLineCount: 0, jobInvoices, quoteDepositPaidCents: 100 }) > 0;
+      const jobInvoices = list.map((status) => ({ status }));
+      const prefillStillCredits =
+        jobInvoicePrefill({
+          jobInvoices,
+          billableQuoteLines: [],
+          estimate: { title: "Job", cents: 0 },
+          quoteDepositPaidCents: 100,
+          quoteDiscountCents: 0,
+        }).depositCreditCents > 0;
       expect(depositBilledOnJobInvoice(list), JSON.stringify(list)).toBe(!prefillStillCredits);
     }
   });

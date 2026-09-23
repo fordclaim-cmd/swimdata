@@ -10,6 +10,8 @@ import {
   quoteLineParts,
   quoteTotalsBreakdown,
   splitQuoteLineDescription,
+  optionalQuoteLines,
+  quoteAddOnDescription,
 } from "../../../supabase/functions/_shared/quote-lines";
 
 /**
@@ -104,6 +106,28 @@ describe("billableQuoteLines", () => {
     const template = "`[OPTIONAL] ${li.name}";
     expect(source("src/pages/QuoteCreate.tsx")).toContain(template);
     expect(source("src/pages/QuoteDetail.tsx")).toContain(template);
+  });
+});
+
+describe("optionalQuoteLines and quoteAddOnDescription (IP-56)", () => {
+  it("the add-ons are exactly the lines billableQuoteLines leaves out, in order and as the same rows", () => {
+    const sold: Line = { description: "Pump rebuild: labor and seals", unit_amount: 20000 };
+    const heater: Line = { description: "[OPTIONAL] Gas heater: install", unit_amount: 25000 };
+    const pump: Line = { description: "[OPTIONAL] Heat pump: install", unit_amount: 40000 };
+    const lines = [heater, sold, pump];
+    const addOns = optionalQuoteLines(lines);
+    expect(addOns).toEqual([heater, pump]);
+    expect(addOns[0]).toBe(heater);
+    expect([...addOns, ...billableQuoteLines(lines)]).toHaveLength(lines.length);
+    expect(optionalQuoteLines<Line>(null)).toEqual([]);
+  });
+
+  it("an add-on's name is its description without the one leading prefix; a second one in the body stays", () => {
+    expect(quoteAddOnDescription("[OPTIONAL] Gas heater: install")).toBe("Gas heater: install");
+    expect(quoteAddOnDescription("[OPTIONAL] Heater: see [OPTIONAL] bypass kit")).toBe("Heater: see [OPTIONAL] bypass kit");
+    expect(quoteAddOnDescription("[OPTIONAL] [OPTIONAL] x")).toBe("[OPTIONAL] x");
+    expect(quoteAddOnDescription("Pump rebuild")).toBe("Pump rebuild");
+    expect(quoteAddOnDescription(null)).toBe("");
   });
 });
 

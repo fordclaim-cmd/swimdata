@@ -39,6 +39,9 @@ import CustomerCombobox from "@/components/CustomerCombobox";
 import { useIsMobile } from "@/hooks/use-mobile";
 import BrandingTab from "@/pages/settings/BrandingTab";
 import ExpenseTrackingTab from "@/pages/settings/ExpenseTrackingTab";
+// What a customer is still asked to pay: the portal's shared rule (IP-50).
+import { PAYABLE_INVOICE_STATUSES } from "../../../supabase/functions/_shared/invoice-payable";
+import { outstandingReceivables } from "@/lib/invoice-list-status";
 
 
 function SubscriptionEmailTemplateCard() {
@@ -163,21 +166,24 @@ function OnlinePaymentsContent() {
       const upcomingList = payouts.filter((p) => ["pending", "in_transit"].includes(p.status));
       const upcoming = upcomingList.reduce((s, p) => s + (p.amount || 0), 0);
 
-      // Receivables come from our invoices table — outstanding balances only.
+      // Receivables come from our invoices table — outstanding balances only,
+      // by the portal's payable rule, so a part-refunded invoice still owing
+      // counts (IP-50).
       const { data: invs, error: invErr } = await supabase
         .from("invoices")
         .select("amount_due, amount_paid")
-        .in("status", ["sent", "partial"]);
+        .in("status", [...PAYABLE_INVOICE_STATUSES]);
       if (invErr) throw invErr;
-      const receivablesCents = (invs || []).reduce((s, i: any) => s + Math.max(0, (i.amount_due || 0) - (i.amount_paid || 0)), 0);
+      // Count only the invoices that still owe money: most part-refunded ones owe nothing.
+      const receivables = outstandingReceivables(invs || []);
 
       return {
         deposited,
         depositedThisMonth,
         upcoming,
         upcomingCount: upcomingList.length,
-        receivables: receivablesCents,
-        receivableCount: (invs || []).length,
+        receivables: receivables.cents,
+        receivableCount: receivables.count,
       };
     },
   });

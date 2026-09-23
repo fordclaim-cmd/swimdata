@@ -11,6 +11,11 @@ import {
   ConnectNotReadyError,
 } from "../_shared/stripe-connect.ts";
 import { chargeAttemptLeftNoMoneyInFlight, invoiceDeleteBlocker } from "../_shared/invoice-delete.ts";
+import {
+  invoiceVoidDecision,
+  stripeVoidRefusal,
+  VOIDABLE_INVOICE_STATUSES,
+} from "../_shared/invoice-void.ts";
 import { decideIntentCredit, type IntentCreditDecision } from "../_shared/intent-credit.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
 import { heldPaymentNotice } from "../_shared/invoice-payable.ts";
@@ -50,6 +55,15 @@ import {
   subscriptionPeriod,
   toSubStatus,
 } from "../_shared/subscription-enrollment.ts";
+import { isOfficePayableInvoiceStatus } from "../_shared/invoice-payable.ts";
+import { invoiceNoteColumnsPlan } from "../_shared/invoice-notes.ts";
+import {
+  IN_FLIGHT_LOOKBACK_SECONDS,
+  inFlightChargeRefusal,
+  type InFlightDecision,
+  scanForInFlightInvoicePayment,
+} from "../_shared/invoice-in-flight.ts";
+import { batchAllocationMetadata } from "../_shared/batch-allocations.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -552,6 +566,19 @@ serve(async (req) => {
       return inv ? { id: inv.id, invoice_number: inv.invoice_number ?? null } : null;
     };
 
+    // Whether invoices has internal_notes and contract_text yet. They arrive
+    // with a HELD migration (20260917090000), and create and update must work
+    // on either side of it; see _shared/invoice-notes.ts. 42703 is "column does
+    // not exist". Any other failure is thrown: guessing "absent" would refuse a
+    // note that could be saved, and guessing "present" would fail the write.
+    const invoiceNoteColumnsExist = async (): Promise<boolean> => {
+      const { error: probeErr } = await supabase.from("invoices").select("internal_notes, contract_text").limit(0);
+      if (!probeErr) return true;
+      if (probeErr.code === "42703") return false;
+      console.error("[manage-invoices] could not check for the invoice note columns", { companyId, error: probeErr });
+      throw probeErr;
+    };
+
     // ── CREATE INVOICE ──
     if (action === "create") {
       const {
@@ -562,6 +589,8 @@ serve(async (req) => {
         due_date,
         description,
         notes,
+        internal_notes,
+        contract_text,
         draft_only,
         accept_card = true,
         accept_ach = true,
@@ -615,6 +644,24 @@ serve(async (req) => {
             { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
           );
         }
+      }
+
+      // IP-14, IP-18. notes is the customer's message; the office's internal
+      // notes and the invoice's own contract have their own columns. Decided
+      // before any Stripe object exists, so a refusal leaves nothing behind.
+      const noteColumns = internal_notes !== undefined || contract_text !== undefined
+        ? await invoiceNoteColumnsExist()
+        : false;
+      const notePlan = invoiceNoteColumnsPlan({
+        internalNotes: internal_notes,
+        contractText: contract_text,
+        columnsExist: noteColumns,
+      });
+      if (notePlan.kind === "refuse") {
+        return new Response(JSON.stringify({ error: notePlan.error, code: notePlan.code }), {
+          status: notePlan.status,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
       }
 
       let stripeCustomerId: string | null = null;
@@ -710,6 +757,7 @@ serve(async (req) => {
           // tables first; until then this must not reference them.
           accept_card,
           accept_ach,
+          ...notePlan.columns,
         })
         .select()
         .single();
@@ -795,7 +843,9 @@ serve(async (req) => {
         }
       }
 
-      return new Response(JSON.stringify({ invoice }), {
+      // note_columns tells the page whether internal notes and the contract
+      // could be stored, so it can say so when they could not.
+      return new Response(JSON.stringify({ invoice, note_columns: noteColumns }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
@@ -837,7 +887,8 @@ serve(async (req) => {
 
       if (!inv.stripe_invoice_id) {
         // No Stripe invoice — just mark as sent locally, from draft only, and
-        // say so when it did not land rather than reporting a send.
+        // say so when it did not land rather than reporting a send. emailed
+        // tells the screens that nobody was contacted, so they can say so (IP-24).
         const { error: markErr } = await supabase
           .from("invoices")
           .update({ status: "sent", issued_at: new Date().toISOString() })
@@ -942,7 +993,8 @@ serve(async (req) => {
 
       // Stripe's send emails the customer the hosted invoice, so Mark as Sent
       // skips it. emailed goes back in the response so a caller can say which
-      // one happened.
+      // one happened, and the screens never say nobody was contacted when
+      // Stripe emailed them (IP-24). "already" means an earlier call emailed them.
       let emailed = false;
       if (stripeInv.status === "open" && !markOnly) {
         try {
@@ -1528,11 +1580,20 @@ serve(async (req) => {
     }
 
     // ── VOID INVOICE ──
+    //
+    // Void says the invoice should never have existed, so it is refused for one
+    // whose money was collected, written off or refunded (IP-22). This used to
+    // read only stripe_invoice_id: an invoice with no Stripe twin was voided
+    // whatever its status, and the Stripe branch's "Cannot void a paid invoice"
+    // was swallowed by a catch that let through any message containing "void",
+    // then the row was voided anyway. The list's bulk Void sends every selected
+    // row, so one click voided paid and written-off invoices. The rule is
+    // _shared/invoice-void.ts, shared with the screens that offer the button.
     if (action === "void") {
       const { invoice_id } = body;
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
-        .select("stripe_invoice_id")
+        .select("id, status, amount_due, amount_paid, stripe_invoice_id")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
@@ -1542,45 +1603,74 @@ serve(async (req) => {
       }
       if (!inv) throw new Error("Invoice not found");
 
-      if (!inv.stripe_invoice_id) {
-        // Preserve amount_paid: zeroing it erased real partial payments.
-        // voided_at / void_reason existed from the start and were never written,
-        // so a voided invoice recorded neither when nor why.
-        await supabase
-          .from("invoices")
-          .update({
-            status: "void",
-            voided_at: new Date().toISOString(),
-            void_reason: (body.reason as string)?.slice(0, 500) || null,
-            voided_by: userId,
-          })
-          .eq("id", invoice_id)
-          .eq("company_id", companyId);
-        return new Response(JSON.stringify({ success: true }), {
+      // Refused before anything is written or asked of Stripe.
+      const decision = invoiceVoidDecision(inv);
+      if (decision.kind === "already_void") {
+        return new Response(JSON.stringify({ success: true, already: true }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
+      if (decision.kind === "refuse") {
+        return new Response(JSON.stringify({ error: decision.message, code: decision.code }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+          status: 409,
+        });
+      }
 
-      // Handle already-voided or paid invoices idempotently
-      try {
-        const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
-        if (stripeInv.status === "void") {
-          // Already voided — just update local
-        } else if (stripeInv.status === "paid") {
-          throw new Error("Cannot void a paid invoice");
-        } else {
-          await stripe.invoices.voidInvoice(inv.stripe_invoice_id);
+      // Stripe is asked what it holds, and its answer decides, never an error
+      // message. Only an invoice Stripe still considers collectable is voided
+      // there; a Stripe draft or void needs nothing, and one Stripe says is paid
+      // is refused even when the local row has not caught up yet.
+      let voidedInStripe: string | null = null;
+      if (inv.stripe_invoice_id) {
+        let stripeStatus: string | null = null;
+        let stripeExists = true;
+        try {
+          stripeStatus = (await stripe.invoices.retrieve(inv.stripe_invoice_id)).status ?? null;
+        } catch (e) {
+          if ((e as { code?: unknown } | null)?.code !== "resource_missing") throw e;
+          stripeExists = false;
+          console.warn("[manage-invoices] void: the Stripe invoice no longer exists; voiding the local invoice only", {
+            companyId,
+            invoiceId: invoice_id,
+            stripeInvoiceId: inv.stripe_invoice_id,
+          });
         }
-      } catch (voidErr) {
-        const voidMsg = voidErr instanceof Error ? voidErr.message : String(voidErr);
-        if (!voidMsg.toLowerCase().includes("already") && !voidMsg.toLowerCase().includes("void")) {
-          throw voidErr;
+        const stripeRefusal = stripeExists ? stripeVoidRefusal(stripeStatus) : null;
+        if (stripeRefusal) {
+          return new Response(JSON.stringify({ error: stripeRefusal.message, code: stripeRefusal.code }), {
+            headers: { ...corsHeaders, "Content-Type": "application/json" },
+            status: 409,
+          });
+        }
+        if (stripeExists && (stripeStatus === "open" || stripeStatus === "uncollectible")) {
+          try {
+            await stripe.invoices.voidInvoice(inv.stripe_invoice_id);
+            voidedInStripe = inv.stripe_invoice_id;
+          } catch (stripeVoidErr) {
+            // The customer may have paid the hosted invoice a moment ago, or
+            // another void won the race. Ask again rather than read the error.
+            const after = await stripe.invoices.retrieve(inv.stripe_invoice_id).then(
+              (i) => i.status ?? null,
+              () => null,
+            );
+            const paidRefusal = stripeVoidRefusal(after);
+            if (paidRefusal) {
+              return new Response(JSON.stringify({ error: paidRefusal.message, code: paidRefusal.code }), {
+                headers: { ...corsHeaders, "Content-Type": "application/json" },
+                status: 409,
+              });
+            }
+            if (after !== "void") throw stripeVoidErr;
+          }
         }
       }
-      // Preserve collected money — zeroing amount_paid erased real partial
-      // payments from the DB and hid them from the Payments list. (Stripe
-      // rejects voiding paid invoices above, so paid never reaches here.)
-      await supabase
+
+      // One conditional statement. Collected money is preserved: zeroing
+      // amount_paid erased real partial payments. The status filter re-checks
+      // the rule, so a payment or write-off that landed since the read makes it
+      // match nothing instead of being voided over.
+      const { data: voided, error: voidErr } = await supabase
         .from("invoices")
         .update({
           status: "void",
@@ -1589,7 +1679,33 @@ serve(async (req) => {
           voided_by: userId,
         })
         .eq("id", invoice_id)
-        .eq("company_id", companyId);
+        .eq("company_id", companyId)
+        .in("status", [...VOIDABLE_INVOICE_STATUSES])
+        .select("id");
+      if (voidErr) {
+        console.error("[manage-invoices] void: invoice update failed", {
+          companyId,
+          invoiceId: invoice_id,
+          voidedInStripe,
+          error: voidErr,
+        });
+        throw new Error("Could not void this invoice");
+      }
+      if (!voided || voided.length === 0) {
+        console.error("[manage-invoices] void: the invoice changed before it could be voided; left as it is", {
+          companyId,
+          invoiceId: invoice_id,
+          // Set when this call voided the Stripe twin while the local row moved on.
+          voidedInStripe,
+        });
+        return new Response(
+          JSON.stringify({
+            error: "This invoice changed while it was being voided, so it was left as it is. Reload it and check.",
+            code: "changed",
+          }),
+          { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 409 },
+        );
+      }
 
       return new Response(JSON.stringify({ success: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -1887,6 +2003,8 @@ serve(async (req) => {
         due_date,
         description,
         notes,
+        internal_notes,
+        contract_text,
         location_id,
         accept_card,
         accept_ach,
@@ -1904,6 +2022,24 @@ serve(async (req) => {
         });
       }
       const newLines = lineCheck && lineCheck.ok ? lineCheck : null;
+
+
+      // IP-14, IP-18: the same decision as create, taken before anything is
+      // written, so a refused internal note leaves the invoice as it was.
+      const noteColumns = internal_notes !== undefined || contract_text !== undefined
+        ? await invoiceNoteColumnsExist()
+        : false;
+      const notePlan = invoiceNoteColumnsPlan({
+        internalNotes: internal_notes,
+        contractText: contract_text,
+        columnsExist: noteColumns,
+      });
+      if (notePlan.kind === "refuse") {
+        return new Response(JSON.stringify({ error: notePlan.error, code: notePlan.code }), {
+          status: notePlan.status,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
 
       // amount_paid and updated_at are read for the guards and for the
       // compare-and-set on the one invoice write below.
@@ -1995,10 +2131,14 @@ serve(async (req) => {
       // branch above. The columns and their backing tables do not exist here.
       if (accept_card !== undefined) updateData.accept_card = !!accept_card;
       if (accept_ach !== undefined) updateData.accept_ach = !!accept_ach;
+      // IP-14, IP-18: internal_notes and contract_text ride on the one
+      // compare-and-set write below, whose result is checked, so a failed write
+      // never answers note_columns over a lost note.
+      Object.assign(updateData, notePlan.columns);
       if (newLines) updateData.amount_due = newLines.totalCents;
 
       if (Object.keys(updateData).length === 0) {
-        return new Response(JSON.stringify({ success: true }), {
+        return new Response(JSON.stringify({ success: true, note_columns: noteColumns }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
@@ -2159,7 +2299,7 @@ serve(async (req) => {
         }
       }
 
-      return new Response(JSON.stringify({ success: true }), {
+      return new Response(JSON.stringify({ success: true, note_columns: noteColumns }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
@@ -2630,6 +2770,16 @@ serve(async (req) => {
       }
       if (!inv) throw new Error("Invoice not found");
       if (inv.status === "paid") throw new Error("Invoice already paid");
+      // IP-10. Refusing only "paid" let the office charge the saved card for an
+      // invoice written off as bad debt, refunded or void. The office takes
+      // money on exactly the statuses Collect Payment lists, and this is asked
+      // before the method is read, a draft is issued or Stripe is touched.
+      if (!isOfficePayableInvoiceStatus(inv.status)) {
+        return new Response(JSON.stringify({
+          error: `Invoice #${inv.invoice_number ?? ""} cannot take a payment (${inv.status})`,
+          code: "invoice_not_payable",
+        }), { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
 
       // Find autopay payment method for this customer
       const { data: methods, error: methodsErr } = await supabase
@@ -2681,6 +2831,115 @@ serve(async (req) => {
       const isCard = pm.payment_type === "card";
       const surchargeCents = isCard ? Math.round(balance * CC_SURCHARGE_PCT) : 0;
       const chargeAmount = balance + surchargeCents;
+
+      // IP-11. A bank debit answers "processing" and changes nothing on the
+      // invoice until the webhook credits it days later, so the balance still
+      // reads owed. The idempotency key below lasts ten minutes; without this a
+      // second click the next day debited the customer's bank again for the
+      // full balance. Both Stripe customers that carry intents for this invoice
+      // are listed (autopay's and the portal's), with list reads because they
+      // are consistent where search can lag. The Connect check comes first and
+      // on its own, so a tenant without Connect gets exactly that refusal.
+      //
+      // A payment that succeeded but is not yet booked (before the webhook
+      // lands, or while Stripe retries a webhook that threw) leaves the balance
+      // owed just the same, so the scan also refuses one that is neither this
+      // invoice's stamp nor in the payments ledger.
+      //
+      // Collect Payment's saved-method debit names the customer, not the
+      // invoice, and can come from any of the customer's saved methods, each
+      // possibly on its own Stripe customer. So every saved method's Stripe
+      // customer is listed too, and the scan is given invoices.customer_id to
+      // match that debit by. A Collect Payment link names the invoices it pays
+      // in its allocations, and its intent sits on the Stripe customer
+      // collect_payment resolved by the payer's email or, for a payer without
+      // one, the customer it stamped on the invoices it pays, which may be
+      // another of this customer's invoices. Both of those are listed as well.
+      assertStripeReady();
+      let inFlight: InFlightDecision;
+      try {
+        const { data: savedMethods, error: savedMethodsErr } = await supabase
+          .from("customer_payment_methods")
+          .select("stripe_customer_id")
+          .eq("customer_id", inv.customer_id)
+          .eq("company_id", companyId);
+        if (savedMethodsErr) throw savedMethodsErr;
+        const savedStripeCustomerIds = (savedMethods ?? []).map(
+          (row: { stripe_customer_id: string | null }) => row.stripe_customer_id,
+        );
+        const { data: stampedInvoices, error: stampedInvoicesErr } = await supabase
+          .from("invoices")
+          .select("stripe_customer_id")
+          .eq("company_id", companyId)
+          .eq("customer_id", inv.customer_id)
+          .not("stripe_customer_id", "is", null);
+        if (stampedInvoicesErr) throw stampedInvoicesErr;
+        const invoiceStripeCustomerIds = (stampedInvoices ?? []).map(
+          (row: { stripe_customer_id: string | null }) => row.stripe_customer_id,
+        );
+        const payerEmail: string | null = inv.customers?.email || null;
+        const emailStripeCustomerIds = payerEmail
+          ? (await stripe.customers.list({ email: payerEmail, limit: 10 })).data.map((c) => c.id)
+          : [];
+        const createdGte = Math.floor(Date.now() / 1000) - IN_FLIGHT_LOOKBACK_SECONDS;
+        inFlight = await scanForInFlightInvoicePayment({
+          invoiceId: inv.id,
+          crmCustomerId: inv.customer_id,
+          customerIds: [
+            pm.stripe_customer_id,
+            inv.stripe_customer_id,
+            ...savedStripeCustomerIds,
+            ...invoiceStripeCustomerIds,
+            ...emailStripeCustomerIds,
+          ],
+          createdGte,
+          invoiceStampIntentId: inv.stripe_payment_intent_id ?? null,
+          listPage: (customer, startingAfter) =>
+            stripe.paymentIntents.list({
+              customer,
+              created: { gte: createdGte },
+              limit: 100,
+              ...(startingAfter ? { starting_after: startingAfter } : {}),
+            }),
+          // Scoped to this tenant. An intent id is unique across Stripe, so a
+          // narrower read can only find fewer rows and refuse more; it can never
+          // let a charge through twice.
+          readRecordedIntentIds: async (intentIds) => {
+            const { data: booked, error: bookedErr } = await supabase
+              .from("payments")
+              .select("stripe_payment_intent_id")
+              .eq("company_id", companyId)
+              .in("stripe_payment_intent_id", intentIds);
+            if (bookedErr) throw bookedErr;
+            return (booked ?? [])
+              .map((row: { stripe_payment_intent_id: string | null }) => row.stripe_payment_intent_id)
+              .filter((id: string | null): id is string => !!id);
+          },
+        });
+      } catch (lookupErr) {
+        // Stripe, the saved methods or the ledger could not be read. Not
+        // knowing is not "clear": refuse with the same 409 as a scan cut short,
+        // which the invoice page shows as "Charge not attempted" rather than a
+        // generic failure.
+        console.error("[manage-invoices] autopay: in-flight payment lookup failed; charge not attempted", {
+          companyId,
+          invoiceId: inv.id,
+          error: lookupErr,
+        });
+        const refusal = inFlightChargeRefusal({ kind: "unknown" }, inv.invoice_number);
+        return new Response(JSON.stringify({
+          error: refusal.error,
+          code: refusal.code,
+        }), { status: refusal.status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+      if (inFlight.kind !== "clear") {
+        const refusal = inFlightChargeRefusal(inFlight, inv.invoice_number);
+        return new Response(JSON.stringify({
+          error: refusal.error,
+          code: refusal.code,
+          ...(inFlight.kind === "in_flight" ? { payment_intent_id: inFlight.intentId } : {}),
+        }), { status: refusal.status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
 
       // A draft is issued before it is charged, and goes back only when the
       // charge provably moved nothing. An ACH debit answers "processing" and
@@ -2984,7 +3243,7 @@ serve(async (req) => {
       const allocIds = [...new Set(allocations.map((a: { invoice_id: string }) => String(a.invoice_id)))];
       const { data: invRows, error: invErr } = await supabase
         .from("invoices")
-        .select("id, invoice_number, customer_id, amount_due, amount_paid, status, currency")
+        .select("id, invoice_number, customer_id, amount_due, amount_paid, status, currency, stripe_customer_id")
         .eq("company_id", companyId)
         .in("id", allocIds);
       if (invErr) throw invErr;
@@ -2999,7 +3258,9 @@ serve(async (req) => {
 
       const priced = allocations.map((a: { invoice_id: string; amount_cents: number }) => {
         const inv = invRows.find((r) => r.id === a.invoice_id)!;
-        if (inv.status === "void" || inv.status === "paid" || inv.status === "bad_debt") {
+        // The shared office rule (IP-10), which also refuses a fully refunded
+        // invoice. The Collect Payment page never listed one.
+        if (!isOfficePayableInvoiceStatus(inv.status)) {
           throw new Error(`Invoice #${inv.invoice_number ?? ""} cannot take a payment (${inv.status})`);
         }
         const balance = Math.max(0, (inv.amount_due || 0) - (inv.amount_paid || 0));
@@ -3148,6 +3409,10 @@ serve(async (req) => {
             description: priced.length === 1
               ? `Invoice #${priced[0].invoice.invoice_number ?? priced[0].invoice.id.slice(0, 6)}`
               : `Payment across ${priced.length} invoices`,
+            // No allocation list, deliberately: nothing credits this debit
+            // when it settles later (IP-57), so an intent naming invoices would
+            // make auto_charge refuse them as "taken but not recorded" for
+            // thirty days. Without one it refuses only while it clears.
             metadata: {
               type: "invoice_payment_batch",
               customer_id: payerId,
@@ -3238,21 +3503,37 @@ serve(async (req) => {
           : (await stripe.customers.create({ email: payer.email, name: payer.name || undefined })).id;
       }
 
+      // IP-11. The link's PaymentIntent must sit on a Stripe customer that
+      // auto_charge lists, or Charge ACH cannot see this payment while it
+      // clears and debits the customer a second time. A payer without an email
+      // used to pay as a Checkout guest, on no Stripe customer at all. Such a
+      // payer now gets the Stripe customer already on one of these invoices,
+      // or a new one. Whichever it is goes on every invoice here that has none,
+      // before the link exists, so a failed write creates no link.
+      const sessionStripeId = payerStripeId ??
+        priced.map((p) => p.invoice.stripe_customer_id as string | null).find((id) => !!id) ??
+        (await stripe.customers.create({ name: payer?.name || undefined, metadata: { crm_customer_id: payerId } })).id;
+      const unstampedIds = priced.filter((p) => !p.invoice.stripe_customer_id).map((p) => p.invoice.id);
+      if (unstampedIds.length > 0) {
+        const { error: stampErr } = await supabase
+          .from("invoices")
+          .update({ stripe_customer_id: sessionStripeId })
+          .eq("company_id", companyId)
+          .in("id", unstampedIds)
+          .is("stripe_customer_id", null);
+        if (stampErr) {
+          console.error("[manage-invoices] Could not record the payer's Stripe customer; no checkout was created", { companyId, error: stampErr });
+          throw new Error("Could not prepare this payment; no checkout was created");
+        }
+      }
+
       // Stripe caps a metadata VALUE at 500 characters but allows 50 keys, so
       // the allocation list is chunked across alloc_0…alloc_n rather than
       // truncated. The webhook is the only thing that knows how to split the
       // money back out across invoices, and a dropped entry is a lost payment.
-      const allocParts = priced.map((p) => `${p.invoice.id}:${p.amount_cents}`);
-      const allocChunks: string[] = [];
-      for (const part of allocParts) {
-        const last = allocChunks.length - 1;
-        if (last >= 0 && allocChunks[last].length + 1 + part.length <= 480) {
-          allocChunks[last] += `,${part}`;
-        } else {
-          allocChunks.push(part);
-        }
-      }
-      const allocMeta = Object.fromEntries(allocChunks.map((c, i) => [`alloc_${i}`, c]));
+      const allocMeta = batchAllocationMetadata(
+        priced.map((p) => ({ invoiceId: p.invoice.id, cents: p.amount_cents })),
+      );
 
       // appUrl(), never the request. This was `body.origin || Origin header || ""`,
       // and the link it builds carries the customer's 90-day portal token -- the
@@ -3272,8 +3553,7 @@ serve(async (req) => {
       let session: Stripe.Checkout.Session;
       try {
         session = await stripe.checkout.sessions.create({
-          customer: payerStripeId,
-          customer_email: payerStripeId ? undefined : payer?.email || undefined,
+          customer: sessionStripeId,
           line_items: [
             ...priced.map((p) => ({
               price_data: {
@@ -3305,12 +3585,30 @@ serve(async (req) => {
           ],
           mode: "payment",
           payment_method_types: method === "ach" ? ["us_bank_account"] : ["card"],
-          // Keeping the method on file is opt-in per charge. `setup_future_usage`
-          // is what makes Stripe retain it; the webhook copies it into
-          // customer_payment_methods once the charge succeeds.
-          ...(save_payment_method && payerStripeId
-            ? { payment_intent_data: { setup_future_usage: "off_session" as const } }
-            : {}),
+          payment_intent_data: {
+            // IP-11. The session's metadata never reaches its PaymentIntent, and
+            // the intent is what auto_charge lists before Charge Card or Charge
+            // ACH. With the type, the customer and the same allocation list the
+            // webhook credits the session by, a link payment still clearing, or
+            // succeeded and not yet booked, refuses a second charge on the
+            // invoices it pays. It must not name a single invoice the way the
+            // session's metadata does: stripe-webhook's PaymentIntent handler
+            // credits an intent that does, and the session handler already
+            // credits this money.
+            metadata: {
+              type: "invoice_payment_batch",
+              customer_id: payerId,
+              base_amount_cents: String(baseCents),
+              surcharge_cents: String(surchargeCents),
+              ...allocMeta,
+            },
+            // Keeping the method on file is opt-in per charge.
+            // `setup_future_usage` is what makes Stripe retain it; the webhook
+            // copies it into customer_payment_methods once the charge succeeds.
+            // Only for a payer found by email, as before: the wallet actions
+            // find a saved method's customer by email.
+            ...(save_payment_method && payerStripeId ? { setup_future_usage: "off_session" as const } : {}),
+          },
           success_url: `${origin}${returnPath}?payment=success`,
           cancel_url: `${origin}${returnPath}/collect-payment`,
           metadata: {
@@ -3323,7 +3621,6 @@ serve(async (req) => {
             surcharge_cents: String(surchargeCents),
             surcharge_invoice_id: surchargeCents > 0 ? firstInvoice.id : "",
             surcharge_label: feeDescription,
-            alloc_count: String(allocChunks.length),
             ...allocMeta,
           },
         }, {

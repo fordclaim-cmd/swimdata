@@ -253,6 +253,24 @@ const MONEY_GUARDS = [
     covers:
       "one deposit-required rule, never above the quote total (QT-06); every reader imports it and keeps no copy of the formula.",
   },
+  {
+    test: "src/test/edge-money/invoice-void.test.ts",
+    module: "supabase/functions/_shared/invoice-void.ts",
+    covers:
+      "only a draft, sent or part-paid invoice that is not fully collected is voided (IP-22): paid, written-off, refunded and Stripe-paid invoices are refused with a 409 before any Stripe call, the update is conditional on a voidable status, no Stripe error is judged by its message, sync never writes Stripe's void over a paid, written-off or refunded invoice, and the list, its cards and the invoice page offer Void on the same invoices and show each refusal's reason.",
+  },
+  {
+    test: "src/test/edge-money/invoice-in-flight.test.ts",
+    module: "supabase/functions/_shared/invoice-in-flight.ts",
+    covers:
+      "a payment still clearing (processing or requires_capture), or one that succeeded and is neither booked in payments nor stamped on the invoice, or a Collect Payment debit still clearing for the invoice's customer, blocks another Charge Card / Charge ACH (IP-11): both Stripe customers and every saved method's are listed, paging is followed, a cut-short scan or a failed Stripe or ledger read refuses with a 409 rather than clearing, and auto_charge scans after the Connect check and before it issues a draft or mints an intent.",
+  },
+  {
+    test: "src/test/edge-money/invoice-notes.test.ts",
+    module: "supabase/functions/_shared/invoice-notes.ts",
+    covers:
+      "internal notes never reach the homeowner (IP-14) and the contract is saved (IP-18): get_invoice names its columns, a typed internal note is refused rather than dropped before the migration, create and update decide before Stripe and before any write, a failed update header write stops before note_columns is answered, and the form sends each box to its own column.",
+  },
 ];
 
 /**
@@ -278,6 +296,40 @@ const PAYABLE_GATE_FILES = [
   "src/pages/portal/ClientPortal.tsx",
   "supabase/functions/_shared/portal-payment-credit.ts",
   "supabase/functions/_shared/payment-emails.ts",
+  // The office's payment gates (IP-10).
+  "supabase/functions/manage-invoices/index.ts",
+  "src/pages/CollectPayment.tsx",
+  "src/pages/InvoiceDetail.tsx",
+  "e2e/money.spec.ts",
+];
+
+/**
+ * The files invoice-notes.test.ts reads BY PATH to prove internal notes stay off
+ * everything a homeowner receives and the form's boxes reach their own columns
+ * (IP-14, IP-18).
+ */
+const NOTE_GUARD_FILES = [
+  "supabase/migrations/20260917090000_invoices_internal_notes_and_contract_text.sql",
+  "supabase/functions/manage-invoices/index.ts",
+  "supabase/functions/client-portal/index.ts",
+  "src/pages/InvoiceCreate.tsx",
+  "src/pages/InvoiceDetail.tsx",
+  "src/components/ClientPreviewDialog.tsx",
+  "src/pages/portal/ClientPortal.tsx",
+  // Payment failures and disputes are written for the office only (XC-10).
+  "supabase/functions/stripe-webhook/index.ts",
+];
+
+/**
+ * The files invoice-void.test.ts reads BY PATH to prove the void rule is
+ * enforced by the action and sync, and asked by every screen that offers Void
+ * (IP-22).
+ */
+const VOID_GUARD_FILES = [
+  "supabase/functions/manage-invoices/index.ts",
+  "src/pages/Invoices.tsx",
+  "src/pages/InvoiceDetail.tsx",
+  "src/pages/CustomerDetail.tsx",
 ];
 
 /**
@@ -415,6 +467,16 @@ for (const f of DELETE_GUARD_FILES) {
 for (const f of PORTAL_RULE_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing portal rule file: ${f} -- the portal wiring tests read it by path.`);
+  }
+}
+for (const f of VOID_GUARD_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing void-guard file: ${f} -- invoice-void.test.ts reads it by path.`);
+  }
+}
+for (const f of NOTE_GUARD_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing notes-guard file: ${f} -- invoice-notes.test.ts reads it by path.`);
   }
 }
 for (const f of LEDGER_WRITER_FILES) {

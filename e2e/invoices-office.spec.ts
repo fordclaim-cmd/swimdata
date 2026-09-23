@@ -497,7 +497,10 @@ interface SeedInvoice {
   lines?: SentLine[];
   dueDate?: string | null;
   locationId?: string | null;
+  /** The customer's message: invoices.notes, printed and shown to the homeowner. */
   notes?: string;
+  /** The office's own notes: invoices.internal_notes (IP-14). */
+  internalNotes?: string;
 }
 
 /** A draft through manage-invoices create draft_only: no Stripe, removed with its customer. */
@@ -512,6 +515,7 @@ async function seedInvoice(page: Page, customerId: string, opts: SeedInvoice): P
       customer_id: customerId,
       description: opts.description,
       notes: opts.notes,
+      internal_notes: opts.internalNotes,
       due_date: opts.dueDate ?? null,
       location_id: opts.locationId ?? null,
       line_items: lines,
@@ -903,10 +907,6 @@ test.describe("invoices office: desktop", () => {
   test("the list labels every status, counts what it shows, and its search, sort and date window work", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-invoices-office-0: written-off and refunded invoices read 'Draft' and count as awaiting payment and past due, the Sent option's count disagrees with the rows it lists, and search ignores the invoice number",
-    );
     test.setTimeout(300_000);
     const cust = await seedCustomer(page, "list");
     const yesterday = localDate(-1);
@@ -1086,10 +1086,6 @@ test.describe("invoices office: desktop", () => {
   test("export and the row menu: the CSV holds every filtered row, Send and Void do what they say, a part-paid row matches its page", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-invoices-office-1: the row menu's Send Invoice only marks a local draft sent yet toasts 'Invoice sent', and a part-paid row offers no Void although its invoice page does",
-    );
     test.setTimeout(240_000);
     const cust = await seedCustomer(page, "rows");
     const draft = await seedInvoice(page, cust.id, { description: `${runTag()} R1`, cents: 10_100 });
@@ -1137,25 +1133,25 @@ test.describe("invoices office: desktop", () => {
       expect(wholeBody.some((r) => r[1] === `#${inv.invoice_number}`), `#${inv.invoice_number} missing from the export`).toBe(true);
     }
 
-    // ── Row menu: Send Invoice on a draft with no Stripe invoice.
+    // ── Row menu: Mark as Sent on a draft with no Stripe invoice.
     await searchList(page, cust.name);
     await expect(listRow(page, draft.invoice_number)).toBeVisible();
     const before = tap.calls.length;
     const finalized = functionResponse(page, "manage-invoices", "finalize");
     await listRow(page, draft.invoice_number).getByRole("button", { name: "Invoice actions" }).click();
-    await page.getByRole("menuitem", { name: "Send Invoice" }).click();
+    await page.getByRole("menuitem", { name: "Mark as Sent" }).click();
     expect((await finalized).status()).toBe(200);
     expect(tap.last("manage-invoices", "finalize")?.body).toEqual({ action: "finalize", invoice_id: draft.id });
     await expect.poll(async () => (await readInvoice(page, draft.id))?.status).toBe("sent");
     const texts = await toastTexts(page);
-    expect(texts.length, "no toast after Send Invoice").toBeGreaterThan(0);
+    expect(texts.length, "no toast after Mark as Sent").toBeGreaterThan(0);
     expect
       .soft(
         texts.some((t) => /^Invoice sent\b/.test(t)),
         `the list says "Invoice sent" although nothing was emailed or texted: ${JSON.stringify(texts)}`,
       )
       .toBe(false);
-    expect(tap.deliveriesSince(before), "Send Invoice reached a delivery channel").toEqual([]);
+    expect(tap.deliveriesSince(before), "Mark as Sent reached a delivery channel").toEqual([]);
 
     // ── Row menu: Void on a sent invoice asks first.
     await listRow(page, sent.invoice_number).getByRole("button", { name: "Invoice actions" }).click();
@@ -1195,7 +1191,7 @@ test.describe("invoices office: desktop", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-invoices-office-2: bulk void voids paid and written-off invoices, because void on an invoice with no Stripe id has no status guard",
+      "Known bug T-invoices-office-2: fixed in manage-invoices void (IP-22); stays until that function is deployed",
     );
     test.setTimeout(240_000);
     const cust = await seedCustomer(page, "bulk");
@@ -1384,10 +1380,6 @@ test.describe("invoices office: desktop", () => {
   });
 
   test("a recurring setup with day 0 and a negative amount is refused", async ({ signedIn: page }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-invoices-office-3: the recurring form saves a negative amount and day 0, which the generator can never run",
-    );
     test.setTimeout(120_000);
     const cust = await seedCustomer(page, "recbad");
     await page.goto("/invoices");
@@ -1421,10 +1413,6 @@ test.describe("invoices office: desktop", () => {
   test("the uninvoiced worklist hides customers billed this month, part-paid included, matches what it loaded, and starts an invoice from a pool", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-invoices-office-4: the worklist counts only paid and sent invoices as billed, so a pool whose invoice this month is part-paid is offered for invoicing again",
-    );
     test.setTimeout(420_000);
 
     interface WorklistLocation {
@@ -1701,7 +1689,11 @@ test.describe("invoices office: desktop", () => {
       location_id: loc2.id,
       due_date: localDate(15),
       description: subject,
-      notes: internal,
+      // Each box to its own column: the Client message is the customer's
+      // notes, Internal notes the office's, the contract the invoice's own.
+      notes: message,
+      internal_notes: internal,
+      contract_text: contract,
     });
 
     const lines = body.line_items as SentLine[];
@@ -1724,11 +1716,18 @@ test.describe("invoices office: desktop", () => {
     expect(row).toMatchObject({
       status: "draft",
       customer_id: cust.id,
-      notes: internal,
+      notes: message,
       property_id: loc2.id,
       due_date: localDate(15),
       stripe_invoice_id: null,
     });
+    // Read on their own: INVOICE_COLUMNS is shared by tests that must keep
+    // working before the migration that adds these two columns.
+    const [privateCols] = await rows<{ internal_notes: string | null; contract_text: string | null }>(
+      page,
+      `invoices?select=internal_notes,contract_text&id=eq.${created.id}`,
+    );
+    expect(privateCols).toEqual({ internal_notes: internal, contract_text: contract });
     expect(row?.invoice_number, "no invoice number was assigned").toBeTruthy();
     const dbLines = await readLines(page, created.id);
     expect(dbLines.map((l) => l.description).sort()).toEqual(lines.map((l) => l.description).sort());
@@ -1807,10 +1806,6 @@ test.describe("invoices office: desktop", () => {
   test("editing round-trips discount and tax, a refused edit leaves the invoice untouched, and a failed save opens no send dialog", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-invoices-office-6: reopening a draft turns its tax and discount into plain lines so re-adding tax taxes the old tax, two email dialogs stack, and the dialog opens after a failed save",
-    );
     test.setTimeout(300_000);
     const cust = await seedCustomer(page, "edit");
     const tap = await installTap(page);
@@ -1857,7 +1852,9 @@ test.describe("invoices office: desktop", () => {
     // ── A sent invoice: the refused edit must not half-save the header.
     const sentDescription = `${runTag()} sent original`;
     const sentNotes = `${runTag()} original notes`;
-    let sent = await seedInvoice(page, cust.id, { description: sentDescription, notes: sentNotes, cents: 5_000 });
+    // The Internal notes box edited below writes internal_notes (IP-14), so
+    // that is the column a refused edit must leave alone.
+    let sent = await seedInvoice(page, cust.id, { description: sentDescription, internalNotes: sentNotes, cents: 5_000 });
     sent = await patchInvoice(page, sent.id, { status: "sent" });
     await page.goto(`/invoices/new?edit=${sent.id}`);
     await expect(subjectInput(page)).toHaveValue(sentDescription, { timeout: 30_000 });
@@ -1873,7 +1870,13 @@ test.describe("invoices office: desktop", () => {
     expect(after?.status).toBe("sent");
     expect(after?.amount_due).toBe(5_000);
     expect.soft(after?.description, "a refused edit still rewrote the subject").toBe(sentDescription);
-    expect.soft(after?.notes, "a refused edit still rewrote the notes").toBe(sentNotes);
+    // Soft, and read on its own, so the checks below still run on a database
+    // without the column yet.
+    const [afterPrivate] = await rows<{ internal_notes: string | null }>(
+      page,
+      `invoices?select=internal_notes&id=eq.${sent.id}`,
+    ).catch(() => [] as Array<{ internal_notes: string | null }>);
+    expect.soft(afterPrivate?.internal_notes, "a refused edit still rewrote the internal notes").toBe(sentNotes);
     expect.soft(after?.due_date ?? null, "a refused edit still set a due date").toBeNull();
 
     // ── Save and Send as Email after a save that worked: one dialog, not two.
@@ -1918,12 +1921,19 @@ test.describe("invoices office: desktop", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-invoices-office-7: notes the form calls internal print on the invoice and show in View as Client, the print carries the page's action buttons, and the account balance leaves out partially refunded invoices",
+      "Known bug T-invoices-office-7: internal notes need IP-14's internal_notes column, which the e2e database does not have yet",
     );
     test.setTimeout(240_000);
     const cust = await seedCustomer(page, "print");
     const note = `${runTag()} E2E-INTERNAL do not show the client`;
-    let inv = await seedInvoice(page, cust.id, { description: `${runTag()} printable`, cents: 10_000, notes: note });
+    // The customer's message prints on purpose; the office's note must not.
+    const message = `${runTag()} E2E-MESSAGE thank you for your business`;
+    let inv = await seedInvoice(page, cust.id, {
+      description: `${runTag()} printable`,
+      cents: 10_000,
+      notes: message,
+      internalNotes: note,
+    });
     inv = await patchInvoice(page, inv.id, { status: "sent" });
     const other = await seedInvoice(page, cust.id, { description: `${runTag()} other open`, cents: 4_000 });
     await patchInvoice(page, other.id, { status: "sent" });
@@ -1969,6 +1979,7 @@ test.describe("invoices office: desktop", () => {
       await expect(vis(page.getByRole("button", { name, exact: true })), `control: ${name} is on screen`).toHaveCount(1);
     }
     await page.emulateMedia({ media: "print" });
+    expect(await vis(page.getByText(message)).count(), "control: the customer's message does not print").toBeGreaterThan(0);
     expect.soft(await vis(page.getByText(note)).count(), "the internal note prints on the customer's invoice").toBe(0);
     for (const name of ["Collect Payment", "Edit", "More Actions"]) {
       expect.soft(await vis(page.getByRole("button", { name, exact: true })).count(), `the ${name} button prints`).toBe(0);
@@ -1990,6 +2001,7 @@ test.describe("invoices office: desktop", () => {
     const preview = page.getByRole("dialog").filter({ hasText: "Client Preview" });
     await expect(preview).toBeVisible();
     await expect(preview).toContainText(inv.description ?? "");
+    await expect(preview, "control: View as Client leaves out the customer's message").toContainText(message);
     expect.soft(await preview.getByText(note).count(), "View as Client shows the internal note to the customer").toBe(0);
     await page.keyboard.press("Escape");
 
@@ -2134,10 +2146,6 @@ test.describe("invoices office: desktop", () => {
   test("create-and-send: Save and Send as Email goes through Stripe stubs only, Save and Send as Text opens the text dialog, Save again makes no second invoice, and a tablet gets the phone form", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-invoices-office-9: on a new invoice, Save and Send as Text saves a draft but never opens the text dialog, and pressing Save again creates a second invoice",
-    );
     test.setTimeout(240_000);
     const cust = await seedCustomer(page, "text", true);
     const tap = await installTap(page);
@@ -2171,11 +2179,32 @@ test.describe("invoices office: desktop", () => {
     await subjectInput(page).fill(`${runTag()} send by text`);
     await pickDesktopClient(page, cust);
     await addCustomLine(page, `${runTag()} Text line`, "30");
+    // A line typed with a generated label cannot be read back into the tax
+    // control, so the invoice this saves reopens with its Tax lines as ordinary
+    // lines. The form it stays on must then drop the session's tax control, or
+    // the next Save charges tax a second time.
+    await addCustomLine(page, "Tax (7%)", "1");
+    await vis(page.getByRole("button", { name: "Add Tax" })).click();
+    await totalsInput(page, "Tax").fill("7");
+    await totalsInput(page, "Tax").blur();
     await vis(page.getByRole("button", { name: "More save options" })).click();
     const textCreate = functionResponse(page, "manage-invoices", "create");
     await page.getByRole("menuitem", { name: "Save and Send as Text" }).click();
-    expect((await textCreate).status()).toBe(200);
-    expect(tap.last("manage-invoices", "create")?.body.draft_only).toBe(true);
+    const textCreated = await textCreate;
+    expect(textCreated.status()).toBe(200);
+    const createdId = ((await textCreated.json()) as { invoice?: { id?: string } }).invoice?.id;
+    expect(createdId, "the text create returned no invoice").toBeTruthy();
+    const textCreateCall = tap.last("manage-invoices", "create");
+    expect(textCreateCall?.body.draft_only).toBe(true);
+    const createdLines = textCreateCall?.body.line_items as SentLine[];
+    const asMultiset = (lines: SentLine[]) => lines.map((l) => `${l.description}|${l.quantity}|${l.unit_amount}`).sort();
+    expect(asMultiset(createdLines)).toEqual(
+      asMultiset([
+        { description: `${runTag()} Text line`, quantity: 1, unit_amount: 3_000 },
+        { description: "Tax (7%)", quantity: 1, unit_amount: 100 },
+        { description: "Tax (7%)", quantity: 1, unit_amount: 217 },
+      ]),
+    );
     await expect(page.getByRole("status").filter({ hasText: /saved as draft/i }).first()).toBeVisible();
     expect(page.url()).toContain("/invoices/new");
     const textDialog = vis(domDialogs(page, "as a text message"));
@@ -2184,6 +2213,20 @@ test.describe("invoices office: desktop", () => {
       .toBeVisible({ timeout: 5_000 });
     expect(tap.calls.filter((c) => c.fn === "send-document-sms"), "a text went out without the office pressing Send").toEqual([]);
     if ((await textDialog.count()) > 0) await page.keyboard.press("Escape");
+    await expect(textDialog).toHaveCount(0);
+
+    // The form is now the saved invoice's edit screen, reloaded from what was
+    // stored: three lines, and the tax control off.
+    await expect
+      .poll(
+        async () => ({
+          url: page.url().includes(`edit=${createdId}`),
+          names: await vis(page.locator("label").filter({ hasText: /^Name$/ })).count(),
+          addTax: await vis(page.getByRole("button", { name: "Add Tax" })).count(),
+        }),
+        { message: "the form never reloaded the saved invoice", timeout: 30_000 },
+      )
+      .toEqual({ url: true, names: 3, addTax: 1 });
 
     const again = page.waitForResponse(
       (r) =>
@@ -2192,9 +2235,15 @@ test.describe("invoices office: desktop", () => {
       { timeout: 45_000 },
     );
     await vis(page.getByRole("button", { name: "Save Invoice" })).click();
-    await again;
+    expect(actionOf((await again).request()), "Save after Save and Send as Text made a second create").toBe("update");
+    const updateCall = tap.last("manage-invoices", "update");
+    expect(updateCall?.body.invoice_id).toBe(createdId);
+    expect(asMultiset(updateCall?.body.line_items as SentLine[]), "the update charged different money from the create").toEqual(
+      asMultiset(createdLines),
+    );
+    await expect.poll(async () => (await readInvoice(page, createdId as string))?.amount_due, { timeout: 30_000 }).toBe(3_317);
     await settle(page, 3_000);
-    expect.soft((await invoicesOf(page, cust.id)).length, "pressing Save after Save and Send as Text created a second invoice").toBe(1);
+    expect((await invoicesOf(page, cust.id)).length, "pressing Save after Save and Send as Text created a second invoice").toBe(1);
 
     // ── A 900 px tablet gets the phone form.
     await page.setViewportSize({ width: 900, height: 1000 });
@@ -2289,10 +2338,6 @@ test.describe("invoices office: phone", () => {
   test("recurring tab: with a setup on file there is still a way to add one, and its actions stay on screen", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-invoices-office-14: on a phone, once one recurring setup exists there is no control to add another, and the table clips the row actions off the screen",
-    );
     test.setTimeout(120_000);
     const cust = await seedCustomer(page, "recph");
     const description = `${runTag()} phone recurring`;
@@ -2329,10 +2374,6 @@ test.describe("invoices office: phone", () => {
   test("list cards: Send on a draft and Void on a sent invoice work, part-paid matches its page, and no desktop-only controls show", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-invoices-office-15: a phone card's Send only marks a local draft sent yet toasts 'Invoice sent', and a part-paid card offers no Void although its invoice page does",
-    );
     test.setTimeout(240_000);
     const cust = await seedCustomer(page, "cards");
     const draft = await seedInvoice(page, cust.id, { description: `${runTag()} P1`, cents: 6_100 });
@@ -2353,13 +2394,13 @@ test.describe("invoices office: phone", () => {
     const button = (inv: InvoiceRow, name: string) => card(inv).getByRole("button", { name, exact: true });
     await expect(card(draft)).toBeVisible({ timeout: 45_000 });
 
-    await expect(button(draft, "Send")).toBeVisible();
+    await expect(button(draft, "Mark as Sent")).toBeVisible();
     await expect(button(draft, "Void")).toHaveCount(0);
     await expect(button(sent, "Void")).toBeVisible();
-    await expect(button(sent, "Send")).toHaveCount(0);
-    await expect(button(bad, "Send")).toHaveCount(0);
+    await expect(button(sent, "Mark as Sent")).toHaveCount(0);
+    await expect(button(bad, "Mark as Sent")).toHaveCount(0);
     await expect(button(bad, "Void")).toHaveCount(0);
-    await expect(button(partial, "Send")).toHaveCount(0);
+    await expect(button(partial, "Mark as Sent")).toHaveCount(0);
     expect
       .soft(await button(partial, "Void").count(), "a part-paid card offers no Void although its invoice page does")
       .toBe(1);
@@ -2372,7 +2413,7 @@ test.describe("invoices office: phone", () => {
     // ── Send from a card.
     const before = tap.calls.length;
     const finalized = functionResponse(page, "manage-invoices", "finalize");
-    await button(draft, "Send").click();
+    await button(draft, "Mark as Sent").click();
     expect((await finalized).status()).toBe(200);
     expect(tap.last("manage-invoices", "finalize")?.body).toEqual({ action: "finalize", invoice_id: draft.id });
     await expect.poll(async () => (await readInvoice(page, draft.id))?.status).toBe("sent");
@@ -2395,10 +2436,6 @@ test.describe("invoices office: phone", () => {
   test("invoice page: Send Invoice texts the customer and the page moves on, and Sync Status does not claim a sync that did nothing", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-invoices-office-16: after texting a draft the invoice page still reads Draft and offers Send Invoice again",
-    );
     test.setTimeout(180_000);
     const cust = await seedCustomer(page, "phonesms", true);
     const draft = await seedInvoice(page, cust.id, { description: `${runTag()} text me`, cents: 4_200 });
@@ -2542,10 +2579,6 @@ test.describe("invoices office: phone", () => {
   test("invoice page bars: More Actions stays on screen, and the sticky bar's menu reaches Write Off and Mark as Sent", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-invoices-office-18: on a phone the invoice page's top action row runs off the right edge, and the sticky bar's menu has no Write Off or Mark as Sent",
-    );
     test.setTimeout(180_000);
     const cust = await seedCustomer(page, "bars");
     let sent = await seedInvoice(page, cust.id, { description: `${runTag()} bars sent`, cents: 9_100 });
@@ -2672,6 +2705,101 @@ test.describe("invoices office: both layouts", () => {
         expect.soft(p.invoice_id, "the invoice is gone and its payment points at nothing").not.toBeNull();
       }
     }
+  });
+
+  test("a company that cannot take card payments yet emails a new invoice through the portal: a draft first, then the email dialog", async ({
+    signedInWithoutConnect: page,
+  }) => {
+    // IP-27. Save and Send as Email and Review and Send made a sending create,
+    // which goes through Stripe, so this company was refused before anything
+    // was saved. It now saves a draft, the form becomes that invoice's edit
+    // screen (IP-23), and the edit screen's email dialog sends the portal email.
+    test.setTimeout(180_000);
+    const cust = await seedCustomer(page, "noconnect-send");
+    const tap = await installTap(page);
+    const subject = `${runTag()} portal send`;
+    const lineName = `${runTag()} portal line`;
+
+    await page.goto("/invoices/new");
+    if (isPhone(page)) {
+      await vis(page.getByRole("button", { name: "Select Existing Client" })).click();
+      await vis(page.getByPlaceholder("Search clients...")).fill(cust.name);
+      const option = vis(page.getByRole("button").filter({ hasText: cust.name })).first();
+      await expect(option).toBeVisible({ timeout: 45_000 });
+      await option.click();
+      await expect(vis(page.getByText(cust.name, { exact: true })).first()).toBeVisible();
+      await subjectInput(page).fill(subject);
+      // The custom line sheet, with its catalogue switch off so nothing is
+      // written to the products list.
+      onCleanup(page, `catalogue row ${lineName}`, async (p) => {
+        const del = await restWrite(p, "DELETE", `products_services?name=eq.${encodeURIComponent(lineName)}`);
+        if (del.status >= 300) throw new Error(`${del.status} ${del.text.slice(0, 160)}`);
+      });
+      await vis(page.getByRole("heading", { name: /^Line items/ })).locator("xpath=following-sibling::button[1]").click();
+      await page
+        .getByRole("heading", { name: "Add line item" })
+        .locator("xpath=../following-sibling::div[1]/button[1]")
+        .click();
+      const sheet = page.getByRole("dialog").filter({ hasText: "Save to products and services" });
+      await expect(sheet).toBeVisible();
+      await sheet.getByPlaceholder("Name", { exact: true }).fill(lineName);
+      await sheet.getByPlaceholder("$0").fill("42.50");
+      await sheet.getByPlaceholder("1", { exact: true }).fill("1");
+      const catalogSwitch = sheet
+        .getByText("Save to products and services", { exact: true })
+        .locator("xpath=following-sibling::button[@role='switch'][1]");
+      await catalogSwitch.click();
+      await expect(catalogSwitch).toHaveAttribute("aria-checked", "false");
+      await sheet.getByRole("button", { name: "Save Line Item" }).click();
+      await expect(sheet).toBeHidden();
+      await expect(vis(page.getByText("1 × $42.50"))).toBeVisible();
+    } else {
+      await subjectInput(page).fill(subject);
+      await pickDesktopClient(page, cust);
+      await addCustomLine(page, lineName, "42.50");
+    }
+
+    const created = functionResponse(page, "manage-invoices", "create");
+    if (isPhone(page)) {
+      await vis(page.getByRole("button", { name: "Review and Send" })).click();
+    } else {
+      await vis(page.getByRole("button", { name: "More save options" })).click();
+      await page.getByRole("menuitem", { name: "Save and Send as Email" }).click();
+    }
+    const createdRes = await created;
+    expect(createdRes.status(), (await createdRes.text()).slice(0, 300)).toBe(200);
+    const createdId = ((await createdRes.json()) as { invoice?: { id?: string } }).invoice?.id;
+    expect(createdId, "the create returned no invoice").toBeTruthy();
+    const creates = tap.calls.filter((c) => c.fn === "manage-invoices" && c.action === "create");
+    expect(
+      creates.map((c) => c.body.draft_only),
+      "the send made a sending create, which a company without a Stripe account is refused",
+    ).toEqual([true]);
+    expect(creates[0].body.line_items).toEqual([{ description: lineName, quantity: 1, unit_amount: 4_250 }]);
+
+    await page.waitForURL(new RegExp(`/invoices/new\\?edit=${createdId}$`), { timeout: 30_000 });
+    // Both forms mount their own dialog (IP-32, a separate bug). The last one
+    // is on top, and each marks the other aria-hidden, so role queries inside
+    // it must include hidden elements.
+    const dialog = vis(domDialogs(page, /Email invoice #/)).last();
+    await expect(dialog, "the email dialog did not open on the saved invoice").toBeVisible({ timeout: 15_000 });
+    await expect(dialog.locator("textarea")).toHaveValue(/The invoice total is \$42\.50,/);
+    expect(tap.calls.some((c) => c.action === "finalize"), "a finalize ran").toBe(false);
+    expect(tap.deliveriesSince(0), "something was sent before the office pressed Send").toEqual([]);
+
+    const emailed = functionResponse(page, "manage-invoices", "send_portal_email");
+    await dialog.getByRole("button", { name: "Send Email", includeHidden: true }).click();
+    expect((await emailed).status()).toBe(200);
+    const emailCall = tap.last("manage-invoices", "send_portal_email");
+    expect(emailCall?.fulfilled, "send_portal_email must never reach the real function here").toBe(true);
+    expect(emailCall?.body).toMatchObject({ action: "send_portal_email", invoice_id: createdId });
+    await page.waitForURL(new RegExp(`/invoices/${createdId}$`), { timeout: 30_000 });
+
+    expect(tap.calls.some((c) => c.action === "finalize"), "a finalize ran").toBe(false);
+    const saved = await invoicesOf(page, cust.id);
+    expect(saved.map((r) => r.id), "the send left anything but the one draft").toEqual([createdId]);
+    expect(saved[0].amount_due).toBe(4_250);
+    expect(saved[0].stripe_invoice_id, "the portal send reached Stripe").toBeNull();
   });
 
   test("a technician is sent home from an invoice, a new invoice and collect payment, fires no payment-method read, and cannot void or write off", async ({
