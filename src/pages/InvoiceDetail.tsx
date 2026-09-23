@@ -39,7 +39,7 @@ import { autoChargeOutcome } from "@/lib/auto-charge-outcome";
 import { finalizeOutcomeToast } from "@/lib/invoice-finalize-outcome";
 // Which invoices the office may take money on, and which a customer is still
 // asked to pay: the rules manage-invoices and the portal enforce.
-import { isOfficePayableInvoiceStatus, isPayableInvoiceStatus } from "../../supabase/functions/_shared/invoice-payable";
+import { isOfficePayableInvoiceStatus, isPayableInvoiceStatus, PAYABLE_INVOICE_STATUSES } from "../../supabase/functions/_shared/invoice-payable";
 // Which invoices may be voided, shared with the list and manage-invoices (IP-22).
 import { officeOffersVoid } from "../../supabase/functions/_shared/invoice-void";
 
@@ -169,12 +169,15 @@ export default function InvoiceDetail() {
   const { data: accountBalanceCents } = useQuery({
     queryKey: ["customer-account-balance", invoice?.customer_id, invoice?.id],
     queryFn: async () => {
+      // IP-50. What the customer still owes is the portal's own payable rule,
+      // so a partially refunded invoice with a balance counts. A failed read
+      // throws, which hides the line instead of printing $0.00 owed.
       const { data, error } = await supabase
         .from("invoices")
         .select("id, amount_due, amount_paid, status")
         .eq("customer_id", invoice!.customer_id)
-        .in("status", ["sent", "partial"]);
-      if (error) return 0;
+        .in("status", [...PAYABLE_INVOICE_STATUSES]);
+      if (error) throw error;
       return (data || [])
         .filter((r: any) => r.id !== invoice!.id)
         .reduce((sum: number, r: any) => sum + Math.max(0, (r.amount_due || 0) - (r.amount_paid || 0)), 0);
@@ -1038,6 +1041,11 @@ export default function InvoiceDetail() {
         invoiceId={invoice.id}
         companyName={company?.company_name || "Your Company"}
         totalFormatted={formatCents(invoice.amount_due)}
+        onSent={() => {
+          // send-document-sms moves a draft to sent; refetch so the page stops offering Send Invoice again (IP-43).
+          queryClient.invalidateQueries({ queryKey: ["invoice", id] });
+          queryClient.invalidateQueries({ queryKey: ["invoices"] });
+        }}
       />
 
       <ClientPreviewDialog

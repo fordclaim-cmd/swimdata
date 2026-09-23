@@ -223,3 +223,37 @@ describe("the office's payment gates (IP-10)", () => {
     expect(body).toContain('"partially_refunded"');
   });
 });
+
+/**
+ * THE OFFICE'S "STILL OWED" READS USE THE SAME PAYABLE RULE (IP-50).
+ *
+ * InvoiceDetail's "Outstanding balance on other invoices" and the Online
+ * Payments Receivables figure listed only sent and partial, so a partially
+ * refunded invoice with money still owing was left out. The detail page also
+ * printed $0.00 when its read failed, instead of hiding the line.
+ */
+describe("office balance reads use PAYABLE_INVOICE_STATUSES", () => {
+  const sliceFrom = (src: string, start: string, end: string): string => {
+    const a = src.indexOf(start);
+    if (a < 0) throw new Error(`anchor not found: ${start}`);
+    const b = src.indexOf(end, a);
+    if (b < 0) throw new Error(`anchor not found: ${end}`);
+    return src.slice(a, b);
+  };
+
+  it("InvoiceDetail's account balance counts part-refunded invoices and hides on a failed read", () => {
+    const page = read("src/pages/InvoiceDetail.tsx");
+    const q = sliceFrom(page, 'queryKey: ["customer-account-balance"', "enabled:");
+    expect(q).toContain('.in("status", [...PAYABLE_INVOICE_STATUSES])');
+    expect(q).not.toContain('["sent", "partial"]');
+    expect(q).toContain("if (error) throw error");
+    expect(q).not.toContain("if (error) return 0");
+  });
+
+  it("Online Payments' Receivables counts part-refunded invoices", () => {
+    const tab = read("src/pages/settings/OnlinePaymentsTab.tsx");
+    const q = sliceFrom(tab, "// Receivables come from", "receivablesCents");
+    expect(q).toContain('.in("status", [...PAYABLE_INVOICE_STATUSES])');
+    expect(q).not.toContain('["sent", "partial"]');
+  });
+});

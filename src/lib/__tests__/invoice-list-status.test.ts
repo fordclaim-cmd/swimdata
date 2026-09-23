@@ -9,6 +9,7 @@ import {
   invoiceListStats,
   invoiceListStatus,
   isAwaitingPayment,
+  matchesInvoiceSearch,
   matchesInvoiceStatusFilter,
   type InvoiceListRow,
 } from "@/lib/invoice-list-status";
@@ -175,5 +176,51 @@ describe("which invoices count as billed this month on the uninvoiced worklist (
     const page = readFileSync(path.join(root, "src/pages/Invoices.tsx"), "utf8");
     expect(page).toMatch(/\.in\("status", \[\.\.\.BILLED_INVOICE_STATUSES\]\)/);
     expect(page).not.toMatch(/\.in\("status", \["paid", "sent"\]\)/);
+  });
+});
+
+/**
+ * SEARCH FINDS THE NUMBER EVERY ROW PRINTS (IP-47).
+ *
+ * Each row shows "#1924", but the search matched only the customer's name, the
+ * description and the id, so typing the number the office sees found nothing.
+ */
+describe("matchesInvoiceSearch", () => {
+  const inv = {
+    id: "3f2a9c10-0000-4000-8000-000000000000",
+    invoice_number: 1924,
+    description: "Pump repair",
+    customers: { name: "Jane Rivera" },
+  };
+
+  it("finds an invoice by its number, with or without the #, and by part of it", () => {
+    expect(matchesInvoiceSearch(inv, "1924")).toBe(true);
+    expect(matchesInvoiceSearch(inv, "#1924")).toBe(true);
+    expect(matchesInvoiceSearch(inv, " #1924 ")).toBe(true);
+    expect(matchesInvoiceSearch(inv, "192")).toBe(true);
+  });
+
+  it("still finds it by customer name, description and id prefix", () => {
+    expect(matchesInvoiceSearch(inv, "rivera")).toBe(true);
+    expect(matchesInvoiceSearch(inv, "PUMP")).toBe(true);
+    expect(matchesInvoiceSearch(inv, "3F2A9C")).toBe(true);
+  });
+
+  it("does not match an unrelated number, and an empty query matches everything", () => {
+    expect(matchesInvoiceSearch(inv, "5555")).toBe(false);
+    expect(matchesInvoiceSearch(inv, "")).toBe(true);
+    expect(matchesInvoiceSearch(inv, "   ")).toBe(true);
+  });
+
+  it("never matches an unnumbered invoice on a lone #", () => {
+    const unnumbered = { id: "abcdef12-0000", invoice_number: null, description: null, customers: null };
+    expect(matchesInvoiceSearch(unnumbered, "#")).toBe(false);
+    expect(matchesInvoiceSearch(unnumbered, "abcdef")).toBe(true);
+  });
+
+  it("is what the invoice list filters with", () => {
+    const HERE = path.dirname(fileURLToPath(import.meta.url));
+    const page = readFileSync(path.resolve(HERE, "..", "..", "pages", "Invoices.tsx"), "utf8");
+    expect(page).toContain("matchesInvoiceSearch(inv, searchQuery)");
   });
 });

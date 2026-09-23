@@ -49,6 +49,30 @@ export type InvoiceStatusFilter = (typeof INVOICE_STATUS_FILTERS)[number];
  */
 export const BILLED_INVOICE_STATUSES = ["sent", "partial", "paid", "partially_refunded", "refunded", "bad_debt"] as const;
 
+/**
+ * IP-47. Whether an invoice matches the list's search box. Every row prints
+ * "#<invoice_number>", so the number the office reads off the list, with or
+ * without its "#", must find the invoice as well as the customer's name, the
+ * description and the id (whose prefix is what unnumbered rows print).
+ */
+export function matchesInvoiceSearch(
+  inv: {
+    invoice_number?: number | null;
+    description?: string | null;
+    id?: string | null;
+    customers?: { name?: string | null } | null;
+  },
+  query: string,
+): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  if (inv.customers?.name?.toLowerCase().includes(q)) return true;
+  if (inv.description?.toLowerCase().includes(q)) return true;
+  if (inv.id?.toLowerCase().includes(q)) return true;
+  const number = q.replace(/^#/, "");
+  return number !== "" && inv.invoice_number != null && String(inv.invoice_number).includes(number);
+}
+
 export function isAwaitingPayment(status: string | null | undefined): boolean {
   return isPayableInvoiceStatus(status);
 }
