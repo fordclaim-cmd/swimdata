@@ -17,6 +17,12 @@ not across areas, so a few defects appear under two areas. XC-31 and XC-32 were 
 2026-09-17 while verifying the shell-dashboards-exports lane, from code reading and read-only
 production queries.
 
+**Status on 2026-09-23.** Every entry now carries a *Status 2026-09-23* line, and struck entries are done.
+- 114 are fixed on main: 87 fixed, 24 already fixed by an earlier change, 2 duplicates, and 1 that is not a bug.
+- 38 more are fixed in code but not live yet. 30 wait on edge function deploys and 8 wait on held migrations.
+- 3 shipped a safe default and still need an owner decision: QT-03 (payment schedules), QT-28 (who may delete a quote) and JB-06 (whether booking a visit dates the job).
+- 2 are still open: XC-31, the critical mix-up of pool prices in dollars and cents, and IP-57 (Collect Payment with a saved bank account).
+
 Severity: *critical* means money moved or recorded wrong, data loss, cross-tenant exposure,
 or a core flow unusable. *high* means a wrong status or link, a missing guard on a real
 path, or a primary control broken. *medium* means a secondary control is broken or data is
@@ -27,62 +33,64 @@ money, security, migrations or a product decision.
 
 - **IP-01** (critical) A homeowner can pay a voided or draft invoice from its portal link
 - **IP-02** (critical) A successful 'Charge Card' autopay payment is credited to the invoice twice
-- **IP-03** (critical) Every company's invoice and quote texts go out through one shared phone account
+- ~~**IP-03** (critical) Every company's invoice and quote texts go out through one shared phone account~~
 - **IP-04** (critical) Invoices that have taken payments can be permanently deleted, leaving the payments attached to nothing
 - **IP-05** (critical) Refunding one card charge wipes out the invoice's other payments
-- **QT-01** (critical) The Collect Deposit screen won't open for any quote
-- **XC-01** (critical) An invoice made from a job bills the quote's optional add-ons that the customer never chose
+- ~~**QT-01** (critical) The Collect Deposit screen won't open for any quote~~
+- ~~**XC-01** (critical) An invoice made from a job bills the quote's optional add-ons that the customer never chose~~
 - **XC-31** (critical) A pool's price is stored in dollars but the app reads it as cents, so most pools show, invoice and export 1/100 of their rate
 - **IP-06** (high) A monthly-billing invite completed by the homeowner is never recorded
 - **IP-07** (high) A portal bank payment that is still processing shows nothing and offers Pay again
-- **IP-08** (high) A refund that went out at Stripe but failed to book shows 'Refund failed', inviting a second refund
+- ~~**IP-08** (high) A refund that went out at Stripe but failed to book shows 'Refund failed', inviting a second refund~~
 - **IP-09** (high) A refused edit of a sent invoice still changes its description, notes and due date
-- **IP-10** (high) Charge Card can charge a customer's saved card on a written-off invoice
+- ~~**IP-10** (high) Charge Card can charge a customer's saved card on a written-off invoice~~
 - **IP-11** (high) Charge Card says 'Payment collected successfully!' when the payment did not go through
-- **IP-12** (high) Editing a taxed invoice turns tax and discount into plain lines, and re-adding tax charges tax twice
+- ~~**IP-12** (high) Editing a taxed invoice turns tax and discount into plain lines, and re-adding tax charges tax twice~~
 - **IP-13** (high) Emailing an invoice resets a paid, part-paid, written-off or voided invoice back to 'sent'
-- **IP-14** (high) Office notes typed as 'Internal notes' are shown to the customer
+- ~~**IP-14** (high) Office notes typed as 'Internal notes' are shown to the customer~~
 - **IP-15** (high) Saving invoice lines never checks for errors, so an invoice can end up with a total but no lines
 - **IP-16** (high) Sync Status on a Stripe-linked invoice drops card fees from its total
 - **IP-17** (high) The Stripe charge detail page asks Stripe for a field it no longer has, so it most likely fails to open
-- **IP-18** (high) The client message and contract text typed on an invoice are thrown away on save
-- **IP-19** (high) The customer portal lists refunded and written-off invoices as money the homeowner still owes
-- **IP-20** (high) The invoices list shows written-off and refunded invoices as 'Draft' and counts them as money owed
-- **IP-21** (high) The portal ignores the invoice's card and bank payment switches
-- **IP-22** (high) Void has no safety check: bulk void voids paid and written-off invoices, and a Stripe-paid invoice can be voided
+- ~~**IP-18** (high) The client message and contract text typed on an invoice are thrown away on save~~
+- ~~**IP-19** (high) The customer portal lists refunded and written-off invoices as money the homeowner still owes~~
+- ~~**IP-20** (high) The invoices list shows written-off and refunded invoices as 'Draft' and counts them as money owed~~
+- ~~**IP-21** (high) The portal ignores the invoice's card and bank payment switches~~
+- ~~**IP-22** (high) Void has no safety check: bulk void voids paid and written-off invoices, and a Stripe-paid invoice can be voided~~
 - **IP-57** (high) Collect Payment with a saved bank account reports an error, never credits the debit, and can debit the customer again
-- **JB-01** (high) 'Create new item' on the job form saves the catalog item at its cost instead of its selling price
-- **JB-02** (high) A dispatcher's Schedule calendar shows only their own work, with no Unassigned row and no add-visit button
-- **JB-03** (high) A tech with a job already open can clock payroll time onto a job the office just deleted
-- **JB-04** (high) Assigning a tech on the job page does not put the job on their route, and the two assignment screens disagree
-- **JB-05** (high) Saving the job edit form changes things nobody touched: status, date, price and description
+- ~~**JB-01** (high) 'Create new item' on the job form saves the catalog item at its cost instead of its selling price~~
+- ~~**JB-02** (high) A dispatcher's Schedule calendar shows only their own work, with no Unassigned row and no add-visit button~~
+- ~~**JB-03** (high) A tech with a job already open can clock payroll time onto a job the office just deleted~~
+- ~~**JB-04** (high) Assigning a tech on the job page does not put the job on their route, and the two assignment screens disagree~~
+- ~~**JB-05** (high) Saving the job edit form changes things nobody touched: status, date, price and description~~
 - **JB-06** (high) Schedule Visit on a job: 'Schedule later' books it for today, typed line items and end times are thrown away, and a partial failure invites a duplicate visit
 - **QT-02** (high) A deposit can still be paid on a quote the homeowner declined (or a draft, archived or converted quote)
 - **QT-03** (high) A payment schedule built on a new quote is thrown away when the quote is saved
-- **QT-04** (high) After 'Send as Text Message' on a new quote, Save and 'Mark as Awaiting Response' silently do nothing
-- **QT-05** (high) An owner can delete a converted quote that has a paid deposit and a job
+- ~~**QT-04** (high) After 'Send as Text Message' on a new quote, Save and 'Mark as Awaiting Response' silently do nothing~~
+- ~~**QT-05** (high) An owner can delete a converted quote that has a paid deposit and a job~~
 - **QT-06** (high) Editing a quote on its page accepts a deposit bigger than the quote
-- **QT-07** (high) Homeowners can see the office's private internal notes on their quotes
-- **QT-08** (high) Homeowners can see, and decline, quotes the office hasn't sent yet
+- ~~**QT-07** (high) Homeowners can see the office's private internal notes on their quotes~~
+- ~~**QT-08** (high) Homeowners can see, and decline, quotes the office hasn't sent yet~~
 - **QT-09** (high) Paying a deposit doesn't mark the quote approved once the homeowner has opened it
-- **QT-10** (high) Saving line-item edits deletes every line first, so a failed save leaves the quote empty
+- ~~**QT-10** (high) Saving line-item edits deletes every line first, so a failed save leaves the quote empty~~
 - **QT-11** (high) The portal's deposit Pay button hides the card fee that is actually charged
-- **QT-12** (high) The quote page labels quotes the homeowner opened or declined as 'Draft'
-- **WO-01** (high) Editing a work order unlinks its pool, and photos taken on a work order are attached to nothing
+- ~~**QT-12** (high) The quote page labels quotes the homeowner opened or declined as 'Draft'~~
+- ~~**WO-01** (high) Editing a work order unlinks its pool, and photos taken on a work order are attached to nothing~~
 - **XC-02** (high) A quote that already became a job can be turned into a second job
-- **XC-03** (high) An invoice made from a job charges too little sales tax when the quote had a deposit
-- **XC-04** (high) Any company's owner can start the monthly recurring-invoice run for every company
-- **XC-05** (high) Converting a work order to a job drops the customer's reported problem, and the job's Instructions box never saves
+- ~~**XC-03** (high) An invoice made from a job charges too little sales tax when the quote had a deposit~~
+- ~~**XC-04** (high) Any company's owner can start the monthly recurring-invoice run for every company~~
+- ~~**XC-05** (high) Converting a work order to a job drops the customer's reported problem, and the job's Instructions box never saves~~
 - **XC-06** (high) Customer payments on emailed Stripe invoices never reach the payments ledger, so the app refuses to refund them
 - **XC-07** (high) Deleting a job's only invoice leaves the job marked Invoiced, so it never shows as needing an invoice
 - **XC-08** (high) Deleting a staff member who has clocked hours fails, but only after their jobs, team spots and activity history are already wiped
-- **XC-09** (high) Editing a work order and saving unlinks it from its pool
-- **XC-10** (high) Internal invoice notes, card-decline reasons and dispute details are shown to the homeowner
-- **XC-32** (high) After signing out, the next person to sign in on the same device is shown the previous person's cached lists, even from another company
+- ~~**XC-09** (high) Editing a work order and saving unlinks it from its pool~~
+- ~~**XC-10** (high) Internal invoice notes, card-decline reasons and dispute details are shown to the homeowner~~
+- ~~**XC-32** (high) After signing out, the next person to sign in on the same device is shown the previous person's cached lists, even from another company~~
 
 ## Work orders
 
-### WO-01 · high · Editing a work order unlinks its pool, and photos taken on a work order are attached to nothing
+### ~~WO-01 · high · Editing a work order unlinks its pool, and photos taken on a work order are attached to nothing~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The work order page still looks for an old 'location_id' field that no longer exists. When an owner, manager or office user edits and saves a work order, even just the title, its link to the pool is silently removed while the page says 'Work order updated'. Photos uploaded or taken on a work order are saved with no pool and no work order. The photo section always says 'No photos yet', and the photos only turn up under Photos > Unassigned.
 
@@ -92,7 +100,9 @@ The work order page still looks for an old 'location_id' field that no longer ex
 - **Claims:** `T-work-orders-8`, `T-work-orders-20`, `T-work-orders-26`, `S-wo-edit`, `S-rp-wo-edit-vs-reschedule`, `S-wo-photos-upload`, `S-wo-photos-view`, `S-rp-wo-photos`
 - **Tests:** e2e/work-orders.spec.ts:2105 [chromium] detail view and editing > editing only the title keeps the work order's property; e2e/work-orders.spec.ts:2889 [chromium] photos > an uploaded photo is recorded against this work order and appears in its gallery; e2e/work-orders.spec.ts:2889 [mobile] photos > an uploaded photo is recorded against this work order and appears in its gallery
 
-### WO-02 · medium · A new work order can be saved with no client and no address
+### ~~WO-02 · medium · A new work order can be saved with no client and no address~~
+
+**Status 2026-09-23:** Fixed on main.
 
 'Customer - Location' is marked required, but Save never checks it. A work order with a type, date and tech but no client gets created with no client, no pool and no address, so there is nobody to bill and nowhere to send the tech. Converting it to a quote or job later fails (see the separate conversion bug).
 
@@ -104,6 +114,8 @@ The work order page still looks for an old 'location_id' field that no longer ex
 
 ### ~~WO-03 · medium · On a phone, the app-wide + button covers the + on a client's or lead's page, so new records start without the client~~
 
+**Status 2026-09-23:** Already fixed on main by an earlier change.
+
 **Fixed 2026-09-17 (fix/shell-dashboards-exports).** The global + is no longer drawn on /customer/, /lead/, /location/ or /route/ pages, which put their own + (or, on a route, Optimize) in that corner. On a lead's page, Work Order now opens `/requests/new?lead=<id>` like Schedule Work Order, and Expense on the client and lead menus opens the new-expense form (`/expenses?new=1`). An owner on those pages uses the page's own + or the tab bar; the pool page's + still has no Work Order, Quote or Job entry. Marker removed; a mobile test for the lead's + was added.
 
 For owners and managers on a phone, the page's own + button, which fills in the client, sits exactly underneath the app-wide + button. Tapping + opens the general menu instead, so a new work order, quote, job or invoice starts with no client and the user has to find the client again. The client's own create menu can't be reached.
@@ -114,7 +126,9 @@ For owners and managers on a phone, the page's own + button, which fills in the 
 - **Claims:** `T-work-orders-23`, `S-rp-phone-fab-overlap-customer-lead`
 - **Tests:** e2e/work-orders.spec.ts:1966 [mobile] creating from a lead or a client on a phone > on a client's page the + opens that client's menu, and Work Order carries the client
 
-### WO-04 · medium · Starting a work order from a client's page labels the client a 'Lead' and doesn't link their pool
+### ~~WO-04 · medium · Starting a work order from a client's page labels the client a 'Lead' and doesn't link their pool~~
+
+**Status 2026-09-23:** Fixed on main.
 
 New > Work Order on a client's page fills in the client but shows '<name> (Lead)', even for an active paying client. No pool gets linked, even when the client has only one, so the saved work order points at the client's billing address instead of the pool.
 
@@ -124,7 +138,9 @@ New > Work Order on a client's page fills in the client but shows '<name> (Lead)
 - **Claims:** `T-work-orders-24`, `S-wo-create-picker`, `S-wo-create-from-customer`
 - **Tests:** e2e/work-orders.spec.ts:1988 [mobile] creating from a lead or a client on a phone > a work order started from a client with a property links that property
 
-### WO-05 · medium · The Work Orders list only loads the newest 500, so older work orders silently drop out of the list, counts, search and export
+### ~~WO-05 · medium · The Work Orders list only loads the newest 500, so older work orders silently drop out of the list, counts, search and export~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The list reads at most 500 work orders, newest first, and archived ones count toward that limit. Once a company has more than 500, older open work orders, including overdue and unscheduled ones, disappear from the list, the Overview counts, search and the CSV export, with no warning. The export still says 'Exported N work orders' as if it were complete. The test company hasn't reached 500 yet.
 
@@ -134,7 +150,9 @@ The list reads at most 500 work orders, newest first, and archived ones count to
 - **Claims:** `T-work-orders-0`, `S-wo-list-view`, `S-wo-list-summary-stats`, `S-wo-export-csv`
 - **Tests:** e2e/work-orders.spec.ts:1070 [chromium] work order list > the list badges, filters, searches, sorts and counts exactly what it loaded
 
-### WO-06 · medium · Work order CSV export lets text starting with = run as a spreadsheet formula
+### ~~WO-06 · medium · Work order CSV export lets text starting with = run as a spreadsheet formula~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Export writes customer names, titles and descriptions exactly as stored. A value starting with = + - or @, which anyone who can edit a customer name or submit a request controls, opens in Excel or Google Sheets as a live formula.
 
@@ -144,7 +162,9 @@ Export writes customer names, titles and descriptions exactly as stored. A value
 - **Claims:** `T-work-orders-1`, `S-wo-export-csv`
 - **Tests:** e2e/work-orders.spec.ts: work order list > Export writes one row per listed work order, with its comments, and cannot inject a formula
 
-### WO-07 · medium · Work orders marked Scheduled or Cancelled show 'Please Select' on the list, can't be filtered, and cancelled ones stay in the active list
+### ~~WO-07 · medium · Work orders marked Scheduled or Cancelled show 'Please Select' on the list, can't be filtered, and cancelled ones stay in the active list~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The work order page lets you set Scheduled or Cancelled, but the Work Orders list doesn't recognise either status. Both get the badge 'Please Select', the Status filter has no option for them, and a cancelled work order still shows under 'All' as if it were active. The list also calls 'triaged' 'Assessment complete', while the work order page calls it 'Triaged'.
 
@@ -154,7 +174,9 @@ The work order page lets you set Scheduled or Cancelled, but the Work Orders lis
 - **Claims:** `T-work-orders-0`, `T-work-orders-12`, `S-wo-list-view`, `S-wo-status-change`, `S-wo-list-status-filter`
 - **Tests:** e2e/work-orders.spec.ts:1070 [chromium] work order list > the list badges, filters, searches, sorts and counts exactly what it loaded; e2e/work-orders.spec.ts:2287 [chromium] status controls on the detail page > Triaged stamps who and when once, and Scheduled gets a real badge on the list
 
-### WO-08 · low · A read-only user can change a work order's status or archive it and is told it saved, though nothing changed
+### ~~WO-08 · low · A read-only user can change a work order's status or archive it and is told it saved, though nothing changed~~
+
+**Status 2026-09-23:** Duplicate; fixed on main with the bug it duplicates.
 
 The status dropdown and Archive are shown to every role, including read-only (reporter) accounts. The database refuses their change, but the page never checks whether any row was actually updated. It shows 'Status updated' while the work order stays exactly as it was.
 
@@ -164,7 +186,9 @@ The status dropdown and Archive are shown to every role, including read-only (re
 - **Claims:** `T-work-orders-14`, `S-wo-status-change`, `S-wo-archive-single`, `S-chain-wo-status-change`, `S-wo-role-gating`
 - **Tests:** e2e/work-orders.spec.ts:2388 [chromium] status controls on the detail page > a status change that changed no rows is not reported as saved
 
-### WO-09 · low · Converting a work order that has no client fails with a confusing error
+### ~~WO-09 · low · Converting a work order that has no client fails with a confusing error~~
+
+**Status 2026-09-23:** Fixed on main.
 
 When a work order has no client, Convert to Quote and Convert to Job put the word 'null' into the link as the client. That can happen because the create form allows it, or because the client record was deleted. The quote or job form treats 'null' as a chosen client, so its 'pick a client' check passes, and Save then fails with a database error about an invalid id instead of asking for a client.
 
@@ -173,7 +197,9 @@ When a work order has no client, Convert to Quote and Convert to Job put the wor
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-rp-wo-convert-menu`
 
-### WO-10 · low · Editing or rescheduling a work order allows times outside 6:00 AM to 8:00 PM, which the create form refuses
+### ~~WO-10 · low · Editing or rescheduling a work order allows times outside 6:00 AM to 8:00 PM, which the create form refuses~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The New Work Order form refuses a service time before 6:00 AM or after 8:00 PM. The Edit and Reschedule form has no such check, so an existing work order can be moved to 11:00 PM, including by a technician rescheduling their own visit.
 
@@ -185,6 +211,8 @@ The New Work Order form refuses a service time before 6:00 AM or after 8:00 PM. 
 
 ### WO-11 · low · Every work order says it was last updated 'by System'
 
+**Status 2026-09-23:** Fixed in code on main. Live once its held migration is applied.
+
 A work order's footer reads 'Updated ... by System' even right after a person created or edited it, because work orders don't record who changed them last. For a similar reason, the 'original_note' column in the CSV export is always empty: it reads a field that work orders don't have.
 
 - **Where:** src/pages/RequestDetail.tsx:175, :191-192, :858 (reads request.updated_by; actorName(undefined) returns 'System'); src/integrations/supabase/types.ts:7017-7041 (work_orders has no updated_by or notes column); src/pages/Requests.tsx:341 (original_note: r.notes)
@@ -195,6 +223,8 @@ A work order's footer reads 'Updated ... by System' even right after a person cr
 
 ### WO-12 · low · Only the screen stops staff from deleting or rewriting other people's work order notes; the database doesn't
 
+**Status 2026-09-23:** Fixed in code on main. Live once its held migration is applied.
+
 The notes card shows the delete icon only to a note's author and says 'You can only delete your own notes'. The database, however, lets any staff member in the company, technicians included, delete or edit anyone's note, or post a note under someone else's name, with a direct API call. Job notes, added later, do enforce 'your own notes, or back office'. A manager removing a note is allowed by that rule and is not the problem here.
 
 - **Where:** src/components/WorkOrderNotes.tsx:54-58 (client supplies user_id), :66-70 (plain delete by id, no row check), :99 (icon only for the author); supabase/migrations/20260823152908_missing_live_feature_objects.sql:133-140 (table recreated with tenantize only; the author-only policies from 20260817150351 were not restored); supabase/migrations/20260827120000_role_fence_in_the_database.sql:234-247 (default fence: every staff role may insert, update and delete); supabase/migrations/20260828120316_job_notes.sql:76-100 (job notes: own, or owner/dispatcher/office)
@@ -202,7 +232,9 @@ The notes card shows the delete icon only to a note's author and says 'You can o
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-wo-notes-delete`
 
-### WO-13 · low · Searching work orders doesn't find them by the address shown in the Property column
+### ~~WO-13 · low · Searching work orders doesn't find them by the address shown in the Property column~~
+
+**Status 2026-09-23:** Fixed on main.
 
 When no pool is linked, the Property column shows the work order's own address or the client's address, and every new work order without a pool stores the client's address that way. Search only looks at the client name, title, type and a linked pool's street, so typing the address you can see on screen returns 0 results.
 
@@ -212,7 +244,9 @@ When no pool is linked, the Property column shows the work order's own address o
 - **Claims:** `T-work-orders-0`, `S-wo-list-search`
 - **Tests:** e2e/work-orders.spec.ts:1070 [chromium] work order list > the list badges, filters, searches, sorts and counts exactly what it loaded
 
-### WO-14 · low · Technicians are offered Convert to Quote and Delete on a work order, but neither can ever work for them
+### ~~WO-14 · low · Technicians are offered Convert to Quote and Delete on a work order, but neither can ever work for them~~
+
+**Status 2026-09-23:** Fixed on main.
 
 On a work order, a technician sees Convert to Quote, but the quote screen silently sends anyone who isn't an owner or manager back to Home. A technician who created the work order also sees Delete, but the database only lets owner, dispatcher and office users delete work orders, so it always ends in 'You don't have permission'. Nothing is damaged, but the menu offers two dead ends.
 
@@ -222,7 +256,9 @@ On a work order, a technician sees Convert to Quote, but the quote screen silent
 - **Claims:** `T-work-orders-15`
 - **Tests:** e2e/work-orders.spec.ts:2561 [chromium] roles on the detail page > a technician reschedules only, cannot delete, and can convert to a job
 
-### WO-15 · low · The New Work Order picker offers pools that have been archived
+### ~~WO-15 · low · The New Work Order picker offers pools that have been archived~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The customer and pool picker on the New Work Order form lists every property, including pools archived on the Pools page or by archiving a client. A work order can be booked against a pool the company has shut down, even though the job, quote and invoice forms already hide archived pools.
 
@@ -232,7 +268,9 @@ The customer and pool picker on the New Work Order form lists every property, in
 - **Claims:** `T-work-orders-4`, `S-wo-create-picker`
 - **Tests:** e2e/work-orders.spec.ts:1566 [chromium] new work order form > the picker hides archived clients and inactive properties, and Add new property creates the one it uses
 
-### WO-16 · low · What you type into a work order's custom fields is wiped while its saved values are still loading
+### ~~WO-16 · low · What you type into a work order's custom fields is wiped while its saved values are still loading~~
+
+**Status 2026-09-23:** Fixed on main.
 
 While a work order's saved custom field values are loading, the card resets every field to its default each time it redraws, so anything a technician types disappears until loading finishes. On a slow phone connection that can take several seconds. If the load fails, the resets never stop.
 
@@ -243,6 +281,8 @@ While a work order's saved custom field values are loading, the card resets ever
 - **Tests:** e2e/work-orders.spec.ts:2804 [chromium] notes and custom fields > typing into a custom field survives the values load, and Save upserts on field_id,entity_id
 
 ### WO-17 · low · Work order types differ between screens: portal requests can't be filtered by type, and 'Filter Clean' can't be picked when creating
+
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
 
 Requests a homeowner sends from the client portal are saved with the type 'service', which the office app never uses. No Type filter option shows them, not even 'Service Call', and phones show them with no type badge. Separately, the list and the edit form offer 'Filter Clean' but the New Work Order form doesn't, so that type can be set when editing but not when creating.
 
@@ -255,7 +295,9 @@ Requests a homeowner sends from the client portal are saved with the type 'servi
 
 ## Quotes and deposits
 
-### QT-01 · critical · The Collect Deposit screen won't open for any quote
+### ~~QT-01 · critical · The Collect Deposit screen won't open for any quote~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Every quote's Collect Deposit page shows 'Deposit history unavailable' instead of the payment form, on desktop and on phones. The office can't record a cash or check deposit or start a card or bank checkout from any quote.
 
@@ -267,6 +309,8 @@ Every quote's Collect Deposit page shows 'Deposit history unavailable' instead o
 
 ### QT-02 · high · A deposit can still be paid on a quote the homeowner declined (or a draft, archived or converted quote)
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 When a homeowner opens a quote they declined, the portal still says 'Deposit due', sets up a Stripe card payment for it and lets them pay. The quote then stays 'declined' with money on it. The office's 'Collect D.' button also shows on declined quotes, and the server doesn't refuse.
 
 - **Where:** src/pages/portal/ClientPortal.tsx:648-656 asks for a payment intent whenever remaining_cents > 0 and never checks status. supabase/functions/client-portal/index.ts:1155-1170 create_deposit_payment_intent doesn't even read status. supabase/functions/collect-deposit/index.ts:178-183 loadDepositState doesn't read status either. src/pages/QuoteDetail.tsx:800-804 shows 'Collect D.' for every status.
@@ -277,6 +321,8 @@ When a homeowner opens a quote they declined, the portal still says 'Deposit due
 
 ### QT-03 · high · A payment schedule built on a new quote is thrown away when the quote is saved
 
+**Status 2026-09-23:** Safe default shipped on main. The owner decision in this entry is still open.
+
 The office can split a quote into payments (e.g. 40% then 60%, first one as the deposit), and the form says 'Split into 2 invoices', but none of it is saved. Everything afterwards treats the quote as having no deposit, so the customer is asked for the full price. Opening the line editor and pressing Save also changes the quote's 'schedule' setting to 'none'.
 
 - **Where:** src/pages/QuoteCreate.tsx:105-108 keeps schedulePayments in React state only. The insert at :361-363 writes deposit_mode 'schedule' with deposit_value 0 and no rows. No table or column holds the rows. supabase/functions/collect-deposit/index.ts:197-203 treats anything but 'deposit' as the full total. src/pages/QuoteDetail.tsx:377 loads only 'deposit' or 'none', and :327 writes deposit ? 'deposit' : 'none'.
@@ -285,7 +331,9 @@ The office can split a quote into payments (e.g. 40% then 60%, first one as the 
 - **Claims:** `T-quote-builder-10`, `T-quote-builder-16`, `S-quote-create-payment-schedule`, `S-quote-detail-edit-line-items`
 - **Tests:** e2e/quote-builder.spec.ts: a two-row payment schedule with a required deposit is stored, not dropped; e2e/quote-builder.spec.ts: saving a payment-schedule quote in the line editor keeps its schedule
 
-### QT-04 · high · After 'Send as Text Message' on a new quote, Save and 'Mark as Awaiting Response' silently do nothing
+### ~~QT-04 · high · After 'Send as Text Message' on a new quote, Save and 'Mark as Awaiting Response' silently do nothing~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The text option saves the quote and leaves the New Quote form open and editable. After that, every Save Quote or Mark as Awaiting Response press writes nothing, shows no message and stays on the page. Edits to prices, lines or the title are lost, and the quote stays a draft.
 
@@ -295,7 +343,9 @@ The text option saves the quote and leaves the New Quote form open and editable.
 - **Claims:** `T-quote-builder-7`, `T-quote-delivery-deposits-portal-35`, `S-quote-create-save-draft`, `S-quote-create-send-sms`, `S-chain-quote-send-status`
 - **Tests:** e2e/quote-builder.spec.ts: after 'Send as Text Message' has saved the quote, a later Save Quote still writes the edits; e2e/quote-delivery-deposits-portal.spec.ts: after Send as Text Message on the create form, later edits and Mark as Awaiting Response still save
 
-### QT-05 · high · An owner can delete a converted quote that has a paid deposit and a job
+### ~~QT-05 · high · An owner can delete a converted quote that has a paid deposit and a job~~
+
+**Status 2026-09-23:** Fixed on main.
 
 An owner can delete a quote that was turned into a job and has a deposit paid, with only a generic 'Are you sure?' prompt. The deposit record on the quote is gone, and the job loses its link to the quote, along with the lines and totals it showed.
 
@@ -307,6 +357,8 @@ An owner can delete a quote that was turned into a job and has a deposit paid, w
 
 ### QT-06 · high · Editing a quote on its page accepts a deposit bigger than the quote
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 On an existing quote's page, the deposit dialog and the line editor's Save accept, for example, a $500 deposit on a $150 quote. The portal and Collect Deposit then ask the customer for the full $500. The link also says 'Add Deposit or Payment Schedule', but the dialog offers only a deposit.
 
 - **Where:** src/pages/QuoteDetail.tsx:1517-1524 (dialog Save, no check) and :323-330 (handleSaveLineItems writes deposit_value unchecked). The link text is at :1096. The New Quote form blocks this case (src/pages/QuoteCreate.tsx:327-336, 'Deposit exceeds total'). collect-deposit/index.ts:197-203 and client-portal/index.ts:1170-1172 do not cap the deposit at the total.
@@ -315,7 +367,9 @@ On an existing quote's page, the deposit dialog and the line editor's Save accep
 - **Claims:** `T-quote-builder-15`, `S-quote-detail-edit-deposit`, `S-quote-detail-edit-line-items`
 - **Tests:** e2e/quote-builder.spec.ts: the editor's deposit dialog refuses a deposit above the total, and offers the payment schedule it names
 
-### QT-07 · high · Homeowners can see the office's private internal notes on their quotes
+### ~~QT-07 · high · Homeowners can see the office's private internal notes on their quotes~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 Anyone who opens the homeowner's quote link gets the staff-only 'internal notes' (and the id of the staff member who created the quote) in the page data. A note like 'customer is difficult, pad the price' reaches the customer's browser.
 
@@ -325,7 +379,9 @@ Anyone who opens the homeowner's quote link gets the staff-only 'internal notes'
 - **Claims:** `S-quote-create-internal-notes`, `S-quote-detail-edit-internal-notes`, `S-chain-portal-view-quote`, `S-portal-view-quote`, `T-quote-delivery-deposits-portal-31`
 - **Tests:** e2e/quote-delivery-deposits-portal.spec.ts: the portal API hides drafts and internal notes, records a view, gates declines, and lets the homeowner approve
 
-### QT-08 · high · Homeowners can see, and decline, quotes the office hasn't sent yet
+### ~~QT-08 · high · Homeowners can see, and decline, quotes the office hasn't sent yet~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 The homeowner's portal lists every draft quote the office is still working on, opens it, and lets the homeowner decline it. Half-finished prices reach the customer, and a draft can flip to 'declined' before it was ever sent.
 
@@ -338,6 +394,8 @@ The homeowner's portal lists every draft quote the office is still working on, o
 
 ### QT-09 · high · Paying a deposit doesn't mark the quote approved once the homeowner has opened it
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 Opening the quote link changes it from 'sent' to 'viewed'. The Stripe checkout payment approves a quote only if it is still 'sent', so a normal customer (open, read, pay) leaves the quote stuck at viewed. Deposits paid inside the portal never approve the quote at all.
 
 - **Where:** supabase/functions/stripe-webhook/index.ts:1126-1133 does update status 'approved' with .eq('status','sent'). supabase/functions/client-portal/index.ts:1037-1044 changes sent to viewed on every get_quote. No other approval write exists: confirm_deposit_payment (:1441-1789) and the payment_intent.succeeded path never set approved.
@@ -345,7 +403,9 @@ Opening the quote link changes it from 'sent' to 'viewed'. The Stripe checkout p
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-quote-collect-deposit-stripe-checkout`, `S-chain-office-collect-deposit-checkout`, `S-chain-portal-pay-deposit`, `S-portal-pay-deposit`
 
-### QT-10 · high · Saving line-item edits deletes every line first, so a failed save leaves the quote empty
+### ~~QT-10 · high · Saving line-item edits deletes every line first, so a failed save leaves the quote empty~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The quote page's line editor deletes all of the quote's lines, then inserts the new ones. If that insert fails (a network drop, say), the customer's quote has no lines but still shows its old total. The totals update isn't checked either, so 'Line items updated' can appear when the totals didn't save.
 
@@ -356,6 +416,8 @@ The quote page's line editor deletes all of the quote's lines, then inserts the 
 - **Tests:** e2e/quote-builder.spec.ts: a failed line insert during the editor save leaves the quote's lines in place
 
 ### QT-11 · high · The portal's deposit Pay button hides the card fee that is actually charged
+
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
 
 For a company with a card surcharge set, the homeowner's 'Deposit due' and 'Pay $X' show the deposit without the fee, but their card is charged the deposit plus the fee. Ticking 'save this card' after the page loads is also ignored.
 
@@ -370,7 +432,9 @@ For a company with a card surcharge set, the homeowner's 'Deposit due' and 'Pay 
   - **Owner's separate choice:** asking for the ACH capability at onboarding would make Bank usable for every tenant.
   - **Still open (IP-07/QT-02 follow-ups):** an office-recorded payment cancels no open portal form, and the deposit path has no sibling-form cancel like confirm_payment's, so a card deposit form opened in a second tab before a bank deposit went to processing can still be confirmed and is only noted as over-collected.
 
-### QT-12 · high · The quote page labels quotes the homeowner opened or declined as 'Draft'
+### ~~QT-12 · high · The quote page labels quotes the homeowner opened or declined as 'Draft'~~
+
+**Status 2026-09-23:** Fixed on main.
 
 A quote the customer has viewed or turned down shows a grey 'Draft' badge on its own page, so the office thinks it was never sent. The decline reason, decline date and view date are never shown anywhere on the page.
 
@@ -380,7 +444,9 @@ A quote the customer has viewed or turned down shows a grey 'Draft' badge on its
 - **Claims:** `T-quote-builder-21`, `S-chain-quote-send-status`, `S-quote-detail-view`, `T-quote-delivery-deposits-portal-31`
 - **Tests:** e2e/quote-builder.spec.ts: the quote page labels every status, shows decline and view details, and offers Collect D. only where a deposit can be taken; e2e/quote-delivery-deposits-portal.spec.ts: the portal API hides drafts and internal notes, records a view, gates declines, and lets the homeowner approve
 
-### QT-13 · medium · 'Create new item' from a quote line saves the selling price as the item's cost, and doesn't link the line to it
+### ~~QT-13 · medium · 'Create new item' from a quote line saves the selling price as the item's cost, and doesn't link the line to it~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Saving a typed line to the catalog puts the sale price in the cost field, so the catalog shows cost equal to price and profit looks like zero. The quote line isn't linked to the new catalog item either, so the job can't show a cost for it.
 
@@ -390,7 +456,9 @@ Saving a typed line to the catalog puts the sale price in the cost field, so the
 - **Claims:** `T-quote-builder-1`, `T-quote-builder-14`, `S-quote-create-catalog-new-item`
 - **Tests:** e2e/quote-builder.spec.ts: New > Quote from a client page builds a priced draft: catalog, new item, optional, drag, remove, discount, tax; e2e/quote-builder.spec.ts: the line editor replaces the lines and totals; the footer subtotal leaves out the optional line
 
-### QT-14 · medium · 'Send as Email' on a new quote marks it sent before the email goes out
+### ~~QT-14 · medium · 'Send as Email' on a new quote marks it sent before the email goes out~~
+
+**Status 2026-09-23:** Fixed on main.
 
 From the New Quote form, the quote is saved as 'Awaiting response' with a sent date before the email is attempted. If the email fails, the quote still looks sent, and a non-owner creator loses the Delete option. There is one warning toast, and the list gives no other sign. The dialog title also reads 'Email quote #Auto'.
 
@@ -400,7 +468,9 @@ From the New Quote form, the quote is saved as 'Awaiting response' with a sent d
 - **Claims:** `T-quote-delivery-deposits-portal-34`, `S-quote-create-send-email`
 - **Tests:** e2e/quote-delivery-deposits-portal.spec.ts: a create-form email that fails to deliver leaves the new quote a draft
 
-### QT-15 · medium · A discount bigger than the subtotal saves a quote with a negative total
+### ~~QT-15 · medium · A discount bigger than the subtotal saves a quote with a negative total~~
+
+**Status 2026-09-23:** Fixed on main.
 
 A $50 discount on a $20 job saves the quote at -$30.00 (with negative tax), and it can then be sent and converted as a quote that owes the customer money.
 
@@ -410,7 +480,9 @@ A $50 discount on a $20 job saves the quote at -$30.00 (with negative tax), and 
 - **Claims:** `T-quote-builder-8`, `S-quote-create-discount`
 - **Tests:** e2e/quote-builder.spec.ts: a discount larger than the subtotal is refused instead of saving a negative total
 
-### QT-16 · medium · A failed save leaves an empty quote behind, and saving again makes a duplicate
+### ~~QT-16 · medium · A failed save leaves an empty quote behind, and saving again makes a duplicate~~
+
+**Status 2026-09-23:** Fixed on main.
 
 If the line items fail to save on the New Quote form, the quote itself is already saved with its total and no lines. Pressing Save again creates a second copy. Create Similar does the same: a failed copy leaves a priced '(Copy)' quote with no lines.
 
@@ -420,7 +492,9 @@ If the line items fail to save on the New Quote form, the quote itself is alread
 - **Claims:** `T-quote-builder-12`, `T-quote-builder-18`, `S-quote-create-save-draft`
 - **Tests:** e2e/quote-builder.spec.ts: a failed line-item insert does not leave an empty quote behind, and pressing Save again does not duplicate it; e2e/quote-builder.spec.ts: Create Similar copies the draft and its lines, and a failed copy leaves no empty '(Copy)' behind
 
-### QT-17 · medium · Homeowners can't approve (or decline) a quote online, though the send screens say they can
+### ~~QT-17 · medium · Homeowners can't approve (or decline) a quote online, though the send screens say they can~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 The email and text dialogs tell the office the customer gets a link to 'view and approve' the quote, but the portal has no Approve button and the server has no approve action. A quote with no deposit can never be approved by the homeowner, and the decline action on the server has no button either.
 
@@ -431,7 +505,9 @@ The email and text dialogs tell the office the customer gets a link to 'view and
 - **Tests:** e2e/quote-delivery-deposits-portal.spec.ts: the portal API hides drafts and internal notes, records a view, gates declines, and lets the homeowner approve; e2e/quote-delivery-deposits-portal.spec.ts: the portal quote screen: no deposit intent on a declined quote, readable lines and totals, approve and decline, print
 - **Status (fix/portal):** Fixed; needs client-portal deployed. A new `approve_quote` action approves a sent or viewed quote with a compare-and-set and `approved_at`, and the portal quote page has Approve and Decline buttons, each behind a confirmation (Decline takes an optional reason). Decline is withheld on the page, and refused by decline_quote, once any deposit money is paid or clearing, and the homeowner is told to contact the company to cancel. The no-deposit panel now follows the status, so a declined quote is no longer told the work will be scheduled. Product defaults, for the owner to confirm: Approve is offered with a deposit still outstanding; a declined, expired or converted quote cannot be approved online; there is no e-signature; valid_until is not enforced; the office is not notified of a portal approve or decline. The dialog and template wording is now true and is unchanged. The Approve and Decline checks in T-32/33 pass from the page; T-31's approve check passes once client-portal is deployed.
 
-### QT-18 · medium · Jobs made from quotes show a $0.00 subtotal and never show the required deposit
+### ~~QT-18 · medium · Jobs made from quotes show a $0.00 subtotal and never show the required deposit~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 On a job created from a quote made in the app, the Subtotal reads $0.00 above the real total. The 'Required deposit' and 'Outstanding deposit' rows never appear, even when the quote asks for a deposit.
 
@@ -443,6 +519,8 @@ On a job created from a quote made in the app, the Subtotal reads $0.00 above th
 
 ### QT-19 · medium · Photos attached to quote lines are uploaded but never saved on the quote
 
+**Status 2026-09-23:** Fixed in code on main. Live once its held migration is applied.
+
 The office can attach a photo to a quote line, and it uploads, but nothing records it on the line. The photo never appears on the quote, and the uploaded file is left in storage.
 
 - **Where:** src/pages/QuoteCreate.tsx:373-391 works out imageUrl but leaves it out of the inserted row. src/pages/QuoteDetail.tsx:299-317 does the same. The live quote_line_items table has no image column (src/integrations/supabase/types.ts:4694-4707), yet QuoteDetail reads li.image_url. removeImage's cleanup reads _uploadedPath (QuoteCreate.tsx:281), which nothing ever sets.
@@ -453,6 +531,8 @@ The office can attach a photo to a quote line, and it uploads, but nothing recor
 
 ### QT-20 · medium · Several controls on Collect Deposit do nothing (Save card, Name on card, Change address)
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 Ticking 'Save card for future use' never saves the card, so the office thinks it can charge the customer later when it can't. The 'Name on card' box is never sent, and the billing-address 'Change' button does nothing.
 
 - **Where:** src/pages/CollectDeposit.tsx:746 `<Checkbox id="save-card" />` has no state and nothing sends it. collect-deposit/index.ts:670-719 sets no setup_future_usage. The Name on card input at :695 is uncontrolled, and the body sends customer_name from the customer record. The Change button at :707 has no onClick.
@@ -461,7 +541,9 @@ Ticking 'Save card for future use' never saves the card, so the office thinks it
 - **Claims:** `S-quote-collect-deposit-method-amount`, `T-quote-delivery-deposits-portal-25`
 - **Tests:** e2e/quote-delivery-deposits-portal.spec.ts: a manager charges part of a card deposit through a stubbed Stripe Checkout
 
-### QT-21 · medium · The card fee disappears from Collect Deposit when you open it from the quote page
+### ~~QT-21 · medium · The card fee disappears from Collect Deposit when you open it from the quote page~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Arriving at Collect Deposit from the quote page (the normal route) reuses a cached company-settings record that has no card-fee field. The office screen shows no fee and a lower total, while the Stripe checkout still adds the fee.
 
@@ -471,7 +553,9 @@ Arriving at Collect Deposit from the quote page (the normal route) reuses a cach
 - **Claims:** `T-quote-delivery-deposits-portal-25`
 - **Tests:** e2e/quote-delivery-deposits-portal.spec.ts: a manager charges part of a card deposit through a stubbed Stripe Checkout
 
-### QT-22 · medium · The deposit receipt emailed from Collect Deposit says $0.00
+### ~~QT-22 · medium · The deposit receipt emailed from Collect Deposit says $0.00~~
+
+**Status 2026-09-23:** Fixed on main.
 
 When the office records a deposit at the default amount and clicks 'Save & Email Receipt', the receipt dialog and the email say $0.00, although the full deposit was recorded.
 
@@ -483,6 +567,8 @@ When the office records a deposit at the default amount and clicks 'Save & Email
 
 ### QT-23 · medium · The homeowner's quote screen is confusing: raw '[OPTIONAL]' text, no discount or tax, no contract terms, wrong quote number
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 In the portal, optional lines appear as '[OPTIONAL] Name: ' with a price, discount and tax are never shown so the lines don't add up to the Total, the contract/disclaimer text is never shown, and the heading uses a random code instead of the quote number in the email. Declined quotes (and drafts) are filed under 'Awaiting Response'.
 
 - **Where:** src/pages/portal/ClientPortal.tsx:701 renders li.description raw. :711 shows only Total. :722 shows notes but never contract_text. :680 shows 'Quote #' plus q.id.slice(0,8). :558-563 classify() has no 'declined' or 'draft' case, so they fall into 'awaiting'. supabase/functions/client-portal/index.ts:940 list_quotes doesn't select quote_number.
@@ -492,7 +578,9 @@ In the portal, optional lines appear as '[OPTIONAL] Name: ' with a price, discou
 - **Tests:** e2e/quote-delivery-deposits-portal.spec.ts: the portal quote screen: no deposit intent on a declined quote, readable lines and totals, approve and decline, print (chromium and mobile)
 - **Status (fix/portal):** Fixed on the page; list_quotes' quote_number needs client-portal deployed. Lines show the name and detail without the `[OPTIONAL] ` storage prefix, and an add-on is labelled 'Optional, not included in the total'. The totals show Subtotal (only when the lines rebuild the stored total), Discount, Tax (rate%) and Total, using the writers' formula (_shared/quote-lines.ts `quoteTotalsBreakdown`). The contract text shows as 'Contract / Disclaimer'. The heading and list card show the office's quote number padded to three digits, with an id prefix only when a quote has none (the card keeps the prefix until the deploy). A declined quote has its own Declined section. Marker T-32/33 removed; the test passes on chromium and mobile.
 
-### QT-24 · medium · The quote page's Subtotal includes optional lines, so it doesn't match the Total
+### ~~QT-24 · medium · The quote page's Subtotal includes optional lines, so it doesn't match the Total~~
+
+**Status 2026-09-23:** Fixed on main.
 
 On a saved quote, the footer Subtotal adds in the optional add-on lines while the Total leaves them out. A $237.50 quote shows a $277.50 subtotal above it.
 
@@ -502,7 +590,9 @@ On a saved quote, the footer Subtotal adds in the optional add-on lines while th
 - **Claims:** `T-quote-builder-14`, `S-quote-create-line-item-optional`, `S-quote-detail-view`
 - **Tests:** e2e/quote-builder.spec.ts: the line editor replaces the lines and totals; the footer subtotal leaves out the optional line
 
-### QT-25 · medium · There is no way to collect a deposit from a quote on a phone
+### ~~QT-25 · medium · There is no way to collect a deposit from a quote on a phone~~
+
+**Status 2026-09-23:** Fixed on main.
 
 On a phone, the quote page's action bar and More menu have no Collect Deposit entry. The only button is in the desktop-only bar, so staff in the field can only reach the screen by typing the web address.
 
@@ -512,7 +602,9 @@ On a phone, the quote page's action bar and More menu have no Collect Deposit en
 - **Claims:** `S-rp-quote-detail-actions-phone-vs-desktop`, `S-quote-detail-collect-deposit-nav`, `T-quote-delivery-deposits-portal-26`
 - **Tests:** e2e/quote-delivery-deposits-portal.spec.ts: a manager charges part of a card deposit through a stubbed Stripe Checkout (mobile)
 
-### QT-26 · low · 'Apply to all future quotes' under the contract does nothing
+### ~~QT-26 · low · 'Apply to all future quotes' under the contract does nothing~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The office can tick 'Apply to all future quotes' under the contract/disclaimer and save, but the company's default contract never changes, so the next quote starts with the old text.
 
@@ -522,7 +614,9 @@ The office can tick 'Apply to all future quotes' under the contract/disclaimer a
 - **Claims:** `T-quote-builder-5`, `S-quote-create-contract`
 - **Tests:** e2e/quote-builder.spec.ts: 'Apply to all future quotes' saves the contract as the tenant default, without this run changing document_settings
 
-### QT-27 · low · 'Client view' on the New Quote form shows an empty $0.00 quote, and 'Add Text' adds a priced line
+### ~~QT-27 · low · 'Client view' on the New Quote form shows an empty $0.00 quote, and 'Add Text' adds a priced line~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The preview meant to show 'how the client will see this' shows no lines and $0.00 while the office is building the quote, with no discount, tax or deposit. The 'Add Text' button adds another priced line instead of a text-only note.
 
@@ -534,6 +628,8 @@ The preview meant to show 'how the client will see this' shows no lines and $0.0
 
 ### QT-28 · low · Managers are offered Delete on their own draft quotes, but it always fails
 
+**Status 2026-09-23:** Safe default shipped on main. The owner decision in this entry is still open.
+
 A manager who created an unsent draft sees Delete in the menu. Pressing it always ends in 'You don't have permission', because the database lets only owners delete quotes.
 
 - **Where:** src/pages/QuoteDetail.tsx:507-509 and :612 have `isAdmin || (isQuoteOwner && isDraft && !sent_at)`. supabase/migrations/20260827120000_role_fence_in_the_database.sql:259 (own = array['owner']) and :270 ('quotes', back, back, own).
@@ -544,6 +640,8 @@ A manager who created an unsent draft sees Delete in the menu. Pressing it alway
 
 ### QT-29 · low · Picking a 'Sales person' on a quote overwrites who created it
 
+**Status 2026-09-23:** Fixed in code on main. Live once its held migration is applied.
+
 Choosing a sales person rewrites the quote's creator. The timeline then says the sales person created it, and the list's 'Created by' filter moves the quote under that person. The sales person is also offered Delete (the database refuses it for non-owners).
 
 - **Where:** src/pages/QuoteDetail.tsx:874-880: the Sales person Select calls saveField({ created_by: val }). src/pages/Quotes.tsx:174 filters on created_by, RecordProvenance shows created_by as the creator, and QuoteDetail.tsx:612 keys Delete on it. Quotes have no salesperson column (jobs got one in migrations/20260828163107_jobs_salesperson.sql).
@@ -552,7 +650,9 @@ Choosing a sales person rewrites the quote's creator. The timeline then says the
 - **Claims:** `T-quote-builder-13`, `S-quotes-list-filter-created-by`
 - **Tests:** e2e/quote-builder.spec.ts: assigning a sales person is saved without rewriting who created the quote
 
-### QT-30 · low · Quote quantities can't have decimals (1.5 gallons becomes 1)
+### ~~QT-30 · low · Quote quantities can't have decimals (1.5 gallons becomes 1)~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Typing 1.5 in a quote line's Quantity turns into 1, so fractional quantities like gallons of chemical or hours of labour can't be quoted, and the line is under-billed. The database column accepts decimals.
 
@@ -562,7 +662,9 @@ Typing 1.5 in a quote line's Quantity turns into 1, so fractional quantities lik
 - **Claims:** `T-quote-builder-2`
 - **Tests:** e2e/quote-builder.spec.ts: a fractional quantity is saved as typed
 
-### QT-31 · low · The printed or PDF quote shows '[OPTIONAL]' codes and leaves out the company name, contract and deposit
+### ~~QT-31 · low · The printed or PDF quote shows '[OPTIONAL]' codes and leaves out the company name, contract and deposit~~
+
+**Status 2026-09-23:** Fixed on main.
 
 'Print or Save PDF' produces a document with raw '[OPTIONAL] name: ' text, optional lines priced like the rest, no company name, no contract terms and no required deposit. It also ignores the company's document settings (e.g. hide unit price, call it 'Estimate').
 
@@ -572,7 +674,9 @@ Typing 1.5 in a quote line's Quantity turns into 1, so fractional quantities lik
 - **Claims:** `T-quote-builder-22`, `S-quote-detail-print-pdf`, `S-quote-detail-edit-contract`
 - **Tests:** e2e/quote-builder.spec.ts: the quote page shows the draft, Print or Save PDF carries the whole quote, View as Client previews it, and the client link opens the client
 
-### QT-32 · low · The quote page can show no deposit paid when Collect Deposit shows one
+### ~~QT-32 · low · The quote page can show no deposit paid when Collect Deposit shows one~~
+
+**Status 2026-09-23:** Fixed on main.
 
 If a paid deposit invoice exists but the quote's own paid-deposit counter wasn't updated (e.g. the Stripe webhook failed to credit it), the quote page shows no 'Deposit Paid' or 'Deposit Remaining'. Collect Deposit and the portal count the invoice, so the office sees two different answers.
 
@@ -584,7 +688,9 @@ If a paid deposit invoice exists but the quote's own paid-deposit counter wasn't
 
 ## Jobs, scheduling and photos
 
-### JB-01 · high · 'Create new item' on the job form saves the catalog item at its cost instead of its selling price
+### ~~JB-01 · high · 'Create new item' on the job form saves the catalog item at its cost instead of its selling price~~
+
+**Status 2026-09-23:** Fixed on main.
 
 When the office types a new line (say cost $12.50, price $30.25) and presses 'Create new item', the catalog item is saved with a $12.50 price. Every later quote, invoice or job that picks the item is underpriced unless someone notices and fixes it.
 
@@ -594,7 +700,9 @@ When the office types a new line (say cost $12.50, price $30.25) and presses 'Cr
 - **Claims:** `T-jobs-office-2`, `S-jobs-create-save-new-product`
 - **Tests:** e2e/jobs-office.spec.ts: job form > Create new item saves the typed line to the catalog at its PRICE
 
-### JB-02 · high · A dispatcher's Schedule calendar shows only their own work, with no Unassigned row and no add-visit button
+### ~~JB-02 · high · A dispatcher's Schedule calendar shows only their own work, with no Unassigned row and no add-visit button~~
+
+**Status 2026-09-23:** Fixed on main.
 
 A dispatcher opens Schedule and sees one row, their own, with only jobs, visits and work orders assigned to them. The Unassigned row and the add button, meant for the person doing dispatch, appear only for the owner. The Route Dashboard and home page already give dispatchers the whole crew.
 
@@ -604,7 +712,9 @@ A dispatcher opens Schedule and sees one row, their own, with only jobs, visits 
 - **Claims:** `T-jobs-field-schedule-photos-20`, `S-wo-schedule-calendar`, `S-jobs-schedule-calendar`
 - **Tests:** e2e/jobs-field-schedule-photos.spec.ts: desktop › Schedule calendar: the Unscheduled bin, converted work orders, opening items, and what a dispatcher sees
 
-### JB-03 · high · A tech with a job already open can clock payroll time onto a job the office just deleted
+### ~~JB-03 · high · A tech with a job already open can clock payroll time onto a job the office just deleted~~
+
+**Status 2026-09-23:** Fixed on main.
 
 If the office moves a job to the trash while a technician has it open, the tech's Clock In button on the job page still starts a payroll time entry against the deleted job. The route stop's own clock refuses this, but the job page does not check. Invoiced jobs also still count as open for clocking.
 
@@ -614,7 +724,9 @@ If the office moves a job to the trash while a technician has it open, the tech'
 - **Claims:** `T-jobs-field-schedule-photos-24`, `S-jobs-clock-in-detail`
 - **Tests:** e2e/jobs-field-schedule-photos.spec.ts: phone › a job trashed or closed while the technician has it open: the stale job tab and the stale route stop refuse Clock In, and a running clock can still be stopped
 
-### JB-04 · high · Assigning a tech on the job page does not put the job on their route, and the two assignment screens disagree
+### ~~JB-04 · high · Assigning a tech on the job page does not put the job on their route, and the two assignment screens disagree~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Adding a technician on the job page's Assignment card never sets the job's assigned tech, so the job does not show on that tech's My Routes, tech route page or the list avatar. A job assigned in the job form shows 'None assigned' on the card, and in the form only the first of up to four team members is saved.
 
@@ -624,7 +736,9 @@ Adding a technician on the job page's Assignment card never sets the job's assig
 - **Claims:** `T-jobs-office-1`, `S-jobs-team-toggle`, `S-jobs-assign-in-form`, `T-jobs-office-0`
 - **Tests:** e2e/jobs-office.spec.ts: job assignment > the team toggle writes job_team_members, should set the route assignment, and refuses to write blind; e2e/jobs-office.spec.ts: job form > Update Job keeps what the office did not touch
 
-### JB-05 · high · Saving the job edit form changes things nobody touched: status, date, price and description
+### ~~JB-05 · high · Saving the job edit form changes things nobody touched: status, date, price and description~~
+
+**Status 2026-09-23:** Fixed on main.
 
 If the office changes only a job's title, a completed, in-progress, invoiced or cancelled job goes back to Scheduled, and a job with no date gets booked for today. Setting the price to $0 keeps the old price, and saving a $0 job erases its description. Several line items collapse into one line when the job is reopened, and on desktop a job that came from a quote has no edit route (the pencil opens the quote instead).
 
@@ -636,6 +750,8 @@ If the office changes only a job's title, a completed, in-progress, invoiced or 
 
 ### JB-06 · high · Schedule Visit on a job: 'Schedule later' books it for today, typed line items and end times are thrown away, and a partial failure invites a duplicate visit
 
+**Status 2026-09-23:** Safe default shipped on main. The owner decision in this entry is still open.
+
 Ticking 'Schedule later' still puts the visit on today's route for the tech. The end date, end time and priced line items the office typed are silently dropped. The job stays 'Unscheduled' with no date after its visit is booked, so the Jobs list and pipeline keep counting it as unscheduled. If the team save fails after the visit is created, the user sees 'Error scheduling visit' and a retry books a second visit.
 
 - **Where:** src/components/ScheduleVisitDialog.tsx:149 (scheduled_date: scheduleLater ? today : startDate), :61-64 and :70-71 (endDate/endTime/lineItems state never read in handleSave), :146-167 (insert has no end or line-item fields and nothing updates jobs), :170-184 then :193 (team upsert after the committed insert, then 'Error scheduling visit'); visits.scheduled_date is NOT NULL (supabase/migrations/20260802180122_baseline_03_pool_domain.sql:148)
@@ -646,7 +762,9 @@ Ticking 'Schedule later' still puts the visit on today's route for the tech. The
 - **Status (fix/schedule-routes):** Partly fixed. 'Schedule later' now saves only the team and books no visit. The end date, end time and line-item inputs are gone. The team is saved before the visit, so a failed team write books nothing. JB-20 went away with the line items.
 - **Open owner decision:** whether a booked visit should mark its job scheduled. Save does not write the job, so the job stays 'Unscheduled' with no date, and the test above keeps its marker for this part alone. Every route reader (My Routes, the tech route page, the Route Dashboard, the week prefetch, route_map_stops and the Schedule grid) treats a job with a lead and a date as a stop of its own, whether or not it has visits. Dating the job from Schedule Visit therefore has two costs. First, every booking puts two stops on the route: the visit and the job. All 47 undated production jobs have no lead, so each booking would also have to set one. Second, the job's stop outlives the visit. Bulk Move moves visits and skips job stops, and skipping or removing a visit leaves the job alone, so the technician is sent to an appointment that was moved or cancelled. A job whose lead is not on the visit's team gets that stop on its lead's route, on a day nobody gave them. If the owner accepts dating the job, every one of those readers must first drop a job's own stop while the job has any live job-linked visit. Hiding the stop only on the visit's day is not enough.
 
-### JB-07 · medium · A technician can open the full job editor, rewrite any job and move it to the trash
+### ~~JB-07 · medium · A technician can open the full job editor, rewrite any job and move it to the trash~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The job page hides Edit Job from technicians, but the edit screen itself never checks the role. A tech who follows 'Create Similar Job' or opens /jobs/new?edit=<id> gets the full editor, can change the price, schedule and status of any job and press Delete to trash it. Only an owner can restore the job.
 
@@ -656,7 +774,9 @@ The job page hides Edit Job from technicians, but the edit screen itself never c
 - **Claims:** `T-jobs-office-3`, `T-jobs-field-schedule-photos-22`, `T-jobs-field-schedule-photos-28`, `S-chain-job-trash-single`, `S-rp-job-create-edit-no-role-gate`, `S-roles-tech-job-writes`
 - **Tests:** e2e/jobs-office.spec.ts: job form > a technician who opens /jobs/new?edit= gets no editor and cannot trash the job; the owner's Restore clears deleted_at; e2e/jobs-field-schedule-photos.spec.ts: both layouts › what a technician gets on jobs: the Jobs list, a read-only status the database does not enforce, Create Invoice, Schedule Visit
 
-### JB-08 · medium · Creating a job leaves no entry in the activity log
+### ~~JB-08 · medium · Creating a job leaves no entry in the activity log~~
+
+**Status 2026-09-23:** Fixed on main.
 
 When a job is created, nothing is written to the company's activity history, so 'who created this job' cannot be answered. The app skips logging creates because it expects a database trigger to do it, but a read-only check of the live log found no trigger-written create, update or delete rows at all.
 
@@ -668,6 +788,8 @@ When a job is created, nothing is written to the company's activity history, so 
 
 ### JB-09 · medium · Deleting a job leaves its booked visits on the tech's route
 
+**Status 2026-09-23:** Fixed in code on main. Live once its held migration is applied.
+
 When a job is moved to the trash, or permanently deleted, the visits booked for it stay 'scheduled' and remain stops on the tech's route and the route map, so a tech can drive out for work that was deleted. After a permanent delete the visit points at a job that no longer exists, because the link has no foreign key.
 
 - **Where:** supabase/migrations/20260802140000_baseline_09_app_reconciliation.sql:154 (visits.job_id uuid, no foreign key; pre-baseline had ON DELETE SET NULL); supabase/migrations/20260828181012_route_map_stops_excludes_trashed_jobs.sql:67 and :96-97 (only the jobs branch filters deleted_at); src/pages/MyRoutes.tsx:205 (visit read not fenced by its job); src/pages/JobCreate.tsx:494-497 and src/pages/Jobs.tsx:436-440 (trash and delete leave visits alone)
@@ -676,7 +798,9 @@ When a job is moved to the trash, or permanently deleted, the visits booked for 
 - **Claims:** `T-jobs-office-3`, `T-jobs-field-schedule-photos-24`, `T-jobs-office-6`, `S-chain-trash-fence-route-clock`, `S-chain-job-trash-single`
 - **Tests:** e2e/jobs-office.spec.ts: jobs trash > bulk Delete sets deleted_at, Trash lists it, Restore clears it, Delete Forever cascades — and the photo it strands; e2e/jobs-field-schedule-photos.spec.ts: phone › a job trashed while the technician has it open: it leaves today's route, and so does its linked visit
 
-### JB-10 · medium · On a phone, picking a catalog item for a job records its selling price as the job's cost
+### ~~JB-10 · medium · On a phone, picking a catalog item for a job records its selling price as the job's cost~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 A job built on a phone from a catalog item priced $100 with a $40 cost is saved with a $100 cost, so the job's cost and margin reports show 0% margin. The desktop picker saves the real cost.
 
@@ -686,7 +810,9 @@ A job built on a phone from a catalog item priced $100 with a $40 cost is saved 
 - **Claims:** `T-jobs-office-10`, `S-jobs-create-line-items`
 - **Tests:** e2e/jobs-office.spec.ts: job form > phone: a catalog line picked in the sheet saves the product's cost, not its price, as the job's cost
 
-### JB-11 · medium · Permanently deleting a job deletes its photo files but leaves the photo records, so broken photos stay in the pool's gallery
+### ~~JB-11 · medium · Permanently deleting a job deletes its photo files but leaves the photo records, so broken photos stay in the pool's gallery~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Delete Forever removes the job's photo files from storage, assuming the photo records go with the job. They do not, because the photo's job link has no foreign key. The records stay on the property and show as broken images. The same delete also quietly removes the job's payroll time entries, and the dialog does not say so.
 
@@ -695,7 +821,9 @@ Delete Forever removes the job's photo files from storage, assuming the photo re
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-jobs-bulk-delete-forever`
 
-### JB-12 · medium · The Schedule page's Unscheduled list includes jobs that are already scheduled and work orders already turned into jobs or quotes
+### ~~JB-12 · medium · The Schedule page's Unscheduled list includes jobs that are already scheduled and work orders already turned into jobs or quotes~~
+
+**Status 2026-09-23:** Fixed on main.
 
 A dated, scheduled job that is already on the calendar also appears in the Unscheduled list. A work order that has already become a quote or job stays in the list next to the job it became, so the dispatcher may schedule the same work twice.
 
@@ -705,7 +833,9 @@ A dated, scheduled job that is already on the calendar also appears in the Unsch
 - **Claims:** `T-jobs-field-schedule-photos-20`, `S-wo-schedule-calendar`, `S-jobs-schedule-calendar`
 - **Tests:** e2e/jobs-field-schedule-photos.spec.ts: desktop › Schedule calendar: the Unscheduled bin, converted work orders, opening items, and what a dispatcher sees
 
-### JB-13 · medium · The job form collects End time, End date, Instructions and 'Remind me to invoice' but never saves them
+### ~~JB-13 · medium · The job form collects End time, End date, Instructions and 'Remind me to invoice' but never saves them~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 What the office types into End date, End time or Instructions, or ticks for 'Remind me to invoice when I close this job', is silently thrown away on save. In the edit layout the checkbox labelled 'Add an unscheduled visit to the calendar' only clears the start time and creates no visit.
 
@@ -715,7 +845,9 @@ What the office types into End date, End time or Instructions, or ticks for 'Rem
 - **Claims:** `T-jobs-office-4`, `S-jobs-create`, `S-jobs-schedule-fields`, `S-jobs-edit-save`
 - **Tests:** e2e/jobs-office.spec.ts: job form > New > Job from a client books a fully specified job, and every field reaches the row
 
-### JB-14 · medium · The job form's 'Save and Email / Text Booking Confirmation' send nothing, and 'Create Another' does not open a new form
+### ~~JB-14 · medium · The job form's 'Save and Email / Text Booking Confirmation' send nothing, and 'Create Another' does not open a new form~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 The office picks 'Save and Email Booking Confirmation' or 'Text Booking Confirmation', the job saves, and no message is sent, so they believe the client was notified. 'Save and Create Another' goes back to the jobs list instead of a blank form. The job page already disables these same actions as not built.
 
@@ -725,7 +857,9 @@ The office picks 'Save and Email Booking Confirmation' or 'Text Booking Confirma
 - **Claims:** `T-jobs-office-9`, `T-jobs-office-14`, `S-rp-job-create-save-and-menu`, `S-jobs-create-save-and-menu`
 - **Tests:** e2e/jobs-office.spec.ts: job form > Save and Email / Text Booking Confirmation either send a confirmation for the job or are not offered; e2e/jobs-office.spec.ts: job form > Save and Create Another saves the job and leaves a blank form; Schedule later saves no date
 
-### JB-15 · low · 'Download Job Costs CSV' does nothing in the iPhone app
+### ~~JB-15 · low · 'Download Job Costs CSV' does nothing in the iPhone app~~
+
+**Status 2026-09-23:** Duplicate; fixed on main with the bug it duplicates.
 
 In the iOS app, tapping Download Job Costs CSV produces no file, because a plain web download link is ignored there. The app already has a save helper that works on iOS, but this button does not use it.
 
@@ -734,7 +868,9 @@ In the iOS app, tapping Download Job Costs CSV produces no file, because a plain
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-jobs-costs-csv`
 
-### JB-16 · low · 'Job history' on a job shows the whole company's activity, not this job's
+### ~~JB-16 · low · 'Job history' on a job shows the whole company's activity, not this job's~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The clock button labelled 'Job history' opens the company-wide activity feed, so the office sees other jobs' and customers' changes instead of this job's history.
 
@@ -744,7 +880,9 @@ The clock button labelled 'Job history' opens the company-wide activity feed, so
 - **Claims:** `T-jobs-office-11`, `S-jobs-history`
 - **Tests:** e2e/jobs-office.spec.ts: job page panels > extras: costs CSV, print, View as Client, the client card, controls shipped disabled, and Job history
 
-### JB-17 · low · A video attached to a job cannot be downloaded or deleted from the job page, and 'New Task' in the viewer does nothing
+### ~~JB-17 · low · A video attached to a job cannot be downloaded or deleted from the job page, and 'New Task' in the viewer does nothing~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The viewer's toolbar, which holds Download and Delete, only appears for photos. A tech who uploads the wrong video has no way to remove it from the job. 'New Task' only shows a pop-up and creates nothing.
 
@@ -754,7 +892,9 @@ The viewer's toolbar, which holds Download and Delete, only appears for photos. 
 - **Claims:** `T-jobs-field-schedule-photos-21`, `T-jobs-field-schedule-photos-27`, `S-jobs-photos-lightbox`
 - **Tests:** e2e/jobs-field-schedule-photos.spec.ts: both layouts › job photos: a JPEG and an MP4 in the tenant folder, a failed gallery read, and the lightbox
 
-### JB-18 · low · If a job note fails to save, the typed note is already gone
+### ~~JB-18 · low · If a job note fails to save, the typed note is already gone~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The note box clears and closes as soon as Save is pressed. If the save then fails, the error tells the user to copy their note, but the text has already been wiped.
 
@@ -764,7 +904,9 @@ The note box clears and closes as soon as Save is pressed. If the save then fail
 - **Claims:** `T-jobs-field-schedule-photos-18`, `S-jobs-notes-add`
 - **Tests:** e2e/jobs-field-schedule-photos.spec.ts: desktop › a job in the trash refuses notes and photo uploads, and a failed note save keeps the draft
 
-### JB-19 · low · Moving an invoiced job back to Scheduled keeps its old 'closed' date
+### ~~JB-19 · low · Moving an invoiced job back to Scheduled keeps its old 'closed' date~~
+
+**Status 2026-09-23:** Fixed on main.
 
 If an invoiced job is changed back to Scheduled or In Progress from the header, it keeps its completed date, so the job page still shows when it was marked closed even though it is open again.
 
@@ -774,7 +916,9 @@ If an invoiced job is changed back to Scheduled or In Progress from the header, 
 - **Claims:** `T-jobs-office-5`, `S-jobs-status-change`
 - **Tests:** e2e/jobs-office.spec.ts: job header > the status select, Reopen Job and the title pencil write the row and the activity log
 
-### JB-20 · low · On a phone, the Schedule Visit line-item table runs off the screen
+### ~~JB-20 · low · On a phone, the Schedule Visit line-item table runs off the screen~~
+
+**Status 2026-09-23:** Fixed on main.
 
 On a typical phone the line-item table in Schedule Visit is wider than the screen, so the Visit Total and remove-row columns are cut off and cannot be scrolled into view.
 
@@ -784,7 +928,9 @@ On a typical phone the line-item table in Schedule Visit is wider than the scree
 - **Claims:** `T-jobs-field-schedule-photos-26`
 - **Tests:** e2e/jobs-field-schedule-photos.spec.ts: phone › phone job bars and notes: owner's bottom bar and header menu, the covered tab bar, and who may delete a note
 
-### JB-21 · low · On the Route Dashboard, someone without edit rights can drag stops and is told 'Route order updated' when nothing saved
+### ~~JB-21 · low · On the Route Dashboard, someone without edit rights can drag stops and is told 'Route order updated' when nothing saved~~
+
+**Status 2026-09-23:** Fixed on main.
 
 A read-only user (or a tech viewing another tech's route) can drag stops on the Route Dashboard. The database quietly refuses the change, the screen says 'Route order updated', and the order snaps back on reload.
 
@@ -793,7 +939,9 @@ A read-only user (or a tech viewing another tech's route) can drag stops on the 
 - **Confidence:** reviewers split, tiebreak confirmed. Found by code reading.
 - **Claims:** `S-wo-route-reorder`
 
-### JB-22 · low · Technicians and office staff are offered 'Create Invoice' on a job, and pressing it just sends them home
+### ~~JB-22 · low · Technicians and office staff are offered 'Create Invoice' on a job, and pressing it just sends them home~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The job page header, the phone bottom bar and its More menu all show Create Invoice to technicians, office and read-only users. The invoice screen admits only owners and dispatchers, so the button bounces them to the home page with no explanation.
 
@@ -803,7 +951,9 @@ The job page header, the phone bottom bar and its More menu all show Create Invo
 - **Claims:** `T-jobs-field-schedule-photos-22`, `T-jobs-field-schedule-photos-28`, `S-rp-job-phone-bottom-bar`, `S-roles-tech-job-writes`
 - **Tests:** e2e/jobs-field-schedule-photos.spec.ts: both layouts › what a technician gets on jobs: the Jobs list, a read-only status the database does not enforce, Create Invoice, Schedule Visit
 
-### JB-23 · low · The Jobs list status filter shows 'Unscheduled' twice, and its count does not match the rows it filters
+### ~~JB-23 · low · The Jobs list status filter shows 'Unscheduled' twice, and its count does not match the rows it filters~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The status popover lists two identical 'Unscheduled' entries. The number next to them counts jobs with status Unscheduled, but choosing it shows open jobs with no date, so the count and the list can disagree.
 
@@ -813,7 +963,9 @@ The status popover lists two identical 'Unscheduled' entries. The number next to
 - **Claims:** `T-jobs-office-12`, `S-jobs-list-status-filter`
 - **Tests:** e2e/jobs-office.spec.ts: jobs list > desktop: counters, derived filters, Job Type and the four sort headers agree with the rows the page loaded
 
-### JB-24 · low · When a job's photos fail to load, the job says 'No photos yet'
+### ~~JB-24 · low · When a job's photos fail to load, the job says 'No photos yet'~~
+
+**Status 2026-09-23:** Fixed on main.
 
 If the photo gallery cannot be read (for example, a poor connection), the job shows the empty-gallery message instead of an error, so staff think no photos were ever taken.
 
@@ -823,7 +975,9 @@ If the photo gallery cannot be read (for example, a poor connection), the job sh
 - **Claims:** `T-jobs-field-schedule-photos-21`, `T-jobs-field-schedule-photos-27`, `S-jobs-photos-upload`
 - **Tests:** e2e/jobs-field-schedule-photos.spec.ts: both layouts › job photos: a JPEG and an MP4 in the tenant folder, a failed gallery read, and the lightbox
 
-### JB-25 · low · When saving a new catalog item from the job form is refused, the form says nothing
+### ~~JB-25 · low · When saving a new catalog item from the job form is refused, the form says nothing~~
+
+**Status 2026-09-23:** Fixed on main.
 
 A technician (or anyone without catalog rights) presses 'Create new item'. The database refuses it, but no message appears, so they believe the item is now in the catalog.
 
@@ -837,6 +991,8 @@ A technician (or anyone without catalog rights) presses 'Create new item'. The d
 
 ### IP-01 · critical · A homeowner can pay a voided or draft invoice from its portal link
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 The portal's invoice list hides drafts and voided invoices, but opening one by its emailed or texted link still shows the Bank and Card pay form, and the server creates a payment for it. A customer can pay an invoice the office cancelled, and confirming the payment turns the void invoice into a paid one.
 
 - **Where:** supabase/functions/client-portal/index.ts:621-629 (get_invoice has no status filter) vs :607 (list_invoices excludes draft and void); :681-704 (create_payment_intent checks only remaining > 0); src/pages/portal/ClientPortal.tsx:326-348 (an intent is created as soon as the invoice loads), :436-485 (pay form)
@@ -847,6 +1003,8 @@ The portal's invoice list hides drafts and voided invoices, but opening one by i
 
 ### IP-02 · critical · A successful 'Charge Card' autopay payment is credited to the invoice twice
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 Charge Card marks the invoice paid itself, but it tags the Stripe payment with the invoice id and never records the payment's id on the invoice. When Stripe's 'payment succeeded' notice arrives, the webhook does not recognise the money as already booked and adds the same amount again, so the invoice shows double the money collected and revenue figures are inflated.
 
 - **Where:** supabase/functions/manage-invoices/index.ts:1674-1690 (PaymentIntent metadata carries invoice_id), :1709-1757 (success update writes amount_paid/status but never stripe_payment_intent_id and writes no payments row); supabase/functions/stripe-webhook/index.ts:2127-2215 (finds the invoice by metadata.invoice_id, skips only when stripe_payment_intent_id === intent.id, then amount_paid += base). collect_payment avoids this by using type invoice_payment_batch with no invoice_id (manage-invoices/index.ts:1961-1966).
@@ -854,7 +1012,9 @@ Charge Card marks the invoice paid itself, but it tags the Stripe payment with t
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-invoice-autopay-charge`
 
-### IP-03 · critical · Every company's invoice and quote texts go out through one shared phone account
+### ~~IP-03 · critical · Every company's invoice and quote texts go out through one shared phone account~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Send Text Message uses a single platform-wide OpenPhone key and sends from the first number on that account, or any number the caller names. A pool company's customers get texts from a number that is not the company's, their replies land in another account's inbox, and each text carries the customer's portal link, which opens their invoices and payment screens.
 
@@ -864,6 +1024,8 @@ Send Text Message uses a single platform-wide OpenPhone key and sends from the f
 - **Claims:** `S-invoice-send-sms`
 
 ### IP-04 · critical · Invoices that have taken payments can be permanently deleted, leaving the payments attached to nothing
+
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
 
 Delete on the invoice edit screen (desktop or phone) permanently removes a sent or paid invoice even when cash, check or card money was recorded against it. The invoice and its lines are gone and the payment row is left pointing at no invoice, so the record of what the customer paid for is lost.
 
@@ -875,6 +1037,8 @@ Delete on the invoice edit screen (desktop or phone) permanently removes a sent 
 
 ### IP-05 · critical · Refunding one card charge wipes out the invoice's other payments
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 When a Stripe charge is refunded, the webhook sets the invoice's amount paid to at most 'this charge minus its refunds'. Any cash, check or other card payment on the same invoice is erased: a $680 invoice paid $200 cash plus $480 card, with $100 of the card refunded, ends at $380 paid instead of $580. The office-side refund also subtracts the card fee from amount paid although only the base amount was ever credited.
 
 - **Where:** supabase/functions/stripe-webhook/index.ts:2383-2404 (remainingCents = charge - refunds; newAmountPaid = Math.min(inv.amount_paid, remainingCents)); supabase/functions/manage-invoices/index.ts:2964-2978 (applyRefundToInvoice subtracts the whole refund, surcharge included)
@@ -883,6 +1047,8 @@ When a Stripe charge is refunded, the webhook sets the invoice's amount paid to 
 - **Claims:** `S-payment-refund-charge`
 
 ### IP-06 · high · A monthly-billing invite completed by the homeowner is never recorded
+
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
 
 Turning on 'invite to monthly billing' sends the homeowner a Stripe checkout link. After they sign up, Stripe returns them to the office-only Payments page, which is the only place the enrollment gets saved. A homeowner can't open that page, so the subscription never appears in the CRM. Their bank is debited monthly while the office can't see or cancel it, and the Uninvoiced tab still invites billing them again. Each save also creates another Stripe product and price.
 
@@ -893,6 +1059,8 @@ Turning on 'invite to monthly billing' sends the homeowner a Stripe checkout lin
 
 ### IP-07 · high · A portal bank payment that is still processing shows nothing and offers Pay again
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 Bank (ACH) is the default portal method, and bank payments normally come back 'processing'. The pay form only reacts to 'succeeded', so for a processing payment the homeowner sees no confirmation and the Pay button turns back on. They are invited to pay again, and reopening the invoice creates a fresh payment for the full balance.
 
 - **Where:** src/pages/portal/ClientPortal.tsx:501-521 (PayForm.submit handles only error or status === 'succeeded'), :316 (ACH default)
@@ -901,7 +1069,9 @@ Bank (ACH) is the default portal method, and bank payments normally come back 'p
 - **Claims:** `T-payments-and-invoice-portal-39`, `S-portal-pay-invoice`
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — portal: paying an invoice, intercepted > a bank payment that comes back processing tells the homeowner so and does not offer Pay again
 
-### IP-08 · high · A refund that went out at Stripe but failed to book shows 'Refund failed', inviting a second refund
+### ~~IP-08 · high · A refund that went out at Stripe but failed to book shows 'Refund failed', inviting a second refund~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 If Stripe refunds the money but the invoice can't be updated, the server replies with an error and a 'requires reconciliation' flag. The page never sees that flag because error replies arrive without a body, so the 'Refund sent, but not recorded, do NOT refund again' warning can never show. The office sees 'Refund failed' for money that has already gone back and may refund the customer twice.
 
@@ -913,6 +1083,8 @@ If Stripe refunds the money but the invoice can't be updated, the server replies
 
 ### IP-09 · high · A refused edit of a sent invoice still changes its description, notes and due date
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 Edit is offered on every invoice. Saving a sent, part-paid or paid invoice returns 'can no longer be edited', but the server has already rewritten the description, notes, due date, property and payment switches. The office is told nothing changed while the customer's invoice did, including a due date that drives past-due status.
 
 - **Where:** supabase/functions/manage-invoices/index.ts:1134-1146 (header update runs first), :1150-1159 (draft-only guard and 400 afterwards); src/pages/InvoiceDetail.tsx:382 and :740 (Edit on every status); src/pages/InvoiceCreate.tsx:716-731 (form always sends line_items)
@@ -921,7 +1093,9 @@ Edit is offered on every invoice. Saving a sent, part-paid or paid invoice retur
 - **Claims:** `T-invoices-office-6`, `S-invoice-edit`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: desktop › editing round-trips discount and tax, a refused edit leaves the invoice untouched, and a failed save opens no send dialog
 
-### IP-10 · high · Charge Card can charge a customer's saved card on a written-off invoice
+### ~~IP-10 · high · Charge Card can charge a customer's saved card on a written-off invoice~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The Charge Card button hides only for paid and void invoices, and the server refuses only paid ones. A written-off (bad debt) invoice still offers Charge Card and charges the saved card, going around the app's own rule that written-off invoices take no payment. The server doesn't refuse void or draft invoices either.
 
@@ -933,6 +1107,8 @@ The Charge Card button hides only for paid and void invoices, and the server ref
 
 ### IP-11 · high · Charge Card says 'Payment collected successfully!' when the payment did not go through
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 When the saved-method charge does not succeed right away, the server answers success:false with the status and leaves the invoice unpaid, but the page only checks for an error and shows 'Payment collected successfully!' and logs a completed payment. For autopay bank accounts (ACH), which come back 'processing', the office is told the money is in while the invoice is still unpaid and the payment can still fail.
 
 - **Where:** src/pages/InvoiceDetail.tsx:167-184 (handleAutoCharge checks only error/data.error, then success toast and logActivity 'completed'); supabase/functions/manage-invoices/index.ts:1692-1771 (invoice updated only when status === 'succeeded'; returns success:false with the status otherwise)
@@ -941,7 +1117,9 @@ When the saved-method charge does not succeed right away, the server answers suc
 - **Claims:** `T-payments-and-invoice-portal-23`, `S-invoice-autopay-charge`
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — autopay: Charge Card on the invoice page > a charge that needs the customer's action is reported as not collected, and needs confirming first
 
-### IP-12 · high · Editing a taxed invoice turns tax and discount into plain lines, and re-adding tax charges tax twice
+### ~~IP-12 · high · Editing a taxed invoice turns tax and discount into plain lines, and re-adding tax charges tax twice~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Tax and discount are saved only as line items, and the tax rate is never stored. When a draft is reopened, 'Tax (7%)' and 'Discount' load as ordinary fixed lines with the tax switch off. They go stale if items change, and turning tax back on taxes a subtotal that already includes the old tax line, so the customer is overcharged (the test total was $103.04 instead of $96.30).
 
@@ -953,6 +1131,8 @@ Tax and discount are saved only as line items, and the tax rate is never stored.
 
 ### IP-13 · high · Emailing an invoice resets a paid, part-paid, written-off or voided invoice back to 'sent'
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 Email is offered on every invoice, and sending it sets the status to 'sent' without looking at the current status, before the email is even attempted. Re-sending a paid invoice makes it look unpaid, a voided or written-off invoice comes back to life (a voided one becomes payable again), and the change sticks even when the email fails.
 
 - **Where:** supabase/functions/manage-invoices/index.ts:584 (status not read), :712-717 (update status='sent' with no status condition), :746-781 (email sent afterwards; failure throws without undoing); src/pages/InvoiceDetail.tsx:393 and :733 (Email for every status), :839 (send_portal_email)
@@ -960,7 +1140,9 @@ Email is offered on every invoice, and sending it sets the status to 'sent' with
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-invoice-send-email`
 
-### IP-14 · high · Office notes typed as 'Internal notes' are shown to the customer
+### ~~IP-14 · high · Office notes typed as 'Internal notes' are shown to the customer~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The invoice form says internal notes 'will only be seen by your team', but they are saved to the same field the customer sees. They print on the invoice, show in View as Client, and appear on the homeowner's portal invoice page, so notes like gate codes or 'dog bites' reach the customer.
 
@@ -972,6 +1154,8 @@ The invoice form says internal notes 'will only be seen by your team', but they 
 
 ### IP-15 · high · Saving invoice lines never checks for errors, so an invoice can end up with a total but no lines
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 On create, the invoice is saved and the line-item insert result is ignored. On edit, all lines are deleted, new ones inserted and the total rewritten, each unchecked. A line the database rejects, such as a typed negative quantity, leaves an invoice with a total and missing lines while the screen says it saved. Quantities are also forced to whole numbers, so 2.5 is billed as 2 without warning.
 
 - **Where:** supabase/functions/manage-invoices/index.ts:445-453 (create line insert unchecked), :1161, :1174, :1177 (update delete/insert/total unchecked), :1236 (success returned); src/pages/InvoiceCreate.tsx:1583 (parseInt(value) || 1 lets negatives through and drops decimals), :786-788 (invoice_locations insert unchecked); supabase/migrations/20260802180339_baseline_04_work_and_money.sql:153 (quantity > 0 check)
@@ -982,6 +1166,8 @@ On create, the invoice is saved and the line-item insert result is ignored. On e
 
 ### IP-16 · high · Sync Status on a Stripe-linked invoice drops card fees from its total
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 Sync overwrites the invoice total with Stripe's figure. Card fees that Collect Payment or Charge Card added in the CRM never reach the Stripe invoice, so after a sync the total loses the fee and the invoice reads as overpaid. The same write also takes Stripe's status, which does not know about money taken in the office.
 
 - **Where:** supabase/functions/manage-invoices/index.ts:826-833 (amount_due: stripeInv.amount_due), :835-871 (status mapped from Stripe), :1919-1931 and :1739-1748 (local fee raises amount_due without touching the Stripe invoice)
@@ -991,6 +1177,8 @@ Sync overwrites the invoice total with Stripe's figure. Card fees that Collect P
 
 ### IP-17 · high · The Stripe charge detail page asks Stripe for a field it no longer has, so it most likely fails to open
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 Opening a card charge from Payments asks Stripe to expand the charge's invoice. The Stripe API version the app pins removed that field, so Stripe most likely rejects the request and the charge detail page does not load for any charge. At best the 'Applied to Invoice' link never appears.
 
 - **Where:** supabase/functions/manage-invoices/index.ts:2872-2877 (charges.retrieve with expand ['customer','invoice']; charge.invoice cast), :2944 (invoice_id: invoice?.id), :249 and :320 (apiVersion '2025-08-27.basil', which removed Charge.invoice); src/pages/PaymentDetail.tsx:45 (get_charge_detail), :379-386 (Applied to link)
@@ -998,7 +1186,9 @@ Opening a card charge from Payments asks Stripe to expand the charge's invoice. 
 - **Confidence:** one reviewer only. Found by code reading.
 - **Claims:** `S-payment-detail-view`
 
-### IP-18 · high · The client message and contract text typed on an invoice are thrown away on save
+### ~~IP-18 · high · The client message and contract text typed on an invoice are thrown away on save~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The invoice form has 'Client message' and 'Contract / Disclaimer' boxes, but neither is sent when the invoice is saved. They appear only in the preview, and the customer never sees what the office wrote. The real invoice always prints the company's default disclaimer instead.
 
@@ -1008,7 +1198,9 @@ The invoice form has 'Client message' and 'Contract / Disclaimer' boxes, but nei
 - **Claims:** `T-invoices-office-5`, `S-invoice-client-message-and-contract`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: desktop › a desktop draft saves properties, terms, a catalog line, quantity, discount, tax, deposit and every note the office typed
 
-### IP-19 · high · The customer portal lists refunded and written-off invoices as money the homeowner still owes
+### ~~IP-19 · high · The customer portal lists refunded and written-off invoices as money the homeowner still owes~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 The portal decides 'paid' only from the paid status or a zero balance. A fully refunded invoice (amount paid back to zero) and a written-off invoice both appear under Open or Past due at their full total, telling the homeowner they owe money the company does not expect to collect. Part-paid cards also show the total instead of what is left.
 
@@ -1018,7 +1210,9 @@ The portal decides 'paid' only from the paid status or a zero balance. A fully r
 - **Claims:** `T-payments-and-invoice-portal-29`, `T-payments-and-invoice-portal-30`
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — portal: the homeowner's invoice list and invoice page > the list groups invoices by what is actually owed and shows each card's balance [chromium]; e2e/payments-and-invoice-portal.spec.ts — portal: the homeowner's invoice list and invoice page > the list groups invoices by what is actually owed and shows each card's balance [mobile]
 
-### IP-20 · high · The invoices list shows written-off and refunded invoices as 'Draft' and counts them as money owed
+### ~~IP-20 · high · The invoices list shows written-off and refunded invoices as 'Draft' and counts them as money owed~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The list has no labels for written-off, refunded or partially refunded invoices, so they show as 'Draft', or 'Past due' once overdue. They are also counted in Past due and 'Awaiting payment', and the past-due and sent dollar figures add up full invoice totals instead of what is still owed (the test tenant showed $160.1k past due against $109.9k). The Sent option promised 271 invoices and showed 1.
 
@@ -1028,7 +1222,9 @@ The list has no labels for written-off, refunded or partially refunded invoices,
 - **Claims:** `T-invoices-office-0`, `S-invoices-list-view`, `S-invoices-list-status-filter`, `S-invoice-write-off`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: desktop › the list labels every status, counts what it shows, and its search, sort and date window work
 
-### IP-21 · high · The portal ignores the invoice's card and bank payment switches
+### ~~IP-21 · high · The portal ignores the invoice's card and bank payment switches~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 The office can turn card (or bank) payments off on an invoice, and the switch saves, but the portal always offers both Bank and Card and the server creates a payment for whichever the homeowner picks. A customer can pay by card on an invoice where the company switched cards off.
 
@@ -1038,7 +1234,9 @@ The office can turn card (or bank) payments off on an invoice, and the switch sa
 - **Claims:** `T-payments-and-invoice-portal-36`, `S-invoice-payment-method-toggles`, `S-portal-pay-invoice`
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — portal: paying an invoice, intercepted > switching Card off on the invoice form saves it, and the portal then offers no card
 
-### IP-22 · high · Void has no safety check: bulk void voids paid and written-off invoices, and a Stripe-paid invoice can be voided
+### ~~IP-22 · high · Void has no safety check: bulk void voids paid and written-off invoices, and a Stripe-paid invoice can be voided~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Bulk void lets the office select any invoice, and the server voids it whatever its status. A check-paid invoice and a written-off invoice both became void, so collected revenue and bad-debt losses drop out of every total. On invoices linked to Stripe, the server's own 'Cannot void a paid invoice' refusal is swallowed and the paid invoice is voided anyway.
 
@@ -1048,7 +1246,9 @@ Bulk void lets the office select any invoice, and the server voids it whatever i
 - **Claims:** `T-invoices-office-2`, `S-invoices-bulk-void`, `S-invoices-void`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: desktop › bulk void leaves paid and written-off invoices alone and keeps every payment attached
 
-### IP-23 · medium · 'Save and Send as Text' on a new invoice never opens the text dialog, and saving again creates a duplicate invoice
+### ~~IP-23 · medium · 'Save and Send as Text' on a new invoice never opens the text dialog, and saving again creates a duplicate invoice~~
+
+**Status 2026-09-23:** Fixed on main.
 
 On a new invoice, 'Save and Send as Text' saves a draft and stays on the form, but no text dialog appears because it only exists for invoices opened for editing. The form still thinks the invoice is new, so pressing Save again creates a second copy of the invoice.
 
@@ -1060,6 +1260,8 @@ On a new invoice, 'Save and Send as Text' saves a draft and stays on the form, b
 
 ### IP-24 · medium · 'Send Invoice' in the invoices list says 'Invoice sent' when nobody was contacted, and part-paid rows can't be voided there
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 The list's row menu 'Send Invoice' and the phone card's 'Send' only mark a normal draft as sent; no email or text goes out, yet the toast says 'Invoice sent'. The office believes the customer was billed when they were not. The invoice page already says 'Marked as sent / No email was sent' for the same action. The list and phone cards also offer Void only on sent invoices, while the invoice page allows voiding part-paid ones.
 
 - **Where:** src/pages/Invoices.tsx:383-392 (finalize toasts 'Invoice sent'), :1070-1079 (row 'Send Invoice'), :1125-1130 (card 'Send'), :1080 and :1131 (Void only for sent/open); supabase/functions/manage-invoices/index.ts:509-518 (local finalize only updates status); src/pages/InvoiceDetail.tsx:228-240 (Marked as sent wording), :319-321 (Void includes partial)
@@ -1070,6 +1272,8 @@ The list's row menu 'Send Invoice' and the phone card's 'Send' only mark a norma
 
 ### IP-25 · medium · 'Send Receipt' on a card payment sends nothing to the customer
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 The Send Receipt button on a charge's detail page only opens Stripe's receipt page in a browser, exactly like Download PDF next to it. No email or text reaches the customer, though the label says it was sent.
 
 - **Where:** src/pages/PaymentDetail.tsx:250-262 (openExternal(charge.receipt_url) only), :234-238 (Download PDF does the same)
@@ -1079,6 +1283,8 @@ The Send Receipt button on a charge's detail page only opens Stripe's receipt pa
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — payment detail and refunds, stubbed > Send Receipt sends the customer a receipt rather than only opening Stripe's page
 
 ### IP-26 · medium · A card or bank account saved in the portal Wallet never reaches the office
+
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
 
 The Wallet tells homeowners that saving details lets the company pay future invoices automatically. The method is attached in Stripe only; nothing records it in the CRM's saved payment methods, which is all that autopay and Collect Payment read. The office can never charge it.
 
@@ -1091,7 +1297,9 @@ The Wallet tells homeowners that saving details lets the company pay future invo
   - **Follow-up (review), needs client-portal deployed:** a bank account typed in by hand ended in microdeposit verification: confirmSetup came back `requires_action`, the page showed nothing and reported nothing, and nothing records the method once it is verified, so it never reached the office. create_setup_intent now asks for instant verification on bank accounts (card only when Stripe refuses ACH or the instant option), and a save that does not come back succeeded says "Payment method not saved", reports nothing, and starts the form again on a new SetupIntent. Product decision, shared with QT-11's portal payments: until a stripe-webhook setup_intent.succeeded case exists, the wallet saves bank accounts only through instant verification.
   - **Not covered:** a browser that closes between confirmSetup and the report. That needs a stripe-webhook setup_intent.succeeded case and the Connect endpoint subscribed to it.
 
-### IP-27 · medium · A company without a finished Stripe account can't send a new invoice from the invoice form
+### ~~IP-27 · medium · A company without a finished Stripe account can't send a new invoice from the invoice form~~
+
+**Status 2026-09-23:** Fixed on main.
 
 'Review and Send' (phone) and 'Save and Send as Email' (desktop) on a new invoice go through Stripe, so a company that hasn't connected or finished verifying Stripe gets 'Connect a Stripe account' and nothing is saved. Emailing an existing invoice works without Stripe. New invoices also never get the email dialog where the subject and message are written.
 
@@ -1102,6 +1310,8 @@ The Wallet tells homeowners that saving details lets the company pay future invo
 
 ### IP-28 · medium · A technician can have the system email any customer a receipt for any amount
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 The receipt function lets technicians and office staff in, on the mistaken belief that they can reach the Collect Payment screens (only owners and managers can). It also takes the amount from the request without checking it against a recorded payment, so a technician could send a customer a company-branded receipt for money that was never paid.
 
 - **Where:** supabase/functions/send-payment-receipt/index.ts:75-79 (roles owner, dispatcher, office, tech), :92-95 (amount_cents from the payload); src/pages/CollectPayment.tsx:65 and src/pages/CollectDeposit.tsx:75-76 (canAccess = isAdmin || isManager)
@@ -1110,7 +1320,9 @@ The receipt function lets technicians and office staff in, on the mistaken belie
 - **Claims:** `T-payments-and-invoice-portal-21`, `S-rp-collect-payment-and-receipt-roles`
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — collect payment: recording money taken offline > a technician can neither open Collect Payment nor send a customer a receipt
 
-### IP-29 · medium · On a phone, a second recurring invoice can't be added, and Pause/Delete are cut off the screen
+### ~~IP-29 · medium · On a phone, a second recurring invoice can't be added, and Pause/Delete are cut off the screen~~
+
+**Status 2026-09-23:** Fixed on main.
 
 On a phone, 'New Recurring' lives only in the desktop header, and the 'Create Recurring' button appears only when there are none. Once one setup exists, a phone user can't add another. The recurring table is clipped rather than scrollable, so the Status column and the Pause/Delete menu sit past the right edge of the screen.
 
@@ -1122,6 +1334,8 @@ On a phone, 'New Recurring' lives only in the desktop header, and the 'Create Re
 
 ### ~~IP-30 · medium · On a phone, the floating + button covers the Charge / Save Payment button~~
 
+**Status 2026-09-23:** Already fixed on main by an earlier change.
+
 **Fixed 2026-09-17 (fix/shell-dashboards-exports).** The + is hidden on /invoices/:id/collect-payment and /quotes/:id/collect-deposit, as it already was on the create screens. Collect Payment's action bar wraps below sm, and its Save & Email Receipt button shows only its icon there (its accessible name is unchanged), so Save Payment no longer runs off the screen. The spec's precondition changed from one + to none; the covered-point checks remain the assertion. Marker removed.
 
 The floating create (+) button isn't hidden on the Collect Payment screen and sits on top of the right end of its bottom action bar, where the Charge or Save Payment button is. Taps there open the create menu instead, and with a record method chosen, Save Payment is partly cut off at the screen edge.
@@ -1132,7 +1346,9 @@ The floating create (+) button isn't hidden on the Collect Payment screen and si
 - **Claims:** `T-payments-and-invoice-portal-35`, `S-rp-mobile-create-fab`
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — phone: the floating create button > never covers Charge or Save Payment, and offers the seven create actions
 
-### IP-31 · medium · On a phone, the invoice page's More Actions runs off screen, and the phone menu has no Mark as Sent or Write Off
+### ~~IP-31 · medium · On a phone, the invoice page's More Actions runs off screen, and the phone menu has no Mark as Sent or Write Off~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The invoice page's top button row doesn't wrap or hide on phones, so More Actions (and on drafts, Edit) is pushed past the screen edge. The phone's bottom-bar menu lacks 'Mark as Sent' and 'Write Off as Bad Debt', so a phone user can't reliably record a draft as sent or write off a debt. The bottom bar also sits over the tab bar, though the job page uses the same pattern.
 
@@ -1142,7 +1358,9 @@ The invoice page's top button row doesn't wrap or hide on phones, so More Action
 - **Claims:** `T-invoices-office-18`, `S-rp-invoice-detail-phone-layout`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: phone › invoice page bars: More Actions stays on screen, the sticky bar leaves the tab bar usable, and its menu reaches Write Off and Mark as Sent
 
-### IP-32 · medium · On the invoice edit screen, two email dialogs open at once, even after a failed save
+### ~~IP-32 · medium · On the invoice edit screen, two email dialogs open at once, even after a failed save~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The edit screen renders the phone and desktop forms together, and each mounts its own email and text dialogs, so 'Update and Send as Email' stacks two dialogs. The dialog also opens when the save failed, so the office can email an invoice whose changes were not saved. Its pre-written message quotes the invoice total rather than the balance still owed.
 
@@ -1152,7 +1370,9 @@ The edit screen renders the phone and desktop forms together, and each mounts it
 - **Claims:** `T-invoices-office-6`, `S-invoice-edit`, `S-invoice-send-email`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: desktop › editing round-trips discount and tax, a refused edit leaves the invoice untouched, and a failed save opens no send dialog
 
-### IP-33 · medium · Printing or downloading an invoice PDF includes the app's buttons and menus
+### ~~IP-33 · medium · Printing or downloading an invoice PDF includes the app's buttons and menus~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Print and Download PDF print the live app page. Nothing is hidden for printing, so the customer's copy carries Collect Payment, Edit and More Actions buttons and the app layout around the invoice.
 
@@ -1162,7 +1382,9 @@ Print and Download PDF print the live app page. Nothing is hidden for printing, 
 - **Claims:** `T-invoices-office-7`, `S-invoice-print-pdf`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: desktop › internal notes stay off paper and out of the client preview, the print has no app chrome, and balances include part-refunded invoices
 
-### IP-34 · medium · Recurring invoice setups accept day 0, days 29-31, a blank day and negative amounts
+### ~~IP-34 · medium · Recurring invoice setups accept day 0, days 29-31, a blank day and negative amounts~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The form says 'Day of Month (1-28)' but nothing enforces it. A setup for day 0, a blank day or a negative amount saves (the test stored -$50 on day 0), and so does day 30 or 31. The generator only runs on an exact day match, so these setups never bill, or silently skip short months.
 
@@ -1172,7 +1394,9 @@ The form says 'Day of Month (1-28)' but nothing enforces it. A setup for day 0, 
 - **Claims:** `T-invoices-office-3`, `S-recurring-config-create`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: desktop › a recurring setup with day 0 and a negative amount is refused
 
-### IP-35 · medium · The Uninvoiced tab lists customers whose invoice this month is part-paid, inviting a second bill
+### ~~IP-35 · medium · The Uninvoiced tab lists customers whose invoice this month is part-paid, inviting a second bill~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The Uninvoiced tab treats a customer as billed this month only if their invoice is exactly 'paid' or 'sent'. Once a customer pays part of this month's invoice it becomes 'partial', and the customer reappears as uninvoiced with a Create Invoice button and inflates the uncollected total.
 
@@ -1184,6 +1408,8 @@ The Uninvoiced tab treats a customer as billed this month only if their invoice 
 
 ### IP-36 · medium · The emailed payment receipt says 'your payment of $0.00'
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 After 'Save & Email Receipt' on Collect Payment, the pre-filled message tells the customer 'your payment of $0.00' unless the office edits it, because the dialog captured its text before the amount was known. The receipt also names only the invoice the screen was opened from, and a second genuine payment of the same amount on the same invoice can be silently skipped by the duplicate-send guard.
 
 - **Where:** src/components/PaymentReceiptEmailDialog.tsx:36-53 (useState(defaultBody) with no reset); src/pages/CollectPayment.tsx:75 (receiptAmountCents starts at 0), :780-789 (dialog always mounted), :397-403 (only the anchor invoice id sent); supabase/functions/send-payment-receipt/index.ts:184 (idempotency key receipt:<invoice>:<amount>)
@@ -1192,7 +1418,9 @@ After 'Save & Email Receipt' on Collect Payment, the pre-filled message tells th
 - **Claims:** `T-payments-and-invoice-portal-20`, `S-collect-payment-email-receipt`
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — collect payment: recording money taken offline > Save & Email Receipt sends the amount recorded and names every invoice it covered
 
-### IP-37 · medium · The portal's 'Save payment method for future services' checkbox does nothing
+### ~~IP-37 · medium · The portal's 'Save payment method for future services' checkbox does nothing~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 The checkbox appears only after the payment form is ready, and by then the payment was already created without the 'save' instruction. Ticking it sends nothing, so the card or bank account is never saved for future use.
 
@@ -1203,7 +1431,9 @@ The checkbox appears only after the payment form is ready, and by then the payme
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — portal: paying an invoice, intercepted > choosing to save the payment method after the form is ready reaches the server
 - **Status (fix/portal):** Fixed. The save box now sits above the pay form on invoices and deposits, and changing it asks for a new intent carrying the choice; only the latest answer reaches the form, and the box and the method buttons are disabled while a payment is being confirmed. confirm_payment and confirm_deposit_payment now record a method the homeowner chose to save in customer_payment_methods (autopay off), which needs client-portal deployed. Marker T-38 removed (the test is intercepted).
 
-### IP-38 · low · 'Mark as Sent' can email the customer through Stripe while saying no email was sent
+### ~~IP-38 · low · 'Mark as Sent' can email the customer through Stripe while saying no email was sent~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 On a draft that already has a Stripe invoice (for example after a create-and-send whose send step failed), Mark as Sent finalizes and sends the Stripe invoice, which emails the customer, while the toast says 'No email was sent'.
 
@@ -1212,7 +1442,9 @@ On a draft that already has a Stripe invoice (for example after a create-and-sen
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-invoice-mark-sent`
 
-### IP-39 · low · 'Sync Status' says 'Status synced' on invoices with nothing to sync
+### ~~IP-39 · low · 'Sync Status' says 'Status synced' on invoices with nothing to sync~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 On an invoice not linked to Stripe (most of them), the server replies 'No payment provider linked' and changes nothing, but the page still shows 'Status synced'. The page's own comment calls that toast misleading.
 
@@ -1222,7 +1454,9 @@ On an invoice not linked to Stripe (most of them), the server replies 'No paymen
 - **Claims:** `T-invoices-office-16`, `S-invoice-sync-status`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: phone › invoice page: Send Invoice texts the customer and the page moves on, and Sync Status does not claim a sync that did nothing
 
-### IP-40 · low · A dollar discount bigger than the subtotal shows $0 on screen but fails to save with a database error
+### ~~IP-40 · low · A dollar discount bigger than the subtotal shows $0 on screen but fails to save with a database error~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 The form doesn't stop a discount larger than the line items. The on-screen total stops at $0, but the saved lines add up to a negative amount, which the database refuses, and the office sees a raw database error instead of a plain message.
 
@@ -1233,6 +1467,8 @@ The form doesn't stop a discount larger than the line items. The on-screen total
 
 ### IP-41 · low · A draft that was never sent can be written off as bad debt
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 The write-off action refuses fully paid, voided and already written-off invoices but not drafts, so a draft never issued to the customer can be booked as a bad-debt loss ($86 in the test). The screen only offers Write Off on sent invoices, so this takes a direct call by an owner or manager.
 
 - **Where:** supabase/functions/manage-invoices/index.ts:1011-1021 (guards omit draft), :1036-1045 (status set to bad_debt); src/pages/InvoiceDetail.tsx:432-445 (UI offers Write Off only for sent/open/partial)
@@ -1241,7 +1477,9 @@ The write-off action refuses fully paid, voided and already written-off invoices
 - **Claims:** `T-invoices-office-8`, `S-invoice-write-off`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: desktop › invoice page: Email posts the composed message, Mark as Sent sends nothing, Write Off needs a reason and is refused on a draft, Void confirms
 
-### IP-42 · low · A portal Wallet that fails to load looks empty
+### ~~IP-42 · low · A portal Wallet that fails to load looks empty~~
+
+**Status 2026-09-23:** Fixed on main.
 
 If loading saved payment methods fails, the Wallet quietly shows no methods, with no error or retry. The homeowner may think their card was lost and enter it again.
 
@@ -1252,7 +1490,9 @@ If loading saved payment methods fails, the Wallet quietly shows no methods, wit
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — portal: the wallet, intercepted > a wallet that fails to load says so instead of looking empty
 - **Status (fix/portal):** Fixed on the page; no deploy needed. A failed wallet read says 'Could not load your saved payment methods.' with a Try again button, and keeps the last list shown instead of emptying it. Marker T-40 removed.
 
-### IP-43 · low · After texting a draft invoice, the invoice page still shows Draft and 'Send Invoice'
+### ~~IP-43 · low · After texting a draft invoice, the invoice page still shows Draft and 'Send Invoice'~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Texting a draft marks it as sent in the database, but the invoice page doesn't refresh. It keeps showing Draft and the phone's 'Send Invoice' button until reloaded, inviting the office to text the customer a second time.
 
@@ -1262,7 +1502,9 @@ Texting a draft marks it as sent in the database, but the invoice page doesn't r
 - **Claims:** `T-invoices-office-16`, `S-invoice-send-sms`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: phone › invoice page: Send Invoice texts the customer and the page moves on, and Sync Status does not claim a sync that did nothing
 
-### IP-44 · low · Collect Payment's amount field keeps showing an over-balance amount while less is recorded
+### ~~IP-44 · low · Collect Payment's amount field keeps showing an over-balance amount while less is recorded~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Typing $150 against a $90 balance quietly caps the payment at $90, but the field still shows $150.00 while the total and Save Payment button say $90.00. A clerk entering a $150 check sees one amount in the field while another is recorded.
 
@@ -1272,7 +1514,9 @@ Typing $150 against a $90 balance quietly caps the payment at $90, but the field
 - **Claims:** `T-payments-and-invoice-portal-19`
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — collect payment: recording money taken offline > the list sorts by balance, and an amount above a balance or at zero cannot be saved
 
-### IP-45 · low · Opening a paid invoice in the portal shows an error, and each payment-method switch creates another Stripe payment
+### ~~IP-45 · low · Opening a paid invoice in the portal shows an error, and each payment-method switch creates another Stripe payment~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 The portal asks Stripe for a new payment as soon as any invoice opens, including paid ones. The server refuses with 'Invoice already paid', and the homeowner sees a red error next to 'This invoice has been paid. Thank you!'. Switching between Bank and Card also creates a new Stripe payment each time and leaves the old ones abandoned.
 
@@ -1285,6 +1529,8 @@ The portal asks Stripe for a new payment as soon as any invoice opens, including
 
 ### IP-46 · low · Portal Wallet finds the Stripe customer by email, so clients who share an email see each other's saved cards
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 The Wallet looks up the Stripe customer by the client's email. Two clients of the same company who share an email address see, and can remove, each other's saved cards and bank accounts. A method saved while paying an invoice on a different Stripe customer doesn't show up.
 
 - **Where:** supabase/functions/client-portal/index.ts:1903 (wallet), :1944 (create_setup_intent), :1980 (delete_payment_method): stripe.customers.list({ email, limit: 1 })
@@ -1293,7 +1539,9 @@ The Wallet looks up the Stripe customer by the client's email. Two clients of th
 - **Claims:** `S-portal-wallet`
 - **Status (fix/portal):** Fixed; needs client-portal deployed. The wallet, create_setup_intent, delete_payment_method, create_deposit_payment_intent and the invoice payment path resolve the homeowner's Stripe customers with `resolvePortalStripeCustomers`: the customers the email returns plus the ones this CRM customer's customer_payment_methods rows and invoices name (up to 10 fetched, the rest hidden and logged, never a 503), judged by _shared/portal-stripe-customer.ts. A customer stamped with another CRM customer's id, referenced by another CRM customer, or found only by an email another CRM customer of the company shares is excluded. Every customer the portal creates is stamped `metadata.customer_id`. A delete is refused unless the method is on an owned customer. A deposit is minted only on an owned customer the email list returns (or a new one), so decline_quote's listing always sees it (QT-02). The invoice path reuses an owned customer instead of creating one per invoice. Product choice: an ambiguous legacy customer is hidden and the homeowner re-adds the card. Follow-up, not fixed here: the office paths (manage-invoices, generate-recurring-invoices, collect-deposit) still pick or create Stripe customers by email.
 
-### IP-47 · low · Searching the invoice list by invoice number finds nothing
+### ~~IP-47 · low · Searching the invoice list by invoice number finds nothing~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Every row shows '#<invoice number>', but search only looks at the customer name, description and internal id. Typing the number the office sees (for example 1997) returns no results.
 
@@ -1303,7 +1551,9 @@ Every row shows '#<invoice number>', but search only looks at the customer name,
 - **Claims:** `S-invoices-list-search`, `T-invoices-office-0`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: desktop › the list labels every status, counts what it shows, and its search, sort and date window work
 
-### IP-48 · low · The Payments tab's 'Partially refunded' and 'Pending' filters show nothing
+### ~~IP-48 · low · The Payments tab's 'Partially refunded' and 'Pending' filters show nothing~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The Payments tab filter looks for status names that invoices never have ('partial_refund', 'disputed', 'failed'). Choosing 'Partially refunded' always shows an empty list, and part-paid invoices match no filter except All.
 
@@ -1312,7 +1562,9 @@ The Payments tab filter looks for status names that invoices never have ('partia
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-invoices-payments-ledger-list`
 
-### IP-49 · low · The charge detail page loses the customer's address when two clients share an email
+### ~~IP-49 · low · The charge detail page loses the customer's address when two clients share an email~~
+
+**Status 2026-09-23:** Not a bug on a second reading of the code; no change.
 
 The charge detail page finds the customer's address by email with a single-row lookup. When two clients share that email, the lookup errors and the page shows no address.
 
@@ -1321,7 +1573,9 @@ The charge detail page finds the customer's address by email with a single-row l
 - **Confidence:** one reviewer only. Found by code reading.
 - **Claims:** `S-payment-detail-view`
 
-### IP-50 · low · The invoice's 'outstanding on other invoices' figure leaves out partially refunded invoices
+### ~~IP-50 · low · The invoice's 'outstanding on other invoices' figure leaves out partially refunded invoices~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The account balance printed on an invoice counts only sent and part-paid invoices. A partially refunded invoice that still has money owing is left out, so the customer's balance is understated (the test showed $40.00 instead of $70.00).
 
@@ -1333,6 +1587,8 @@ The account balance printed on an invoice counts only sent and part-paid invoice
 
 ### IP-57 · high · Collect Payment with a saved bank account reports an error, never credits the debit, and can debit the customer again
 
+**Status 2026-09-23:** Still open.
+
 Filed from the IP-11 code review. Collect Payment charged to a saved bank account answers 'processing', and the page shows that as a failure. The debit names no invoice, only the customer and the amount, so when it settles nothing credits it and the invoices keep reading owed. Collect Payment also never checks for a payment already in progress, so while a Charge ACH or an earlier Collect Payment debit is still clearing, a saved method or a Checkout bank payment there debits the customer again. Charge ACH now refuses while such a debit is clearing (IP-11), and the invoice page warns against charging again from Collect Payment, but once the debit settles uncredited, either button takes the money a second time.
 
 - **Where:** supabase/functions/manage-invoices/index.ts collect_payment (the saved-method intent's metadata is only type, customer_id and amounts; a non-succeeded intent answers success:false with error 'Payment processing'; no in-flight check before issueDraftsForCharge in the saved or Checkout branch; the Checkout session puts no metadata on its intent); supabase/functions/stripe-webhook/index.ts payment_intent.succeeded (credits only quote deposits and intents with invoice_id); src/pages/CollectPayment.tsx (throws on data.error)
@@ -1341,7 +1597,9 @@ Filed from the IP-11 code review. Collect Payment charged to a saved bank accoun
 
 ## Conversions, money chain, roles, dashboards and search
 
-### XC-01 · critical · An invoice made from a job bills the quote's optional add-ons that the customer never chose
+### ~~XC-01 · critical · An invoice made from a job bills the quote's optional add-ons that the customer never chose~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Pressing Create Invoice on a job that came from a quote copies every quote line at full price. That includes "[OPTIONAL]" add-ons that the quote left out of its total. Unless someone spots and deletes the line, the customer is overcharged (in the test, a $30 salt-cell upgrade nobody ordered).
 
@@ -1353,6 +1611,8 @@ Pressing Create Invoice on a job that came from a quote copies every quote line 
 
 ### XC-02 · high · A quote that already became a job can be turned into a second job
 
+**Status 2026-09-23:** Fixed in code on main. Live once its held migration is applied.
+
 On a quote that is already converted, Mark as Approved and Archive on the quote page, and bulk Archive on the Quotes list, overwrite its status with no check. That turns Convert to Job back on, and pressing it creates a second job for the same quote, so the same work can be scheduled and billed twice. Archiving also hides that the quote was ever converted.
 
 - **Where:** src/pages/QuoteDetail.tsx:228-244: updateStatus writes any status with no check on the current one. Mark as Approved (:662/:764) and Archive (:681/:783) are disabled only while `acting`. The only duplicate guard is status === 'converted' (:413-416, :646, :748). src/pages/Quotes.tsx:254 bulk-updates status 'expired' on any selected ids. jobs.quote_id has no unique index. The rerun at HEAD fails spec:1171 ('approved'), :1181 (2 jobs), :1195, :1203 and :1234.
@@ -1361,7 +1621,9 @@ On a quote that is already converted, Mark as Approved and Archive on the quote 
 - **Claims:** `T-chain-conversions-money-6`, `T-chain-conversions-money-7`, `S-chain-quote-to-job`, `S-chain-quote-manual-status`, `S-quote-detail-convert-to-job`, `S-quote-detail-mark-approved`, `S-quotes-list-bulk-archive`, `S-quote-detail-archive`, `S-chain-quote-bulk-archive`
 - **Tests:** e2e/chain-conversions-money.spec.ts > quote -> job (desktop) > one quote, one job: the manager's conversion, then Approved, Archive, bulk Archive and ?quoteId= each reopen it (chromium)
 
-### XC-03 · high · An invoice made from a job charges too little sales tax when the quote had a deposit
+### ~~XC-03 · high · An invoice made from a job charges too little sales tax when the quote had a deposit~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The automatic "Less: Deposit already paid" credit goes in as an ordinary line before tax is worked out, so tax is charged on the price minus the deposit. With a $50 deposit at 7%, the invoice comes out $3.50 short. That tax is owed but never collected. A percent discount is also taken from the reduced amount.
 
@@ -1371,7 +1633,9 @@ The automatic "Less: Deposit already paid" credit goes in as an ordinary line be
 - **Claims:** `T-chain-conversions-money-3`, `T-chain-conversions-money-5`, `S-chain-invoice-quote-money-carry`
 - **Tests:** e2e/chain-conversions-money.spec.ts > job -> invoice (desktop and phone) > Create Invoice from the job page bills the quote: optional lines, tax before the deposit, and a draft that should not mark the job invoiced (chromium, mobile)
 
-### XC-04 · high · Any company's owner can start the monthly recurring-invoice run for every company
+### ~~XC-04 · high · Any company's owner can start the monthly recurring-invoice run for every company~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 The recurring-billing function lets in any logged-in owner, including a brand-new self-serve signup. It then bills every company's configs due today, not just the caller's, and returns other companies' config ids and error text. A manual call that overlaps the scheduled run can create and send duplicate invoices, because "already billed this month" is checked before the Stripe calls and recorded after them. Separately, when finalizing or sending fails, the config is still marked done, so that customer isn't billed again that month.
 
@@ -1380,7 +1644,9 @@ The recurring-billing function lets in any logged-in owner, including a brand-ne
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-recurring-invoice-generation`
 
-### XC-05 · high · Converting a work order to a job drops the customer's reported problem, and the job's Instructions box never saves
+### ~~XC-05 · high · Converting a work order to a job drops the customer's reported problem, and the job's Instructions box never saves~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Convert to Job copies the work order's description into the job's Instructions field, but that field is never saved. The job's description is built only from its line items, so the new job has no record of what the customer reported. The Instructions box on Edit Job has the same flaw: anything typed there is silently thrown away.
 
@@ -1392,6 +1658,8 @@ Convert to Job copies the work order's description into the job's Instructions f
 
 ### XC-06 · high · Customer payments on emailed Stripe invoices never reach the payments ledger, so the app refuses to refund them
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 This covers invoices sent with Save and Send or by the monthly recurring run. When the customer pays one, the webhook marks the invoice paid but writes no payment record. The Payments page shows no payment date or method for it. Pressing Refund fails with "Charge not found for this account".
 
 - **Where:** supabase/functions/stripe-webhook/index.ts:2633-2687: the invoice.paid / invoice.payment_succeeded branch only runs UPDATE invoices {status, amount_paid, paid_at} and never inserts into payments. supabase/functions/manage-invoices/index.ts:3008-3060: refund_charge proves ownership only from payments (by charge id, then by payment intent) and otherwise returns 404. src/pages/Payments.tsx:227-240 reads the ledger for payment date and method.
@@ -1400,6 +1668,8 @@ This covers invoices sent with Save and Send or by the monthly recurring run. Wh
 - **Claims:** `S-webhook-hosted-invoice-paid`
 
 ### XC-07 · high · Deleting a job's only invoice leaves the job marked Invoiced, so it never shows as needing an invoice
+
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
 
 Creating any invoice, even a draft, moves the job to Invoiced. Deleting that invoice never moves it back. The finished job then has no invoice but never shows Requires Invoicing on the job page, in the Jobs list filter or on the Home pipeline, so the work can go unbilled.
 
@@ -1411,6 +1681,8 @@ Creating any invoice, even a draft, moves the job to Invoiced. Deleting that inv
 
 ### XC-08 · high · Deleting a staff member who has clocked hours fails, but only after their jobs, team spots and activity history are already wiped
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 Removing a user first unassigns their jobs, pools and work orders, cancels their visits, and deletes their job-team memberships and activity log. Only then does it try to delete the person. Anyone with a time entry can't be deleted (the database blocks it), so the owner gets a failure message. The person is still on the team, but with no work assigned, nothing on their route and their history gone.
 
 - **Where:** supabase/functions/delete-users/index.ts:89-94 cancels visits. :104-135 is one unchecked Promise.all that nulls assignments and deletes job_team_members, activity_log, push_tokens and integrations. :145 ignores the result of the profile delete, and :154 deletes the auth user. supabase/migrations/20260828120251_job_time_entries.sql:80-85: agent_id references profiles ON DELETE RESTRICT.
@@ -1418,7 +1690,9 @@ Removing a user first unassigns their jobs, pools and work orders, cancels their
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-jobs-user-removal-cleanup`
 
-### XC-09 · high · Editing a work order and saving unlinks it from its pool
+### ~~XC-09 · high · Editing a work order and saving unlinks it from its pool~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The edit form loads the pool from a column that work orders don't have (location_id), so the pool picker always starts on the client's address. Saving any change, even just the title, writes an empty pool. The work order loses its pool link, and any later quote or job converted from it loses it too.
 
@@ -1427,7 +1701,9 @@ The edit form loads the pool from a column that work orders don't have (location
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-chain-wo-to-quote`
 
-### XC-10 · high · Internal invoice notes, card-decline reasons and dispute details are shown to the homeowner
+### ~~XC-10 · high · Internal invoice notes, card-decline reasons and dispute details are shown to the homeowner~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The invoice form's notes box says "Internal notes will only be seen by your team", but the client portal prints that text on the homeowner's invoice. The Stripe webhook also appends "Payment failed: <decline reason>" and "Dispute opened: <reason> (Amount: $X)" to the same notes, so the customer sees those too.
 
@@ -1436,7 +1712,9 @@ The invoice form's notes box says "Internal notes will only be seen by your team
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-webhook-payment-failed-dispute-notes`
 
-### XC-11 · medium · A work order that was already converted can be converted again
+### ~~XC-11 · medium · A work order that was already converted can be converted again~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Convert to Quote and Convert to Job stay in the work order's menus (desktop and phone) after it has been converted, and neither form checks the work order's status. A second quote or job gets created for the same request, which inflates quote counts, pipeline money and the conversion rate. The page doesn't even say Converted (the status picker shows its placeholder) or link to the existing quote.
 
@@ -1447,6 +1725,8 @@ Convert to Quote and Convert to Job stay in the work order's menus (desktop and 
 - **Tests:** e2e/chain-conversions-money.spec.ts > work order -> quote (desktop) > Convert to Quote carries the link and the property, should not leak the lead's contact lines, and should refuse a second conversion (chromium)
 
 ### ~~XC-12 · medium · Bulk-archiving a pool erases the service address from its finished, billed and trashed jobs, and Unarchive doesn't restore it~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 **Fixed 2026-09-17 (fix/shell-dashboards-exports).** Product decision (owner may override): bulk Archive now unassigns the pool only from live open jobs (unscheduled, scheduled, in_progress, not trashed); complete, invoiced, cancelled and trashed jobs keep their service address. The dialogs and toast say so, including that Unarchive does not reassign the open jobs it unassigned. Alternatives: drop the unlink entirely (relax chain-conversions-money.spec.ts's PATCH check) or cancel open jobs as client archive does. Production had nothing to restore (0 closed or trashed jobs with no pool). Marker removed.
 
@@ -1460,6 +1740,8 @@ Archiving pools from the Pools list clears the pool from every job at that pool,
 
 ### ~~XC-13 · medium · Global Search finds almost nothing for office and read-only staff, and technicians can't find work orders assigned to them that have no pool~~
 
+**Status 2026-09-23:** Already fixed on main by an earlier change.
+
 **Fixed 2026-09-17 (fix/shell-dashboards-exports).** Only technicians are fenced. A technician's Search reads work orders assigned to them as well as those at their pools, and scopes pools by any active route assignment (`route_assignments!inner`) instead of the view's oldest-assignment agent. Every Search cache key now carries the signed-in user, so one person's results are never served to the next sign-in on the device. Visibility note (owner may override): office and read-only seats now get company-wide Clients, Pools and Search results, as RLS and their role description allow; Quotes, Jobs and Invoices stay owner and dispatcher lists. The Customers.tsx and Pools.tsx hunks are separable if only the Search change is wanted. Marker removed; a desktop test for an office seat was added.
 
 Search treats everyone who isn't an owner or manager as a technician and limits them to their assigned pools. Office and read-only staff normally have no assigned pools, so their Clients and Work Orders results come back empty. Technicians only see work orders at their assigned pools, so one assigned to them at a customer's address with no pool can never be found.
@@ -1470,7 +1752,9 @@ Search treats everyone who isn't an owner or manager as a technician and limits 
 - **Claims:** `T-roles-shell-dashboards-search-34`, `S-wo-global-search`
 - **Tests:** e2e/roles-shell-dashboards-search.spec.ts > global search > the owner finds live records by tag; a technician gets Jobs and their own unplaced work order (chromium)
 
-### XC-14 · medium · Read-only staff are shown create and edit buttons that always fail, and a refused work order status change still says "Status updated"
+### ~~XC-14 · medium · Read-only staff are shown create and edit buttons that always fail, and a refused work order status change still says "Status updated"~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The Read-only role is described as "Can view and run reports. Cannot change anything." Yet those users are still offered Client and Work order in the desktop '+' menu, New Work Order, the work order status picker, Archive and Convert, the whole New Job form, Clock In, photo Upload, Add note and Schedule Visit. The database refuses every one. The status picker is the worst case: the refusal comes back silently and the page says "Status updated" while nothing changed.
 
@@ -1482,6 +1766,8 @@ The Read-only role is described as "Can view and run reports. Cannot change anyt
 
 ### ~~XC-15 · medium · Report CSV exports let text starting with = run as a spreadsheet formula~~
 
+**Status 2026-09-23:** Already fixed on main by an earlier change.
+
 **Fixed 2026-09-17 (fix/shell-dashboards-exports).** New shared helper src/lib/csv.ts (`csvCell`, `csvLine`, `stripCsvFormulaGuard`) puts a ' before a cell starting with = + - @, tab or carriage return, leaving plain numbers alone. Reports, the report tabs, Clients, Invoices, the job-costs CSV, the product catalog and both admin import/export screens use it; the importers strip the guard so their own files read back exactly. WO-06 (Requests.tsx, work-orders lane) should import `csvLine` from src/lib/csv.ts rather than add its own helper. Marker removed. The Service Cost column in the admin and Import Data exports is still wrong for most pools, a separate unit defect filed as XC-31; the formula guard does not change it.
 
 Export Report puts each cell in quotes but doesn't neutralise a leading = + - or @. A work order title, job title or quote subject that starts with "=" runs as a live formula when the file is opened in Excel or Google Sheets. Homeowners can create work orders with any title from the client portal, so text from outside the company reaches the owner's spreadsheet.
@@ -1492,7 +1778,9 @@ Export Report puts each cell in quotes but doesn't neutralise a leading = + - or
 - **Claims:** `T-roles-shell-dashboards-search-35`, `S-jobs-report-export`
 - **Tests:** e2e/roles-shell-dashboards-search.spec.ts > report exports > Export Report writes the four CSVs, safely and in the words the app uses (chromium)
 
-### XC-16 · medium · Setting a job's price or cost to $0 doesn't save, and the old amount comes back
+### ~~XC-16 · medium · Setting a job's price or cost to $0 doesn't save, and the old amount comes back~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 Saving a job whose total price (or cost) is $0 sends an empty amount. The database trigger that keeps dollars and cents in step ignores an empty dollar value and copies the old cents back, so the job keeps its previous price. That old price shows on the job, in reports and in Edit Job, and Create Invoice uses it when the job has no quote lines.
 
@@ -1502,6 +1790,8 @@ Saving a job whose total price (or cost) is $0 sends an empty amount. The databa
 - **Claims:** `S-chain-jobs-money-trigger`
 
 ### ~~XC-17 · medium · Technicians, office and read-only staff see the company's revenue, net profit and who owes money on Home~~
+
+**Status 2026-09-23:** Fixed on main.
 
 **Fixed 2026-09-17 (fix/shell-dashboards-exports).** Product decision (owner may override): Home draws the line Quotes, Invoices and Payments already draw. Owners and dispatchers keep everything. Office, technician and read-only seats get no Revenue section, no list_payouts call, and a Workflow pipeline with its counts and links but no dollars. HomeDashboard passes the role into fetchHomeDashboard and its query key, so those seats no longer read invoices, expenses, quotes, jobs or work orders for Home at all, and owners no longer read the three visit counts only the technician card shows. This is presentation, not a fence: workflow_pipeline_summary and RLS still let every staff role read the cents and rows, on purpose (20260827120000_role_fence_in_the_database.sql). Left for the owner: managers still see Net Profit and Expenses on Home although Reports is admin-only, and the pipeline's Quotes and Invoices links still send the other roles to pages that bounce them back to Home. Marker removed.
 
@@ -1515,6 +1805,8 @@ Home never checks the user's role before showing money. A technician sees compan
 
 ### XC-18 · medium · The Home pipeline counts $0 for jobs that weren't created from a quote
 
+**Status 2026-09-23:** Fixed in code on main. Live once its held migration is applied.
+
 The Jobs row of the Home pipeline (Requires invoicing, Active and Unscheduled dollars) adds up only the linked quote's total. Every job created directly with its own price counts as $0, so Home understates job value. In the test, a $9,000,000 active job added nothing.
 
 - **Where:** supabase/migrations/20260828010258_workflow_pipeline_summary.sql:62-78 sums qt.amount_total through a LEFT JOIN on quotes, under the comment "A job carries no price of its own". No later migration redefines it. src/pages/JobCreate.tsx:578 saves the job's own price, and 20260828120405_jobs_money_single_truth.sql makes estimated_cost_cents the authoritative value. The rerun at HEAD fails spec:1205 (expected >= 900000000, got 2800725).
@@ -1525,6 +1817,8 @@ The Jobs row of the Home pipeline (Requires invoicing, Active and Unscheduled do
 
 ### XC-19 · medium · The Home pipeline's Overdue work orders count ignores the schedule, so new work orders never show as overdue
 
+**Status 2026-09-23:** Fixed in code on main. Live once its held migration is applied.
+
 The pipeline treats a work order as overdue only by its due_date, a field nothing in the app ever fills in. The Open items section and the Work Orders page use the scheduled date instead, so a new work order that was scheduled days ago never counts as overdue on the pipeline.
 
 - **Where:** supabase/migrations/20260828010258_workflow_pipeline_summary.sql:43-46 uses `w.due_date < current_date`. Nothing writes work_orders.due_date: the RequestCreate insert, the RequestDetail updates and client-portal create_request set only scheduled_date. src/pages/HomeDashboard.tsx:177 counts overdue by scheduled_date. The e2e soft check at spec:1196 passes only because it asserts a company-wide count >= 1, which older rows can satisfy; the test's own work order is seeded with scheduled_date only.
@@ -1532,7 +1826,9 @@ The pipeline treats a work order as overdue only by its due_date, a field nothin
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-chain-pipeline-home`
 
-### XC-20 · medium · The Manage Team "Create quotes / jobs / invoices" switches do nothing, though the screen says the database enforces them
+### ~~XC-20 · medium · The Manage Team "Create quotes / jobs / invoices" switches do nothing, though the screen says the database enforces them~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Manage Team says every toggle is "enforced in the database... turning one off blocks the action even outside the app." But no current database rule checks these grants, owners and managers bypass them in the app, and New Job already requires owner or manager. Flipping a switch changes nothing: a technician with Create jobs turned off can still insert jobs through the API. Owners are given false confidence about who can create money records.
 
@@ -1541,7 +1837,9 @@ Manage Team says every toggle is "enforced in the database... turning one off bl
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-rp-permission-keys-not-enforced`, `S-roles-office-reporter-permission`
 
-### XC-21 · low · A visit can be linked to a job that doesn't exist
+### ~~XC-21 · low · A visit can be linked to a job that doesn't exist~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 visits.job_id has no foreign key, so the database accepts a visit linked to a made-up job id (or another company's job id). Every other link the test checked refuses that. The app's own Schedule Visit dialog only writes real job ids, so reaching this takes a direct API call.
 
@@ -1551,7 +1849,9 @@ visits.job_id has no foreign key, so the database accepts a visit linked to a ma
 - **Claims:** `T-chain-conversions-money-22`
 - **Tests:** e2e/chain-conversions-money.spec.ts > database contracts > links refuse rows that do not exist, the jobs money trigger owns cents, and document numbers only go up (chromium)
 
-### XC-22 · low · A voided invoice still counts as having billed the job
+### ~~XC-22 · low · A voided invoice still counts as having billed the job~~
+
+**Status 2026-09-23:** Fixed on main.
 
 The job page shows Requires Invoicing only when a completed job has no invoices at all, and the Jobs list counts void invoices as billing too. A job whose only invoice was voided and then set back to Completed is never flagged there, while the Home pipeline, which goes by job status, does count it.
 
@@ -1561,7 +1861,9 @@ The job page shows Requires Invoicing only when a completed job has no invoices 
 - **Claims:** `T-chain-conversions-money-20`, `S-jobs-billing-invoices-tab`
 - **Tests:** e2e/chain-conversions-money.spec.ts > invoices against job state (desktop) > invoice outcomes: a deleted draft, a void invoice and a trashed job should each leave the job in the right state (chromium)
 
-### XC-23 · low · Converting a work order with no client sends "null" as the client and fails with a misleading error
+### ~~XC-23 · low · Converting a work order with no client sends "null" as the client and fails with a misleading error~~
+
+**Status 2026-09-23:** Already fixed on main by an earlier change.
 
 For a work order without a client, such as a walk-in lead, Convert to Job and Convert to Quote put customer=null in the link. The form treats the text "null" as a chosen client, so it skips "Choose a client for this job". Saving then fails with a database error suggesting the record was deleted, and reloading repeats it.
 
@@ -1573,6 +1875,8 @@ For a work order without a client, such as a walk-in lead, Convert to Job and Co
 
 ### ~~XC-24 · low · Home's Open items list doesn't mark partly paid invoices Past due~~
 
+**Status 2026-09-23:** Fixed on main.
+
 **Fixed 2026-09-17 (fix/shell-dashboards-exports).** OUTSTANDING (sent or partial) is now module-scope, and the Open items invoice row marks Past due with `OUTSTANDING.includes(inv.status)`. The same sent-only test in the uninvoiced-monthly exclusion (a customer with a partly paid invoice this month counted as unbilled) is fixed too; that panel is still switched off. src/pages/Index.tsx has the same logic but is not routed anywhere and was left alone. Covered by src/pages/__tests__/HomeDashboard.roles.test.tsx.
 
 The recent-invoices list in Open items includes partly paid invoices, but the red Past due marker only appears on invoices with status Sent. A late, partly paid invoice shows no marker, although the "N past due" count right below includes it.
@@ -1583,6 +1887,8 @@ The recent-invoices list in Open items includes partly paid invoices, but the re
 - **Claims:** `S-chain-home-open-items`
 
 ### ~~XC-25 · low · Home's Open items section is turned on for two hardcoded people only, but its data loads for everyone~~
+
+**Status 2026-09-23:** Fixed on main.
 
 **Fixed 2026-09-17 (fix/shell-dashboards-exports).**
 - Product decision (owner may override): Open items is back on 9b5722e's role gate, so every tenant's owners and dispatchers see it. The two user ids, which matched 0 of 26 production accounts, are gone from src and e2e, and nobody else runs its reads.
@@ -1600,7 +1906,9 @@ Open items (new and overdue work orders, pending quotes) appears only for two sp
 - **Claims:** `T-roles-shell-dashboards-search-33`
 - **Tests:** e2e/roles-shell-dashboards-search.spec.ts > Home by role > the tenant owner gets Open items, or Home stops paying for reads nobody sees (chromium)
 
-### XC-26 · low · If marking the work order Converted fails after a quote is saved, nobody is told
+### ~~XC-26 · low · If marking the work order Converted fails after a quote is saved, nobody is told~~
+
+**Status 2026-09-23:** Fixed on main.
 
 After saving a quote made from a work order, the app marks the work order Converted without checking whether that worked. If the update fails, the user still sees "Quote saved as draft" and the work order stays open, ready to be converted again. The job form already warns in the same situation.
 
@@ -1610,7 +1918,9 @@ After saving a quote made from a work order, the app marks the work order Conver
 - **Claims:** `T-chain-conversions-money-16`, `S-wo-convert-to-quote`, `S-chain-wo-to-quote`
 - **Tests:** e2e/chain-conversions-money.spec.ts > work order -> quote (desktop) > Convert to Quote carries the link and the property, should not leak the lead's contact lines, and should refuse a second conversion (chromium)
 
-### XC-27 · low · In the iOS app, CSV downloads do nothing
+### ~~XC-27 · low · In the iOS app, CSV downloads do nothing~~
+
+**Status 2026-09-23:** Fixed on main.
 
 Download Job Costs CSV and every Reports > Export Report file are saved by clicking a hidden download link, which the iOS app's web view ignores. Nothing is saved and no message appears. The app already has a saveBlob helper that opens the share sheet for exactly this case.
 
@@ -1620,7 +1930,9 @@ Download Job Costs CSV and every Reports > Export Report file are saved by click
 - **Claims:** `T-roles-shell-dashboards-search-37`, `S-rp-job-costs-csv-ios`, `S-jobs-report-export`, `S-quotes-report-export`, `S-invoices-report-export`
 - **Tests:** e2e/roles-shell-dashboards-search.spec.ts > iOS shell print and download > Download Job Costs CSV goes through the share sheet, not a bare <a download> (mobile)
 
-### XC-28 · low · In the iOS app, Print / Save PDF on quotes, jobs and invoices does nothing
+### ~~XC-28 · low · In the iOS app, Print / Save PDF on quotes, jobs and invoices does nothing~~
+
+**Status 2026-09-23:** Fixed on main.
 
 On a quote, Print or Save PDF asks for a new window, which the iOS app refuses, and then gives up without a word. On jobs and invoices, Print calls the browser's print function, which the iOS web view ignores. The person taps Print and nothing happens, with no message.
 
@@ -1631,6 +1943,8 @@ On a quote, Print or Save PDF asks for a new window, which the iOS app refuses, 
 - **Tests:** e2e/roles-shell-dashboards-search.spec.ts > iOS shell print and download > Print or Save PDF on a quote tells the person something when no print window opens (mobile); e2e/roles-shell-dashboards-search.spec.ts > iOS shell print and download > the phone work order, job and invoice print entries exist and avoid window.print (mobile)
 
 ### ~~XC-29 · low · The Reports figure 'Avg days in stage' for Work Order to Quote grows whenever a converted work order is edited later~~
+
+**Status 2026-09-23:** Fixed on main.
 
 **Fixed 2026-09-17 (fix/shell-dashboards-exports).** Reports reads each work order with `quotes(created_at), jobs(created_at)` and times a conversion to the first quote or job made from it (new src/lib/work-order-conversion.ts). QuoteCreate and JobCreate record that link before they flip the order to converted, and nothing else converts one, so no column or migration was needed. Converted orders with nothing linked (46 of 57 in production, all seed data) are left out of the average rather than timed by their last edit; a job older than its order counts as 0 days. The Insights 'Lead conversion time' card shows this same work-order figure under a lead label; the label was not changed. New e2e: report exports > Work Order → Quote times a conversion to the quote it became, which runs the real embed through PostgREST before substituting the body.
 
@@ -1643,6 +1957,8 @@ Time to conversion is measured as last-updated minus created. Any later change t
 
 ### XC-30 · low · The invoice server accepts an invoice for a job that is in the trash
 
+**Status 2026-09-23:** Fixed in code on main. Live once the edge functions listed in the release notes are deployed.
+
 The invoice screen blocks a trashed job, but the invoice function doesn't check. A direct call or a stale tab creates an invoice linked to a deleted job, against the app's own message that a trashed job must be restored before it can be invoiced.
 
 - **Where:** supabase/functions/manage-invoices/index.ts:415-421 inserts `job_id: job_id || null` with no deleted_at check. Only the job-status step at :466-477 filters deleted_at. The rerun at HEAD fails spec:1708 (create returned 200) and :1711. A separate code-reading claim (S-chain-trash-fence-invoice) judged this unreachable in normal use, hence low.
@@ -1652,6 +1968,8 @@ The invoice screen blocks a trashed job, but the invoice function doesn't check.
 - **Tests:** e2e/chain-conversions-money.spec.ts > invoices against job state (desktop) > invoice outcomes: a deleted draft, a void invoice and a trashed job should each leave the job in the right state (chromium)
 
 ### XC-31 · critical · A pool's price is stored in dollars but the app reads it as cents, so most pools show, invoice and export 1/100 of their rate
+
+**Status 2026-09-23:** Still open.
 
 The `locations` compat view projects a pool's price as `round(sa.rate_cents / 100.0, 2) as service_cost`, which is dollars, and its triggers write `rate_cents = round(service_cost * 100)`. The app reads and writes `service_cost` as cents everywhere. Production (read-only, 2026-09-17) has 1434 pools with a price; 1350 of them are between 0.01 and 999.99 (tenant b3e9ffcb 1107, 533b743b 231, a76a9451 12) and 84 are 1000 or more. For the 722 pools with an active agreement and invoices, the median invoice amount matches rate_cents read as true cents for 517 and matches a 100x rate for none, in every bucket (below and above 1000, touched before and after the 2026-08-02 compat cutover). So nearly all stored rates are true cents and the view is right to project dollars: the app shows a $150 pool as $1.50 and prefills invoices, forecasts and exports at 1/100. The screens that bill do the same. Payments' Subscribe and Payment link dialogs prefill the monthly price at 1/100 and send it as `price_override`, which manage-invoices bills exactly as entered, so an owner who accepts the prefill sets up a $1.60/month Stripe subscription for a $160 pool. The Recurring form on Invoices prefills 1/100 of the rate, saves it as the config's amount, and generate-recurring-invoices bills that amount every month. With no override, as from the enrollment link on InvoiceCreate, create_subscription and create_subscription_link bill `service_cost` read as cents: 1/100 of the rate, or a non-integer amount Stripe rejects. Rows the app writes itself store rate_cents 100x too large, and they can't be told apart from the rest by value.
 
@@ -1665,6 +1983,8 @@ Nothing has been billed wrong yet (read-only, 2026-09-17). There are 0 recurring
 - **Claims:** `S-review-service-cost-units`
 
 ### ~~XC-32 · high · After signing out, the next person to sign in on the same device is shown the previous person's cached lists, even from another company~~
+
+**Status 2026-09-23:** Fixed on main.
 
 **Fixed 2026-09-17 (fix/shell-dashboards-exports).** AuthProvider now clears the React Query cache when an auth event names someone other than the person the cache was filled for, or nobody: a sign-out, or someone else signing in with no sign-out in between. It does this on the auth event rather than only in signOut(), because ForcePasswordChange and a revoked refresh token sign out without going through it. A token refresh for the same person, and a refresh that fails out of signal, keep the cache. Search's user-scoped query keys (XC-13) stay as a second fence. New unit test src/hooks/__tests__/useAuth.cache-handover.test.tsx; no e2e, since proving it end to end needs a second company's sign-in in the same tab.
 
