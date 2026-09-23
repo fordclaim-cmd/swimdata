@@ -979,7 +979,7 @@ test.describe("quote builder, desktop", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-builder-1: the create form never writes quotes.subtotal_cents or tax_cents, and 'Create new item' writes the sale price as the catalog cost without linking the line to the new item",
+      "Known bug T-quote-builder-1: 'Create new item' writes the sale price as the catalog cost without linking the line to the new item",
     );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
@@ -1074,10 +1074,9 @@ test.describe("quote builder, desktop", () => {
     expect(quote.discount_amount).toBe(discount);
     expect(Number(quote.tax_rate)).toBe(7);
     expect(quote.amount_total, "amount_total = (non-optional subtotal - discount) x 1.07").toBe(total);
-    expect.soft(quote.tax_cents, "quotes.tax_cents is never written by the form").toBe(tax);
-    expect
-      .soft([subtotal, subtotal - discount], "quotes.subtotal_cents is never written by the form")
-      .toContain(quote.subtotal_cents);
+    // quotes.subtotal_cents and tax_cents are not checked: no app path maintains
+    // them and nothing in the app reads them. The job page derives its subtotal
+    // from the quote's lines (QT-18).
 
     const lines = await linesOf(owner.api, quote.id);
     expect(lines.map((l) => l.sort_order), "sort_order must follow the drag").toEqual([0, 1, 2]);
@@ -1376,10 +1375,6 @@ test.describe("quote builder, desktop", () => {
   test("the company default deposit is applied, a dollar deposit above the total is blocked, and the deposit is saved in full", async ({
     browser,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-9: the create form never writes quotes.deposit_required_cents, so a job made from the quote never shows its deposit",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const page = await openPage(browser, "owner");
@@ -1431,9 +1426,9 @@ test.describe("quote builder, desktop", () => {
     expect(quote.deposit_type).toBe("percent");
     expect(Number(quote.deposit_value)).toBe(50);
     expect(quote.amount_total).toBe(20000);
-    expect
-      .soft(quote.deposit_required_cents, "deposit_required_cents is never written, so the job never shows the deposit")
-      .toBe(10000);
+    // quotes.deposit_required_cents is not checked: nothing maintains or reads it.
+    // The job page derives the deposit from these terms (QT-18); the job-page
+    // test in quote-delivery-deposits-portal.spec.ts holds it to that.
   });
 
   test("a two-row payment schedule with a required deposit is stored, not dropped", async ({ browser }) => {

@@ -2,7 +2,7 @@ import { useState, useMemo, useEffect, useRef } from "react";
 import { logActivity } from "@/lib/activity-log";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useTelHref } from "@/hooks/use-phone-href";
-import { useNavigate, useSearchParams, Link } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams, Link } from "react-router-dom";
 
 import { supabase } from "@/integrations/supabase/client";
 import { paginateAll } from "@/lib/paginate";
@@ -11,19 +11,28 @@ import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { format } from "date-fns";
-import { Wrench, Plus, Trash2, Clock, ChevronDown, Mail, MessageSquare, Copy, X, MapPin, Phone as PhoneIcon, Check, AlertTriangle, Loader2 } from "lucide-react";
+import { Wrench, Plus, Trash2, Clock, ChevronDown, Mail, MessageSquare, Copy, X, MapPin, Phone as PhoneIcon, Check, AlertTriangle, Loader2, Lock } from "lucide-react";
 import { cn } from "@/lib/utils";
 import ProductServicePicker from "@/components/ProductServicePicker";
 import LineItemPickerSheet from "@/components/LineItemPickerSheet";
-import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
+import { useProductsServices, useInvalidateProductsServices, productCost, productPrice } from "@/hooks/use-products-services";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import CustomerCombobox from "@/components/CustomerCombobox";
 import { reportDbError } from "@/lib/db-errors";
 import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { fetchRouteTechs } from "@/lib/route-techs";
+import {
+  catalogRowFromJobLine,
+  jobDescriptionOnSave,
+  jobMoneyCentsOnSave,
+  jobStatusOnSave,
+  summaryLineFromJob,
+} from "@/lib/job-form";
+import { jobTeam, leadOnSave, teamRowChanges } from "@/lib/job-team";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { checkWorkOrderConvertible } from "@/lib/work-order-convertible";
 import { uuidParam } from "@/lib/work-order-rules";
+import { JOB_ACTION_UNAVAILABLE } from "@/components/job/job-action-reasons";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -144,16 +153,35 @@ function SalespersonField({
   );
 }
 
+/**
+ * Every navigation to /jobs/new mounts a fresh form, keyed by the location.
+ * The route keeps the same component instance across its own navigations, so
+ * without this "Save and Create Another" (and the notices' "Start a blank job")
+ * would land on a form still holding the last job's title, lines and any
+ * request or quote prefill. Nothing typed for one job carries into the next.
+ */
 export default function JobCreate() {
+  const location = useLocation();
+  return <JobCreateForm key={location.key} />;
+}
+
+function JobCreateForm() {
   const navigate = useNavigate();
   const isMobile = useIsMobile();
   const [searchParams] = useSearchParams();
-  const { user } = useAuth();
+  const { user, isAdmin, isManager } = useAuth();
   const { toast } = useToast();
 
   const editId = searchParams.get("edit") || "";
   const cloneId = searchParams.get("clone") || "";
   const isEditMode = !!editId;
+  // Changing an EXISTING job is for admins and managers, the same rule as the
+  // job page's Edit Job. This route used to hand any role the full editor from
+  // a typed URL, with Save and Delete. Creating and copying stay open to staff:
+  // a technician converts a work order to a job and makes a similar job from
+  // the field.
+  const canManage = isAdmin || isManager;
+  const editRefused = isEditMode && !canManage;
   // uuidParam: a stale or typed link can carry customer=null, and the string
   // 'null' passed the client check and failed at the insert as a bad uuid.
   const preselectedCustomerId = uuidParam(searchParams.get("customer"));
@@ -174,16 +202,13 @@ export default function JobCreate() {
   const [salespersonId, setSalespersonId] = useState("");
   const [teamPopoverOpen, setTeamPopoverOpen] = useState(false);
 
-  // Schedule
+  // Schedule. A job stores a start date and a start time and nothing else; the
+  // End date, End time and "Remind me to invoice" controls this form used to
+  // show were never saved and nothing reads them (JB-13).
   const [scheduledDate, setScheduledDate] = useState(format(new Date(), "yyyy-MM-dd"));
-  const [endDate, setEndDate] = useState("");
   const [startTime, setStartTime] = useState("");
-  const [endTime, setEndTime] = useState("");
   const [scheduleLater, setScheduleLater] = useState(false);
   const [anytime, setAnytime] = useState(false);
-
-  // Billing
-  const [remindInvoice, setRemindInvoice] = useState(true);
 
   // Line items
   const [lineItems, setLineItems] = useState<LineItem[]>([
@@ -197,12 +222,38 @@ export default function JobCreate() {
   const { data: products = [] } = useProductsServices();
   const invalidateProducts = useInvalidateProductsServices();
 
+  // "Create new item" saves the line the office typed, at its PRICE. It used to
+  // send the line's cost as the catalog price, so every later pick of the item
+  // billed the client at cost; catalogRowFromJobLine says more.
   const saveNewProduct = useMutation({
-    mutationFn: async ({ name, description, unitCost }: { name: string; description: string; unitCost: number }) => {
-      const { error } = await supabase.from("products_services").insert({ name, description: description || null, unit_cost: unitCost || null, unit_price_cents: Math.round((unitCost || 0) * 100) });
+    mutationFn: async ({ name, description, unitCost, unitPrice }: { name: string; description: string; unitCost: number; unitPrice: number }) => {
+      const row = catalogRowFromJobLine({ name, description, unitCost, unitPrice });
+      // Keys spelled out rather than passing `row`, so the schema audit can
+      // still check every column this writes.
+      const { error } = await supabase.from("products_services").insert({
+        name: row.name,
+        description: row.description,
+        type: row.type,
+        unit_cost: row.unit_cost,
+        unit_cost_cents: row.unit_cost_cents,
+        unit_price_cents: row.unit_price_cents,
+      });
       if (error) throw error;
     },
-    onSuccess: () => invalidateProducts(),
+    onSuccess: (_data, { name }) => {
+      invalidateProducts();
+      toast({ title: "Saved to catalog", description: `"${name}" added to your products & services.` });
+    },
+    // The line stays on this job either way; only the catalog copy was refused,
+    // which is by design for a technician. Without this the refusal was silent
+    // and the item simply never turned up in the catalog.
+    onError: (err) => {
+      toast({
+        title: "Kept on this job, but not saved to your catalog",
+        description: reportDbError("JobCreate catalog insert", err),
+        variant: "destructive",
+      });
+    },
   });
 
   const [saving, setSaving] = useState(false);
@@ -352,6 +403,7 @@ export default function JobCreate() {
   const {
     data: sourceJob,
     isLoading: sourceJobLoading,
+    isFetching: sourceJobFetching,
     isError: sourceJobReadFailed,
     refetch: refetchSourceJob,
   } = useQuery({
@@ -366,7 +418,15 @@ export default function JobCreate() {
       if (error) throw error;
       return data;
     },
-    enabled: !!sourceId,
+    // A form that is not shown is not filled from the job either, for the
+    // reason the prefill below refuses a trashed one.
+    enabled: !!sourceId && !editRefused,
+    // Always the row as it is NOW. The edit form writes every field back, so
+    // prefilling from a cached copy meant that reopening Edit Job within the
+    // app-wide five minutes showed the pre-save values, and a second save put
+    // them back over the first.
+    staleTime: 0,
+    refetchOnMount: "always",
   });
 
   /* ── THE TRASH FENCE ──────────────────────────────────────────────────────
@@ -394,18 +454,55 @@ export default function JobCreate() {
   /** Blocked while the source job is trashed OR its state could not be read. */
   const sourceBlocked = !!sourceId && (trashedSource || sourceJobReadFailed);
 
+  // The job's crew, for the edit form only. A job's team is its lead
+  // (jobs.assigned_agent_id, what routes read) plus these rows; the form used
+  // to show and save only the lead, so every chip after the first was dropped
+  // and a crew added on the job page never appeared here. Fresh on every open,
+  // for the reason the source read is. See src/lib/job-team.ts.
+  const teamRowsQuery = useQuery({
+    queryKey: ["job-create", "team", editId],
+    queryFn: async (): Promise<string[]> => {
+      const { data, error } = await supabase
+        .from("job_team_members")
+        .select("agent_id")
+        .eq("job_id", editId)
+        .order("agent_id");
+      if (error) throw error;
+      return (data || []).map((r) => r.agent_id);
+    },
+    enabled: isEditMode && canManage,
+    staleTime: 0,
+    refetchOnMount: "always",
+  });
+  /**
+   * The team as the edit form opened it. Save compares the chips against THIS,
+   * not against a later read, because the chips were built from it.
+   */
+  const prefilledTeamRef = useRef<{ lead: string | null; rows: string[] } | null>(null);
+  const teamRowsReady = teamRowsQuery.isSuccess && !teamRowsQuery.isFetching;
+
   // Pre-fill form when source job loads
   useEffect(() => {
     // Never prefill from a job that is in the trash. The form is not rendered
     // in that case, but a form that is merely hidden and already holds a
     // deleted job's client, price and schedule is one refactor away from
     // saving them.
-    if (!sourceJob || loaded || sourceJob.deleted_at) return;
+    // Nor from a cached copy while the fresh read is still on its way.
+    if (!sourceJob || loaded || sourceJob.deleted_at || sourceJobFetching) return;
+    // The edit form's team comes from the crew rows too, so wait for them.
+    if (isEditMode && !teamRowsReady) return;
     setTitle(sourceJob.title || "");
     setCustomerId(sourceJob.customer_id || "");
     setLocationId(sourceJob.property_id || "");
     setPriority(sourceJob.priority || "normal");
-    setTeamMembers(sourceJob.assigned_agent_id ? [sourceJob.assigned_agent_id] : []);
+    if (isEditMode) {
+      const rows = teamRowsQuery.data ?? [];
+      prefilledTeamRef.current = { lead: sourceJob.assigned_agent_id, rows };
+      setTeamMembers(jobTeam(sourceJob.assigned_agent_id, rows));
+    } else {
+      // A copy starts with the source's lead only, as it always has.
+      setTeamMembers(sourceJob.assigned_agent_id ? [sourceJob.assigned_agent_id] : []);
+    }
     // jobs.salesperson_id, NOT created_by. created_by means "who clicked Save",
     // so seeding the picker from it showed whoever opened the form as the
     // salesperson and re-asserted that guess on the next save.
@@ -413,7 +510,10 @@ export default function JobCreate() {
     if (sourceJob.scheduled_date) {
       setScheduledDate(sourceJob.scheduled_date);
     }
-    setScheduleLater(false);
+    // An undated job opens undated. Forcing this off booked every undated job
+    // for today (the date field's default) on its first save, and a copy of an
+    // undated job keeps the source's schedule like any other copy.
+    setScheduleLater(!sourceJob.scheduled_date);
     if (sourceJob.scheduled_time) {
       setStartTime(sourceJob.scheduled_time);
     }
@@ -421,18 +521,16 @@ export default function JobCreate() {
     // Carried through unchanged — including the legacy maintenance types — so
     // editing an old job does not rewrite what kind of job it was.
     setJobSubType(sourceJob.job_type || "service_call");
-    if (sourceJob.estimated_cost) {
-      setLineItems([{
-        id: crypto.randomUUID(),
-        name: sourceJob.title || "",
-        description: sourceJob.description || "",
-        quantity: 1,
-        unit_cost: Number(sourceJob.actual_cost) || 0,
-        unit_price: Number(sourceJob.estimated_cost) || 0,
-      }]);
-    }
+    // The description comes back through Instructions, which the save writes
+    // first. It used to ride on the summary line instead, and only when the job
+    // had a price, so a $0 job lost it on its first edit.
+    setInstructions(sourceJob.description || "");
+    // One line carrying the job's totals, keyed on cents and on the cost as
+    // well as the price (summaryLineFromJob says why).
+    const summary = summaryLineFromJob(sourceJob);
+    if (summary) setLineItems([{ id: crypto.randomUUID(), ...summary }]);
     setLoaded(true);
-  }, [sourceJob, loaded]);
+  }, [sourceJob, loaded, sourceJobFetching, isEditMode, teamRowsReady, teamRowsQuery.data]);
 
   const filteredLocations = customerId
     ? locations.filter((l) => l.customer_id === customerId)
@@ -485,7 +583,16 @@ export default function JobCreate() {
 
   const handleDelete = async () => {
     if (!editId) return;
-    const confirmed = window.confirm("Are you sure you want to delete this job? This action cannot be undone.");
+    // Moving a job to the trash is admin-only, as bulk Trash and Restore are on
+    // the Jobs list. The button is not rendered for anyone else; this is the
+    // function that writes.
+    if (!isAdmin) {
+      toast({ title: "Only an admin can move a job to the trash", variant: "destructive" });
+      return;
+    }
+    // It is a soft delete an admin can undo from the Trash view, so the
+    // confirm says that instead of "cannot be undone".
+    const confirmed = window.confirm("Move this job to the trash? An admin can restore it from the Trash view on Jobs.");
     if (!confirmed) return;
     setDeleting(true);
     // .select() for the same reason the save below has one, and with more at
@@ -517,13 +624,23 @@ export default function JobCreate() {
         variant: "destructive",
       });
     } else {
-      toast({ title: "Job deleted" });
+      toast({ title: "Job moved to the trash" });
       await queryClient.invalidateQueries({ queryKey: ["jobs"] });
       navigate("/jobs");
     }
   };
 
-  const handleSave = async () => {
+  // `next: "another"` is Save and Create Another: after a create it opens a
+  // blank form instead of the Jobs list. Call sites pass options explicitly,
+  // never the click event.
+  const handleSave = async (opts: { next?: "another" } = {}) => {
+    // The editor is not rendered for a role that may not edit jobs, but this is
+    // the function that writes, so it refuses on its own.
+    if (editRefused) {
+      toast({ title: "You can't edit jobs", description: "Nothing was saved.", variant: "destructive" });
+      return;
+    }
+
     // Belt and braces. The render guard below means this form is not on screen
     // for a trashed or unreadable source job, but this is the function that
     // writes, and it must not depend on a `return` a few hundred lines away
@@ -534,6 +651,18 @@ export default function JobCreate() {
         description: trashedSource
           ? "Restore the job before editing or copying it. Nothing was saved."
           : "The job couldn't be read, so there's no way to tell whether it's in the trash. Nothing was saved — try again.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    // Nor save an edit whose team was never loaded: the chips would be
+    // compared against nothing, and rows the job has would be dropped.
+    const prefilledTeam = prefilledTeamRef.current;
+    if (isEditMode && (teamRowsQuery.isError || !prefilledTeam)) {
+      toast({
+        title: "Couldn't load the team for this job",
+        description: "Nothing was saved. Reload the job and try again.",
         variant: "destructive",
       });
       return;
@@ -574,13 +703,28 @@ export default function JobCreate() {
     }
     const finalDate = scheduleLater ? null : scheduledDate || null;
     const finalStartTime = scheduleLater || anytime ? null : startTime || null;
+    const money = jobMoneyCentsOnSave(lineItems);
+    // Undefined leaves the job's status alone: the form has no status control,
+    // so it only writes one for a new job, or when the office set or cleared
+    // the date of a job that is still scheduled or unscheduled.
+    const status = jobStatusOnSave(isEditMode ? sourceJob ?? null : null, finalDate);
+    // The lead. On create it is the Assign select. On edit, leadOnSave keeps a
+    // title-only save from moving anyone onto a route: a crew with no lead
+    // (ScheduleVisitDialog writes those) is never promoted just by saving.
+    const newLead =
+      isEditMode && prefilledTeam
+        ? leadOnSave(prefilledTeam.lead, jobTeam(prefilledTeam.lead, prefilledTeam.rows), teamMembers)
+        : teamMembers[0] || null;
 
     const jobData = {
       title,
-      description: lineItems.filter((li) => li.description).map((li) => li.description).join("\n") || null,
+      // Instructions and the line descriptions. Instructions used to be
+      // collected and thrown away, which lost a converted work order's
+      // reported problem and anything typed into Edit Job.
+      description: jobDescriptionOnSave(instructions, lineItems),
       customer_id: customerId,
       property_id: locationId || null,
-      assigned_agent_id: teamMembers[0] || null,
+      assigned_agent_id: newLead,
       // The salesperson the form has always collected and always thrown away.
       // It is its own column now: the job page used to read created_by for
       // this row, which named whoever clicked Save -- a different person from
@@ -592,9 +736,12 @@ export default function JobCreate() {
       priority: priority as Database["public"]["Enums"]["job_priority"],
       scheduled_date: finalDate,
       scheduled_time: finalStartTime,
-      estimated_cost: totalPrice || null,
-      actual_cost: totalCost || null,
-      status: (finalDate ? "scheduled" : "unscheduled") as Database["public"]["Enums"]["job_status"],
+      // Cents, 0 included. The dollar columns are mirrored from them by
+      // jobs_reconcile_money; sending dollars as `total || null` could never
+      // save a $0 price.
+      estimated_cost_cents: money.estimated_cost_cents,
+      actual_cost_cents: money.actual_cost_cents,
+      ...(status ? { status } : {}),
       // Where this job came from. Previously the id was read off the URL, used
       // to prefill the form and to flip the source to "converted", and then
       // thrown away -- so a request was marked converted with no record of what
@@ -612,6 +759,10 @@ export default function JobCreate() {
     // never landed, and the user walked away believing the change was saved.
     // .select() is what turns that silence into a refusal we can report.
     let updateRefused = false;
+    // The new job's id, read back from the insert so its activity row names it.
+    let newJobId: string | null = null;
+    let teamSaveFailed = false;
+    let teamSaveError: unknown = null;
     if (isEditMode) {
       const { data: updatedRows, error: updateError } = await supabase
         .from("jobs")
@@ -627,12 +778,53 @@ export default function JobCreate() {
         .select("id");
       error = updateError;
       updateRefused = !updateError && (updatedRows?.length ?? 0) === 0;
+
+      // Then the crew rows, so everyone on screen who is not the lead has one
+      // and nobody removed keeps one. Separate statements: a failure here is
+      // reported below as a partial save, because the job itself did save.
+      if (!updateError && !updateRefused && prefilledTeam) {
+        const { insert, remove } = teamRowChanges({
+          savedLead: prefilledTeam.lead,
+          savedRows: prefilledTeam.rows,
+          chips: teamMembers,
+          newLead,
+        });
+        if (remove.length > 0) {
+          const { data: removedRows, error: removeError } = await supabase
+            .from("job_team_members")
+            .delete()
+            .eq("job_id", editId)
+            .in("agent_id", remove)
+            .select("agent_id");
+          // A refused DELETE comes back {data: [], error: null}; count it.
+          if (removeError || (removedRows?.length ?? 0) !== remove.length) {
+            teamSaveFailed = true;
+            teamSaveError = removeError;
+          }
+        }
+        if (insert.length > 0) {
+          const newRows = insert.map((agentId) => ({ job_id: editId, agent_id: agentId }));
+          const { data: insertedRows, error: insertError } = await supabase
+            .from("job_team_members")
+            .upsert(newRows, { onConflict: "job_id,agent_id" })
+            .select("agent_id");
+          if (insertError || (insertedRows?.length ?? 0) !== insert.length) {
+            teamSaveFailed = true;
+            teamSaveError = teamSaveError ?? insertError;
+          }
+        }
+      }
     } else {
-      const result = await supabase.from("jobs").insert({
-        ...jobData,
-        created_by: user?.id,
-      });
-      error = result.error;
+      const { data: createdJob, error: insertError } = await supabase
+        .from("jobs")
+        .insert({
+          ...jobData,
+          created_by: user?.id,
+        })
+        .select("id")
+        .single();
+      error = insertError;
+      newJobId = createdJob?.id ?? null;
     }
 
     setSaving(false);
@@ -660,9 +852,24 @@ export default function JobCreate() {
     }
 
     toast({ title: isEditMode ? "Job updated" : "Job created" });
-    logActivity({ action: isEditMode ? "updated" : "created", entityType: "job", entityId: isEditMode ? editId : undefined, entityLabel: title || "Job" });
+    if (teamSaveFailed) {
+      toast({
+        title: "Job updated, but the team didn't fully save",
+        description: reportDbError("job team", teamSaveError, {
+          fallback: "Some people weren't added to or removed from the team. Open the job and check its Assignment card.",
+        }),
+        variant: "destructive",
+      });
+    }
+    logActivity({ action: isEditMode ? "updated" : "created", entityType: "job", entityId: isEditMode ? editId : newJobId ?? undefined, entityLabel: title || "Job" });
     await queryClient.invalidateQueries({ queryKey: ["jobs"] });
-    if (isEditMode) await queryClient.invalidateQueries({ queryKey: ["job", editId] });
+    if (isEditMode) {
+      // The keys the job page and this form actually read. ["job", id] named
+      // nothing, so the job page showed the pre-edit values for five minutes.
+      await queryClient.invalidateQueries({ queryKey: ["job-detail", editId] });
+      await queryClient.invalidateQueries({ queryKey: ["job-source", editId] });
+      await queryClient.invalidateQueries({ queryKey: ["job-team-members", editId] });
+    }
 
     if (!isEditMode && requestId) {
       // Bound and row-checked like every other write here. This one was fully
@@ -689,6 +896,11 @@ export default function JobCreate() {
     }
     if (isEditMode) {
       navigate(`/jobs/${editId}`);
+    } else if (opts.next === "another") {
+      // Blank: no ?customer, ?requestId or ?quoteId, so a work order or quote
+      // is never linked to a second job by accident. replace keeps Back going
+      // to the page the office came from.
+      navigate("/jobs/new", { replace: true });
     } else {
       navigate("/jobs");
     }
@@ -702,7 +914,43 @@ export default function JobCreate() {
    * Placed after every hook in this component, so the early returns cannot
    * change the hook order between renders.
    */
-  if (sourceId && sourceJobLoading) {
+  // First, because nothing about the job is read for a role that may not edit
+  // it: no spinner waiting on a read that never starts, no trash notice.
+  if (editRefused) {
+    return (
+      <div className="min-h-screen bg-background">
+        <div className="w-full max-w-2xl px-4 md:px-8 py-8">
+          <div className="rounded-lg border border-border bg-card p-5 flex flex-col sm:flex-row gap-4">
+            <Lock className="h-5 w-5 text-muted-foreground shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1 space-y-3">
+              <div>
+                <p className="text-sm font-bold text-foreground">You can&apos;t edit jobs</p>
+                <p className="text-sm text-muted-foreground">
+                  Changing a job&apos;s price, schedule, team or status, or moving it to the trash,
+                  is for admins and managers. You can still open the job and work on it.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button onClick={() => navigate(`/jobs/${editId}`)} className="h-10">
+                  Open the job
+                </Button>
+                <Button variant="ghost" onClick={() => navigate(-1)} className="h-10">
+                  Go back
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Also while a cached source job is being re-read: the form must not show
+  // (or prefill from) the old copy.
+  if (
+    (sourceId && (sourceJobLoading || (!loaded && sourceJobFetching))) ||
+    (isEditMode && !loaded && teamRowsQuery.isFetching)
+  ) {
     return (
       <div className="flex items-center justify-center min-h-[60vh]">
         <Loader2 className="h-6 w-6 animate-spin text-primary" />
@@ -783,6 +1031,40 @@ export default function JobCreate() {
                 </Button>
                 <Button variant="ghost" onClick={() => navigate("/jobs")} className="h-10">
                   Back to Jobs
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Without the crew rows the edit form cannot show the team or save it
+  // without dropping someone, so it is not shown. Same shape as the notice
+  // above.
+  if (isEditMode && teamRowsQuery.isError) {
+    return (
+      <div className="min-h-screen bg-background">
+        <div className="w-full max-w-2xl px-4 md:px-8 py-8">
+          <div className="rounded-lg border border-border bg-card p-5 flex flex-col sm:flex-row gap-4">
+            <AlertTriangle className="h-5 w-5 text-destructive shrink-0 mt-0.5" />
+            <div className="min-w-0 flex-1 space-y-3">
+              <div>
+                <p className="text-sm font-bold text-foreground">
+                  Couldn&apos;t load the team for the job you&apos;re editing
+                </p>
+                <p className="text-sm text-muted-foreground">
+                  Without it, saving could drop people from the job. Nothing has been saved. Try
+                  again, or open the job instead.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button onClick={() => void teamRowsQuery.refetch()} className="h-10">
+                  Try again
+                </Button>
+                <Button variant="outline" onClick={() => navigate(`/jobs/${editId}`)} className="h-10">
+                  Open the job
                 </Button>
               </div>
             </div>
@@ -904,6 +1186,8 @@ export default function JobCreate() {
               <h2 className="text-lg font-bold text-foreground">Schedule</h2>
             </div>
 
+            {/* A start date and a start time only: that is all a job stores.
+                The End date and End time inputs here were never saved. */}
             {!scheduleLater && (
               <>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-4">
@@ -911,14 +1195,10 @@ export default function JobCreate() {
                     <Label className="text-xs text-muted-foreground">Start date</Label>
                     <Input type="date" value={scheduledDate} onChange={(e) => setScheduledDate(e.target.value)} />
                   </div>
-                  <div>
-                    <Label className="text-xs text-muted-foreground">End date</Label>
-                    <Input type="date" value={endDate || scheduledDate} onChange={(e) => setEndDate(e.target.value)} />
-                  </div>
                 </div>
 
                 <div className="mb-4">
-                  <Label className="text-xs text-muted-foreground">Times</Label>
+                  <Label className="text-xs text-muted-foreground">Start time</Label>
                   <div className="flex gap-3 max-w-xs">
                     <Input
                       type="time"
@@ -926,14 +1206,6 @@ export default function JobCreate() {
                       onChange={(e) => setStartTime(e.target.value)}
                       disabled={anytime}
                       placeholder="Start time"
-                      className="h-9"
-                    />
-                    <Input
-                      type="time"
-                      value={endTime}
-                      onChange={(e) => setEndTime(e.target.value)}
-                      disabled={anytime}
-                      placeholder="End time"
                       className="h-9"
                     />
                   </div>
@@ -948,8 +1220,9 @@ export default function JobCreate() {
               </label>
               {!scheduleLater && (
                 <label className="flex items-center gap-2 text-sm cursor-pointer">
+                  {/* It clears the start time; it never added a visit. */}
                   <Checkbox checked={anytime} onCheckedChange={(v) => setAnytime(!!v)} />
-                  Add an unscheduled visit to the calendar
+                  Anytime
                 </label>
               )}
             </div>
@@ -1018,15 +1291,10 @@ export default function JobCreate() {
             )}
           </div>
 
-          {/* Invoicing + Job forms row */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 mb-6">
-            <div className="bg-card border border-border rounded-lg p-6">
-              <h2 className="text-lg font-bold text-foreground mb-3">Invoicing</h2>
-              <label className="flex items-center gap-2 text-sm cursor-pointer">
-                <Checkbox checked={remindInvoice} onCheckedChange={(v) => setRemindInvoice(!!v)} />
-                Remind me to invoice when I close the job
-              </label>
-            </div>
+          {/* Job forms. The Invoicing card beside it offered a "Remind me to
+              invoice" box that was never saved; every complete job with no
+              invoice already shows as Requires Invoicing. */}
+          <div className="grid grid-cols-1 gap-6 mb-6">
             <div className="bg-card border border-border rounded-lg p-6">
               <h2 className="text-lg font-bold text-foreground mb-3">Job forms</h2>
               <p className="text-sm text-muted-foreground">No job forms created</p>
@@ -1052,7 +1320,7 @@ export default function JobCreate() {
                 products={products}
                 onUpdate={(field, value) => updateLineItem(item.id, field, value)}
                 onRemove={() => removeLineItem(item.id)}
-                onSaveNewProduct={(name, desc, cost) => saveNewProduct.mutate({ name, description: desc, unitCost: cost })}
+                onSaveNewProduct={(name, desc, cost, price) => saveNewProduct.mutate({ name, description: desc, unitCost: cost, unitPrice: price })}
               />
             ))}
 
@@ -1083,14 +1351,17 @@ export default function JobCreate() {
               ? "fixed left-0 right-0 z-40 mobile-keyboard-safe-footer bg-card border-t border-border px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] shadow-[0_-2px_10px_0_hsl(210_20%_50%/0.08)]"
               : "pb-8"
           )}>
-            <Button variant="link" className="text-destructive hover:text-destructive/80 px-0" onClick={handleDelete} disabled={deleting}>
-              {deleting ? "Deleting..." : "Delete"}
-            </Button>
+            {/* Admin-only, matching the Jobs list's Trash and Restore. */}
+            {isAdmin && (
+              <Button variant="link" className="text-destructive hover:text-destructive/80 px-0" onClick={handleDelete} disabled={deleting}>
+                {deleting ? "Deleting..." : "Delete"}
+              </Button>
+            )}
             <Button variant="outline" onClick={() => navigate(-1)}>
               Cancel
             </Button>
             <div className="flex ml-auto">
-              <Button onClick={handleSave} disabled={saving} className="gap-1.5">
+              <Button onClick={() => void handleSave()} disabled={saving} className="gap-1.5">
                 {saving ? "Saving..." : "Update Job"}
               </Button>
             </div>
@@ -1123,6 +1394,16 @@ export default function JobCreate() {
 
           {/* Title */}
           <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Title" className="mb-4 text-base" />
+          {/* Convert to Job fills this from the work order's reported problem,
+              and the save writes it to the job's description. A value the form
+              saves has to be visible where it is saved; the create layout used
+              to have no box for it at all. */}
+          <Textarea
+            value={instructions}
+            onChange={(e) => setInstructions(e.target.value)}
+            placeholder="Instructions"
+            className="mb-4 min-h-[80px]"
+          />
 
           {/* Client + Property row */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
@@ -1207,8 +1488,9 @@ export default function JobCreate() {
 
           {!scheduleLater && (
             <>
+              {/* Not "Total visits 1": saving a job books no visit. */}
               <p className="text-sm text-muted-foreground mb-3">
-                Total visits 1 &nbsp;|&nbsp; On {scheduledDate ? format(new Date(scheduledDate + "T12:00:00"), "MMM d, yyyy") : "—"}
+                On {scheduledDate ? format(new Date(scheduledDate + "T12:00:00"), "MMM d, yyyy") : "—"}
               </p>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
@@ -1230,28 +1512,6 @@ export default function JobCreate() {
                               </span>
                             ) : (
                               <span className="flex items-center gap-1.5"><Clock className="h-3.5 w-3.5" /> Start time</span>
-                            )}
-                          </SelectValue>
-                        </SelectTrigger>
-                        <SelectContent>
-                          {TIME_OPTIONS.map((t) => (
-                            <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                    <div>
-                      <Label className="text-xs text-muted-foreground">End time</Label>
-                      <Select value={endTime} onValueChange={setEndTime}>
-                        <SelectTrigger>
-                          <SelectValue placeholder="End time">
-                            {endTime ? (
-                              <span className="flex items-center gap-1.5">
-                                <Clock className="h-3.5 w-3.5" />
-                                {TIME_OPTIONS.find((t) => t.value === endTime)?.label || endTime}
-                              </span>
-                            ) : (
-                              <span className="flex items-center gap-1.5"><Clock className="h-3.5 w-3.5" /> End time</span>
                             )}
                           </SelectValue>
                         </SelectTrigger>
@@ -1308,15 +1568,6 @@ export default function JobCreate() {
           </div>
         </div>
 
-        {/* Billing */}
-        <div className="bg-card border border-border rounded-lg p-6 mb-6">
-          <h2 className="text-lg font-bold text-foreground mb-3">Billing</h2>
-          <div className="flex items-center gap-2">
-            <Checkbox id="remind-invoice" checked={remindInvoice} onCheckedChange={(v) => setRemindInvoice(!!v)} />
-            <Label htmlFor="remind-invoice" className="text-sm cursor-pointer">Remind me to invoice when I close this job</Label>
-          </div>
-        </div>
-
         {/* Product / Service */}
         <div className="bg-card border border-border rounded-lg p-6 mb-6">
           <h2 className="text-lg font-bold text-foreground mb-4">Product / Service</h2>
@@ -1329,7 +1580,7 @@ export default function JobCreate() {
               products={products}
               onUpdate={(field, value) => updateLineItem(item.id, field, value)}
               onRemove={() => removeLineItem(item.id)}
-              onSaveNewProduct={(name, desc, cost) => saveNewProduct.mutate({ name, description: desc, unitCost: cost })}
+              onSaveNewProduct={(name, desc, cost, price) => saveNewProduct.mutate({ name, description: desc, unitCost: cost, unitPrice: price })}
             />
           ))}
 
@@ -1350,7 +1601,9 @@ export default function JobCreate() {
                     name: item.description,
                     description: item.detailDescription,
                     quantity: item.quantity,
-                    unit_cost: item.unit_amount,
+                    // The catalog's cost, not the price again: reusing
+                    // unit_amount saved every picked line at a 0% margin.
+                    unit_cost: item.unit_cost,
                     unit_price: item.unit_amount,
                   })),
                 ]);
@@ -1371,7 +1624,7 @@ export default function JobCreate() {
                       name: product.name,
                       description: product.description || "",
                       quantity: 1,
-                      unit_cost: Number(product.unit_cost) || 0,
+                      unit_cost: productCost(product),
                       unit_price: productPrice(product),
                     },
                   ]);
@@ -1404,7 +1657,7 @@ export default function JobCreate() {
         )}>
           <Button variant="outline" onClick={() => navigate(-1)}>Cancel</Button>
           <div className="flex ml-auto">
-            <Button onClick={handleSave} disabled={saving} className="rounded-r-none gap-1.5">
+            <Button onClick={() => void handleSave()} disabled={saving} className="rounded-r-none gap-1.5">
               {saving ? "Saving..." : "Save Job"}
             </Button>
             <DropdownMenu>
@@ -1415,14 +1668,25 @@ export default function JobCreate() {
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-56">
                 <div className="px-2 py-1.5 text-xs font-medium text-muted-foreground">Save and...</div>
-                <DropdownMenuItem onClick={handleSave} className="gap-2 cursor-pointer">
+                <DropdownMenuItem onClick={() => void handleSave({ next: "another" })} className="gap-2 cursor-pointer">
                   <Copy className="h-4 w-4 text-muted-foreground" /> Create Another
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={handleSave} className="gap-2 cursor-pointer">
-                  <Mail className="h-4 w-4 text-muted-foreground" /> Email Booking Confirmation
+                {/* Both used to run the plain save and send nothing. Shown
+                    disabled, with the job page's reasons written out: a phone
+                    cannot hover a tooltip. */}
+                <DropdownMenuItem disabled className="gap-2 items-start">
+                  <Mail className="h-4 w-4 text-muted-foreground mt-0.5" />
+                  <span className="flex flex-col">
+                    <span>Email Booking Confirmation</span>
+                    <span className="text-xs text-muted-foreground">{JOB_ACTION_UNAVAILABLE.email_confirmation}</span>
+                  </span>
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={handleSave} className="gap-2 cursor-pointer">
-                  <MessageSquare className="h-4 w-4 text-muted-foreground" /> Text Booking Confirmation
+                <DropdownMenuItem disabled className="gap-2 items-start">
+                  <MessageSquare className="h-4 w-4 text-muted-foreground mt-0.5" />
+                  <span className="flex flex-col">
+                    <span>Text Booking Confirmation</span>
+                    <span className="text-xs text-muted-foreground">{JOB_ACTION_UNAVAILABLE.text_confirmation}</span>
+                  </span>
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -1438,10 +1702,10 @@ function JobLineItemRow({
   item, isOnly, products, onUpdate, onRemove, onSaveNewProduct,
 }: {
   item: LineItem; isOnly: boolean;
-  products: { id: string; name: string; description: string | null; type: string; unit_cost: number | null; unit_price?: number | null }[];
+  products: { id: string; name: string; description: string | null; type: string; unit_cost: number | null; unit_price?: number | null; unit_cost_cents?: number | null; unit_price_cents?: number | null }[];
   onUpdate: (field: keyof LineItem, value: any) => void;
   onRemove: () => void;
-  onSaveNewProduct: (name: string, description: string, unitCost: number) => void;
+  onSaveNewProduct: (name: string, description: string, unitCost: number, unitPrice: number) => void;
 }) {
   const [nameOpen, setNameOpen] = useState(false);
   const nameRef = useRef<HTMLDivElement>(null);
@@ -1484,7 +1748,7 @@ function JobLineItemRow({
                       onUpdate("name", p.name);
                       onUpdate("description", p.description || "");
                       onUpdate("unit_price", productPrice(p));
-                      onUpdate("unit_cost", Number(p.unit_cost) || 0);
+                      onUpdate("unit_cost", productCost(p));
                       setNameOpen(false);
                     }}
                   >
@@ -1501,7 +1765,7 @@ function JobLineItemRow({
                     className="w-full text-left px-3 py-2.5 hover:bg-muted/50 transition-colors flex items-center gap-2 border-t border-border text-primary font-medium text-sm"
                     onMouseDown={(e) => {
                       e.preventDefault();
-                      onSaveNewProduct(item.name.trim(), item.description, item.unit_cost);
+                      onSaveNewProduct(item.name.trim(), item.description, item.unit_cost, item.unit_price);
                       setNameOpen(false);
                     }}
                   >

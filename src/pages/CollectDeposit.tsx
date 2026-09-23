@@ -565,7 +565,9 @@ export default function CollectDeposit() {
         entityType: "invoice",
         entityId: invoice.id,
         entityLabel: `Deposit Invoice #${invoice.invoice_number}`,
-        metadata: { deposit: true, amount: recordedCents },
+        // Cents, under the key CollectPayment uses: the activity feed reads a
+        // bare `amount` as dollars.
+        metadata: { deposit: true, amount_cents: recordedCents },
       });
 
       if (emailReceipt) {

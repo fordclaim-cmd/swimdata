@@ -1120,10 +1120,6 @@ test.describe("work order -> job (desktop and phone)", () => {
   test("Convert to Job links and closes the work order, and keeps the reported problem", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-chain-conversions-money-11, T-chain-conversions-money-13: the work order's description is prefilled into Instructions but never saved on the job",
-    );
     test.setTimeout(240_000);
     const fence = await Fence.install(page);
     const customer = await seedCustomer(page, testInfo, "WO Job");
@@ -1174,8 +1170,7 @@ test.describe("work order -> job (desktop and phone)", () => {
     expect
       .soft(
         job.description ?? "",
-        "the customer's reported problem was lost: JobCreate prefills it into Instructions (JobCreate.tsx:335) " +
-          "but builds jobs.description only from line items (:563)",
+        "the customer's reported problem was lost: JobCreate prefills it into Instructions, but the saved job's description does not carry it",
       )
       .toContain(problem);
 
@@ -1604,6 +1599,15 @@ test.describe("quote -> job (desktop)", () => {
     );
     expect(idIn(page.url(), JOB_PAGE), "the flow did not land on the new job").toBe(job.id);
     expect(job.customer_id).toBe(customer.id);
+    // The job's own "created" row (JB-08). No database trigger writes it, so
+    // the conversion has to. activity_log admits no delete, so this row stays.
+    await expect
+      .poll(
+        async () =>
+          (await select(page, `activity_log?select=id&entity_type=eq.job&action=eq.created&entity_id=eq.${job.id}`)).length > 0,
+        { message: "converting the quote wrote no 'created' activity row for the job", timeout: 15_000 },
+      )
+      .toBe(true);
     await expect
       .poll(() => statusOf(page, "work_orders", wo.id), { message: "the work order was not marked converted" })
       .toBe("converted");
@@ -2104,7 +2108,7 @@ test.describe("invoices against job state (desktop)", () => {
   }, testInfo) => {
     test.fail(
       testInfo.project.name === "chromium",
-      "Known bug T-chain-conversions-money-19, T-chain-conversions-money-20, T-chain-conversions-money-21: deleting a job's only invoice leaves the job 'invoiced', a void invoice still stops a completed job showing Requires Invoicing, and manage-invoices bills a job in the trash",
+      "Known bug T-chain-conversions-money-19, T-chain-conversions-money-21: deleting a job's only invoice leaves the job 'invoiced', and manage-invoices bills a job in the trash",
     );
     test.setTimeout(300_000);
     const fence = await Fence.install(page);

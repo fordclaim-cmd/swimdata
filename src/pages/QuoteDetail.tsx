@@ -234,7 +234,8 @@ export default function QuoteDetail() {
       const { error } = await supabase.from("quotes").update({ status: newStatus, ...extraFields }).eq("id", id!);
       if (error) throw error;
       toast({ title: `Quote ${newStatus}` });
-      logActivity({ action: newStatus === "sent" ? "created" : "updated", entityType: "quote", entityId: id!, entityLabel: quote?.subject || "Quote", metadata: { status: newStatus } });
+      // "sent", not "created": the quote was created, and logged, by the form.
+      logActivity({ action: newStatus === "sent" ? "sent" : "updated", entityType: "quote", entityId: id!, entityLabel: quote?.subject || "Quote", metadata: { status: newStatus } });
       invalidate();
     } catch (err: any) {
       toast({ title: "Error", description: err.message, variant: "destructive" });
@@ -431,6 +432,10 @@ export default function QuoteDetail() {
       }).select("id").single();
 
       if (jobErr) throw jobErr;
+      // The job's own "created" row. This insert is how the job came to exist, and no
+      // database trigger records it (JB-08). Logged before the status flip, so a failed
+      // flip still leaves the job on the record.
+      logActivity({ action: "created", entityType: "job", entityId: job.id, entityLabel: quote.subject || "Job from Quote", metadata: { quote_id: quote.id } });
       // Check the status flip — if it fails the quote stays convertible and a
       // retry would insert a duplicate job.
       const { error: convErr } = await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() }).eq("id", id!);

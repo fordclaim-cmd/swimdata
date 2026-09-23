@@ -47,6 +47,16 @@ export async function saveBlob(blob: Blob, filename: string): Promise<boolean> {
   }
 
   // 3. Classic anchor download (desktop).
+  downloadViaAnchor(blob, filename);
+  return true;
+}
+
+/**
+ * A plain browser download. The anchor is attached before the click (Firefox
+ * ignores a detached one) and the URL is revoked a minute later rather than
+ * straight away, which some browsers do before the download has started.
+ */
+export function downloadViaAnchor(blob: Blob, filename: string): void {
   const objUrl = URL.createObjectURL(blob);
   try {
     const a = document.createElement("a");
@@ -56,9 +66,26 @@ export async function saveBlob(blob: Blob, filename: string): Promise<boolean> {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    return true;
   } finally {
     setTimeout(() => URL.revokeObjectURL(objUrl), 60_000);
+  }
+}
+
+/**
+ * Saves a CSV export. In the native app it goes to the share sheet through
+ * saveBlob, because WKWebView ignores `<a download>` and the export did
+ * nothing. The web keeps a plain download and skips saveBlob's Web Share
+ * step, so a desktop browser never opens a share dialog for a spreadsheet.
+ * Resolves false only when every route failed.
+ */
+export async function saveCsv(csv: string, filename: string): Promise<boolean> {
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  if (Capacitor.isNativePlatform()) return saveBlob(blob, filename);
+  try {
+    downloadViaAnchor(blob, filename);
+    return true;
+  } catch {
+    return false;
   }
 }
 

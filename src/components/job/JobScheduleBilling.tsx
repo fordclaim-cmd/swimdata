@@ -112,6 +112,8 @@ export interface JobScheduleBillingProps {
   reminderSentence: string;
   invoices: JobInvoiceRow[];
   invoicesError: boolean;
+  /** Owners and dispatchers only, the same rule /invoices/new enforces. */
+  canCreateInvoice: boolean;
   onCreateInvoice: () => void;
   onOpenInvoice: (invoiceId: string) => void;
 }
@@ -267,6 +269,7 @@ export default function JobScheduleBilling({
   reminderSentence,
   invoices,
   invoicesError,
+  canCreateInvoice,
   onCreateInvoice,
   onOpenInvoice,
 }: JobScheduleBillingProps): JSX.Element {
@@ -574,9 +577,11 @@ export default function JobScheduleBilling({
                 ) : invoices.length === 0 ? (
                   <div className="px-6 py-10 text-center">
                     <p className="text-sm text-muted-foreground">No invoices for this job yet.</p>
-                    <Button size="sm" className="mt-3" onClick={onCreateInvoice}>
-                      Create
-                    </Button>
+                    {canCreateInvoice && (
+                      <Button size="sm" className="mt-3" onClick={onCreateInvoice}>
+                        Create
+                      </Button>
+                    )}
                   </div>
                 ) : (
                   <>

@@ -1044,10 +1044,6 @@ test.describe("desktop", () => {
   // withdraws only what spends money, dispatches a truck or changes the job's
   // state ("can't be scheduled, invoiced, edited or clocked against").
   test("a failed note save keeps the draft", async ({ signedIn }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-field-schedule-photos-18, S-jobs-notes-add: the note composer clears and closes before the insert returns, so a failed save loses the typed note",
-    );
     test.setTimeout(240_000);
     adoptCleanupPage(signedIn);
     await fenceFunctions(signedIn);
@@ -1633,13 +1629,225 @@ test.describe("phone", () => {
     await expect(stopItem.getByRole("button", { name: "Clock In", exact: true })).toBeVisible({ timeout: 20_000 });
   });
 
-  test("a job trashed while the technician has it open: the stale tab's clock, the route, and the linked visit", async ({
+  // Both places a technician starts a clock re-read the job first and refuse a
+  // trashed, completed or cancelled one (src/lib/job-clock.ts). This test has
+  // no marker on purpose: it is the only guard on those refusals and on the
+  // rule that keeps a running clock stoppable, so reverting any of them has to
+  // fail it outright. The trashed job's linked visit, still a known bug, is in
+  // the next test.
+  test("a job trashed or closed while the technician has it open: the stale job tab and the stale route stop refuse Clock In, and a running clock can still be stopped", async ({
+    signedIn,
+    signedInAsTech,
+  }, testInfo) => {
+    test.setTimeout(300_000);
+    adoptCleanupPage(signedIn);
+    await fenceFunctions(signedIn, signedInAsTech);
+    const TAG = tagFor(testInfo);
+    const today = localDate(0);
+
+    const me = await profileOf(signedIn, "tech");
+    const customer = await seedCustomer(signedIn, TAG);
+    const property = await seedProperty(signedIn, customer.id, TAG);
+
+    const tech = signedInAsTech;
+    await ensureTechClockFree(tech, me);
+    const entriesFor = async (jobId: string) =>
+      (await restSelect(signedIn, `job_time_entries?select=${ENTRY_COLS}&job_id=eq.${jobId}`)) as TimeEntryRow[];
+    const barClockIn = () => bottomBar(tech).getByRole("button", { name: "Clock In", exact: true });
+    const barClockOut = () => bottomBar(tech).getByRole("button", { name: "Clock Out", exact: true });
+
+    // The office completes a job, proved by the row count for the reason
+    // trashJob gives.
+    const completeJob = async (jobId: string) => {
+      const res = await restWrite(signedIn, "PATCH", `jobs?id=eq.${jobId}&select=id`, { status: "complete" });
+      expect(res.status, `could not complete the job: ${res.status} ${res.text.slice(0, 200)}`).toBeLessThan(300);
+      expect(
+        ((res.json as unknown[] | null) ?? []).length,
+        "the status write matched no rows, so the job is still open",
+      ).toBe(1);
+    };
+
+    // Every clock-in the tech's browser sends, from either surface. A refusal
+    // has to come before the insert, so a refused tap sends nothing at all.
+    const clockPosts: string[] = [];
+    const countClockPost = (req: Request) => {
+      if (req.method() === "POST" && /\/rest\/v1\/job_time_entries(\?|$)/.test(req.url())) clockPosts.push(req.url());
+    };
+    tech.on("request", countClockPost);
+
+    /* ── 1. The job tab is open when the office trashes the job ── */
+    const trashed = await seedJob(
+      signedIn,
+      {
+        title: `${TAG} job trashed under the tech's clock`,
+        customer_id: customer.id,
+        property_id: property.id,
+        status: "scheduled",
+        scheduled_date: today,
+        assigned_agent_id: me.user_id,
+        job_type: "repair",
+        route_order: 100001,
+      },
+      property.id,
+    );
+    const jobStop = () =>
+      vis(tech.getByRole("button", { name: new RegExp(escapeRe(customer.name)) })).filter({ hasText: "repair" });
+
+    // Keep the route read as the phone loaded it, before the office trashes the
+    // job: part 2 replays it.
+    let staleExtras: string | null = null;
+    const captureExtras = async (res: PwResponse) => {
+      const u = res.url();
+      if (!isGet(res) || !/\/rest\/v1\/jobs\?/.test(u) || !u.includes("assigned_agent_id=")) return;
+      const body = await res.text().catch(() => null);
+      if (body && body.includes(trashed.id)) staleExtras = body;
+    };
+    tech.on("response", captureExtras);
+    await tech.goto("/my-routes");
+    await settle(tech);
+    await expect(jobStop().first(), "control: the job is on the route before it is trashed").toBeVisible({
+      timeout: 30_000,
+    });
+    await expect.poll(() => staleExtras !== null, { timeout: 15_000 }).toBe(true);
+    tech.off("response", captureExtras);
+
+    await tech.goto(`/jobs/${trashed.id}`);
+    await jobPageReady(tech);
+    await expect(barClockIn(), "control: the bottom bar offers Clock In on a live job").toBeEnabled({ timeout: 20_000 });
+
+    await trashJob(signedIn, trashed.id);
+    await barClockIn().click();
+    await expect(
+      tech.getByText("Can't clock in on this job").first(),
+      "the stale job tab's Clock In did not refuse a job that is in the trash",
+    ).toBeVisible({ timeout: 15_000 });
+    // The toast's sentence, not the trash banner the refusal's refetch brings up.
+    await expect(tech.getByText("It has to be restored before time can be logged against it.").first()).toBeVisible();
+    expect(clockPosts, "the stale job tab sent a clock-in for a job that is in the trash").toEqual([]);
+    expect(
+      (await entriesFor(trashed.id)).map((e) => e.id),
+      "the stale job tab clocked payroll time onto a job that is in the trash",
+    ).toEqual([]);
+
+    /* ── 2. A phone still holding the pre-trash route taps the stop's clock ── */
+    expect(staleExtras, "the pre-trash route read was never captured").not.toBeNull();
+    const staleMatcher = (url: URL) => url.pathname.endsWith("/rest/v1/jobs") && url.searchParams.has("assigned_agent_id");
+    const serveStale = async (route: Route) =>
+      route.request().method() === "GET"
+        ? route.fulfill({ status: 200, contentType: "application/json", body: staleExtras! })
+        : route.fallback();
+    await tech.route(staleMatcher, serveStale);
+    try {
+      await tech.goto("/my-routes");
+      await settle(tech);
+      const staleStop = jobStop().first();
+      await expect(staleStop, "the stale route did not render the job stop").toBeVisible({ timeout: 30_000 });
+      const staleClock = staleStop.locator("xpath=../..").getByRole("button", { name: "Clock In", exact: true });
+      await expect(staleClock).toBeEnabled({ timeout: 20_000 });
+      await staleClock.click();
+      await expect(
+        tech.getByText("Can't clock in on this job").first(),
+        "JobClockControl did not refuse a clock-in on a trashed job",
+      ).toBeVisible({ timeout: 20_000 });
+    } finally {
+      await tech.unroute(staleMatcher, serveStale);
+    }
+    expect(clockPosts, "the stale route stop sent a clock-in for a job that is in the trash").toEqual([]);
+    expect((await entriesFor(trashed.id)).map((e) => e.id), "the route stop clocked time onto a trashed job").toEqual([]);
+
+    /* ── 3. The job tab is open when the office completes the job ── */
+    // Three days out, so it is never a stop on today's route.
+    const completed = await seedJob(
+      signedIn,
+      {
+        title: `${TAG} job completed under the tech's clock`,
+        customer_id: customer.id,
+        property_id: property.id,
+        status: "scheduled",
+        scheduled_date: localDate(3),
+        assigned_agent_id: me.user_id,
+      },
+      property.id,
+    );
+    await tech.goto(`/jobs/${completed.id}`);
+    await jobPageReady(tech);
+    await expect(barClockIn(), "control: the bottom bar offers Clock In on a scheduled job").toBeEnabled({
+      timeout: 20_000,
+    });
+
+    await completeJob(completed.id);
+    await barClockIn().click();
+    await expect(
+      tech.getByText("Can't clock in on this job").first(),
+      "the stale job tab's Clock In did not refuse a job the office has completed",
+    ).toBeVisible({ timeout: 15_000 });
+    await expect(tech.getByText(/marked Complete\. The office has to reopen it/).first()).toBeVisible();
+    expect(clockPosts, "the stale job tab sent a clock-in for a completed job").toEqual([]);
+    expect(
+      (await entriesFor(completed.id)).map((e) => e.id),
+      "the stale job tab clocked payroll time onto a completed job",
+    ).toEqual([]);
+
+    /* ── 4. A clock already running when the office completes the job ── */
+    tech.off("request", countClockPost);
+    const running = await seedJob(
+      signedIn,
+      {
+        title: `${TAG} job completed while the clock runs`,
+        customer_id: customer.id,
+        property_id: property.id,
+        status: "scheduled",
+        scheduled_date: localDate(3),
+        assigned_agent_id: me.user_id,
+      },
+      property.id,
+    );
+    try {
+      await tech.goto(`/jobs/${running.id}`);
+      await jobPageReady(tech);
+      await expect(barClockIn()).toBeEnabled({ timeout: 20_000 });
+      await barClockIn().click();
+      await expect(barClockOut(), "Clock In on the bottom bar did not start the clock").toBeVisible({ timeout: 20_000 });
+      await expect
+        .poll(async () => (await entriesFor(running.id)).filter((e) => e.ended_at === null).length, {
+          timeout: 20_000,
+          message: "Clock In on the bottom bar wrote no open job_time_entries row",
+        })
+        .toBe(1);
+
+      await completeJob(running.id);
+      await tech.reload();
+      await jobPageReady(tech);
+      await expect(
+        barClockOut(),
+        "a clock running on a job the office then completed has no Clock Out, so the tech cannot stop it",
+      ).toBeVisible({ timeout: 20_000 });
+      await expect(barClockOut()).toBeEnabled();
+      await barClockOut().click();
+      await expect
+        .poll(async () => (await entriesFor(running.id)).filter((e) => e.ended_at === null).length, {
+          timeout: 20_000,
+          message: "Clock Out on a completed job never set ended_at",
+        })
+        .toBe(0);
+      // Stopped, the completed job takes no new time.
+      await expect(barClockOut()).toHaveCount(0, { timeout: 20_000 });
+      await expect(barClockIn(), "a completed job offers Clock In again once its clock is stopped").toHaveCount(0);
+    } finally {
+      // Never leave the tech on the clock: the next test in this file needs it.
+      await restWrite(signedIn, "PATCH", `job_time_entries?job_id=eq.${running.id}&ended_at=is.null`, {
+        ended_at: new Date().toISOString(),
+      });
+    }
+  });
+
+  test("a job trashed while the technician has it open: it leaves today's route, and so does its linked visit", async ({
     signedIn,
     signedInAsTech,
   }, testInfo) => {
     test.fail(
       test.info().project.name === "mobile",
-      "Known bug T-jobs-field-schedule-photos-24, S-jobs-clock-in-detail, S-chain-trash-fence-route-clock: the job page's Clock In books time on a job trashed after the page loaded, and a trashed job's visit stays on today's route",
+      "Known bug T-jobs-field-schedule-photos-24, S-chain-trash-fence-route-clock: a trashed job's linked visit stays on today's route",
     );
     test.setTimeout(300_000);
     adoptCleanupPage(signedIn);
@@ -1675,60 +1883,17 @@ test.describe("phone", () => {
     });
 
     const tech = signedInAsTech;
-    await ensureTechClockFree(tech, me);
-    const entriesFor = async () =>
-      (await restSelect(signedIn, `job_time_entries?select=${ENTRY_COLS}&job_id=eq.${job.id}`)) as TimeEntryRow[];
-
     const stopRows = () => vis(tech.getByRole("button", { name: new RegExp(escapeRe(customer.name)) }));
     const jobStop = () => stopRows().filter({ hasText: "repair" });
 
-    // Keep the route read as the phone loaded it, before the office deletes the
-    // job: the stale-stop half below replays it.
-    let staleExtras: string | null = null;
-    const captureExtras = async (res: PwResponse) => {
-      const u = res.url();
-      if (!isGet(res) || !/\/rest\/v1\/jobs\?/.test(u) || !u.includes("assigned_agent_id=")) return;
-      const body = await res.text().catch(() => null);
-      if (body && body.includes(job.id)) staleExtras = body;
-    };
-    tech.on("response", captureExtras);
     await tech.goto("/my-routes");
     await settle(tech);
     await expect(jobStop().first(), "control: the job is on the route before it is trashed").toBeVisible({
       timeout: 30_000,
     });
     await expect(stopRows().filter({ hasNotText: "repair" }).first(), "control: the linked visit is on the route").toBeVisible();
-    await expect.poll(() => staleExtras !== null, { timeout: 15_000 }).toBe(true);
-    tech.off("response", captureExtras);
-
-    /* ── The tech is looking at the job when the office trashes it ── */
-    await tech.goto(`/jobs/${job.id}`);
-    await jobPageReady(tech);
-    const barClockIn = bottomBar(tech).getByRole("button", { name: "Clock In", exact: true });
-    await expect(barClockIn, "control: the bottom bar offers Clock In on a live job").toBeEnabled({ timeout: 20_000 });
 
     await trashJob(signedIn, job.id);
-
-    const inserted = tech
-      .waitForResponse((r) => r.request().method() === "POST" && /\/rest\/v1\/job_time_entries(\?|$)/.test(r.url()), {
-        timeout: 15_000,
-      })
-      .catch(() => null);
-    await barClockIn.click();
-    await inserted;
-    const stray = await entriesFor();
-    expect
-      .soft(
-        stray.map((e) => e.id),
-        "the stale job tab clocked payroll time onto a job that is in the trash — handleClockIn never re-reads deleted_at",
-      )
-      .toEqual([]);
-    if (stray.length > 0) {
-      // The owner removes it now, so the rest of the journey starts off the clock.
-      const removed = await restWrite(signedIn, "DELETE", `job_time_entries?job_id=eq.${job.id}`);
-      expect(removed.status, `the owner could not remove the stray entry: ${removed.text.slice(0, 200)}`).toBeLessThan(300);
-      expect((await entriesFor()).length, "the stray payroll entry survived the owner's delete").toBe(0);
-    }
 
     /* ── The route after the trash ── */
     await tech.goto("/my-routes");
@@ -1744,31 +1909,6 @@ test.describe("phone", () => {
         "the visit scheduled for the trashed job is still a stop on today's route — only the jobs branch filters deleted_at",
       )
       .toHaveCount(0, { timeout: 10_000 });
-
-    /* ── A phone still holding the pre-trash route taps the stop's clock ── */
-    expect(staleExtras, "the pre-trash route read was never captured").not.toBeNull();
-    const staleMatcher = (url: URL) => url.pathname.endsWith("/rest/v1/jobs") && url.searchParams.has("assigned_agent_id");
-    const serveStale = async (route: Route) =>
-      route.request().method() === "GET"
-        ? route.fulfill({ status: 200, contentType: "application/json", body: staleExtras! })
-        : route.fallback();
-    await tech.route(staleMatcher, serveStale);
-    try {
-      await tech.goto("/my-routes");
-      await settle(tech);
-      const staleStop = jobStop().first();
-      await expect(staleStop, "the stale route did not render the job stop").toBeVisible({ timeout: 30_000 });
-      const staleClock = staleStop.locator("xpath=../..").getByRole("button", { name: "Clock In", exact: true });
-      await expect(staleClock).toBeEnabled({ timeout: 20_000 });
-      await staleClock.click();
-      await expect(
-        tech.getByText("Can't clock in on this job").first(),
-        "JobClockControl did not refuse a clock-in on a trashed job",
-      ).toBeVisible({ timeout: 20_000 });
-    } finally {
-      await tech.unroute(staleMatcher, serveStale);
-    }
-    expect((await entriesFor()).map((e) => e.id), "the route stop clocked time onto a trashed job").toEqual([]);
   });
 
   test("route reorder on My Routes: scoped PATCHes for jobs and work orders, and the new order is saved", async ({
@@ -2060,10 +2200,6 @@ test.describe("both layouts", () => {
   test("job photos: a JPEG and an MP4 in the tenant folder, a failed gallery read, and the lightbox", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-field-schedule-photos-21, T-jobs-field-schedule-photos-27, S-jobs-photos-upload, S-jobs-photos-lightbox: a failed gallery read shows 'No photos yet.', a video in the lightbox has no Download or Delete, and 'New Task' only shows a toast",
-    );
     test.setTimeout(360_000);
     adoptCleanupPage(signedIn);
     await fenceFunctions(signedIn);
@@ -2246,17 +2382,8 @@ test.describe("both layouts", () => {
     await expect(lightbox.getByText(comment, { exact: true })).toHaveCount(0);
     await expect.poll(async () => (await commentRows()).length, { timeout: 20_000 }).toBe(0);
 
-    // New Task.
-    await lightbox.getByRole("button", { name: "New Task" }).click();
-    const onlyToast = await page
-      .getByText("Attach task to location")
-      .first()
-      .waitFor({ timeout: 5_000 })
-      .then(
-        () => true,
-        () => false,
-      );
-    expect.soft(onlyToast, "'New Task' in the lightbox only shows a toast; no task is created or offered").toBe(false);
+    // New Task: nothing links a task to a photo, so the lightbox offers none.
+    await expect(lightbox.getByRole("button", { name: "New Task" }), "the lightbox offers a New Task that creates nothing").toHaveCount(0);
 
     // Download: the plain anchor path (Web Share would open an OS sheet).
     await page.evaluate(() => {
@@ -2297,10 +2424,6 @@ test.describe("both layouts", () => {
     signedIn,
     signedInAsTech,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-field-schedule-photos-22, T-jobs-field-schedule-photos-28, S-rp-job-phone-bottom-bar: the job page offers a technician Create Invoice, and /invoices/new then drops them on /home",
-    );
     test.setTimeout(240_000);
     adoptCleanupPage(signedIn);
     await fenceFunctions(signedIn, signedInAsTech);

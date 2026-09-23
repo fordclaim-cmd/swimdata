@@ -11,6 +11,7 @@ import { uploadPhotoWithOutbox } from "@/lib/photo-outbox";
 import { getSignedUrl } from "@/lib/storage-utils";
 import { PhotoLightbox, type LightboxPhoto, type LightboxLocation } from "@/components/PhotoLightbox";
 import { captureGeotag } from "@/lib/image-compress";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 
 interface Props {
   jobId: string;
@@ -32,7 +33,13 @@ export function JobPhotos({ jobId, locationId, location }: Props) {
   const [lightboxIndex, setLightboxIndex] = useState<number>(0);
   const [videoUrl, setVideoUrl] = useState<string | undefined>();
 
-  const { data: photos = [] } = useQuery({
+  const {
+    data: photos = [],
+    isPending: photosLoading,
+    isError: photosFailed,
+    error: photosError,
+    refetch: refetchPhotos,
+  } = useQuery({
     queryKey: ["job-photos", jobId],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -158,7 +165,7 @@ export function JobPhotos({ jobId, locationId, location }: Props) {
             <h2 className="text-base font-bold text-foreground flex items-center gap-2">
               <ImageIcon className="h-4 w-4" strokeWidth={2.5} />
               Photos
-              {photos.length > 0 && (
+              {!photosFailed && photos.length > 0 && (
                 <span className="text-xs font-normal text-muted-foreground">({photos.length})</span>
               )}
             </h2>
@@ -212,7 +219,20 @@ export function JobPhotos({ jobId, locationId, location }: Props) {
           </>
         )}
 
-        {photos.length === 0 ? (
+        {/* A failed read must not look like an empty gallery, or staff conclude
+            no photos were taken. Uploads stay enabled: they do not need it. */}
+        {photosFailed ? (
+          <QueryErrorState
+            variant="inline"
+            title="Couldn't load photos"
+            error={photosError}
+            onRetry={() => void refetchPhotos()}
+          />
+        ) : photosLoading ? (
+          <div className="flex justify-center py-8">
+            <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+          </div>
+        ) : photos.length === 0 ? (
           <div className="border-2 border-dashed border-border rounded-lg p-8 text-center">
             <ImageIcon className="h-8 w-8 text-muted-foreground mx-auto mb-2" strokeWidth={2} />
             <p className="text-sm text-muted-foreground">No photos yet.</p>
