@@ -18,14 +18,10 @@ function timeAgo(iso: string) {
   try { return formatDistanceToNow(new Date(iso), { addSuffix: true }); } catch { return ""; }
 }
 
-export default function WorkOrderNotes({
-  requestId,
-  legacyNotes,
-}: {
-  requestId: string;
-  legacyNotes?: string | null;
-}) {
-  const { user } = useAuth();
+export default function WorkOrderNotes({ requestId }: { requestId: string }) {
+  // A read-only seat can read the thread but not add to it: the database's role
+  // fence refuses its insert into work_order_comments.
+  const { user, isReporter } = useAuth();
   const names = useTechNames();
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState("");
@@ -85,13 +81,6 @@ export default function WorkOrderNotes({
       <CardContent className="p-4 space-y-3">
         <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wide">Work Order Notes</h3>
 
-        {legacyNotes?.trim() && (
-          <div className="rounded-xl border border-border bg-muted/30 p-3">
-            <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Original note</p>
-            <p className="text-sm whitespace-pre-wrap mt-1">{legacyNotes}</p>
-          </div>
-        )}
-
         {isLoading ? (
           <div className="flex justify-center py-4"><Loader2 className="h-4 w-4 animate-spin text-muted-foreground" /></div>
         ) : notes?.length ? (
@@ -120,18 +109,22 @@ export default function WorkOrderNotes({
             ))}
           </div>
         ) : (
-          !legacyNotes?.trim() && <p className="text-sm text-muted-foreground">No notes yet.</p>
+          <p className="text-sm text-muted-foreground">No notes yet.</p>
         )}
 
-        <Textarea
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          placeholder="Add notes about this work order..."
-          className="min-h-[90px]"
-        />
-        <Button className="w-full" size="sm" disabled={saving || !draft.trim()} onClick={save}>
-          {saving ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : null} Save
-        </Button>
+        {!isReporter && (
+          <>
+            <Textarea
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              placeholder="Add notes about this work order..."
+              className="min-h-[90px]"
+            />
+            <Button className="w-full" size="sm" disabled={saving || !draft.trim()} onClick={save}>
+              {saving ? <Loader2 className="h-4 w-4 mr-1.5 animate-spin" /> : null} Save
+            </Button>
+          </>
+        )}
       </CardContent>
     </Card>
   );

@@ -61,8 +61,9 @@ import { settle } from "./fixtures/network";
  * - custom_field_definitions is NEVER written: an active required 'request'
  *   definition would block every other spec's work-order save. The definitions
  *   read and the values upsert are stubbed per page with page.route instead.
- * - At most two properties exist at once (one seeded, one made by Add new
- *   property); 'Plan limit reached' skips rather than fails.
+ * - At most four properties exist at once (one seeded, one made by Add new
+ *   property, and two for the two-property client, removed when that test
+ *   ends); 'Plan limit reached' skips rather than fails.
  * - Work orders assigned to the technician are dated 30+ days out, so nothing
  *   here lands on the tech's route for today.
  * - No outbound side effects: maps-api (autocomplete/geocode) answers from a
@@ -70,10 +71,12 @@ import { settle } from "./fixtures/network";
  *   locally and reported as a failure if any work-order screen calls it.
  *   client-portal create_request is called exactly once per run, for a
  *   customer whose email is on example.test.
- * - Zero-row writes are not stubbed here: the one real role that hits one (a
- *   read-only seat's status change) is driven in
- *   roles-shell-dashboards-search.spec.ts, and the phone sheet's missing Print
- *   is asserted there too.
+ * - One zero-row write is stubbed here: 'a status change the database refuses
+ *   is reported as refused' answers the status PATCH with 200 [], exactly what
+ *   RLS gives a refused update. A read-only seat is no longer offered the
+ *   status select, so roles-shell-dashboards-search.spec.ts can no longer drive
+ *   that write; it still asserts what the seat is offered, and the phone
+ *   sheet's missing Print.
  *
  * ── WHY THIS FILE SIGNS IN ITS OWN WAY ───────────────────────────────────────
  * The `signedIn*` fixtures log in once per TEST. Supabase rate-limits password
@@ -754,7 +757,7 @@ async function shownStats(page: Page): Promise<Stats> {
       .locator("xpath=following-sibling::span[1]")
       .textContent()) ?? "").trim();
   return {
-    triaged: await count("Assessment complete"),
+    triaged: await count("Triaged"),
     overdue: await count("Overdue"),
     today: await count("Today"),
     upcoming: await count("Upcoming"),
@@ -1054,23 +1057,43 @@ test.describe("work order list", () => {
   });
 
   test("the list badges, filters, searches, sorts and counts exactly what it loaded", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-0, T-work-orders-12: the list has no badge and no Status filter option for 'scheduled' or 'cancelled' work orders (both show 'Please Select'), and search ignores the override address the Property column shows",
-    );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh, seeds } = await listBlock.get(browser, ti);
     const page = sh.owner.page;
 
-    const bodies: Array<Array<Record<string, unknown>>> = [];
+    // The list is read in pages (offset 0, 1000, ...), and the next page is
+    // asked for before the first has answered, so the last response to arrive
+    // can be an empty trailing page. Pages are grouped by the load they belong
+    // to: an offset-0 request starts a load and later offsets join it.
+    const loads: Array<Map<number, Array<Record<string, unknown>>>> = [];
+    const loadOf = new Map<PwRequest, Map<number, Array<Record<string, unknown>>>>();
+    const offsetOf = (req: PwRequest): number => Number(new URL(req.url()).searchParams.get("offset") ?? 0);
+    const track = (req: PwRequest): void => {
+      if (req.method() !== "GET" || !/\/rest\/v1\/work_orders\?/.test(req.url()) || !/order=created_at\.desc/.test(req.url())) {
+        return;
+      }
+      if (offsetOf(req) === 0 || loads.length === 0) loads.push(new Map());
+      loadOf.set(req, loads[loads.length - 1]);
+    };
     const capture = async (res: PwResponse): Promise<void> => {
       if (!isListResponse(res)) return;
+      const load = loadOf.get(res.request());
+      if (!load) return;
       try {
-        bodies.push((await res.json()) as Array<Record<string, unknown>>);
+        load.set(offsetOf(res.request()), (await res.json()) as Array<Record<string, unknown>>);
       } catch {
         // The page navigated before the body was read.
       }
     };
+    /** The rows of the newest load whose first page has answered, in page order. */
+    const latestRows = (): Array<Record<string, unknown>> | null => {
+      for (let i = loads.length - 1; i >= 0; i--) {
+        if (!loads[i].has(0)) continue;
+        return [...loads[i].entries()].sort((a, b) => a[0] - b[0]).flatMap(([, rows]) => rows);
+      }
+      return null;
+    };
+    page.on("request", track);
     page.on("response", capture);
     try {
       await openList(page);
@@ -1079,7 +1102,7 @@ test.describe("work order list", () => {
       await expect
         .poll(
           async () => {
-            const latest = bodies[bodies.length - 1];
+            const latest = latestRows();
             if (!latest) return "no list response captured yet";
             const want = await expectedStats(page, latest);
             const got = await shownStats(page);
@@ -1091,52 +1114,8 @@ test.describe("work order list", () => {
         )
         .toBe("match");
 
-      // ── Status filter vocabulary ──────────────────────────────────────────
-      const statusOptions = await filterOptions(page, "Status");
-      expect(statusOptions).toContain("All");
-      expect(statusOptions).toContain("Archived");
-      expect.soft(
-        statusOptions.some((o) => /schedul/i.test(o) && o !== "Unscheduled"),
-        `the Status filter (${statusOptions.join(", ")}) has no Scheduled option (Requests.tsx:48-57), so a scheduled work order can only be found under All`,
-      ).toBe(true);
-      expect.soft(
-        statusOptions.some((o) => /cancel/i.test(o)),
-        `the Status filter (${statusOptions.join(", ")}) has no Cancelled option`,
-      ).toBe(true);
-
-      // ── A scheduled work order gets a real badge ──────────────────────────
-      await listSearch(page).fill(seeds.wo.scheduled.title);
-      await expect(listHeading(page)).toHaveText(resultsText(1));
-      await expect.soft(
-        statusBadge(page),
-        "a 'scheduled' work order is badged 'Please Select': statusConfig has no scheduled entry and falls back to statusConfig.new (Requests.tsx:622)",
-      ).not.toHaveText("Please Select", { timeout: 3_000 });
-
-      // ── A cancelled work order gets a real badge wherever it is listed ────
-      // Whether 'All' should also list it is a product call (with no Cancelled
-      // option it is the only place to find one), so either view is accepted.
-      const cancelOption = statusOptions.find((o) => /cancel/i.test(o));
-      if (cancelOption) await chooseFilter(page, "Status", cancelOption);
-      await listSearch(page).fill(seeds.wo.cancelled.title);
-      await expect.soft(
-        listHeading(page),
-        `a cancelled work order is not listed under ${cancelOption ?? "All"}`,
-      ).toHaveText(resultsText(1));
-      if ((await resultsCount(page)) === 1) {
-        await expect.soft(
-          statusBadge(page),
-          "a 'cancelled' work order is badged 'Please Select' (Requests.tsx:622)",
-        ).not.toHaveText("Please Select", { timeout: 3_000 });
-      }
-      await chooseFilter(page, "Status", "All");
-
-      // ── Archived rows leave All and appear under Archived ─────────────────
-      await listSearch(page).fill(seeds.wo.closed.title);
-      await expect(listHeading(page)).toHaveText(resultsText(0));
-      await chooseFilter(page, "Status", "Archived");
-      await expect(listHeading(page)).toHaveText(resultsText(1));
-      await expect(statusBadge(page)).toHaveText("Archived");
-      await chooseFilter(page, "Status", "All");
+      // Badges, the Status filter and what All lists are asserted in the next
+      // test, which carries no known-bug marker.
 
       // ── The Property column's fallbacks, and searching what it shows ──────
       await listSearch(page).fill(seeds.wo.override.title);
@@ -1150,7 +1129,7 @@ test.describe("work order list", () => {
       await listSearch(page).fill(seeds.overrideStreet);
       await expect.soft(
         listHeading(page),
-        "searching the address a row displays finds nothing: search (Requests.tsx:164-169) ignores location_override and the customer's own address",
+        "searching the address a row displays finds nothing: search (src/lib/work-order-list-search.ts matchesWorkOrderSearch) ignores location_override and the customer's own address",
       ).toHaveText(resultsText(1), { timeout: 3_000 });
 
       // ── Sorting the seeded rows ───────────────────────────────────────────
@@ -1190,15 +1169,53 @@ test.describe("work order list", () => {
       await tableRows(page).first().locator("td").nth(1).click();
       await page.waitForURL(new RegExp(`/requests/${seeds.wo.fresh.id}$`));
     } finally {
+      page.off("request", track);
       page.off("response", capture);
     }
   });
 
+  test("every stored status has its own badge and Status filter option, and All lists only active work orders", async ({ browser }, ti) => {
+    test.skip(phoneProject(ti), DESKTOP_ONLY);
+    const { sh, seeds } = await listBlock.get(browser, ti);
+    const page = sh.owner.page;
+
+    await openList(page);
+
+    // ── The Status filter names every stored status, and nothing it cannot hold
+    const statusOptions = await filterOptions(page, "Status");
+    for (const option of ["All", "Triaged", "Scheduled", "Cancelled", "Archived"]) {
+      expect(statusOptions, `the Status filter (${statusOptions.join(", ")}) has no ${option} option`).toContain(option);
+    }
+    expect(statusOptions).not.toContain("Please Select");
+    expect(statusOptions).not.toContain("Assessment complete");
+    await expect(vis(page.getByText(/^Triaged \(\d+\)$/)).first(), "the Overview card calls triaged work orders Triaged").toBeVisible();
+
+    // ── Triaged and scheduled work orders are badged by name under All
+    await listSearch(page).fill(seeds.wo.triaged.title);
+    await expect(listHeading(page)).toHaveText(resultsText(1));
+    await expect(statusBadge(page)).toHaveText("Triaged");
+    await listSearch(page).fill(seeds.wo.scheduled.title);
+    await expect(listHeading(page)).toHaveText(resultsText(1));
+    await expect(statusBadge(page), "a scheduled work order fell back to another status's badge").toHaveText("Scheduled");
+
+    // ── A cancelled work order leaves All and is found under Cancelled
+    await listSearch(page).fill(seeds.wo.cancelled.title);
+    await expect(listHeading(page), "a cancelled work order is listed under All").toHaveText(resultsText(0));
+    await chooseFilter(page, "Status", "Cancelled");
+    await expect(listHeading(page)).toHaveText(resultsText(1));
+    await expect(statusBadge(page)).toHaveText("Cancelled");
+    await chooseFilter(page, "Status", "All");
+
+    // ── Archived rows leave All and appear under Archived
+    await listSearch(page).fill(seeds.wo.closed.title);
+    await expect(listHeading(page)).toHaveText(resultsText(0));
+    await chooseFilter(page, "Status", "Archived");
+    await expect(listHeading(page)).toHaveText(resultsText(1));
+    await expect(statusBadge(page)).toHaveText("Archived");
+    await chooseFilter(page, "Status", "All");
+  });
+
   test("Export writes one row per listed work order, with its comments, and cannot inject a formula", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-1: the work order CSV export does not neutralise a cell starting with = + - @, so a customer name or request title runs as a spreadsheet formula",
-    );
     test.skip(phoneProject(ti), "Export lives in the page header, which is hidden md:flex -- a phone has no export control");
     const { sh, seeds } = await listBlock.get(browser, ti);
     const page = sh.owner.page;
@@ -1223,6 +1240,7 @@ test.describe("work order list", () => {
       expect(byId.has(seeds.wo[key].id), `the ${key} work order is missing from the export`).toBe(true);
     }
     expect(byId.has(seeds.wo.closed.id), "an archived work order is not in the All list, so not in its export").toBe(false);
+    expect(byId.has(seeds.wo.cancelled.id), "a cancelled work order is not in the All list, so not in its export").toBe(false);
 
     const fresh = byId.get(seeds.wo.fresh.id) ?? [];
     expect(fresh[col("title")]).toBe(seeds.wo.fresh.title);
@@ -1231,9 +1249,10 @@ test.describe("work order list", () => {
     expect(fresh[col("notes")], "the work order's comment thread").toContain(seeds.commentBody);
     expect(Number(fresh[col("notes_count")])).toBe(1);
     expect(fresh[col("email")]).toBe(sh.client.email);
-    // original_note (Requests.tsx:341) reads r.notes, a column work_orders never
-    // had, so it is always blank; the request text itself is exported in
-    // `description`, asserted above, so nothing is lost from the file.
+    // The request text is exported in `description`, asserted above. The
+    // original_note column read r.notes, which work_orders never had, so it was
+    // always blank and is gone.
+    expect(header, "original_note was always blank").not.toContain("original_note");
 
     const override = byId.get(seeds.wo.override.id) ?? [];
     expect(override[col("property")]).toContain(seeds.overrideStreet);
@@ -1263,6 +1282,102 @@ test.describe("work order list", () => {
     expect(row, "the technician's export is missing a listed work order").toBeTruthy();
     expect(row?.[header.indexOf("phone")]).toContain("555-0100");
     expect(row?.[header.indexOf("email")]).toBe(sh.client.email);
+  });
+
+  test("a company with more than 500 work orders lists, counts, searches and exports every one of them", async ({ browser }, ti) => {
+    test.skip(phoneProject(ti), "Export lives in the page header, which is hidden md:flex -- a phone has no export control");
+    // No seeding: 1203 work orders cannot be written to a shared tenant. The
+    // list read is answered from synthetic rows the way PostgREST would answer
+    // it -- honouring offset and limit, and never more than 1000 rows a
+    // response -- so the page's own paging is what is under test.
+    const sh = await shared(browser, ti);
+    const page = sh.owner.page;
+    const TOTAL = 1203;
+    const today = ymd(new Date());
+    const newest = Date.now() - 60_000;
+    const synthetic = Array.from({ length: TOTAL }, (_, i) => {
+      const at = new Date(newest - i * 60_000).toISOString();
+      return {
+        id: randomUUID(),
+        title: i === TOTAL - 1 ? `${sh.tag} paged oldest` : `${sh.tag} paged ${i}`,
+        status: "new",
+        scheduled_date: null,
+        scheduled_time: null,
+        requested_date: today,
+        created_at: at,
+        updated_at: at,
+        work_order_type: "Repair",
+        customer_id: null,
+        property_id: null,
+        location_override: null,
+        assigned_to: null,
+        created_by: null,
+        description: null,
+        customers: { name: `${sh.tag} Paged`, email: null, phone: null, address: null, city: null, state: null, zip: null },
+        locations: null,
+      };
+    });
+
+    const LIST = /\/rest\/v1\/work_orders\?/;
+    const COMMENTS = /\/rest\/v1\/work_order_comments\?/;
+    const answerList = async (route: Route): Promise<void> => {
+      const req = route.request();
+      const url = new URL(req.url());
+      if (req.method() !== "GET" || !/^created_at\.desc/.test(url.searchParams.get("order") ?? "")) {
+        await route.fallback();
+        return;
+      }
+      const offset = Number(url.searchParams.get("offset") ?? 0);
+      const limit = Math.min(Number(url.searchParams.get("limit") ?? 1000), 1000);
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(synthetic.slice(offset, offset + limit)),
+      });
+    };
+    const commentIdsPerRequest: number[] = [];
+    // Each chunk is paged, and its second page is asked for alongside the first,
+    // so the same id is seen more than once; coverage is counted by distinct id.
+    const commentIdsAsked = new Set<string>();
+    const answerComments = async (route: Route): Promise<void> => {
+      const req = route.request();
+      if (req.method() !== "GET") {
+        await route.fallback();
+        return;
+      }
+      const inList = /^in\.\((.*)\)$/.exec(new URL(req.url()).searchParams.get("work_order_id") ?? "");
+      const asked = inList && inList[1] ? inList[1].split(",") : [];
+      commentIdsPerRequest.push(asked.length);
+      for (const id of asked) commentIdsAsked.add(id);
+      await route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
+    };
+
+    await page.route(LIST, answerList);
+    await page.route(COMMENTS, answerComments);
+    try {
+      await openList(page);
+      await expect(
+        vis(page.getByText(/^Unscheduled \(\d+\)$/)).first(),
+        "the Overview counts only the newest 500 work orders: Requests.tsx read them with .limit(500)",
+      ).toHaveText(`Unscheduled (${TOTAL})`, { timeout: 45_000 });
+
+      await listSearch(page).fill(`${sh.tag} paged oldest`);
+      await expect(listHeading(page), "the oldest work order cannot be found by search").toHaveText(resultsText(1));
+
+      await listSearch(page).fill("");
+      await expect(listHeading(page)).toHaveText(resultsText(TOTAL));
+      const { rows } = await exportCsv(page);
+      expect(rows.length, "the export stopped short of the work orders the company has").toBe(TOTAL);
+      expect(commentIdsPerRequest.length, "the export never read the comments").toBeGreaterThan(0);
+      expect(
+        Math.max(...commentIdsPerRequest),
+        `a comments read carried ${Math.max(...commentIdsPerRequest)} ids in its URL; the gateway refuses a URL with about 600`,
+      ).toBeLessThanOrEqual(200);
+      expect(commentIdsAsked.size, "every listed work order's comments were asked for").toBe(TOTAL);
+    } finally {
+      await page.unroute(LIST, answerList);
+      await page.unroute(COMMENTS, answerComments);
+    }
   });
 });
 
@@ -1446,10 +1561,6 @@ test.describe("new work order form", () => {
   });
 
   test("Add new property creates the property the form then uses, and an inactive property leaves the picker", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-4: the New Work Order picker still offers a property that has been made inactive (archived pool)",
-    );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh } = await createBlock.get(browser, ti);
     test.skip(!sh.property, PLAN_LIMIT);
@@ -1522,7 +1633,7 @@ test.describe("new work order form", () => {
     await expect(page.getByText("No results found").or(pickerOption(page, nickname).first())).toBeVisible();
     await expect.soft(
       pickerOption(page, nickname),
-      "an inactive property is offered for a new work order: the locations read (RequestCreate.tsx:128) has no active filter",
+      "an inactive property is offered for a new work order: the ['all-locations'] read in RequestCreate.tsx has no active filter",
     ).toHaveCount(0);
     await page.keyboard.press("Escape");
   });
@@ -1621,10 +1732,6 @@ test.describe("new work order form", () => {
   });
 
   test("Save refuses a work order with no client and no address", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-6: New Work Order saves with no customer picked, leaving a work order with no client, no property and no address",
-    );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh } = await createBlock.get(browser, ti);
     const page = sh.owner.page;
@@ -1638,6 +1745,14 @@ test.describe("new work order form", () => {
     await pickTech(page, sh.ownerName);
     const inserting = nextWrite(page, "work_orders", "POST", 10_000);
     await saveWorkOrder(page).click();
+    // Read while the toast is up, asserted only once anything saved is registered.
+    const refused = await page
+      .getByText("Please select a customer or location")
+      .waitFor({ state: "visible", timeout: 5_000 })
+      .then(
+        () => true,
+        () => false,
+      );
     await inserting;
 
     const rows = (await restSelect(
@@ -1645,10 +1760,226 @@ test.describe("new work order form", () => {
       `work_orders?select=id,customer_id,property_id,location_override&description=eq.${enc(note)}`,
     )) as WorkOrderRow[];
     for (const r of rows) disposeRow("work_orders", r.id);
+    expect(refused, "Save with no client picked gave no 'Please select a customer or location' refusal").toBe(true);
     expect.soft(
       rows.filter((r) => !r.customer_id && !r.property_id && !r.location_override).length,
       "a work order was saved with no client, no property and no address: handleSave (RequestCreate.tsx:190-221) never checks customerId though the field is marked required",
     ).toBe(0);
+  });
+
+  test("a work order started from a client with two properties waits for them, asks which one, then saves against the one picked", async ({ browser }, ti) => {
+    test.skip(phoneProject(ti), DESKTOP_ONLY);
+    const { sh } = await createBlock.get(browser, ti);
+    const page = sh.owner.page;
+    // This test's rows are removed when it ends, not with the block, so the
+    // tenant never holds more than the header's count of properties for long.
+    const mark = trash.length;
+    const note = `${sh.tag} two pools ${Date.now().toString(36)}`;
+    const posts: string[] = [];
+    const onRequest = (r: PwRequest): void => {
+      if (r.method() === "POST" && WORK_ORDERS_REST.test(r.url())) posts.push(r.url());
+    };
+    // The client's properties are held back until released, standing in for a
+    // slow phone connection: nothing may decide what this client has before the
+    // read made on this visit to the form lands.
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const LOCATIONS_READ = /\/rest\/v1\/locations\?/;
+    const holdLocations = async (route: Route): Promise<void> => {
+      if (route.request().method() === "GET") await held;
+      await route.fallback();
+    };
+
+    try {
+      const client = await insertRow<CustomerRow>(
+        page,
+        "customers",
+        clientBody(sh.tag, "Two Pools", { address: "5 Billing Boulevard", city: "Jupiter", state: "FL", zip: "33458" }),
+      );
+      const pools: PropertyRow[] = [];
+      for (const [n, street] of [["North", "1"], ["South", "2"]] as const) {
+        const res = await restWrite(page, "POST", "properties", {
+          customer_id: client.id,
+          nickname: `${sh.tag} ${n} Pool`,
+          line1: `${street} ${RUN} Two Pool Way`,
+          city: "Jupiter",
+          state: "FL",
+          postal_code: "33458",
+        });
+        if (res.status >= 300 && /Plan limit reached/i.test(res.text)) test.skip(true, `${PLAN_LIMIT}: ${res.text.slice(0, 160)}`);
+        const row = Array.isArray(res.json) ? (res.json as PropertyRow[])[0] : undefined;
+        expect(row, `could not seed a property: ${res.status} ${res.text.slice(0, 200)}`).toBeTruthy();
+        disposeRow("properties", (row as PropertyRow).id);
+        pools.push(row as PropertyRow);
+      }
+      const second = pools[1];
+      const secondLabel = `${client.name} — ${second.nickname}`;
+
+      page.on("request", onRequest);
+      await page.route(LOCATIONS_READ, holdLocations);
+      await page.goto(`/requests/new?customer=${client.id}`);
+      await chooseType(page, "Repair");
+      await notesBox(page).fill(note);
+
+      // ── Save before the properties have loaded ─────────────────────────────
+      await saveWorkOrder(page).click();
+      await expect(
+        page.getByText("Still loading this client's properties"),
+        "Save before this client's properties loaded was not refused",
+      ).toBeVisible();
+      expect(posts, "a work order was inserted before the client's properties had loaded").toEqual([]);
+
+      // ── Loaded: two properties, none picked ────────────────────────────────
+      release();
+      await expect(createClientTrigger(page)).toContainText(client.name, { timeout: 45_000 });
+      const date = await pickServiceDate(page);
+      await pickTech(page, sh.ownerName);
+      // The pool list can arrive in more than one page, so Save may still be
+      // told to wait once or twice before the question is asked.
+      await expect(async () => {
+        await saveWorkOrder(page).click();
+        await expect(page.getByText("Pick which property this work order is for")).toBeVisible({ timeout: 2_000 });
+      }).toPass({ timeout: 60_000 });
+      await expect(page.getByText(`${client.name} has 2 properties.`)).toBeVisible();
+      await expect(createClientTrigger(page), "a property was guessed for a client with two").toHaveText(client.name);
+      expect(posts, "a work order was inserted for a client with two properties and none picked").toEqual([]);
+
+      // ── Picking one saves against it ───────────────────────────────────────
+      await page.keyboard.press("Escape");
+      await pickClientOption(page, second.nickname ?? "", secondLabel);
+      await expect(createClientTrigger(page)).toHaveText(secondLabel);
+      const inserting = nextWrite(page, "work_orders", "POST");
+      await saveWorkOrder(page).click();
+      const res = await inserting;
+      expect(res, "Save Work Order never inserted").not.toBeNull();
+      const body = await (res as PwResponse).text();
+      expect((res as PwResponse).status(), body.slice(0, 300)).toBe(201);
+      const id = insertedId(JSON.parse(body)) as string;
+      disposeRow("work_orders", id);
+      await page.waitForURL(/\/requests$/);
+
+      const row = await workOrder(page, id);
+      expect(row).toMatchObject({
+        customer_id: client.id,
+        property_id: second.id,
+        location_override: null,
+        scheduled_date: date,
+        description: note,
+      });
+    } finally {
+      release();
+      page.off("request", onRequest);
+      await page.unroute(LOCATIONS_READ, holdLocations);
+      const stuck = await drain(page, mark);
+      if (stuck.length > 0) {
+        console.error(`work-orders.spec left rows behind (the next run sweeps them):\n${stuck.join("\n")}`);
+      }
+    }
+  });
+
+  test("Save refuses while this client's properties could not be read and while Save's retry of that read runs, and the retry picks the only pool", async ({ browser }, ti) => {
+    test.skip(phoneProject(ti), DESKTOP_ONLY);
+    const { sh } = await createBlock.get(browser, ti);
+    const page = sh.owner.page;
+    const note = `${sh.tag} unread pools ${Date.now().toString(36)}`;
+    const posts: string[] = [];
+    const onRequest = (r: PwRequest): void => {
+      if (r.method() === "POST" && WORK_ORDERS_REST.test(r.url())) posts.push(r.url());
+    };
+    // Reads of the tenant's properties first fail, standing in for a dropped
+    // connection, then hang, standing in for a slow one. Neither says whether
+    // this client has a pool, so neither may preselect one or let Save
+    // snapshot the billing address.
+    let mode: "fail" | "hold" = "fail";
+    let heldReads = 0;
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const LOCATIONS_READ = /\/rest\/v1\/locations\?/;
+    const stubLocations = async (route: Route): Promise<void> => {
+      if (route.request().method() !== "GET") return route.fallback();
+      if (mode === "hold") {
+        heldReads += 1;
+        await held;
+        return route.fallback();
+      }
+      await route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ code: "XX000", message: "e2e: locations read stubbed to fail", details: null, hint: null }),
+      });
+    };
+    const stillLoading = page.getByText("Still loading this client's properties");
+
+    try {
+      page.on("request", onRequest);
+      await page.route(LOCATIONS_READ, stubLocations);
+      await page.goto(`/requests/new?customer=${sh.client.id}`);
+      await expect(createClientTrigger(page)).toContainText(sh.client.name, { timeout: 45_000 });
+      await chooseType(page, "Repair");
+      await notesBox(page).fill(note);
+      // With a date and a tech picked, the property check is all that stands
+      // between Save and an insert against the billing address.
+      await pickServiceDate(page);
+      await pickTech(page, sh.ownerName);
+
+      // ── The read failed ────────────────────────────────────────────────────
+      // The app retries a failed query once, so Save says 'Still loading' until
+      // that retry has failed too, and every Save that says 'Couldn't load'
+      // starts the read again. A click can land while one of those runs, so the
+      // loop looks for an insert first: after one the form has gone to the list
+      // and there is no Save to click.
+      await expect(async () => {
+        expect(posts, "a work order was inserted while this client's properties could not be read").toEqual([]);
+        await saveWorkOrder(page).click();
+        await expect(page.getByText("Couldn't load this client's properties").first()).toBeVisible({ timeout: 2_000 });
+      }).toPass({ timeout: 60_000 });
+      await expect(createClientTrigger(page), "a property was picked from a failed read").toHaveText(sh.client.name);
+      expect(posts, "a work order was inserted while this client's properties could not be read").toEqual([]);
+
+      // ── Save's retry of the read is still running ──────────────────────────
+      // React Query puts a query that never held data back to pending with no
+      // error while it retries, so this is not the failed state above.
+      mode = "hold";
+      await expect(async () => {
+        expect(posts, "a work order was inserted while the read Save retried was still running").toEqual([]);
+        if (heldReads === 0) await saveWorkOrder(page).click();
+        expect(heldReads, "Save did not retry the failed read").toBeGreaterThan(0);
+      }).toPass({ timeout: 30_000, intervals: [2_000] });
+      await expect(stillLoading).toHaveCount(0, { timeout: 15_000 });
+      const inserting = nextWrite(page, "work_orders", "POST", 5_000);
+      await saveWorkOrder(page).click();
+      const refused = await stillLoading
+        .first()
+        .waitFor({ state: "visible", timeout: 5_000 })
+        .then(
+          () => true,
+          () => false,
+        );
+      expect(await inserting, "a work order was inserted while the read Save retried was still running").toBeNull();
+      expect(refused, "Save gave no 'Still loading' refusal while the read it retried was still running").toBe(true);
+      await expect(createClientTrigger(page), "a property was picked before the retried read landed").toHaveText(sh.client.name);
+
+      // ── The retry lands ────────────────────────────────────────────────────
+      release();
+      if (sh.property) {
+        await expect(createClientTrigger(page), "the read that landed did not pick the client's only pool").toHaveText(
+          `${sh.client.name} — ${sh.property.nickname}`,
+          { timeout: 45_000 },
+        );
+      }
+      expect(posts).toEqual([]);
+    } finally {
+      release();
+      page.off("request", onRequest);
+      await page.unroute(LOCATIONS_READ, stubLocations).catch(() => undefined);
+      // Nothing is saved when the form behaves; anything a regression saved is removed with the block.
+      const saved = (await restSelect(page, `work_orders?select=id&description=eq.${enc(note)}`)) as WorkOrderRow[];
+      for (const r of saved) disposeRow("work_orders", r.id);
+    }
   });
 
   test("a required custom field blocks Save until filled, then is upserted against the new work order", async ({ browser }, ti) => {
@@ -1832,10 +2163,6 @@ test.describe("creating from a lead or a client on a phone", () => {
   });
 
   test("a work order started from an active client names the client, not a lead, and saves against it", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-work-orders-24: New Work Order opened from a client (?customer=) labels an active client '(Lead)'",
-    );
     test.skip(!phoneProject(ti), PHONE_ONLY);
     const { sh } = await leadBlock.get(browser, ti);
     const page = sh.owner.page;
@@ -1847,6 +2174,18 @@ test.describe("creating from a lead or a client on a phone", () => {
       ((await trigger.textContent()) ?? "").trim(),
       "an active client is labelled '(Lead)': the trigger appends it for any customer picked without a property (RequestCreate.tsx:477), unlike the preview (:534)",
     ).not.toMatch(/\(Lead\)$/);
+
+    // The recorded product choice (WO-04): a client with exactly one active
+    // property gets it preselected, judged from this visit's read of the
+    // properties. With none, the work order keeps the client's own address.
+    if (sh.property) {
+      await expect(
+        trigger,
+        "the client's only property was not preselected, so the work order would be saved against the billing address",
+      ).toHaveText(`${sh.client.name} — ${sh.property.nickname}`, { timeout: 45_000 });
+    } else {
+      await expect(trigger).toHaveText(sh.client.name);
+    }
 
     await chooseType(page, "Service Call");
     await notesBox(page).fill(`${sh.tag} from client page`);
@@ -1863,8 +2202,12 @@ test.describe("creating from a lead or a client on a phone", () => {
 
     const row = await workOrder(page, id);
     expect(row?.customer_id).toBe(sh.client.id);
-    // Which of the client's properties (if any) to preselect is a product call;
-    // the user can still pick one, so property_id is not asserted here.
+    if (sh.property) {
+      expect(row?.property_id, "the work order was not saved against the client's property").toBe(sh.property.id);
+      expect(row?.location_override, "a work order at a property must not snapshot the billing address").toBeNull();
+    } else {
+      expect(row?.property_id).toBeNull();
+    }
   });
 });
 
@@ -1888,7 +2231,7 @@ test.describe("detail view and editing", () => {
   test("the detail page shows the work order, its request text, and who created and last updated it", async ({ browser }, ti) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-work-orders-7: every work order's footer reads 'Updated … by System', because work_orders has no updated_by column",
+      "Known bug T-work-orders-7: work_orders records no updated_by until the held migration 20260917150000_work_orders_record_who_last_changed_them.sql is applied; until then the footer names no one for the last change",
     );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh, seeds } = await detailBlock.get(browser, ti);
@@ -1916,12 +2259,11 @@ test.describe("detail view and editing", () => {
       await expect(updated).toBeVisible();
       await expect.soft(
         updated,
-        "every work order reads 'Updated … by System': RequestDetail.tsx:175/:858 read updated_by, which work_orders does not have",
+        "the footer says 'by System' for the last change: RequestDetail.tsx's footer must name someone only when work_orders.updated_by is set",
       ).not.toHaveText(/by System$/, { timeout: 5_000 });
       // The original request text is work_orders.description, asserted visible
-      // above. The separate 'Original note' box (WorkOrderNotes legacyNotes) reads
-      // request.notes, a column this schema never had, so it is dead UI rather than
-      // missing data -- demanding that box would demand the description twice.
+      // above. The 'Original note' box that read request.notes, a column this
+      // schema never had, is gone.
       expect(schemaFaults, schemaFaults.join("\n")).toEqual([]);
     } finally {
       page.off("response", onResponse);
@@ -1929,10 +2271,6 @@ test.describe("detail view and editing", () => {
   });
 
   test("editing only the title keeps the work order's property", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-8: saving any edit on a work order unlinks its property (the editor seeds from location_id, which work_orders does not have)",
-    );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh, seeds } = await detailBlock.get(browser, ti);
     test.skip(!sh.property, PLAN_LIMIT);
@@ -2021,10 +2359,6 @@ test.describe("detail view and editing", () => {
   });
 
   test("an edited time outside 6:00 AM to 8:00 PM is refused, as it is on create", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-10: editing or rescheduling a work order accepts a time outside the 6:00 AM to 8:00 PM window the create form enforces",
-    );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh, seeds } = await detailBlock.get(browser, ti);
     const page = sh.owner.page;
@@ -2032,8 +2366,15 @@ test.describe("detail view and editing", () => {
     await openDetail(page, seeds.linked.id);
     await vis(page.getByRole("button", { name: "Edit", exact: true })).first().click();
     await editInput(page, "Scheduled Time").fill("23:00");
-    await saveEdit(page, 10_000);
-    await page.waitForTimeout(1_000);
+    // The refusal toast is read while the save's write wait is still running:
+    // a refused save sends no PATCH, so that wait only ends at its timeout,
+    // after the toast has gone.
+    const saving = saveEdit(page, 10_000);
+    await expect(
+      vis(page.getByText("Service time must be between 6:00 AM and 8:00 PM")).first(),
+      "Save gave no refusal for an 11:00 PM visit",
+    ).toBeVisible();
+    await saving;
     const row = await workOrder(page, seeds.linked.id);
     // scheduled_time is text: the edit stores "23:00" as typed, not "23:00:00".
     expect.soft(
@@ -2053,6 +2394,7 @@ test.describe("detail view and editing", () => {
 interface StatusSeeds {
   triage: WorkOrderRow;
   archive: WorkOrderRow;
+  refused: WorkOrderRow;
   doomed: WorkOrderRow;
   quoteId: string;
   jobId: string;
@@ -2082,6 +2424,7 @@ const statusBlock = new Block<StatusSeeds>(async (sh) => {
   return {
     triage: await seedWorkOrder(sh, "status triage", { scheduled_date: daysAhead(45) }),
     archive: await seedWorkOrder(sh, "status archive", { scheduled_date: daysAhead(45) }),
+    refused: await seedWorkOrder(sh, "status refused", { scheduled_date: daysAhead(45) }),
     doomed,
     quoteId: quote.id,
     jobId: job.id,
@@ -2120,6 +2463,33 @@ test.describe("status controls on the detail page", () => {
     // How the list badges a scheduled row is asserted in the list test.
     expect((await chooseStatus(page, /^scheduled$/i))?.status()).toBeLessThan(300);
     await expect.poll(async () => (await workOrder(page, id))?.status).toBe("scheduled");
+  });
+
+  test("a status change the database refuses is reported as refused, not as saved", async ({ browser }, ti) => {
+    test.skip(phoneProject(ti), DESKTOP_ONLY);
+    const { sh, seeds } = await statusBlock.get(browser, ti);
+    const page = sh.owner.page;
+    const id = seeds.refused.id;
+
+    // 200 [] is exactly what RLS answers a refused UPDATE: no error, no rows.
+    const WORK_ORDER_PATCH = new RegExp(`/rest/v1/work_orders\\?.*id=eq\\.${id}`);
+    let refusedPatches = 0;
+    await page.route(WORK_ORDER_PATCH, async (route) => {
+      if (route.request().method() !== "PATCH") return route.fallback();
+      refusedPatches += 1;
+      await route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
+    });
+    try {
+      await openDetail(page, id);
+      await expect(statusTrigger(page)).toHaveText("New");
+      await chooseStatus(page, "Closed", 10_000);
+      await expect.poll(() => refusedPatches, { message: "the status change never sent its PATCH" }).toBe(1);
+      await expect(vis(page.getByText("Couldn't update status")).first(), "a zero-row status update gave no refusal").toBeVisible();
+      await expect(page.getByText("Status updated", { exact: true }), "a zero-row status update was reported as saved").toHaveCount(0);
+    } finally {
+      await page.unroute(WORK_ORDER_PATCH);
+    }
+    expect((await workOrder(page, id))?.status, "the stubbed write reached the database").toBe("new");
   });
 
   test("More > Archive closes the work order, and Assigned writes and clears the tech", async ({ browser }, ti) => {
@@ -2310,10 +2680,6 @@ test.describe("roles on the detail page", () => {
   });
 
   test("a technician reschedules only, cannot delete, and can convert to a job", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-15: a technician is offered Delete on their own work order, which the database always refuses, and Convert to Quote, which bounces them to /home",
-    );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     test.skip(!hasCreds("tech"), NO_TECH);
     const { sh } = await rolesBlock.get(browser, ti);
@@ -2363,7 +2729,7 @@ test.describe("roles on the detail page", () => {
     // Every viewer gets the status select.
     await expect(statusTrigger(page)).toHaveText("New");
 
-    // ── Delete: offered by the UI, refused by the database ────────────────────
+    // ── Delete: refused by the database, so not offered either ────────────────
     await moreButton(page).click();
     await expect(page.getByRole("menuitem", { name: "Convert to Job" })).toBeVisible();
     const quoteOffered = (await page.getByRole("menuitem", { name: "Convert to Quote" }).count()) > 0;
@@ -2390,7 +2756,7 @@ test.describe("roles on the detail page", () => {
     ).toBe(1);
     expect.soft(
       deleteOffered,
-      "a technician is offered Delete on their own work order, which the database refuses: RequestDetail.tsx:494 and role_fence disagree",
+      "a technician is offered Delete on their own work order, which the database refuses: canDeleteWorkOrder (src/lib/work-order-rules.ts) and role_fence disagree",
     ).toBe(false);
 
     // ── Convert to Quote ──────────────────────────────────────────────────────
@@ -2582,10 +2948,6 @@ test.describe("notes and custom fields", () => {
   });
 
   test("typing into a custom field survives the values load, and Save upserts on field_id,entity_id", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-19: while a work order's custom field values are still loading, whatever the user types into a custom field is wiped on every render",
-    );
     test.skip(phoneProject(ti), DESKTOP_ONLY);
     const { sh, seeds } = await notesBlock.get(browser, ti);
     const page = sh.owner.page;
@@ -2630,7 +2992,7 @@ test.describe("notes and custom fields", () => {
       await page.waitForTimeout(1_500);
       expect.soft(
         await field.inputValue().catch(() => ""),
-        "what was typed is wiped while the values load: WorkOrderCustomFields.tsx:234 defaults rows to a fresh [] every render and the effect at :250 resets the form on each one",
+        "what was typed is wiped while the values load: WorkOrderCustomFields.tsx must not reseed the form from a values read that has not landed",
       ).toBe(typed);
 
       await expect.poll(() => firstReadDone, { timeout: 20_000 }).toBe(true);
@@ -2671,10 +3033,6 @@ test.describe("photos", () => {
   });
 
   test("an uploaded photo is recorded against this work order and appears in its gallery", async ({ browser }, ti) => {
-    test.fail(
-      true,
-      "Known bug T-work-orders-20, T-work-orders-26: a photo uploaded on a work order is saved with no work order and no property, and the work order's gallery never shows it",
-    );
     const { sh, seeds } = await photoBlock.get(browser, ti);
     const page = sh.owner.page;
 

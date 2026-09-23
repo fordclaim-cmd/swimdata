@@ -19,9 +19,38 @@ import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
 import { format } from "date-fns";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
+import {
+  inAllWorkOrdersView,
+  workOrderListBadge,
+  workOrderStatusFilterOptions,
+} from "@/lib/work-order-list-status";
 import { parseDateOnly } from "@/lib/date-only";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { formatPhoneNumber } from "@/components/PhoneInput";
+import { paginateAll } from "@/lib/paginate";
+import { csvLine } from "@/lib/csv";
+import {
+  formatWorkOrderAddress,
+  matchesWorkOrderSearch,
+  resolveWorkOrderAddress,
+} from "@/lib/work-order-list-search";
+
+type WorkOrderComment = {
+  work_order_id: string;
+  body: string | null;
+  created_at: string | null;
+  user_id: string | null;
+};
+
+// What a refused bulk write says. RLS refuses with a zero-row success, not an
+// error, so the rows are read back and this is shown when none came back.
+const NOTHING_CHANGED = "You may not have permission, or they were already changed.";
+
+// Ids per comments read in the export. The ids travel in the URL, and the
+// gateway accepts 600 uuids but refuses 700 (measured, see
+// src/lib/archive-customer.ts), so a long list is read in the same chunks of
+// 200 that file uses.
+const COMMENT_ID_CHUNK = 200;
 
 // Display helper: only pretty-print values that are actually a single US
 // number. Junk values (two numbers pasted together, international, etc.) are
@@ -45,23 +74,12 @@ const requestTypeConfig: Record<string, { label: string; color: string; dot: str
   "Filter Clean": { label: "Filter Clean", color: STATUS_BADGE.cyan, dot: STATUS_DOT.cyan },
 };
 
-const statusConfig: Record<string, { label: string; color: string; dot: string }> = {
-  new: { label: "Please Select", color: STATUS_BADGE.info, dot: STATUS_DOT.info },
-  triaged: { label: "Assessment complete", color: STATUS_BADGE.success, dot: STATUS_DOT.success },
-  overdue: { label: "Overdue", color: STATUS_BADGE.destructive, dot: STATUS_DOT.destructive },
-  today: { label: "Today", color: STATUS_BADGE.warning, dot: STATUS_DOT.warning },
-  upcoming: { label: "Upcoming", color: STATUS_BADGE.info, dot: STATUS_DOT.info },
-  unscheduled: { label: "Unscheduled", color: STATUS_BADGE.warning, dot: STATUS_DOT.warning },
-  converted: { label: "Converted", color: STATUS_BADGE.primary, dot: STATUS_DOT.primary },
-  closed: { label: "Archived", color: STATUS_BADGE.neutral, dot: STATUS_DOT.neutral },
-};
-
 type SortKey = "client" | "title" | "scheduled" | "status" | "type";
 type SortDir = "asc" | "desc";
 
 export default function Requests() {
   const navigate = useNavigate();
-  const { user, isAdmin } = useAuth();
+  const { user, isAdmin, isReporter } = useAuth();
   const queryClient = useQueryClient();
   // Mass actions (multi-select / select all) are admin-only.
   const canBulk = isAdmin;
@@ -74,17 +92,24 @@ export default function Requests() {
   const [sortKey, setSortKey] = useState<SortKey>("scheduled");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
 
+  // Every work order, paged past PostgREST's 1000-row cap. The counts, the
+  // filters, search and the export are all worked out from this list in the
+  // browser, so the .limit(500) this replaced silently dropped the oldest open
+  // work orders from every one of them once a company passed 500. id breaks
+  // created_at ties so no row repeats or goes missing across a page boundary
+  // (see src/lib/paginate.ts). route-data-prefetch.ts fills the same key the
+  // same way.
   const { data: requests = [], isLoading } = useQuery({
     queryKey: ["requests"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("work_orders")
-        .select("*, customers(name, email, phone, address, city, state, zip), locations(name, address, city, state, zip)")
-        .order("created_at", { ascending: false })
-        .limit(500);
-      if (error) throw error;
-      return data as any[];
-    },
+    queryFn: async () =>
+      await paginateAll<any>((from, to) =>
+        supabase
+          .from("work_orders")
+          .select("*, customers(name, email, phone, address, city, state, zip), locations(name, address, city, state, zip)")
+          .order("created_at", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, to)
+      ),
   });
 
   const { data: profiles = [] } = useQuery({
@@ -106,8 +131,11 @@ export default function Requests() {
 
 
 
-  // Compute an effective status client-side because the stored data only ever
-  // holds "new" / "closed" — mirrors the Invoices page pattern.
+  // Compute an effective status client-side -- mirrors the Invoices page
+  // pattern. All six work_order_status values occur in stored data, but only
+  // 'new' is split by date into overdue / today / upcoming / unscheduled. A
+  // 'scheduled' work order keeps its own badge and is not counted in those
+  // cards (see src/lib/work-order-list-status.ts).
   const withEffective = useMemo(() => {
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
@@ -155,20 +183,11 @@ export default function Requests() {
   const filtered = useMemo(() => {
     let list = withEffective;
     if (statusFilter !== "all") list = list.filter((r) => r._effectiveStatus === statusFilter);
-    // "All" means all *active* work orders — archived ones stay out of the
-    // working list and are only reachable via Status → Archived.
-    else list = list.filter((r) => r._effectiveStatus !== "closed");
+    else list = list.filter((r) => inAllWorkOrdersView(r._effectiveStatus));
     if (typeFilter !== "all") list = list.filter((r) => r.work_order_type === typeFilter);
-    if (search.trim()) {
-      const q = search.toLowerCase();
-      list = list.filter(
-        (r) =>
-          r.customers?.name?.toLowerCase().includes(q) ||
-          r.title?.toLowerCase().includes(q) ||
-          r.work_order_type?.toLowerCase().includes(q) ||
-          r.locations?.address?.toLowerCase().includes(q)
-      );
-    }
+    // Matches the address the Property column shows as well as the client,
+    // title and type (see src/lib/work-order-list-search.ts).
+    if (search.trim()) list = list.filter((r) => matchesWorkOrderSearch(r, search));
     return [...list].sort((a, b) => {
       let cmp = 0;
       switch (sortKey) {
@@ -199,18 +218,25 @@ export default function Requests() {
     if (bulkArchiving || selectedIds.size === 0) return;
     setBulkArchiving(true);
     const ids = Array.from(selectedIds);
-    const { error } = await supabase
+    // .select("id"): a refused update is a zero-row success, so the count
+    // reported is the rows that actually changed, not the rows ticked.
+    const { data: changed, error } = await supabase
       .from("work_orders")
       .update({ status: "closed" })
-      .in("id", ids);
+      .in("id", ids)
+      .select("id");
     setBulkArchiving(false);
     invalidateWorkOrderRelated(queryClient);
     if (error) {
       toast.error("Failed to archive work orders", { description: error.message });
       return;
     }
+    if (!changed || changed.length === 0) {
+      toast.error("No work orders were archived", { description: NOTHING_CHANGED });
+      return;
+    }
     setSelectedIds(new Set());
-    toast.success(`${ids.length} work order(s) archived`);
+    toast.success(`${changed.length} work order(s) archived`);
   };
 
   // True when every selected work order is archived — the Archive button then
@@ -223,32 +249,41 @@ export default function Requests() {
     if (bulkArchiving || selectedIds.size === 0) return;
     setBulkArchiving(true);
     const ids = Array.from(selectedIds);
-    const { error } = await supabase
+    const { data: changed, error } = await supabase
       .from("work_orders")
       .update({ status: "new" })
-      .in("id", ids);
+      .in("id", ids)
+      .select("id");
     setBulkArchiving(false);
     invalidateWorkOrderRelated(queryClient);
     if (error) {
       toast.error("Failed to activate work orders", { description: error.message });
       return;
     }
+    if (!changed || changed.length === 0) {
+      toast.error("No work orders were reactivated", { description: NOTHING_CHANGED });
+      return;
+    }
     setSelectedIds(new Set());
-    toast.success(`${ids.length} work order(s) reactivated`);
+    toast.success(`${changed.length} work order(s) reactivated`);
   };
 
   const handleBulkDelete = async () => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
-    const { error } = await supabase.from("work_orders").delete().in("id", ids);
+    const { data: deleted, error } = await supabase.from("work_orders").delete().in("id", ids).select("id");
     invalidateWorkOrderRelated(queryClient);
     if (error) {
       toast.error("Failed to delete work orders", { description: error.message });
       return;
     }
+    if (!deleted || deleted.length === 0) {
+      toast.error("No work orders were deleted", { description: NOTHING_CHANGED });
+      return;
+    }
     setDeleteOpen(false);
     setSelectedIds(new Set());
-    toast.success(`${ids.length} work order(s) deleted`);
+    toast.success(`${deleted.length} work order(s) deleted`);
   };
 
   const toggleSort = (key: SortKey) => {
@@ -259,25 +294,6 @@ export default function Requests() {
   const SortIcon = ({ col }: { col: SortKey }) => (
     <span className="ml-1 text-muted-foreground text-xs">{sortKey === col ? (sortDir === "asc" ? "↑" : "↓") : "⇅"}</span>
   );
-
-  const formatProperty = (loc: any) => {
-    if (!loc) return "—";
-    const parts = [loc.address, loc.city, loc.state, loc.zip].filter(Boolean);
-    return parts.join(", ");
-  };
-
-  /**
-   * Address hierarchy for a work order:
-   * manual override → linked property → the customer/lead's own address.
-   */
-  const resolveProperty = (req: any) => {
-    const ov = req?.location_override;
-    if (ov && (ov.address || ov.name)) return ov;
-    if (req?.locations) return req.locations;
-    const c = req?.customers;
-    if (c?.address) return { address: c.address, city: c.city, state: c.state, zip: c.zip };
-    return null;
-  };
 
   return (
     <div className="min-h-screen bg-background pb-20">
@@ -290,9 +306,12 @@ export default function Requests() {
           subtitle="Incoming requests and quote-to-job pipeline"
           className="hidden md:flex mb-0"
           actions={<>
-          <Button onClick={() => navigate("/requests/new")} className="gap-2">
-            <Plus className="h-4 w-4" /> New Work Order
-          </Button>
+          {/* A read-only seat can create nothing; the database refuses it. */}
+          {!isReporter && (
+            <Button onClick={() => navigate("/requests/new")} className="gap-2">
+              <Plus className="h-4 w-4" /> New Work Order
+            </Button>
+          )}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="outline" className="gap-1">
@@ -302,27 +321,44 @@ export default function Requests() {
             <DropdownMenuContent align="end">
               <DropdownMenuItem onClick={async () => {
                 const ids = filtered.map((r) => r.id);
-                let commentsByRequest = new Map<string, string>();
+                const commentsByRequest = new Map<string, string>();
                 if (ids.length) {
-                  const { data: comments, error: commentsError } = await supabase
-                    .from("work_order_comments")
-                    .select("work_order_id, body, created_at, user_id")
-                    .in("work_order_id", ids)
-                    .order("created_at", { ascending: true });
-                  // A CSV that quietly omits a column reads as "there were no
-                  // comments", and it leaves the app for a spreadsheet where
-                  // nobody can tell the difference. Stop rather than export it.
-                  if (commentsError) {
+                  // One read per chunk of ids, each paged: a single .in() over
+                  // every listed work order outgrew the URL the gateway accepts,
+                  // and one request stops at PostgREST's 1000-row cap, which
+                  // silently cut long threads out of the file. A chunk holds
+                  // whole work orders, so each thread stays in created_at order.
+                  const comments: WorkOrderComment[] = [];
+                  try {
+                    for (let i = 0; i < ids.length; i += COMMENT_ID_CHUNK) {
+                      const chunk = ids.slice(i, i + COMMENT_ID_CHUNK);
+                      comments.push(
+                        ...(await paginateAll<WorkOrderComment>((from, to) =>
+                          supabase
+                            .from("work_order_comments")
+                            .select("work_order_id, body, created_at, user_id")
+                            .in("work_order_id", chunk)
+                            .order("created_at", { ascending: true })
+                            .order("id", { ascending: true })
+                            .range(from, to)
+                        )),
+                      );
+                    }
+                  } catch (commentsError) {
+                    // A CSV that quietly omits a column reads as "there were no
+                    // comments", and it leaves the app for a spreadsheet where
+                    // nobody can tell the difference. Stop rather than export it.
                     console.error("Couldn't read work_order_comments", commentsError);
-                    toast.error("Export cancelled", { description: `Couldn't load request comments: ${commentsError.message}` });
+                    const message = (commentsError as { message?: string } | null)?.message ?? "Please try again.";
+                    toast.error("Export cancelled", { description: `Couldn't load request comments: ${message}` });
                     return;
                   }
-                  for (const c of comments || []) {
-                    const author = profileMap.get((c as any).user_id) || "Unknown";
-                    const when = (c as any).created_at ? format(new Date((c as any).created_at), "yyyy-MM-dd HH:mm") : "";
-                    const line = `[${when}] ${author}: ${(c as any).body || ""}`;
-                    const prev = commentsByRequest.get((c as any).work_order_id);
-                    commentsByRequest.set((c as any).work_order_id, prev ? `${prev}\n${line}` : line);
+                  for (const c of comments) {
+                    const author = (c.user_id && profileMap.get(c.user_id)) || "Unknown";
+                    const when = c.created_at ? format(new Date(c.created_at), "yyyy-MM-dd HH:mm") : "";
+                    const line = `[${when}] ${author}: ${c.body || ""}`;
+                    const prev = commentsByRequest.get(c.work_order_id);
+                    commentsByRequest.set(c.work_order_id, prev ? `${prev}\n${line}` : line);
                   }
                 }
                 const rows = filtered.map((r) => ({
@@ -334,11 +370,10 @@ export default function Requests() {
                   scheduled_date: r.scheduled_date || "",
                   scheduled_time: r.scheduled_time || "",
                   assigned_tech: profileMap.get(r.assigned_to) || "",
-                  property: formatProperty(resolveProperty(r)),
+                  property: formatWorkOrderAddress(resolveWorkOrderAddress(r)),
                   phone: displayPhone(r.customers?.phone),
                   email: r.customers?.email || "",
                   description: r.description || "",
-                  original_note: r.notes || "",
                   notes: commentsByRequest.get(r.id) || "",
                   notes_count: commentsByRequest.has(r.id) ? commentsByRequest.get(r.id)!.split("\n").length : 0,
                   created_at: r.created_at ? format(new Date(r.created_at), "yyyy-MM-dd HH:mm") : "",
@@ -350,13 +385,12 @@ export default function Requests() {
                   toast.error("No work orders to export");
                   return;
                 }
-                const headers = Object.keys(rows[0]);
+                const headers = Object.keys(rows[0]) as Array<keyof (typeof rows)[number]>;
 
-                const escape = (v: any) => {
-                  const s = String(v ?? "");
-                  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-                };
-                const csv = [headers.join(","), ...rows.map((r) => headers.map((h) => escape((r as any)[h])).join(","))].join("\n");
+                // csvLine also stops a customer name or title that starts with
+                // = + - or @ from running as a formula in the spreadsheet; some
+                // of this text arrives from the public lead form and the portal.
+                const csv = [csvLine(headers), ...rows.map((r) => csvLine(headers.map((h) => r[h])))].join("\n");
                 const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement("a");
@@ -380,7 +414,7 @@ export default function Requests() {
           <div className="space-y-1 text-sm">
             <div className="flex items-center gap-2">
               <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              Assessment complete ({stats.assessmentCount})
+              Triaged ({stats.assessmentCount})
             </div>
             <div className="flex items-center gap-2">
               <span className="h-2 w-2 rounded-full bg-destructive" />
@@ -429,14 +463,9 @@ export default function Requests() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All</SelectItem>
-                {Object.entries(statusConfig)
-                  // "new" is never an effective status (it always resolves to
-                  // overdue / today / upcoming / unscheduled), so filtering by
-                  // it would always return an empty list.
-                  .filter(([key]) => key !== "new")
-                  .map(([key, cfg]) => (
-                    <SelectItem key={key} value={key}>{cfg.label}</SelectItem>
-                  ))}
+                {workOrderStatusFilterOptions().map(({ value, label }) => (
+                  <SelectItem key={value} value={value}>{label}</SelectItem>
+                ))}
               </SelectContent>
             </Select>
           </div>
@@ -482,7 +511,7 @@ export default function Requests() {
           </div>
         ) : (
           visibleRequests.map((req) => {
-              const cfg = statusConfig[req._effectiveStatus] || statusConfig[req.status] || statusConfig.new;
+            const cfg = workOrderListBadge(req._effectiveStatus, req.status);
             const typeCfg = requestTypeConfig[req.work_order_type] || null;
             return (
               <div
@@ -507,8 +536,8 @@ export default function Requests() {
                 </div>
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
                   <span className="truncate">
-                    {resolveProperty(req)
-                      ? formatProperty(resolveProperty(req))
+                    {resolveWorkOrderAddress(req)
+                      ? formatWorkOrderAddress(resolveWorkOrderAddress(req))
                       : <span className="text-destructive font-medium">No property linked</span>}
                   </span>
                   <span className="shrink-0 ml-2">{req.scheduled_date ? format(parseDateOnly(req.scheduled_date), "MMM d, yyyy") : "—"}</span>
@@ -619,7 +648,7 @@ export default function Requests() {
             ) : (
 
               visibleRequests.map((req) => {
-                const cfg = statusConfig[req._effectiveStatus] || statusConfig[req.status] || statusConfig.new;
+                const cfg = workOrderListBadge(req._effectiveStatus, req.status);
                 const typeCfg = requestTypeConfig[req.work_order_type] || null;
                 return (
                   <TableRow
@@ -648,8 +677,8 @@ export default function Requests() {
                       )}
                     </TableCell>
                     <TableCell className="text-sm text-muted-foreground max-w-[250px] truncate">
-                      {resolveProperty(req)
-                        ? formatProperty(resolveProperty(req))
+                      {resolveWorkOrderAddress(req)
+                        ? formatWorkOrderAddress(resolveWorkOrderAddress(req))
                         : <span className="text-destructive font-medium">No property linked</span>}
                     </TableCell>
                     <TableCell className="text-sm">

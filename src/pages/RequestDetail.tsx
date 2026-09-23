@@ -24,10 +24,27 @@ import AddressAutocomplete from "@/components/AddressAutocomplete";
 import { formatState, formatZip } from "@/lib/address-utils";
 import { useAuth } from "@/hooks/useAuth";
 import { fetchRouteTechs } from "@/lib/route-techs";
-import { invalidateWorkOrderRelated } from "@/lib/query-keys";
+import { invalidateWorkOrderRelated, workOrderKeys } from "@/lib/query-keys";
 import { RequestPhotos } from "@/components/RequestPhotos";
 import WorkOrderNotes from "@/components/WorkOrderNotes";
 import WorkOrderCustomFields from "@/components/WorkOrderCustomFields";
+import { fetchWorkOrderConversions } from "@/lib/work-order-convertible";
+import {
+  SERVICE_TIME_WINDOW,
+  SERVICE_TIME_WINDOW_MESSAGE,
+  WORK_ORDER_DELETE_ROLES,
+  canDeleteWorkOrder,
+  canOpenQuotes,
+  isWorkOrderConverted,
+  serviceTimeInWindow,
+  workOrderConvertPath,
+} from "@/lib/work-order-rules";
+
+// A write the database refuses (RLS, or a row deleted since the page loaded)
+// is a zero-row SUCCESS in Postgres: no error, no rows. Every update here reads
+// its rows back and reports this instead of a success that never happened.
+const NOTHING_CHANGED =
+  "Nothing changed. You may not have permission to change this work order, or it was deleted.";
 
 // Parse a YYYY-MM-DD string as a local date (avoid UTC offset shifting to previous day)
 const parseLocalDate = (value: string) => {
@@ -63,6 +80,9 @@ const MANUAL_STATUS_KEYS = ["new", "triaged", "scheduled", "closed", "cancelled"
 const statusConfig: Record<string, { label: string; color: string }> = {
   new: { label: "New", color: "bg-blue-500" },
   triaged: { label: "Triaged", color: "bg-violet-500" },
+  // Without this the status select printed the raw key 'scheduled', where the
+  // list says 'Scheduled'.
+  scheduled: { label: "Scheduled", color: "bg-purple-500" },
   closed: { label: "Closed", color: "bg-muted-foreground" },
   cancelled: { label: "Cancelled", color: "bg-destructive" },
   // Not an enum value -- kept only so any historic row carrying it still renders
@@ -80,7 +100,9 @@ export default function RequestDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { user, isAdmin, isManager } = useAuth();
+  // Read-only is decided by the role alone. usePermissions().isReadOnly also
+  // covers technicians, who may update a work order, so it is not used here.
+  const { user, role, isAdmin, isManager, isReporter } = useAuth();
   // Technicians are the only role limited to "reschedule only" — anyone else
   // the work order is assigned to (office, sales, repairman, contractor…) can
   // fully edit it, including linking the property.
@@ -146,13 +168,25 @@ export default function RequestDetail() {
     enabled: !!id,
   });
 
-  // Live customer locations (for picker)
+  // What this work order already became. A work order converts once, and its
+  // status alone cannot say so: Archive and the status select move it off
+  // 'converted'. A failed read leaves the menu as it would be for an open work
+  // order; the forms re-check just before they save, and that check refuses.
+  const { data: conversions, isError: conversionsFailed } = useQuery({
+    queryKey: workOrderKeys.conversions(id),
+    queryFn: () => fetchWorkOrderConversions(id!),
+    enabled: !!id,
+  });
+
+  // Live customer locations (for picker). Every pool of the client, archived
+  // ones included: the edit form filters on render so the pool this work order
+  // is already linked to stays listed (see the Saved select below).
   const { data: customerLocations = [] } = useQuery({
     queryKey: ["customer-locations-for-request", request?.customer_id],
     queryFn: async () => {
       const { data, error: locationsError } = await supabase
         .from("locations")
-        .select("id, name, address, city, state, zip")
+        .select("id, name, address, city, state, zip, active")
         .eq("customer_id", request.customer_id)
         .order("name");
       if (locationsError) throw locationsError;
@@ -221,8 +255,16 @@ export default function RequestDetail() {
         patch.triaged_at = new Date().toISOString();
         patch.triaged_by = user?.id ?? null;
       }
-      const { error } = await supabase.from("work_orders").update(patch as any).eq("id", id!);
+      // .select("id"): a refused update is a zero-row success, and without the
+      // rows read back a read-only seat's change was toasted "Status updated"
+      // while nothing changed (handleDelete below had the same shape).
+      const { data: changed, error } = await supabase
+        .from("work_orders")
+        .update(patch as any)
+        .eq("id", id!)
+        .select("id");
       if (error) throw error;
+      if (!changed || changed.length === 0) throw new Error(NOTHING_CHANGED);
     },
     onSuccess: () => {
       invalidateWorkOrderRelated(queryClient, id);
@@ -234,8 +276,13 @@ export default function RequestDetail() {
 
   const updateAssignedTo = useMutation({
     mutationFn: async (newUserId: string) => {
-      const { error } = await supabase.from("work_orders").update({ assigned_to: newUserId || null }).eq("id", id!);
+      const { data: changed, error } = await supabase
+        .from("work_orders")
+        .update({ assigned_to: newUserId || null })
+        .eq("id", id!)
+        .select("id");
       if (error) throw error;
+      if (!changed || changed.length === 0) throw new Error(NOTHING_CHANGED);
     },
     onSuccess: () => {
       invalidateWorkOrderRelated(queryClient, id);
@@ -247,17 +294,27 @@ export default function RequestDetail() {
   });
 
   const saveEdits = async () => {
+    // Checked before either branch: New Work Order refuses a time outside this
+    // window, and neither an edit nor a technician's reschedule may slip one
+    // past it.
+    if (!serviceTimeInWindow(editScheduledTime)) {
+      toast.error(SERVICE_TIME_WINDOW_MESSAGE);
+      return;
+    }
     // Technicians assigned to the order may only move its schedule.
     if (!canEdit) {
-      const { error } = await supabase
+      const { data: changed, error } = await supabase
         .from("work_orders")
         .update({
           scheduled_date: editScheduledDate || null,
           scheduled_time: editScheduledTime || null,
         })
-        .eq("id", id!);
+        .eq("id", id!)
+        .select("id");
       if (error) {
         toast.error("Couldn't reschedule", { description: error.message });
+      } else if (!changed || changed.length === 0) {
+        toast.error("Couldn't reschedule", { description: NOTHING_CHANGED });
       } else {
         toast.success("Work order rescheduled");
         invalidateWorkOrderRelated(queryClient, id);
@@ -275,7 +332,7 @@ export default function RequestDetail() {
             zip: ovZip.trim() || null,
           }
         : null;
-    const { error } = await supabase.from("work_orders").update({
+    const { data: changed, error } = await supabase.from("work_orders").update({
       title: editTitle.trim() || request.title,
       work_order_type: editType || null,
       description: editDescription.trim() || null,
@@ -287,9 +344,11 @@ export default function RequestDetail() {
       // show "Failed to save changes". Same defect as the create form.
       property_id: locMode === "existing" ? (editLocationId || null) : null,
       location_override: override,
-    }).eq("id", id!);
+    }).eq("id", id!).select("id");
     if (error) {
-      toast.error("Failed to save changes");
+      toast.error("Failed to save changes", { description: error.message });
+    } else if (!changed || changed.length === 0) {
+      toast.error("Failed to save changes", { description: NOTHING_CHANGED });
     } else {
       toast.success("Work order updated");
       invalidateWorkOrderRelated(queryClient, id);
@@ -298,12 +357,12 @@ export default function RequestDetail() {
   };
 
   const handleDelete = async () => {
-    const isOwner = !!request?.created_by && user?.id === request.created_by;
-    const isConverted = request?.status === "converted";
-    const allowed = isAdmin || (isOwner && !isConverted);
-    if (!allowed) {
+    if (!request || !canDeleteWorkOrder({ role, userId: user?.id }, request)) {
+      const isOwner = !!request?.created_by && user?.id === request.created_by;
       toast.error(
-        isOwner
+        !role || !WORK_ORDER_DELETE_ROLES.includes(role)
+          ? "Only an owner, a manager or the office can delete a work order."
+          : isOwner
           ? "This work order has been converted. Only an admin can delete it."
           : "Only the work order's owner or an admin can delete it."
       );
@@ -311,10 +370,10 @@ export default function RequestDetail() {
     }
     if (!confirm("Are you sure you want to delete this work order?")) return;
     // .select("id") because a refused delete is a zero-row SUCCESS in
-    // Postgres. The UI guard above lets a tech through when they created the
-    // work order, but the RLS role fence can still say no -- and without
-    // reading the rows back this toasted "Work order deleted" and navigated
-    // away from a work order that was still there.
+    // Postgres. The guard above follows the database's role fence, but a
+    // policy can still say no (the row changed hands, or the fence moved), and
+    // without reading the rows back this toasted "Work order deleted" and
+    // navigated away from a work order that was still there.
     const { data: deleted, error } = await supabase
       .from("work_orders")
       .delete()
@@ -356,7 +415,9 @@ export default function RequestDetail() {
       setEditLocationId("");
     } else {
       setLocMode("existing");
-      setEditLocationId(request.location_id || "");
+      // property_id: work_orders has no location_id, so this seeded "" and
+      // every save, even a title-only edit, unlinked the work order's pool.
+      setEditLocationId(request.property_id || "");
       setOvName(""); setOvAddress(""); setOvCity(""); setOvState(""); setOvZip("");
     }
     setEditing(true);
@@ -398,6 +459,27 @@ export default function RequestDetail() {
       : null);
   const status = statusConfig[request.status] || { label: request.status, color: "bg-muted" };
 
+  // A read-only seat writes nothing (the database's role fence refuses it), so
+  // it is offered no control that writes.
+  const canWrite = !isReporter;
+  const canArchive = canWrite;
+  const isConverted = isWorkOrderConverted(request.status, conversions);
+  // Convert waits until what the work order became is known, so a converted
+  // one never flashes the item. A failed read offers it; the form's own check
+  // just before it saves is the fence and refuses.
+  const conversionsKnown = conversions !== undefined || conversionsFailed;
+  // QuoteCreate and QuoteDetail send anyone but an admin or a manager to
+  // /home, so only they are offered the way to either.
+  const canConvertToQuote = canWrite && canOpenQuotes(role) && conversionsKnown && !isConverted;
+  const canConvertToJob = canWrite && conversionsKnown && !isConverted;
+  const openQuotes = isConverted && canOpenQuotes(role) ? conversions?.quotes ?? [] : [];
+  const openJobs = isConverted ? conversions?.jobs ?? [] : [];
+  // Only a role the database lets delete a work order is offered Delete.
+  const canDelete = canWrite && canDeleteWorkOrder({ role, userId: user?.id }, request);
+  const hasConvertItems = canConvertToQuote || canConvertToJob || openQuotes.length > 0 || openJobs.length > 0;
+  const quoteLabel = (q: { quote_number: number | null }) => (q.quote_number != null ? `Open Quote #${q.quote_number}` : "Open Quote");
+  const jobLabel = (j: { job_number: number | null }) => (j.job_number != null ? `Open Job #${j.job_number}` : "Open Job");
+
   const copyPhone = (phone: string) => {
     navigator.clipboard.writeText(phone);
     toast.success("Phone number copied");
@@ -426,37 +508,67 @@ export default function RequestDetail() {
           <div className="flex items-center gap-2 shrink-0 ml-auto">
             {isMobile ? (
               <>
-                <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setMoreOpen(true)}>
-                  <MoreHorizontal className="h-4 w-4" /> More
-                </Button>
+                {/* The sheet has no Print, so with nothing else to offer (a
+                    read-only seat) there is no More at all. */}
+                {(hasConvertItems || canArchive || canDelete) && (
+                  <Button variant="outline" size="sm" className="gap-1.5" onClick={() => setMoreOpen(true)}>
+                    <MoreHorizontal className="h-4 w-4" /> More
+                  </Button>
+                )}
                 <Sheet open={moreOpen} onOpenChange={setMoreOpen}>
                   <SheetContent side="bottom" className="rounded-t-2xl pb-[calc(1rem+env(safe-area-inset-bottom))]">
                     <SheetHeader className="text-left">
                       <SheetTitle>Work Order Actions</SheetTitle>
                     </SheetHeader>
                     <div className="mt-3 flex flex-col">
-                      <Button
-                        variant="ghost"
-                        className="justify-start h-12 text-base"
-                        onClick={() => { setMoreOpen(false); navigate(`/quotes/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`); }}
-                      >
-                        <FileText className="h-5 w-5 mr-3" /> Convert to Quote
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        className="justify-start h-12 text-base"
-                        onClick={() => { setMoreOpen(false); navigate(`/jobs/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`); }}
-                      >
-                        <Briefcase className="h-5 w-5 mr-3" /> Convert to Job
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        className="justify-start h-12 text-base"
-                        onClick={() => { setMoreOpen(false); handleArchive(); }}
-                      >
-                        <Archive className="h-5 w-5 mr-3" /> Archive
-                      </Button>
-                      {(isAdmin || (user?.id === request.created_by && request.status !== "converted")) && (
+                      {canConvertToQuote && (
+                        <Button
+                          variant="ghost"
+                          className="justify-start h-12 text-base"
+                          onClick={() => { setMoreOpen(false); navigate(workOrderConvertPath("quote", request)); }}
+                        >
+                          <FileText className="h-5 w-5 mr-3" /> Convert to Quote
+                        </Button>
+                      )}
+                      {canConvertToJob && (
+                        <Button
+                          variant="ghost"
+                          className="justify-start h-12 text-base"
+                          onClick={() => { setMoreOpen(false); navigate(workOrderConvertPath("job", request)); }}
+                        >
+                          <Briefcase className="h-5 w-5 mr-3" /> Convert to Job
+                        </Button>
+                      )}
+                      {openQuotes.map((q) => (
+                        <Button
+                          key={q.id}
+                          variant="ghost"
+                          className="justify-start h-12 text-base"
+                          onClick={() => { setMoreOpen(false); navigate(`/quotes/${q.id}`); }}
+                        >
+                          <FileText className="h-5 w-5 mr-3" /> {quoteLabel(q)}
+                        </Button>
+                      ))}
+                      {openJobs.map((j) => (
+                        <Button
+                          key={j.id}
+                          variant="ghost"
+                          className="justify-start h-12 text-base"
+                          onClick={() => { setMoreOpen(false); navigate(`/jobs/${j.id}`); }}
+                        >
+                          <Briefcase className="h-5 w-5 mr-3" /> {jobLabel(j)}
+                        </Button>
+                      ))}
+                      {canArchive && (
+                        <Button
+                          variant="ghost"
+                          className="justify-start h-12 text-base"
+                          onClick={() => { setMoreOpen(false); handleArchive(); }}
+                        >
+                          <Archive className="h-5 w-5 mr-3" /> Archive
+                        </Button>
+                      )}
+                      {canDelete && (
                         <Button
                           variant="ghost"
                           className="justify-start h-12 text-base text-destructive hover:text-destructive"
@@ -477,24 +589,42 @@ export default function RequestDetail() {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-48">
-                <DropdownMenuItem onClick={() => navigate(`/quotes/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`)}>
-                  <FileText className="h-4 w-4 mr-2" /> Convert to Quote
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => navigate(`/jobs/new?customer=${request.customer_id}${request.location_id ? `&location=${request.location_id}` : ''}&requestId=${request.id}`)}>
-                  <Briefcase className="h-4 w-4 mr-2" /> Convert to Job
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem onClick={handleArchive}>
-                  <Archive className="h-4 w-4 mr-2" /> Archive
-                </DropdownMenuItem>
+                {canConvertToQuote && (
+                  <DropdownMenuItem onClick={() => navigate(workOrderConvertPath("quote", request))}>
+                    <FileText className="h-4 w-4 mr-2" /> Convert to Quote
+                  </DropdownMenuItem>
+                )}
+                {canConvertToJob && (
+                  <DropdownMenuItem onClick={() => navigate(workOrderConvertPath("job", request))}>
+                    <Briefcase className="h-4 w-4 mr-2" /> Convert to Job
+                  </DropdownMenuItem>
+                )}
+                {openQuotes.map((q) => (
+                  <DropdownMenuItem key={q.id} onClick={() => navigate(`/quotes/${q.id}`)}>
+                    <FileText className="h-4 w-4 mr-2" /> {quoteLabel(q)}
+                  </DropdownMenuItem>
+                ))}
+                {openJobs.map((j) => (
+                  <DropdownMenuItem key={j.id} onClick={() => navigate(`/jobs/${j.id}`)}>
+                    <Briefcase className="h-4 w-4 mr-2" /> {jobLabel(j)}
+                  </DropdownMenuItem>
+                ))}
+                {hasConvertItems && <DropdownMenuSeparator />}
+                {canArchive && (
+                  <DropdownMenuItem onClick={handleArchive}>
+                    <Archive className="h-4 w-4 mr-2" /> Archive
+                  </DropdownMenuItem>
+                )}
                 <DropdownMenuItem onClick={() => window.print()}>
                   <Printer className="h-4 w-4 mr-2" /> Print
                 </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                {(isAdmin || (user?.id === request.created_by && request.status !== "converted")) && (
-                  <DropdownMenuItem onClick={handleDelete} className="text-destructive focus:text-destructive">
-                    <Trash2 className="h-4 w-4 mr-2" /> Delete
-                  </DropdownMenuItem>
+                {canDelete && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem onClick={handleDelete} className="text-destructive focus:text-destructive">
+                      <Trash2 className="h-4 w-4 mr-2" /> Delete
+                    </DropdownMenuItem>
+                  </>
                 )}
               </DropdownMenuContent>
             </DropdownMenu>
@@ -584,7 +714,15 @@ export default function RequestDetail() {
                 </div>
                 <div>
                   <Label className="text-xs text-muted-foreground mb-1 block">Scheduled Time</Label>
-                  <Input type="time" value={editScheduledTime} onChange={(e) => setEditScheduledTime(e.target.value)} className="h-10" />
+                  <Input
+                    type="time"
+                    step={60}
+                    min={SERVICE_TIME_WINDOW.min}
+                    max={SERVICE_TIME_WINDOW.max}
+                    value={editScheduledTime}
+                    onChange={(e) => setEditScheduledTime(e.target.value)}
+                    className="h-10"
+                  />
                 </div>
               </div>
 
@@ -615,14 +753,21 @@ export default function RequestDetail() {
                       <SelectContent>
                         {customer?.address && (
                           <SelectItem value="none">
-                            {customer.lead_pipeline_status && customer.lead_pipeline_status !== "won" ? "Lead address" : "Customer address"}: {[customer.address, customer.city, customer.state].filter(Boolean).join(", ")}
+                            {customer.status === "lead" ? "Lead address" : "Customer address"}: {[customer.address, customer.city, customer.state].filter(Boolean).join(", ")}
                           </SelectItem>
                         )}
-                        {customerLocations.map((l: any) => (
-                          <SelectItem key={l.id} value={l.id}>
-                            {l.name} — {[l.address, l.city, l.state].filter(Boolean).join(", ") || "no address"}
-                          </SelectItem>
-                        ))}
+                        {/* An archived pool is not offered for a new link, as in
+                            New Work Order and JobCreate. The pool this work order
+                            already points at stays listed, marked, or the select
+                            would go blank and a title-only edit would read as
+                            unlinking it. */}
+                        {customerLocations
+                          .filter((l) => l.active !== false || l.id === request.property_id)
+                          .map((l) => (
+                            <SelectItem key={l.id} value={l.id}>
+                              {l.name}{l.active === false ? " (archived)" : ""} — {[l.address, l.city, l.state].filter(Boolean).join(", ") || "no address"}
+                            </SelectItem>
+                          ))}
                       </SelectContent>
                     </Select>
                     <p className="text-[11px] text-muted-foreground mt-1">Updates only reflect on this work order. Source records are untouched.</p>
@@ -800,7 +945,13 @@ export default function RequestDetail() {
 
         {/* Status */}
         <div className="md:order-5">
-          {!editing && (
+          {!editing && !canWrite && (
+            // A read-only seat sees the status, not a select that can only fail.
+            <div className="w-full h-10 rounded-2xl border border-border bg-muted flex items-center justify-center text-sm font-semibold">
+              {statusConfig[request.status]?.label ?? request.status}
+            </div>
+          )}
+          {!editing && canWrite && (
             <Select value={MANUAL_STATUS_KEYS.includes(request.status as any) ? request.status : ""} onValueChange={(v) => updateStatus.mutate(v)}>
               <SelectTrigger
                 className={cn(
@@ -810,7 +961,9 @@ export default function RequestDetail() {
                     : "bg-amber-100 border-amber-400 text-amber-900 hover:bg-amber-200 focus:ring-amber-400 dark:bg-amber-500/20 dark:border-amber-500/60 dark:text-amber-200"
                 )}
               >
-                <SelectValue placeholder="Change status" />
+                {/* 'converted' is not a status anyone picks, so it has no item
+                    to show; say it rather than "Change status". */}
+                <SelectValue placeholder={request.status === "converted" ? "Converted" : "Change status"} />
               </SelectTrigger>
               <SelectContent>
                 {MANUAL_STATUS_KEYS.map((key) => (
@@ -826,7 +979,7 @@ export default function RequestDetail() {
           <div className="md:order-4">
             <RequestPhotos
               requestId={request.id}
-              locationId={request.location_id || null}
+              locationId={request.property_id || null}
               location={displayLocation as any}
             />
           </div>
@@ -842,7 +995,7 @@ export default function RequestDetail() {
         {/* Work Order Notes */}
         <div className="md:order-8">
           {!editing && (
-            <WorkOrderNotes requestId={id!} legacyNotes={(request as any).notes} />
+            <WorkOrderNotes requestId={id!} />
           )}
         </div>
 
@@ -853,9 +1006,19 @@ export default function RequestDetail() {
             Created {format(new Date(request.created_at), "MMM d, yyyy 'at' h:mm a")}
             {" · by "}<span className="text-foreground font-medium">{actorName(request.created_by)}</span>
           </p>
+          {/* Names someone only when the work order records who changed it.
+              Until the held migration adding work_orders.updated_by is
+              applied the column does not exist, and after it updated_by is
+              null for a row last changed by the service role, the portal or
+              cron, or before the trigger existed. Neither case means
+              "System", which is what every footer used to say. */}
           <p>
             Updated {format(new Date(request.updated_at), "MMM d, yyyy 'at' h:mm a")}
-            {" · by "}<span className="text-foreground font-medium">{actorName(request.updated_by)}</span>
+            {request.updated_by && (
+              <>
+                {" · by "}<span className="text-foreground font-medium">{actorName(request.updated_by)}</span>
+              </>
+            )}
           </p>
         </div>
       </div>

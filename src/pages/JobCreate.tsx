@@ -22,6 +22,8 @@ import { reportDbError } from "@/lib/db-errors";
 import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
+import { checkWorkOrderConvertible } from "@/lib/work-order-convertible";
+import { uuidParam } from "@/lib/work-order-rules";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -152,8 +154,10 @@ export default function JobCreate() {
   const editId = searchParams.get("edit") || "";
   const cloneId = searchParams.get("clone") || "";
   const isEditMode = !!editId;
-  const preselectedCustomerId = searchParams.get("customer") || "";
-  const preselectedLocationId = searchParams.get("location") || "";
+  // uuidParam: a stale or typed link can carry customer=null, and the string
+  // 'null' passed the client check and failed at the insert as a bad uuid.
+  const preselectedCustomerId = uuidParam(searchParams.get("customer"));
+  const preselectedLocationId = uuidParam(searchParams.get("location"));
   const requestId = searchParams.get("requestId") || "";
   const quoteId = searchParams.get("quoteId") || "";
   const [title, setTitle] = useState("");
@@ -555,6 +559,19 @@ export default function JobCreate() {
     }
 
     setSaving(true);
+    // A work order converts once. The detail page stops offering Convert, but a
+    // stale tab, a second tab or a typed URL never sees that menu, so the work
+    // order is read again here, just before the insert, with Save already
+    // disabled so a double tap cannot pass the read twice. After the title and
+    // client checks on purpose: a work order with no client asks for one first.
+    if (!isEditMode && requestId) {
+      const refusal = await checkWorkOrderConvertible("job", requestId);
+      if (refusal) {
+        setSaving(false);
+        toast({ title: refusal.title, description: refusal.description, variant: "destructive" });
+        return;
+      }
+    }
     const finalDate = scheduleLater ? null : scheduledDate || null;
     const finalStartTime = scheduleLater || anytime ? null : startTime || null;
 
