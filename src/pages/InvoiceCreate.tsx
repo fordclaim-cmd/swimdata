@@ -2107,6 +2107,16 @@ export default function InvoiceCreate() {
         companyName={company?.company_name || "Your Company"}
         totalFormatted={formatDollars(total)}
         invoiceId={savedInvoiceId || editId || null}
+        onSent={() => {
+          // The texted draft is now sent, so the form must not keep editing it
+          // as a draft; leave for the invoice page as the email path does (IP-43).
+          const sentId = savedInvoiceId || editId;
+          if (!sentId) return;
+          queryClient.invalidateQueries({ queryKey: ["invoice", sentId] });
+          queryClient.invalidateQueries({ queryKey: ["invoice-edit", sentId] });
+          queryClient.invalidateQueries({ queryKey: ["invoices"] });
+          navigate(`/invoices/${sentId}`);
+        }}
       />
     </>
   ) : null;

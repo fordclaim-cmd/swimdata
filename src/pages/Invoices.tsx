@@ -37,6 +37,7 @@ import {
   BILLED_INVOICE_STATUSES,
   invoiceListStats,
   invoiceListStatus,
+  matchesInvoiceSearch,
   matchesInvoiceStatusFilter,
   type InvoiceStatusFilter,
 } from "@/lib/invoice-list-status";
@@ -326,12 +327,7 @@ export default function Invoices() {
     // selected window server-side. Re-filtering client-side is what let the
     // control offer ranges the fetch never went and got.
     if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      result = result.filter((inv) =>
-        inv.customers?.name?.toLowerCase().includes(q) ||
-        inv.description?.toLowerCase().includes(q) ||
-        inv.id?.toLowerCase().includes(q)
-      );
+      result = result.filter((inv) => matchesInvoiceSearch(inv, searchQuery));
     }
     result.sort((a, b) => {
       let aVal: any, bVal: any;

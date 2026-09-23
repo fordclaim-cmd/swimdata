@@ -907,10 +907,6 @@ test.describe("invoices office: desktop", () => {
   test("the list labels every status, counts what it shows, and its search, sort and date window work", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-invoices-office-0: search ignores the invoice number",
-    );
     test.setTimeout(300_000);
     const cust = await seedCustomer(page, "list");
     const yesterday = localDate(-1);
@@ -1929,7 +1925,7 @@ test.describe("invoices office: desktop", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-invoices-office-7: the account balance leaves out partially refunded invoices (IP-50); internal notes need IP-14's internal_notes column, which the e2e database does not have yet",
+      "Known bug T-invoices-office-7: internal notes need IP-14's internal_notes column, which the e2e database does not have yet",
     );
     test.setTimeout(240_000);
     const cust = await seedCustomer(page, "print");
@@ -2444,7 +2440,7 @@ test.describe("invoices office: phone", () => {
   }) => {
     test.fail(
       test.info().project.name === "mobile",
-      "Known bug T-invoices-office-16: after texting a draft the invoice page still reads Draft and offers Send Invoice again, and Sync Status toasts 'Status synced' for an invoice with nothing to sync",
+      "Known bug T-invoices-office-16: Sync Status toasts 'Status synced' for an invoice with nothing to sync (IP-39)",
     );
     test.setTimeout(180_000);
     const cust = await seedCustomer(page, "phonesms", true);
