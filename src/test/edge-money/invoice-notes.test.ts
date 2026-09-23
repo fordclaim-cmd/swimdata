@@ -2,7 +2,12 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { invoiceNoteColumnsPlan } from "../../../supabase/functions/_shared/invoice-notes";
+import {
+  disputeOpenedStaffNote,
+  invoiceNoteColumnsPlan,
+  paymentFailedStaffNote,
+  withNoteLine,
+} from "../../../supabase/functions/_shared/invoice-notes";
 
 /**
  * AN INVOICE'S INTERNAL NOTES STAY WITH THE OFFICE, AND ITS CLIENT MESSAGE AND
@@ -262,5 +267,119 @@ describe("Create Invoice sends what the office typed, where it belongs", () => {
   it("warns when the server did not store the internal notes or the contract", () => {
     expect(page).toContain("note_columns !== true");
     expect(page).toContain("Saved, but not everything");
+  });
+});
+
+/**
+ * XC-10. stripe-webhook appended "Payment failed: <the bank's decline reason>"
+ * and "Dispute opened: <reason> (Amount: $X)" to invoices.notes, which is the
+ * customer's message: the portal renders it, get_invoice returns it and the
+ * invoice prints it. Both writes filtered by id only and repeated on every
+ * redelivery. They now go to the office's internal_notes, once, fenced on the
+ * row's own company, and before the held migration to an activity_log row,
+ * never to notes.
+ */
+describe("payment failures and disputes are written for the office only (XC-10)", () => {
+  const WEBHOOK = "supabase/functions/stripe-webhook/index.ts";
+  const webhook = read(WEBHOOK);
+
+  it("words a failed payment with its date, reason and intent", () => {
+    expect(
+      paymentFailedStaffNote({
+        message: "Your card has insufficient funds.",
+        paymentIntentId: "pi_123",
+        atUnix: Date.UTC(2026, 8, 17, 15, 0, 0) / 1000,
+      }),
+    ).toBe("Payment failed 2026-09-17: Your card has insufficient funds. (pi_123)");
+    expect(paymentFailedStaffNote({ message: "", paymentIntentId: "pi_9", atUnix: null })).toBe(
+      "Payment failed: no reason given (pi_9)",
+    );
+  });
+
+  it("words a dispute with its reason, amount, deadline and id", () => {
+    expect(
+      disputeOpenedStaffNote({
+        reason: "fraudulent",
+        amountCents: 12_345,
+        disputeId: "dp_1",
+        dueByUnix: Date.UTC(2026, 9, 1, 23, 59, 59) / 1000,
+      }),
+    ).toBe("Dispute opened: fraudulent ($123.45), respond by 2026-10-01 (dp_1)");
+    expect(disputeOpenedStaffNote({ reason: null, amountCents: 5, disputeId: "dp_2", dueByUnix: undefined })).toBe(
+      "Dispute opened: unknown reason ($0.05), respond by unknown (dp_2)",
+    );
+  });
+
+  it("appends a line once, and answers null when it is already there", () => {
+    const line = "Payment failed 2026-09-17: declined (pi_1)";
+    expect(withNoteLine(null, line)).toBe(line);
+    expect(withNoteLine("  gate code 4411 \n", line)).toBe(`gate code 4411\n${line}`);
+    expect(withNoteLine(`gate code 4411\n${line}`, line)).toBeNull();
+  });
+
+  it("the webhook takes the shared wording and the shared append rule", () => {
+    expect(webhook).toMatch(/import\s*\{[^}]*\bdisputeOpenedStaffNote\b[^}]*\}\s*from\s*"\.\.\/_shared\/invoice-notes\.ts"/);
+    expect(webhook).toMatch(/import\s*\{[^}]*\bpaymentFailedStaffNote\b[^}]*\}\s*from\s*"\.\.\/_shared\/invoice-notes\.ts"/);
+    expect(webhook).toMatch(/import\s*\{[^}]*\bwithNoteLine\b[^}]*\}\s*from\s*"\.\.\/_shared\/invoice-notes\.ts"/);
+    expect(webhook, "the webhook still carries its own copy of the append rule").not.toContain("function notesWithLine(");
+  });
+
+  it("neither handler writes the customer's notes, and each records through the office helper", () => {
+    const failed = slice(webhook, 'case "payment_intent.payment_failed": {', 'case "charge.dispute.created": {', WEBHOOK);
+    const dispute = slice(webhook, 'case "charge.dispute.created": {', "default:", WEBHOOK);
+    for (const [name, block] of [
+      ["payment_failed", failed],
+      ["dispute.created", dispute],
+    ] as const) {
+      expect(block, name).not.toMatch(/update\(\{\s*notes/);
+      expect(block, name).not.toMatch(/select\("id, notes"\)/);
+      at(block, "appendStaffNoteToInvoice(", name);
+    }
+    at(failed, "paymentFailedStaffNote(", "payment_failed");
+    at(dispute, "disputeOpenedStaffNote(", "dispute.created");
+  });
+
+  it("the office helper writes internal_notes on the row's own company, checks the rows, and falls back to the activity log", () => {
+    const helper = slice(
+      webhook,
+      "async function appendStaffNoteToInvoice(",
+      "async function appendNoteToQuote(",
+      WEBHOOK,
+    );
+    const where = "appendStaffNoteToInvoice";
+    at(helper, 'select("id, company_id, internal_notes")', where);
+    at(helper, "update({ internal_notes: next })", where);
+    at(helper, '.eq("company_id", row.company_id)', where);
+    at(helper, '.select("id")', where);
+    at(helper, "withNoteLine(row.internal_notes, line)", where);
+    const missing = at(helper, '"42703"', where);
+    const log = at(helper, '.from("activity_log")', where);
+    expect(log).toBeGreaterThan(missing);
+    at(helper, '"invoice_payment_problem"', where);
+    expect(helper, "the office helper writes the customer's notes").not.toMatch(/(^|[^_])notes:/m);
+  });
+});
+
+describe("the office can read a payment problem before internal_notes exists (XC-10)", () => {
+  // Until the HELD migration adds internal_notes, the webhook's decline and
+  // dispute lines land only in activity_log. The invoice page and the activity
+  // feed must show them, or deploying the webhook first would hide a dispute's
+  // respond-by date from the office.
+  it("InvoiceDetail reads the invoice's payment-problem rows and shows them with the internal notes", () => {
+    const detail = read(INVOICE_DETAIL);
+    const where = INVOICE_DETAIL;
+    const query = at(detail, '.from("activity_log")', where);
+    at(detail, '.select("id, entity_label, created_at")', where);
+    at(detail, '.eq("entity_type", "invoice")', where);
+    at(detail, '.eq("action", "invoice_payment_problem")', where);
+    const card = at(detail, "Payment problems reported by Stripe", where);
+    expect(card).toBeGreaterThan(query);
+  });
+
+  it("the activity feed names the payment problem and does not cut its line short", () => {
+    const feed = read("src/components/ActivityFeedSheet.tsx");
+    const phrase = slice(feed, "function actionPhrase(", "if (t === \"quote\")", "ActivityFeedSheet.actionPhrase");
+    at(phrase, 'action === "invoice_payment_problem"', "actionPhrase");
+    at(feed, 'a.action === "invoice_payment_problem"', "ActivityFeedSheet label");
   });
 });

@@ -1412,10 +1412,6 @@ test.describe("job -> invoice (desktop and phone)", () => {
   test("Create Invoice from the job page bills the quote: its deposit, discount and tax, and no optional line", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-chain-conversions-money-3, T-chain-conversions-money-5: the invoice prefill taxes the goods after the paid deposit has already been subtracted",
-    );
     test.setTimeout(240_000);
     const fence = await Fence.install(page);
     const customer = await seedCustomer(page, testInfo, "Job Invoice");

@@ -68,7 +68,7 @@ describe("invoiceDeleteBlocker: only a draft with no money on it can be deleted"
     const b = invoiceDeleteBlocker({ status: "sent", amount_paid: 2000 }, 0);
     expect(b?.code).toBe("has_payments");
     expect(b?.message).toMatch(/payments recorded against it/);
-    expect(b?.message).toMatch(/Void it or refund/);
+    expect(b?.message).toMatch(/Refund the payments instead/);
   });
 
   it("refuses a part-paid or paid invoice with a payments row (T-invoices-office-12, -13)", () => {

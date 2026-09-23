@@ -30,13 +30,16 @@ import { openExternal } from "@/lib/open-external";
 import { useToast } from "@/hooks/use-toast";
 import { format, formatDistanceToNow } from "date-fns";
 import {
-  Plus, Pencil, MapPin, Clock, Loader2, Archive, MessageCircle, Send,
+  Plus, Pencil, MapPin, Clock, Loader2, Archive, MessageCircle, CheckCircle,
   Phone, FileText, ChevronDown, Trash2, DollarSign, Ban, RefreshCw,
   Mail, User, StickyNote, CalendarDays, Navigation, MoreHorizontal,
   FileQuestion, Wrench, Receipt, Home, CreditCard, Star, Tag,
   Inbox, ClipboardCheck, CircleDollarSign, Users, Zap,
 } from "lucide-react";
 import { AlertTriangle } from "lucide-react";
+import { extractEdgeFunctionError } from "@/lib/edge-errors";
+// Which invoices may be voided, shared with the invoice list and manage-invoices (IP-22).
+import { officeOffersVoid } from "../../supabase/functions/_shared/invoice-void";
 import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -110,9 +113,17 @@ function CustomerBillingTab({ customerId }: { customerId: string }) {
   const handleAction = async (invoiceId: string, action: "finalize" | "sync" | "void") => {
     try {
       const { data, error } = await supabase.functions.invoke("manage-invoices", { body: { action, invoice_id: invoiceId } });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
-      toast({ title: action === "finalize" ? "Invoice sent" : action === "sync" ? "Status synced" : "Invoice voided" });
+      // A refused void answers 409 with its reason (IP-22).
+      if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
+      // finalize only records that the invoice went out; nobody is contacted (IP-24).
+      if (action === "finalize") {
+        toast({
+          title: "Marked as sent",
+          description: "No email or text was sent. Open the invoice to email or text it to the customer.",
+        });
+      } else {
+        toast({ title: action === "sync" ? "Status synced" : "Invoice voided" });
+      }
       refetch();
     } catch (err: any) {
       toast({ title: "Error", description: err.message, variant: "destructive" });
@@ -149,13 +160,13 @@ function CustomerBillingTab({ customerId }: { customerId: string }) {
             {inv.amount_paid > 0 && <p className="text-xs text-success-on-surface">Paid: {formatCents(inv.amount_paid)}</p>}
             <div className="flex gap-2 mt-2">
               {inv.status === "draft" && (
-                <Button size="sm" variant="outline" onClick={() => handleAction(inv.id, "finalize")} className="gap-1 text-xs"><Send className="h-3 w-3" /> Send</Button>
+                <Button size="sm" variant="outline" onClick={() => handleAction(inv.id, "finalize")} className="gap-1 text-xs"><CheckCircle className="h-3 w-3" /> Mark as Sent</Button>
               )}
-              {["sent", "open"].includes(inv.status) && (
-                <>
-                  <Button size="sm" variant="outline" onClick={() => handleAction(inv.id, "sync")} className="gap-1 text-xs"><RefreshCw className="h-3 w-3" /> Sync</Button>
-                  <Button size="sm" variant="outline" onClick={() => handleAction(inv.id, "void")} className="gap-1 text-xs text-destructive"><Ban className="h-3 w-3" /> Void</Button>
-                </>
+              {inv.status === "sent" && (
+                <Button size="sm" variant="outline" onClick={() => handleAction(inv.id, "sync")} className="gap-1 text-xs"><RefreshCw className="h-3 w-3" /> Sync</Button>
+              )}
+              {officeOffersVoid(inv) && (
+                <Button size="sm" variant="outline" onClick={() => handleAction(inv.id, "void")} className="gap-1 text-xs text-destructive"><Ban className="h-3 w-3" /> Void</Button>
               )}
             </div>
           </div>

@@ -128,6 +128,12 @@ const MONEY_GUARDS = [
       "only an owner's draft with nothing paid and no payments row is deleted (IP-04); a draft is issued before any Stripe object can move its money and released only on a charge that moved nothing; sync never demotes an issued invoice; the edit screen offers Delete only where the rule allows it.",
   },
   {
+    test: "src/test/edge-money/invoice-void.test.ts",
+    module: "supabase/functions/_shared/invoice-void.ts",
+    covers:
+      "only a draft, sent or part-paid invoice that is not fully collected is voided (IP-22): paid, written-off, refunded and Stripe-paid invoices are refused with a 409 before any Stripe call, the update is conditional on a voidable status, no Stripe error is judged by its message, sync never writes Stripe's void over a paid, written-off or refunded invoice, and the list, its cards and the invoice page offer Void on the same invoices and show each refusal's reason.",
+  },
+  {
     test: "src/test/edge-money/invoice-in-flight.test.ts",
     module: "supabase/functions/_shared/invoice-in-flight.ts",
     covers:
@@ -184,6 +190,20 @@ const NOTE_GUARD_FILES = [
   "src/pages/InvoiceDetail.tsx",
   "src/components/ClientPreviewDialog.tsx",
   "src/pages/portal/ClientPortal.tsx",
+  // Payment failures and disputes are written for the office only (XC-10).
+  "supabase/functions/stripe-webhook/index.ts",
+];
+
+/**
+ * The files invoice-void.test.ts reads BY PATH to prove the void rule is
+ * enforced by the action and sync, and asked by every screen that offers Void
+ * (IP-22).
+ */
+const VOID_GUARD_FILES = [
+  "supabase/functions/manage-invoices/index.ts",
+  "src/pages/Invoices.tsx",
+  "src/pages/InvoiceDetail.tsx",
+  "src/pages/CustomerDetail.tsx",
 ];
 
 /**
@@ -226,6 +246,11 @@ for (const f of PAYABLE_GATE_FILES) {
 for (const f of DELETE_GUARD_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing delete-guard file: ${f} -- invoice-delete.test.ts reads it by path.`);
+  }
+}
+for (const f of VOID_GUARD_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing void-guard file: ${f} -- invoice-void.test.ts reads it by path.`);
   }
 }
 for (const f of NOTE_GUARD_FILES) {

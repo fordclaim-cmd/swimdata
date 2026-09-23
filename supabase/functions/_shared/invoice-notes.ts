@@ -19,8 +19,63 @@
  * company default exactly as every invoice did before; the caller reports
  * note_columns so the page can say so.
  *
+ * XC-10. stripe-webhook wrote a declined payment's bank reason and a dispute's
+ * reason and amount into notes too, where the homeowner reads them. Those lines
+ * are for the office only, so their wording lives here next to the rule that
+ * notes stays customer-facing, and the webhook writes them to internal_notes.
+ * The in-flight, held and returned-transfer lines stay in notes: they are
+ * worded for the customer on purpose (IP-14).
+ *
  * No imports, so src/test/edge-money/invoice-notes.test.ts loads this file.
  */
+
+/** YYYY-MM-DD (UTC) for a Stripe unix timestamp, or null when there is none. */
+function stripeDate(unix: number | null | undefined): string | null {
+  if (typeof unix !== "number" || !Number.isFinite(unix) || unix <= 0) return null;
+  return new Date(unix * 1000).toISOString().slice(0, 10);
+}
+
+/** $X.XX from integer cents, without floating-point division. */
+function dollarsFromCents(cents: number): string {
+  const whole = Math.round(Math.abs(Number(cents) || 0));
+  return `${cents < 0 ? "-" : ""}$${Math.floor(whole / 100)}.${String(whole % 100).padStart(2, "0")}`;
+}
+
+/** The office's record of a declined or returned payment. The intent id finds it in Stripe. */
+export function paymentFailedStaffNote(input: {
+  message: string | null | undefined;
+  paymentIntentId: string;
+  atUnix: number | null | undefined;
+}): string {
+  const date = stripeDate(input.atUnix);
+  const reason = input.message?.trim() || "no reason given";
+  return `Payment failed${date ? ` ${date}` : ""}: ${reason} (${input.paymentIntentId})`;
+}
+
+/** The office's record of a dispute, with the deadline for answering it. */
+export function disputeOpenedStaffNote(input: {
+  reason: string | null | undefined;
+  amountCents: number;
+  disputeId: string;
+  dueByUnix: number | null | undefined;
+}): string {
+  const reason = input.reason?.trim() || "unknown reason";
+  const dueBy = stripeDate(input.dueByUnix) ?? "unknown";
+  return `Dispute opened: ${reason} (${dollarsFromCents(input.amountCents)}), respond by ${dueBy} (${input.disputeId})`;
+}
+
+/**
+ * The next value for a notes column, or null when the line is already there.
+ *
+ * Idempotent by substring, because Stripe redelivers events and
+ * payment_intent.processing can write the same line for the same money; both
+ * go through the same wording so the strings are identical.
+ */
+export function withNoteLine(prior: string | null | undefined, line: string): string | null {
+  const existing = (prior ?? "").trim();
+  if (existing.includes(line)) return null;
+  return existing ? `${existing}\n${line}` : line;
+}
 
 export type InvoiceNoteColumns = { internal_notes?: string | null; contract_text?: string | null };
 
