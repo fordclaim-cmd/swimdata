@@ -17,6 +17,9 @@ import { approveQuoteForPaidDeposit } from "../_shared/quote-deposit-approval.ts
 import { hostedInvoiceSettlement } from "../_shared/hosted-invoice-payments.ts";
 import { bookHostedInvoicePayments, readHostedInvoiceLedger } from "../_shared/hosted-invoice-ledger.ts";
 import { decideIntentCredit, type IntentLedgerRow } from "../_shared/intent-credit.ts";
+// What a quote's deposit asks for, never more than the quote total. The one
+// rule every deposit reader uses (QT-06); do not reintroduce a local copy.
+import { requiredDepositCents } from "../_shared/quote-deposit.ts";
 import {
   invoiceAfterRefund,
   invoiceShareOfRefund,
@@ -1406,13 +1409,9 @@ serve(async (req) => {
           let depositNote = "Stripe deposit payment";
           let checkoutAlreadyPaidCents: number | null = null;
           if (quote && depositCompanyId && paymentIntentId) {
-            const coRequiredCents = quote.deposit_mode === "deposit" && quote.deposit_value
-              ? (quote.deposit_type === "percent"
-                ? Math.round((quote.amount_total || 0) * Number(quote.deposit_value) / 100)
-                : Math.round(Number(quote.deposit_value) * 100))
-              // With no deposit configured the office collects the whole quote,
-              // which is what collect-deposit's own requiredCents does.
-              : Number(quote.amount_total) || 0;
+            // With no deposit configured the office collects the whole quote,
+            // which is what collect-deposit's own requiredCents does.
+            const coRequiredCents = requiredDepositCents(quote) ?? (Number(quote.amount_total) || 0);
             const coOutstanding = await outstandingBeforeCapture({
               companyId: depositCompanyId,
               customerId: quote.customer_id ?? metadata.customer_id ?? null,
@@ -2096,11 +2095,7 @@ serve(async (req) => {
           // The excess is CREDITED, not refused and not refunded from here — see
           // judgeDepositCapture's header for why — and it is written onto the
           // invoice as well as into the log, so the office has a copy.
-          const piRequiredCents = quote.deposit_mode === "deposit" && quote.deposit_value
-            ? (quote.deposit_type === "percent"
-              ? Math.round((quote.amount_total || 0) * Number(quote.deposit_value) / 100)
-              : Math.round(Number(quote.deposit_value) * 100))
-            : 0;
+          const piRequiredCents = requiredDepositCents(quote) ?? 0;
           const piOutstanding = await outstandingBeforeCapture({
             companyId: quote.company_id,
             customerId: quote.customer_id ?? (md.customer_id || null),

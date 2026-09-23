@@ -18,6 +18,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { toast } from "sonner";
+import { PRINT_UNAVAILABLE_TOAST, printCurrentPage } from "@/lib/print-document";
 import { cn } from "@/lib/utils";
 import MobileHeader from "@/components/MobileHeader";
 import AddressAutocomplete from "@/components/AddressAutocomplete";
@@ -609,7 +610,14 @@ export default function RequestDetail() {
                     <Archive className="h-4 w-4 mr-2" /> Archive
                   </DropdownMenuItem>
                 )}
-                <DropdownMenuItem onClick={() => window.print()}>
+                {/* The iOS app ignores window.print(), so say so there (XC-28). */}
+                <DropdownMenuItem
+                  onClick={() => {
+                    if (printCurrentPage() === "unavailable") {
+                      toast(PRINT_UNAVAILABLE_TOAST.title, { description: PRINT_UNAVAILABLE_TOAST.description });
+                    }
+                  }}
+                >
                   <Printer className="h-4 w-4 mr-2" /> Print
                 </DropdownMenuItem>
                 {canDelete && (

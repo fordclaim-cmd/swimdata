@@ -51,6 +51,7 @@ vi.mock("@/integrations/supabase/client", () => {
   type Result = { data: Row | null; error: { message: string } | null };
   interface Builder {
     select: (...args: unknown[]) => Builder;
+    limit: (...args: unknown[]) => Builder;
     eq: (...args: unknown[]) => Builder;
     ilike: (...args: unknown[]) => Builder;
     in: (...args: unknown[]) => Builder;
@@ -66,6 +67,7 @@ vi.mock("@/integrations/supabase/client", () => {
 
   const builder = (table: string): Builder => {
     let op: "select" | "insert" | "update" = "select";
+    let columns = "*";
 
     const settle = (): Promise<Result> => {
       if (op === "insert") {
@@ -76,15 +78,26 @@ vi.mock("@/integrations/supabase/client", () => {
       if (table === "company_settings") {
         // A pending read stays pending — that is the exact state the old
         // `?? 3` fallback quietly papered over.
-        return state.settings === null
-          ? new Promise<Result>(() => undefined)
-          : Promise.resolve(state.settings);
+        if (state.settings === null) return new Promise<Result>(() => undefined);
+        // Honour the column list, so a narrow reader gets a narrow row — the
+        // way PostgREST answers it, and the shape a shared cache key hands on.
+        const row = state.settings.data;
+        if (columns === "*" || !row) return Promise.resolve(state.settings);
+        const narrow: Row = {};
+        for (const col of columns.split(",").map((c) => c.trim())) {
+          if (col in row) narrow[col] = row[col];
+        }
+        return Promise.resolve({ data: narrow, error: state.settings.error });
       }
       return Promise.resolve(ok(null));
     };
 
     const api: Builder = {
-      select: () => api,
+      select: (...args: unknown[]) => {
+        if (typeof args[0] === "string") columns = args[0];
+        return api;
+      },
+      limit: () => api,
       eq: () => api,
       ilike: () => api,
       in: () => api,
@@ -157,6 +170,7 @@ vi.mock("@/hooks/use-toast", () => ({
 }));
 
 import CollectDeposit from "@/pages/CollectDeposit";
+import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 
 /** A $200 quote with a $100 fixed deposit — 10000 cents before any card fee. */
 const QUOTE = {
@@ -314,5 +328,42 @@ describe("CollectDeposit — card surcharge", () => {
     expect(state.edgeInvocations[0].body.payment_method).toBe("record_card");
     expect(state.invoiceInserts).toEqual([]);
     expect(state.quoteUpdates).toEqual([]);
+  });
+
+  it("shows the configured card fee when the quote page's header has already cached a narrower company_settings row", async () => {
+    // The office opens a quote (its document header reads company_name, phone,
+    // email, website and logo_path) and then taps Collect Deposit. Both screens
+    // live in ONE QueryClient, exactly as in the app. The header used to share
+    // the ["company-settings"] key with this page, so the page was handed the
+    // header's row, found no cc_surcharge_pct in it, and showed no fee while
+    // collect-deposit charged one.
+    state.settings = {
+      data: { company_name: "Test Pools", email: "ops@test", cc_surcharge_pct: 3 },
+      error: null,
+    };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const tree = (screenEl: JSX.Element) => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/quotes/q-1/collect-deposit"]}>
+          <Routes>
+            <Route path="/quotes/:id/collect-deposit" element={screenEl} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const user = userEvent.setup();
+    const { rerender } = render(tree(<DocumentCompanyHeader />));
+    await screen.findByText("Test Pools");
+
+    rerender(tree(<CollectDeposit />));
+    await screen.findByRole("combobox");
+    await user.click(screen.getByRole("combobox"));
+    const cardOptions = (await screen.findAllByRole("option")).filter((o) =>
+      /credit\/debit card/i.test(o.textContent ?? ""),
+    );
+    expect(cardOptions.some((o) => /\(\+3% fee\)/.test(o.textContent ?? ""))).toBe(true);
+    await user.click(cardOptions[cardOptions.length - 1]);
+    expect(screen.getByText(/includes 3% card fee/i)).toBeTruthy();
+    expect(screen.getByText("Credit Card Processing Fee (3%)")).toBeTruthy();
   });
 });

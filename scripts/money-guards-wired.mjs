@@ -247,6 +247,12 @@ const MONEY_GUARDS = [
     covers:
       "the webhook records subscription_invite sessions before the settle gate, reads the customer and property inside the event's tenant and writes nothing on a mismatch (IP-06); both enrollment actions tag the subscription, return to pages the reader can open and reuse one Price per property.",
   },
+  {
+    test: "src/test/edge-money/quote-deposit.test.ts",
+    module: "supabase/functions/_shared/quote-deposit.ts",
+    covers:
+      "one deposit-required rule, never above the quote total (QT-06); every reader imports it and keeps no copy of the formula.",
+  },
 ];
 
 /**
@@ -366,6 +372,22 @@ const PORTAL_RULE_FILES = [
   "supabase/functions/_shared/portal-rate-limits.ts",
 ];
 
+/**
+ * The files quote-deposit.test.ts reads BY PATH to prove every place that turns
+ * a quote's deposit settings into cents uses the shared, capped rule (QT-06).
+ */
+const QUOTE_DEPOSIT_READERS = [
+  "supabase/functions/collect-deposit/index.ts",
+  "supabase/functions/client-portal/index.ts",
+  "supabase/functions/stripe-webhook/index.ts",
+  "supabase/functions/send-quote-email/index.ts",
+  "src/pages/CollectDeposit.tsx",
+  "src/components/ClientPreviewDialog.tsx",
+  "src/pages/QuoteDetail.tsx",
+  "src/pages/QuoteCreate.tsx",
+  "supabase/functions/_shared/deposit-approval.ts",
+];
+
 for (const g of MONEY_GUARDS) {
   if (!fs.existsSync(path.join(ROOT, g.test))) fail(`missing money guard: ${g.test}`);
   if (!fs.existsSync(path.join(ROOT, g.module))) fail(`missing module under guard: ${g.module}`);
@@ -418,6 +440,11 @@ for (const f of CHARGE_LINK_FILES) {
 for (const f of ENROLLMENT_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing enrollment file: ${f} -- subscription-enrollment-wired.test.ts reads it by path.`);
+  }
+}
+for (const f of QUOTE_DEPOSIT_READERS) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing quote-deposit reader: ${f} -- quote-deposit.test.ts reads it by path.`);
   }
 }
 

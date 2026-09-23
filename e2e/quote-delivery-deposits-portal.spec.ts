@@ -677,10 +677,6 @@ test.describe("quote delivery from the office (desktop)", () => {
   });
 
   test("a create-form email that fails to deliver leaves the new quote a draft", async ({ signedIn: page }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-34: Send as Email on the create form saves the quote as sent before the email is attempted, so a failed send leaves it 'Awaiting response'",
-    );
     test.setTimeout(120_000);
     const out = await Outbound.install(page);
     const customer = await seedCustomer(page);
@@ -721,10 +717,6 @@ test.describe("quote delivery from the office (desktop)", () => {
   test("after Send as Text Message on the create form, later edits and Mark as Awaiting Response still save", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-35, T-quote-builder-7: once Send as Text Message has saved the new quote, handleSave returns early, so later edits and Mark as Awaiting Response are silently dropped",
-    );
     test.setTimeout(120_000);
     const out = await Outbound.install(page);
     const customer = await seedCustomer(page);
@@ -847,7 +839,7 @@ test.describe("quote delivery from the office (desktop)", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-31: the quote page badges a viewed quote Draft (the client-portal checks for internal notes, drafts, declines and approve pass once client-portal from fix/portal is deployed)",
+      "Known bug T-quote-delivery-deposits-portal-31: the client portal serves unsent drafts and the office's internal notes, lets a draft be declined, and has no approve action (passes once client-portal from fix/portal is deployed)",
     );
     test.setTimeout(180_000);
     const out = await Outbound.install(page);
@@ -863,6 +855,8 @@ test.describe("quote delivery from the office (desktop)", () => {
     const inserted = quoteInsert(page);
     await chooseSaveMenu(page, "Mark as Awaiting Response");
     expect((await inserted).status()).toBe(201);
+    // The form stores the lines and marks the quote sent after the insert, then goes to the list.
+    await page.waitForURL(/\/quotes(\?|$)/, { timeout: 30_000 });
     const formQuote = await one<QuoteState>(
       page,
       `quotes?select=${QUOTE_STATE}&customer_id=eq.${customer.id}&subject=eq.${encodeURIComponent(formTitle)}`,
@@ -1262,10 +1256,6 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
     signedIn: owner,
     signedInAsManager: manager,
   }) => {
-    test.fail(
-      true,
-      "Known bug T-quote-delivery-deposits-portal-25, T-quote-delivery-deposits-portal-26: Collect Deposit loses the card fee after in-app navigation, and the phone quote page has no way to reach it",
-    );
     test.setTimeout(150_000);
     await Outbound.install(owner);
     const out = await Outbound.install(manager);
@@ -1308,10 +1298,10 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
       await manager.getByRole("button", { name: "Collect D." }).click();
       await manager.waitForURL(new RegExp(`/quotes/${quote.id}/collect-deposit$`), { timeout: 30_000 });
       // Arriving from the quote page: QuoteDetail and DocumentCompanyHeader
-      // cache ["company-settings"] with narrow selects, and CollectDeposit
-      // reads the same key expecting `*` (cc_surcharge_pct above all). Checked
-      // softly here, then the page is reloaded so the charge itself runs on a
-      // fresh read either way.
+      // used to cache narrow company_settings selects under the key
+      // CollectDeposit reads expecting `*`, which lost cc_surcharge_pct (QT-21).
+      // Checked softly here, then the page is reloaded so the charge itself
+      // runs on a fresh read either way.
       const arrived = await manager
         .getByRole("heading", { name: `Collect Deposit for ${customer.name}` })
         .waitFor({ timeout: 20_000 })
@@ -1387,7 +1377,7 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
  * ══════════════════════════════════════════════════════════════════════════ */
 
 test.describe("deposits in the office (desktop)", () => {
-  test.skip(({ isMobile }) => isMobile, "Collect Deposit has no phone entry point; the phone path is covered by the checkout test.");
+  test.skip(({ isMobile }) => isMobile, "Desktop office flows; the phone path is covered by the checkout test.");
 
   test("a cash deposit writes one paid invoice, credits the quote, refuses a second, and shows on the quote page", async ({
     signedIn: page,
@@ -1625,10 +1615,6 @@ test.describe("deposits in the office (desktop)", () => {
   });
 
   test("the quote page and Collect Deposit agree on what has been paid", async ({ signedIn: page }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-29: the quote page reads quotes.deposit_paid_cents alone and misses a paid deposit invoice",
-    );
     test.setTimeout(120_000);
     await Outbound.install(page);
     const customer = await seedCustomer(page);

@@ -5,6 +5,10 @@ import { X } from "lucide-react";
 import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { format } from "date-fns";
 import { parseDateOnly } from "@/lib/date-only";
+// The one deposit rule the edge functions apply (QT-06): never more than the
+// quote total. Imports nothing, like deposit-matcher.
+import { requiredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
+import { billableQuoteLines } from "../../supabase/functions/_shared/quote-lines";
 
 interface ClientPreviewDialogProps {
   open: boolean;
@@ -56,17 +60,16 @@ function QuoteClientView({ data, docSettings }: { data: any; docSettings?: any }
   const docLabel = docSettings?.quote_refer_as_estimate ? "Estimate" : "Quote";
   const quoteNumber = data.id?.slice(0, 8).toUpperCase() || "";
   const lineItems = data.line_items || [];
-  const subtotalCents = lineItems.reduce((s: number, li: any) => s + (li.amount || 0), 0);
+  // Every line is listed, but an "[OPTIONAL] " add-on is not in amount_total,
+  // so it stays out of the subtotal, and so out of the total and deposit the
+  // customer is actually asked for (QT-24).
+  const subtotalCents = billableQuoteLines(lineItems).reduce((s: number, li: any) => s + (li.amount || 0), 0);
   const discountCents = data.discount_amount || 0;
   const afterDiscount = subtotalCents - discountCents;
   const taxAmount = data.tax_rate > 0 ? Math.round(afterDiscount * data.tax_rate / 100) : 0;
   const totalCents = afterDiscount + taxAmount;
-  const depositAmountCents = data.deposit_mode === "deposit" && data.deposit_value
-    ? (data.deposit_type === "percent"
-        ? Math.round(totalCents * Number(data.deposit_value) / 100)
-        // Flat deposits are stored in DOLLARS — convert to cents like CollectDeposit does.
-        : Math.round(Number(data.deposit_value) * 100))
-    : 0;
+  // Against the total this preview shows, which is built from its lines.
+  const depositAmountCents = requiredDepositCents({ ...data, amount_total: totalCents }) ?? 0;
 
   return (
     <>

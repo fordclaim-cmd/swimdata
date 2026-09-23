@@ -979,7 +979,7 @@ test.describe("quote builder, desktop", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-builder-1: 'Create new item' writes the sale price as the catalog cost without linking the line to the new item",
+      "Known bug T-quote-builder-1: 'Create new item' writes the sale price as the catalog cost without linking the line to the new item, and the create form never writes quotes.subtotal_cents or tax_cents",
     );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
@@ -1103,10 +1103,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("a fractional quantity is saved as typed", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Unconfirmed bug T-quote-builder-2: the Quantity field parses with parseInt, so a quantity of 1.5 is saved as 1",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const page = await openPage(browser, "owner");
@@ -1159,10 +1155,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("the Client view preview lists the lines being typed", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-4: the create form's Client view preview shows no lines and no discount, and 'Add Text' adds another priced line",
-    );
     const fx = await ensureFixture(browser);
     const page = await openPage(browser, "owner");
     const lineA = `${fx.tag} Preview pump`;
@@ -1177,14 +1169,12 @@ test.describe("quote builder, desktop", () => {
     await totalsInput(page, "Discount").fill("2.00");
     await totalsInput(page, "Discount").blur();
 
-    // "Add Text" promises a text-only line, not a third priced one.
-    await page.getByRole("button", { name: "Add Text" }).click();
-    await expect(page.getByPlaceholder(NAME_PH)).toHaveCount(3);
-    await expect
-      .soft(lineRow(page, 2).locator('input[type="number"], input[inputmode="decimal"]'), "'Add Text' adds an ordinary priced line")
-      .toHaveCount(0);
-    await lineRow(page, 2).getByRole("button", { name: "Remove" }).click();
-    await expect(page.getByPlaceholder(NAME_PH)).toHaveCount(2);
+    // A quote line is always priced, so there is no text-only line to offer:
+    // "Add Text" only ever added another priced line, and was removed (QT-27).
+    await expect(
+      page.getByRole("button", { name: "Add Text" }),
+      "'Add Text' offered a text line the quote can only store as a priced one",
+    ).toHaveCount(0);
 
     await page.getByRole("button", { name: "Change" }).click();
     const preview = page.getByRole("dialog").filter({ hasText: "Client Preview" });
@@ -1197,10 +1187,6 @@ test.describe("quote builder, desktop", () => {
   test("'Apply to all future quotes' saves the contract as the tenant default, without this run changing document_settings", async ({
     browser,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-5: 'Apply to all future quotes' is a checkbox wired to nothing, so ticking it never saves the contract as the default",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const page = await openPage(browser, "owner");
@@ -1302,10 +1288,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("a discount larger than the subtotal is refused instead of saving a negative total", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-8: a discount larger than the subtotal is accepted and saves a negative amount_total",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const page = await openPage(browser, "owner");
@@ -1398,7 +1380,7 @@ test.describe("quote builder, desktop", () => {
 
     // A $250 deposit on a $200 quote.
     await depositLink.click();
-    let dialog = page.getByRole("dialog", { name: "Deposit or Payment Schedule" });
+    let dialog = page.getByRole("dialog", { name: "Required Deposit" });
     await dialog.getByRole("button", { name: "$", exact: true }).click();
     await dialog.locator('input[inputmode="decimal"]').fill("250.00");
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
@@ -1413,7 +1395,7 @@ test.describe("quote builder, desktop", () => {
     // Back to 50%. The toast sits over the totals column until it times out.
     await blockedToast.waitFor({ state: "hidden", timeout: 15_000 }).catch(() => undefined);
     await depositLink.click();
-    dialog = page.getByRole("dialog", { name: "Deposit or Payment Schedule" });
+    dialog = page.getByRole("dialog", { name: "Required Deposit" });
     await dialog.getByRole("button", { name: "%", exact: true }).click();
     await dialog.locator('input[type="number"]').fill("50");
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
@@ -1431,19 +1413,17 @@ test.describe("quote builder, desktop", () => {
     // test in quote-delivery-deposits-portal.spec.ts holds it to that.
   });
 
-  test("a two-row payment schedule with a required deposit is stored, not dropped", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-10: the create form saves deposit_mode 'schedule' but writes the schedule's rows and required-deposit flag nowhere",
-    );
+  // QT-03. The form offered a payment schedule whose rows were saved nowhere, so
+  // the quote was stored as 'schedule' with no deposit and the homeowner was
+  // asked for the whole price. Until a schedule can be stored, the form offers
+  // only a deposit, and that deposit is what gets saved.
+  test("the new-quote form offers only a required deposit, never a payment schedule it cannot store", async ({ browser }) => {
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const page = await openPage(browser, "owner");
     const writes = recordWrites(page);
     await stubCompanySettings(page, { allow_deposits: true, default_deposit_type: "percent", default_deposit_value: 0 });
     const subject = `${fx.tag} Schedule ${rand()}`;
-    const milestoneA = `${fx.tag} Milestone A`;
-    const milestoneB = `${fx.tag} Milestone B`;
     disposeAfter(`quotes?subject=eq.${enc(subject)}`);
 
     await openNewQuote(page, fx);
@@ -1451,30 +1431,29 @@ test.describe("quote builder, desktop", () => {
     await pickProperty(page, fx);
     await fillLine(page, 0, { name: `${fx.tag} Schedule line`, dollars: "300.00" });
 
-    await page.getByRole("button", { name: "Add Deposit or Payment Schedule" }).click();
-    const dialog = page.getByRole("dialog", { name: "Deposit or Payment Schedule" });
-    await dialog.getByText("Payment Schedule", { exact: true }).click();
-    const amounts = dialog.locator('input[type="number"]');
-    await expect(amounts).toHaveCount(2);
-    await amounts.nth(0).fill("40");
-    await amounts.nth(0).locator("xpath=following-sibling::input[1]").fill(milestoneA);
-    await amounts.nth(1).fill("60");
-    await amounts.nth(1).locator("xpath=following-sibling::input[1]").fill(milestoneB);
-    await dialog.getByRole("checkbox", { name: "Required quote deposit" }).click();
+    await page.getByRole("button", { name: "Add Deposit", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Required Deposit" });
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("radio"), "the dialog still offers a choice between a deposit and a schedule").toHaveCount(0);
+    await expect(dialog.getByRole("checkbox", { name: "Required quote deposit" })).toHaveCount(0);
+    await expect(page.getByText(/Payment Schedule/), "the form offers a payment schedule it cannot store").toHaveCount(0);
+    await dialog.getByRole("button", { name: "%", exact: true }).click();
+    await dialog.locator('input[type="number"]').fill("40");
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
     await expect(dialog).toBeHidden();
-    await expect(page.getByRole("button", { name: "Payment Schedule" })).toBeVisible();
-    await expect(page.getByText("Split into 2 invoices")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Required Deposit" })).toBeVisible();
+    await expect(page.getByText(/Split into \d+ invoices/)).toHaveCount(0);
 
     const saved = await pressSaveQuote(page);
     expect(saved.quote).toBe(201);
-    await settle(page, 5_000);
 
     const [quote] = await quotesBySubject(owner.api, subject);
-    expect(quote.deposit_mode).toBe("schedule");
-    expect(Number(quote.deposit_value)).toBe(0);
-    const carried = writes.filter((w) => w.body.includes(milestoneA) && w.body.includes(milestoneB));
-    expect(carried.length, "the payment schedule rows (and their required-deposit flag) were saved nowhere").toBeGreaterThan(0);
+    expect(quote.deposit_mode).toBe("deposit");
+    expect(quote.deposit_type).toBe("percent");
+    expect(Number(quote.deposit_value)).toBe(40);
+    expect(quote.amount_total).toBe(30000);
+    const scheduleWrites = writes.filter((w) => /\/rest\/v1\/quotes(\?|$)/.test(w.url) && w.body.includes('"schedule"'));
+    expect(scheduleWrites, "the form still saved deposit_mode 'schedule'").toEqual([]);
   });
 
   test("with deposits switched off for the company, the form offers no deposit link", async ({ browser }) => {
@@ -1483,7 +1462,8 @@ test.describe("quote builder, desktop", () => {
     await stubCompanySettings(page, { allow_deposits: false, default_deposit_value: 0 });
     await openNewQuote(page, fx);
     await expect(page.getByText("Deposits are disabled in Online payments settings.")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Add Deposit or Payment Schedule" })).toHaveCount(0);
+    // Exact, so a renamed link cannot pass this by no longer matching.
+    await expect(page.getByRole("button", { name: "Add Deposit", exact: true })).toHaveCount(0);
   });
 
   /* ── Line photos and the non-atomic save ──────────────────────────────── */
@@ -1491,7 +1471,7 @@ test.describe("quote builder, desktop", () => {
   test("a line photo is uploaded on save and its path is kept on the line", async ({ browser }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-builder-11: a line photo is uploaded on save, but its path is recorded on no line, so the photo is lost",
+      "Known bug T-quote-builder-11: line photos are kept only once migration 20260917120000 (quote_line_items.image_url) is applied; until then the photo is dropped with a warning",
     );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
@@ -1530,10 +1510,6 @@ test.describe("quote builder, desktop", () => {
   test("a failed line-item insert does not leave an empty quote behind, and pressing Save again does not duplicate it", async ({
     browser,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-12: the create form's save is not atomic; a failed line insert leaves a priced quote with no lines, and Save again inserts a second one",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const page = await openPage(browser, "owner");
@@ -1618,7 +1594,7 @@ test.describe("quote builder, desktop", () => {
   test("assigning a sales person is saved without rewriting who created the quote", async ({ browser }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-builder-13: the Sales person select saves by rewriting quotes.created_by, which moves the Created by filter and Delete to the sales person",
+      "Known bug T-quote-builder-13: a sales person is saved (without touching quotes.created_by) only once migration 20260923120000 (quotes.salesperson_id) is applied",
     );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
@@ -1676,7 +1652,7 @@ test.describe("quote builder, desktop", () => {
   test("the line editor replaces the lines and totals; the footer subtotal leaves out the optional line", async ({ browser }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-builder-14: the line editor's footer Subtotal counts optional lines, 'Create new item' writes the price as the catalog cost and links no line, and the editor's photo is recorded on no line",
+      "Known bug T-quote-builder-14: the editor's photo is kept only once migration 20260917120000 (quote_line_items.image_url) is applied",
     );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
@@ -1779,13 +1755,7 @@ test.describe("quote builder, desktop", () => {
     await expect(totalsValue(page, "Total")).toHaveText(appMoney(total));
   });
 
-  test("the editor's deposit dialog refuses a deposit above the total, and offers the payment schedule it names", async ({
-    browser,
-  }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-15: the quote page's deposit dialog accepts a deposit above the quote total, and offers no payment schedule although its link names one",
-    );
+  test("the editor refuses a deposit above the total, and its link names only the deposit it sets", async ({ browser }) => {
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const quote = await seedQuote(
@@ -1798,12 +1768,10 @@ test.describe("quote builder, desktop", () => {
     await quotePageReady(page);
     await vis(page.getByRole("heading", { name: "Product / Service" })).first().locator("xpath=..").getByRole("button").click();
 
-    await page.getByRole("button", { name: "Add Deposit or Payment Schedule" }).click();
+    await page.getByRole("button", { name: "Add Deposit", exact: true }).click();
     const dialog = page.getByRole("dialog", { name: "Required Deposit" });
     await expect(dialog).toBeVisible();
-    await expect
-      .soft(dialog.getByText(/Payment Schedule/), "the link promises a payment schedule the dialog cannot set")
-      .toBeVisible({ timeout: 2_000 });
+    await expect.soft(page.getByText(/Payment Schedule/), "the editor names a payment schedule it cannot set").toHaveCount(0);
     await dialog.getByRole("button", { name: "$", exact: true }).click();
     await dialog.locator('input[inputmode="decimal"]').fill("500.00");
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
@@ -1829,10 +1797,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("saving a payment-schedule quote in the line editor keeps its schedule", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-16: saving the quote page's line editor rewrites deposit_mode 'schedule' to 'none'",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const quote = await seedQuote(
@@ -1860,10 +1824,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("a failed line insert during the editor save leaves the quote's lines in place", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-17: the line editor deletes every line before inserting the new set, so a failed insert leaves the quote with no lines",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const quote = await seedQuote(
@@ -1896,10 +1856,6 @@ test.describe("quote builder, desktop", () => {
   /* ── Create Similar and delete ────────────────────────────────────────── */
 
   test("Create Similar copies the draft and its lines, and a failed copy leaves no empty '(Copy)' behind", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-18: when Create Similar's line insert fails, the '(Copy)' quote it already inserted stays behind with a total and no lines",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const workOrder = await insertRow<{ id: string }>(owner.api, "work_orders", {
@@ -1991,10 +1947,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("a manager offered Delete on their own unsent draft can actually delete it", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-19: the quote page offers Delete to the creator of an unsent draft whatever their role, but the database lets only the owner delete",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const managerSession = await session(browser, "manager");
@@ -2031,10 +1983,6 @@ test.describe("quote builder, desktop", () => {
   });
 
   test("an owner cannot delete a converted quote that holds a paid deposit and a linked job", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Unconfirmed bug T-quote-builder-20: an owner can delete a converted quote that holds a paid deposit, which removes the deposit record and unlinks its job",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const quote = await seedQuote(
@@ -2086,10 +2034,6 @@ test.describe("quote builder, desktop", () => {
   /* ── How the quote page renders ───────────────────────────────────────── */
 
   test("the quote page labels every status, shows decline and view details, and offers Collect D. only where a deposit can be taken", async ({ browser }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-21: the quote page badges viewed and declined quotes as Draft, and never shows viewed_at, declined_at or decline_reason",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const now = Date.now();
@@ -2150,10 +2094,6 @@ test.describe("quote builder, desktop", () => {
   test("the quote page shows the draft, Print or Save PDF carries the whole quote, View as Client previews it, and the client link opens the client", async ({
     browser,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-22: Print or Save PDF prints the raw '[OPTIONAL] ' prefix and leaves out the contract, the required deposit and the company name",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const contract = `${fx.tag} print contract`;

@@ -17,7 +17,6 @@ import QuoteSmsDialog from "@/components/QuoteSmsDialog";
 import QuoteEmailDialog from "@/components/QuoteEmailDialog";
 import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import CustomerCombobox from "@/components/CustomerCombobox";
 import { Button } from "@/components/ui/button";
@@ -28,15 +27,24 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Checkbox } from "@/components/ui/checkbox";
 import { Separator } from "@/components/ui/separator";
 import { MoneyInput } from "@/components/ui/money-input";
+import { QuantityInput } from "@/components/ui/quantity-input";
 import { toCents, toDollars, toNumber } from "@/lib/money";
 import { useToast } from "@/hooks/use-toast";
 import { removeStoredPaths } from "@/lib/storage-utils";
 import { tenantPath } from "@/lib/storage-paths";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
+import { reportDbError } from "@/lib/db-errors";
 import { useCompanyIdentity } from "@/lib/company";
 import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
 import { checkWorkOrderConvertible } from "@/lib/work-order-convertible";
 import { uuidParam } from "@/lib/work-order-rules";
+import { insertQuoteLineRows, replaceQuoteLineItems, type QuoteLineFields } from "@/lib/quote-line-items";
+import { existingJobForQuote, isSecondJobForQuote, quoteWasConverted } from "@/lib/quote-conversion";
+import { quoteTotalProblem } from "@/lib/quote-totals";
+// The one deposit rule every reader uses, edge functions included (QT-06).
+import { configuredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
+// The invoice's whole-cent line rule, so a quote line can always be invoiced (QT-30).
+import { lineAmountProblem, wholeCentLineAmount } from "../../supabase/functions/_shared/line-amount";
 
 let nextLineId = 1;
 function makeLineId() { return `li-${nextLineId++}`; }
@@ -65,6 +73,38 @@ interface LineItem {
    * worse than an honest em dash.
    */
   product_id: string | null;
+}
+
+/**
+ * The quote_line_items row a form line becomes. Save writes it, and the client
+ * preview shows it, so the preview is exactly what the customer will be sent
+ * (QT-27): the "[OPTIONAL] " prefix, and amounts in cents.
+ */
+function toLineFields(li: LineItem, i: number): QuoteLineFields {
+  return {
+    description: li.optional ? `[OPTIONAL] ${li.name}: ${li.description}` : `${li.name}: ${li.description}`,
+    quantity: li.quantity,
+    unit_amount: Math.round(li.unit_amount * 100),
+    amount: lineCents(li),
+    sort_order: i,
+    // The catalogue row this line came from. Null for a free-typed line,
+    // which is legitimate — the job page renders an em dash for those
+    // rather than inventing a cost. There is deliberately no cost written
+    // here: quote_line_items carries no cost column, so cost is resolved
+    // downstream by joining this id to products_services.unit_cost_cents.
+    product_id: li.product_id,
+  };
+}
+
+/**
+ * The line's amount in cents, from its whole-cent price. A quantity can be
+ * fractional (QT-30), so the amount is quantity times the rounded price, not a
+ * float product rounded late. The Math.round fallback only feeds what the form
+ * shows: save refuses a line that does not come to whole cents first.
+ */
+function lineCents(li: Pick<LineItem, "quantity" | "unit_amount">): number {
+  const unit = Math.round(li.unit_amount * 100);
+  return wholeCentLineAmount(li.quantity, unit) ?? Math.round(li.quantity * unit);
 }
 
 export default function QuoteCreate() {
@@ -96,20 +136,23 @@ export default function QuoteCreate() {
   const [internalNotes, setInternalNotes] = useState("");
   const [contractText, setContractText] = useState("");
   const [showContract, setShowContract] = useState(true);
+  const [applyContractToFuture, setApplyContractToFuture] = useState(false);
+  // The contract text last made the tenant default from this form, so saving
+  // again with the same text does not write it again.
+  const lastDefaultWrittenRef = useRef<string | null>(null);
   const [discountAmount, setDiscountAmount] = useState(0);
   const [showDiscount, setShowDiscount] = useState(false);
   const [taxRate, setTaxRate] = useState(0);
   const [showTax, setShowTax] = useState(false);
   const [depositDialogOpen, setDepositDialogOpen] = useState(false);
-  const [depositMode, setDepositMode] = useState<"none" | "deposit" | "schedule">("none");
-  const [dialogDepositMode, setDialogDepositMode] = useState<"deposit" | "schedule">("deposit");
+  // A deposit or nothing. The form used to offer a payment schedule too, but its
+  // rows were kept in React state only: the save wrote deposit_mode 'schedule'
+  // with no rows, and every deposit reader treats 'schedule' as no deposit, so
+  // the homeowner was asked for the whole quote. It stays out until a schedule
+  // can be stored and honoured (QT-03).
+  const [depositMode, setDepositMode] = useState<"none" | "deposit">("none");
   const [depositType, setDepositType] = useState<"percent" | "flat">("percent");
   const [depositValue, setDepositValue] = useState(0);
-  const [scheduleType, setScheduleType] = useState<"percent" | "flat">("percent");
-  const [schedulePayments, setSchedulePayments] = useState([
-    { amount: 0, description: "Payment 1", isDeposit: false },
-    { amount: 0, description: "Payment 2", isDeposit: false },
-  ]);
   const [lineItems, setLineItems] = useState<LineItem[]>([
     { id: makeLineId(), name: "", description: "", quantity: 1, unit_amount: 0, optional: false, image_file: null, image_preview: null, product_id: null },
   ]);
@@ -131,6 +174,16 @@ export default function QuoteCreate() {
   // clean up if a line item's image is removed or the quote is abandoned.
   const uploadedImagePathsRef = useRef<Set<string>>(new Set());
   const quoteSavedRef = useRef(false);
+  // What the last successful save wrote, as JSON. Once the quote exists, a later
+  // save compares the form with this to tell real edits from none (see
+  // handleSave), because after a text has gone out the two are handled
+  // differently.
+  const lastSavedSnapshotRef = useRef<string | null>(null);
+  // Line photos by File. `keys` gives each attached File a stable number for
+  // that snapshot (a File does not serialise, and its identity is what says the
+  // photo changed). `stored` remembers where a File was uploaded, so saving the
+  // same form again does not upload the same photo a second time.
+  const imageFilesRef = useRef({ next: 0, keys: new WeakMap<File, number>(), stored: new WeakMap<File, string>() });
   useEffect(() => {
     return () => {
       if (!quoteSavedRef.current && uploadedImagePathsRef.current.size > 0) {
@@ -154,7 +207,7 @@ export default function QuoteCreate() {
   const { data: docSettings } = useQuery({
     queryKey: ["document-settings-for-quote"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("document_settings").select("quote_contract_disclaimer, quote_deposit_language").maybeSingle();
+      const { data, error } = await supabase.from("document_settings").select("quote_contract_disclaimer, quote_deposit_language, quote_refer_as_estimate, quote_show_qty, quote_show_unit_price, quote_show_total_cost, quote_show_totals_footer").maybeSingle();
       if (error) throw error;
       return data;
     },
@@ -244,9 +297,10 @@ export default function QuoteCreate() {
 
   const selectedCustomer = useMemo(() => customers.find(c => c.id === selectedCustomerId), [customers, selectedCustomerId]);
 
-  const subtotal = useMemo(() => lineItems.filter(li => !li.optional).reduce((s, li) => s + li.quantity * li.unit_amount, 0), [lineItems]);
+  // Summed from each line's own cents, so the total is exactly the lines saved.
+  const subtotalCents = useMemo(() => lineItems.filter(li => !li.optional).reduce((s, li) => s + lineCents(li), 0), [lineItems]);
+  const subtotal = subtotalCents / 100;
   const discountCents = Math.round(discountAmount * 100);
-  const subtotalCents = Math.round(subtotal * 100);
   const taxAmount = Math.round((subtotalCents - discountCents) * taxRate / 100);
   const totalCents = subtotalCents - discountCents + taxAmount;
 
@@ -260,16 +314,27 @@ export default function QuoteCreate() {
 
   const removeLineItem = (idx: number) => setLineItems(prev => prev.filter((_, i) => i !== idx));
 
-  const saveNewProduct = async (name: string, description: string, unitCost: number) => {
+  // The line's price is the item's price. It used to be written into unit_cost
+  // as well, so the catalog showed the item costing what it sells for, and the
+  // line never learned which row it had made, so the job page could find no
+  // cost for it (QT-13). The cost stays unknown until someone enters one, and
+  // the new row's id goes back on the line the item was created from.
+  const saveNewProduct = async (lineId: string, name: string, description: string, unitPrice: number) => {
     try {
-      const { error } = await supabase.from("products_services").insert({
-        name,
-        description: description || null,
-        unit_cost: unitCost,
-        unit_price_cents: Math.round(unitCost * 100),
-        type: "service",
-      });
+      const { data: created, error } = await supabase
+        .from("products_services")
+        .insert({
+          name,
+          description: description || null,
+          unit_price_cents: toCents(unitPrice),
+          type: "service",
+        })
+        .select("id")
+        .single();
       if (error) throw error;
+      // By line id, so a drag while the insert runs can't link another line, and
+      // only while the name is unchanged: retyping it already cleared the link.
+      setLineItems(prev => prev.map(li => li.id === lineId && li.name.trim() === name ? { ...li, product_id: created.id } : li));
       invalidateProducts();
       toast({ title: "Saved to catalog", description: `"${name}" added to your products & services.` });
     } catch (err: any) {
@@ -286,11 +351,6 @@ export default function QuoteCreate() {
     setLineItems(prev => prev.map((li, i) => {
       if (i === idx) {
         if (li.image_preview) URL.revokeObjectURL(li.image_preview);
-        const anyLi = li as any;
-        if (anyLi._uploadedPath) {
-          removeStoredPaths([anyLi._uploadedPath]).catch(() => {});
-          uploadedImagePathsRef.current.delete(anyLi._uploadedPath);
-        }
         return { ...li, image_file: null, image_preview: null };
       }
       return li;
@@ -320,28 +380,66 @@ export default function QuoteCreate() {
     return stored;
   };
 
-  const handleSave = async (andSend = false, stayOnPage = false) => {
-    // Email/SMS retry guard: if the quote was already saved this session,
-    // reuse it — re-running the insert created a duplicate quote row on every
-    // retry after a failed send.
-    if (savedQuoteId) {
-      return savedQuoteId;
+  // `callerContinues` is set by Send as Text Message, Send as Email and Convert
+  // to Job, which act on the returned id themselves. For them a save with
+  // nothing to write returns quietly, and never marks the quote sent: the send
+  // functions do that once the message has actually gone.
+  // "Apply to all future quotes" used to be wired to nothing (QT-26). The
+  // default is the same document_settings field Settings > Business Profiles
+  // edits, with the same upsert, and the same roles reach both screens. It runs
+  // only after the quote saved, and a failure here never undoes that save.
+  const saveContractAsDefault = async () => {
+    const text = contractText;
+    const { error } = await supabase
+      .from("document_settings")
+      .upsert({ quote_contract_disclaimer: text }, { onConflict: "company_id" });
+    if (error) {
+      toast({
+        title: "Contract not made the default",
+        description: `Quote saved, but the contract wasn't made the default: ${error.message}`,
+        variant: "destructive",
+      });
+      return;
     }
+    lastDefaultWrittenRef.current = text;
+    queryClient.invalidateQueries({ queryKey: ["document-settings-for-quote"] });
+    queryClient.invalidateQueries({ queryKey: ["document-settings"] });
+    toast({ title: "Contract saved as the default for new quotes" });
+  };
+
+  // Every save goes through here, so a saved quote (insert, update, or the
+  // unchanged paths the send buttons use) is what lets the default be written.
+  const handleSave = async (andSend = false, stayOnPage = false, callerContinues = false) => {
+    const savedId = await saveQuote(andSend, stayOnPage, callerContinues);
+    if (savedId && applyContractToFuture && showContract && contractText !== lastDefaultWrittenRef.current) {
+      await saveContractAsDefault();
+    }
+    return savedId;
+  };
+
+  const saveQuote = async (andSend = false, stayOnPage = false, callerContinues = false): Promise<string | undefined> => {
     const errors: typeof validationErrors = {};
     if (!selectedCustomerId) errors.client = true;
     if (selectedCustomerId && locations.length > 0 && !selectedLocationId) errors.location = true;
     const hasEmptyName = lineItems.some(li => !li.name.trim());
     if (hasEmptyName || lineItems.length === 0) errors.lineItemName = true;
 
+    // A discount can take a quote to $0, never below (QT-15). First, because the
+    // deposit check below says the wrong thing about a negative total.
+    const totalProblem = quoteTotalProblem(subtotalCents, discountCents, totalCents);
+    if (totalProblem) {
+      toast({ ...totalProblem, variant: "destructive" });
+      return;
+    }
+
     // Validate deposit doesn't exceed total
-    if (depositMode === "deposit" && depositValue > 0) {
-      const depositAmt = depositType === "percent"
-        ? (totalCents * depositValue / 100)
-        : depositValue * 100;
-      if (depositAmt > totalCents) {
-        toast({ title: "Deposit exceeds total", description: "The required deposit must not exceed the quote total.", variant: "destructive" });
-        return;
-      }
+    const configuredDeposit = configuredDepositCents(
+      { deposit_mode: depositMode, deposit_type: depositType, deposit_value: depositValue },
+      totalCents,
+    );
+    if (configuredDeposit !== null && configuredDeposit > totalCents) {
+      toast({ title: "Deposit exceeds total", description: "The required deposit must not exceed the quote total.", variant: "destructive" });
+      return;
     }
 
     if (Object.keys(errors).length > 0) {
@@ -351,6 +449,158 @@ export default function QuoteCreate() {
     setValidationErrors({});
     const validItems = lineItems.filter(li => li.name.trim());
     if (validItems.length === 0) return;
+
+    // A fractional quantity is kept (QT-30), but a line whose quantity times
+    // price is not whole cents would be refused by manage-invoices when the job
+    // is invoiced, in these same words. Refused here, before anything is written.
+    const unbillable = validItems.findIndex(li => wholeCentLineAmount(li.quantity, Math.round(li.unit_amount * 100)) === null);
+    if (unbillable >= 0) {
+      toast({
+        title: lineAmountProblem(unbillable + 1),
+        description: "Change the quantity or the price so the line comes to an exact amount.",
+        variant: "destructive",
+      });
+      return;
+    }
+
+    // What the quote row carries from the form, on the first save and on every
+    // later one.
+    const quoteFields = {
+      customer_id: selectedCustomerId,
+      property_id: selectedLocationId || null,
+      subject: title || null,
+      notes: notes || null,
+      internal_notes: internalNotes || null,
+      contract_text: showContract ? contractText : null,
+      amount_total: totalCents,
+      discount_amount: discountCents,
+      tax_rate: taxRate,
+      deposit_mode: depositMode,
+      deposit_type: depositMode === "deposit" ? depositType : "percent",
+      deposit_value: depositMode === "deposit" ? depositValue : 0,
+    };
+    const imageKey = (file: File | null) => {
+      if (!file) return null;
+      const reg = imageFilesRef.current;
+      let key = reg.keys.get(file);
+      if (key === undefined) {
+        key = ++reg.next;
+        reg.keys.set(file, key);
+      }
+      return key;
+    };
+    const formSnapshot = JSON.stringify({
+      quoteFields,
+      lines: validItems.map((li, i) => ({ ...toLineFields(li, i), image: imageKey(li.image_file) })),
+    });
+    // Uploads each line's photo (once per File) and returns the lines to write,
+    // each with the stored path of its photo. That path used to be uploaded and
+    // then written on no line, so the photo was lost (QT-19).
+    const buildLineRows = (quoteId: string) =>
+      Promise.all(validItems.map(async (li, i): Promise<QuoteLineFields> => {
+        const stored = imageFilesRef.current.stored;
+        if (li.image_file && !stored.has(li.image_file)) {
+          const path = await uploadImage(li.image_file, quoteId, i);
+          if (path) stored.set(li.image_file, path);
+        }
+        return { ...toLineFields(li, i), image_url: li.image_file ? stored.get(li.image_file) ?? null : null };
+      }));
+
+    // Removes the photos uploaded since `uploadsBefore` and forgets them, so no
+    // stored object is left that no line records, and a later save uploads the
+    // photo again for the quote it writes.
+    const discardUploadsSince = async (uploadsBefore: Set<string>) => {
+      const added = [...uploadedImagePathsRef.current].filter((path) => !uploadsBefore.has(path));
+      if (added.length === 0) return;
+      await removeStoredPaths(added).catch(() => {});
+      for (const path of added) uploadedImagePathsRef.current.delete(path);
+      for (const li of validItems) {
+        const storedPath = li.image_file ? imageFilesRef.current.stored.get(li.image_file) : undefined;
+        if (li.image_file && storedPath && added.includes(storedPath)) imageFilesRef.current.stored.delete(li.image_file);
+      }
+    };
+    // Said when the lines saved but the database has no image_url column yet.
+    const photosNotSaved = () =>
+      toast({ title: "Saved without the line photos", description: "Photos on quote lines need a database update that hasn't been applied yet." });
+
+    // Only Mark as Awaiting Response writes sent. A caller that continues is
+    // about to send, and the send functions move a draft to sent only once the
+    // message is actually away; writing sent first marked a quote sent that may
+    // never arrive, which is what a failed create-form email did (QT-14).
+    const markSent = andSend && !callerContinues;
+
+    // What a quote's first finished save records: from the insert below, or
+    // from a later save that finishes a quote kept when its lines failed. Later
+    // saves update this quote (and the SMS dialog targets it), the unmount
+    // cleanup leaves its photos alone, and its work order is converted.
+    //
+    // It reports whether the work order is still open. Its update used to throw
+    // away the error and the row count, so a refused update left the work order
+    // open, where it could be converted into a second quote, under a "Quote
+    // saved" toast (XC-26). No neq('status','converted') fence: a work order
+    // already converted would then report itself as still open.
+    const completeFirstSave = async (quoteId: string, sent: boolean): Promise<{ workOrderStillOpen: boolean; error: unknown }> => {
+      quoteSavedRef.current = true;
+      lastSavedSnapshotRef.current = formSnapshot;
+      setSavedQuoteId(quoteId);
+      logActivity({ action: "created", entityType: "quote", entityId: quoteId, entityLabel: title || "Quote", metadata: { sent } });
+      queryClient.invalidateQueries({ queryKey: ["quotes"] });
+
+      if (!requestId) return { workOrderStillOpen: false, error: null };
+      const { data: convertedRows, error: convertError } = await supabase
+        .from("work_orders")
+        .update({ status: "converted" as any })
+        .eq("id", requestId)
+        .select("id");
+      invalidateWorkOrderRelated(queryClient, requestId);
+      return { workOrderStillOpen: !!convertError || (convertedRows?.length ?? 0) === 0, error: convertError };
+    };
+
+    // The save's LAST toast when the work order could not be marked converted.
+    // Only one toast shows at a time (TOAST_LIMIT = 1), so a warning raised
+    // before the success toast would be replaced by it at once.
+    const workOrderStillOpenToast = (error: unknown) =>
+      toast({
+        title: "Quote saved, but the work order is still open",
+        description: error
+          ? reportDbError("work order convert", error, {
+              fallback: "The work order couldn't be marked as converted. Close it by hand so nobody converts it twice.",
+            })
+          : "The work order couldn't be marked as converted. Close it by hand so nobody converts it twice.",
+        variant: "destructive",
+      });
+
+    // Takes back a first save whose lines failed, so no priced quote is left
+    // with no lines and Save again inserts one quote, not a second beside it
+    // (QT-16). The lines cascade with the quote, and only a draft is touched,
+    // which is all the insert below makes.
+    const takeBackUnsavedQuote = async (quoteId: string, uploadsBefore: Set<string>): Promise<"removed" | "kept" | "kept-priced"> => {
+      const { data: removed, error: removeErr } = await supabase
+        .from("quotes")
+        .delete()
+        .eq("id", quoteId)
+        .eq("status", "draft")
+        .select("id");
+      if (!removeErr && removed && removed.length > 0) {
+        // Its photos go with it, so a retry uploads them again under the quote it
+        // inserts next.
+        await discardUploadsSince(uploadsBefore);
+        return "removed";
+      }
+      // Only the owner may delete a quote, so on every manager seat the delete
+      // removes nothing, and one that errored may still have landed. Rather than
+      // leave a priced quote with no lines, its money is cleared: the next Save
+      // rewrites every field, totals included, so nothing is lost. It keeps its
+      // work_order_id, so the work order points at a quote the office can finish.
+      const { data: zeroed, error: zeroErr } = await supabase
+        .from("quotes")
+        .update({ amount_total: 0, discount_amount: 0 })
+        .eq("id", quoteId)
+        .eq("status", "draft")
+        .select("id");
+      setSavedQuoteId(quoteId);
+      return !zeroErr && zeroed && zeroed.length > 0 ? "kept" : "kept-priced";
+    };
 
     setSaving(true);
     // A work order converts once. The detail page stops offering Convert, but a
@@ -369,22 +619,103 @@ export default function QuoteCreate() {
       }
     }
     try {
+      // THE QUOTE ALREADY EXISTS (Send as Text Message saved it and left the
+      // form open). This used to return the saved id before validation or any
+      // write, a guard against inserting a second quote on a retry, so every
+      // later Save Quote or Mark as Awaiting Response silently dropped the
+      // edits. The saved quote is updated instead, and never inserted again.
+      //
+      // Only a draft is written, the same rule as the quote page, whose editors
+      // are draft-only: a real text moves the quote to sent the moment it goes
+      // out, and edits must not quietly change a quote the homeowner already
+      // holds a link to. An UNCHANGED form is let through after that, though,
+      // because Convert to Job, Send as Email and a repeat text all worked on
+      // the sent quote before this and have nothing to save.
+      let current: { status: string } | null = null;
+      if (savedQuoteId) {
+        const { data: row, error: statusErr } = await supabase
+          .from("quotes")
+          .select("status")
+          .eq("id", savedQuoteId)
+          .maybeSingle();
+        if (statusErr) throw statusErr;
+        current = row;
+        // A quote kept after its first save's lines failed (takeBackUnsavedQuote)
+        // never finished saving, so lastSavedSnapshotRef is still empty. If it is
+        // gone after all, because the delete that seemed to fail had landed, this
+        // is the first save again rather than an error.
+        if (!current && lastSavedSnapshotRef.current !== null) throw new Error("This quote no longer exists; nothing was saved.");
+        if (!current) setSavedQuoteId(null);
+      }
+      if (savedQuoteId && current) {
+        const unchanged = formSnapshot === lastSavedSnapshotRef.current;
+
+        if (current.status !== "draft") {
+          if (!unchanged) {
+            toast({
+              title: "Quote already sent",
+              description: "It went out before these changes, so they were not saved. Opening the quote.",
+              variant: "destructive",
+            });
+            navigate(`/quotes/${savedQuoteId}`);
+            return undefined;
+          }
+          if (!callerContinues) {
+            toast({ title: "Quote already sent", description: "There were no changes to save." });
+          }
+          if (!stayOnPage) navigate("/quotes");
+          return savedQuoteId;
+        }
+
+        if (!unchanged) {
+          const uploadsBefore = new Set(uploadedImagePathsRef.current);
+          const { photosDropped } = await replaceQuoteLineItems(savedQuoteId, await buildLineRows(savedQuoteId));
+          if (photosDropped) {
+            await discardUploadsSince(uploadsBefore);
+            photosNotSaved();
+          }
+        }
+        if (!unchanged || markSent) {
+          const { data: updated, error: updErr } = await supabase
+            .from("quotes")
+            .update({
+              ...(unchanged ? {} : quoteFields),
+              ...(markSent ? { status: "sent" as const, sent_at: new Date().toISOString() } : {}),
+            })
+            .eq("id", savedQuoteId)
+            .eq("status", "draft")
+            .select("id");
+          if (updErr) throw updErr;
+          if (!updated || updated.length === 0) {
+            throw new Error("The quote was sent or changed elsewhere before these edits saved.");
+          }
+          let workOrder: { workOrderStillOpen: boolean; error: unknown } = { workOrderStillOpen: false, error: null };
+          if (lastSavedSnapshotRef.current === null) {
+            // The kept quote is whole now: record it as created, as the insert does.
+            workOrder = await completeFirstSave(savedQuoteId, markSent);
+          } else {
+            lastSavedSnapshotRef.current = formSnapshot;
+            quoteSavedRef.current = true;
+            logActivity({ action: "updated", entityType: "quote", entityId: savedQuoteId, entityLabel: title || "Quote", metadata: { sent: markSent } });
+            queryClient.invalidateQueries({ queryKey: ["quotes"] });
+          }
+          if (workOrder.workOrderStillOpen) workOrderStillOpenToast(workOrder.error);
+          else toast({ title: markSent ? "Quote saved and marked sent" : "Quote saved" });
+        } else if (!callerContinues) {
+          toast({ title: "Quote saved" });
+        }
+        if (!stayOnPage) navigate("/quotes");
+        return savedQuoteId;
+      }
+
+      // Always a draft first. Mark as Awaiting Response marks it sent below, once
+      // its lines are stored (QT-16), and the send buttons leave that to the
+      // functions that send (QT-14).
       const { data: quote, error: qErr } = await supabase.from("quotes").insert({
-        customer_id: selectedCustomerId,
-        property_id: selectedLocationId || null,
-        subject: title || null,
-        notes: notes || null,
-        internal_notes: internalNotes || null,
-        contract_text: showContract ? contractText : null,
-        amount_total: totalCents,
-        discount_amount: discountCents,
-        tax_rate: taxRate,
+        ...quoteFields,
         created_by: user?.id,
-        status: andSend ? "sent" : "draft",
-        sent_at: andSend ? new Date().toISOString() : null,
-        deposit_mode: depositMode,
-        deposit_type: depositMode === "deposit" ? depositType : depositMode === "schedule" ? scheduleType : "percent",
-        deposit_value: depositMode === "deposit" ? depositValue : 0,
+        status: "draft",
+        sent_at: null,
         // The originating request. Was read from the URL and used to mark the
         // request "converted" (below) without ever recording WHAT it converted
         // into, leaving quotes.work_order_id permanently null.
@@ -393,41 +724,47 @@ export default function QuoteCreate() {
 
       if (qErr) throw qErr;
 
-      // Upload images and insert line items
-      const items = await Promise.all(validItems.map(async (li, i) => {
-        let imageUrl: string | null = null;
-        if (li.image_file) {
-          imageUrl = await uploadImage(li.image_file, quote.id, i);
+      // Upload images and insert line items. When either fails the quote is taken
+      // back; the photos this attempt uploaded are whatever joins the ref from here.
+      const uploadsBefore = new Set(uploadedImagePathsRef.current);
+      let photosDropped = false;
+      try {
+        const items = await buildLineRows(quote.id);
+        ({ photosDropped } = await insertQuoteLineRows(quote.id, items));
+      } catch (lineErr: unknown) {
+        const reason = (lineErr as { message?: string } | null)?.message ?? String(lineErr);
+        const outcome = await takeBackUnsavedQuote(quote.id, uploadsBefore);
+        if (outcome === "removed") throw new Error(`Nothing was saved: ${reason}`);
+        if (outcome === "kept") {
+          throw new Error(`The quote's lines couldn't be saved: ${reason}. It was kept as a $0 draft; press Save again to finish it.`);
         }
-        return {
-          quote_id: quote.id,
-          description: li.optional ? `[OPTIONAL] ${li.name}: ${li.description}` : `${li.name}: ${li.description}`,
-          quantity: li.quantity,
-          unit_amount: Math.round(li.unit_amount * 100),
-          amount: Math.round(li.quantity * li.unit_amount * 100),
-          sort_order: i,
-          // The catalogue row this line came from. Null for a free-typed line,
-          // which is legitimate — the job page renders an em dash for those
-          // rather than inventing a cost. There is deliberately no cost written
-          // here: quote_line_items carries no cost column, so cost is resolved
-          // downstream by joining this id to products_services.unit_cost_cents.
-          product_id: li.product_id,
-        };
-      }));
-
-      const { error: liErr } = await supabase.from("quote_line_items").insert(items);
-      if (liErr) throw liErr;
-
-      quoteSavedRef.current = true;
-      setSavedQuoteId(quote.id); // enables retry guard + SMS dialog target
-      toast({ title: andSend ? "Quote created and sent" : "Quote saved as draft" });
-      logActivity({ action: "created", entityType: "quote", entityId: quote.id, entityLabel: title || "Quote", metadata: { sent: andSend } });
-      queryClient.invalidateQueries({ queryKey: ["quotes"] });
-
-      if (requestId) {
-        await supabase.from("work_orders").update({ status: "converted" as any }).eq("id", requestId);
-        invalidateWorkOrderRelated(queryClient, requestId);
+        throw new Error(`The quote's lines couldn't be saved: ${reason}, and its total couldn't be cleared. Press Save again to finish it.`);
       }
+      if (photosDropped) {
+        await discardUploadsSince(uploadsBefore);
+        photosNotSaved();
+      }
+
+      if (markSent) {
+        const { data: marked, error: markErr } = await supabase
+          .from("quotes")
+          .update({ status: "sent", sent_at: new Date().toISOString() })
+          .eq("id", quote.id)
+          .eq("status", "draft")
+          .select("id");
+        if (markErr || !marked || marked.length === 0) {
+          // The quote and its lines are stored; only the status is not.
+          const { workOrderStillOpen } = await completeFirstSave(quote.id, false);
+          throw new Error(
+            "The quote was saved as a draft but not marked sent. Press Mark as Awaiting Response again." +
+              (workOrderStillOpen ? " The work order is still open too; close it by hand." : ""),
+          );
+        }
+      }
+
+      const workOrder = await completeFirstSave(quote.id, markSent);
+      if (workOrder.workOrderStillOpen) workOrderStillOpenToast(workOrder.error);
+      else toast({ title: markSent ? "Quote created and sent" : "Quote saved as draft" });
 
       if (!stayOnPage) navigate("/quotes");
       return quote.id as string;
@@ -575,6 +912,7 @@ export default function QuoteCreate() {
               <LineItemPickerSheet
                 open={addLineItemOpen}
                 onOpenChange={setAddLineItemOpen}
+                allowDecimalQuantity
                 onItemsSelected={(items) => {
                   setLineItems((prev) => [
                     ...prev.filter(li => li.name),
@@ -621,9 +959,9 @@ export default function QuoteCreate() {
                     ]);
                   }}
                 />
-                <Button type="button" variant="outline" onClick={addLineItem} className="gap-1.5 text-primary border-primary/30 hover:bg-primary/5">
-                  Add Text
-                </Button>
+                {/* No "Add Text": a quote line is always priced (quantity > 0),
+                    so it only added another priced line. Free text belongs in
+                    the client message or the contract (QT-27). */}
               </div>
             )}
           </div>
@@ -655,6 +993,11 @@ export default function QuoteCreate() {
                     <button onClick={() => setShowDiscount(true)} className="text-primary underline text-xs font-medium">Add Discount</button>
                   )}
                 </div>
+                {discountCents > subtotalCents && (
+                  <p className="text-destructive text-xs flex items-center gap-1 justify-end">
+                    ⚠ Discount must not exceed subtotal
+                  </p>
+                )}
 
                 <div className="flex justify-between text-sm items-center">
                   <span className="text-muted-foreground">Tax</span>
@@ -681,7 +1024,7 @@ export default function QuoteCreate() {
                   <span className="text-foreground">{formatDollars(totalCents / 100)}</span>
                 </div>
 
-                {/* Deposit / Payment Schedule */}
+                {/* Deposit */}
                 <Separator />
                 {depositMode !== "none" ? (
                   <div className="space-y-2">
@@ -721,28 +1064,10 @@ export default function QuoteCreate() {
                         </>
                       );
                     })()}
-                    {depositMode === "schedule" && (
-                      <div className="flex items-center justify-between">
-                        <button onClick={() => setDepositDialogOpen(true)} className="text-primary underline text-sm font-medium">
-                          Payment Schedule
-                        </button>
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs text-muted-foreground">Split into {schedulePayments.length} invoices</span>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 text-destructive hover:text-destructive"
-                            onClick={() => { setDepositMode("none"); setSchedulePayments([{ amount: 0, description: "Payment 1", isDeposit: false }, { amount: 0, description: "Payment 2", isDeposit: false }]); }}
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </Button>
-                        </div>
-                      </div>
-                    )}
                   </div>
                 ) : (companySettings?.allow_deposits ?? true) ? (
-                  <button onClick={() => { setDialogDepositMode("deposit"); setDepositDialogOpen(true); }} className="text-primary underline text-xs font-medium">
-                    Add Deposit or Payment Schedule
+                  <button onClick={() => setDepositDialogOpen(true)} className="text-primary underline text-xs font-medium">
+                    Add Deposit
                   </button>
                 ) : (
                   <span className="text-xs text-muted-foreground">Deposits are disabled in Online payments settings.</span>
@@ -770,7 +1095,11 @@ export default function QuoteCreate() {
               />
             </div>
             <div className="flex items-center gap-2">
-              <Checkbox id="apply-future" />
+              <Checkbox
+                id="apply-future"
+                checked={applyContractToFuture}
+                onCheckedChange={(v) => setApplyContractToFuture(v === true)}
+              />
               <label htmlFor="apply-future" className="text-sm text-muted-foreground cursor-pointer">Apply to all future quotes</label>
             </div>
           </div>
@@ -811,7 +1140,7 @@ export default function QuoteCreate() {
                   <Mail className="h-4 w-4 text-muted-foreground" />
                   Send as Email
                 </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => { handleSave(false, true).then((id) => { if (id) { setSavedQuoteId(id); setSmsDialogOpen(true); } }); }} className="gap-2 cursor-pointer">
+                <DropdownMenuItem onClick={() => { handleSave(false, true, true).then((id) => { if (id) { setSavedQuoteId(id); setSmsDialogOpen(true); } }); }} className="gap-2 cursor-pointer">
                   <MessageSquare className="h-4 w-4 text-muted-foreground" />
                   Send as Text Message
                 </DropdownMenuItem>
@@ -819,12 +1148,18 @@ export default function QuoteCreate() {
                   onClick={async () => {
                     // Save the quote, then run the real conversion (same as
                     // QuoteDetail): create the job, mark converted, open it.
-                    const id = await handleSave(false);
+                    const id = await handleSave(false, false, true);
                     if (!id) return;
                     setActing(true);
                     try {
-                      const { data: quote, error: quoteError } = await supabase.from("quotes").select("subject, notes, customer_id, property_id, amount_total").eq("id", id).single();
-                      if (quoteError) console.error("Couldn't read quotes", quoteError);
+                      const { data: quote, error: quoteError } = await supabase.from("quotes").select("subject, notes, customer_id, property_id, amount_total, status, converted_at").eq("id", id).single();
+                      // A job built from a read that failed has no client and no
+                      // total, and can't be told apart from a second job (XC-02).
+                      if (quoteError) throw quoteError;
+                      // The quote this form saved can have become a job elsewhere
+                      // since (a second tab, or the quote page after a text).
+                      if (quoteWasConverted(quote)) throw new Error("This quote was already converted to a job.");
+                      if (await existingJobForQuote(id)) throw new Error("This quote already has a job, so a second one was not made.");
                       // Named once: the job's title and its activity row's label are the same text.
                       const jobTitle = (quote as any)?.subject || "Job from Quote";
                       const { data: job, error: jobErr } = await supabase.from("jobs").insert({
@@ -839,20 +1174,23 @@ export default function QuoteCreate() {
                         estimated_cost: ((quote as any)?.amount_total || 0) / 100,
                         created_by: user?.id,
                       }).select("id").single();
-                      if (jobErr) throw jobErr;
+                      // Refused by the one-job-per-quote index (migration
+                      // 20260917121000) when another tab converted it first.
+                      if (jobErr) throw isSecondJobForQuote(jobErr) ? new Error("This quote already has a job, so a second one was not made.") : jobErr;
                       // The job's own "created" row. This insert is how the job came to exist, and no
                       // database trigger records it (JB-08). Logged before the status flip, so a failed
                       // flip still leaves the job on the record.
                       logActivity({ action: "created", entityType: "job", entityId: job.id, entityLabel: jobTitle, metadata: { quote_id: id } });
-                      // Check the status flip — if it fails, the quote stays
-                      // convertible and a retry inserts a duplicate job.
-                      const { error: convErr } = await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() }).eq("id", id);
+                      // Check the status flip, rows included: RLS refusing it
+                      // answers with no rows and no error. The job is linked
+                      // either way, so a retry is refused rather than duplicated.
+                      const { data: flipped, error: convErr } = await supabase.from("quotes").update({ status: "converted", converted_at: new Date().toISOString() }).eq("id", id).select("id");
                       queryClient.invalidateQueries({ queryKey: ["quotes"] });
                       queryClient.invalidateQueries({ queryKey: ["jobs"] });
-                      if (convErr) {
+                      if (convErr || !flipped?.length) {
                         toast({
                           title: "Job created, but quote not marked converted",
-                          description: `${convErr.message} — don't convert again or you'll get a duplicate job.`,
+                          description: `${convErr?.message ?? "You don't have permission to change this quote"}. The job is linked to it, so converting again is refused.`,
                           variant: "destructive",
                         });
                       } else {
@@ -887,19 +1225,24 @@ export default function QuoteCreate() {
             open={clientPreviewOpen}
             onOpenChange={setClientPreviewOpen}
             type="quote"
+            // The fields the preview reads, built as Save builds them, so it
+            // shows what the customer will get (QT-27). It used to pass the
+            // lines under a key the preview never reads, with no amounts.
             data={{
               subject: title || null,
-              customers: { name: selectedCustomer.name },
+              customers: { name: selectedCustomer.name, email: selectedCustomer.email, phone: selectedCustomer.phone },
+              locations: locations.find((l: any) => l.id === selectedLocationId) ?? null,
+              line_items: lineItems.filter((li) => li.name.trim()).map(toLineFields),
+              discount_amount: discountCents,
+              tax_rate: taxRate,
+              deposit_mode: depositMode,
+              deposit_type: depositMode === "deposit" ? depositType : "percent",
+              deposit_value: depositMode === "deposit" ? depositValue : 0,
+              notes: notes || null,
+              contract_text: showContract ? contractText : null,
               amount_total: totalCents,
-              quote_line_items: lineItems
-                .filter((li) => li.name.trim())
-                .map((li) => ({
-                  description: li.optional ? `[OPTIONAL] ${li.name}: ${li.description}` : `${li.name}: ${li.description}`,
-                  quantity: li.quantity,
-                  unit_amount: Math.round(li.unit_amount * 100),
-                  image_url: li.image_preview || null,
-                })),
             }}
+            docSettings={docSettings}
           />
           <QuoteSmsDialog
             open={smsDialogOpen}
@@ -909,6 +1252,9 @@ export default function QuoteCreate() {
             quoteNumber="Auto"
             companyName={quoteFromName}
             quoteId={savedQuoteId}
+            // send-document-sms moves a draft to sent once the text is out. The
+            // form does not assume it: its next save reads the status back.
+            onSent={() => queryClient.invalidateQueries({ queryKey: ["quotes"] })}
           />
           <QuoteEmailDialog
             // QuoteEmailDialog seeds its subject and body with `useState(...)`,
@@ -924,9 +1270,13 @@ export default function QuoteCreate() {
             onOpenChange={setEmailDialogOpen}
             onSend={async ({ subject, message, sendCopy }) => {
               // Save first (so the quote exists), then actually email it via
-              // the same edge function QuoteDetail uses. Previously this only
-              // flipped status to "sent" and never sent an email.
-              const savedId = await handleSave(true);
+              // the same edge function QuoteDetail uses. The save is a draft that
+              // stays on the form: send-quote-email moves it to sent once the
+              // email is away. Saving it as sent and leaving for the list first
+              // left an "Awaiting response" quote nobody received whenever the
+              // email failed (QT-14). A failed send keeps the dialog open, and a
+              // retry finds the same quote unchanged, so nothing is written twice.
+              const savedId = await handleSave(false, true, true);
               if (!savedId) throw new Error("Quote could not be saved");
               const { data, error } = await supabase.functions.invoke("send-quote-email", {
                 body: {
@@ -943,6 +1293,8 @@ export default function QuoteCreate() {
                 throw new Error(msg);
               }
               toast({ title: `Quote emailed to ${(data as any)?.recipient || "client"}` });
+              queryClient.invalidateQueries({ queryKey: ["quotes"] });
+              navigate("/quotes");
             }}
             customerName={selectedCustomer.name}
             customerEmail={selectedCustomer.email || null}
@@ -957,209 +1309,62 @@ export default function QuoteCreate() {
         </>
       )}
 
-      {/* Deposit / Payment Schedule Dialog */}
+      {/* Deposit Dialog: a deposit only, see depositMode (QT-03) */}
       <Dialog open={depositDialogOpen} onOpenChange={setDepositDialogOpen}>
         <DialogContent className="mobile-keyboard-safe-dialog sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle className="text-xl font-bold">Deposit or Payment Schedule</DialogTitle>
+            <DialogTitle className="text-xl font-bold">Required Deposit</DialogTitle>
           </DialogHeader>
 
-          <RadioGroup
-            value={dialogDepositMode}
-            onValueChange={(v: "deposit" | "schedule") => setDialogDepositMode(v)}
-            className="space-y-4 py-4"
-          >
-            <label className="flex items-start gap-3 cursor-pointer">
-              <RadioGroupItem value="deposit" className="mt-1" />
-              <div>
-                <p className="font-medium text-foreground">Deposit only</p>
-                <p className="text-sm text-muted-foreground">Collect an upfront payment on quote approval</p>
-              </div>
-            </label>
-
-            {dialogDepositMode === "deposit" && (
-              <div className="ml-7 flex items-center justify-between gap-4">
-                {/* Segmented toggle */}
-                <div className="inline-flex rounded-md border border-border overflow-hidden">
-                  <button
-                    type="button"
-                    onClick={() => setDepositType("percent")}
-                    className={`px-5 py-2 text-sm font-medium transition-colors ${
-                      depositType === "percent"
-                        ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
-                        : "text-muted-foreground hover:bg-muted/50"
-                    }`}
-                  >
-                    %
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDepositType("flat")}
-                    className={`px-5 py-2 text-sm font-medium transition-colors ${
-                      depositType === "flat"
-                        ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
-                        : "text-muted-foreground hover:bg-muted/50"
-                    }`}
-                  >
-                    $
-                  </button>
-                </div>
-                {/* Value input */}
-                {depositType === "percent" ? (
-                  <Input
-                    type="number"
-                    min={0}
-                    max={100}
-                    step={1}
-                    value={depositValue || ""}
-                    onChange={e => setDepositValue(toNumber(e.target.value, 0))}
-                    className="h-10 w-32 text-sm text-right"
-                    placeholder="0%"
-                  />
-                ) : (
-                  <MoneyInput
-                    valueCents={toCents(depositValue)}
-                    onChangeCents={c => setDepositValue(toDollars(c))}
-                    className="h-10 w-32 text-sm text-right"
-                  />
-                )}
-              </div>
-            )}
-
-            <label className="flex items-start gap-3 cursor-pointer">
-              <RadioGroupItem value="schedule" className="mt-1" />
-              <div>
-                <p className="font-medium text-foreground">Payment Schedule</p>
-                <p className="text-sm text-muted-foreground">Split the job into multiple invoices</p>
-              </div>
-            </label>
-
-            {dialogDepositMode === "schedule" && (
-              <div className="ml-7 space-y-4">
-                {/* Split by toggle */}
-                <div className="flex items-center gap-3">
-                  <span className="text-sm text-muted-foreground">Split payments by</span>
-                  <div className="inline-flex rounded-md border border-border overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() => setScheduleType("percent")}
-                      className={`px-5 py-2 text-sm font-medium transition-colors ${
-                        scheduleType === "percent"
-                          ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
-                          : "text-muted-foreground hover:bg-muted/50"
-                      }`}
-                    >
-                      %
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setScheduleType("flat")}
-                      className={`px-5 py-2 text-sm font-medium transition-colors ${
-                        scheduleType === "flat"
-                          ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
-                          : "text-muted-foreground hover:bg-muted/50"
-                      }`}
-                    >
-                      $
-                    </button>
-                  </div>
-                </div>
-
-                {/* Table header */}
-                <div className="grid grid-cols-[80px_1fr_100px_32px] gap-2 text-xs font-semibold text-muted-foreground uppercase tracking-wide">
-                  <span>Amount</span>
-                  <span>Description</span>
-                  <span>Total</span>
-                  <span />
-                </div>
-
-                {/* Payment rows */}
-                {schedulePayments.map((payment, idx) => {
-                  const paymentTotal = scheduleType === "percent"
-                    ? (totalCents * payment.amount / 100) / 100
-                    : payment.amount;
-                  return (
-                    <div key={idx} className="space-y-2">
-                      <div className="grid grid-cols-[80px_1fr_100px_32px] gap-2 items-center">
-                        <Input
-                          type="number"
-                          min={0}
-                          value={payment.amount || ""}
-                          onChange={e => {
-                            const val = toNumber(e.target.value, 0);
-                            setSchedulePayments(prev => prev.map((p, i) => i === idx ? { ...p, amount: val } : p));
-                          }}
-                          className="h-9 text-sm"
-                          placeholder={scheduleType === "percent" ? "0%" : "$0"}
-                        />
-                        <Input
-                          value={payment.description}
-                          onChange={e => {
-                            const val = e.target.value;
-                            setSchedulePayments(prev => prev.map((p, i) => i === idx ? { ...p, description: val } : p));
-                          }}
-                          className="h-9 text-sm"
-                        />
-                        <Input
-                          value={formatDollars(paymentTotal)}
-                          disabled
-                          className="h-9 text-sm bg-muted/30"
-                        />
-                        {schedulePayments.length > 2 ? (
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-8 w-8 text-destructive hover:text-destructive"
-                            onClick={() => setSchedulePayments(prev => prev.filter((_, i) => i !== idx))}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
-                        ) : <span />}
-                      </div>
-                      {idx === 0 && (
-                        <div className="flex items-center gap-2 ml-1">
-                          <Checkbox
-                            id={`deposit-check-${idx}`}
-                            checked={payment.isDeposit}
-                            onCheckedChange={(checked) => {
-                              setSchedulePayments(prev => prev.map((p, i) => i === idx ? { ...p, isDeposit: !!checked } : p));
-                            }}
-                          />
-                          <label htmlFor={`deposit-check-${idx}`} className="text-sm text-muted-foreground cursor-pointer">
-                            Required quote deposit
-                          </label>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-
-                {/* Progress bar */}
-                <div className="flex items-center gap-2">
-                  <span className="text-muted-foreground text-xs">◂</span>
-                  <div className="flex-1 h-2 bg-muted rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-foreground rounded-full transition-all"
-                      style={{
-                        width: `${Math.min(100, schedulePayments.reduce((sum, p) => sum + (scheduleType === "percent" ? p.amount : (totalCents > 0 ? (p.amount / (totalCents / 100)) * 100 : 0)), 0))}%`
-                      }}
-                    />
-                  </div>
-                  <span className="text-muted-foreground text-xs">▸</span>
-                </div>
-
-                {/* Add invoice button */}
-                <Button
+          <div className="space-y-4 py-4">
+            <p className="text-sm text-muted-foreground">Collect an upfront payment on quote approval</p>
+            <div className="flex items-center justify-between gap-4">
+              {/* Segmented toggle */}
+              <div className="inline-flex rounded-md border border-border overflow-hidden">
+                <button
                   type="button"
-                  variant="outline"
-                  className="w-full gap-1.5 text-primary border-primary/30 hover:bg-primary/5"
-                  onClick={() => setSchedulePayments(prev => [...prev, { amount: 0, description: `Payment ${prev.length + 1}`, isDeposit: false }])}
+                  onClick={() => setDepositType("percent")}
+                  className={`px-5 py-2 text-sm font-medium transition-colors ${
+                    depositType === "percent"
+                      ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
+                      : "text-muted-foreground hover:bg-muted/50"
+                  }`}
                 >
-                  <Plus className="h-3.5 w-3.5" /> Add Invoice to Payment Schedule
-                </Button>
+                  %
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDepositType("flat")}
+                  className={`px-5 py-2 text-sm font-medium transition-colors ${
+                    depositType === "flat"
+                      ? "bg-primary/5 text-primary border border-primary ring-1 ring-primary rounded-md -m-px z-10"
+                      : "text-muted-foreground hover:bg-muted/50"
+                  }`}
+                >
+                  $
+                </button>
               </div>
-            )}
-          </RadioGroup>
+              {/* Value input */}
+              {depositType === "percent" ? (
+                <Input
+                  type="number"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={depositValue || ""}
+                  onChange={e => setDepositValue(toNumber(e.target.value, 0))}
+                  className="h-10 w-32 text-sm text-right"
+                  placeholder="0%"
+                />
+              ) : (
+                <MoneyInput
+                  valueCents={toCents(depositValue)}
+                  onChangeCents={c => setDepositValue(toDollars(c))}
+                  className="h-10 w-32 text-sm text-right"
+                />
+              )}
+            </div>
+          </div>
 
           <DialogFooter className="flex items-center justify-between sm:justify-between">
             <Button
@@ -1178,7 +1383,7 @@ export default function QuoteCreate() {
               <Button
                 className="bg-primary hover:bg-primary/90 text-primary-foreground"
                 onClick={() => {
-                  setDepositMode(dialogDepositMode);
+                  setDepositMode("deposit");
                   setDepositDialogOpen(false);
                 }}
               >
@@ -1202,7 +1407,7 @@ function LineItemRow({
   onImageSelect: (file: File) => void;
   onImageRemove: () => void;
   products: { id: string; name: string; description: string | null; type: string; unit_cost: number | null; unit_price?: number | null }[];
-  onSaveNewProduct: (name: string, description: string, unitCost: number) => void;
+  onSaveNewProduct: (lineId: string, name: string, description: string, unitPrice: number) => void;
 }) {
   const fileRef = useRef<HTMLInputElement>(null);
   const [nameOpen, setNameOpen] = useState(false);
@@ -1286,7 +1491,7 @@ function LineItemRow({
                   className="w-full text-left px-3 py-2.5 hover:bg-muted/50 transition-colors flex items-center gap-2 border-t border-border text-primary font-medium text-sm"
                   onMouseDown={(e) => {
                     e.preventDefault();
-                    onSaveNewProduct(item.name.trim(), item.description, item.unit_amount);
+                    onSaveNewProduct(item.id, item.name.trim(), item.description, item.unit_amount);
                     setNameOpen(false);
                   }}
                 >
@@ -1302,10 +1507,10 @@ function LineItemRow({
         </div>
         <div>
           <Label className="text-xs text-muted-foreground">Quantity</Label>
-          <Input
-            type="number" min={1}
+          {/* Decimals are kept: parseInt saved 1.5 hours as 1 (QT-30). */}
+          <QuantityInput
             value={item.quantity}
-            onChange={e => onUpdate("quantity", parseInt(e.target.value) || 1)}
+            onChange={q => onUpdate("quantity", q)}
             className="mt-1 h-11 text-center"
           />
         </div>
@@ -1322,7 +1527,7 @@ function LineItemRow({
         <div>
           <Label className="text-xs text-muted-foreground">Total</Label>
           <Input
-            value={`$${(item.quantity * item.unit_amount).toFixed(2)}`}
+            value={`$${(lineCents(item) / 100).toFixed(2)}`}
             disabled
             className="mt-1 h-11 bg-muted/30 text-foreground font-medium"
           />

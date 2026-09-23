@@ -9,6 +9,7 @@ import {
   quoteDisplayNumber,
   quoteLineParts,
   quoteTotalsBreakdown,
+  splitQuoteLineDescription,
 } from "../../../supabase/functions/_shared/quote-lines";
 
 /**
@@ -174,5 +175,28 @@ describe("how the portal shows a quote line and its totals (QT-23)", () => {
       taxRate: Number.NaN,
     });
     expect(junk).toEqual({ subtotalCents: 0, discountCents: 0, taxRate: 0, taxCents: 0, totalCents: 0, reconciles: true });
+  });
+});
+
+describe("splitQuoteLineDescription (QT-31)", () => {
+  it("splits the name from the description on the first ': '", () => {
+    expect(splitQuoteLineDescription("Pump 2:1 Ratio: mounted on pad")).toEqual({
+      name: "Pump 2:1 Ratio",
+      description: "mounted on pad",
+      optional: false,
+    });
+  });
+
+  it("an add-on loses exactly one prefix, and keeps one written in its description", () => {
+    expect(splitQuoteLineDescription("[OPTIONAL] Heater: see [OPTIONAL] note")).toEqual({
+      name: "Heater",
+      description: "see [OPTIONAL] note",
+      optional: true,
+    });
+  });
+
+  it("a line with no ': ' is all name, and nothing is an empty name", () => {
+    expect(splitQuoteLineDescription("Labour")).toEqual({ name: "Labour", description: "", optional: false });
+    expect(splitQuoteLineDescription(null)).toEqual({ name: "", description: "", optional: false });
   });
 });
