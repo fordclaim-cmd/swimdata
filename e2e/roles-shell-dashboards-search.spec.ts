@@ -1734,10 +1734,6 @@ test.describe("iOS shell print and download", () => {
   test("Download Job Costs CSV does not rely on a bare <a download>, which the iOS app ignores", async ({
     signedIn: owner,
   }) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-roles-shell-dashboards-search-37: in the iOS app Download Job Costs CSV clicks a bare <a download> instead of saveBlob, so nothing is saved",
-    );
     const tag = newTag();
     const customer = await seedCustomer(owner, tag);
     const job = await seedRow<JobRow>(owner, "jobs", JOB_COLS, {
