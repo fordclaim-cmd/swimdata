@@ -23,5 +23,6 @@ export default function TopBannerSlot({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  return <div ref={ref}>{children}</div>;
+  // The trial banner is app chrome, not part of a printed page.
+  return <div ref={ref} className="print:hidden">{children}</div>;
 }

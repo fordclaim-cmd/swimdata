@@ -205,7 +205,7 @@ export default function DesktopTopBar() {
     .toUpperCase();
 
   return (
-    <div className="hidden md:flex items-center justify-between gap-4 h-12 px-6 bg-card border-b border-border sticky top-0 z-30">
+    <div className="hidden md:flex print:hidden items-center justify-between gap-4 h-12 px-6 bg-card border-b border-border sticky top-0 z-30">
       {/* Left: the search pill with the "+" beside it. Finding a record and
           making one are the two things the office does all day, so they sit
           together at the front of the bar rather than at opposite ends. */}

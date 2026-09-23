@@ -503,6 +503,26 @@ body:has(.marketing-page) {
     background: #fff !important;
     background-image: none !important;
   }
+  /* The shell pins the document to one viewport so iOS cannot rubber-band the
+     fixed header and tab bar, and scrolls inside .app-main. On paper that cut
+     a printed invoice to its first screen, so print unpins it and lets the
+     page run to as many sheets as it needs (IP-33). */
+  html.app-shell,
+  body:has(#root .app-shell) {
+    position: static !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+  #root,
+  .app-shell,
+  .app-shell > div,
+  .app-main {
+    height: auto !important;
+    overflow: visible !important;
+  }
+  .app-main {
+    padding-bottom: 0 !important;
+  }
 }
 
 /* Native shell only (html.native is set in main.tsx). A WKWebView gives itself

@@ -19,7 +19,7 @@ export default function OfflineBanner() {
       aria-live="polite"
       onClick={() => { if (pendingPhotos > 0) navigate("/photos/pending"); }}
       className={
-        "fixed left-0 right-0 z-50 flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-semibold shadow-sm " +
+        "print:hidden fixed left-0 right-0 z-50 flex items-center justify-center gap-2 px-3 py-1.5 text-xs font-semibold shadow-sm " +
         (pendingPhotos > 0 ? "cursor-pointer " : "") +
         (isOnline
           ? "bg-[hsl(210,80%,45%)] text-white"

@@ -1469,7 +1469,7 @@ export default function InvoiceCreate() {
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="center" className="w-[calc(100vw-2rem)]">
-                  <DropdownMenuItem onClick={() => { handleSave(false, true).then(() => setEmailDialogOpen(true)); }}>
+                  <DropdownMenuItem onClick={() => { handleSave(false, true).then((id) => { if (id) setEmailDialogOpen(true); }); }}>
                     <Mail className="h-4 w-4 mr-2" /> Send as Email
                   </DropdownMenuItem>
                   <DropdownMenuItem onClick={() => { handleSave(false, true).then((id) => { if (id) { setSavedInvoiceId(id); setSmsDialogOpen(true); } }); }}>
@@ -1491,67 +1491,6 @@ export default function InvoiceCreate() {
         </div>
       </div>
 
-      {/* Dialogs */}
-      {editId && selectedCustomer && (
-        <>
-          <InvoiceEmailDialog
-            open={emailDialogOpen}
-            onOpenChange={setEmailDialogOpen}
-            onSend={async ({ subject, body }) => {
-              try {
-                // send_portal_email, NOT finalize.
-                //
-                // `finalize` never sent anything. On a draft with no Stripe
-                // invoice it just wrote status='sent' and returned — so the
-                // office saw "Invoice sent", the invoice went to Sent, and the
-                // customer was never contacted. Being told you have billed
-                // someone when you have not is the worst failure this screen can
-                // produce, because nobody goes looking for it.
-                //
-                // send_portal_email mints the portal link, marks the invoice
-                // sent, and actually dispatches the email — and now carries the
-                // subject and message the office composed instead of discarding
-                // them.
-                const { data, error } = await supabase.functions.invoke("manage-invoices", {
-                  body: {
-                    action: "send_portal_email",
-                    invoice_id: editId,
-                    custom_subject: subject || undefined,
-                    custom_message: body || undefined,
-                  },
-                });
-                // invoke throws on function/HTTP errors, but a 200 body with
-                // {error} still means the send failed — check both.
-                if (error || (data as any)?.error) {
-                  throw new Error(await extractEdgeFunctionError(error, data));
-                }
-                toast({ title: "Invoice sent", description: `Emailed to ${selectedCustomer.email}` });
-                queryClient.invalidateQueries({ queryKey: ["invoice", editId] });
-                navigate(`/invoices/${editId}`);
-              } catch (err: any) {
-                toast({ title: "Invoice saved, but sending failed", description: err.message, variant: "destructive" });
-              }
-            }}
-            customerName={selectedCustomer.name}
-            customerEmail={selectedCustomer.email || null}
-            invoiceNumber={invoiceNumber}
-            companyName={company?.company_name || "Your Company"}
-            companyEmail={company?.email}
-            totalFormatted={formatDollars(total)}
-            balanceFormatted={formatDollars(total)}
-          />
-          <InvoiceSmsDialog
-            open={smsDialogOpen}
-            onOpenChange={setSmsDialogOpen}
-            customerName={selectedCustomer.name}
-            customerPhone={selectedCustomer.phone || null}
-            invoiceNumber={invoiceNumber}
-            companyName={company?.company_name || "Your Company"}
-            totalFormatted={formatDollars(total)}
-            invoiceId={savedInvoiceId || editId || null}
-          />
-        </>
-      )}
 
       {/* Mobile client picker modal */}
       {showClientPicker && (
@@ -2079,7 +2018,7 @@ export default function InvoiceCreate() {
                 <DropdownMenuContent align="end">
                   <DropdownMenuItem onClick={() => {
                     if (editId) {
-                      handleSave(false, true).then(() => setEmailDialogOpen(true));
+                      handleSave(false, true).then((id) => { if (id) setEmailDialogOpen(true); });
                     } else {
                       void sendNewInvoiceByEmail();
                     }
@@ -2100,69 +2039,77 @@ export default function InvoiceCreate() {
         </div>
       </div>
 
-      {/* Dialogs */}
-      {editId && selectedCustomer && (
-        <>
-          <InvoiceEmailDialog
-            open={emailDialogOpen}
-            onOpenChange={setEmailDialogOpen}
-            onSend={async ({ subject, body }) => {
-              try {
-                // send_portal_email, NOT finalize.
-                //
-                // `finalize` never sent anything. On a draft with no Stripe
-                // invoice it just wrote status='sent' and returned — so the
-                // office saw "Invoice sent", the invoice went to Sent, and the
-                // customer was never contacted. Being told you have billed
-                // someone when you have not is the worst failure this screen can
-                // produce, because nobody goes looking for it.
-                //
-                // send_portal_email mints the portal link, marks the invoice
-                // sent, and actually dispatches the email — and now carries the
-                // subject and message the office composed instead of discarding
-                // them.
-                const { data, error } = await supabase.functions.invoke("manage-invoices", {
-                  body: {
-                    action: "send_portal_email",
-                    invoice_id: editId,
-                    custom_subject: subject || undefined,
-                    custom_message: body || undefined,
-                  },
-                });
-                // invoke throws on function/HTTP errors, but a 200 body with
-                // {error} still means the send failed — check both.
-                if (error || (data as any)?.error) {
-                  throw new Error(await extractEdgeFunctionError(error, data));
-                }
-                toast({ title: "Invoice sent", description: `Emailed to ${selectedCustomer.email}` });
-                queryClient.invalidateQueries({ queryKey: ["invoice", editId] });
-                navigate(`/invoices/${editId}`);
-              } catch (err: any) {
-                toast({ title: "Invoice saved, but sending failed", description: err.message, variant: "destructive" });
-              }
-            }}
-            customerName={selectedCustomer.name}
-            customerEmail={selectedCustomer.email || null}
-            invoiceNumber={invoiceNumber}
-            companyName={company?.company_name || "Your Company"}
-            companyEmail={company?.email}
-            totalFormatted={formatDollars(total)}
-            balanceFormatted={formatDollars(total)}
-          />
-          <InvoiceSmsDialog
-            open={smsDialogOpen}
-            onOpenChange={setSmsDialogOpen}
-            customerName={selectedCustomer.name}
-            customerPhone={selectedCustomer.phone || null}
-            invoiceNumber={invoiceNumber}
-            companyName={company?.company_name || "Your Company"}
-            totalFormatted={formatDollars(total)}
-            invoiceId={savedInvoiceId || editId || null}
-          />
-        </>
-      )}
     </div>
   );
+
+  // The send dialogs mount once, here. Both layouts stay mounted (lg:hidden and
+  // hidden lg:block), and a Radix dialog portals out of its hidden parent, so
+  // when each layout carried its own copy one click opened two stacked email
+  // dialogs, and two text dialogs (IP-32).
+  //
+  // The email tells the customer what is still owed, as the invoice page does,
+  // not the full total of a part-paid invoice. amount_paid is in cents.
+  const emailBalanceCents = Math.max(0, Math.round(total * 100) - Number(editData?.amount_paid ?? 0));
+  const sendDialogs = editId && selectedCustomer ? (
+    <>
+      <InvoiceEmailDialog
+        open={emailDialogOpen}
+        onOpenChange={setEmailDialogOpen}
+        onSend={async ({ subject, body }) => {
+          try {
+            // send_portal_email, NOT finalize.
+            //
+            // `finalize` never sent anything. On a draft with no Stripe
+            // invoice it just wrote status='sent' and returned — so the
+            // office saw "Invoice sent", the invoice went to Sent, and the
+            // customer was never contacted. Being told you have billed
+            // someone when you have not is the worst failure this screen can
+            // produce, because nobody goes looking for it.
+            //
+            // send_portal_email mints the portal link, marks the invoice
+            // sent, and actually dispatches the email — and now carries the
+            // subject and message the office composed instead of discarding
+            // them.
+            const { data, error } = await supabase.functions.invoke("manage-invoices", {
+              body: {
+                action: "send_portal_email",
+                invoice_id: editId,
+                custom_subject: subject || undefined,
+                custom_message: body || undefined,
+              },
+            });
+            // invoke throws on function/HTTP errors, but a 200 body with
+            // {error} still means the send failed — check both.
+            if (error || (data as any)?.error) {
+              throw new Error(await extractEdgeFunctionError(error, data));
+            }
+            toast({ title: "Invoice sent", description: `Emailed to ${selectedCustomer.email}` });
+            queryClient.invalidateQueries({ queryKey: ["invoice", editId] });
+            navigate(`/invoices/${editId}`);
+          } catch (err: any) {
+            toast({ title: "Invoice saved, but sending failed", description: err.message, variant: "destructive" });
+          }
+        }}
+        customerName={selectedCustomer.name}
+        customerEmail={selectedCustomer.email || null}
+        invoiceNumber={invoiceNumber}
+        companyName={company?.company_name || "Your Company"}
+        companyEmail={company?.email}
+        totalFormatted={formatDollars(total)}
+        balanceFormatted={formatDollars(emailBalanceCents / 100)}
+      />
+      <InvoiceSmsDialog
+        open={smsDialogOpen}
+        onOpenChange={setSmsDialogOpen}
+        customerName={selectedCustomer.name}
+        customerPhone={selectedCustomer.phone || null}
+        invoiceNumber={invoiceNumber}
+        companyName={company?.company_name || "Your Company"}
+        totalFormatted={formatDollars(total)}
+        invoiceId={savedInvoiceId || editId || null}
+      />
+    </>
+  ) : null;
 
   const previewData = {
     invoice_number: invoiceNumber,
@@ -2191,6 +2138,7 @@ export default function InvoiceCreate() {
     <>
       {mobileForm}
       {desktopForm}
+      {sendDialogs}
       <ClientPreviewDialog
         open={clientPreviewOpen}
         onOpenChange={setClientPreviewOpen}

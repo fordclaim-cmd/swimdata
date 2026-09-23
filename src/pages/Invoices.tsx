@@ -31,8 +31,10 @@ import { isOfficePayableInvoiceStatus } from "../../supabase/functions/_shared/i
 // Which invoices may be voided, shared with the invoice page and manage-invoices (IP-22).
 import { officeOffersVoid } from "../../supabase/functions/_shared/invoice-void";
 import { extractEdgeFunctionError } from "@/lib/edge-errors";
+import { parseRecurringInvoiceInput } from "@/lib/recurring-invoice-input";
 import { finalizeActionLabel, finalizeOutcomeToast } from "@/lib/invoice-finalize-outcome";
 import {
+  BILLED_INVOICE_STATUSES,
   invoiceListStats,
   invoiceListStatus,
   matchesInvoiceStatusFilter,
@@ -280,9 +282,11 @@ export default function Invoices() {
           // but `open` is not a member of the invoice_status enum (draft, sent,
           // partial, paid, void, bad_debt, refunded, partially_refunded), so it
           // never matched anything. Sent server-side it is not merely dead — it
-          // is a 22P02 that fails the whole read. The effective set is kept
-          // exactly as it behaved: paid or sent.
-          .in("status", ["paid", "sent"])
+          // is a 22P02 that fails the whole read. Paid or sent alone left out a
+          // part-paid invoice (partial), so that customer was offered a second
+          // bill this month (IP-35). Every issued status counts; only draft and
+          // void do not.
+          .in("status", [...BILLED_INVOICE_STATUSES])
           .order("id")
           .range(from, to),
       ),
@@ -447,15 +451,20 @@ export default function Invoices() {
       toast({ title: "Missing fields", description: "Customer and amount are required", variant: "destructive" });
       return;
     }
+    // The generator never bills a day it cannot match or an amount of $0 or less (IP-34).
+    const parsed = parseRecurringInvoiceInput(recurringAmount, recurringDay);
+    if (parsed.ok === false) {
+      toast({ title: "Check the recurring invoice", description: parsed.message, variant: "destructive" });
+      return;
+    }
     setSavingRecurring(true);
     try {
-      const amountCents = Math.round(parseFloat(recurringAmount) * 100);
       const { error } = await supabase.from("recurring_invoice_configs").insert({
         customer_id: recurringCustomerId,
         property_id: recurringLocationId || null,
         description: recurringDescription || "Monthly Pool Service",
-        amount: amountCents,
-        day_of_month: parseInt(recurringDay),
+        amount: parsed.amountCents,
+        day_of_month: parsed.dayOfMonth,
       });
       if (error) throw error;
       toast({ title: "Recurring invoice created" });
@@ -698,7 +707,7 @@ export default function Invoices() {
                     </div>
                     <div>
                       <Label className="text-xs text-muted-foreground">Amount ($) *</Label>
-                      <Input type="number" step="0.01" min="0" placeholder="0.00" value={recurringAmount} onChange={(e) => setRecurringAmount(e.target.value)} />
+                      <Input type="number" step="0.01" min="0.01" placeholder="0.00" value={recurringAmount} onChange={(e) => setRecurringAmount(e.target.value)} />
                     </div>
                     <div>
                       <Label className="text-xs text-muted-foreground">Day of Month (1-28)</Label>
@@ -715,6 +724,15 @@ export default function Invoices() {
               </Card>
             )}
 
+            {/* The header's New Recurring is desktop-only, and the empty state's
+                Create Recurring goes away once a setup exists, so a phone needs
+                its own way to add another (IP-29). */}
+            {!recurringLoading && recurringConfigs.length > 0 && !showRecurringForm && (
+              <div className="md:hidden flex justify-end">
+                <Button size="sm" variant="outline" onClick={() => setShowRecurringForm(true)} className="gap-1.5"><Plus className="h-4 w-4" /> New Recurring</Button>
+              </div>
+            )}
+
             {/* Recurring List */}
             {recurringLoading ? (
               <div className="flex justify-center py-12"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div>
@@ -725,33 +743,38 @@ export default function Invoices() {
                 <Button size="sm" variant="outline" onClick={() => setShowRecurringForm(true)} className="mt-3 gap-1.5"><Plus className="h-4 w-4" /> Create Recurring</Button>
               </div>
             ) : (
-              <div className="rounded-xl glass-panel overflow-hidden">
+              // On a phone only Client, Amount and the actions fit; the client cell
+              // carries the description, day and status instead (IP-29).
+              <div className="rounded-xl glass-panel overflow-x-auto">
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-border">
                       <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Client</th>
-                      <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Description</th>
+                      <th className="hidden md:table-cell px-4 py-3 text-left text-xs font-medium text-muted-foreground">Description</th>
                       <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground">Amount</th>
-                      <th className="px-4 py-3 text-center text-xs font-medium text-muted-foreground">Day</th>
-                      <th className="px-4 py-3 text-center text-xs font-medium text-muted-foreground">Status</th>
-                      <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Last Generated</th>
+                      <th className="hidden md:table-cell px-4 py-3 text-center text-xs font-medium text-muted-foreground">Day</th>
+                      <th className="hidden md:table-cell px-4 py-3 text-center text-xs font-medium text-muted-foreground">Status</th>
+                      <th className="hidden md:table-cell px-4 py-3 text-left text-xs font-medium text-muted-foreground">Last Generated</th>
                       <th className="px-4 py-3 w-10"></th>
                     </tr>
                   </thead>
                   <tbody>
                     {recurringConfigs.map((cfg: any) => (
                       <tr key={cfg.id} className="border-b border-border last:border-b-0 hover:bg-muted/30">
-                        <td className="px-4 py-3 font-semibold text-foreground">{cfg.customers?.name || "Unknown"}</td>
-                        <td className="px-4 py-3 text-muted-foreground">{cfg.description}</td>
+                        <td className="px-4 py-3 font-semibold text-foreground">
+                          {cfg.customers?.name || "Unknown"}
+                          <p className="md:hidden text-xs font-normal text-muted-foreground mt-0.5">{cfg.description} · {ordinalSuffix(cfg.day_of_month)} · {cfg.active ? "Active" : "Paused"}</p>
+                        </td>
+                        <td className="hidden md:table-cell px-4 py-3 text-muted-foreground">{cfg.description}</td>
                         <td className="px-4 py-3 text-right font-medium text-foreground">{formatCents(cfg.amount)}</td>
-                        <td className="px-4 py-3 text-center text-muted-foreground">{ordinalSuffix(cfg.day_of_month)}</td>
-                        <td className="px-4 py-3 text-center">
+                        <td className="hidden md:table-cell px-4 py-3 text-center text-muted-foreground">{ordinalSuffix(cfg.day_of_month)}</td>
+                        <td className="hidden md:table-cell px-4 py-3 text-center">
                           <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${cfg.active ? "bg-success-surface text-success-on-surface" : "bg-muted text-muted-foreground"}`}>
                             <span className={`h-1.5 w-1.5 rounded-full ${cfg.active ? "bg-success" : "bg-muted-foreground"}`} />
                             {cfg.active ? "Active" : "Paused"}
                           </span>
                         </td>
-                        <td className="px-4 py-3 text-muted-foreground text-xs">{cfg.last_generated_at ? format(new Date(cfg.last_generated_at), "MMM d, yyyy") : "Never"}</td>
+                        <td className="hidden md:table-cell px-4 py-3 text-muted-foreground text-xs">{cfg.last_generated_at ? format(new Date(cfg.last_generated_at), "MMM d, yyyy") : "Never"}</td>
                         <td className="px-4 py-3">
                           <DropdownMenu>
                             <DropdownMenuTrigger asChild>

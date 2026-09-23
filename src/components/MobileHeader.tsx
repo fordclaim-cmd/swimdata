@@ -23,7 +23,7 @@ export default function MobileHeader({ title, subtitle, onBack, showBack, rightA
       {/* top: whatever sits above <main> (the trial banner) publishes its height as
           --top-banner-h (TopBannerSlot); the header sits below it, not under it. */}
       <div
-        className="md:hidden px-4 pb-1.5 pt-[env(safe-area-inset-top)] flex items-center gap-3 fixed left-0 right-0 z-50 bg-card border-b border-border isolate"
+        className="md:hidden print:hidden px-4 pb-1.5 pt-[env(safe-area-inset-top)] flex items-center gap-3 fixed left-0 right-0 z-50 bg-card border-b border-border isolate"
         style={{ top: "var(--top-banner-h, 0px)" }}
       >
       {showBackBtn && (
@@ -45,7 +45,7 @@ export default function MobileHeader({ title, subtitle, onBack, showBack, rightA
       {showBackBtn && !rightActions && <div className="relative w-8" />}
       </div>
       {/* Spacer to push content below fixed header */}
-      <div className={`md:hidden ${subtitle ? 'h-[calc(3.25rem+env(safe-area-inset-top))]' : 'h-[calc(2.25rem+env(safe-area-inset-top))]'}`} />
+      <div className={`md:hidden print:hidden ${subtitle ? 'h-[calc(3.25rem+env(safe-area-inset-top))]' : 'h-[calc(2.25rem+env(safe-area-inset-top))]'}`} />
     </>
   );
 }

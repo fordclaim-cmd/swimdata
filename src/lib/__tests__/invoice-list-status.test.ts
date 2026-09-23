@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  BILLED_INVOICE_STATUSES,
   INVOICE_STATUS_FILTERS,
   invoiceBalanceCents,
   invoiceListStats,
@@ -156,5 +157,23 @@ describe("the pages use these rules", () => {
     const preview = read("src/components/ClientPreviewDialog.tsx");
     expect(preview).toMatch(/const isOverdue = [^\n]*isPayableInvoiceStatus\(data\.status\)/);
     expect(preview).toMatch(/invoice_return_stub && \(data\.status === "draft" \|\| isPayableInvoiceStatus\(data\.status\)\)/);
+  });
+});
+
+describe("which invoices count as billed this month on the uninvoiced worklist (IP-35)", () => {
+  it("counts every issued invoice, part-paid and refunded included, and leaves out drafts and void ones", () => {
+    const billed: readonly string[] = BILLED_INVOICE_STATUSES;
+    for (const s of ["sent", "partial", "paid", "partially_refunded", "refunded", "bad_debt"]) {
+      expect(billed).toContain(s);
+    }
+    expect(billed).not.toContain("draft");
+    expect(billed).not.toContain("void");
+  });
+
+  it("is what the worklist's this-month query reads", () => {
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+    const page = readFileSync(path.join(root, "src/pages/Invoices.tsx"), "utf8");
+    expect(page).toMatch(/\.in\("status", \[\.\.\.BILLED_INVOICE_STATUSES\]\)/);
+    expect(page).not.toMatch(/\.in\("status", \["paid", "sent"\]\)/);
   });
 });

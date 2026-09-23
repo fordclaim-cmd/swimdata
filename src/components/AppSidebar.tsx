@@ -318,7 +318,7 @@ export default function AppSidebar() {
       {/* Desktop Sidebar only — mobile uses MobileTabBar */}
       {/* Painted with --rail-bg: the product default, or the tenant's colour
           once the effect above has set it. */}
-      <aside className="hidden md:flex w-56 flex-col bg-[var(--rail-bg)] shrink-0 h-screen sticky top-0 relative">
+      <aside className="hidden md:flex print:hidden w-56 flex-col bg-[var(--rail-bg)] shrink-0 h-screen sticky top-0 relative">
         {sidebarContent}
       </aside>
     </>
