@@ -41,6 +41,7 @@ import BrandingTab from "@/pages/settings/BrandingTab";
 import ExpenseTrackingTab from "@/pages/settings/ExpenseTrackingTab";
 // What a customer is still asked to pay: the portal's shared rule (IP-50).
 import { PAYABLE_INVOICE_STATUSES } from "../../../supabase/functions/_shared/invoice-payable";
+import { outstandingReceivables } from "@/lib/invoice-list-status";
 
 
 function SubscriptionEmailTemplateCard() {
@@ -173,15 +174,16 @@ function OnlinePaymentsContent() {
         .select("amount_due, amount_paid")
         .in("status", [...PAYABLE_INVOICE_STATUSES]);
       if (invErr) throw invErr;
-      const receivablesCents = (invs || []).reduce((s, i: any) => s + Math.max(0, (i.amount_due || 0) - (i.amount_paid || 0)), 0);
+      // Count only the invoices that still owe money: most part-refunded ones owe nothing.
+      const receivables = outstandingReceivables(invs || []);
 
       return {
         deposited,
         depositedThisMonth,
         upcoming,
         upcomingCount: upcomingList.length,
-        receivables: receivablesCents,
-        receivableCount: (invs || []).length,
+        receivables: receivables.cents,
+        receivableCount: receivables.count,
       };
     },
   });
