@@ -30,6 +30,7 @@ import {
   type InFlightDecision,
   scanForInFlightInvoicePayment,
 } from "../_shared/invoice-in-flight.ts";
+import { batchAllocationMetadata } from "../_shared/batch-allocations.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -1956,7 +1957,11 @@ serve(async (req) => {
       // invoice, and can come from any of the customer's saved methods, each
       // possibly on its own Stripe customer. So every saved method's Stripe
       // customer is listed too, and the scan is given invoices.customer_id to
-      // match that debit by.
+      // match that debit by. A Collect Payment link names the invoices it pays
+      // in its allocations, and its intent sits on the Stripe customer
+      // collect_payment resolved by the payer's email or, for a payer without
+      // one, the customer it stamped on the invoices it pays, which may be
+      // another of this customer's invoices. Both of those are listed as well.
       assertStripeReady();
       let inFlight: InFlightDecision;
       try {
@@ -1969,11 +1974,31 @@ serve(async (req) => {
         const savedStripeCustomerIds = (savedMethods ?? []).map(
           (row: { stripe_customer_id: string | null }) => row.stripe_customer_id,
         );
+        const { data: stampedInvoices, error: stampedInvoicesErr } = await supabase
+          .from("invoices")
+          .select("stripe_customer_id")
+          .eq("company_id", companyId)
+          .eq("customer_id", inv.customer_id)
+          .not("stripe_customer_id", "is", null);
+        if (stampedInvoicesErr) throw stampedInvoicesErr;
+        const invoiceStripeCustomerIds = (stampedInvoices ?? []).map(
+          (row: { stripe_customer_id: string | null }) => row.stripe_customer_id,
+        );
+        const payerEmail: string | null = inv.customers?.email || null;
+        const emailStripeCustomerIds = payerEmail
+          ? (await stripe.customers.list({ email: payerEmail, limit: 10 })).data.map((c) => c.id)
+          : [];
         const createdGte = Math.floor(Date.now() / 1000) - IN_FLIGHT_LOOKBACK_SECONDS;
         inFlight = await scanForInFlightInvoicePayment({
           invoiceId: inv.id,
           crmCustomerId: inv.customer_id,
-          customerIds: [pm.stripe_customer_id, inv.stripe_customer_id, ...savedStripeCustomerIds],
+          customerIds: [
+            pm.stripe_customer_id,
+            inv.stripe_customer_id,
+            ...savedStripeCustomerIds,
+            ...invoiceStripeCustomerIds,
+            ...emailStripeCustomerIds,
+          ],
           createdGte,
           invoiceStampIntentId: inv.stripe_payment_intent_id ?? null,
           listPage: (customer, startingAfter) =>
@@ -2324,7 +2349,7 @@ serve(async (req) => {
       const allocIds = [...new Set(allocations.map((a: { invoice_id: string }) => String(a.invoice_id)))];
       const { data: invRows, error: invErr } = await supabase
         .from("invoices")
-        .select("id, invoice_number, customer_id, amount_due, amount_paid, status, currency")
+        .select("id, invoice_number, customer_id, amount_due, amount_paid, status, currency, stripe_customer_id")
         .eq("company_id", companyId)
         .in("id", allocIds);
       if (invErr) throw invErr;
@@ -2487,6 +2512,10 @@ serve(async (req) => {
             description: priced.length === 1
               ? `Invoice #${priced[0].invoice.invoice_number ?? priced[0].invoice.id.slice(0, 6)}`
               : `Payment across ${priced.length} invoices`,
+            // No allocation list, deliberately: nothing credits this debit
+            // when it settles later (IP-57), so an intent naming invoices would
+            // make auto_charge refuse them as "taken but not recorded" for
+            // thirty days. Without one it refuses only while it clears.
             metadata: {
               type: "invoice_payment_batch",
               customer_id: payerId,
@@ -2577,21 +2606,37 @@ serve(async (req) => {
           : (await stripe.customers.create({ email: payer.email, name: payer.name || undefined })).id;
       }
 
+      // IP-11. The link's PaymentIntent must sit on a Stripe customer that
+      // auto_charge lists, or Charge ACH cannot see this payment while it
+      // clears and debits the customer a second time. A payer without an email
+      // used to pay as a Checkout guest, on no Stripe customer at all. Such a
+      // payer now gets the Stripe customer already on one of these invoices,
+      // or a new one. Whichever it is goes on every invoice here that has none,
+      // before the link exists, so a failed write creates no link.
+      const sessionStripeId = payerStripeId ??
+        priced.map((p) => p.invoice.stripe_customer_id as string | null).find((id) => !!id) ??
+        (await stripe.customers.create({ name: payer?.name || undefined, metadata: { crm_customer_id: payerId } })).id;
+      const unstampedIds = priced.filter((p) => !p.invoice.stripe_customer_id).map((p) => p.invoice.id);
+      if (unstampedIds.length > 0) {
+        const { error: stampErr } = await supabase
+          .from("invoices")
+          .update({ stripe_customer_id: sessionStripeId })
+          .eq("company_id", companyId)
+          .in("id", unstampedIds)
+          .is("stripe_customer_id", null);
+        if (stampErr) {
+          console.error("[manage-invoices] Could not record the payer's Stripe customer; no checkout was created", { companyId, error: stampErr });
+          throw new Error("Could not prepare this payment; no checkout was created");
+        }
+      }
+
       // Stripe caps a metadata VALUE at 500 characters but allows 50 keys, so
       // the allocation list is chunked across alloc_0…alloc_n rather than
       // truncated. The webhook is the only thing that knows how to split the
       // money back out across invoices, and a dropped entry is a lost payment.
-      const allocParts = priced.map((p) => `${p.invoice.id}:${p.amount_cents}`);
-      const allocChunks: string[] = [];
-      for (const part of allocParts) {
-        const last = allocChunks.length - 1;
-        if (last >= 0 && allocChunks[last].length + 1 + part.length <= 480) {
-          allocChunks[last] += `,${part}`;
-        } else {
-          allocChunks.push(part);
-        }
-      }
-      const allocMeta = Object.fromEntries(allocChunks.map((c, i) => [`alloc_${i}`, c]));
+      const allocMeta = batchAllocationMetadata(
+        priced.map((p) => ({ invoiceId: p.invoice.id, cents: p.amount_cents })),
+      );
 
       // appUrl(), never the request. This was `body.origin || Origin header || ""`,
       // and the link it builds carries the customer's 90-day portal token -- the
@@ -2611,8 +2656,7 @@ serve(async (req) => {
       let session: Stripe.Checkout.Session;
       try {
         session = await stripe.checkout.sessions.create({
-          customer: payerStripeId,
-          customer_email: payerStripeId ? undefined : payer?.email || undefined,
+          customer: sessionStripeId,
           line_items: [
             ...priced.map((p) => ({
               price_data: {
@@ -2644,12 +2688,30 @@ serve(async (req) => {
           ],
           mode: "payment",
           payment_method_types: method === "ach" ? ["us_bank_account"] : ["card"],
-          // Keeping the method on file is opt-in per charge. `setup_future_usage`
-          // is what makes Stripe retain it; the webhook copies it into
-          // customer_payment_methods once the charge succeeds.
-          ...(save_payment_method && payerStripeId
-            ? { payment_intent_data: { setup_future_usage: "off_session" as const } }
-            : {}),
+          payment_intent_data: {
+            // IP-11. The session's metadata never reaches its PaymentIntent, and
+            // the intent is what auto_charge lists before Charge Card or Charge
+            // ACH. With the type, the customer and the same allocation list the
+            // webhook credits the session by, a link payment still clearing, or
+            // succeeded and not yet booked, refuses a second charge on the
+            // invoices it pays. It must not name a single invoice the way the
+            // session's metadata does: stripe-webhook's PaymentIntent handler
+            // credits an intent that does, and the session handler already
+            // credits this money.
+            metadata: {
+              type: "invoice_payment_batch",
+              customer_id: payerId,
+              base_amount_cents: String(baseCents),
+              surcharge_cents: String(surchargeCents),
+              ...allocMeta,
+            },
+            // Keeping the method on file is opt-in per charge.
+            // `setup_future_usage` is what makes Stripe retain it; the webhook
+            // copies it into customer_payment_methods once the charge succeeds.
+            // Only for a payer found by email, as before: the wallet actions
+            // find a saved method's customer by email.
+            ...(save_payment_method && payerStripeId ? { setup_future_usage: "off_session" as const } : {}),
+          },
           success_url: `${origin}${returnPath}?payment=success`,
           cancel_url: `${origin}${returnPath}/collect-payment`,
           metadata: {
@@ -2662,7 +2724,6 @@ serve(async (req) => {
             surcharge_cents: String(surchargeCents),
             surcharge_invoice_id: surchargeCents > 0 ? firstInvoice.id : "",
             surcharge_label: feeDescription,
-            alloc_count: String(allocChunks.length),
             ...allocMeta,
           },
         }, {
