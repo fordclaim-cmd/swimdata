@@ -236,7 +236,20 @@ function JobCreateForm() {
       });
       if (error) throw error;
     },
-    onSuccess: () => invalidateProducts(),
+    onSuccess: (_data, { name }) => {
+      invalidateProducts();
+      toast({ title: "Saved to catalog", description: `"${name}" added to your products & services.` });
+    },
+    // The line stays on this job either way; only the catalog copy was refused,
+    // which is by design for a technician. Without this the refusal was silent
+    // and the item simply never turned up in the catalog.
+    onError: (err) => {
+      toast({
+        title: "Kept on this job, but not saved to your catalog",
+        description: reportDbError("JobCreate catalog insert", err),
+        variant: "destructive",
+      });
+    },
   });
 
   const [saving, setSaving] = useState(false);

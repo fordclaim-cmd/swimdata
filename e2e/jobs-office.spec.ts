@@ -777,10 +777,6 @@ test.describe("jobs list", () => {
   test("desktop: counters, derived filters, Job Type and the four sort headers agree with the rows the page loaded", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-office-12, S-jobs-list-status-filter: the Status popover lists 'Unscheduled' twice, and its count is not the number of rows it shows",
-    );
     const page = signedIn;
     test.skip(isPhone(page), "Overview cards, the Status pill, Job Type and sort headers are desktop-only; the phone list has its own test");
     test.setTimeout(240_000);
@@ -1491,10 +1487,6 @@ test.describe("job form", () => {
     signedIn,
     signedInAsTech,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-office-15: when the catalog insert from the job form is refused, the form shows nothing (saveNewProduct has no onError)",
-    );
     const tech = signedInAsTech;
     test.setTimeout(120_000);
     await guardOutbound(tech.context());

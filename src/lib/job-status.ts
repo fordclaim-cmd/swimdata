@@ -30,3 +30,41 @@ export function completedAtOnStatusChange(
   if (next === "invoiced") return prev.completed_at;
   return null;
 }
+
+export interface JobStatusFilterOption {
+  key: string;
+  label: string;
+  dot: string;
+}
+
+/**
+ * The Jobs page's status filter, in the order both popovers show it.
+ *
+ * "Unscheduled" here is the derived rule the overview counter uses: an open
+ * job with no date. The job_status value `unscheduled` is already offered as
+ * "Action Required", so it is left out of the plain status entries; keeping
+ * it gave two "Unscheduled" rows with one React key and a count that did not
+ * match the rows the filter showed.
+ */
+export function jobStatusFilterOptions(
+  config: Record<string, { label: string; dot: string }>,
+): JobStatusFilterOption[] {
+  return [
+    { key: "late", label: "Late", dot: "bg-destructive" },
+    { key: "requires_invoicing", label: "Requires Invoicing", dot: "bg-amber-500" },
+    { key: "action_required", label: "Action Required", dot: "bg-amber-500" },
+    { key: "unscheduled", label: "Unscheduled", dot: "bg-amber-400" },
+    ...Object.entries(config)
+      .filter(([k]) => k !== "unscheduled")
+      .map(([k, v]) => ({ key: k, label: v.label, dot: v.dot })),
+  ];
+}
+
+/**
+ * A completed job still needs an invoice until one that bills something is
+ * linked to it. A void invoice billed nothing, the same rule the Home
+ * pipeline (which goes by job status alone) and the deposit credit apply.
+ */
+export function jobNeedsInvoice(status: string, invoiceStatuses: readonly (string | null)[]): boolean {
+  return status === "complete" && !invoiceStatuses.some((s) => s !== "void");
+}
