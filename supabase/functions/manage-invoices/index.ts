@@ -656,13 +656,14 @@ serve(async (req) => {
       if (!inv) throw new Error("Invoice not found");
 
       if (!inv.stripe_invoice_id) {
-        // No Stripe invoice — just mark as sent locally
+        // No Stripe invoice — just mark as sent locally. emailed tells the
+        // screens that nobody was contacted, so they can say so (IP-24).
         await supabase
           .from("invoices")
           .update({ status: "sent", issued_at: new Date().toISOString() })
           .eq("id", invoice_id)
           .eq("company_id", companyId);
-        return new Response(JSON.stringify({ success: true }), {
+        return new Response(JSON.stringify({ success: true, emailed: false }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
@@ -687,15 +688,21 @@ serve(async (req) => {
         }
       }
 
+      // Stripe emails the customer its hosted invoice here, so the screens must
+      // not say nobody was contacted (IP-24). "already" means an earlier call
+      // emailed them.
+      let emailed = false;
       if (stripeInv.status === "open") {
         try {
           await stripe.invoices.sendInvoice(inv.stripe_invoice_id);
+          emailed = true;
         } catch (sendError) {
           const sendMsg = sendError instanceof Error ? sendError.message : String(sendError);
           // Ignore duplicate-send errors so the endpoint remains idempotent
           if (!sendMsg.toLowerCase().includes("already")) {
             throw sendError;
           }
+          emailed = true;
         }
       }
 
@@ -716,7 +723,7 @@ serve(async (req) => {
         .eq("id", invoice_id)
         .eq("company_id", companyId);
 
-      return new Response(JSON.stringify({ success: true }), {
+      return new Response(JSON.stringify({ success: true, emailed }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
