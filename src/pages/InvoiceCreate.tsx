@@ -47,14 +47,15 @@ import {
   invoiceFormControls,
   invoiceTaxDollars,
   isDepositCreditLine,
-  jobPrefillDepositCreditCents,
+  jobInvoicePrefill,
   splitInvoiceAdjustmentLines,
+  unbilledQuoteAddOns,
   type JobInvoiceStanding,
 } from "@/lib/job-invoice-money";
 import { newInvoiceSendRoute } from "@/lib/invoice-send-route";
 import { useCompany } from "@/hooks/useCompany";
 import { contractTextForSave, type ContractTextOrigin } from "@/lib/invoice-contract-text";
-import { billableQuoteLines } from "../../supabase/functions/_shared/quote-lines";
+import { billableQuoteLines, optionalQuoteLines } from "../../supabase/functions/_shared/quote-lines";
 // The delete rule manage-invoices enforces, so the button is offered only where the server allows it.
 import { invoiceDeleteBlocker } from "../../supabase/functions/_shared/invoice-delete";
 
@@ -130,6 +131,13 @@ export default function InvoiceCreate() {
   const [internalNotes, setInternalNotes] = useState("");
   const [prepopulated, setPrepopulated] = useState(false);
   const [linkedJobId, setLinkedJobId] = useState<string | null>(null);
+  // Set only by the job prefill, when the job already has a live invoice and so
+  // nothing was copied from its quote (IP-51).
+  const [jobPrefillNotice, setJobPrefillNotice] = useState<{
+    invoiceCount: number;
+    fromQuote: boolean;
+    depositCents: number;
+  } | null>(null);
   const [editPrepopulated, setEditPrepopulated] = useState(false);
   const [contractText, setContractText] = useState("");
   // Where the contract box's text came from, which decides whether Save stores
@@ -190,11 +198,10 @@ export default function InvoiceCreate() {
         .eq("id", jobId)
         .single();
       if (error) throw error;
-      let items: LineItemInput[] = [];
-      // The two sources of the "Less: Deposit already paid" credit: every invoice
-      // already on this job, and the deposit taken on its quote. Which of them is
-      // credited, if either, is decided once the lines are known (below).
-      let jobInvoices: JobInvoiceStanding[] = [];
+      let quoteLines: LineItemInput[] = [];
+      // The quote's "[OPTIONAL] " add-ons, offered on the form for the office
+      // to bill one the customer accepted after the quote was sent (IP-56).
+      let quoteAddOns: { description: string | null; quantity: number | null; unit_amount: number | null }[] = [];
       let quoteDepositPaidCents = 0;
       let quoteTotal = 0;
       let quoteTaxRate = 0;
@@ -218,9 +225,8 @@ export default function InvoiceCreate() {
         // here billed the customer for work they never ordered. This filter was
         // lost once in a merge; the rule now lives in one shared module.
         const billable = billableQuoteLines(qli);
-        if (billable.length > 0) {
-          items = billable.map((li: any) => ({ description: li.description, detailDescription: "", quantity: li.quantity, unit_amount: li.unit_amount / 100 }));
-        }
+        quoteLines = billable.map((li: any) => ({ description: li.description, detailDescription: "", quantity: li.quantity, unit_amount: li.unit_amount / 100 }));
+        quoteAddOns = optionalQuoteLines(qli);
 
         // Fetch quote to get total
         const { data: quote, error: quoteError } = await supabase
@@ -237,39 +243,46 @@ export default function InvoiceCreate() {
           // quote_id, so the quote row itself is the deposit ledger.
           quoteDepositPaidCents = Number(quote.deposit_paid_cents || 0);
         }
+      }
 
-        // Every invoice already on this job, whatever its status, read once. The
-        // paid ones are what the job has collected (a deposit invoice is never
-        // among them: its writers set no job_id); any that is not void has
-        // already carried the quote's deposit. Reading only paid invoices took an
-        // unpaid first invoice for no invoice at all and credited the deposit a
-        // second time. This feeds a CREDIT, so a failed read throws: an unbound
-        // failure left the list empty and billed the customer again for money
-        // already paid.
-        const { data: invoicesOnJob, error: invoicesOnJobError } = await supabase
-          .from("invoices")
-          .select("status, amount_paid")
-          .eq("job_id", jobId);
-        if (invoicesOnJobError) throw invoicesOnJobError;
-        jobInvoices = invoicesOnJob ?? [];
-      }
-      // Only a positive estimate becomes a line. A quote of nothing but optional
-      // add-ons bills no line above, and with a discount its amount_total (and so
-      // the estimated_cost conversion copied) is negative; a negative line named
-      // after the job is nothing the customer bought. An empty list here does
-      // not settle the deposit credit: that is decided next, on its own rule.
-      if (items.length === 0 && Number(job.estimated_cost) > 0) {
-        items = [{ description: job.title, detailDescription: "", quantity: 1, unit_amount: Number(job.estimated_cost) }];
-      }
-      // What earlier paid invoices collected is credited only beside prefilled
-      // lines; the quote's deposit is credited beside them, or alone on the job's
-      // first invoice that is not void. See jobPrefillDepositCreditCents.
-      const depositCreditCents = jobPrefillDepositCreditCents({
-        prefilledLineCount: items.length,
+      // Every invoice already on this job, whatever its status, read once and
+      // for every job, a quote-less one billed from its estimate included. Any
+      // that is not void has already billed the quote (or the estimate), its
+      // deposit and its discount, paid or not, so this invoice copies none of
+      // them (IP-51, IP-52). Their line names mark the add-ons already billed.
+      // A failed read throws: an empty list would bill the quote again.
+      const { data: invoicesOnJob, error: invoicesOnJobError } = await supabase
+        .from("invoices")
+        .select("status, invoice_line_items(description)")
+        .eq("job_id", jobId);
+      if (invoicesOnJobError) throw invoicesOnJobError;
+      const jobInvoices: JobInvoiceStanding[] = (invoicesOnJob ?? []).map((inv) => ({
+        status: inv.status,
+        lines: inv.invoice_line_items,
+      }));
+
+      // The first live invoice gets the quote's lines (or the estimate), its
+      // deposit credit and its discount; a later one gets none. See jobInvoicePrefill.
+      const prefill = jobInvoicePrefill({
         jobInvoices,
+        billableQuoteLines: quoteLines,
+        estimate: { title: job.title, cents: toCents(toNumber(job.estimated_cost, 0)) },
         quoteDepositPaidCents,
+        quoteDiscountCents,
       });
-      return { job, items, depositCreditCents, quoteTotal, quoteId, quoteTaxRate, quoteDiscountCents };
+      return {
+        job,
+        items: prefill.items,
+        depositCreditCents: prefill.depositCreditCents,
+        discountCents: prefill.discountCents,
+        earlierLiveInvoiceCount: prefill.earlierLiveInvoiceCount,
+        uncreditedNoticeDepositCents: prefill.uncreditedNoticeDepositCents,
+        quoteAddOns,
+        jobInvoices,
+        quoteTotal,
+        quoteId,
+        quoteTaxRate,
+      };
     },
     enabled: !!jobId && canAccess,
     // The prefill must see this job's invoices as they are now. The app default
@@ -280,6 +293,11 @@ export default function InvoiceCreate() {
     // this read; the prefill effect also waits for a fetch made after mount.
     staleTime: 0,
     gcTime: 0,
+    // IP-55. The read seeds the form once (the effect is guarded by
+    // prepopulated), so a background refetch can only hide a form in progress
+    // behind the error screen when it fails, as it did after a phone reconnected.
+    refetchOnReconnect: false,
+    refetchOnWindowFocus: false,
   });
 
   /* ── THE TRASH FENCE ─────────────────────────────────────────────────────
@@ -295,8 +313,13 @@ export default function InvoiceCreate() {
    * somewhere: a button can be bypassed by typing the URL, this cannot.
    */
   const trashedJob = !!jobData?.job?.deleted_at;
-  /** Blocked while the job read is still in doubt — see the render guard. */
-  const jobBlocked = !!jobId && (trashedJob || jobReadFailed);
+  /**
+   * Blocked while the job read is still in doubt — see the render guard. Data
+   * already read proves the job was live when the prefill ran, and TanStack
+   * keeps it when a later refetch fails, so only a failure with nothing read
+   * blocks (IP-55).
+   */
+  const jobBlocked = !!jobId && (trashedJob || (jobReadFailed && !jobData));
 
   useEffect(() => {
     // Never prefill from a job that is in the trash. The form is not rendered
@@ -305,30 +328,31 @@ export default function InvoiceCreate() {
     // them. Nor from data this mount did not fetch: a cached snapshot can
     // predate an invoice already raised on the job (see the query above).
     if (jobData && jobFetchedAfterMount && !prepopulated && !jobData.job.deleted_at) {
-      const { job, items, depositCreditCents, quoteId, quoteTaxRate, quoteDiscountCents } = jobData;
+      const { job, items, depositCreditCents, discountCents, quoteId, quoteTaxRate } = jobData;
       setSelectedCustomerId(job.customer_id || "");
       setSelectedLocationId(job.property_id || "");
       setSubject(`Invoice for Job #${job.job_number}`);
       setLinkedJobId(job.id);
       setLinkedQuoteId(quoteId || null);
 
-      // Carry the quote's tax and discount over so the invoice total matches
-      // what the customer approved.
+      // Carry the quote's tax over so the invoice total matches what the
+      // customer approved; a rate gives nothing away, so every invoice from the
+      // job gets it. The discount travels only with the quote's lines, on the
+      // job's first live invoice (IP-52), so discountCents is 0 on a later one.
       if (quoteTaxRate > 0) {
         setTaxRate(quoteTaxRate);
         setShowTax(true);
       }
-      if (quoteDiscountCents > 0) {
+      if (discountCents > 0) {
         setDiscountType("dollar");
-        setDiscountValue(toDollars(quoteDiscountCents));
+        setDiscountValue(toDollars(discountCents));
         setShowDiscount(true);
       }
 
-      // depositCreditCents is positive only where a credit belongs: beside the
-      // prefilled lines it offsets, or, with no line prefilled (a quote of
-      // nothing but optional add-ons), the quote's deposit on the job's first
-      // invoice that is not void. It can then be the form's only line; Save
-      // refuses that invoice until the office adds what is being billed.
+      // depositCreditCents is positive only on the job's first live invoice:
+      // beside the prefilled lines it offsets, or alone for a quote of nothing
+      // but optional add-ons. It can then be the form's only line; Save refuses
+      // that invoice until the office adds what is being billed.
       if (depositCreditCents > 0) {
         setLineItems([
           ...items,
@@ -336,6 +360,15 @@ export default function InvoiceCreate() {
         ]);
       } else if (items.length > 0) {
         setLineItems(items);
+      }
+      // A later invoice opens empty, and says why, so the office does not
+      // wonder where the quote went or bill its deposit a second time.
+      if (jobData.earlierLiveInvoiceCount > 0) {
+        setJobPrefillNotice({
+          invoiceCount: jobData.earlierLiveInvoiceCount,
+          fromQuote: !!quoteId,
+          depositCents: jobData.uncreditedNoticeDepositCents,
+        });
       }
       setPrepopulated(true);
     }
@@ -688,7 +721,7 @@ export default function InvoiceCreate() {
   // A failed read is NOT "the job is fine". We cannot see whether it is in the
   // trash, so we do not bill against it — and we say that rather than
   // pretending the job simply has nothing to prefill.
-  if (jobId && jobReadFailed) {
+  if (jobId && jobReadFailed && !jobData) {
     return (
       <div className="min-h-screen bg-background">
         <div className="w-full max-w-2xl px-4 md:px-8 py-8">
@@ -1071,6 +1104,67 @@ export default function InvoiceCreate() {
     );
   };
 
+  // IP-51. Why a later invoice from the job opens without the quote. Plain
+  // copy, no line: the office decides what this invoice bills.
+  const jobPrefillNoticeBlock = jobPrefillNotice ? (
+    <div role="note" className="rounded-lg border border-border bg-muted/40 p-3 text-sm text-muted-foreground space-y-1">
+      <p>
+        This job already has {jobPrefillNotice.invoiceCount} {jobPrefillNotice.invoiceCount === 1 ? "invoice" : "invoices"}, so{" "}
+        {jobPrefillNotice.fromQuote ? "the quote's lines, deposit and discount were" : "the job's estimate was"} not copied. Add
+        what this invoice bills.
+      </p>
+      {jobPrefillNotice.depositCents > 0 && (
+        <p>
+          The quote's {formatDollars(toDollars(jobPrefillNotice.depositCents))} deposit is credited only on the job's first
+          invoice. If it is not on that invoice, apply it here by hand.
+        </p>
+      )}
+    </div>
+  ) : null;
+
+  // IP-56. The quote's add-ons, for one the customer accepted after the quote
+  // was sent. Shown on every invoice from the job, a later one included: an
+  // add-on accepted after the first invoice is exactly what the next one bills.
+  // Adding one is the office's click, and never brings back the deposit or the
+  // discount.
+  const addOnOffers =
+    jobData && prepopulated ? unbilledQuoteAddOns(jobData.quoteAddOns, jobData.jobInvoices, lineItems) : [];
+  const quoteAddOnsCard =
+    addOnOffers.length > 0 ? (
+      <div className="rounded-lg border border-border bg-muted/40 p-3 space-y-2">
+        <p className="text-sm font-semibold text-foreground">Optional add-ons on the quote</p>
+        <ul className="divide-y divide-border">
+          {addOnOffers.map((addOn, idx) => (
+            <li key={idx} className="flex items-center justify-between gap-3 py-2">
+              <span className="min-w-0 text-sm text-foreground">
+                <span className="break-words">{addOn.description}</span>
+                <span className="text-muted-foreground">
+                  {" · "}
+                  {addOn.quantity !== 1 ? `${addOn.quantity} × ` : ""}
+                  {formatDollars(addOn.unit_amount)}
+                </span>
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="shrink-0 h-9"
+                disabled={addOn.alreadyOn !== null}
+                onClick={() =>
+                  setLineItems((prev) => [
+                    ...prev,
+                    { description: addOn.description, detailDescription: "", quantity: addOn.quantity, unit_amount: addOn.unit_amount },
+                  ])
+                }
+              >
+                {addOn.alreadyOn === "invoice" ? "Already billed" : addOn.alreadyOn === "form" ? "On this invoice" : "Add"}
+              </Button>
+            </li>
+          ))}
+        </ul>
+      </div>
+    ) : null;
+
   // ── MOBILE INVOICE FORM (Jobber-style) ──
   const mobileForm = (
     <div className="lg:hidden min-h-screen mobile-keyboard-safe-page bg-card pb-[calc(9rem+env(safe-area-inset-bottom)+var(--keyboard-inset-height))]">
@@ -1241,6 +1335,8 @@ export default function InvoiceCreate() {
           </button>
         </div>
 
+        {jobPrefillNoticeBlock && <div className="pb-3">{jobPrefillNoticeBlock}</div>}
+
         {lineItems.length === 0 ? (
           <p className="text-sm text-muted-foreground pb-2">No line items added yet</p>
         ) : (
@@ -1268,6 +1364,7 @@ export default function InvoiceCreate() {
             );
           })
         )}
+        {quoteAddOnsCard && <div className="pt-3">{quoteAddOnsCard}</div>}
         <LineItemPickerSheet
           open={addLineItemOpen}
           onOpenChange={setAddLineItemOpen}
@@ -1678,6 +1775,8 @@ export default function InvoiceCreate() {
           <div className="p-6">
             <h2 className="font-display text-lg font-bold text-heading tracking-normal mb-4">Product / Service</h2>
 
+            {jobPrefillNoticeBlock && <div className="mb-4">{jobPrefillNoticeBlock}</div>}
+
             {lineItems.length === 0 && (
               <p className="text-sm text-muted-foreground mb-4">No line items yet. Add your first one below.</p>
             )}
@@ -1766,6 +1865,8 @@ export default function InvoiceCreate() {
                 <Plus className="h-4 w-4" /> Add Line Item
               </Button>
             </div>
+
+            {quoteAddOnsCard && <div className="pt-4">{quoteAddOnsCard}</div>}
           </div>
         </div>
 
