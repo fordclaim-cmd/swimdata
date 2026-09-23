@@ -22,6 +22,7 @@ import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
 import { parseDateOnly } from "@/lib/date-only";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { formatPhoneNumber } from "@/components/PhoneInput";
+import { saveCsv } from "@/lib/save-file";
 
 // Display helper: only pretty-print values that are actually a single US
 // number. Junk values (two numbers pasted together, international, etc.) are
@@ -357,14 +358,11 @@ export default function Requests() {
                   return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
                 };
                 const csv = [headers.join(","), ...rows.map((r) => headers.map((h) => escape((r as any)[h])).join(","))].join("\n");
-                const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement("a");
-                a.href = url;
-                a.download = `work-orders-${format(new Date(), "yyyy-MM-dd")}.csv`;
-                a.click();
-                URL.revokeObjectURL(url);
-                toast.success(`Exported ${rows.length} work orders`);
+                // saveCsv, because the iOS app ignores a bare <a download>.
+                void saveCsv(csv, `work-orders-${format(new Date(), "yyyy-MM-dd")}.csv`).then((ok) => {
+                  if (ok) toast.success(`Exported ${rows.length} work orders`);
+                  else toast.error("Couldn't save the CSV");
+                });
               }}>
                 Export work orders
               </DropdownMenuItem>

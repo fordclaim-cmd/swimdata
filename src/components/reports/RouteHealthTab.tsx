@@ -14,6 +14,7 @@ import { cn } from "@/lib/utils";
 import RouteDropAlertsPanel from "./RouteDropAlertsPanel";
 import RouteChangeLogPanel from "./RouteChangeLogPanel";
 import TriggerRegressionPanel from "./TriggerRegressionPanel";
+import { saveCsv } from "@/lib/save-file";
 
 const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
@@ -141,13 +142,8 @@ export default function RouteHealthTab() {
         .join(",");
     noStops.forEach((l) => lines.push(row("No route stop", l)));
     multiStops.forEach((l) => lines.push(row("Multiple route stops", l)));
-    const blob = new Blob([lines.join("\n")], { type: "text/csv" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `route-report-${format(new Date(), "yyyy-MM-dd")}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    // saveCsv, because the iOS app ignores a bare <a download>.
+    void saveCsv(lines.join("\n"), `route-report-${format(new Date(), "yyyy-MM-dd")}.csv`);
   };
 
   if (isLoading) {
