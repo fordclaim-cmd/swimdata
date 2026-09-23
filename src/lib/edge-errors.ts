@@ -50,6 +50,28 @@ export async function extractEdgeFunctionError(
 }
 
 /**
+ * The JSON body an edge function sent with a non-2xx answer, or null.
+ *
+ * supabase-js hands back `data: null` for every non-2xx, so a machine-readable
+ * flag a function sends WITH its error (refund_charge's
+ * `requires_reconciliation`, which means Stripe refunded and the books did not
+ * record it) is only reachable on `error.context`. Reading `data` for it finds
+ * nothing, and the page reports a failure for money that has already moved.
+ * The global wrapper below reads a clone, so the body is still unread here.
+ */
+export async function edgeFunctionErrorBody(error: unknown): Promise<Record<string, unknown> | null> {
+  try {
+    const ctx = (error as { context?: Response } | null)?.context;
+    if (!ctx || typeof ctx.clone !== "function") return null;
+    const body: unknown = await ctx.clone().json();
+    return body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : null;
+  } catch {
+    // Not JSON, or the body was consumed by a caller that did not clone it.
+    return null;
+  }
+}
+
+/**
  * Like `extractEdgeFunctionError`, but also returns the machine-readable
  * `code` an edge function may attach alongside the message.
  *

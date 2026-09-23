@@ -811,10 +811,6 @@ test.describe("collect payment: recording money taken offline", () => {
   test("the list sorts by balance, and an amount above a balance or at zero cannot be saved", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-19: an amount typed above an invoice's balance is capped in the total but the field keeps showing what was typed",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, false);
     const a = await seedInvoice(page, customer.id, { label: `${tag} A`, cents: 9_000, dueInDays: 10 });
@@ -901,10 +897,6 @@ test.describe("collect payment: recording money taken offline", () => {
   test("Save & Email Receipt sends the amount recorded", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-20: the receipt dialog keeps the message it built before the payment was saved, so the customer is emailed 'your payment of $0.00'",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const a = await seedInvoice(page, customer.id, { label: `${tag} A`, cents: 7_000, dueInDays: 10 });
@@ -936,6 +928,10 @@ test.describe("collect payment: recording money taken offline", () => {
     expect(receipt.invoice_id, "the receipt is not about the invoice the payment was taken from").toBe(a.id);
     expect(receipt, "the browser chose a recipient; the server must read it from the customer row").not.toHaveProperty("to");
     expect.soft(receipt.amount_cents, "the receipt reports a different amount than the $100.00 recorded").toBe(10_000);
+    expect(
+      receipt.receipt_key,
+      "the receipt carries no per-payment key, so a second same-amount instalment on this invoice is deduped away",
+    ).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
     expect.soft(String(receipt.message ?? ""), "the emailed message misstates the amount").toMatch(/\$100\.00/);
     // Which invoices a receipt names is a product choice; the receipt is sent
     // for the invoice the screen was opened from.
@@ -1101,10 +1097,6 @@ test.describe("phone: the floating create button", () => {
 
   // What the + offers, and to whom, is covered in roles-shell-dashboards-search.spec.ts.
   test("never covers Charge or Save Payment", async ({ signedIn: page }, testInfo) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-payments-and-invoice-portal-35: the floating + is not hidden on Collect Payment and sits on top of the Charge and Save Payment buttons",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, false);
     const a = await seedInvoice(page, customer.id, { label: `${tag} A`, cents: 3_000, dueInDays: 10 });
@@ -1113,8 +1105,11 @@ test.describe("phone: the floating create button", () => {
     const mi = await interceptManageInvoices(page);
     await openCollectPayment(page, a.id, customer.name);
 
+    // Collect Payment owns the bottom of the screen, as the create forms do, so
+    // the + is not drawn here. The covered-point checks below still catch a
+    // button that is drawn over or pushed off the edge.
     const fab = vis(page.getByRole("button", { name: "Create new" }));
-    await expect(fab, "the owner has no floating + on a phone").toHaveCount(1);
+    await expect(fab, "the floating + is drawn over Collect Payment's action bar").toHaveCount(0);
 
     const charge = primaryAction(page);
     await expect(charge).toHaveText(/^Charge \$/);
@@ -1363,10 +1358,6 @@ test.describe("payment detail and refunds, stubbed", () => {
   test("Send Receipt sends the customer a receipt rather than only opening Stripe's page", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-25: Send Receipt on a charge only opens Stripe's receipt page and sends the customer nothing",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const chargeId = `ch_e2e_${RUN}_${sequence}`;
@@ -1384,6 +1375,10 @@ test.describe("payment detail and refunds, stubbed", () => {
     await page.goto(`/payments/transaction/${chargeId}`);
     await expect(vis(page.getByText("Payment summary", { exact: true })).first()).toBeVisible({ timeout: 30_000 });
     await vis(page.getByRole("button", { name: "Send Receipt", exact: true })).first().click();
+    // A receipt goes to a customer, so it is confirmed first, as on Collect Payment.
+    const dialog = page.getByRole("dialog").filter({ hasText: `Payment receipt sent to ${customer.name}` });
+    await expect(dialog, "Send Receipt opens no confirm dialog").toBeVisible({ timeout: 15_000 });
+    await dialog.getByRole("button", { name: "Send Email" }).click();
 
     const receiptRequests = () => [
       ...outbound.guarded.filter((c) => c.fn === "send-payment-receipt" || c.fn === "send-transactional-email"),
@@ -1402,10 +1397,6 @@ test.describe("payment detail and refunds, stubbed", () => {
   test("a refund that left Stripe but could not be booked warns the office not to refund again", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-26: a refund that left Stripe but could not be booked is reported as 'Refund failed', because the 500 body with requires_reconciliation never reaches the page",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const chargeId = `ch_e2e_${RUN}_${sequence}`;
@@ -1509,6 +1500,37 @@ test.describe("payments ledger", () => {
 
     await rows.first().click();
     await page.waitForURL(new RegExp(`/invoices/${inv.id}(\\?|$)`), { timeout: 15_000 });
+  });
+
+  // IP-48: the Status filter compared invoices to statuses they never have, so
+  // a part-paid invoice was reachable only under All.
+  test("the Status filter lists a part-paid invoice under Partial payment and not under Succeeded", async ({
+    signedIn: page,
+  }, testInfo) => {
+    const tag = tagFor(testInfo);
+    const customer = await seedCustomer(page, tag, false);
+    const inv = await seedInvoice(page, customer.id, { label: `${tag} part paid`, cents: 10_000 });
+    await recordOffline(page, inv.id, 4_000);
+    expect(await readInvoice(page, inv.id)).toMatchObject({ amount_paid: 4_000, status: "partial" });
+
+    await guardOutbound(page);
+    await interceptManageInvoices(page);
+    await page.goto("/payments");
+    await expect(vis(page.getByRole("heading", { name: "All payments" })).first()).toBeVisible({ timeout: 30_000 });
+    await vis(page.getByPlaceholder("Search payments...")).first().fill(customer.name);
+    const rows = page.locator("tbody tr").filter({ hasText: customer.name });
+    await expect(rows.first(), "the part-paid invoice does not appear on the Payments tab").toBeVisible({ timeout: 45_000 });
+
+    const chooseStatus = async (label: string) => {
+      await vis(page.getByRole("button", { name: /^Status/ })).first().click();
+      await page.getByRole("button", { name: label, exact: true }).click();
+    };
+    await chooseStatus("Partial payment");
+    await expect(rows, "a part-paid invoice is not listed under Partial payment").toHaveCount(1);
+    await chooseStatus("Succeeded");
+    await expect(rows, "a part-paid invoice is listed under Succeeded").toHaveCount(0);
+    await chooseStatus("Partially refunded");
+    await expect(rows, "a part-paid invoice is listed under Partially refunded").toHaveCount(0);
   });
 });
 

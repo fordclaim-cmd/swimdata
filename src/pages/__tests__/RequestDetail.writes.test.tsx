@@ -47,7 +47,7 @@ vi.mock("@/hooks/useAuth", () => ({ useAuth: () => mocks.auth.current }));
 vi.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => true }));
 vi.mock("sonner", () => ({ toast: mocks.toast }));
 vi.mock("@/lib/route-techs", () => ({ fetchRouteTechs: async () => [{ user_id: "tech-1", full_name: "Tech One" }] }));
-vi.mock("@/lib/work-order-conversion", () => ({
+vi.mock("@/lib/work-order-convertible", () => ({
   fetchWorkOrderConversions: async () => mocks.conversions.current,
   checkWorkOrderConvertible: async () => null,
 }));

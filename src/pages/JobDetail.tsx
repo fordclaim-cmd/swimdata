@@ -33,6 +33,7 @@ import { fetchRouteTechs } from "@/lib/route-techs";
 import { reportDbError } from "@/lib/db-errors";
 import { toDollars } from "@/lib/money";
 import { cn } from "@/lib/utils";
+import { csvLine } from "@/lib/csv";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -328,11 +329,6 @@ function parseLineDescription(raw: string | null): {
     description: text.slice(idx + 2).trim(),
     optional,
   };
-}
-
-function csvCell(value: string | number | null | undefined): string {
-  const s = value === null || value === undefined ? "" : String(value);
-  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
 /* ──────────────────────────────────────────────────────────────────────────
@@ -1440,7 +1436,8 @@ export default function JobDetail() {
         "",
       ]);
     }
-    const csv = rows.map((r) => r.map(csvCell).join(",")).join("\r\n");
+    // Quoted only where needed, as before; the cost file's exact text is pinned.
+    const csv = rows.map((r) => csvLine(r, "when-needed")).join("\r\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");

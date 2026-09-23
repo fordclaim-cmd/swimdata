@@ -57,6 +57,15 @@ function formatCount(n: number) {
 
 const SHOW_UNINVOICED_MONTHLY = false; // hidden until payments are collected
 
+// OUTSTANDING is sent OR partial -- the same definition workflow_pipeline_summary
+// uses. Testing `=== "sent"` alone hid 76 partially-paid invoices with $15,374
+// still owed, every one of them past due, from Receivables, the late badge,
+// the top-receivable client list and the recent list.
+const OUTSTANDING = ["sent", "partial"];
+
+/** Stands in for a read whose section this viewer is not shown. */
+const NOT_READ = Promise.resolve({ data: null, count: null, error: null });
+
 /**
  * `Promise.all` does NOT reject when a Supabase read fails. A failed select
  * still RESOLVES, as `{ data: null, error }` -- so array-destructuring the
@@ -82,7 +91,7 @@ function firstReadError(reads: Array<[string, unknown]>): Error | null {
   return null;
 }
 
-async function fetchHomeDashboard() {
+async function fetchHomeDashboard(canManage: boolean) {
   const now = new Date();
   const thisMonthStart = format(startOfMonth(now), "yyyy-MM-dd");
   const thisMonthEnd = format(endOfMonth(now), "yyyy-MM-dd");
@@ -91,11 +100,13 @@ async function fetchHomeDashboard() {
   const today = format(now, "yyyy-MM-dd");
   const weekStart = format(startOfWeek(now, { weekStartsOn: 0 }), "yyyy-MM-dd");
   const weekEnd = format(endOfWeek(now, { weekStartsOn: 0 }), "yyyy-MM-dd");
-  // OUTSTANDING is sent OR partial -- the same definition workflow_pipeline_summary
-  // uses. Testing `=== "sent"` alone hid 76 partially-paid invoices with $15,374
-  // still owed, every one of them past due, from Receivables, the late badge,
-  // the top-receivable client list and the recent list.
-  const OUTSTANDING = ["sent", "partial"];
+
+  // Revenue, Open items, the monthly-pool tiles and the uninvoiced alert render
+  // only for an owner or dispatcher, and Today's Visits only for everyone else.
+  // Each leg is read only for the view that shows it. A skipped leg resolves to
+  // nulls, and its zeros never reach the screen, because the render gates on
+  // the same canManage, which is also in the query key.
+  const uninvoiced = canManage && SHOW_UNINVOICED_MONTHLY;
 
   const [
     { data: invoicesAll, error: invoicesAllErr },
@@ -118,10 +129,14 @@ async function fetchHomeDashboard() {
     { count: draftInvoiceCount, error: draftInvoiceCountErr },
     { count: requestsNewCount, error: requestsNewCountErr },
     { count: requestsOverdueCount, error: requestsOverdueCountErr },
+    { data: pendingQuotesAll, error: pendingQuotesAllErr },
+    { data: activeJobsData, error: activeJobsDataErr },
+    { count: activeJobsCount, error: activeJobsCountErr },
+    { count: completeJobsCount, error: completeJobsCountErr },
   ] = await Promise.all([
     // Only fetch invoices from the last 3 months instead of ALL invoices
-    supabase.from("invoices").select("id, status, amount_due, amount_paid, created_at, due_date, customer_id, customers(name)").gte("created_at", lastMonthStart).order("created_at", { ascending: false }).limit(1000),
-    supabase.from("invoices").select("id, status, amount_due, amount_paid").gte("created_at", lastMonthStart).lte("created_at", lastMonthEnd + "T23:59:59").limit(1000),
+    canManage ? supabase.from("invoices").select("id, status, amount_due, amount_paid, created_at, due_date, customer_id, customers(name)").gte("created_at", lastMonthStart).order("created_at", { ascending: false }).limit(1000) : NOT_READ,
+    canManage ? supabase.from("invoices").select("id, status, amount_due, amount_paid").gte("created_at", lastMonthStart).lte("created_at", lastMonthEnd + "T23:59:59").limit(1000) : NOT_READ,
     supabase.from("customers").select("id", { count: "exact", head: true }).eq("status", "active"),
     // `properties`, not the `locations` view: the view builds three LATERAL
     // pick-one subselects per row just to be counted, ~370 ms of database time
@@ -129,20 +144,25 @@ async function fetchHomeDashboard() {
     // column, so the answer is identical. The two counts further down still
     // need the view's derived monthly_service_client / assigned_agent_id.
     supabase.from("properties").select("id", { count: "exact", head: true }).eq("active", true),
-    supabase.from("work_orders").select("id, title, status, requested_date, customers(name)").eq("status", "new").order("requested_date", { ascending: false }).limit(5),
-    supabase.from("work_orders").select("id, title, status, requested_date, customers(name)").eq("status", "new").lt("scheduled_date", today).order("requested_date", { ascending: false }).limit(5),
-    supabase.from("quotes").select("id, status, amount_total, subject, customers(name), created_at").in("status", ["draft", "sent", "viewed"]).order("created_at", { ascending: false }).limit(20),
-    supabase.from("jobs").select("id, status, estimated_cost, scheduled_date, title, customers(name), customer_id").is("deleted_at", null).not("status", "eq", "cancelled").gte("scheduled_date", lastMonthStart).limit(500),
-    supabase.from("visits").select("id", { count: "exact", head: true }).eq("scheduled_date", today).not("status", "eq", "cancelled"),
-    supabase.from("visits").select("id", { count: "exact", head: true }).gte("scheduled_date", weekStart).lte("scheduled_date", weekEnd).not("status", "eq", "cancelled"),
-    supabase.from("visits").select("id", { count: "exact", head: true }).eq("scheduled_date", today).eq("status", "completed"),
+    canManage ? supabase.from("work_orders").select("id, title, status, requested_date, customers(name)").eq("status", "new").order("requested_date", { ascending: false }).limit(5) : NOT_READ,
+    canManage ? supabase.from("work_orders").select("id, title, status, requested_date, customers(name)").eq("status", "new").lt("scheduled_date", today).order("requested_date", { ascending: false }).limit(5) : NOT_READ,
+    // Five rows is all the Quotes drill ever shows. The tile's count and total
+    // come from pendingQuotesAll below, never from this list.
+    canManage ? supabase.from("quotes").select("id, status, amount_total, subject, customers(name), created_at").in("status", ["draft", "sent", "viewed"]).order("created_at", { ascending: false }).limit(5) : NOT_READ,
+    // Feeds only the Upcoming tile's this-week jobs. Open items' active and
+    // complete jobs are counted in the database below: this read is windowed
+    // to last month and capped, so it drops older and undated jobs.
+    canManage ? supabase.from("jobs").select("id, status, estimated_cost, scheduled_date, title, customers(name), customer_id").is("deleted_at", null).not("status", "eq", "cancelled").gte("scheduled_date", lastMonthStart).limit(500) : NOT_READ,
+    !canManage ? supabase.from("visits").select("id", { count: "exact", head: true }).eq("scheduled_date", today).not("status", "eq", "cancelled") : NOT_READ,
+    !canManage ? supabase.from("visits").select("id", { count: "exact", head: true }).gte("scheduled_date", weekStart).lte("scheduled_date", weekEnd).not("status", "eq", "cancelled") : NOT_READ,
+    !canManage ? supabase.from("visits").select("id", { count: "exact", head: true }).eq("scheduled_date", today).eq("status", "completed") : NOT_READ,
     supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true).is("assigned_agent_id", null),
-    supabase.from("expenses").select("amount").gte("expense_date", thisMonthStart).lte("expense_date", thisMonthEnd).limit(1000),
+    canManage ? supabase.from("expenses").select("amount").gte("expense_date", thisMonthStart).lte("expense_date", thisMonthEnd).limit(1000) : NOT_READ,
     // The pool-count tiles need a number, not 1078 joined rows. .limit(1000)
     // could not raise PostgREST's cap anyway, so the tile read 1000 monthly
     // pools and derived "non-monthly" as 1420 - 1000 = 420 when the real
     // answer is 342. Let the database do the counting.
-    supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true),
+    canManage ? supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).eq("monthly_service_client", true) : NOT_READ,
     // These two are not display data — they are the EXCLUSION sets for the
     // uninvoiced-monthly list below. A truncated exclusion set does not shorten
     // that list, it lengthens it: every subscriber past row 1000 stops being
@@ -153,12 +173,16 @@ async function fetchHomeDashboard() {
     // rather than handing back a null data field, so these two legs reject the
     // whole Promise.all on failure and can never carry an error of their own.
     // Binding it keeps every leg the same shape for the check below.
-    paginateAll<any>((from, to) =>
-      supabase.from("customer_subscriptions").select("customer_id, property_id, status").eq("status", "active").order("id").range(from, to),
-    ).then((data) => ({ data, error: null })),
-    paginateAll<any>((from, to) =>
-      supabase.from("customer_payment_methods").select("customer_id, autopay_enabled").eq("autopay_enabled", true).order("id").range(from, to),
-    ).then((data) => ({ data, error: null })),
+    uninvoiced
+      ? paginateAll<any>((from, to) =>
+          supabase.from("customer_subscriptions").select("customer_id, property_id, status").eq("status", "active").order("id").range(from, to),
+        ).then((data) => ({ data, error: null }))
+      : NOT_READ,
+    uninvoiced
+      ? paginateAll<any>((from, to) =>
+          supabase.from("customer_payment_methods").select("customer_id, autopay_enabled").eq("autopay_enabled", true).order("id").range(from, to),
+        ).then((data) => ({ data, error: null }))
+      : NOT_READ,
     // Receivables and past due are ALL outstanding invoices -- the same set the
     // Workflow pipeline's RPC counts. They used to be derived from invoicesAll,
     // which is bounded to invoices CREATED since the start of last month, so
@@ -166,15 +190,40 @@ async function fetchHomeDashboard() {
     // said $73.8k / 198: two answers to one question on one screen, and the
     // older an unpaid invoice got, the sooner it fell out of Receivables.
     // Paged, not capped: a silent .limit(1000) would understate with no sign.
-    paginateAll<any>((from, to) =>
-      supabase.from("invoices").select("id, status, amount_due, amount_paid, due_date, customer_id, customers(name)").in("status", OUTSTANDING as Array<"sent" | "partial">).order("id").range(from, to),
-    ).then((data) => ({ data, error: null })),
-    supabase.from("invoices").select("id", { count: "exact", head: true }).eq("status", "draft"),
-    // The Open items tiles printed newRequests.length -- the length of a list
-    // capped at 5 -- as the count, so "Work Orders 5" sat under a pipeline that
-    // said 49 new. Count in the database; the five rows stay for the list.
-    supabase.from("work_orders").select("id", { count: "exact", head: true }).eq("status", "new"),
-    supabase.from("work_orders").select("id", { count: "exact", head: true }).eq("status", "new").lt("scheduled_date", today),
+    // Voided and written-off invoices are left out, as the RPC leaves them out.
+    canManage
+      ? paginateAll<any>((from, to) =>
+          supabase.from("invoices").select("id, status, amount_due, amount_paid, due_date, customer_id, customers(name)").in("status", OUTSTANDING as Array<"sent" | "partial">).is("voided_at", null).is("written_off_at", null).order("id").range(from, to),
+        ).then((data) => ({ data, error: null }))
+      : NOT_READ,
+    canManage ? supabase.from("invoices").select("id", { count: "exact", head: true }).eq("status", "draft") : NOT_READ,
+    // Every Open items figure is counted in the database, in
+    // workflow_pipeline_summary's buckets, so a tile never disagrees with the
+    // stage card above it: New and Overdue work orders, draft + sent + viewed
+    // quotes and their total, scheduled + in_progress and complete jobs that
+    // are not in the trash, and sent + partial invoices (outstandingAll). The
+    // tiles used to print the lengths of capped lists: "Work Orders 5" under a
+    // pipeline saying 49 new, and in the demo tenant they would have shown 20
+    // quotes worth $61.1k and 64 active jobs beside a pipeline showing 111
+    // worth $353.7k and 99. The five-row lists are for display only.
+    //
+    // Overdue is a new work order past its scheduled_date, as on the Work
+    // Orders page. The held migration 20260917090000 (XC-19) moves the RPC's
+    // Overdue to this same rule; until it is applied the RPC counts due_date,
+    // which nothing in the app writes.
+    canManage ? supabase.from("work_orders").select("id", { count: "exact", head: true }).eq("status", "new") : NOT_READ,
+    canManage ? supabase.from("work_orders").select("id", { count: "exact", head: true }).eq("status", "new").lt("scheduled_date", today) : NOT_READ,
+    // Narrow, with no embed, as paginate.ts advises, and paged rather than
+    // capped, like outstandingAll: the total is summed from every row.
+    canManage
+      ? paginateAll<{ id: string; amount_total: number }>((from, to) =>
+          supabase.from("quotes").select("id, amount_total").in("status", ["draft", "sent", "viewed"]).order("id").range(from, to),
+        ).then((data) => ({ data, error: null }))
+      : NOT_READ,
+    // Earliest date first, so an active job whose day has passed is on top.
+    canManage ? supabase.from("jobs").select("id, status, estimated_cost, scheduled_date, title, customers(name)").is("deleted_at", null).in("status", ["scheduled", "in_progress"]).order("scheduled_date", { ascending: true, nullsFirst: false }).order("id").limit(5) : NOT_READ,
+    canManage ? supabase.from("jobs").select("id", { count: "exact", head: true }).is("deleted_at", null).in("status", ["scheduled", "in_progress"]) : NOT_READ,
+    canManage ? supabase.from("jobs").select("id", { count: "exact", head: true }).is("deleted_at", null).eq("status", "complete") : NOT_READ,
   ]);
 
   // EVERY leg is checked, not just the ones that feed money tiles. The two that
@@ -207,6 +256,10 @@ async function fetchHomeDashboard() {
     ["draft invoices", draftInvoiceCountErr],
     ["new work orders (count)", requestsNewCountErr],
     ["overdue work orders (count)", requestsOverdueCountErr],
+    ["pending quotes", pendingQuotesAllErr],
+    ["active jobs", activeJobsDataErr],
+    ["active jobs (count)", activeJobsCountErr],
+    ["complete jobs (count)", completeJobsCountErr],
   ]);
   if (readError) throw readError;
 
@@ -259,9 +312,9 @@ async function fetchHomeDashboard() {
     .sort((a, b) => b.created_at.localeCompare(a.created_at))
     .slice(0, 5);
 
-  const pendingQuotesList = (quotesData || []).filter(q => q.status === "draft" || q.status === "sent" || q.status === "viewed");
-  const pendingQuotes = pendingQuotesList.length;
-  const pendingQuotesValue = pendingQuotesList.reduce((s, q) => s + (q.amount_total || 0), 0);
+  const pendingQuotesList = quotesData || [];
+  const pendingQuotes = (pendingQuotesAll || []).length;
+  const pendingQuotesValue = (pendingQuotesAll || []).reduce((s, q) => s + (q.amount_total || 0), 0);
 
   // Upcoming jobs this week
   const upcomingJobs = (jobsData || []).filter(j =>
@@ -269,9 +322,9 @@ async function fetchHomeDashboard() {
     j.scheduled_date && j.scheduled_date >= weekStart && j.scheduled_date <= weekEnd
   );
   const upcomingJobsValue = upcomingJobs.reduce((s, j) => s + (j.estimated_cost || 0), 0);
-  const activeJobsList = (jobsData || []).filter(j => j.status === "in_progress" || j.status === "scheduled");
-  const activeJobs = activeJobsList.length;
-  const completedJobs = (jobsData || []).filter(j => j.status === "complete").length;
+  const activeJobsList = activeJobsData || [];
+  const activeJobs = activeJobsCount ?? 0;
+  const completedJobs = completeJobsCount ?? 0;
 
   // Revenue breakdown
   const paidThisMonth = thisMonthInvoices.filter(i => i.status === "paid");
@@ -305,7 +358,8 @@ async function fetchHomeDashboard() {
 
   const thisMonthInvoiceCustomerIds = new Set(
     (invoicesAll || [])
-      .filter(i => i.created_at >= thisMonthStart && (i.status === "paid" || i.status === "sent"))
+      // A partly paid invoice was sent, so its customer has been billed this month.
+      .filter(i => i.created_at >= thisMonthStart && (i.status === "paid" || OUTSTANDING.includes(i.status)))
       .map(i => i.customer_id)
   );
 
@@ -313,7 +367,7 @@ async function fetchHomeDashboard() {
   // it comes back it needs all 1078 of them — it is a list of money not yet
   // billed, so a missing pool is a missing invoice — hence paging with the id
   // as tie-breaker rather than another silent .limit(1000).
-  const monthlyLocations: any[] = SHOW_UNINVOICED_MONTHLY
+  const monthlyLocations: any[] = uninvoiced
     ? await paginateAll<any>((from, to) =>
         supabase
           .from("locations")
@@ -409,7 +463,7 @@ const HERO_PANELS = {
   payouts: { title: "Payout Details", create: "/invoices/new" },
 } as const;
 
-/** Drill-downs opened from the per-user Open items tiles. */
+/** Drill-downs opened from the Open items tiles. */
 const PIPELINE_PANELS = {
   requests: { title: "Work Orders", create: "/requests/new" },
   quotes: { title: "Pending Quotes", create: "/quotes/new" },
@@ -561,12 +615,15 @@ function UninvoicedPanel({ list, totalCount, totalValue, onClose, navigate }: {
 
 export default function HomeDashboard() {
   const { user, isManager, isAdmin } = useAuth();
-  // Pipeline section is only enabled for specific users (Joe Ford, Ronald Liddell) for now
-  const PIPELINE_ENABLED_USER_IDS = [
-    "9c0eac75-93a5-4ead-926b-9ad3930e8ca4", // Joe Ford
-    "3e5d3d8b-f5c4-4e2c-b186-1a3e716d2214", // Ronald Liddell
-  ];
-  const showPipeline = !!user?.id && PIPELINE_ENABLED_USER_IDS.includes(user.id);
+  // The line Quotes, Invoices and Payments draw: everyone else is sent back to
+  // Home from those pages, so Home shows them no revenue, receivables, payouts
+  // or pipeline dollars either.
+  const canManage = isManager || isAdmin;
+  // Open items is the back office's worklist. It was gated on two user ids
+  // carried over from the single-company app this one started from, ids that
+  // exist in no tenant, so nobody saw it. 9b5722e had already made it a role
+  // check, which this restores.
+  const showOpenItems = canManage;
   const navigate = useNavigate();
   const [activePanel, setActivePanel] = useState<DrillPanel>(null);
   /** Day the route board has picked; the operations panel follows it. */
@@ -577,8 +634,8 @@ export default function HomeDashboard() {
   };
 
   const { data, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ["home-dashboard"],
-    queryFn: fetchHomeDashboard,
+    queryKey: ["home-dashboard", canManage],
+    queryFn: () => fetchHomeDashboard(canManage),
     enabled: !!user,
     staleTime: 1000 * 60 * 2,
   });
@@ -593,7 +650,9 @@ export default function HomeDashboard() {
       if (error) return null;
       return data as { payouts: { id: string; amount: number; status: string; arrival_date: number }[]; balance: { available: { amount: number }[]; pending: { amount: number }[] } };
     },
-    enabled: !!user,
+    // list_payouts refuses every role below dispatcher, and only the Revenue
+    // section, which they are not shown, uses it.
+    enabled: !!user && canManage,
     staleTime: 1000 * 60 * 5,
   });
 
@@ -606,7 +665,6 @@ export default function HomeDashboard() {
 
   const userName = user?.user_metadata?.full_name?.split(" ")[0] || "";
   const todayLabel = format(new Date(), "EEEE, MMMM d");
-  const canManage = isManager || isAdmin;
 
   const revenueTrend = data && data.revenueLastMonth > 0
     ? ((data.revenueThisMonth - data.revenueLastMonth) / data.revenueLastMonth) * 100
@@ -696,278 +754,281 @@ export default function HomeDashboard() {
             still needs someone to act on it. Fetches its own aggregate in one
             RPC rather than counting rows client-side -- the seeded tenant has
             1090 invoices and PostgREST caps a read at 1000, so counting in the
-            browser would silently under-report. */}
+            browser would silently under-report. Roles below dispatcher get
+            its counts only, no dollars. */}
         <WorkflowPipeline />
 
         {/* ===== REVENUE ===== */}
-        <section className="space-y-3" aria-labelledby="home-revenue">
-          <SectionHeading id="home-revenue">Revenue</SectionHeading>
+        {canManage && (
+          <section className="space-y-3" aria-labelledby="home-revenue">
+            <SectionHeading id="home-revenue">Revenue</SectionHeading>
 
-          <button
-            type="button"
-            onClick={() => togglePanel("revenue")}
-            aria-expanded={activePanel === "revenue"}
-            className={`relative w-full overflow-hidden rounded-2xl p-5 text-left text-white shadow-[var(--card-shadow-hover)] transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5 hover:shadow-[var(--card-shadow-lg)] active:translate-y-0 active:scale-[0.995] focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/40 focus-visible:ring-offset-2 bg-[linear-gradient(120deg,#0A1F3F_0%,#0C2E66_58%,#0066FF_150%)] ${
-              activePanel === "revenue" ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : ""
-            }`}
-          >
-            {/* Two soft rings in the corner: the pool, not a chart. Decorative only. */}
-            <span aria-hidden="true" className="pointer-events-none absolute -right-16 -top-24 h-64 w-64 rounded-full border-[28px] border-white/[0.05]" />
-            <span aria-hidden="true" className="pointer-events-none absolute -right-2 -top-8 h-32 w-32 rounded-full border-[18px] border-white/[0.06]" />
+            <button
+              type="button"
+              onClick={() => togglePanel("revenue")}
+              aria-expanded={activePanel === "revenue"}
+              className={`relative w-full overflow-hidden rounded-2xl p-5 text-left text-white shadow-[var(--card-shadow-hover)] transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5 hover:shadow-[var(--card-shadow-lg)] active:translate-y-0 active:scale-[0.995] focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/40 focus-visible:ring-offset-2 bg-[linear-gradient(120deg,#0A1F3F_0%,#0C2E66_58%,#0066FF_150%)] ${
+                activePanel === "revenue" ? "ring-2 ring-primary ring-offset-2 ring-offset-background" : ""
+              }`}
+            >
+              {/* Two soft rings in the corner: the pool, not a chart. Decorative only. */}
+              <span aria-hidden="true" className="pointer-events-none absolute -right-16 -top-24 h-64 w-64 rounded-full border-[28px] border-white/[0.05]" />
+              <span aria-hidden="true" className="pointer-events-none absolute -right-2 -top-8 h-32 w-32 rounded-full border-[18px] border-white/[0.06]" />
 
-            <div className="relative flex items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/10">
-                  <TrendingUp className="h-3.5 w-3.5 text-white" strokeWidth={2.5} />
-                </span>
-                <span className="whitespace-nowrap text-[10px] font-semibold uppercase tracking-wider text-white/80">Month to date</span>
+              <div className="relative flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/10">
+                    <TrendingUp className="h-3.5 w-3.5 text-white" strokeWidth={2.5} />
+                  </span>
+                  <span className="whitespace-nowrap text-[10px] font-semibold uppercase tracking-wider text-white/80">Month to date</span>
+                </div>
+                <ChevronRight
+                  aria-hidden="true"
+                  className={`h-4 w-4 shrink-0 text-white/60 transition-transform ${activePanel === "revenue" ? "rotate-90" : ""}`}
+                />
               </div>
-              <ChevronRight
-                aria-hidden="true"
-                className={`h-4 w-4 shrink-0 text-white/60 transition-transform ${activePanel === "revenue" ? "rotate-90" : ""}`}
+
+              <div className="relative mt-3 flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+                <div className="min-w-0">
+                  <p className="font-display text-[40px] font-extrabold leading-none tracking-tight tabular-nums text-white">{formatCompact(d.revenueThisMonth)}</p>
+                  <div className="mt-2 flex items-center gap-2">
+                    {revenueTrend !== 0 ? (
+                      <span className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${revenueTrend > 0 ? "bg-sofi-yellow text-sofi-navy" : "bg-white/15 text-white"}`}>
+                        {revenueTrend > 0 ? <ArrowUpRight className="h-3 w-3" aria-hidden="true" /> : <ArrowDownRight className="h-3 w-3" aria-hidden="true" />}
+                        {Math.abs(revenueTrend).toFixed(0)}%
+                      </span>
+                    ) : (
+                      <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-white/70">—</span>
+                    )}
+                    <span className="text-[11px] tabular-nums text-white/75">vs {formatCompact(d.revenueLastMonth)} last month</span>
+                  </div>
+                </div>
+
+                {/* How far this month has come against last month, in the bar
+                    the marketing site draws under "month billed". Capped so a
+                    record month reads as full, not as an overflow. */}
+                {d.revenueLastMonth > 0 && (
+                  <div className="w-full sm:w-64" aria-hidden="true">
+                    <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-white/60">
+                      <span>Pace</span>
+                      <span className="tabular-nums">{Math.min(999, Math.round((d.revenueThisMonth / d.revenueLastMonth) * 100))}% of last month</span>
+                    </div>
+                    <div className="relative mt-1.5 h-2 w-full rounded-full bg-white/15">
+                      <div
+                        className="h-full rounded-full bg-sofi-yellow transition-[width] duration-700 ease-out"
+                        style={{ width: `${Math.min(100, (d.revenueThisMonth / d.revenueLastMonth) * 100)}%` }}
+                      />
+                      <span
+                        className="absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-sofi-navy bg-sofi-yellow shadow-sm transition-[left] duration-700 ease-out"
+                        style={{ left: `${Math.min(100, (d.revenueThisMonth / d.revenueLastMonth) * 100)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </button>
+
+            <div className="grid grid-cols-3 gap-3">
+              <StatTile
+                icon={DollarSign}
+                label="Receivables"
+                value={formatCompact(d.receivables)}
+                open={activePanel === "receivables"}
+                onClick={() => togglePanel("receivables")}
+                sub={`${formatCount(d.receivableCount)} ${d.receivableCount === 1 ? "invoice" : "invoices"}`}
+                pill={d.pastDueCount > 0 ? `${formatCount(d.pastDueCount)} past due` : undefined}
+              />
+              <StatTile
+                icon={Calendar}
+                label="Upcoming"
+                value={formatCompact(d.upcomingJobsValue)}
+                open={activePanel === "jobs"}
+                onClick={() => togglePanel("jobs")}
+                sub={`${formatCount(d.upcomingJobsCount)} this week`}
+              />
+              <StatTile
+                icon={Banknote}
+                label="Payouts"
+                value={formatCurrency(inTransitTotal / 100)}
+                open={activePanel === "payouts"}
+                onClick={() => togglePanel("payouts")}
+                sub={
+                  <>
+                    {nextArrival ? `Arrives ${nextArrival}` : "No upcoming payouts"}
+                    {pendingTotal > 0 && <span className="font-semibold text-foreground"> · {formatCurrency(pendingTotal / 100)} processing</span>}
+                  </>
+                }
               />
             </div>
 
-            <div className="relative mt-3 flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
-              <div className="min-w-0">
-                <p className="font-display text-[40px] font-extrabold leading-none tracking-tight tabular-nums text-white">{formatCompact(d.revenueThisMonth)}</p>
-                <div className="mt-2 flex items-center gap-2">
-                  {revenueTrend !== 0 ? (
-                    <span className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${revenueTrend > 0 ? "bg-sofi-yellow text-sofi-navy" : "bg-white/15 text-white"}`}>
-                      {revenueTrend > 0 ? <ArrowUpRight className="h-3 w-3" aria-hidden="true" /> : <ArrowDownRight className="h-3 w-3" aria-hidden="true" />}
-                      {Math.abs(revenueTrend).toFixed(0)}%
-                    </span>
-                  ) : (
-                    <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] font-bold text-white/70">—</span>
-                  )}
-                  <span className="text-[11px] tabular-nums text-white/75">vs {formatCompact(d.revenueLastMonth)} last month</span>
-                </div>
-              </div>
-
-              {/* How far this month has come against last month, in the bar
-                  the marketing site draws under "month billed". Capped so a
-                  record month reads as full, not as an overflow. */}
-              {d.revenueLastMonth > 0 && (
-                <div className="w-full sm:w-64" aria-hidden="true">
-                  <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-white/60">
-                    <span>Pace</span>
-                    <span className="tabular-nums">{Math.min(999, Math.round((d.revenueThisMonth / d.revenueLastMonth) * 100))}% of last month</span>
-                  </div>
-                  <div className="relative mt-1.5 h-2 w-full rounded-full bg-white/15">
-                    <div
-                      className="h-full rounded-full bg-sofi-yellow transition-[width] duration-700 ease-out"
-                      style={{ width: `${Math.min(100, (d.revenueThisMonth / d.revenueLastMonth) * 100)}%` }}
-                    />
-                    <span
-                      className="absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-sofi-navy bg-sofi-yellow shadow-sm transition-[left] duration-700 ease-out"
-                      style={{ left: `${Math.min(100, (d.revenueThisMonth / d.revenueLastMonth) * 100)}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-          </button>
-
-          <div className="grid grid-cols-3 gap-3">
-            <StatTile
-              icon={DollarSign}
-              label="Receivables"
-              value={formatCompact(d.receivables)}
-              open={activePanel === "receivables"}
-              onClick={() => togglePanel("receivables")}
-              sub={`${formatCount(d.receivableCount)} ${d.receivableCount === 1 ? "invoice" : "invoices"}`}
-              pill={d.pastDueCount > 0 ? `${formatCount(d.pastDueCount)} past due` : undefined}
-            />
-            <StatTile
-              icon={Calendar}
-              label="Upcoming"
-              value={formatCompact(d.upcomingJobsValue)}
-              open={activePanel === "jobs"}
-              onClick={() => togglePanel("jobs")}
-              sub={`${formatCount(d.upcomingJobsCount)} this week`}
-            />
-            <StatTile
-              icon={Banknote}
-              label="Payouts"
-              value={formatCurrency(inTransitTotal / 100)}
-              open={activePanel === "payouts"}
-              onClick={() => togglePanel("payouts")}
-              sub={
-                <>
-                  {nextArrival ? `Arrives ${nextArrival}` : "No upcoming payouts"}
-                  {pendingTotal > 0 && <span className="font-semibold text-foreground"> · {formatCurrency(pendingTotal / 100)} processing</span>}
-                </>
-              }
-            />
-          </div>
-
-          {/* ===== DRILL-DOWN PANEL (hero cards) ===== */}
-          {openHero && (
-            <DrillPanel
-              title={HERO_PANELS[openHero].title}
-              onCreate={() => navigate(HERO_PANELS[openHero].create)}
-              onClose={() => setActivePanel(null)}
-            >
-              {/* RECEIVABLES DRILL */}
-              {openHero === "receivables" && (
-                <>
-                  <div className="flex justify-between text-[11px] text-muted-foreground font-semibold border-b border-border pb-1.5 mb-1">
-                    <span>Client</span>
-                    <div className="flex gap-4">
-                      <span className="w-16 text-right">Balance</span>
-                      <span className="w-14 text-right">Past Due</span>
+            {/* ===== DRILL-DOWN PANEL (hero cards) ===== */}
+            {openHero && (
+              <DrillPanel
+                title={HERO_PANELS[openHero].title}
+                onCreate={() => navigate(HERO_PANELS[openHero].create)}
+                onClose={() => setActivePanel(null)}
+              >
+                {/* RECEIVABLES DRILL */}
+                {openHero === "receivables" && (
+                  <>
+                    <div className="flex justify-between text-[11px] text-muted-foreground font-semibold border-b border-border pb-1.5 mb-1">
+                      <span>Client</span>
+                      <div className="flex gap-4">
+                        <span className="w-16 text-right">Balance</span>
+                        <span className="w-14 text-right">Past Due</span>
+                      </div>
                     </div>
-                  </div>
-                  {d.topReceivables.length === 0 && (
-                    <p className="text-xs text-muted-foreground text-center py-3">No outstanding balances</p>
-                  )}
-                  {d.topReceivables.map((client, i) => (
-                    <div key={i} className="flex justify-between items-center py-1.5 text-xs">
-                      <span className="font-medium text-foreground truncate max-w-[40%]">{client.name}</span>
-                      <div className="flex gap-4 tabular-nums">
-                        <span className="w-16 text-right font-semibold">{formatCurrency(client.balance)}</span>
-                        <span className={`w-14 text-right font-semibold ${client.late > 0 ? "text-destructive" : "text-muted-foreground"}`}>
-                          {client.late > 0 ? formatCurrency(client.late) : "—"}
+                    {d.topReceivables.length === 0 && (
+                      <p className="text-xs text-muted-foreground text-center py-3">No outstanding balances</p>
+                    )}
+                    {d.topReceivables.map((client, i) => (
+                      <div key={i} className="flex justify-between items-center py-1.5 text-xs">
+                        <span className="font-medium text-foreground truncate max-w-[40%]">{client.name}</span>
+                        <div className="flex gap-4 tabular-nums">
+                          <span className="w-16 text-right font-semibold">{formatCurrency(client.balance)}</span>
+                          <span className={`w-14 text-right font-semibold ${client.late > 0 ? "text-destructive" : "text-muted-foreground"}`}>
+                            {client.late > 0 ? formatCurrency(client.late) : "—"}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                    {d.pastDueCount > 0 && (
+                      <div className="mt-2 pt-2 border-t border-border flex justify-between text-xs tabular-nums">
+                        <span className="text-destructive font-semibold">{d.pastDueCount} past due</span>
+                        <span className="text-destructive font-bold">{formatCurrency(d.pastDueAmount)}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-between text-xs pt-1 tabular-nums">
+                      <span className="text-muted-foreground">{d.awaitingPayment} awaiting payment</span>
+                      <span className="text-muted-foreground">{d.draftInvoices} drafts</span>
+                    </div>
+                  </>
+                )}
+
+                {/* JOBS DRILL */}
+                {openHero === "jobs" && (
+                  <>
+                    {d.upcomingJobs.length === 0 && (
+                      <p className="text-xs text-muted-foreground text-center py-3">No jobs scheduled this week</p>
+                    )}
+                    {d.upcomingJobs.map((job: any) => (
+                      <button key={job.id} type="button" onClick={() => navigate(`/jobs`)} className={ROW_BUTTON}>
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-semibold text-foreground truncate">{job.title}</p>
+                          <p className="text-[10px] text-muted-foreground truncate">{job.customers?.name || "—"}</p>
+                        </div>
+                        <div className="text-right shrink-0 tabular-nums">
+                          {job.scheduled_date && (
+                            <p className="text-[10px] text-muted-foreground">{safeDate(job.scheduled_date)}</p>
+                          )}
+                          {job.estimated_cost ? (
+                            <p className="text-xs font-semibold text-foreground">{formatCurrency(job.estimated_cost)}</p>
+                          ) : null}
+                        </div>
+                      </button>
+                    ))}
+                    <div className="pt-2 border-t border-border flex justify-between text-xs tabular-nums">
+                      <span className="text-muted-foreground">{d.activeJobs} active</span>
+                      <span className="text-success font-semibold">{d.completedJobs} completed</span>
+                    </div>
+                  </>
+                )}
+
+                {/* REVENUE DRILL */}
+                {openHero === "revenue" && (
+                  <>
+                    <div className="grid grid-cols-2 gap-2 mb-2">
+                      <div className="bg-muted/40 rounded-lg p-2.5 text-center">
+                        <p className="text-lg font-extrabold text-foreground tabular-nums font-display">{formatCompact(d.revenueThisMonth)}</p>
+                        <p className="text-[9px] font-semibold text-muted-foreground uppercase">Revenue</p>
+                      </div>
+                      <div className="bg-muted/40 rounded-lg p-2.5 text-center">
+                        <p className="text-lg font-extrabold text-foreground tabular-nums font-display">{formatCompact(d.totalExpenses)}</p>
+                        <p className="text-[9px] font-semibold text-muted-foreground uppercase">Expenses</p>
+                      </div>
+                    </div>
+                    <div className="bg-muted/40 rounded-lg p-2.5 text-center mb-2">
+                      <p className={`text-lg font-extrabold tabular-nums font-display ${d.profit >= 0 ? "text-success" : "text-destructive"}`}>
+                        {formatCompact(d.profit)}
+                      </p>
+                      <p className="text-[9px] font-semibold text-muted-foreground uppercase">Net Profit</p>
+                    </div>
+                    {d.topRevenueClients.length > 0 && (
+                      <>
+                        <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1">Top Clients</p>
+                        {d.topRevenueClients.map((c, i) => (
+                          <div key={i} className="flex justify-between items-center py-1 text-xs">
+                            <span className="text-foreground truncate max-w-[60%]">{c.name}</span>
+                            <span className="font-semibold text-foreground tabular-nums">{formatCurrency(c.amount)}</span>
+                          </div>
+                        ))}
+                      </>
+                    )}
+                    <div className="pt-2 border-t border-border text-xs text-muted-foreground tabular-nums">
+                      {d.paidInvoiceCount} paid invoices this month
+                    </div>
+                  </>
+                )}
+
+                {/* PAYOUTS DRILL */}
+                {openHero === "payouts" && (
+                  <>
+                    {inTransit.length > 0 && (
+                      <>
+                        <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1">In Transit</p>
+                        {inTransit.map(p => (
+                          <div key={p.id} className="flex justify-between items-center py-1.5 text-xs">
+                            <span className="text-foreground">Est. {format(new Date(p.arrival_date * 1000), "MMM d")}</span>
+                            <span className="font-semibold text-foreground tabular-nums">{formatCurrency(p.amount / 100)}</span>
+                          </div>
+                        ))}
+                      </>
+                    )}
+                    {pendingPayouts.length > 0 && (
+                      <>
+                        <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1 mt-2">Processing</p>
+                        {pendingPayouts.map(p => (
+                          <div key={p.id} className="flex justify-between items-center py-1.5 text-xs">
+                            <span className="text-muted-foreground">Pending</span>
+                            <span className="font-semibold text-foreground tabular-nums">{formatCurrency(p.amount / 100)}</span>
+                          </div>
+                        ))}
+                      </>
+                    )}
+                    {paidPayouts.length > 0 && (
+                      <>
+                        <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1 mt-2">Recent</p>
+                        {paidPayouts.map(p => (
+                          <div key={p.id} className="flex justify-between items-center py-1.5 text-xs">
+                            <span className="text-muted-foreground">{format(new Date(p.arrival_date * 1000), "MMM d")}</span>
+                            <span className="font-semibold text-success tabular-nums">{formatCurrency(p.amount / 100)}</span>
+                          </div>
+                        ))}
+                      </>
+                    )}
+                    {payouts.length === 0 && (
+                      <p className="text-xs text-muted-foreground text-center py-3">No recent payouts</p>
+                    )}
+                    {payoutsData?.balance && (
+                      <div className="pt-2 border-t border-border flex justify-between text-xs mt-1">
+                        <span className="text-muted-foreground">Available balance</span>
+                        <span className="font-bold text-foreground tabular-nums">
+                          {formatCurrency((payoutsData.balance.available?.[0]?.amount || 0) / 100)}
                         </span>
                       </div>
-                    </div>
-                  ))}
-                  {d.pastDueCount > 0 && (
-                    <div className="mt-2 pt-2 border-t border-border flex justify-between text-xs tabular-nums">
-                      <span className="text-destructive font-semibold">{d.pastDueCount} past due</span>
-                      <span className="text-destructive font-bold">{formatCurrency(d.pastDueAmount)}</span>
-                    </div>
-                  )}
-                  <div className="flex justify-between text-xs pt-1 tabular-nums">
-                    <span className="text-muted-foreground">{d.awaitingPayment} awaiting payment</span>
-                    <span className="text-muted-foreground">{d.draftInvoices} drafts</span>
-                  </div>
-                </>
-              )}
+                    )}
+                  </>
+                )}
+              </DrillPanel>
+            )}
+          </section>
+        )}
 
-              {/* JOBS DRILL */}
-              {openHero === "jobs" && (
-                <>
-                  {d.upcomingJobs.length === 0 && (
-                    <p className="text-xs text-muted-foreground text-center py-3">No jobs scheduled this week</p>
-                  )}
-                  {d.upcomingJobs.map((job: any) => (
-                    <button key={job.id} type="button" onClick={() => navigate(`/jobs`)} className={ROW_BUTTON}>
-                      <div className="min-w-0 flex-1">
-                        <p className="text-xs font-semibold text-foreground truncate">{job.title}</p>
-                        <p className="text-[10px] text-muted-foreground truncate">{job.customers?.name || "—"}</p>
-                      </div>
-                      <div className="text-right shrink-0 tabular-nums">
-                        {job.scheduled_date && (
-                          <p className="text-[10px] text-muted-foreground">{safeDate(job.scheduled_date)}</p>
-                        )}
-                        {job.estimated_cost ? (
-                          <p className="text-xs font-semibold text-foreground">{formatCurrency(job.estimated_cost)}</p>
-                        ) : null}
-                      </div>
-                    </button>
-                  ))}
-                  <div className="pt-2 border-t border-border flex justify-between text-xs tabular-nums">
-                    <span className="text-muted-foreground">{d.activeJobs} active</span>
-                    <span className="text-success font-semibold">{d.completedJobs} completed</span>
-                  </div>
-                </>
-              )}
-
-              {/* REVENUE DRILL */}
-              {openHero === "revenue" && (
-                <>
-                  <div className="grid grid-cols-2 gap-2 mb-2">
-                    <div className="bg-muted/40 rounded-lg p-2.5 text-center">
-                      <p className="text-lg font-extrabold text-foreground tabular-nums font-display">{formatCompact(d.revenueThisMonth)}</p>
-                      <p className="text-[9px] font-semibold text-muted-foreground uppercase">Revenue</p>
-                    </div>
-                    <div className="bg-muted/40 rounded-lg p-2.5 text-center">
-                      <p className="text-lg font-extrabold text-foreground tabular-nums font-display">{formatCompact(d.totalExpenses)}</p>
-                      <p className="text-[9px] font-semibold text-muted-foreground uppercase">Expenses</p>
-                    </div>
-                  </div>
-                  <div className="bg-muted/40 rounded-lg p-2.5 text-center mb-2">
-                    <p className={`text-lg font-extrabold tabular-nums font-display ${d.profit >= 0 ? "text-success" : "text-destructive"}`}>
-                      {formatCompact(d.profit)}
-                    </p>
-                    <p className="text-[9px] font-semibold text-muted-foreground uppercase">Net Profit</p>
-                  </div>
-                  {d.topRevenueClients.length > 0 && (
-                    <>
-                      <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1">Top Clients</p>
-                      {d.topRevenueClients.map((c, i) => (
-                        <div key={i} className="flex justify-between items-center py-1 text-xs">
-                          <span className="text-foreground truncate max-w-[60%]">{c.name}</span>
-                          <span className="font-semibold text-foreground tabular-nums">{formatCurrency(c.amount)}</span>
-                        </div>
-                      ))}
-                    </>
-                  )}
-                  <div className="pt-2 border-t border-border text-xs text-muted-foreground tabular-nums">
-                    {d.paidInvoiceCount} paid invoices this month
-                  </div>
-                </>
-              )}
-
-              {/* PAYOUTS DRILL */}
-              {openHero === "payouts" && (
-                <>
-                  {inTransit.length > 0 && (
-                    <>
-                      <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1">In Transit</p>
-                      {inTransit.map(p => (
-                        <div key={p.id} className="flex justify-between items-center py-1.5 text-xs">
-                          <span className="text-foreground">Est. {format(new Date(p.arrival_date * 1000), "MMM d")}</span>
-                          <span className="font-semibold text-foreground tabular-nums">{formatCurrency(p.amount / 100)}</span>
-                        </div>
-                      ))}
-                    </>
-                  )}
-                  {pendingPayouts.length > 0 && (
-                    <>
-                      <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1 mt-2">Processing</p>
-                      {pendingPayouts.map(p => (
-                        <div key={p.id} className="flex justify-between items-center py-1.5 text-xs">
-                          <span className="text-muted-foreground">Pending</span>
-                          <span className="font-semibold text-foreground tabular-nums">{formatCurrency(p.amount / 100)}</span>
-                        </div>
-                      ))}
-                    </>
-                  )}
-                  {paidPayouts.length > 0 && (
-                    <>
-                      <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wider mb-1 mt-2">Recent</p>
-                      {paidPayouts.map(p => (
-                        <div key={p.id} className="flex justify-between items-center py-1.5 text-xs">
-                          <span className="text-muted-foreground">{format(new Date(p.arrival_date * 1000), "MMM d")}</span>
-                          <span className="font-semibold text-success tabular-nums">{formatCurrency(p.amount / 100)}</span>
-                        </div>
-                      ))}
-                    </>
-                  )}
-                  {payouts.length === 0 && (
-                    <p className="text-xs text-muted-foreground text-center py-3">No recent payouts</p>
-                  )}
-                  {payoutsData?.balance && (
-                    <div className="pt-2 border-t border-border flex justify-between text-xs mt-1">
-                      <span className="text-muted-foreground">Available balance</span>
-                      <span className="font-bold text-foreground tabular-nums">
-                        {formatCurrency((payoutsData.balance.available?.[0]?.amount || 0) / 100)}
-                      </span>
-                    </div>
-                  )}
-                </>
-              )}
-            </DrillPanel>
-          )}
-        </section>
-
-        {/* ===== OPEN ITEMS (per-user drill-down lists) ===== */}
+        {/* ===== OPEN ITEMS (owner and dispatcher drill-down lists) ===== */}
         {/* The four tiles and the panel they open now sit together, instead of
             the tiles living in the greeting banner and the panel appearing
             three sections further down. */}
-        {showPipeline && (
+        {showOpenItems && (
           <section className="space-y-3" aria-labelledby="home-open-items">
             <SectionHeading id="home-open-items">Open items</SectionHeading>
 
@@ -1112,7 +1173,7 @@ export default function HomeDashboard() {
                         </div>
                         <div className="text-right shrink-0">
                           <p className="text-xs font-semibold text-foreground tabular-nums">{formatCurrency(((inv.amount_due || 0) - (inv.amount_paid || 0)) / 100)}</p>
-                          {inv.due_date && inv.due_date < format(new Date(), "yyyy-MM-dd") && inv.status === "sent" && (
+                          {inv.due_date && inv.due_date < format(new Date(), "yyyy-MM-dd") && OUTSTANDING.includes(inv.status) && (
                             <p className="text-[10px] font-semibold text-destructive">Past due</p>
                           )}
                         </div>
@@ -1201,7 +1262,7 @@ export default function HomeDashboard() {
           )}
 
           {/* Uninvoiced Monthly Alert */}
-          {SHOW_UNINVOICED_MONTHLY && d.uninvoicedMonthlyCount > 0 && (
+          {canManage && SHOW_UNINVOICED_MONTHLY && d.uninvoicedMonthlyCount > 0 && (
             <>
               <button
                 type="button"

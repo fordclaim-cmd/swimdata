@@ -181,7 +181,7 @@ function formatCount(n: number): string {
 interface PipelineRow {
   label: string;
   count: number;
-  /** null = this stage carries no money (work orders never do). */
+  /** null = no money shown: work orders carry none, and roles below dispatcher see counts only. */
   cents: number | null;
   to: string;
   /**
@@ -203,8 +203,9 @@ interface PipelineStage {
   rows: [PipelineRow, PipelineRow];
 }
 
-function buildStages(summary: WorkflowPipelineSummary): PipelineStage[] {
+function buildStages(summary: WorkflowPipelineSummary, showMoney: boolean): PipelineStage[] {
   const { work_orders, quotes, jobs, invoices } = summary;
+  const money = (value: number): number | null => (showMoney ? value : null);
 
   return [
     {
@@ -226,15 +227,15 @@ function buildStages(summary: WorkflowPipelineSummary): PipelineStage[] {
       headline: {
         label: "Approved",
         count: quotes.approved_count,
-        cents: quotes.approved_cents,
+        cents: money(quotes.approved_cents),
         to: "/quotes",
       },
       rows: [
-        { label: "Draft", count: quotes.draft_count, cents: quotes.draft_cents, to: "/quotes" },
+        { label: "Draft", count: quotes.draft_count, cents: money(quotes.draft_cents), to: "/quotes" },
         {
           label: "Awaiting response",
           count: quotes.awaiting_count,
-          cents: quotes.awaiting_cents,
+          cents: money(quotes.awaiting_cents),
           to: "/quotes",
         },
       ],
@@ -247,15 +248,15 @@ function buildStages(summary: WorkflowPipelineSummary): PipelineStage[] {
       headline: {
         label: "Requires invoicing",
         count: jobs.requires_invoicing_count,
-        cents: jobs.requires_invoicing_cents,
+        cents: money(jobs.requires_invoicing_cents),
         to: "/jobs",
       },
       rows: [
-        { label: "Active", count: jobs.active_count, cents: jobs.active_cents, to: "/jobs" },
+        { label: "Active", count: jobs.active_count, cents: money(jobs.active_cents), to: "/jobs" },
         {
           label: "Unscheduled",
           count: jobs.unscheduled_count,
-          cents: jobs.unscheduled_cents,
+          cents: money(jobs.unscheduled_cents),
           to: "/jobs",
         },
       ],
@@ -268,20 +269,20 @@ function buildStages(summary: WorkflowPipelineSummary): PipelineStage[] {
       headline: {
         label: "Awaiting payment",
         count: invoices.awaiting_count,
-        cents: invoices.awaiting_cents,
+        cents: money(invoices.awaiting_cents),
         to: "/invoices",
       },
       rows: [
         {
           label: "Draft",
           count: invoices.draft_count,
-          cents: invoices.draft_cents,
+          cents: money(invoices.draft_cents),
           to: "/invoices",
         },
         {
           label: "Past due",
           count: invoices.past_due_count,
-          cents: invoices.past_due_cents,
+          cents: money(invoices.past_due_cents),
           to: "/invoices",
           attention: true,
         },
@@ -417,7 +418,13 @@ function Heading() {
 }
 
 export default function WorkflowPipeline({ className = "" }: { className?: string }) {
-  const { user } = useAuth();
+  const { user, isAdmin, isManager } = useAuth();
+  // Quotes, Invoices and Payments send every role below dispatcher back to
+  // Home, so Home must not print those pages' totals to them; they keep the
+  // counts. The RPC still returns cents, which every staff role can already
+  // read row by row under 20260827120000_role_fence_in_the_database.sql, so
+  // this is presentation, not a fence.
+  const showMoney = isAdmin || isManager;
 
   const { data, isError, error, refetch } = useQuery({
     queryKey: ["workflow-pipeline-summary"],
@@ -471,7 +478,7 @@ export default function WorkflowPipeline({ className = "" }: { className?: strin
     );
   }
 
-  const stages = buildStages(data);
+  const stages = buildStages(data, showMoney);
 
   return (
     <section className={`space-y-3 ${className}`} aria-labelledby="home-workflow">

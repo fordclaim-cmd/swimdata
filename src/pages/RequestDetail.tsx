@@ -28,7 +28,7 @@ import { invalidateWorkOrderRelated, workOrderKeys } from "@/lib/query-keys";
 import { RequestPhotos } from "@/components/RequestPhotos";
 import WorkOrderNotes from "@/components/WorkOrderNotes";
 import WorkOrderCustomFields from "@/components/WorkOrderCustomFields";
-import { fetchWorkOrderConversions } from "@/lib/work-order-conversion";
+import { fetchWorkOrderConversions } from "@/lib/work-order-convertible";
 import {
   SERVICE_TIME_WINDOW,
   SERVICE_TIME_WINDOW_MESSAGE,

@@ -193,4 +193,33 @@ describe("Create Invoice uses these rules", () => {
     expect(guard).toBeLessThan(firstInvoke);
     expect(handleSave.slice(guard, firstInvoke)).toMatch(/return;/);
   });
+
+  it("a quantity typed as 0 or negative is sent as 1, on the form and in the add-line sheet (IP-15)", () => {
+    // parseInt("-2") || 1 is -2, and a negative quantity beside larger lines
+    // passes the negative-total guard and reaches the database, which refuses
+    // the line after the invoice row is written.
+    expect(invoiceCreate).toContain('updateLineItem(idx, "quantity", Math.max(1, parseInt(e.target.value) || 1))');
+    expect(invoiceCreate).not.toMatch(/"quantity", parseInt\(e\.target\.value\) \|\| 1\)/);
+    const sheet = source("src/components/AddLineItemSheet.tsx");
+    expect(sheet).toContain("const parsedQty = Math.max(1, parseInt(quantity) || 1);");
+  });
+
+  it("the invoice's property links are written and checked, never thrown away (IP-15)", () => {
+    const src = invoiceCreate.replace(/\r\n/g, "\n");
+    const start = src.indexOf("const handleSave = async");
+    const end = src.indexOf("\n  };\n", start);
+    expect(end, "the end of handleSave was not found").toBeGreaterThan(start);
+    const handleSave = src.slice(start, end);
+    const writes = [...handleSave.matchAll(/\.from\("invoice_locations"\)/g)];
+    expect(writes.length, "handleSave no longer writes invoice_locations").toBeGreaterThanOrEqual(3);
+    for (const w of writes) {
+      const stmt = handleSave.lastIndexOf("await supabase", w.index);
+      const lineStart = handleSave.lastIndexOf("\n", stmt);
+      expect(handleSave.slice(lineStart, stmt), "an invoice_locations write does not bind its error").toMatch(/\berror\b/);
+    }
+    expect(invoiceCreate).toContain(
+      'const LINKS_FAILED = "Invoice saved, but its properties could not be linked. Pick them again.";',
+    );
+    expect([...handleSave.matchAll(/title: LINKS_FAILED, variant: "destructive"/g)].length).toBe(2);
+  });
 });

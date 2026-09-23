@@ -28,7 +28,7 @@ import { parseDateOnly } from "@/lib/date-only";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { formatPhoneNumber } from "@/components/PhoneInput";
 import { paginateAll } from "@/lib/paginate";
-import { csvCell } from "@/lib/csv";
+import { csvLine } from "@/lib/csv";
 import {
   formatWorkOrderAddress,
   matchesWorkOrderSearch,
@@ -387,13 +387,10 @@ export default function Requests() {
                 }
                 const headers = Object.keys(rows[0]) as Array<keyof (typeof rows)[number]>;
 
-                // csvCell also stops a customer name or title that starts with
+                // csvLine also stops a customer name or title that starts with
                 // = + - or @ from running as a formula in the spreadsheet; some
                 // of this text arrives from the public lead form and the portal.
-                const csv = [
-                  headers.map(csvCell).join(","),
-                  ...rows.map((r) => headers.map((h) => csvCell(r[h])).join(",")),
-                ].join("\n");
+                const csv = [csvLine(headers), ...rows.map((r) => csvLine(headers.map((h) => r[h])))].join("\n");
                 const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
                 const url = URL.createObjectURL(blob);
                 const a = document.createElement("a");

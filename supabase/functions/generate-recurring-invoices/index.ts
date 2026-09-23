@@ -3,7 +3,8 @@ import Stripe from "https://esm.sh/stripe@18.5.0";
 import { isServiceRoleCaller } from "../_shared/service-role.ts";
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.57.2";
-import { publishableKey } from "../_shared/anon-key.ts";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { billedThisMonth, claimAfterFailure } from "../_shared/recurring-invoice-run.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -44,11 +45,11 @@ serve(async (req) => {
   const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
   const supabase = createClient(supabaseUrl, serviceRoleKey, { auth: { persistSession: false } });
 
-  // Auth guard: only admins or service-role (cron) can invoke
+  // Auth guard: only a company's owner or service-role (cron) can invoke
   const authHeader = req.headers.get("Authorization");
 
   // The scheduler calls this with the service-role key. Passing that to
-  // auth.getUser() below can never succeed -- it is not a user token -- so the
+  // auth.getUser() can never succeed -- it is not a user token -- so the
   // nightly invoice run 401'd every time, silently: pg_net is async, so
   // cron.job_run_details still reported "succeeded".
   if (!authHeader?.startsWith("Bearer ")) {
@@ -57,32 +58,25 @@ serve(async (req) => {
     });
   }
 
+  // scopeCompanyId === null means "every tenant", and only the scheduler can
+  // reach it (XC-04). A person is pinned to their own company: this used to
+  // admit anyone with the admin role, which every tenant's owner has, with no
+  // company at all, then bill every tenant's configs and hand back their
+  // errors. Owners only, the same people the old admin check let in.
+  let scopeCompanyId: string | null = null;
   if (!isServiceRoleCaller(authHeader, serviceRoleKey)) {
-    const anonKey = publishableKey();
-    const callerClient = createClient(supabaseUrl, anonKey, {
-      global: { headers: { Authorization: authHeader } },
-    });
-    const { data: { user }, error: authErr } = await callerClient.auth.getUser();
-    if (authErr || !user) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-    // This read IS the admin gate on a money path (it generates invoices and
-    // charges against them). A discarded error reads as "not an admin" — the
-    // safe direction, but it reports a permission problem for what is really a
-    // database problem, and the operator retries against the wrong thing.
-    const { data: roleCheck, error: roleCheckErr } = await supabase
-      .from("user_roles").select("role").eq("user_id", user.id).eq("role", "admin").maybeSingle();
-    if (roleCheckErr) {
-      console.error("[RECURRING] admin role lookup failed", { userId: user.id, error: roleCheckErr });
+    try {
+      scopeCompanyId = (await requireTenant(req, { roles: ["owner"] })).companyId;
+    } catch (err) {
+      if (err instanceof TenantAuthError) {
+        return new Response(
+          JSON.stringify({ error: err.status === 401 ? "Unauthorized" : "Admin access required" }),
+          { status: err.status === 401 ? 401 : 403, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+      console.error("[RECURRING] caller verification failed", { error: describeError(err) });
       return new Response(JSON.stringify({ error: "Could not verify permissions" }), {
         status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-    if (!roleCheck) {
-      return new Response(JSON.stringify({ error: "Admin access required" }), {
-        status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
   }
@@ -104,12 +98,15 @@ serve(async (req) => {
 
     console.log(`[RECURRING] Running for day ${todayDay} of month`);
 
-    // Get all active configs for today's day
-    const { data: configs, error: cfgErr } = await supabase
+    // Get all active configs for today's day, in the caller's company unless
+    // the scheduler is calling.
+    let cfgQuery = supabase
       .from("recurring_invoice_configs")
       .select("*, customers(name, email), locations(name, address, service_cost)")
       .eq("active", true)
       .eq("day_of_month", todayDay);
+    if (scopeCompanyId) cfgQuery = cfgQuery.eq("company_id", scopeCompanyId);
+    const { data: configs, error: cfgErr } = await cfgQuery;
 
     if (cfgErr) throw cfgErr;
     if (!configs?.length) {
@@ -124,6 +121,15 @@ serve(async (req) => {
     const errors: string[] = [];
 
     for (const cfg of configs) {
+      // What this pass claimed and made, so a failure knows whether it may give
+      // the month back. See _shared/recurring-invoice-run.ts.
+      let claimedAt: string | null = null;
+      const stage = {
+        stripeInvoiceCreated: false,
+        stripeInvoiceRemoved: false,
+        localInvoiceCreated: false,
+        localInvoiceRemoved: false,
+      };
       try {
         // Bind to THIS tenant's connected account. A tenant that has not
         // finished Connect onboarding cannot be invoiced through Stripe at all;
@@ -140,7 +146,7 @@ serve(async (req) => {
           throw e;
         }
         // Skip if already generated this month
-        if (cfg.last_generated_at && cfg.last_generated_at >= thisMonthStart) {
+        if (billedThisMonth(cfg.last_generated_at, thisMonthStart)) {
           console.log(`[RECURRING] Skipping ${cfg.id} - already generated this month`);
           skipped++;
           continue;
@@ -161,44 +167,85 @@ serve(async (req) => {
           continue;
         }
 
-        // Find or create Stripe customer
-        let stripeCustomerId: string;
-        if (customer.email) {
-          const existing = await stripe.customers.list({ email: customer.email, limit: 1 });
-          if (existing.data.length > 0) {
-            stripeCustomerId = existing.data[0].id;
-          } else {
-            const sc = await stripe.customers.create({ name: customer.name, email: customer.email });
-            stripeCustomerId = sc.id;
-          }
-        } else {
-          // No email - can't send invoice, skip
+        if (!customer.email) {
+          // No email - can't send invoice, skip. Checked before anything is
+          // claimed or asked of Stripe.
           console.log(`[RECURRING] Skipping ${cfg.id} - customer has no email`);
           skipped++;
           continue;
+        }
+
+        // Claim the month before Stripe is asked for anything. The check above
+        // read last_generated_at; this writes only if it still holds that value,
+        // so of two runs that overlap (the 05:30 cron and a manual call) exactly
+        // one bills the customer (XC-04). It used to be stamped after the
+        // invoice had gone out, and both runs billed.
+        const claimAt = new Date().toISOString();
+        let claim = supabase
+          .from("recurring_invoice_configs")
+          .update({ last_generated_at: claimAt })
+          .eq("id", cfg.id)
+          .eq("company_id", cfg.company_id)
+          .eq("active", true);
+        claim = cfg.last_generated_at == null
+          ? claim.is("last_generated_at", null)
+          : claim.eq("last_generated_at", cfg.last_generated_at);
+        const { data: claimed, error: claimErr } = await claim.select("id");
+        if (claimErr) throw claimErr;
+        if (!claimed || claimed.length === 0) {
+          console.log(`[RECURRING] Skipping ${cfg.id} - claimed by another run`);
+          skipped++;
+          continue;
+        }
+        claimedAt = claimAt;
+
+        // Find or create Stripe customer
+        let stripeCustomerId: string;
+        const existing = await stripe.customers.list({ email: customer.email, limit: 1 });
+        if (existing.data.length > 0) {
+          stripeCustomerId = existing.data[0].id;
+        } else {
+          const sc = await stripe.customers.create({ name: customer.name, email: customer.email });
+          stripeCustomerId = sc.id;
         }
 
         // Calculate due date (30 days from now)
         const dueDate = new Date(now.getTime() + 30 * 86400000);
         const dueDateStr = dueDate.toISOString().split("T")[0];
 
-        // Create Stripe invoice
+        // Create Stripe invoice. auto_advance is off so a draft left behind by
+        // any failure below stays a draft: Stripe neither finalizes nor emails
+        // it on its own. Automatic collection is switched on at the explicit
+        // finalize, once the invoice is recorded here.
         const stripeInvoice = await stripe.invoices.create({
           customer: stripeCustomerId,
           collection_method: "send_invoice",
           days_until_due: 30,
           description: cfg.description || "Monthly Pool Service",
-          auto_advance: true,
+          auto_advance: false,
         });
+        stage.stripeInvoiceCreated = true;
 
-        // Add line item
-        await stripe.invoiceItems.create({
-          customer: stripeCustomerId,
-          invoice: stripeInvoice.id,
-          description: cfg.description || "Monthly Pool Service",
-          amount,
-          currency: "usd",
-        });
+        // Add line item. The line may have landed even when the call failed,
+        // and a draft with no invoice here is one the office cannot see or
+        // send, so it is removed before the failure is reported.
+        try {
+          await stripe.invoiceItems.create({
+            customer: stripeCustomerId,
+            invoice: stripeInvoice.id,
+            description: cfg.description || "Monthly Pool Service",
+            amount,
+            currency: "usd",
+          });
+        } catch (itemErr) {
+          try {
+            await stripe.invoices.del(stripeInvoice.id);
+            stage.stripeInvoiceRemoved = true;
+          } catch (delErr) {
+            console.error(`[RECURRING] Could not delete Stripe draft ${stripeInvoice.id} after its line item was refused: ${describeError(delErr)}`);
+          }
+          throw itemErr;
+        }
 
         // Save to our database
         const { data: invoice, error: insertError } = await supabase
@@ -232,7 +279,19 @@ serve(async (req) => {
           .select()
           .single();
 
-        if (insertError) throw insertError;
+        if (insertError) {
+          // With auto_advance off the Stripe draft would not bill anyone by
+          // itself, but nobody in the office can see or send a draft that has
+          // no invoice here. Removing it also lets the run give the month back.
+          try {
+            await stripe.invoices.del(stripeInvoice.id);
+            stage.stripeInvoiceRemoved = true;
+          } catch (delErr) {
+            console.error(`[RECURRING] Could not delete Stripe draft ${stripeInvoice.id} after the invoice insert failed: ${describeError(delErr)}`);
+          }
+          throw insertError;
+        }
+        stage.localInvoiceCreated = true;
 
         // Save line item. Same tenant rule as the invoice above: company_id is
         // NOT NULL on invoice_line_items and the service-role default is NULL.
@@ -246,15 +305,41 @@ serve(async (req) => {
           unit_amount: amount,
           amount: amount,
         });
-        if (lineItemError) throw lineItemError;
+        if (lineItemError) {
+          // An invoice with a total and no line under it, and a Stripe draft
+          // for it. Both go, and the run reports the config.
+          const { data: undone, error: undoErr } = await supabase
+            .from("invoices")
+            .delete()
+            .eq("id", invoice.id)
+            .eq("company_id", cfg.company_id)
+            .eq("status", "draft")
+            .select("id");
+          if (undoErr) {
+            console.error(`[RECURRING] Could not remove invoice ${invoice.id} after its line item was refused: ${describeError(undoErr)}`);
+          } else if (undone && undone.length === 1) {
+            stage.localInvoiceRemoved = true;
+          }
+          try {
+            await stripe.invoices.del(stripeInvoice.id);
+            stage.stripeInvoiceRemoved = true;
+          } catch (delErr) {
+            console.error(`[RECURRING] Could not delete Stripe draft ${stripeInvoice.id} after the line item was refused: ${describeError(delErr)}`);
+          }
+          throw lineItemError;
+        }
 
         // Finalize and send via Stripe
+        let stripeFinalized = false;
         try {
-          const finalized = await stripe.invoices.finalizeInvoice(stripeInvoice.id);
+          // auto_advance on from here, so a sent invoice keeps Stripe's
+          // automatic reminders as it always has.
+          const finalized = await stripe.invoices.finalizeInvoice(stripeInvoice.id, { auto_advance: true });
+          stripeFinalized = true;
           if (finalized.status === "open") {
             await stripe.invoices.sendInvoice(stripeInvoice.id);
           }
-          await supabase
+          const { error: sentErr } = await supabase
             .from("invoices")
             .update({
               status: finalized.status === "paid" ? "paid" : "sent",
@@ -262,17 +347,27 @@ serve(async (req) => {
               amount_due: finalized.amount_due,
               amount_paid: finalized.amount_paid,
             })
-            .eq("id", invoice.id);
+            .eq("id", invoice.id)
+            .eq("company_id", cfg.company_id)
+            .eq("status", "draft");
+          if (sentErr) {
+            // Stripe has emailed the customer; the CRM still reads draft. It is
+            // still counted as generated, because it was billed and emailed.
+            const msg = `${cfg.id}: Stripe sent invoice ${invoice.id}, but it still reads Draft here (${describeError(sentErr)}); use Mark as: Sent on it, not Send, or the customer is emailed again`;
+            console.error(`[RECURRING] ${msg}`);
+            errors.push(msg);
+          }
         } catch (sendErr) {
-          console.log(`[RECURRING] Created invoice ${invoice.id} but failed to send: ${sendErr}`);
-          // Invoice is still created as draft
+          // The invoice exists, so the month stays claimed: billing the customer
+          // twice is worse than a draft the office can send. It was not sent,
+          // so it is reported and not counted as generated.
+          const msg = stripeFinalized
+            ? `${cfg.id}: invoice ${invoice.id} was finalized at Stripe, but Stripe's send failed (${describeError(sendErr)}). It is payable at Stripe and still reads Draft here. Stripe may already have emailed it if the account emails finalized invoices, so check Stripe before sending it from the invoice`
+            : `${cfg.id}: invoice ${invoice.id} was created but Stripe did not finalize it (${describeError(sendErr)}); it is a draft here and at Stripe and was not emailed. Send it from the invoice`;
+          console.error(`[RECURRING] ${msg}`);
+          errors.push(msg);
+          continue;
         }
-
-        // Mark as generated
-        await supabase
-          .from("recurring_invoice_configs")
-          .update({ last_generated_at: new Date().toISOString() })
-          .eq("id", cfg.id);
 
         console.log(`[RECURRING] Generated invoice for ${customer.name} - $${(amount / 100).toFixed(2)}`);
         generated++;
@@ -280,6 +375,25 @@ serve(async (req) => {
         const msg = describeError(err);
         console.error(`[RECURRING] Error processing config ${cfg.id}: ${msg}`);
         errors.push(`${cfg.id}: ${msg}`);
+        // Give the month back only when this pass left no invoice here or at
+        // Stripe, and only while the claim is still this run's own. A claim that
+        // never landed is not released.
+        if (claimedAt && claimAfterFailure(stage) === "release") {
+          const { data: released, error: releaseErr } = await supabase
+            .from("recurring_invoice_configs")
+            .update({ last_generated_at: cfg.last_generated_at ?? null })
+            .eq("id", cfg.id)
+            .eq("company_id", cfg.company_id)
+            .eq("last_generated_at", claimedAt)
+            .select("id");
+          if (releaseErr) {
+            const releaseMsg = `${cfg.id}: nothing was billed, but the month stays claimed (${describeError(releaseErr)})`;
+            console.error(`[RECURRING] ${releaseMsg}`);
+            errors.push(releaseMsg);
+          } else if (!released || released.length === 0) {
+            console.warn(`[RECURRING] ${cfg.id}: nothing was billed, and the month's claim had already changed, so it was left as it is`);
+          }
+        }
       }
     }
 

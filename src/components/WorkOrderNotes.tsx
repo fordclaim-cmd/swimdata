@@ -60,8 +60,19 @@ export default function WorkOrderNotes({ requestId }: { requestId: string }) {
   }
 
   async function remove(id: string) {
-    const { error } = await supabase.from("work_order_comments").delete().eq("id", id);
-    if (error) { toast.error("You can only delete your own notes"); return; }
+    // A delete that RLS refuses matches no rows and returns no error, so ask for
+    // the deleted row back and treat none as a refusal.
+    const { data, error } = await supabase
+      .from("work_order_comments")
+      .delete()
+      .eq("id", id)
+      .select("id");
+    if (error) { toast.error("Couldn't delete the note. Please try again."); return; }
+    if (!data?.length) {
+      toast.error("You can only delete your own notes");
+      queryClient.invalidateQueries({ queryKey: ["request-comments", requestId] });
+      return;
+    }
     queryClient.invalidateQueries({ queryKey: ["request-comments", requestId] });
   }
 

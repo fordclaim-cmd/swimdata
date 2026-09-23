@@ -107,7 +107,7 @@ const MONEY_GUARDS = [
     test: "src/test/edge-money/refund-ledger.test.ts",
     module: "supabase/functions/_shared/refund-ledger.ts",
     covers:
-      "a Stripe refund moves payments.refunded_cents to the cumulative figure and only the difference comes off the invoice (IP-05): other payments survive, a replay or the second writer records nothing, the fee share follows the surcharge, and a deposit is un-credited exactly once.",
+      "a Stripe refund moves payments.refunded_cents to the cumulative figure and only the difference comes off the invoice (IP-05): other payments survive, a replay or the second writer records nothing, the fee share follows the surcharge, a deposit is un-credited exactly once, and money the invoice never counted (a hosted payment on an invoice already paid) goes back before amount_paid moves (XC-06 review).",
   },
   {
     test: "src/test/edge-money/ledger-writers-wired.test.ts",
@@ -119,13 +119,91 @@ const MONEY_GUARDS = [
     test: "src/test/edge-money/ledger-writers-wired.test.ts",
     module: "supabase/functions/_shared/refund-ledger.ts",
     covers:
-      "charge.refunded and refund_charge go through the shared refund plan and un-credit deposits; no min() recompute.",
+      "charge.refunded and refund_charge go through the shared refund plan and un-credit deposits; no min() recompute; a refund of a linked row reads its invoice, then that invoice's ledger, and nets out uncounted money.",
   },
   {
     test: "src/test/edge-money/invoice-delete.test.ts",
     module: "supabase/functions/_shared/invoice-delete.ts",
     covers:
       "only an owner's draft with nothing paid and no payments row is deleted (IP-04); a draft is issued before any Stripe object can move its money and released only on a charge that moved nothing; sync never demotes an issued invoice; the edit screen offers Delete only where the rule allows it.",
+  },
+  {
+    test: "src/test/edge-money/deposit-approval.test.ts",
+    module: "supabase/functions/_shared/deposit-approval.ts",
+    covers:
+      "a paid deposit approves a quote that is sent OR viewed (QT-09), judged on the quote's deposit ledger rather than one payment; draft and every decided status are never approved; no deposit configured means the whole quote.",
+  },
+  {
+    test: "src/test/edge-money/deposit-approval-wiring.test.ts",
+    module: "supabase/functions/_shared/quote-deposit-approval.ts",
+    covers:
+      "the checkout and PaymentIntent webhook branches and portal confirm_deposit_payment approve through the shared writer after their ledger credit, on the already-recorded path too; the writer is a tenant-fenced compare-and-set on the approvable statuses.",
+  },
+  {
+    test: "src/test/edge-money/hosted-invoice-payments.test.ts",
+    module: "supabase/functions/_shared/hosted-invoice-payments.ts",
+    covers:
+      "a Stripe-hosted invoice's paid payments become payments rows (XC-06); an existing row by intent OR charge id is not booked twice and another company's is never counted; Stripe's amount_paid is netted of the refunds recorded on its own linked rows, so a late invoice.paid or Sync never writes a refunded invoice back to paid; void is held.",
+  },
+  {
+    test: "src/test/edge-money/ledger-writers-wired.test.ts",
+    module: "supabase/functions/_shared/hosted-invoice-ledger.ts",
+    covers:
+      "stripe-webhook invoice.paid and manage-invoices sync read the invoice, then the ledger, write by compare-and-set through the refund-netted settlement, and book the payments rows after; the ledger read is not company-filtered.",
+  },
+  {
+    test: "src/test/edge-money/invoice-lines.test.ts",
+    module: "supabase/functions/_shared/invoice-lines.ts",
+    covers:
+      "the wire lines are judged before any write (IP-15): no quantity of 0 or less, whole cents per line, no total below zero, and the total is the amount_due Create Invoice computes.",
+  },
+  {
+    test: "src/test/edge-money/invoice-send.test.ts",
+    module: "supabase/functions/_shared/invoice-send.ts",
+    covers:
+      "emailing an invoice marks only a draft sent and refuses void, written-off and refunded ones (IP-13); a Stripe twin is finalized only for a now-sent, unpaid invoice whose total it matches.",
+  },
+  {
+    test: "src/test/edge-money/invoice-sync.test.ts",
+    module: "supabase/functions/_shared/invoice-sync.ts",
+    covers:
+      "Sync keeps card fees, counter payments, write-offs and refunds recorded here (IP-16); a draft on either side keeps the local total; an issued invoice is never demoted to draft.",
+  },
+  {
+    test: "src/test/edge-money/invoice-write-off.test.ts",
+    module: "supabase/functions/_shared/invoice-write-off.ts",
+    covers:
+      "only a sent, part-paid or part-refunded invoice with a balance is written off (IP-41); a draft, void, paid, refunded or unknown status is refused; bad_debt is already done.",
+  },
+  {
+    test: "src/test/edge-money/invoice-writes-wired.test.ts",
+    module: "supabase/functions/manage-invoices/index.ts",
+    covers:
+      "update refuses a non-draft, a draft with money and an issued Stripe twin before any write, and replaces lines insert-then-compare-and-set-then-delete (IP-09, IP-15); create removes an invoice whose lines were refused; send_portal_email marks sent only after the email and finalizes the twin last (IP-13); finalize never overwrites the local total; sync writes only the merge, as a compare-and-set (IP-16); write_off refuses before Stripe and writes as a compare-and-set (IP-41); create refuses a job that is not this company's or is in the trash before Stripe or any write (XC-30).",
+  },
+  {
+    test: "src/test/edge-money/charge-invoice-link.test.ts",
+    module: "supabase/functions/_shared/charge-invoice-link.ts",
+    covers:
+      "a Stripe charge is linked to the CRM invoice its payments row names, never read from the Charge.invoice basil removed (IP-17); the transaction page and the charge list read the ledger, and refund_charge records the refund of a payments row with no invoice_id in the ledger only, never asking Stripe which invoice it paid.",
+  },
+  {
+    test: "src/test/edge-money/recurring-invoice-run.test.ts",
+    module: "supabase/functions/_shared/recurring-invoice-run.ts",
+    covers:
+      "the monthly invoice run bills only the caller's company for a person (XC-04), claims each config's month by compare-and-set before any Stripe call, creates a Stripe draft that cannot finalize or email itself, and gives the month back only when a failure left nothing behind.",
+  },
+  {
+    test: "src/test/edge-money/subscription-enrollment.test.ts",
+    module: "supabase/functions/_shared/subscription-enrollment.ts",
+    covers:
+      "a Checkout enrollment is recorded only for the event's tenant and a subscription-mode session (IP-06); basil item-level periods never throw; a monthly Price is reused only when it and its product are active.",
+  },
+  {
+    test: "src/test/edge-money/subscription-enrollment-wired.test.ts",
+    module: "supabase/functions/stripe-webhook/index.ts",
+    covers:
+      "the webhook records subscription_invite sessions before the settle gate, reads the customer and property inside the event's tenant and writes nothing on a mismatch (IP-06); both enrollment actions tag the subscription, return to pages the reader can open and reuse one Price per property.",
   },
 ];
 
@@ -175,6 +253,52 @@ const LEDGER_WRITER_FILES = [
   "supabase/functions/client-portal/index.ts",
   "supabase/functions/_shared/portal-payment-credit.ts",
   "supabase/functions/_shared/payment-emails.ts",
+  "supabase/functions/_shared/hosted-invoice-ledger.ts",
+];
+
+/**
+ * The files deposit-approval-wiring.test.ts reads BY PATH to prove every online
+ * deposit writer approves its quote through the shared rule (QT-09).
+ */
+const DEPOSIT_APPROVAL_FILES = [
+  "supabase/functions/stripe-webhook/index.ts",
+  "supabase/functions/client-portal/index.ts",
+  "supabase/functions/_shared/quote-deposit-approval.ts",
+];
+
+/**
+ * The files invoice-writes-wired.test.ts reads BY PATH to prove the invoice
+ * writers refuse before they write and check every write (IP-09, IP-13, IP-15,
+ * IP-16), and that the invoice page shows the refusals in words.
+ */
+const INVOICE_WRITER_FILES = [
+  "supabase/functions/manage-invoices/index.ts",
+  "supabase/functions/generate-recurring-invoices/index.ts",
+  "src/pages/InvoiceDetail.tsx",
+  "src/pages/CustomerDetail.tsx",
+];
+
+/**
+ * The files subscription-enrollment-wired.test.ts reads BY PATH to prove a
+ * monthly-billing enrollment is recorded by the webhook for its own tenant, and
+ * that its Checkout sessions return to pages the reader can open (IP-06).
+ */
+const ENROLLMENT_FILES = [
+  "supabase/functions/manage-invoices/index.ts",
+  "supabase/functions/stripe-webhook/index.ts",
+  "src/pages/Payments.tsx",
+  "src/App.tsx",
+];
+
+/**
+ * The files charge-invoice-link.test.ts reads BY PATH to prove a charge's
+ * invoice comes from the payments ledger and the screens show the CRM invoice,
+ * not a Stripe in_ id (IP-17).
+ */
+const CHARGE_LINK_FILES = [
+  "supabase/functions/manage-invoices/index.ts",
+  "src/pages/PaymentDetail.tsx",
+  "src/pages/Payments.tsx",
 ];
 
 for (const g of MONEY_GUARDS) {
@@ -199,6 +323,26 @@ for (const f of DELETE_GUARD_FILES) {
 for (const f of LEDGER_WRITER_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing ledger-writer file: ${f} -- ledger-writers-wired.test.ts reads it by path.`);
+  }
+}
+for (const f of DEPOSIT_APPROVAL_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing deposit-approval file: ${f} -- deposit-approval-wiring.test.ts reads it by path.`);
+  }
+}
+for (const f of INVOICE_WRITER_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing invoice-writer file: ${f} -- invoice-writes-wired.test.ts reads it by path.`);
+  }
+}
+for (const f of CHARGE_LINK_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing charge-link file: ${f} -- charge-invoice-link.test.ts reads it by path.`);
+  }
+}
+for (const f of ENROLLMENT_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing enrollment file: ${f} -- subscription-enrollment-wired.test.ts reads it by path.`);
   }
 }
 

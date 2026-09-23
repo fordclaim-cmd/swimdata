@@ -1,42 +1,74 @@
-/**
- * csvCell: one cell of an exported CSV.
- *
- * The work order export quoted only commas, quotes and newlines, so a customer
- * name or request title starting with = + - or @ opened in a spreadsheet as a
- * live formula. Some of that text is not the company's own: lead names arrive
- * from the public lead-intake form and work order titles from the client
- * portal.
- */
 import { describe, it, expect } from "vitest";
-import { csvCell } from "@/lib/csv";
+import { csvCell, csvLine, neutralizeCsvText, stripCsvFormulaGuard } from "@/lib/csv";
 
-describe("csvCell", () => {
-  it("makes a cell that would run as a formula show as text", () => {
-    expect(csvCell("=2+3 x")).toBe("'=2+3 x");
-    expect(csvCell("+1")).toBe("'+1");
-    expect(csvCell("-1")).toBe("'-1");
-    expect(csvCell("@SUM(A1)")).toBe("'@SUM(A1)");
-    expect(csvCell("\tx")).toBe("'\tx");
-    // A carriage return also needs quoting, so the prefix sits inside the quotes.
-    expect(csvCell("\rx")).toBe("\"'\rx\"");
+describe("csvCell, quoted always", () => {
+  it.each([
+    ["=SUM(A1)", `"'=SUM(A1)"`],
+    ["+cmd", `"'+cmd"`],
+    ["-2+3", `"'-2+3"`],
+    ["@x", `"'@x"`],
+    ["\tx", `"'\tx"`],
+    ["\rx", `"'\rx"`],
+  ])("puts a quote mark before %j so a spreadsheet reads it as text", (value, cell) => {
+    expect(csvCell(value)).toBe(cell);
   });
 
-  it("prefixes, then quotes, a formula that also carries quotes and commas", () => {
-    expect(csvCell('=HYPERLINK("http://e","y")')).toBe("\"'=HYPERLINK(\"\"http://e\"\",\"\"y\"\")\"");
+  it.each(["-45.00", "-3", "+18135550100", "42", "2026-09-16"])("leaves %j as it is, since a number cannot run", (value) => {
+    expect(csvCell(value)).toBe(`"${value}"`);
   });
 
-  it("quotes commas and newlines as before", () => {
-    expect(csvCell("a,b")).toBe('"a,b"');
-    expect(csvCell("line1\nline2")).toBe('"line1\nline2"');
-    expect(csvCell('say "hi"')).toBe('"say ""hi"""');
+  it("writes numbers, including negative ones, unchanged", () => {
+    expect(csvCell(-3)).toBe(`"-3"`);
+    expect(csvCell(0)).toBe(`"0"`);
   });
 
-  it("writes everything else exactly as stored", () => {
-    expect(csvCell(null)).toBe("");
-    expect(csvCell(undefined)).toBe("");
-    expect(csvCell(0)).toBe("0");
-    expect(csvCell("[2026-09-16 10:00] Joe: hi")).toBe("[2026-09-16 10:00] Joe: hi");
-    expect(csvCell("E2E plain")).toBe("E2E plain");
-    expect(csvCell("(561) 555-0100")).toBe("(561) 555-0100");
+  it.each([null, undefined, ""])("writes %j as an empty cell", (value) => {
+    expect(csvCell(value)).toBe(`""`);
   });
+
+  it("doubles an embedded quote", () => {
+    expect(csvCell('a"b')).toBe(`"a""b"`);
+  });
+});
+
+describe("csvCell, quoted when needed", () => {
+  it("leaves a plain value bare", () => {
+    expect(csvCell("plain", "when-needed")).toBe("plain");
+  });
+
+  it("quotes a value holding a comma, quote or line break", () => {
+    expect(csvCell("a,b", "when-needed")).toBe(`"a,b"`);
+    expect(csvCell('a"b', "when-needed")).toBe(`"a""b"`);
+    expect(csvCell("a\nb", "when-needed")).toBe(`"a\nb"`);
+  });
+
+  it("still guards a formula, quoting only if the text needs it", () => {
+    expect(csvCell("=x", "when-needed")).toBe("'=x");
+    expect(csvCell("=x,y", "when-needed")).toBe(`"'=x,y"`);
+  });
+});
+
+describe("csvLine", () => {
+  it("joins the cells with commas", () => {
+    expect(csvLine(["a", "=b", 3])).toBe(`"a","'=b","3"`);
+    expect(csvLine(["a", "b,c"], "when-needed")).toBe(`a,"b,c"`);
+  });
+});
+
+describe("stripCsvFormulaGuard", () => {
+  it("removes the guard neutralizeCsvText added", () => {
+    expect(stripCsvFormulaGuard("'=x")).toBe("=x");
+  });
+
+  it("leaves a value that merely starts with a quote mark alone", () => {
+    expect(stripCsvFormulaGuard("'hello")).toBe("'hello");
+    expect(stripCsvFormulaGuard("'-45")).toBe("'-45");
+  });
+
+  it.each(["=SUM(A1)", "+cmd", "-2+3", "@x", "\tx", "\rx", "-45.00", "-3", "+18135550100", "42", "2026-09-16", "plain", "'hello", ""])(
+    "reads %j back exactly as it was written",
+    (value) => {
+      expect(stripCsvFormulaGuard(neutralizeCsvText(value))).toBe(value);
+    },
+  );
 });

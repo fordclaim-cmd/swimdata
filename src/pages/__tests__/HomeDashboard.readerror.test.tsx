@@ -9,8 +9,10 @@
  *
  *   1. A read whose error was silently swallowed (expenses) must now stop the
  *      dashboard instead of printing `profit = revenue - 0` as fact.
- *   2. A read that ALREADY threw (the autopay/subscription exclusion sets go
- *      through paginateAll, which rethrows) must land on a visible error state.
+ *   2. A read that ALREADY threw (the paged reads -- outstanding invoices, the
+ *      pending-quote total, and the autopay/subscription exclusion sets when
+ *      that panel is on -- go through paginateAll, which rethrows) must land on
+ *      a visible error state.
  *      React Query does not hand a queryFn throw to an error boundary: it sets
  *      isError and leaves data undefined with isLoading false, so the old
  *      `if (isLoading || !data) return <spinner>` gate caught it and spun
@@ -147,11 +149,12 @@ describe("HomeDashboard — a failed read must not read as an empty tenant", () 
     expect(screen.queryByText(/receivables/i)).toBeNull();
   });
 
-  it("does not spin forever when the autopay exclusion set fails", async () => {
-    // customer_payment_methods feeds an EXCLUSION set. paginateAll rethrows, so
-    // this always threw -- and the old `isLoading || !data` gate turned the
-    // throw into a permanent loading spinner.
-    state.failures.customer_payment_methods = { message: "permission denied for table customer_payment_methods" };
+  it("does not spin forever when a paged read throws", async () => {
+    // Every outstanding invoice is read through paginateAll, which rethrows, so
+    // this leg rejects the whole batch -- and the old `isLoading || !data` gate
+    // turned such a throw into a permanent loading spinner. (The autopay
+    // exclusion set this case used to fail is not read while its panel is off.)
+    state.failures.invoices = { message: "permission denied for table invoices" };
     renderScreen();
 
     await screen.findByText(ERROR_TITLE);

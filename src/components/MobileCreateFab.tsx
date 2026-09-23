@@ -17,11 +17,26 @@ const hiddenRoutes = [
   "/reset-password",
 ];
 
+// A client's, lead's or pool's page draws its own record-scoped + in this same
+// corner, and a route's next-stop bar ends in its Optimize button there. The
+// global button rendered later at the same z-index, so it painted on top and
+// took the tap. None of these prefixes match the lists (/customers, /leads,
+// /routes/...).
 const hiddenPrefixes = [
   "/portal/",
   "/public/",
   "/request/",
   "/visit/",
+  "/customer/",
+  "/lead/",
+  "/location/",
+  "/route/",
+];
+
+const hiddenPatterns = [
+  /^\/requests\/(?!new)[^/]+/,
+  // Taking a payment or a deposit puts Charge and Save Payment under this corner.
+  /^\/(invoices|quotes)\/[^/]+\/collect-(payment|deposit)$/,
 ];
 
 const items = [
@@ -43,11 +58,10 @@ export default function MobileCreateFab() {
   if (loading) return null;
   if (!(isAdmin || isManager)) return null;
 
-
   if (
     hiddenRoutes.some((r) => location.pathname === r || location.pathname.startsWith(r + "?")) ||
     hiddenPrefixes.some((p) => location.pathname.startsWith(p)) ||
-    /^\/requests\/(?!new)[^/]+/.test(location.pathname)
+    hiddenPatterns.some((re) => re.test(location.pathname))
   ) {
     return null;
   }

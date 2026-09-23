@@ -72,7 +72,10 @@ export default function CollectPayment() {
   const [amounts, setAmounts] = useState<Record<string, number>>({});
   const [sort, setSort] = useState<{ field: SortField; dir: "asc" | "desc" }>({ field: "due_date", dir: "asc" });
   const [receiptOpen, setReceiptOpen] = useState(false);
-  const [receiptAmountCents, setReceiptAmountCents] = useState(0);
+  // What Save & Email Receipt just recorded, and a key minted for that payment,
+  // so the server can tell a second instalment of the same amount from a
+  // repeated press of Send Email (IP-36).
+  const [receipt, setReceipt] = useState<{ amountCents: number; key: string } | null>(null);
 
   // The invoice the user arrived from — it decides whose account we're on.
   const { data: anchor, isLoading: anchorLoading } = useQuery({
@@ -310,7 +313,10 @@ export default function CollectPayment() {
           allocations,
           method: savedMethod ? "saved" : paymentMethod,
           payment_method_id: savedMethod?.id,
-          save_payment_method: saveCard,
+          // Card Checkout only. A tick made on card used to ride along after
+          // switching to ACH or a saved method, and manage-invoices then kept a
+          // bank account the office never chose to keep (QT-20).
+          save_payment_method: paymentMethod === "card" && saveCard,
           origin: window.location.origin,
           note: nameOnCard ? `${methodLabel} — ${nameOnCard}` : undefined,
         },
@@ -370,7 +376,7 @@ export default function CollectPayment() {
       });
 
       if (emailReceipt && customer?.email) {
-        setReceiptAmountCents(settledCents);
+        setReceipt({ amountCents: settledCents, key: crypto.randomUUID() });
         setReceiptOpen(true);
       } else {
         navigate(`/invoices/${id}`);
@@ -389,6 +395,7 @@ export default function CollectPayment() {
   const handleSendReceipt = async (subject: string, body: string) => {
     if (!customer?.email) throw new Error("No customer email");
     if (!id) throw new Error("No invoice to receipt");
+    if (!receipt) throw new Error("No payment to receipt");
 
     // Was a direct enqueue_email RPC — a browser-chosen recipient and body
     // handed to Resend from the platform's verified domain. See
@@ -397,7 +404,10 @@ export default function CollectPayment() {
     const { data, error } = await supabase.functions.invoke("send-payment-receipt", {
       body: {
         invoice_id: id,
-        amount_cents: receiptAmountCents,
+        amount_cents: receipt.amountCents,
+        // One key per recorded payment. Pressing Send Email again for this
+        // payment reuses it and still sends once.
+        receipt_key: receipt.key,
         payment_method: methodLabel,
         subject,
         message: body,
@@ -683,7 +693,10 @@ export default function CollectPayment() {
                             <div className="ml-auto w-32">
                               <MoneyInput
                                 valueCents={amountFor(inv.id, inv.balance)}
-                                onChangeCents={(cents) => setAmounts((a) => ({ ...a, [inv.id]: Math.min(cents, inv.balance) }))}
+                                // The field owns the cap so it can show it (IP-44);
+                                // manage-invoices still refuses more than the balance.
+                                maxCents={inv.balance}
+                                onChangeCents={(cents) => setAmounts((a) => ({ ...a, [inv.id]: cents }))}
                                 disabled={!checked}
                                 className="h-9 text-right"
                               />
@@ -733,7 +746,8 @@ export default function CollectPayment() {
                         <div className="w-32">
                           <MoneyInput
                             valueCents={amountFor(inv.id, inv.balance)}
-                            onChangeCents={(cents) => setAmounts((a) => ({ ...a, [inv.id]: Math.min(cents, inv.balance) }))}
+                            maxCents={inv.balance}
+                            onChangeCents={(cents) => setAmounts((a) => ({ ...a, [inv.id]: cents }))}
                             disabled={!checked}
                             className="h-9 text-right"
                           />
@@ -748,22 +762,27 @@ export default function CollectPayment() {
         )}
       </div>
 
-      {/* ── Action bar ── */}
+      {/* ── Action bar ──
+          On a phone Cancel, Save & Email Receipt and Save Payment did not fit
+          in one row, so Save Payment ran off the right edge. Below sm the
+          receipt button shows only its icon (its name stays for screen
+          readers), and a long total wraps under Cancel instead. */}
       <div className="fixed inset-x-0 bottom-[calc(4.25rem+env(safe-area-inset-bottom))] md:bottom-0 z-30 border-t border-border bg-card/95 backdrop-blur supports-[backdrop-filter]:bg-card/80">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 py-3 md:px-6">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-4 py-3 sm:flex-nowrap sm:gap-3 md:px-6">
           <Button variant="outline" onClick={() => navigate(`/invoices/${id}`)}>Cancel</Button>
-          <div className="flex gap-2">
+          <div className="ml-auto flex gap-2">
             {isRecordMethod && (
               <Button
                 variant="outline"
                 onClick={() => handleCharge(true)}
                 disabled={charging || baseCents <= 0 || !customer?.email}
-                className="gap-2"
+                className="gap-2 px-3 sm:px-4"
               >
-                <Mail className="h-4 w-4" /> Save &amp; Email Receipt
+                <Mail className="h-4 w-4" />
+                <span className="sr-only sm:not-sr-only">Save &amp; Email Receipt</span>
               </Button>
             )}
-            <Button onClick={() => handleCharge(false)} disabled={charging || baseCents <= 0} className="gap-2 px-6">
+            <Button onClick={() => handleCharge(false)} disabled={charging || baseCents <= 0} className="gap-2 px-4 sm:px-6">
               {charging
                 ? <Loader2 className="h-4 w-4 animate-spin" />
                 : paymentMethod === "ach"
@@ -786,7 +805,7 @@ export default function CollectPayment() {
         onSend={handleSendReceipt}
         customerName={customerName}
         customerEmail={customer?.email || null}
-        amountFormatted={formatCents(receiptAmountCents)}
+        amountFormatted={formatCents(receipt?.amountCents ?? 0)}
         paymentMethod={methodLabel}
         invoiceNumber={0}
         companyName={companySettings?.company_name || DEFAULT_COMPANY_NAME}

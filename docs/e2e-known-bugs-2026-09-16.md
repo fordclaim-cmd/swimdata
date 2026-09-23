@@ -12,8 +12,10 @@ independent reviewers tried to refute it against the code and a rerun. Claims th
 refuted are not listed. The *Confidence* line says how each one survived. Claim ids
 (`T-…` from a failing test, `S-…` from code reading) match the markers in the specs.
 
-**154 bugs:** 7 critical, 44 high, 52 medium, 51 low. Duplicates were merged within each area,
-not across areas, so a few defects appear under two areas.
+**156 bugs:** 8 critical, 45 high, 52 medium, 51 low. Duplicates were merged within each area,
+not across areas, so a few defects appear under two areas. XC-31 and XC-32 were added on
+2026-09-17 while verifying the shell-dashboards-exports lane, from code reading and read-only
+production queries.
 
 Severity: *critical* means money moved or recorded wrong, data loss, cross-tenant exposure,
 or a core flow unusable. *high* means a wrong status or link, a missing guard on a real
@@ -30,6 +32,7 @@ money, security, migrations or a product decision.
 - **IP-05** (critical) Refunding one card charge wipes out the invoice's other payments
 - **QT-01** (critical) The Collect Deposit screen won't open for any quote
 - **XC-01** (critical) An invoice made from a job bills the quote's optional add-ons that the customer never chose
+- **XC-31** (critical) A pool's price is stored in dollars but the app reads it as cents, so most pools show, invoice and export 1/100 of their rate
 - **IP-06** (high) A monthly-billing invite completed by the homeowner is never recorded
 - **IP-07** (high) A portal bank payment that is still processing shows nothing and offers Pay again
 - **IP-08** (high) A refund that went out at Stripe but failed to book shows 'Refund failed', inviting a second refund
@@ -74,6 +77,7 @@ money, security, migrations or a product decision.
 - **XC-08** (high) Deleting a staff member who has clocked hours fails, but only after their jobs, team spots and activity history are already wiped
 - **XC-09** (high) Editing a work order and saving unlinks it from its pool
 - **XC-10** (high) Internal invoice notes, card-decline reasons and dispute details are shown to the homeowner
+- **XC-32** (high) After signing out, the next person to sign in on the same device is shown the previous person's cached lists, even from another company
 
 ## Work orders
 
@@ -97,7 +101,9 @@ The work order page still looks for an old 'location_id' field that no longer ex
 - **Claims:** `T-work-orders-6`, `S-wo-create`
 - **Tests:** e2e/work-orders.spec.ts:1759 [chromium] new work order form > Save refuses a work order with no client and no address
 
-### WO-03 · medium · On a phone, the app-wide + button covers the + on a client's or lead's page, so new records start without the client
+### ~~WO-03 · medium · On a phone, the app-wide + button covers the + on a client's or lead's page, so new records start without the client~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** The global + is no longer drawn on /customer/, /lead/, /location/ or /route/ pages, which put their own + (or, on a route, Optimize) in that corner. On a lead's page, Work Order now opens `/requests/new?lead=<id>` like Schedule Work Order, and Expense on the client and lead menus opens the new-expense form (`/expenses?new=1`). An owner on those pages uses the page's own + or the tab bar; the pool page's + still has no Work Order, Quote or Job entry. Marker removed; a mobile test for the lead's + was added.
 
 For owners and managers on a phone, the page's own + button, which fills in the client, sits exactly underneath the app-wide + button. Tapping + opens the general menu instead, so a new work order, quote, job or invoice starts with no client and the user has to find the client again. The client's own create menu can't be reached.
 
@@ -626,7 +632,9 @@ Ticking 'Schedule later' still puts the visit on today's route for the tech. The
 - **Fix:** When 'Schedule later' is ticked, do not create a dated visit: either hide the option or leave the job unscheduled with no visit, because visits.scheduled_date cannot be null. Remove the end date, end time and line-item inputs, or give them somewhere to be saved. After a dated visit is booked, set the job's scheduled_date and status if it was unscheduled. When the team upsert fails after the visit insert, say the visit was created and only the team did not save, or delete the visit before reporting the error. *(needs review)*
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `T-jobs-field-schedule-photos-17`, `S-chain-job-schedule-visit`, `S-jobs-schedule-visit`
-- **Tests:** e2e/jobs-field-schedule-photos.spec.ts: desktop › Schedule Visit: Schedule later, end time and line items, the team upsert, a failed team write, and a job with no property
+- **Tests:** e2e/jobs-field-schedule-photos.spec.ts: desktop › Schedule Visit: Schedule later keeps only the team, a booked visit schedules the job, a failed team write books nothing, and a job with no property
+- **Status (fix/schedule-routes):** Partly fixed. 'Schedule later' now saves only the team and books no visit. The end date, end time and line-item inputs are gone. The team is saved before the visit, so a failed team write books nothing. JB-20 went away with the line items.
+- **Open owner decision:** whether a booked visit should mark its job scheduled. Save does not write the job, so the job stays 'Unscheduled' with no date, and the test above keeps its marker for this part alone. Every route reader (My Routes, the tech route page, the Route Dashboard, the week prefetch, route_map_stops and the Schedule grid) treats a job with a lead and a date as a stop of its own, whether or not it has visits. Dating the job from Schedule Visit therefore has two costs. First, every booking puts two stops on the route: the visit and the job. All 47 undated production jobs have no lead, so each booking would also have to set one. Second, the job's stop outlives the visit. Bulk Move moves visits and skips job stops, and skipping or removing a visit leaves the job alone, so the technician is sent to an appointment that was moved or cancelled. A job whose lead is not on the visit's team gets that stop on its lead's route, on a day nobody gave them. If the owner accepts dating the job, every one of those readers must first drop a job's own stop while the job has any live job-linked visit. Hiding the stop only on the visit's day is not enough.
 
 ### JB-07 · medium · A technician can open the full job editor, rewrite any job and move it to the trash
 
@@ -1099,7 +1107,9 @@ On a phone, 'New Recurring' lives only in the desktop header, and the 'Create Re
 - **Claims:** `T-invoices-office-14`, `S-rp-invoices-recurring-phone`, `S-phone-invoices-list`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: phone › recurring tab: with a setup on file there is still a way to add one, and its actions stay on screen
 
-### IP-30 · medium · On a phone, the floating + button covers the Charge / Save Payment button
+### ~~IP-30 · medium · On a phone, the floating + button covers the Charge / Save Payment button~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** The + is hidden on /invoices/:id/collect-payment and /quotes/:id/collect-deposit, as it already was on the create screens. Collect Payment's action bar wraps below sm, and its Save & Email Receipt button shows only its icon there (its accessible name is unchanged), so Save Payment no longer runs off the screen. The spec's precondition changed from one + to none; the covered-point checks remain the assertion. Marker removed.
 
 The floating create (+) button isn't hidden on the Collect Payment screen and sits on top of the right end of its bottom action bar, where the Charge or Save Payment button is. Taps there open the create menu instead, and with a record method chosen, Save Payment is partly cut off at the screen edge.
 
@@ -1411,7 +1421,9 @@ Convert to Quote and Convert to Job stay in the work order's menus (desktop and 
 - **Claims:** `T-chain-conversions-money-15`, `S-chain-wo-to-quote`, `S-chain-wo-to-job`
 - **Tests:** e2e/chain-conversions-money.spec.ts > work order -> quote (desktop) > Convert to Quote carries the link and the property, should not leak the lead's contact lines, and should refuse a second conversion (chromium)
 
-### XC-12 · medium · Bulk-archiving a pool erases the service address from its finished, billed and trashed jobs, and Unarchive doesn't restore it
+### ~~XC-12 · medium · Bulk-archiving a pool erases the service address from its finished, billed and trashed jobs, and Unarchive doesn't restore it~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** Product decision (owner may override): bulk Archive now unassigns the pool only from live open jobs (unscheduled, scheduled, in_progress, not trashed); complete, invoiced, cancelled and trashed jobs keep their service address. The dialogs and toast say so, including that Unarchive does not reassign the open jobs it unassigned. Alternatives: drop the unlink entirely (relax chain-conversions-money.spec.ts's PATCH check) or cancel open jobs as client archive does. Production had nothing to restore (0 closed or trashed jobs with no pool). Marker removed.
 
 Archiving pools from the Pools list clears the pool from every job at that pool, including completed, invoiced and trashed ones, so past and billed work loses its service address for good. Unarchiving brings the pool back but not the job links. Archiving a single pool leaves jobs linked, so the two paths disagree.
 
@@ -1421,7 +1433,9 @@ Archiving pools from the Pools list clears the pool from every job at that pool,
 - **Claims:** `T-chain-conversions-money-23`
 - **Tests:** e2e/chain-conversions-money.spec.ts > archive cascades (desktop) > archiving pools should only unlink open work, and archiving the client should close its open quotes (chromium)
 
-### XC-13 · medium · Global Search finds almost nothing for office and read-only staff, and technicians can't find work orders assigned to them that have no pool
+### ~~XC-13 · medium · Global Search finds almost nothing for office and read-only staff, and technicians can't find work orders assigned to them that have no pool~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** Only technicians are fenced. A technician's Search reads work orders assigned to them as well as those at their pools, and scopes pools by any active route assignment (`route_assignments!inner`) instead of the view's oldest-assignment agent. Every Search cache key now carries the signed-in user, so one person's results are never served to the next sign-in on the device. Visibility note (owner may override): office and read-only seats now get company-wide Clients, Pools and Search results, as RLS and their role description allow; Quotes, Jobs and Invoices stay owner and dispatcher lists. The Customers.tsx and Pools.tsx hunks are separable if only the Search change is wanted. Marker removed; a desktop test for an office seat was added.
 
 Search treats everyone who isn't an owner or manager as a technician and limits them to their assigned pools. Office and read-only staff normally have no assigned pools, so their Clients and Work Orders results come back empty. Technicians only see work orders at their assigned pools, so one assigned to them at a customer's address with no pool can never be found.
 
@@ -1441,7 +1455,9 @@ The Read-only role is described as "Can view and run reports. Cannot change anyt
 - **Claims:** `T-roles-shell-dashboards-search-26`, `T-roles-shell-dashboards-search-27`, `S-rp-desktop-create-menu`, `S-rp-reporter-role-write-controls`, `S-roles-office-reporter-permission`
 - **Tests:** e2e/roles-shell-dashboards-search.spec.ts > role resolution in the browser > a read-only seat is not offered creates the database refuses (chromium); e2e/roles-shell-dashboards-search.spec.ts > read-only seat > is not offered writes the database refuses, and a refused status change is not reported as saved (chromium)
 
-### XC-15 · medium · Report CSV exports let text starting with = run as a spreadsheet formula
+### ~~XC-15 · medium · Report CSV exports let text starting with = run as a spreadsheet formula~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** New shared helper src/lib/csv.ts (`csvCell`, `csvLine`, `stripCsvFormulaGuard`) puts a ' before a cell starting with = + - @, tab or carriage return, leaving plain numbers alone. Reports, the report tabs, Clients, Invoices, the job-costs CSV, the product catalog and both admin import/export screens use it; the importers strip the guard so their own files read back exactly. WO-06 (Requests.tsx, work-orders lane) should import `csvLine` from src/lib/csv.ts rather than add its own helper. Marker removed. The Service Cost column in the admin and Import Data exports is still wrong for most pools, a separate unit defect filed as XC-31; the formula guard does not change it.
 
 Export Report puts each cell in quotes but doesn't neutralise a leading = + - or @. A work order title, job title or quote subject that starts with "=" runs as a live formula when the file is opened in Excel or Google Sheets. Homeowners can create work orders with any title from the client portal, so text from outside the company reaches the owner's spreadsheet.
 
@@ -1460,7 +1476,9 @@ Saving a job whose total price (or cost) is $0 sends an empty amount. The databa
 - **Confidence:** two independent reviewers. Found by code reading.
 - **Claims:** `S-chain-jobs-money-trigger`
 
-### XC-17 · medium · Technicians, office and read-only staff see the company's revenue, net profit and who owes money on Home
+### ~~XC-17 · medium · Technicians, office and read-only staff see the company's revenue, net profit and who owes money on Home~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** Product decision (owner may override): Home draws the line Quotes, Invoices and Payments already draw. Owners and dispatchers keep everything. Office, technician and read-only seats get no Revenue section, no list_payouts call, and a Workflow pipeline with its counts and links but no dollars. HomeDashboard passes the role into fetchHomeDashboard and its query key, so those seats no longer read invoices, expenses, quotes, jobs or work orders for Home at all, and owners no longer read the three visit counts only the technician card shows. This is presentation, not a fence: workflow_pipeline_summary and RLS still let every staff role read the cents and rows, on purpose (20260827120000_role_fence_in_the_database.sql). Left for the owner: managers still see Net Profit and Expenses on Home although Reports is admin-only, and the pipeline's Quotes and Invoices links still send the other roles to pages that bounce them back to Home. Marker removed.
 
 Home never checks the user's role before showing money. A technician sees company revenue, net profit, a receivables table naming the clients who owe the most, and pipeline dollar figures such as "Approved: 59 Quotes, $244k", even though the Quotes, Invoices, Payments and Reports pages all turn them away. Every Home load for those roles also calls the payouts function, which refuses them (403).
 
@@ -1528,7 +1546,9 @@ For a work order without a client, such as a walk-in lead, Convert to Job and Co
 - **Claims:** `T-chain-conversions-money-12`, `T-chain-conversions-money-13`, `S-wo-convert-to-quote`, `S-wo-convert-to-job`
 - **Tests:** e2e/chain-conversions-money.spec.ts > work order -> job (desktop and phone) > Convert to Job links and closes the work order, and should carry the problem, the booking and the assignee (chromium, mobile)
 
-### XC-24 · low · Home's Open items list doesn't mark partly paid invoices Past due
+### ~~XC-24 · low · Home's Open items list doesn't mark partly paid invoices Past due~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** OUTSTANDING (sent or partial) is now module-scope, and the Open items invoice row marks Past due with `OUTSTANDING.includes(inv.status)`. The same sent-only test in the uninvoiced-monthly exclusion (a customer with a partly paid invoice this month counted as unbilled) is fixed too; that panel is still switched off. src/pages/Index.tsx has the same logic but is not routed anywhere and was left alone. Covered by src/pages/__tests__/HomeDashboard.roles.test.tsx.
 
 The recent-invoices list in Open items includes partly paid invoices, but the red Past due marker only appears on invoices with status Sent. A late, partly paid invoice shows no marker, although the "N past due" count right below includes it.
 
@@ -1537,7 +1557,15 @@ The recent-invoices list in Open items includes partly paid invoices, but the re
 - **Confidence:** reviewers split, tiebreak confirmed. Found by code reading.
 - **Claims:** `S-chain-home-open-items`
 
-### XC-25 · low · Home's Open items section is turned on for two hardcoded people only, but its data loads for everyone
+### ~~XC-25 · low · Home's Open items section is turned on for two hardcoded people only, but its data loads for everyone~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).**
+- Product decision (owner may override): Open items is back on 9b5722e's role gate, so every tenant's owners and dispatchers see it. The two user ids, which matched 0 of 26 production accounts, are gone from src and e2e, and nobody else runs its reads.
+- Its figures are now database counts in workflow_pipeline_summary's buckets, not the lengths of capped or date-windowed lists: draft + sent + viewed quotes and their total (a narrow paged read), scheduled + in_progress and complete jobs not in the trash (head counts), and sent + partial invoices excluding voided and written-off. In My Pool Company the old rules would have printed 20 quotes / $61.1k, 64 active and 41 to invoice beside a pipeline showing 111 / $353.7k, 99 and 75. The five-row lists are for display only.
+- Overdue work orders keep Home's and the Work Orders page's rule, status new past scheduled_date. The held migration 20260917090000 (XC-19, fix/roles-db) moves the pipeline's Overdue to that same rule; until it is applied the pipeline still counts by due_date (141 against 1 in the demo tenant). This departs from the reviewed plan, which would have switched Home to due_date and put it against the XC-19 decision.
+- The Revenue > Upcoming drill footer reads the same active and completed figures and is corrected with it.
+- Alternative: delete the section and its reads, since it overlaps the pipeline. The spec's soft assertion would then have to accept a hidden section.
+- Marker removed.
 
 Open items (new and overdue work orders, pending quotes) appears only for two specific user ids, so no other company's owner ever sees it. Yet every Home load for every user still runs the database reads that only that section uses.
 
@@ -1577,7 +1605,9 @@ On a quote, Print or Save PDF asks for a new window, which the iOS app refuses, 
 - **Claims:** `T-roles-shell-dashboards-search-36`, `T-roles-shell-dashboards-search-38`, `S-rp-print-pdf-native`
 - **Tests:** e2e/roles-shell-dashboards-search.spec.ts > iOS shell print and download > Print or Save PDF on a quote tells the person something when no print window opens (mobile); e2e/roles-shell-dashboards-search.spec.ts > iOS shell print and download > the phone work order, job and invoice print entries exist and avoid window.print (mobile)
 
-### XC-29 · low · The Reports figure 'Avg days in stage' for Work Order to Quote grows whenever a converted work order is edited later
+### ~~XC-29 · low · The Reports figure 'Avg days in stage' for Work Order to Quote grows whenever a converted work order is edited later~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** Reports reads each work order with `quotes(created_at), jobs(created_at)` and times a conversion to the first quote or job made from it (new src/lib/work-order-conversion.ts). QuoteCreate and JobCreate record that link before they flip the order to converted, and nothing else converts one, so no column or migration was needed. Converted orders with nothing linked (46 of 57 in production, all seed data) are left out of the average rather than timed by their last edit; a job older than its order counts as 0 days. The Insights 'Lead conversion time' card shows this same work-order figure under a lead label; the label was not changed. New e2e: report exports > Work Order → Quote times a conversion to the quote it became, which runs the real embed through PostgREST before substituting the body.
 
 Time to conversion is measured as last-updated minus created. Any later change to a converted work order, such as a route-order write or an edit, moves its last-updated time, so the average overstates how long conversion took.
 
@@ -1595,6 +1625,30 @@ The invoice screen blocks a trashed job, but the invoice function doesn't check.
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `T-chain-conversions-money-21`, `S-chain-job-to-invoice`
 - **Tests:** e2e/chain-conversions-money.spec.ts > invoices against job state (desktop) > invoice outcomes: a deleted draft, a void invoice and a trashed job should each leave the job in the right state (chromium)
+
+### XC-31 · critical · A pool's price is stored in dollars but the app reads it as cents, so most pools show, invoice and export 1/100 of their rate
+
+The `locations` compat view projects a pool's price as `round(sa.rate_cents / 100.0, 2) as service_cost`, which is dollars, and its triggers write `rate_cents = round(service_cost * 100)`. The app reads and writes `service_cost` as cents everywhere. Production (read-only, 2026-09-17) has 1434 pools with a price; 1350 of them are between 0.01 and 999.99 (tenant b3e9ffcb 1107, 533b743b 231, a76a9451 12) and 84 are 1000 or more. For the 722 pools with an active agreement and invoices, the median invoice amount matches rate_cents read as true cents for 517 and matches a 100x rate for none, in every bucket (below and above 1000, touched before and after the 2026-08-02 compat cutover). So nearly all stored rates are true cents and the view is right to project dollars: the app shows a $150 pool as $1.50 and prefills invoices, forecasts and exports at 1/100. The screens that bill do the same. Payments' Subscribe and Payment link dialogs prefill the monthly price at 1/100 and send it as `price_override`, which manage-invoices bills exactly as entered, so an owner who accepts the prefill sets up a $1.60/month Stripe subscription for a $160 pool. The Recurring form on Invoices prefills 1/100 of the rate, saves it as the config's amount, and generate-recurring-invoices bills that amount every month. With no override, as from the enrollment link on InvoiceCreate, create_subscription and create_subscription_link bill `service_cost` read as cents: 1/100 of the rate, or a non-integer amount Stripe rejects. Rows the app writes itself store rate_cents 100x too large, and they can't be told apart from the rest by value.
+
+Nothing has been billed wrong yet (read-only, 2026-09-17). There are 0 recurring_invoice_configs rows. All 9 customer_subscriptions were created before the 2026-08-02 cutover (the newest on 2026-04-03), and none is under $10 (the smallest is $90.00). Of the 342 invoices created since 2026-08-02, none is under $10 and none is within a cent of 1/100 of its pool's active rate (232 of them have one). A Payment link that was generated but never completed leaves no row, but its Stripe Checkout session expires after 24 hours. So the cleanup is limited to the rate_cents rows the app wrote.
+
+- **Where:** supabase/migrations/20260802195011_baseline_08_locations_compat.sql:78 and 20260802150000_baseline_10_compat_views.sql:86 (the view and its triggers).
+  - Screens that bill: src/pages/Payments.tsx:1625 and :1633 (the Subscribe price prefill and its location label) and :1701 and :1709 (the Payment link price prefill and label). handleCreateSubscription (:441-443) and handleGenerateLink (:471-473) send that price as `price_override`, and supabase/functions/manage-invoices/index.ts bills it as entered: create_subscription at :2531-2535 and create_subscription_link at :2687-2691. Both fall back to `amountCents = location.service_cost` when there is no override, and both write the override back to `service_cost` at :2541-2542 and :2697-2698, which stores rate_cents 100x. src/pages/InvoiceCreate.tsx:667-686 (generateSubscriptionInvite, the enrollment link) sends no override, so it takes that fallback. src/pages/Invoices.tsx:688-690 prefills the Recurring amount, handleSaveRecurring (:447-461) saves it to recurring_invoice_configs.amount, and supabase/functions/generate-recurring-invoices/index.ts:157 (`const amount = cfg.amount`) bills it every month. src/pages/Invoices.tsx:660 links the uninvoiced list to `/invoices/new?amount=<service_cost>`, which src/pages/InvoiceCreate.tsx:64 and :519-534 read as cents and prefill as the line amount.
+  - Other readers and writers that treat it as cents: src/pages/CustomerDetail.tsx:458, 484, 1043, 1340, 1378, 1425, 2301; src/pages/LocationDetail.tsx:400, 953, 1375; src/pages/AddCustomer.tsx:275; src/pages/InvoiceCreate.tsx:515, 668; src/pages/Invoices.tsx:289, 657; src/pages/HomeDashboard.tsx:394, 594; src/components/reports/MonthlyForecastTab.tsx:73; src/lib/route-changes.ts:112 (the Growth and Churn fee); src/components/admin/AdminImportExport.tsx:605, 703, 729 and src/pages/ImportData.tsx:354, 554, 580; src/lib/property-write.ts:168-172 serviceCostToRateCents. supabase/functions/generate-recurring-invoices/index.ts:110 only selects `service_cost` along with the location and does not bill from it.
+- **Fix:** The owner picks one unit. Recommended: read `service_cost` as dollars at every reader, converting with `Math.round(x * 100)`, and drop the extra x100 at every writer (property-write, CustomerDetail, LocationDetail, AddCustomer, the imports, manage-invoices price_override), through one tested conversion helper. The alternative is to project cents from the view and fix the triggers. Either way it needs a held data migration for the rows the app wrote since 2026-08-02, found from audit or created_by data rather than by value, and a check of any subscription or invoice created from `service_cost`. Until that ships, a stopgap has to cover every screen that bills, not only create_subscription with no override. Stop prefilling the Subscribe, Payment link, Recurring and Invoices `amount=` prices from `service_cost`, so the owner types the price. Make create_subscription and create_subscription_link refuse to fall back to `service_cost` and stop writing `price_override` back to it; InvoiceCreate's enrollment link then needs a typed price or has to be hidden. Without that stopgap, the owner must not use Subscribe, Payment link, the enrollment link, Recurring, or the uninvoiced list's Create invoice until XC-31 ships. *(needs review)*
+- **Confidence:** code reading plus read-only production queries; no failing test yet.
+- **Claims:** `S-review-service-cost-units`
+
+### ~~XC-32 · high · After signing out, the next person to sign in on the same device is shown the previous person's cached lists, even from another company~~
+
+**Fixed 2026-09-17 (fix/shell-dashboards-exports).** AuthProvider now clears the React Query cache when an auth event names someone other than the person the cache was filled for, or nobody: a sign-out, or someone else signing in with no sign-out in between. It does this on the auth event rather than only in signOut(), because ForcePasswordChange and a revoked refresh token sign out without going through it. A token refresh for the same person, and a refresh that fails out of signal, keep the cache. Search's user-scoped query keys (XC-13) stay as a second fence. New unit test src/hooks/__tests__/useAuth.cache-handover.test.tsx; no e2e, since proving it end to end needs a second company's sign-in in the same tab.
+
+The app keeps one query cache for the life of the tab (data fresh for 5 minutes, kept for 15), and signing in does not reload the page. Sign-out wiped the offline caches, the outboxes and the cached role and company, but never the query cache, and most lists key their cache by what they show rather than by who is looking. On a shared tablet or office PC, company A's owner signs out, a user of company B signs in within a couple of minutes in the same tab, and /customers renders A's whole client list from cache with no refetch, because the data is still fresh. Any page with a static key does the same until its data goes stale. High rather than critical: it is a cross-tenant exposure, but it needs the same browser tab on a shared device within the stale window.
+
+- **Where:** src/lib/query-client.ts (the singleton cache, staleTime 5 min, gcTime 15 min). src/App.tsx:600-610 mounts one QueryClientProvider above AuthProvider. src/hooks/useAuth.tsx: signOut (246-302 before the fix) never cleared it, and the onAuthStateChange handler (199-211) only set state. src/pages/Auth.tsx signs in with signInWithPassword and no reload. src/components/ForcePasswordChange.tsx:130 calls supabase.auth.signOut() directly. src/pages/Customers.tsx:299 and :306 key the client list `["customers-with-locations", "records" | "properties"]` with staleTime 2 min.
+- **Fix:** Clear the query cache in AuthProvider's auth handler when the user id changes from a known person to someone else or nobody. *(safe)*
+- **Confidence:** code reading.
+- **Claims:** `S-review-query-cache-signout`
 
 ## Contested claims with no bug entry
 

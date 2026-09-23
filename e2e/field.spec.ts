@@ -143,9 +143,11 @@ async function techStops(page: Page): Promise<{ techId: string | null; stops: St
   const techId = profiles[0]?.id ?? null;
   if (!techId) return { techId: null, stops: [], extrasCount: 0 };
 
+  // MyRoutes leaves cancelled visits off the board (a moved route's parked
+  // rows, a trashed job's visits), so the oracle does too.
   const rows = (await restSelect(
     page,
-    `visits?agent_id=eq.${techId}&scheduled_date=eq.${today()}` +
+    `visits?agent_id=eq.${techId}&scheduled_date=eq.${today()}&status=neq.cancelled` +
       `&select=id,status,property_id,started_at,navigated_at,locations(address,customers(name))` +
       `&order=route_order.asc,id.asc`,
   )) as Array<Record<string, any>>;
