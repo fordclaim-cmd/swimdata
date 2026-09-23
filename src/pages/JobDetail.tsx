@@ -57,6 +57,7 @@ import { JobPhotos } from "@/components/JobPhotos";
 import ScheduleVisitDialog from "@/components/ScheduleVisitDialog";
 import ActivityFeedSheet from "@/components/ActivityFeedSheet";
 import { completedAtOnStatusChange, jobNeedsInvoice } from "@/lib/job-status";
+import { saveCsv } from "@/lib/save-file";
 import { openTimeEntryKey } from "@/hooks/useOpenJobTimeEntry";
 import { JOB_ACTION_UNAVAILABLE } from "@/components/job/job-action-reasons";
 import { jobQuoteTotals } from "@/lib/job-quote-totals";
@@ -1631,14 +1632,12 @@ export default function JobDetail() {
       ]);
     }
     const csv = rows.map((r) => r.map(csvCell).join(",")).join("\r\n");
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `job-${job?.job_number ?? id}-costs.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-  }, [lineItems, expenseRows, timeEntries, job?.job_number, id]);
+    // Through saveCsv, not a bare <a download>: the iOS app ignores that, so
+    // the button did nothing there.
+    void saveCsv(csv, `job-${job?.job_number ?? id}-costs.csv`).then((ok) => {
+      if (!ok) toast({ title: "Couldn't save the CSV", variant: "destructive" });
+    });
+  }, [lineItems, expenseRows, timeEntries, job?.job_number, id, toast]);
 
   /* ── More menu ─────────────────────────────────────────────────────────── */
   const moreActions = useMemo<JobMoreAction[]>(() => {
