@@ -82,6 +82,28 @@ export function invoiceBalanceCents(inv: InvoiceListRow): number {
   return Math.max(0, (inv.amount_due || 0) - (inv.amount_paid || 0));
 }
 
+/**
+ * What Online Payments' Receivables card shows: the cents still owed and how
+ * many invoices owe it. The query fetches every payable status, and most
+ * part-refunded invoices owe nothing, so the count takes only rows with a
+ * balance; otherwise "N outstanding invoices" would list invoices the dollar
+ * figure leaves out (IP-50 review).
+ */
+export function outstandingReceivables(
+  rows: readonly Pick<InvoiceListRow, "amount_due" | "amount_paid">[],
+): { cents: number; count: number } {
+  let cents = 0;
+  let count = 0;
+  for (const r of rows) {
+    const owed = Math.max(0, (r.amount_due || 0) - (r.amount_paid || 0));
+    if (owed > 0) {
+      cents += owed;
+      count += 1;
+    }
+  }
+  return { cents, count };
+}
+
 function isOverdue(inv: InvoiceListRow, todayIso: string): boolean {
   // Date-only: an invoice goes past due after its due day ends, in local time.
   return !!inv.due_date && String(inv.due_date).slice(0, 10) < todayIso;

@@ -252,8 +252,13 @@ describe("office balance reads use PAYABLE_INVOICE_STATUSES", () => {
 
   it("Online Payments' Receivables counts part-refunded invoices", () => {
     const tab = read("src/pages/settings/OnlinePaymentsTab.tsx");
-    const q = sliceFrom(tab, "// Receivables come from", "receivablesCents");
+    const q = sliceFrom(tab, "// Receivables come from", "outstandingReceivables(");
     expect(q).toContain('.in("status", [...PAYABLE_INVOICE_STATUSES])');
     expect(q).not.toContain('["sent", "partial"]');
+    // Most part-refunded invoices owe nothing, so the "N outstanding invoices"
+    // count comes from the balance-filtered rows, not every row fetched.
+    expect(tab).toContain("outstandingReceivables(invs || [])");
+    expect(tab).toContain("receivableCount: receivables.count");
+    expect(tab).not.toContain("receivableCount: (invs || []).length");
   });
 });

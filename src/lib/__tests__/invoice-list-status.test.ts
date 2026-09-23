@@ -11,6 +11,7 @@ import {
   isAwaitingPayment,
   matchesInvoiceSearch,
   matchesInvoiceStatusFilter,
+  outstandingReceivables,
   type InvoiceListRow,
 } from "@/lib/invoice-list-status";
 
@@ -222,5 +223,22 @@ describe("matchesInvoiceSearch", () => {
     const HERE = path.dirname(fileURLToPath(import.meta.url));
     const page = readFileSync(path.resolve(HERE, "..", "..", "pages", "Invoices.tsx"), "utf8");
     expect(page).toContain("matchesInvoiceSearch(inv, searchQuery)");
+  });
+});
+
+describe("outstandingReceivables (IP-50 review)", () => {
+  it("counts and sums only invoices that still owe money", () => {
+    const rows = [
+      { amount_due: 10000, amount_paid: 2500 }, // partial: owes 75.00
+      { amount_due: 5000, amount_paid: 0 }, // sent: owes 50.00
+      { amount_due: 8000, amount_paid: 8000 }, // partially_refunded, settled: owes nothing
+      { amount_due: 3000, amount_paid: 4000 }, // overpaid: never negative, never counted
+    ];
+    expect(outstandingReceivables(rows)).toEqual({ cents: 12500, count: 2 });
+  });
+
+  it("a part-refunded invoice with no balance adds to neither figure", () => {
+    expect(outstandingReceivables([{ amount_due: 8000, amount_paid: 8000 }])).toEqual({ cents: 0, count: 0 });
+    expect(outstandingReceivables([{ amount_due: null, amount_paid: null }])).toEqual({ cents: 0, count: 0 });
   });
 });
