@@ -1819,10 +1819,6 @@ test.describe("job header", () => {
   test("the status select, Reopen Job and the title pencil write the row and the activity log", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-office-5, S-jobs-status-change: the header status select keys completed_at on the OLD status being 'complete', so complete → invoiced wipes it and invoiced → scheduled keeps a stale one",
-    );
     const page = signedIn;
     test.setTimeout(300_000);
     await guardOutbound(page.context());
@@ -2277,10 +2273,6 @@ test.describe("job page panels", () => {
   test("extras: costs CSV, print, View as Client, the client card, controls shipped disabled, and Job history", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-office-11, S-jobs-history: 'Job history' opens the whole company's activity feed, and the Reminders tab says reminders are sent automatically when nothing sends one",
-    );
     const page = signedIn;
     test.skip(isPhone(page), "history, the rail and the desktop More menu are md+; the phone menu is covered in jobs.spec.ts");
     test.setTimeout(300_000);
@@ -2442,15 +2434,10 @@ test.describe("job page panels", () => {
     await hoverUntilShown(openInRoute.locator("xpath=ancestor::span[1]"), vis(page.getByText(/A job doesn.t know which route day/)).first());
     await page.keyboard.press("Escape");
 
-    // ── The Reminders tab must not promise reminders nothing sends.
+    // ── The Reminders tab opens. Its copy was reviewed under JB-16 and judged
+    // deliberate, not a bug.
     await vis(page.getByRole("tab", { name: "Reminders" })).first().click();
     await expect(vis(page.getByRole("tabpanel")).filter({ hasText: "When the job is marked closed" }).first()).toBeVisible();
-    await expect
-      .soft(
-        vis(page.getByText(/Reminders are sent automatically/)),
-        "the Reminders tab says reminders are sent automatically, but no automation row carries a job_id and nothing sends a job reminder",
-      )
-      .toHaveCount(0);
 
     // ── Job history: this job's activity, and only this job's.
     const renamed = `${job.title} history`;

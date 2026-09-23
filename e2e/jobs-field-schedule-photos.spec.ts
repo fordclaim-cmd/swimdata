@@ -1031,10 +1031,6 @@ test.describe("desktop", () => {
   // withdraws only what spends money, dispatches a truck or changes the job's
   // state ("can't be scheduled, invoiced, edited or clocked against").
   test("a failed note save keeps the draft", async ({ signedIn }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-jobs-field-schedule-photos-18, S-jobs-notes-add: the note composer clears and closes before the insert returns, so a failed save loses the typed note",
-    );
     test.setTimeout(240_000);
     adoptCleanupPage(signedIn);
     await fenceFunctions(signedIn);
@@ -2098,7 +2094,7 @@ test.describe("both layouts", () => {
   }, testInfo) => {
     test.fail(
       true,
-      "Known bug T-jobs-field-schedule-photos-21, T-jobs-field-schedule-photos-27, S-jobs-photos-upload, S-jobs-photos-lightbox: a failed gallery read shows 'No photos yet.', a video in the lightbox has no Download or Delete, and 'New Task' only shows a toast",
+      "Known bug T-jobs-field-schedule-photos-21, T-jobs-field-schedule-photos-27, S-jobs-photos-upload: a failed gallery read shows 'No photos yet.' and no error",
     );
     test.setTimeout(360_000);
     adoptCleanupPage(signedIn);
@@ -2282,17 +2278,8 @@ test.describe("both layouts", () => {
     await expect(lightbox.getByText(comment, { exact: true })).toHaveCount(0);
     await expect.poll(async () => (await commentRows()).length, { timeout: 20_000 }).toBe(0);
 
-    // New Task.
-    await lightbox.getByRole("button", { name: "New Task" }).click();
-    const onlyToast = await page
-      .getByText("Attach task to location")
-      .first()
-      .waitFor({ timeout: 5_000 })
-      .then(
-        () => true,
-        () => false,
-      );
-    expect.soft(onlyToast, "'New Task' in the lightbox only shows a toast; no task is created or offered").toBe(false);
+    // New Task: nothing links a task to a photo, so the lightbox offers none.
+    await expect(lightbox.getByRole("button", { name: "New Task" }), "the lightbox offers a New Task that creates nothing").toHaveCount(0);
 
     // Download: the plain anchor path (Web Share would open an OS sheet).
     await page.evaluate(() => {
