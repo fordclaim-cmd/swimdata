@@ -185,6 +185,15 @@ describe("get_invoice answers with a homeowner's columns only", () => {
   });
 });
 
+describe("list_quotes answers with the quote number the office uses (QT-23)", () => {
+  it("selects quote_number and no `*`", () => {
+    const parsed = parseSelect(selectAfterFrom(portalAction("list_quotes"), "quotes", "list_quotes"));
+    expect(parsed.columns).not.toContain("*");
+    for (const c of ["id", "quote_number", "subject", "status", "amount_total"]) expect(parsed.columns).toContain(c);
+    for (const c of QUOTE_OFFICE_ONLY) expect(parsed.columns).not.toContain(c);
+  });
+});
+
 describe("the select parser this file trusts", () => {
   it("splits top-level columns from an embed's, and sees a star", () => {
     expect(parseSelect("*, invoice_line_items(*)")).toEqual({ columns: ["*"], embeds: { invoice_line_items: ["*"] } });

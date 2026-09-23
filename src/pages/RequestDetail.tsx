@@ -28,6 +28,7 @@ import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { RequestPhotos } from "@/components/RequestPhotos";
 import WorkOrderNotes from "@/components/WorkOrderNotes";
 import WorkOrderCustomFields from "@/components/WorkOrderCustomFields";
+import { REQUEST_TYPE_CONFIG, canonicalWorkOrderType, requestTypeConfigFor } from "@/lib/request-types";
 
 // Parse a YYYY-MM-DD string as a local date (avoid UTC offset shifting to previous day)
 const parseLocalDate = (value: string) => {
@@ -36,16 +37,6 @@ const parseLocalDate = (value: string) => {
   const [y, m, d] = datePart.split("-").map(Number);
   if (!y || !m || !d) return new Date(value);
   return new Date(y, m - 1, d);
-};
-
-const requestTypeConfig: Record<string, { label: string; color: string; dot: string }> = {
-  "Service Call": { label: "Service Call", color: "bg-blue-50 text-blue-700 border-blue-200", dot: "bg-blue-500" },
-  "New Client Pool Inspection": { label: "New Client Pool Inspection", color: "bg-emerald-50 text-emerald-700 border-emerald-200", dot: "bg-emerald-500" },
-  "Paid Pool Inspection": { label: "Paid Pool Inspection", color: "bg-teal-50 text-teal-700 border-teal-200", dot: "bg-teal-500" },
-  "Plaster and Tile Inspection": { label: "Plaster and Tile Inspection", color: "bg-indigo-50 text-indigo-700 border-indigo-200", dot: "bg-indigo-500" },
-  "Repair": { label: "Repair", color: "bg-amber-50 text-amber-700 border-amber-200", dot: "bg-amber-500" },
-  "Pool Startup": { label: "Pool Startup", color: "bg-purple-50 text-purple-700 border-purple-200", dot: "bg-purple-500" },
-  "Filter Clean": { label: "Filter Clean", color: "bg-cyan-50 text-cyan-700 border-cyan-200", dot: "bg-cyan-500" },
 };
 
 // Statuses a user can pick manually.
@@ -340,7 +331,8 @@ export default function RequestDetail() {
 
   const startEditing = () => {
     setEditTitle(request.title || "");
-    setEditType(request.work_order_type || "");
+    // A legacy spelling ("service", "repair") opens on its listed option (WO-17).
+    setEditType(canonicalWorkOrderType(request.work_order_type) ?? request.work_order_type ?? "");
     setEditDescription(request.description || "");
     setEditAssignedTo(request.assigned_to || "");
     setEditScheduledDate(request.scheduled_date || "");
@@ -398,6 +390,8 @@ export default function RequestDetail() {
       : null);
   const status = statusConfig[request.status] || { label: request.status, color: "bg-muted" };
 
+  const typeBadge = requestTypeConfigFor(request.work_order_type);
+
   const copyPhone = (phone: string) => {
     navigator.clipboard.writeText(phone);
     toast.success("Phone number copied");
@@ -415,10 +409,10 @@ export default function RequestDetail() {
         {/* Action buttons row */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
-            {request.work_order_type && requestTypeConfig[request.work_order_type] && (
-              <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${requestTypeConfig[request.work_order_type].color}`}>
-                <span className={`h-2 w-2 rounded-full ${requestTypeConfig[request.work_order_type].dot}`} />
-                {requestTypeConfig[request.work_order_type].label}
+            {typeBadge && (
+              <div className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border ${typeBadge.color}`}>
+                <span className={`h-2 w-2 rounded-full ${typeBadge.dot}`} />
+                {typeBadge.label}
               </div>
             )}
           </div>
@@ -540,7 +534,7 @@ export default function RequestDetail() {
                       <SelectValue placeholder="Select type..." />
                     </SelectTrigger>
                     <SelectContent>
-                      {Object.entries(requestTypeConfig).map(([key, cfg]) => (
+                      {Object.entries(REQUEST_TYPE_CONFIG).map(([key, cfg]) => (
                         <SelectItem key={key} value={key}>
                           <span className="flex items-center gap-2">
                             <span className={`h-2 w-2 rounded-full ${cfg.dot}`} />

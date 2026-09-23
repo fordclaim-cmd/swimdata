@@ -26,7 +26,9 @@ import {
   portalQuoteAnswerable,
   portalQuoteDepositOnFile,
   portalQuoteHidden,
+  portalQuoteListGroup,
 } from "../../../supabase/functions/_shared/portal-quote-answer";
+import { quoteDisplayNumber, quoteLineParts, quoteTotalsBreakdown } from "../../../supabase/functions/_shared/quote-lines";
 
 const FN_URL = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/client-portal`;
 const ANON = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY as string;
@@ -938,18 +940,13 @@ function QuotesList({ token, onOpen }: { token: string; onOpen: (id: string) => 
   useEffect(() => { call(token, "list_quotes").then((r) => setItems(r.quotes)); }, [token]);
   if (!items) return <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />;
 
-  const classify = (q: any): "approved" | "awaiting" | "converted" | "archived" => {
-    const s = (q.status || "").toLowerCase();
-    if (s === "approved") return "approved";
-    if (s === "converted" || s === "accepted") return "converted";
-    if (s === "archived" || s === "rejected" || s === "expired") return "archived";
-    return "awaiting";
-  };
   // A draft is the office still working on it (QT-08). list_quotes leaves them
   // out now; this holds against a deployment of it that still sends them.
   const visible = items.filter((q) => !portalQuoteHidden(q.status));
-  const groups: Record<string, any[]> = { approved: [], awaiting: [], converted: [], archived: [] };
-  visible.forEach((q) => groups[classify(q)].push(q));
+  // A declined quote has its own section; it used to be filed under Awaiting
+  // Response, as if the homeowner had not answered (QT-23).
+  const groups: Record<string, any[]> = { approved: [], awaiting: [], converted: [], declined: [], archived: [] };
+  visible.forEach((q) => groups[portalQuoteListGroup(q.status)].push(q));
 
   const fmtDate = (d: string) =>
     new Date(d).toLocaleDateString("en-US", { month: "short", day: "2-digit", year: "numeric" });
@@ -958,11 +955,12 @@ function QuotesList({ token, onOpen }: { token: string; onOpen: (id: string) => 
     approved: { label: "Approved", color: "text-success" },
     awaiting: { label: "Awaiting Response", color: "text-warning-on-surface" },
     converted: { label: "Converted", color: "text-info-on-surface" },
+    declined: { label: "Declined", color: "text-muted-foreground" },
     archived: { label: "Archived", color: "text-muted-foreground" },
   };
 
   const Card = ({ q }: { q: any }) => {
-    const num = q.id.slice(0, 8).toUpperCase();
+    const num = quoteDisplayNumber(q.quote_number, q.id);
     const loc = q.location;
     return (
       <button
@@ -1004,7 +1002,7 @@ function QuotesList({ token, onOpen }: { token: string; onOpen: (id: string) => 
       <h1 className="text-2xl font-bold mb-6">Your quotes</h1>
       {visible.length === 0 && <p className="text-sm text-muted-foreground">No quotes yet.</p>}
       <div className="space-y-8">
-        {(["approved", "awaiting", "converted", "archived"] as const).map((key) =>
+        {(["approved", "awaiting", "converted", "declined", "archived"] as const).map((key) =>
           groups[key].length === 0 ? null : (
             <section key={key}>
               <h2 className={`text-lg font-bold mb-3 ${sectionTitles[key].color}`}>
@@ -1199,6 +1197,14 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise, bankRefused
   const cust = data.customer || {};
   const dep = data.deposit || { required_cents: 0, paid_cents: 0, remaining_cents: 0 };
   const needsDeposit = dep.required_cents > 0;
+  // Subtotal, discount and tax, rebuilt the way the office wrote them, so the
+  // lines visibly add up to the Total the homeowner is asked to approve (QT-23).
+  const totals = quoteTotalsBreakdown({
+    lines: q.quote_line_items || [],
+    amountTotalCents: Number(q.amount_total) || 0,
+    discountCents: Number(q.discount_amount) || 0,
+    taxRate: Number(q.tax_rate) || 0,
+  });
   const remainingCents = Number(dep.remaining_cents) || 0;
   // What the deposit panel shows, in the shared order: settled money first, then
   // a bank payment still clearing (never "received" while the bank can return
@@ -1249,7 +1255,7 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise, bankRefused
         <div className="bg-card border rounded-xl p-6">
           <div className="flex items-start justify-between mb-4">
             <div>
-              <div className="text-xs text-muted-foreground">Quote #{q.id.slice(0, 8).toUpperCase()}</div>
+              <div className="text-xs text-muted-foreground">Quote #{quoteDisplayNumber(q.quote_number, q.id)}</div>
               <h1 className="text-xl font-bold mt-1">{q.subject || "Quote"}</h1>
             </div>
             <span className="text-xs px-2 py-0.5 rounded-full bg-muted text-foreground capitalize">{q.status}</span>
@@ -1268,18 +1274,38 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise, bankRefused
           <table className="w-full mt-4 text-sm">
             <thead><tr className="text-xs text-muted-foreground border-b"><th className="text-left py-2">Product / Service</th><th className="text-right">Qty.</th><th className="text-right">Unit Price</th><th className="text-right">Total</th></tr></thead>
             <tbody>
-              {(q.quote_line_items || []).map((li: any) => (
+              {(q.quote_line_items || []).map((li: any) => {
+                // The stored description carries a "[OPTIONAL] " storage prefix
+                // on an add-on the total leaves out; the homeowner reads the
+                // name and detail, and a plain note that it is not included
+                // (QT-23). Name and detail stay in one element so the line
+                // reads as one phrase.
+                const part = quoteLineParts(li.description);
+                return (
                 <tr key={li.id} className="border-b last:border-none align-top">
-                  <td className="py-3"><div className="font-semibold">{li.description}</div></td>
+                  <td className="py-3">
+                    <div><span className="font-semibold">{part.name}</span>{part.detail && <span className="text-muted-foreground">: {part.detail}</span>}</div>
+                    {part.optional && <div className="text-xs text-muted-foreground italic">Optional, not included in the total</div>}
+                  </td>
                   <td className="text-right">{li.quantity}</td>
                   <td className="text-right">{money(li.unit_amount)}</td>
                   <td className="text-right">{money(li.amount)}</td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
           <div className="flex justify-end mt-4 pt-3 border-t">
             <div className="w-64 space-y-1 text-sm">
+              {totals.reconciles && (
+                <div className="flex justify-between"><span className="text-muted-foreground">Subtotal</span><span>{money(totals.subtotalCents)}</span></div>
+              )}
+              {totals.discountCents > 0 && (
+                <div className="flex justify-between"><span className="text-muted-foreground">Discount</span><span>-{money(totals.discountCents)}</span></div>
+              )}
+              {totals.taxRate > 0 && (
+                <div className="flex justify-between"><span className="text-muted-foreground">Tax ({totals.taxRate}%)</span><span>{money(totals.taxCents)}</span></div>
+              )}
               <div className="flex justify-between"><span className="text-muted-foreground">Total</span><span className="font-bold">{money(q.amount_total)}</span></div>
               {needsDeposit && (
                 <>
@@ -1292,6 +1318,12 @@ function QuoteView({ token, quoteId, onBack, company, stripePromise, bankRefused
             </div>
           </div>
           {q.notes && <div className="mt-6 pt-4 border-t text-sm whitespace-pre-wrap text-muted-foreground">{q.notes}</div>}
+          {q.contract_text && (
+            <div className="mt-6 pt-4 border-t text-sm">
+              <div className="font-semibold mb-1">Contract / Disclaimer</div>
+              <div className="whitespace-pre-wrap text-muted-foreground">{q.contract_text}</div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -1613,11 +1645,17 @@ function WalletView({ token, company, stripePromise }: { token: string; company:
   const [clientSecret, setClientSecret] = useState<string | null>(null);
   const [loadingIntent, setLoadingIntent] = useState(false);
   const [intentError, setIntentError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const refresh = () =>
-    call(token, "wallet")
-      .then((r) => setItems(r.methods))
-      .catch(() => setItems([]));
+  // A failed read used to set an empty list, which tells the homeowner their
+  // saved card is gone, so they enter it again (IP-42). It says the read failed
+  // instead, and keeps whatever list was last shown.
+  const refresh = () => {
+    setLoadError(null);
+    return call(token, "wallet")
+      .then((r) => setItems(r.methods || []))
+      .catch(() => setLoadError("Could not load your saved payment methods."));
+  };
 
   // A fresh SetupIntent for the add form: on load, after a save, and after a
   // method that was not confirmed, so trying again does not start from the
@@ -1652,6 +1690,13 @@ function WalletView({ token, company, stripePromise }: { token: string; company:
     <div className="max-w-3xl mx-auto">
       <h1 className="text-3xl font-bold mb-1">Your payment methods</h1>
       <p className="text-sm text-muted-foreground mb-6">Add a payment method to be used for future services.</p>
+
+      {loadError && (
+        <div className="mb-6 bg-card border rounded-lg p-4 flex items-center justify-between gap-3">
+          <p className="text-sm text-destructive">{loadError}</p>
+          <Button variant="outline" size="sm" onClick={() => { void refresh(); }}>Try again</Button>
+        </div>
+      )}
 
       {items && items.length > 0 && (
         <div className="mb-6 space-y-2">

@@ -1062,10 +1062,6 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
   test("the portal quote screen: no deposit intent on a declined quote, readable lines and totals, approve and decline, print", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      true,
-      "Known bug T-quote-delivery-deposits-portal-32, T-quote-delivery-deposits-portal-33: the portal shows the raw '[OPTIONAL] ' prefix and an id-prefix quote number, never shows discount or tax, and files a declined quote under Awaiting Response",
-    );
     test.setTimeout(150_000);
     const out = await Outbound.install(page);
     const customer = await seedCustomer(page);

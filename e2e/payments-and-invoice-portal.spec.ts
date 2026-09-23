@@ -2414,10 +2414,6 @@ test.describe("portal: the wallet, intercepted", () => {
   const setupRefused = (): Reply => ({ status: 409, json: { error: "Adding a method is switched off in this test run", code: "e2e_blocked" } });
 
   test("a wallet that fails to load says so instead of looking empty", async ({ signedIn: page }, testInfo) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-payments-and-invoice-portal-40: a failed wallet read is shown as an empty wallet",
-    );
     const tag = tagFor(testInfo);
     const customer = await seedCustomer(page, tag, true);
     const token = await seedPortalToken(page, customer.id);

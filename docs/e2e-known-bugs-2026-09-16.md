@@ -244,6 +244,7 @@ Requests a homeowner sends from the client portal are saved with the type 'servi
 - **Confidence:** verifier and an independent skeptic. Found by a failing a failing test and code reading.
 - **Claims:** `T-work-orders-21`, `T-work-orders-0`, `T-work-orders-4`, `S-wo-list-type-filter`
 - **Tests:** e2e/work-orders.spec.ts:3044 [chromium] contact links, print and portal requests > a portal service request lands as a new work order the office can find and filter; e2e/work-orders.spec.ts:1566 [chromium] new work order form > the picker hides archived clients and inactive properties, and Add new property creates the one it uses
+- **Status (fix/portal):** Fixed; the server half needs client-portal deployed. The type list lives once, in supabase/functions/_shared/work-order-types.ts (Filter Clean included), and src/lib/request-types.ts, Requests, RequestDetail and RequestCreate all read it. The office reads a stored type through `canonicalWorkOrderType` (exact, then case-insensitive, then the legacy `service` as Service Call), so a portal request is found by the Service Call filter and badged even before the deploy. Types outside the list (the demo tenant's `inspection`, `green-to-clean`, `warranty`) are offered in the Type filter as their raw text. create_request always writes Service Call and ignores any type in the body. Product choices: portal requests are Service Call; a homeowner cannot set the type. The test now asserts the canonical type; marker T-work-orders-21 removed. The T-work-orders-0/-12 and -4 markers are other bugs and stay.
 
 ## Quotes and deposits
 
@@ -482,6 +483,7 @@ In the portal, optional lines appear as '[OPTIONAL] Name: ' with a price, discou
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `T-quote-delivery-deposits-portal-32`, `T-quote-delivery-deposits-portal-33`, `S-portal-view-quote`, `S-portal-list-quotes`, `S-quote-create-line-item-optional`, `S-quote-detail-edit-contract`
 - **Tests:** e2e/quote-delivery-deposits-portal.spec.ts: the portal quote screen: no deposit intent on a declined quote, readable lines and totals, approve and decline, print (chromium and mobile)
+- **Status (fix/portal):** Fixed on the page; list_quotes' quote_number needs client-portal deployed. Lines show the name and detail without the `[OPTIONAL] ` storage prefix, and an add-on is labelled 'Optional, not included in the total'. The totals show Subtotal (only when the lines rebuild the stored total), Discount, Tax (rate%) and Total, using the writers' formula (_shared/quote-lines.ts `quoteTotalsBreakdown`). The contract text shows as 'Contract / Disclaimer'. The heading and list card show the office's quote number padded to three digits, with an id prefix only when a quote has none (the card keeps the prefix until the deploy). A declined quote has its own Declined section. Marker T-32/33 removed; the test passes on chromium and mobile.
 
 ### QT-24 · medium · The quote page's Subtotal includes optional lines, so it doesn't match the Total
 
@@ -1237,6 +1239,7 @@ If loading saved payment methods fails, the Wallet quietly shows no methods, wit
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `T-payments-and-invoice-portal-40`, `S-portal-wallet`
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — portal: the wallet, intercepted > a wallet that fails to load says so instead of looking empty
+- **Status (fix/portal):** Fixed on the page; no deploy needed. A failed wallet read says 'Could not load your saved payment methods.' with a Try again button, and keeps the last list shown instead of emptying it. Marker T-40 removed.
 
 ### IP-43 · low · After texting a draft invoice, the invoice page still shows Draft and 'Send Invoice'
 
@@ -1267,6 +1270,7 @@ The portal asks Stripe for a new payment as soon as any invoice opens, including
 - **Confidence:** two independent reviewers. Found by a failing a failing test and code reading.
 - **Claims:** `T-payments-and-invoice-portal-37`, `S-portal-pay-invoice`
 - **Tests:** e2e/payments-and-invoice-portal.spec.ts — portal: paying an invoice, intercepted > a paid invoice asks for no payment intent, and switching method does not mint another
+- **Status (fix/portal):** Already fixed. a141ec7 (IP-01) asks for a payment intent only when the invoice is payable, so a paid, void or draft invoice never calls create_payment_intent; the test's marker came out then. 0fa773d (IP-07 review) made the intent's idempotency key a hash of its params, so switching methods back and forth replays the same intent, stale intents above the chargeable amount are cancelled, and every open one is cancelled on a confirmed payment. At most one uncharged open intent per method remains, which moves no money.
 
 ### IP-46 · low · Portal Wallet finds the Stripe customer by email, so clients who share an email see each other's saved cards
 
@@ -1276,6 +1280,7 @@ The Wallet looks up the Stripe customer by the client's email. Two clients of th
 - **Fix:** Store the Stripe customer id on the CRM customer (or use the id already stamped on their invoices) and look it up by id, with metadata.customer_id as a check, instead of by email. *(needs review)*
 - **Confidence:** one reviewer only. Found by code reading.
 - **Claims:** `S-portal-wallet`
+- **Status (fix/portal):** Fixed; needs client-portal deployed. The wallet, create_setup_intent, delete_payment_method, create_deposit_payment_intent and the invoice payment path resolve the homeowner's Stripe customers with `resolvePortalStripeCustomers`: the customers the email returns plus the ones this CRM customer's customer_payment_methods rows and invoices name (up to 10 fetched, the rest hidden and logged, never a 503), judged by _shared/portal-stripe-customer.ts. A customer stamped with another CRM customer's id, referenced by another CRM customer, or found only by an email another CRM customer of the company shares is excluded. Every customer the portal creates is stamped `metadata.customer_id`. A delete is refused unless the method is on an owned customer. A deposit is minted only on an owned customer the email list returns (or a new one), so decline_quote's listing always sees it (QT-02). The invoice path reuses an owned customer instead of creating one per invoice. Product choice: an ambiguous legacy customer is hidden and the homeowner re-adds the card. Follow-up, not fixed here: the office paths (manage-invoices, generate-recurring-invoices, collect-deposit) still pick or create Stripe customers by email.
 
 ### IP-47 · low · Searching the invoice list by invoice number finds nothing
 
