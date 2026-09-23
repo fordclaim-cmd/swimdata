@@ -42,6 +42,9 @@ export function isPayableInvoiceStatus(status: string | null | undefined): boole
   return typeof status === "string" && (PAYABLE_INVOICE_STATUSES as readonly string[]).includes(status);
 }
 
+/** What client-portal's create_payment_intent puts in metadata.source. */
+const PORTAL_INTENT_SOURCE = "client_portal";
+
 export type PortalInvoiceStanding =
   | { kind: "payable"; remainingCents: number }
   | { kind: "paid" }
@@ -73,6 +76,382 @@ export function portalInvoiceStanding(inv: {
 }
 
 /**
+ * ── A BANK PAYMENT STILL CLEARING ON AN INVOICE (IP-07) ──
+ *
+ * A portal bank payment normally comes back "processing" and settles days
+ * later. Until it does, amount_paid is unchanged, so create_payment_intent
+ * charged the whole balance again for anyone who reopened or refreshed the
+ * invoice. The deposit path already subtracts what is clearing (required -
+ * paid - held); these three give the invoice path the same arithmetic, read
+ * from the tenant's own Stripe intent list for the customer the invoice names.
+ *
+ * The list API is used rather than Search because Search is eventually
+ * consistent, and an intent confirmed seconds ago is exactly the one to find.
+ *
+ * Two things the first version missed, both found in review:
+ *
+ *   - A SUCCEEDED intent counts as clearing until it is written down. For a
+ *     portal bank payment the webhook's payment_intent.succeeded is the only
+ *     writer: the page called confirm_payment days earlier, at "processing",
+ *     and that writes nothing. If a delivery fails (a database error, a
+ *     compare-and-set that lost, a bad deploy), Stripe retries for days, and
+ *     all that time amount_paid still shows the whole balance. Counting only
+ *     "processing" let a reopened invoice charge that balance again. Now a
+ *     succeeded intent stops counting once a payments row carries its id or the
+ *     invoice is stamped with it, which is when amount_paid has it.
+ *   - Every earlier portal intent keeps a live client_secret, because a
+ *     PaymentIntent never expires, and stripe.confirmPayment goes straight to
+ *     Stripe without asking this server. A second tab or device opened before
+ *     the payment could debit the bank again. So once a payment moves money the
+ *     other open portal intents for the invoice are cancelled, and a mint
+ *     cancels any open one asking for more than is still chargeable.
+ */
+
+/**
+ * The most intents the in-flight read accepts. The read asks for one more than
+ * this, so a longer list means it was cut short, and a sum over a cut list is
+ * too low: it fails open. More than this many intents on one customer since the
+ * invoice was created is not a real homeowner, and answering "try again" to it
+ * costs nothing.
+ */
+export const PORTAL_IN_FLIGHT_LIST_CAP = 500;
+
+/**
+ * The `created[gte]` bound for the intent list, in Unix seconds, or null for no
+ * bound at all.
+ *
+ * PaymentIntents never expire, so a client_secret minted weeks ago can still be
+ * confirmed today, and a window measured back from now would miss it. The bound
+ * comes from the invoice row instead, which no intent for it can predate. A day
+ * of slack covers clock skew between Postgres and Stripe. An unreadable date
+ * lists with no bound rather than a guessed one.
+ */
+export function portalInFlightListCreatedGte(invoiceCreatedAt: string | null | undefined): number | null {
+  if (typeof invoiceCreatedAt !== "string" || !invoiceCreatedAt) return null;
+  // PostgREST writes "2026-08-01T09:30:15.750123+00:00". psql's spelling,
+  // "2026-08-01 09:30:15+00", is normalised first because Date.parse rejects it.
+  const iso = invoiceCreatedAt.replace(" ", "T").replace(/(\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?[+-]\d{2})$/, "$1:00");
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return null;
+  return Math.floor(ms / 1000) - 86400;
+}
+
+/** The fields of a Stripe PaymentIntent the in-flight rules read. */
+export interface PortalInFlightIntent {
+  id?: string | null;
+  status?: string | null;
+  amount?: number | null;
+  metadata?: Record<string, string | undefined> | null;
+}
+
+/**
+ * The statuses in which an intent's client_secret can still be confirmed. A
+ * form holding one of these is a debit waiting to happen.
+ */
+export const PORTAL_OPEN_INTENT_STATUSES = ["requires_payment_method", "requires_confirmation", "requires_action"] as const;
+
+function isOpenIntentStatus(status: string | null | undefined): boolean {
+  return typeof status === "string" && (PORTAL_OPEN_INTENT_STATUSES as readonly string[]).includes(status);
+}
+
+/** Whether this intent pays this one invoice. A batch intent's base covers several invoices and names none. */
+function paysThisInvoice(intent: PortalInFlightIntent, invoiceId: string): boolean {
+  const md = intent.metadata ?? {};
+  return md.invoice_id === invoiceId && md.type !== "invoice_payment_batch";
+}
+
+/** The base an intent was minted for (the surcharge is never credit), else its amount. */
+function intentBaseCents(intent: PortalInFlightIntent): number {
+  const base = Number(intent.metadata?.base_amount_cents);
+  return Number.isInteger(base) && base > 0 ? base : Math.max(0, Math.round(Number(intent.amount) || 0));
+}
+
+/** What is already written down for an invoice: the intents with a payments row, and the one it is stamped with. */
+export interface PortalSettledIntents {
+  bookedIntentIds: ReadonlySet<string>;
+  stampedIntentId: string | null;
+}
+
+/**
+ * Cents already clearing for this invoice: the sum over "processing" intents
+ * that pay it, by base. Null when the list is longer than the cap, which means
+ * the read was truncated and the sum cannot be trusted.
+ *
+ * With `settled`, a "succeeded" intent that pays it counts too until it is
+ * written down: no payments row carries its id and the invoice is not stamped
+ * with it. Any source counts, because the ledger row is what says the money
+ * reached amount_paid. An intent with no id cannot be shown to be booked, so it
+ * counts. Without `settled` a succeeded intent does not count, as before.
+ */
+export function portalInvoiceInFlightCents(
+  invoiceId: string,
+  intents: ReadonlyArray<PortalInFlightIntent>,
+  settled?: PortalSettledIntents,
+): number | null {
+  if (intents.length > PORTAL_IN_FLIGHT_LIST_CAP) return null;
+  let cents = 0;
+  for (const intent of intents) {
+    if (!paysThisInvoice(intent, invoiceId)) continue;
+    if (intent.status === "processing") {
+      cents += intentBaseCents(intent);
+    } else if (intent.status === "succeeded" && settled) {
+      const id = intent.id;
+      const writtenDown = typeof id === "string" && id !== "" &&
+        (settled.bookedIntentIds.has(id) || id === settled.stampedIntentId);
+      if (!writtenDown) cents += intentBaseCents(intent);
+    }
+  }
+  return cents;
+}
+
+/**
+ * The succeeded intents for this invoice whose ledger rows have to be looked
+ * for, each once. The stamped intent needs no lookup, and one with no id cannot
+ * have one.
+ */
+export function portalSucceededIntentIdsToCheck(
+  invoiceId: string,
+  intents: ReadonlyArray<PortalInFlightIntent>,
+  stampedIntentId: string | null | undefined,
+): string[] {
+  const ids = new Set<string>();
+  for (const intent of intents) {
+    if (intent.status !== "succeeded" || !paysThisInvoice(intent, invoiceId)) continue;
+    if (typeof intent.id !== "string" || intent.id === "" || intent.id === stampedIntentId) continue;
+    ids.add(intent.id);
+  }
+  return [...ids];
+}
+
+/**
+ * The open portal intents for this invoice to cancel, each once.
+ *
+ * Only intents the portal minted for this one invoice (source "client_portal"):
+ * never an office autopay or unlabelled one, which the office runs itself, and
+ * never the intent being confirmed. Only open ones: a processing or succeeded
+ * intent has already moved money, and a cancelled one needs nothing.
+ *
+ * `keepAtOrBelowCents` is what may still be charged. A form minted for no more
+ * than that stays usable, so another tab that is still right keeps working;
+ * one minted for more would overpay. confirm_payment passes 0, because the
+ * payment it confirms covers what the other forms were for.
+ */
+export function portalStaleIntentsToCancel(
+  invoiceId: string,
+  intents: ReadonlyArray<PortalInFlightIntent>,
+  opts: { keepAtOrBelowCents: number; exceptIntentId: string | null },
+): string[] {
+  const keep = Math.max(0, Math.round(opts.keepAtOrBelowCents || 0));
+  const ids = new Set<string>();
+  for (const intent of intents) {
+    if (typeof intent.id !== "string" || intent.id === "" || intent.id === opts.exceptIntentId) continue;
+    if (!isOpenIntentStatus(intent.status)) continue;
+    if (!paysThisInvoice(intent, invoiceId) || intent.metadata?.source !== PORTAL_INTENT_SOURCE) continue;
+    if (intentBaseCents(intent) > keep) ids.add(intent.id);
+  }
+  return [...ids];
+}
+
+/**
+ * Whether an intent an idempotent create handed back is one the list already
+ * shows past its open states. Stripe replays a key's first response for a day,
+ * even after that intent was cancelled, and a form built on it could never be
+ * confirmed.
+ */
+export function portalReplayedIntentUnusable(intentId: string, listed: ReadonlyArray<PortalInFlightIntent>): boolean {
+  return listed.some((intent) => intent.id === intentId && !isOpenIntentStatus(intent.status));
+}
+
+/** One payment on the emailed Stripe invoice, with the status of the intent behind it. */
+export interface PortalHostedInvoicePayment {
+  status?: string | null;
+  amount_requested?: number | null;
+  intentStatus?: string | null;
+}
+
+/**
+ * Cents the emailed Stripe-hosted invoice has taken, or is taking, that the
+ * invoice row does not show yet; null when that cannot be told (IP-07 review).
+ *
+ * manage-invoices sends a Stripe invoice alongside the portal link, and Stripe
+ * mints that invoice's PaymentIntent itself. It carries no invoice_id in its
+ * metadata, so portalInvoiceInFlightCents never counts it, and a bank payment
+ * made through the emailed link stays "processing" for days while the portal
+ * would mint a second intent for the whole balance.
+ *
+ * Two parts. First, what Stripe says it collected beyond the row's amount_paid:
+ * the webhook's invoice.paid books max(local, stripe), so this is exactly what
+ * it will book. Second, every open payment whose intent is processing, or has
+ * succeeded before invoice.paid landed. An open payment whose intent still asks
+ * for a method is a page the homeowner opened and nothing more, and a canceled
+ * one moved nothing. An open payment whose intent status is unknown answers
+ * null, as does a list longer than the cap.
+ *
+ * The portal never cancels any of these intents: they belong to Stripe's
+ * invoice, and cancelling one would break the link the homeowner was sent.
+ */
+export function portalHostedInvoiceInFlightCents(input: {
+  stripeAmountPaidCents: number | null | undefined;
+  localAmountPaidCents: number | null | undefined;
+  payments: ReadonlyArray<PortalHostedInvoicePayment>;
+}): number | null {
+  if (input.payments.length > PORTAL_IN_FLIGHT_LIST_CAP) return null;
+  const unbooked = Math.max(
+    0,
+    Math.round(Number(input.stripeAmountPaidCents) || 0) - Math.round(Number(input.localAmountPaidCents) || 0),
+  );
+  let clearing = 0;
+  for (const payment of input.payments) {
+    if (payment.status !== "open") continue;
+    if (typeof payment.intentStatus !== "string" || payment.intentStatus === "") return null;
+    if (payment.intentStatus === "processing" || payment.intentStatus === "succeeded") {
+      clearing += Math.max(0, Math.round(Number(payment.amount_requested) || 0));
+    }
+  }
+  return unbooked + clearing;
+}
+
+export type PortalChargeable = { kind: "charge"; cents: number } | { kind: "in_flight"; inFlightCents: number };
+
+/** What may be charged now: the balance less what is clearing, or nothing while all of it is. */
+export function portalChargeableCents(remainingCents: number, inFlightCents: number): PortalChargeable {
+  const clearing = Math.max(0, Math.round(inFlightCents || 0));
+  const cents = Math.round(remainingCents || 0) - clearing;
+  return cents > 0 ? { kind: "charge", cents } : { kind: "in_flight", inFlightCents: clearing };
+}
+
+export type PortalPaymentMethod = "us_bank_account" | "card";
+
+/**
+ * The ways the portal may take payment on this invoice, bank first.
+ *
+ * IP-21. The invoice form saves "Accept card payments" and "Accept bank
+ * payments (ACH)", and the Stripe-hosted invoice honours them, but the portal
+ * offered both methods whatever they said and create_payment_intent took the
+ * method straight from the request. Both columns are nullable with no default,
+ * and every invoice on production carried NULL for both when this was written,
+ * so only an explicit false switches a method off.
+ *
+ * This binds what the portal offers a homeowner. Office-run collection (Charge
+ * Card, Checkout from Collect Payment) does not consult it: the office picks the
+ * method with the customer. That is a recorded product decision, not an oversight.
+ */
+export function portalPaymentMethods(inv: {
+  accept_card?: boolean | null;
+  accept_ach?: boolean | null;
+}): PortalPaymentMethod[] {
+  const methods: PortalPaymentMethod[] = [];
+  if (inv.accept_ach !== false) methods.push("us_bank_account");
+  if (inv.accept_card !== false) methods.push("card");
+  return methods;
+}
+
+/**
+ * Whether Stripe refused a request because this connected account cannot take a
+ * bank method, or cannot verify bank accounts instantly (QT-11, IP-26).
+ *
+ * connect-onboarding asks for the card_payments capability only, so on most
+ * tenants' accounts neither ACH nor its instant verification is active, and
+ * Stripe refuses a request naming them as an invalid request on that parameter.
+ * The portal answers that by offering card. Anything else (an amount, a card
+ * option, a declined card) is not this, and is reported as the failure it is.
+ */
+export function stripeRefusedPaymentMethodType(e: unknown): boolean {
+  if (!e || typeof e !== "object") return false;
+  const err = e as { type?: unknown; rawType?: unknown; param?: unknown };
+  const invalidRequest = err.type === "StripeInvalidRequestError" || err.rawType === "invalid_request_error";
+  if (!invalidRequest || typeof err.param !== "string") return false;
+  return err.param.startsWith("payment_method_types") || err.param.startsWith("payment_method_options[us_bank_account]");
+}
+
+/**
+ * Whether an invoices.stripe_invoice_id names a Stripe invoice (IP-07 review).
+ *
+ * manage-invoices stores an in_ id there, but the webhook's checkout credit
+ * stamps the Checkout PaymentIntent's pi_ id in the same column and can leave
+ * the invoice partial, which is still payable. Only an in_ id can be read as
+ * the emailed hosted invoice.
+ */
+export function stripeInvoiceIdIsHosted(id: string | null | undefined): boolean {
+  return typeof id === "string" && id.startsWith("in_");
+}
+
+/**
+ * Whether Stripe refused a request because the object it names does not exist
+ * on this account: deleted, or made on a connected account the company has
+ * since reconnected away from. Stripe calls that an invalid request with code
+ * resource_missing and a "No such ..." message; manage-invoices' delete tells
+ * it apart the same way. A network failure or Stripe outage is not this.
+ */
+export function stripeResourceMissing(e: unknown): boolean {
+  if (!e || typeof e !== "object") return false;
+  const err = e as { type?: unknown; rawType?: unknown; code?: unknown; message?: unknown };
+  const invalidRequest = err.type === "StripeInvalidRequestError" || err.rawType === "invalid_request_error";
+  if (!invalidRequest) return false;
+  if (err.code === "resource_missing") return true;
+  return typeof err.message === "string" && err.message.toLowerCase().startsWith("no such ");
+}
+
+/**
+ * The methods the portal page offers, less bank once Stripe refused it in this
+ * portal session (QT-11). Every document a token opens belongs to one company,
+ * so one refusal holds for all of them.
+ */
+export function portalMethodsOffered(methods: ReadonlyArray<PortalPaymentMethod>, bankRefused: boolean): PortalPaymentMethod[] {
+  return bankRefused ? methods.filter((m) => m !== "us_bank_account") : [...methods];
+}
+
+/**
+ * The payment_method_options for a portal intent or wallet SetupIntent: a bank
+ * account must verify instantly (QT-11, IP-26).
+ *
+ * With Stripe's default (automatic) verification the Payment Element lets a
+ * homeowner type bank details by hand. Those end in microdeposits the page cannot
+ * finish: the confirm comes back requires_action with nothing charged yet, and
+ * nothing cancels a deposit form, so a homeowner who then paid the deposit by
+ * card would be debited twice once they verified. A wallet save waiting on
+ * microdeposits was never recorded for the office. Recorded as a product decision: portal bank payments and wallet
+ * bank saves take instantly verified accounts only.
+ *
+ * Card gets undefined, not an empty object, so a card intent's params, and so
+ * its params-hashed idempotency key, are exactly what they were.
+ */
+export function portalBankPaymentOptions(
+  method: PortalPaymentMethod,
+): { us_bank_account: { verification_method: "instant" } } | undefined {
+  return method === "us_bank_account" ? { us_bank_account: { verification_method: "instant" } } : undefined;
+}
+
+export type PortalInvoiceListGroup = "past_due" | "open" | "paid" | "closed";
+
+/**
+ * Which section of the homeowner's invoice list an invoice goes under, or null
+ * for one the list does not show.
+ *
+ * IP-19. The list filed anything not "paid" with `amount_due - amount_paid > 0`
+ * as owed. A written-off invoice keeps its balance, and a manual refund puts
+ * amount_paid back to 0 and leaves amount_due, so both were listed under Open or
+ * Past due at full value. The list now asks the same standing the invoice page
+ * does, so the two cannot disagree: only a payable invoice is owed, and only a
+ * payable invoice can be past due. Void, bad_debt, refunded and any status this
+ * code does not know go under "closed".
+ *
+ * `dueDateMs` is parsed by the caller (the page reads due_date as a local date),
+ * and null means the invoice has no due date.
+ */
+export function portalInvoiceListGroup(
+  inv: { status: string | null; amount_due: number | null; amount_paid: number | null },
+  dueDateMs: number | null,
+  nowMs: number,
+): PortalInvoiceListGroup | null {
+  const standing = portalInvoiceStanding(inv);
+  if (standing.kind === "hidden") return null;
+  if (standing.kind === "payable") return dueDateMs !== null && dueDateMs < nowMs ? "past_due" : "open";
+  if (standing.kind === "paid") return "paid";
+  return "closed";
+}
+
+/**
  * The statuses a payment that has ALREADY SETTLED is applied to.
  *
  *   - "paid": the second of the two writers (confirm_payment and the webhook),
@@ -97,9 +476,6 @@ export const SETTLED_PAYMENT_APPLIES_TO = [
   "refunded",
   "bad_debt",
 ] as const;
-
-/** What client-portal's create_payment_intent puts in metadata.source. */
-const PORTAL_INTENT_SOURCE = "client_portal";
 
 /**
  * Who took money that is being held. The portal and autopay intents are judged

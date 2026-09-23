@@ -2085,7 +2085,7 @@ test.describe("quote builder, desktop", () => {
 
   /* ── How the quote page renders ───────────────────────────────────────── */
 
-  test("the quote page labels every status, shows decline and view details, and offers Collect D.", async ({ browser }) => {
+  test("the quote page labels every status, shows decline and view details, and offers Collect D. only where a deposit can be taken", async ({ browser }) => {
     test.fail(
       test.info().project.name === "chromium",
       "Known bug T-quote-builder-21: the quote page badges viewed and declined quotes as Draft, and never shows viewed_at, declined_at or decline_reason",
@@ -2099,14 +2099,17 @@ test.describe("quote builder, desktop", () => {
       return d.toISOString();
     };
     const declineReason = `${fx.tag} too pricey this season`;
+    // `collect`: QT-02's decision. A declined or archived quote takes no
+    // deposit (collect-deposit refuses it; Mark as -> Approved reopens it), so
+    // the page does not offer Collect D. there.
     const states = [
-      { status: "draft", label: "Draft", extra: {} },
-      { status: "sent", label: "Awaiting response", extra: { sent_at: noonDaysAgo(5) } },
-      { status: "viewed", label: "Viewed", extra: { sent_at: noonDaysAgo(5), viewed_at: noonDaysAgo(3) } },
-      { status: "approved", label: "Approved", extra: { approved_at: noonDaysAgo(1) } },
-      { status: "converted", label: "Converted", extra: { converted_at: noonDaysAgo(1) } },
-      { status: "declined", label: "Declined", extra: { declined_at: noonDaysAgo(2), decline_reason: declineReason } },
-      { status: "expired", label: "Archived", extra: {} },
+      { status: "draft", label: "Draft", collect: true, extra: {} },
+      { status: "sent", label: "Awaiting response", collect: true, extra: { sent_at: noonDaysAgo(5) } },
+      { status: "viewed", label: "Viewed", collect: true, extra: { sent_at: noonDaysAgo(5), viewed_at: noonDaysAgo(3) } },
+      { status: "approved", label: "Approved", collect: true, extra: { approved_at: noonDaysAgo(1) } },
+      { status: "converted", label: "Converted", collect: true, extra: { converted_at: noonDaysAgo(1) } },
+      { status: "declined", label: "Declined", collect: false, extra: { declined_at: noonDaysAgo(2), decline_reason: declineReason } },
+      { status: "expired", label: "Archived", collect: false, extra: {} },
     ];
     const page = await openPage(browser, "owner");
     for (const s of states) {
@@ -2120,7 +2123,16 @@ test.describe("quote builder, desktop", () => {
       await expect
         .soft(vis(page.getByText(/^●\s/)).first(), `a ${s.status} quote is badged wrongly`)
         .toHaveText(`● ${s.label}`);
-      await expect.soft(page.getByRole("button", { name: "Collect D." }), `no Collect D. on a ${s.status} quote`).toBeVisible();
+      if (s.collect) {
+        await expect.soft(page.getByRole("button", { name: "Collect D." }), `no Collect D. on a ${s.status} quote`).toBeVisible();
+      } else {
+        await expect
+          .soft(
+            page.getByRole("button", { name: "Collect D." }),
+            `Collect D. offered on a ${s.status} quote, where no deposit can be taken`,
+          )
+          .toHaveCount(0);
+      }
       if (s.status === "viewed") {
         await expect
           .soft(page.locator("body"), "viewed_at is never shown")

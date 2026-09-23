@@ -35,3 +35,70 @@ export function billableQuoteLines<T extends { description: string | null }>(
 ): T[] {
   return (lines ?? []).filter((line) => !isOptionalQuoteLine(line.description));
 }
+
+/**
+ * A quote line as the portal shows it (QT-23). The portal printed the stored
+ * description raw, so the homeowner read "[OPTIONAL] Heater: upgrade" and took
+ * the add-on's price for part of the total. The writers store "Name: detail",
+ * so this splits on the first ": " (a bare colon, as in "2:1", is part of the
+ * name) and removes only the leading storage prefix, by position rather than
+ * by replace(), so text the office typed later in the line is left alone.
+ */
+export function quoteLineParts(description: string | null | undefined): { name: string; detail: string; optional: boolean } {
+  const raw = typeof description === "string" ? description : "";
+  const optional = isOptionalQuoteLine(raw);
+  const text = optional ? raw.slice(OPTIONAL_QUOTE_LINE_PREFIX.length) : raw;
+  const at = text.indexOf(": ");
+  if (at < 0) return { name: text, detail: "", optional };
+  return { name: text.slice(0, at), detail: text.slice(at + 2), optional };
+}
+
+/**
+ * The number a homeowner sees on a quote: the office's quote_number padded to
+ * three digits, as QuoteDetail and the quote email show it. An id prefix is the
+ * fallback only for a row with no number, so the portal never names a quote
+ * differently from the email that linked to it.
+ */
+export function quoteDisplayNumber(quoteNumber: unknown, id: string): string {
+  const n = typeof quoteNumber === "number" ? quoteNumber : typeof quoteNumber === "string" && quoteNumber.trim() !== "" ? Number(quoteNumber) : NaN;
+  if (Number.isFinite(n)) return String(n).padStart(3, "0");
+  return id.slice(0, 8).toUpperCase();
+}
+
+const cents = (v: unknown): number => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n) : 0;
+};
+
+/**
+ * The totals block under a quote's lines, rebuilt with the writers' formula
+ * (QuoteCreate and QuoteDetail): the subtotal is the billable lines, tax is on
+ * what is left after the discount, and the total is subtotal - discount + tax.
+ * Integer cents throughout, and a missing or unreadable figure counts as 0.
+ *
+ * totalCents is always the stored amount_total, which is what the customer is
+ * asked to approve. `reconciles` says whether the rebuilt figures add up to it;
+ * when they do not (an old or hand-edited row), the page leaves the Subtotal
+ * out rather than show a breakdown that does not sum to the Total.
+ */
+export function quoteTotalsBreakdown(input: {
+  lines: readonly { description: string | null; amount?: unknown }[] | null | undefined;
+  amountTotalCents: unknown;
+  discountCents: unknown;
+  taxRate: unknown;
+}): { subtotalCents: number; discountCents: number; taxRate: number; taxCents: number; totalCents: number; reconciles: boolean } {
+  const subtotalCents = billableQuoteLines(input.lines).reduce((sum, l) => sum + cents(l.amount), 0);
+  const discountCents = cents(input.discountCents);
+  const rate = Number(input.taxRate);
+  const taxRate = Number.isFinite(rate) ? rate : 0;
+  const taxCents = taxRate > 0 ? Math.round(((subtotalCents - discountCents) * taxRate) / 100) : 0;
+  const totalCents = cents(input.amountTotalCents);
+  return {
+    subtotalCents,
+    discountCents,
+    taxRate,
+    taxCents,
+    totalCents,
+    reconciles: subtotalCents - discountCents + taxCents === totalCents,
+  };
+}

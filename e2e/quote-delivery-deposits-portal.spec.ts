@@ -23,9 +23,10 @@ import { NetworkWatcher, settle } from "./fixtures/network";
  * records the body the app sent. The assertions are on those bodies.
  *
  * invokeFunction goes around page.route, so it is used ONLY for database-only
- * actions: client-portal list_quotes / get_quote / decline_quote (and an
- * approve_quote probe that no handler implements), and collect-deposit
- * record_manual_deposit.
+ * actions: client-portal list_quotes / get_quote / decline_quote /
+ * approve_quote, and collect-deposit record_manual_deposit. It reaches the
+ * DEPLOYED client-portal, so those checks follow what is deployed, not the
+ * branch under test.
  *
  * Because the sends are stubbed, the server-side draft->sent flip inside
  * send-quote-email and send-document-sms never runs. Only writes the BROWSER
@@ -143,6 +144,8 @@ const PORTAL_STRIPE_ACTIONS = new Set([
   "delete_payment_method",
   "create_deposit_payment_intent",
   "confirm_deposit_payment",
+  // Retrieves a SetupIntent from Stripe and writes customer_payment_methods.
+  "record_saved_method",
 ]);
 
 /**
@@ -844,7 +847,7 @@ test.describe("quote delivery from the office (desktop)", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-31: the client portal serves unsent drafts and the office's internal notes, lets a draft be declined, has no approve action, and the quote page badges a viewed quote Draft",
+      "Known bug T-quote-delivery-deposits-portal-31: the quote page badges a viewed quote Draft (the client-portal checks for internal notes, drafts, declines and approve pass once client-portal from fix/portal is deployed)",
     );
     test.setTimeout(180_000);
     const out = await Outbound.install(page);
@@ -972,8 +975,7 @@ test.describe("quote delivery from the office (desktop)", () => {
     expect(approvedAfter.status, "a refused decline still changed the quote").toBe("approved");
 
     // The email and SMS both promise the link lets the client "view and
-    // approve" the quote. There is no approve handler (client-portal falls
-    // through to 400 Unknown action) and no control in ClientPortal.tsx.
+    // approve" the quote. approve_quote records it from sent or viewed.
     const approve = await invokeFunction(page, "client-portal", { token, action: "approve_quote", quote_id: formQuote.id });
     expect
       .soft(approve.status, `the homeowner has no way to approve a quote through the portal: ${approve.body.slice(0, 200)}`)
@@ -1060,10 +1062,6 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
   test("the portal quote screen: no deposit intent on a declined quote, readable lines and totals, approve and decline, print", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      true,
-      "Known bug T-quote-delivery-deposits-portal-32, T-quote-delivery-deposits-portal-33: the portal asks for a deposit payment intent on a declined quote, shows the raw '[OPTIONAL] ' prefix and an id-prefix quote number, never shows discount or tax, lists drafts, files a declined quote under Awaiting Response, and has no Approve or Decline control",
-    );
     test.setTimeout(150_000);
     const out = await Outbound.install(page);
     const customer = await seedCustomer(page);
@@ -1194,6 +1192,69 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
       out.bodies("client-portal", "create_deposit_payment_intent").filter((b) => b.quote_id === open.id),
       "a quote with no deposit requested a deposit intent",
     ).toEqual([]);
+    expect(out.count("client-portal", "confirm_deposit_payment")).toBe(0);
+  });
+
+  test("the portal deposit panel asks for a deposit only on an open quote and says why a closed one owes none", async ({
+    signedIn: page,
+  }) => {
+    test.setTimeout(150_000);
+    const out = await Outbound.install(page);
+    const customer = await seedCustomer(page);
+    const token = await seedPortalToken(page, customer);
+    // A 25% deposit of $400.00 on each; only the status differs.
+    const deposit = { amount_total: 40000, deposit_mode: "deposit", deposit_type: "percent", deposit_value: 25 };
+    const open = await seedQuote(page, customer, {
+      ...deposit,
+      status: "sent",
+      sent_at: nowIso(),
+      subject: `${customer.tag} Open deposit`,
+    });
+    const declined = await seedQuote(page, customer, {
+      ...deposit,
+      status: "declined",
+      sent_at: nowIso(),
+      declined_at: nowIso(),
+      subject: `${customer.tag} Declined deposit`,
+    });
+    const converted = await seedQuote(page, customer, {
+      ...deposit,
+      status: "converted",
+      sent_at: nowIso(),
+      converted_at: nowIso(),
+      subject: `${customer.tag} Converted deposit`,
+    });
+    await page.route(/^https:\/\/js\.stripe\.com\//, (route) => route.abort());
+
+    // Positive control: an open quote with its deposit outstanding asks for an
+    // intent, so the absences below mean something.
+    await page.goto(`/portal/${token}?quote=${open.id}`);
+    await expect(page.getByRole("heading", { name: open.subject, exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(vis(page.getByText("Deposit due", { exact: true })).first()).toBeVisible();
+    await expect(vis(page.getByText(usd(10000), { exact: true })).first()).toBeVisible();
+    await expect
+      .poll(() => out.bodies("client-portal", "create_deposit_payment_intent").filter((b) => b.quote_id === open.id).length, {
+        timeout: 15_000,
+      })
+      .toBeGreaterThan(0);
+
+    for (const [quote, says] of [
+      [declined, /You declined this quote, so no deposit is due/],
+      [converted, /This quote is now a job, so no deposit is due here/],
+    ] as const) {
+      await page.goto(`/portal/${token}?quote=${quote.id}`);
+      await expect(page.getByRole("heading", { name: quote.subject, exact: true })).toBeVisible({ timeout: 30_000 });
+      await expect.soft(vis(page.getByText(says)).first(), `a ${quote.status} quote does not say why no deposit is due`).toBeVisible();
+      await sleep(2_500);
+      await expect.soft(vis(page.getByText("Deposit due", { exact: true })), `a ${quote.status} quote shows Deposit due`).toHaveCount(0);
+      await expect.soft(vis(page.getByText("Preparing secure payment…")), `a ${quote.status} quote spins for a payment`).toHaveCount(0);
+      expect
+        .soft(
+          out.bodies("client-portal", "create_deposit_payment_intent").filter((b) => b.quote_id === quote.id),
+          `the portal requested a deposit intent for a ${quote.status} quote`,
+        )
+        .toEqual([]);
+    }
     expect(out.count("client-portal", "confirm_deposit_payment")).toBe(0);
   });
 
@@ -1457,7 +1518,7 @@ test.describe("deposits in the office (desktop)", () => {
   test("a manual deposit on a declined quote is refused", async ({ signedIn: page }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-quote-delivery-deposits-portal-27: the quote page offers Collect D. on a declined quote and collect-deposit records a paid deposit against it",
+      "Known bug T-quote-delivery-deposits-portal-27: collect-deposit records a paid deposit against a declined quote",
     );
     test.setTimeout(120_000);
     const out = await Outbound.install(page);

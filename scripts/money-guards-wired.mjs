@@ -98,6 +98,18 @@ const MONEY_GUARDS = [
       "client-portal, stripe-webhook and ClientPortal call the shared gate, select status, gate before Stripe customer/intent creation, and write held money with invoice_id null.",
   },
   {
+    test: "src/test/edge-money/quote-deposit-open.test.ts",
+    module: "supabase/functions/_shared/quote-deposit-open.ts",
+    covers:
+      "which quotes take a deposit (QT-02): the portal only on sent, viewed or approved (draft hidden, converted and declined closed); the office refuses declined and expired; the deposit panel says received, clearing, closed or pay in that order.",
+  },
+  {
+    test: "src/test/edge-money/quote-deposit-open-wiring.test.ts",
+    module: "supabase/functions/_shared/quote-deposit-open.ts",
+    covers:
+      "create_deposit_payment_intent and collect-deposit read status and refuse before Stripe or the prior-payment reads; the portal quote page and QuoteDetail's Collect D. ask the same rule.",
+  },
+  {
     test: "src/test/edge-money/intent-credit.test.ts",
     module: "supabase/functions/_shared/intent-credit.ts",
     covers:
@@ -120,6 +132,36 @@ const MONEY_GUARDS = [
     module: "supabase/functions/_shared/refund-ledger.ts",
     covers:
       "charge.refunded and refund_charge go through the shared refund plan and un-credit deposits; no min() recompute; a refund of a linked row reads its invoice, then that invoice's ledger, and nets out uncounted money.",
+  },
+  {
+    test: "src/test/edge-money/portal-saved-method.test.ts",
+    module: "supabase/functions/_shared/portal-saved-method.ts",
+    covers:
+      "a method saved in the portal reaches the office (IP-26, IP-37): the wallet records only its own succeeded SetupIntent for this customer, a payment only when the homeowner asked to save and it was confirmed, and only a card or US bank account attached to that Stripe customer, never Link or Cash App, which the office would book as a bank payment.",
+  },
+  {
+    test: "src/test/edge-money/portal-saved-method-wiring.test.ts",
+    module: "supabase/functions/_shared/portal-saved-method.ts",
+    covers:
+      "client-portal's recorder reads for an existing row, applies the type and attachment rule, then inserts with autopay off; record_saved_method, confirm_payment and confirm_deposit_payment call it; the wallet SetupIntent names card and bank only; removing a method removes the office's row.",
+  },
+  {
+    test: "src/test/edge-security/portal-quote-answer.test.ts",
+    module: "supabase/functions/_shared/portal-quote-answer.ts",
+    covers:
+      "the homeowner never sees a draft quote, answers only a sent or viewed one, and cannot decline online while deposit money is paid or clearing on it (QT-08, QT-17); an unreadable deposit figure counts as money on file.",
+  },
+  {
+    test: "src/test/edge-security/portal-rate-limits.test.ts",
+    module: "supabase/functions/_shared/portal-rate-limits.ts",
+    covers:
+      "the portal's payment confirmations spend a budget of their own and none of the Stripe budget that asking for payment forms spends (IP-07 review), so a homeowner who churned forms still gets the confirm that cancels a second tab's form; client-portal limits every request by these rules before it looks the token up.",
+  },
+  {
+    test: "src/test/edge-security/portal-quote-answer-wiring.test.ts",
+    module: "supabase/functions/_shared/portal-quote-answer.ts",
+    covers:
+      "list_quotes filters drafts; get_quote hides one before recording a view; decline_quote reads the deposit get_quote reads and refuses with money on file before a compare-and-set on status and ledger; approve_quote exists; the portal page hides drafts and gates Decline on the deposit.",
   },
   {
     test: "src/test/edge-money/invoice-delete.test.ts",
@@ -233,6 +275,17 @@ const PAYABLE_GATE_FILES = [
 ];
 
 /**
+ * The files quote-deposit-open-wiring.test.ts reads BY PATH to prove every place
+ * that offers or takes a deposit asks whether the quote still takes one (QT-02).
+ */
+const QUOTE_DEPOSIT_GATE_FILES = [
+  "supabase/functions/client-portal/index.ts",
+  "supabase/functions/collect-deposit/index.ts",
+  "src/pages/portal/ClientPortal.tsx",
+  "src/pages/QuoteDetail.tsx",
+];
+
+/**
  * The files invoice-delete.test.ts reads BY PATH to prove the delete rule is
  * enforced by the action and asked by the screen that offers the button (IP-04).
  */
@@ -301,6 +354,18 @@ const CHARGE_LINK_FILES = [
   "src/pages/Payments.tsx",
 ];
 
+/**
+ * The files portal-saved-method-wiring.test.ts and portal-quote-answer-wiring.test.ts
+ * read BY PATH to prove client-portal and the portal page still ask the shared
+ * saved-method and quote-answer rules (IP-26, IP-37, QT-08, QT-17), and that
+ * record_saved_method is still limited as a Stripe action.
+ */
+const PORTAL_RULE_FILES = [
+  "supabase/functions/client-portal/index.ts",
+  "src/pages/portal/ClientPortal.tsx",
+  "supabase/functions/_shared/portal-rate-limits.ts",
+];
+
 for (const g of MONEY_GUARDS) {
   if (!fs.existsSync(path.join(ROOT, g.test))) fail(`missing money guard: ${g.test}`);
   if (!fs.existsSync(path.join(ROOT, g.module))) fail(`missing module under guard: ${g.module}`);
@@ -315,9 +380,19 @@ for (const f of PAYABLE_GATE_FILES) {
     fail(`missing payable-gate file: ${f} -- invoice-payable-wiring.test.ts reads it by path.`);
   }
 }
+for (const f of QUOTE_DEPOSIT_GATE_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing quote-deposit gate file: ${f} -- quote-deposit-open-wiring.test.ts reads it by path.`);
+  }
+}
 for (const f of DELETE_GUARD_FILES) {
   if (!fs.existsSync(path.join(ROOT, f))) {
     fail(`missing delete-guard file: ${f} -- invoice-delete.test.ts reads it by path.`);
+  }
+}
+for (const f of PORTAL_RULE_FILES) {
+  if (!fs.existsSync(path.join(ROOT, f))) {
+    fail(`missing portal rule file: ${f} -- the portal wiring tests read it by path.`);
   }
 }
 for (const f of LEDGER_WRITER_FILES) {
