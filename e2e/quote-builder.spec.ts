@@ -977,10 +977,6 @@ test.describe("quote builder, desktop", () => {
   test("New > Quote from a client page builds a priced draft: catalog, new item, optional, drag, remove, discount, tax", async ({
     browser,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-quote-builder-1: 'Create new item' writes the sale price as the catalog cost without linking the line to the new item, and the create form never writes quotes.subtotal_cents or tax_cents",
-    );
     const fx = await ensureFixture(browser);
     const owner = await session(browser, "owner");
     const page = await openPage(browser, "owner");
