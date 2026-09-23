@@ -426,7 +426,7 @@ test.describe("one invoice, end to end", () => {
 
     // 'finalize' against a row with no stripe_invoice_id is the DB-only send:
     // it stamps the invoice issued and nothing else. Worth being precise about
-    // what that means — the office's "send" UI toasts "Invoice sent" off the
+    // what that means — the office's "send" UI toasts "Marked as sent" off the
     // back of this call, but no email and no SMS leaves the building. The
     // invoice becoming receivable is the real product event here; delivery is a
     // separate, unexercised action (see the header).

@@ -38,14 +38,21 @@ import NewClientDialog from "@/components/NewClientDialog";
 import { MoneyInput } from "@/components/ui/money-input";
 import { toCents, toDollars, toNumber } from "@/lib/money";
 import {
+  DEPOSIT_CREDIT_LABEL,
   invoiceAdjustmentLines,
   invoiceAmountDueCents,
+  invoiceChargesSubtotal,
+  invoiceCreditsDollars,
   invoiceDiscountDollars,
+  invoiceFormControls,
   invoiceTaxDollars,
+  isDepositCreditLine,
   jobPrefillDepositCreditCents,
   splitInvoiceAdjustmentLines,
   type JobInvoiceStanding,
 } from "@/lib/job-invoice-money";
+import { newInvoiceSendRoute } from "@/lib/invoice-send-route";
+import { useCompany } from "@/hooks/useCompany";
 import { contractTextForSave, type ContractTextOrigin } from "@/lib/invoice-contract-text";
 import { billableQuoteLines } from "../../supabase/functions/_shared/quote-lines";
 // The delete rule manage-invoices enforces, so the button is offered only where the server allows it.
@@ -64,6 +71,9 @@ export default function InvoiceCreate() {
   const { toast } = useToast();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  // The tenant's Stripe Connect flags decide how a new invoice is emailed
+  // (IP-27). `company` below is the company_settings row, hence the rename.
+  const { company: tenant } = useCompany();
   const keyboardVisible = useKeyboardVisible();
   const [searchParams] = useSearchParams();
   const jobId = searchParams.get("jobId");
@@ -322,7 +332,7 @@ export default function InvoiceCreate() {
       if (depositCreditCents > 0) {
         setLineItems([
           ...items,
-          { description: "Less: Deposit already paid", detailDescription: "", quantity: 1, unit_amount: -toDollars(depositCreditCents) },
+          { description: DEPOSIT_CREDIT_LABEL, detailDescription: "", quantity: 1, unit_amount: -toDollars(depositCreditCents) },
         ]);
       } else if (items.length > 0) {
         setLineItems(items);
@@ -358,7 +368,11 @@ export default function InvoiceCreate() {
       // called internal was the one printed for the customer.
       setNotes(editData.notes || "");
       if (editData.notes) setClientMessageOpen(true);
-      setInternalNotes(editData.internal_notes || "");
+      // Before the held migration the row has no such column. A create that
+      // stays on the form reloads over it (IP-23) right after telling the
+      // office to keep a copy of the note, and this emptied the box they were
+      // copying from. A fresh edit starts from "" either way.
+      if (editData.internal_notes !== undefined) setInternalNotes(editData.internal_notes || "");
       // The invoice's own contract, "" included. NULL (and every row from
       // before the column existed) leaves the box to the company default.
       if (editData.contract_text != null) {
@@ -392,21 +406,23 @@ export default function InvoiceCreate() {
       // a tax_rate column invoices does not have) meant switching tax back on
       // taxed the old Tax line. They go back into their controls, but only
       // when rebuilding them reproduces every stored cent; see
-      // splitInvoiceAdjustmentLines.
-      const split = splitInvoiceAdjustmentLines(items);
-      if (split.items.length > 0) setLineItems(split.items);
-      if (split.discount) {
-        setDiscountType(split.discount.type);
-        setDiscountValue(split.discount.value);
-        setShowDiscount(true);
-      }
-      if (split.taxRate !== null) {
-        setTaxRate(split.taxRate);
-        setShowTax(true);
-      }
-      if (split.depositDollars !== null) {
-        setDepositAmount(split.depositDollars);
-        setShowDeposit(true);
+      // splitInvoiceAdjustmentLines. Every control is set, off included (see
+      // invoiceFormControls): a create that stays on the form reloads over its
+      // own session (IP-23), and a control left on over lines that did not
+      // rebuild charged it a second time.
+      //
+      // An invoice whose line insert failed (IP-15) has no lines to read back.
+      // Leave the form as it is, so the next Save writes them.
+      if ((editData.invoice_line_items || []).length > 0) {
+        const controls = invoiceFormControls(splitInvoiceAdjustmentLines(items));
+        setLineItems(controls.lineItems);
+        setDiscountType(controls.discountType);
+        setDiscountValue(controls.discountValue);
+        setShowDiscount(controls.showDiscount);
+        setTaxRate(controls.taxRate);
+        setShowTax(controls.showTax);
+        setDepositAmount(controls.depositAmount);
+        setShowDeposit(controls.showDeposit);
       }
       setEditPrepopulated(true);
       // Load additional linked properties from junction table.
@@ -587,24 +603,27 @@ export default function InvoiceCreate() {
     }]);
   }, [editId, jobId, preselectedAmountCents, lineItems.length]);
 
-  const subtotal = useMemo(
-    () => lineItems.reduce((sum, li) => sum + li.quantity * li.unit_amount, 0),
-    [lineItems]
-  );
+  // XC-03. The job prefill's "Less: Deposit already paid" line is money already
+  // paid against the quote's total, tax included. Summing it into the base the
+  // discount and tax are worked out from charged tax on the goods less the
+  // deposit, so it stays out of that base and comes off after tax, as the
+  // Deposit field does.
+  const chargesSubtotal = useMemo(() => invoiceChargesSubtotal(lineItems), [lineItems]);
+  const creditsDollars = useMemo(() => invoiceCreditsDollars(lineItems), [lineItems]);
 
   const discountDollars = useMemo(
-    () => invoiceDiscountDollars(subtotal, discountType, discountValue),
-    [subtotal, discountType, discountValue]
+    () => invoiceDiscountDollars(chargesSubtotal, discountType, discountValue),
+    [chargesSubtotal, discountType, discountValue]
   );
 
   const taxDollars = useMemo(
-    () => invoiceTaxDollars(subtotal, discountDollars, taxRate),
-    [subtotal, discountDollars, taxRate]
+    () => invoiceTaxDollars(chargesSubtotal, discountDollars, taxRate),
+    [chargesSubtotal, discountDollars, taxRate]
   );
 
   const total = useMemo(
-    () => Math.max(0, subtotal - discountDollars + taxDollars - depositAmount),
-    [subtotal, discountDollars, taxDollars, depositAmount]
+    () => Math.max(0, chargesSubtotal + creditsDollars - discountDollars + taxDollars - depositAmount),
+    [chargesSubtotal, creditsDollars, discountDollars, taxDollars, depositAmount]
   );
 
   if (!canAccess) return <Navigate to="/home" replace />;
@@ -779,7 +798,7 @@ export default function InvoiceCreate() {
     }
 
     // Deposit must never exceed the invoice total (would persist a negative total).
-    if (depositAmount > 0 && depositAmount > subtotal - discountDollars + taxDollars + 0.005) {
+    if (depositAmount > 0 && depositAmount > chargesSubtotal + creditsDollars - discountDollars + taxDollars + 0.005) {
       toast({
         title: "Deposit exceeds total",
         description: "The deposit applied must not exceed the invoice total.",
@@ -790,8 +809,10 @@ export default function InvoiceCreate() {
 
     // Build final line items: base items + discount, tax and deposit as line
     // items. The edit screen reads these same lines back into their controls.
+    // The job's deposit credit prints after them, since it comes off after tax
+    // (XC-03): goods, Discount, Tax, then the credit.
     const finalItems = [
-      ...allValidItems,
+      ...allValidItems.filter((l) => !isDepositCreditLine(l)),
       ...invoiceAdjustmentLines({
         discountType,
         discountValue,
@@ -800,6 +821,7 @@ export default function InvoiceCreate() {
         taxDollars,
         depositDollars: depositAmount,
       }),
+      ...allValidItems.filter(isDepositCreditLine),
     ];
 
     // No invoice below zero, whatever its credits are. The total on screen is
@@ -917,6 +939,14 @@ export default function InvoiceCreate() {
           );
         }
 
+        // IP-23. editId comes from the URL, so a form that stays open after a
+        // create still believed the invoice was new: the next Save created a
+        // second one, and the send dialogs, which need a saved invoice, never
+        // mounted. Staying on the form now makes it that invoice's edit screen.
+        // The route element does not change, so this form stays mounted and the
+        // edit loader reads the stored invoice back over it.
+        if (newInvoiceId && (stayOnPage || enrollSubscription)) navigate(`/invoices/new?edit=${newInvoiceId}`, { replace: true });
+
         if (andSend && data?.invoice?.id) {
           // Finalize actually sends the invoice — a failure here must not
           // report success, or the customer never gets an email that the
@@ -954,6 +984,21 @@ export default function InvoiceCreate() {
       setCreating(false);
     }
     return null;
+  };
+
+  // IP-27. Emailing a NEW invoice made a sending create, which goes through
+  // Stripe, so a company that cannot take charges was refused before anything
+  // was saved. Such a company now sends as the edit screen does: save a draft
+  // (the form becomes its edit screen, IP-23), then the email dialog and
+  // send_portal_email. A company that can take charges keeps the Stripe
+  // invoice; see src/lib/invoice-send-route.ts for the open product question.
+  const sendNewInvoiceByEmail = async () => {
+    if (newInvoiceSendRoute(tenant) === "stripe_invoice") {
+      await handleSave(true);
+      return;
+    }
+    const id = await handleSave(false, true);
+    if (id) setEmailDialogOpen(true);
   };
 
   // Delete is only for the owner's draft that never took or started taking
@@ -1239,7 +1284,7 @@ export default function InvoiceCreate() {
       <div className="px-4 py-4 space-y-3">
         <div className="flex justify-between text-[15px]">
           <span className="font-bold text-foreground">Subtotal</span>
-          <span className="text-foreground">{formatDollars(subtotal)}</span>
+          <span className="text-foreground">{formatDollars(chargesSubtotal)}</span>
         </div>
         <div className="flex justify-between text-[15px]">
           <span className="text-foreground">Discount</span>
@@ -1311,6 +1356,13 @@ export default function InvoiceCreate() {
           <div className="flex justify-between text-[13px] text-muted-foreground pl-4">
             <span />
             <span>+{formatDollars(taxDollars)}</span>
+          </div>
+        )}
+        {/* The job's deposit credit comes off after tax (XC-03). */}
+        {creditsDollars < 0 && (
+          <div className="flex justify-between text-[15px]">
+            <span className="text-foreground">Deposit already paid</span>
+            <span className="text-foreground">-{formatDollars(-creditsDollars)}</span>
           </div>
         )}
         <div className="flex justify-between text-[15px]">
@@ -1429,7 +1481,7 @@ export default function InvoiceCreate() {
             </>
           ) : (
             <>
-              <Button onClick={() => handleSave(true)} disabled={creating} className="w-full h-12 text-[15px] font-bold text-primary-foreground rounded-lg bg-primary">
+              <Button onClick={() => void sendNewInvoiceByEmail()} disabled={creating} className="w-full h-12 text-[15px] font-bold text-primary-foreground rounded-lg bg-primary">
                 {creating && <Loader2 className="h-4 w-4 animate-spin" />}
                 Review and Send
               </Button>
@@ -1796,7 +1848,7 @@ export default function InvoiceCreate() {
               <div className="space-y-2">
                 <div className="flex justify-between text-sm">
                   <span className="text-muted-foreground">Subtotal</span>
-                  <span className="text-foreground">{formatDollars(subtotal)}</span>
+                  <span className="text-foreground">{formatDollars(chargesSubtotal)}</span>
                 </div>
                 <div className="flex justify-between text-sm">
                   <span className="text-muted-foreground">Discount</span>
@@ -1868,6 +1920,13 @@ export default function InvoiceCreate() {
                   <div className="flex justify-between text-xs text-muted-foreground">
                     <span />
                     <span>+{formatDollars(taxDollars)}</span>
+                  </div>
+                )}
+                {/* The job's deposit credit comes off after tax (XC-03). */}
+                {creditsDollars < 0 && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-muted-foreground">Deposit already paid</span>
+                    <span className="text-foreground">-{formatDollars(-creditsDollars)}</span>
                   </div>
                 )}
                 <div className="flex justify-between text-sm pt-2 border-t border-border">
@@ -2022,17 +2081,15 @@ export default function InvoiceCreate() {
                     if (editId) {
                       handleSave(false, true).then(() => setEmailDialogOpen(true));
                     } else {
-                      handleSave(true);
+                      void sendNewInvoiceByEmail();
                     }
                   }}>
                     <Mail className="h-4 w-4 mr-2" /> Save and Send as Email
                   </DropdownMenuItem>
                   <DropdownMenuItem onClick={() => {
-                    if (editId) {
-                      handleSave(false, true).then((id) => { if (id) { setSavedInvoiceId(id); setSmsDialogOpen(true); } });
-                    } else {
-                      handleSave(false, true).then((id) => { if (id) { setSavedInvoiceId(id); setSmsDialogOpen(true); } });
-                    }
+                    // New or not, the invoice is saved as a draft first; a new
+                    // one becomes its edit screen, which mounts the dialog (IP-23).
+                    handleSave(false, true).then((id) => { if (id) { setSavedInvoiceId(id); setSmsDialogOpen(true); } });
                   }}>
                     <MessageSquare className="h-4 w-4 mr-2" /> Save and Send as Text
                   </DropdownMenuItem>

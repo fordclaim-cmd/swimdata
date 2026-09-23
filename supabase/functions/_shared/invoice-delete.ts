@@ -64,7 +64,7 @@ export function invoiceDeleteBlocker(invoice: DeleteCandidate, paymentRows?: num
     return {
       code: "has_payments",
       message:
-        "This invoice has payments recorded against it, so it can't be deleted. Deleting it would leave those payments attached to nothing. Void it or refund the payments instead.",
+        "This invoice has payments recorded against it, so it can't be deleted. Deleting it would leave those payments attached to nothing. Refund the payments instead, or void it if it is not paid in full.",
     };
   }
   if (status !== "draft") {

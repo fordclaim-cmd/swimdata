@@ -34,11 +34,13 @@ import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { useOfflineSync } from "@/hooks/useOfflineSync";
 import { WifiOff } from "lucide-react";
 import { parseDateOnly } from "@/lib/date-only";
-import { extractEdgeFunctionErrorDetails } from "@/lib/edge-errors";
+import { extractEdgeFunctionError, extractEdgeFunctionErrorDetails } from "@/lib/edge-errors";
 import { autoChargeOutcome } from "@/lib/auto-charge-outcome";
 // Which invoices the office may take money on, and which a customer is still
 // asked to pay: the rules manage-invoices and the portal enforce.
 import { isOfficePayableInvoiceStatus, isPayableInvoiceStatus } from "../../supabase/functions/_shared/invoice-payable";
+// Which invoices may be voided, shared with the list and manage-invoices (IP-22).
+import { officeOffersVoid } from "../../supabase/functions/_shared/invoice-void";
 
 const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: string }> = {
   draft: { label: "Draft", dotColor: "bg-muted-foreground", bgColor: "bg-muted" },
@@ -110,6 +112,28 @@ export default function InvoiceDetail() {
         .single();
       if (error) throw error;
       return data;
+    },
+    enabled: canAccess && !!id && isOnline,
+    retry: isOnline ? 2 : false,
+  });
+
+  // Declines and disputes Stripe reported for this invoice (XC-10). The webhook
+  // writes them into the invoice's internal-notes column once it exists; until
+  // the held migration adds it, they land in activity_log instead, and this is
+  // the only place on the invoice the office sees a dispute's respond-by date.
+  // RLS keeps activity_log to the viewer's company.
+  const { data: paymentProblems = [] } = useQuery({
+    queryKey: ["invoice-payment-problems", id],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("activity_log")
+        .select("id, entity_label, created_at")
+        .eq("entity_type", "invoice")
+        .eq("entity_id", id!)
+        .eq("action", "invoice_payment_problem")
+        .order("created_at", { ascending: false });
+      if (error) throw error;
+      return data ?? [];
     },
     enabled: canAccess && !!id && isOnline,
     retry: isOnline ? 2 : false,
@@ -278,8 +302,8 @@ export default function InvoiceDetail() {
       const { data, error } = await supabase.functions.invoke("manage-invoices", {
         body: { action, invoice_id: id },
       });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
+      // A refused void answers 409 with its reason (IP-22); show that, not "non-2xx".
+      if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
       toast({
         // "Marked as sent", not "Invoice sent". finalize does NOT email anyone —
         // it records that the invoice went out. Saying "sent" here is how the
@@ -369,6 +393,9 @@ export default function InvoiceDetail() {
   // A part-paid invoice is still an open, actionable invoice — it can be
   // voided, re-sent and previewed like any other unpaid one.
   const isSentOrOpen = ["sent", "open", "partial"].includes(status);
+  // Void is offered where manage-invoices allows it: a sent or part-paid
+  // invoice whose payments do not already cover it (IP-22).
+  const offersVoid = officeOffersVoid(invoice);
   const customerAddress = location
     ? `${location.address}${location.city ? `, ${location.city}` : ""}${location.state ? `, ${location.state}` : ""} ${location.zip || ""}`
     : null;
@@ -481,17 +508,19 @@ export default function InvoiceDetail() {
                   <Eye className="h-4 w-4 mr-2" /> View as Client
                 </DropdownMenuItem>
 
-                {isSentOrOpen && (
+                {(offersVoid || (isSentOrOpen && balance > 0)) && (
                   <>
                     <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      onClick={() => setConfirmVoidOpen(true)}
-                      disabled={!!actionLoading}
-                      className="text-destructive focus:text-destructive"
-                    >
-                      <Ban className="h-4 w-4 mr-2" /> Void Invoice
-                    </DropdownMenuItem>
-                    {balance > 0 && (
+                    {offersVoid && (
+                      <DropdownMenuItem
+                        onClick={() => setConfirmVoidOpen(true)}
+                        disabled={!!actionLoading}
+                        className="text-destructive focus:text-destructive"
+                      >
+                        <Ban className="h-4 w-4 mr-2" /> Void Invoice
+                      </DropdownMenuItem>
+                    )}
+                    {isSentOrOpen && balance > 0 && (
                       <DropdownMenuItem
                         onClick={() => setWriteOffOpen(true)}
                         disabled={!!actionLoading}
@@ -765,14 +794,29 @@ export default function InvoiceDetail() {
         {/* The office's own notes (IP-14). Outside the document card and hidden
             in print: they were saved into notes, which prints, shows in View
             as Client and reaches the portal. */}
-        {invoice.internal_notes && (
+        {(invoice.internal_notes || paymentProblems.length > 0) && (
           <Card className="border-border print:hidden">
             <CardContent className="p-4 md:p-6 space-y-1">
               <h4 className="font-semibold text-foreground text-sm">Internal notes</h4>
               <p className="text-xs text-muted-foreground">
                 Only your team sees these: not printed, not in View as Client, not in the customer portal.
               </p>
-              <p className="text-sm text-foreground whitespace-pre-wrap pt-1">{invoice.internal_notes}</p>
+              {invoice.internal_notes && (
+                <p className="text-sm text-foreground whitespace-pre-wrap pt-1">{invoice.internal_notes}</p>
+              )}
+              {paymentProblems.length > 0 && (
+                <div className="pt-2 space-y-1.5">
+                  <h5 className="text-xs font-semibold text-foreground">Payment problems reported by Stripe</h5>
+                  {paymentProblems.map((p) => (
+                    <div key={p.id} className="text-sm">
+                      <p className="text-foreground whitespace-pre-wrap">{p.entity_label}</p>
+                      <p className="text-[11px] text-muted-foreground">
+                        {format(new Date(p.created_at), "MMM dd, yyyy h:mm a")}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
             </CardContent>
           </Card>
         )}
@@ -839,7 +883,7 @@ export default function InvoiceDetail() {
             <DropdownMenuItem onClick={() => setClientPreviewOpen(true)}>
               <Eye className="h-4 w-4 mr-2" /> View as Client
             </DropdownMenuItem>
-            {isSentOrOpen && (
+            {offersVoid && (
               <>
                 <DropdownMenuSeparator />
                 <DropdownMenuItem

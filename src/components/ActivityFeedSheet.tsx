@@ -130,6 +130,9 @@ function actionPhrase(a: any): string {
   const action = a.action;
   const m = a.metadata || {};
   if (t === "invoice") {
+    // Written by the Stripe webhook (XC-10), not a person; checked first so
+    // its metadata can never read as a payment.
+    if (action === "invoice_payment_problem") return "had a payment problem (Stripe)";
     if (m.payment) return "made a payment";
     if (m.deposit) return "collected a deposit";
     if (action === "created" && m.sent) return "sent an invoice";
@@ -327,7 +330,13 @@ export default function ActivityFeedSheet({ open, onOpenChange }: Props) {
                         )}
                       </p>
                       {a.entity_label && (
-                        <p className="text-xs text-muted-foreground mt-0.5 truncate italic">
+                        <p
+                          className={`text-xs text-muted-foreground mt-0.5 italic ${
+                            // A decline or dispute line carries the reason and the
+                            // respond-by date; cutting it short hides the deadline.
+                            a.action === "invoice_payment_problem" ? "whitespace-pre-wrap" : "truncate"
+                          }`}
+                        >
                           {a.entity_label}
                         </p>
                       )}

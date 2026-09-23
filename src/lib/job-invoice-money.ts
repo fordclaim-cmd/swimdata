@@ -81,6 +81,34 @@ export interface InvoiceFormLine {
 
 export type InvoiceDiscountType = "percent" | "dollar";
 
+/** The line the job prefill adds for a deposit already paid on the job's quote. */
+export const DEPOSIT_CREDIT_LABEL = "Less: Deposit already paid";
+
+/**
+ * XC-03. Whether this line is the job prefill's deposit credit: that exact
+ * label (spacing aside) and a negative amount. Its detail text is ignored, so a
+ * note typed on the credit does not make it taxable.
+ *
+ * A deposit is money already paid against the quote's total, tax included, so
+ * it comes off after tax, as the Deposit field does and as the quote itself
+ * does. The page summed the credit into the subtotal it took the discount and
+ * tax from, so an invoice from a job charged tax on the goods less the deposit
+ * and under-billed by deposit x rate.
+ */
+export function isDepositCreditLine(line: { description: string; quantity: number; unit_amount: number }): boolean {
+  return (line.description ?? "").trim() === DEPOSIT_CREDIT_LABEL && line.quantity * line.unit_amount < 0;
+}
+
+/** What the form bills before discount, tax and credits: every line except the deposit credit. */
+export function invoiceChargesSubtotal(lines: readonly InvoiceFormLine[]): number {
+  return lines.reduce((sum, li) => (isDepositCreditLine(li) ? sum : sum + li.quantity * li.unit_amount), 0);
+}
+
+/** The deposit credits on the form, in dollars: 0 or negative. */
+export function invoiceCreditsDollars(lines: readonly InvoiceFormLine[]): number {
+  return lines.reduce((sum, li) => (isDepositCreditLine(li) ? sum + li.quantity * li.unit_amount : sum), 0);
+}
+
 /** The form's discount in dollars: a percentage of the subtotal, or a flat figure. */
 export function invoiceDiscountDollars(subtotal: number, type: InvoiceDiscountType, value: number): number {
   if (value <= 0) return 0;
@@ -160,6 +188,12 @@ function adjustmentKind(line: InvoiceFormLine): AdjustmentKind | null {
  * label that appears twice) returns the lines unchanged and no controls. "Less:
  * Deposit already paid" (the job prefill's credit) and the card fee line are
  * never generated here, so they are always ordinary items.
+ *
+ * The deposit credit is still an item, but since XC-03 it is outside the
+ * discount and tax base, as it is on the form. A job invoice saved before that,
+ * whose Tax was worked out net of the credit, fails the to-the-cent rebuild and
+ * loads unchanged with every control off (see invoiceFormControls), so opening
+ * and saving it changes no money.
  */
 export function splitInvoiceAdjustmentLines(lines: readonly InvoiceFormLine[]): SplitInvoiceLines {
   const unchanged: SplitInvoiceLines = { items: [...lines], discount: null, taxRate: null, depositDollars: null };
@@ -186,8 +220,8 @@ export function splitInvoiceAdjustmentLines(lines: readonly InvoiceFormLine[]): 
   const taxRate = taxMatch ? Number(taxMatch[1]) : null;
   const depositDollars = found.deposit ? -found.deposit.unit_amount : null;
 
-  // The same subtotal the form computes from its lines.
-  const subtotal = items.reduce((sum, li) => sum + li.quantity * li.unit_amount, 0);
+  // The same base the form computes from its lines: the charges, not the credit.
+  const subtotal = invoiceChargesSubtotal(items);
   const discountDollars = discount ? invoiceDiscountDollars(subtotal, discount.type, discount.value) : 0;
   const rebuilt = invoiceAdjustmentLines({
     discountType: discount?.type ?? "dollar",
@@ -205,4 +239,39 @@ export function splitInvoiceAdjustmentLines(lines: readonly InvoiceFormLine[]): 
     if (!match || toCents(match.unit_amount) !== toCents(line.unit_amount)) return unchanged;
   }
   return { items, discount, taxRate, depositDollars };
+}
+
+/** Everything the edit screen sets from an invoice's stored lines. */
+export interface InvoiceFormControls {
+  lineItems: InvoiceFormLine[];
+  discountType: InvoiceDiscountType;
+  discountValue: number;
+  showDiscount: boolean;
+  taxRate: number;
+  showTax: boolean;
+  depositAmount: number;
+  showDeposit: boolean;
+}
+
+/**
+ * IP-23. Every control, off included, so the edit form is exactly what the
+ * stored lines say, whatever it held before.
+ *
+ * Since IP-23 a create that stays on the form reloads over its own session, and
+ * the loader used to turn controls on and never off. A control left on over
+ * lines that failed the rebuild (a line typed with a generated label, a priced
+ * line with no name that Save dropped but the tax counted) charged the discount
+ * or tax a second time on the next Save.
+ */
+export function invoiceFormControls(split: SplitInvoiceLines): InvoiceFormControls {
+  return {
+    lineItems: split.items,
+    discountType: split.discount?.type ?? "dollar",
+    discountValue: split.discount?.value ?? 0,
+    showDiscount: !!split.discount,
+    taxRate: split.taxRate ?? 0,
+    showTax: split.taxRate !== null,
+    depositAmount: split.depositDollars ?? 0,
+    showDeposit: split.depositDollars !== null,
+  };
 }

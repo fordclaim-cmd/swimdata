@@ -11,6 +11,12 @@ import {
   ConnectNotReadyError,
 } from "../_shared/stripe-connect.ts";
 import { chargeAttemptLeftNoMoneyInFlight, invoiceDeleteBlocker } from "../_shared/invoice-delete.ts";
+import {
+  invoiceVoidDecision,
+  stripeVoidRefusal,
+  syncMayOverwriteWithVoid,
+  VOIDABLE_INVOICE_STATUSES,
+} from "../_shared/invoice-void.ts";
 import { decideIntentCredit, type IntentCreditDecision } from "../_shared/intent-credit.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
 import {
@@ -1003,8 +1009,14 @@ serve(async (req) => {
       // it would make it deletable again, which is exactly what issuing it
       // prevents.
       const keepIssuedStatus = mappedStatus === "draft" && inv.status !== "draft";
+      // IP-22. write_off voids the Stripe twin, and a payment recorded here
+      // (cash, check, Collect Payment) is one Stripe never saw, so Stripe's
+      // "void" wrote over a written-off or paid invoice and took the record of
+      // it out of every total. A void from Stripe never replaces money
+      // collected, a write-off or a refund recorded here.
+      const keepClosedStatus = mappedStatus === "void" && !syncMayOverwriteWithVoid(inv.status);
 
-      if (mappedStatus && !keepIssuedStatus) {
+      if (mappedStatus && !keepIssuedStatus && !keepClosedStatus) {
         updateData.status = mappedStatus;
       } else if (!mappedStatus) {
         // Never pass an unmapped value through. The local status stays put and
@@ -1041,11 +1053,17 @@ serve(async (req) => {
 
       return new Response(
         JSON.stringify({
-          status: keepIssuedStatus ? inv.status : (mappedStatus ?? inv.status),
+          status: keepIssuedStatus || keepClosedStatus ? inv.status : (mappedStatus ?? inv.status),
           stripe_status: stripeInv.status ?? null,
-          status_synced: mappedStatus !== null && !keepIssuedStatus,
+          status_synced: mappedStatus !== null && !keepIssuedStatus && !keepClosedStatus,
           ...(keepIssuedStatus
             ? { message: "Amounts synced. Stripe still has this invoice as a draft, but it has already been issued here, so the status was left unchanged." }
+            : keepClosedStatus
+            ? {
+                message: `Amounts synced. Stripe has this invoice as void, but it is ${
+                  inv.status === "paid" ? "paid" : inv.status === "bad_debt" ? "written off" : "refunded"
+                } here, so the status was left unchanged.`,
+              }
             : mappedStatus
             ? {}
             : { message: `Amounts synced. Stripe status "${stripeInv.status ?? "unknown"}" has no equivalent here, so the status was left unchanged.` }),
@@ -1057,11 +1075,20 @@ serve(async (req) => {
     }
 
     // ── VOID INVOICE ──
+    //
+    // Void says the invoice should never have existed, so it is refused for one
+    // whose money was collected, written off or refunded (IP-22). This used to
+    // read only stripe_invoice_id: an invoice with no Stripe twin was voided
+    // whatever its status, and the Stripe branch's "Cannot void a paid invoice"
+    // was swallowed by a catch that let through any message containing "void",
+    // then the row was voided anyway. The list's bulk Void sends every selected
+    // row, so one click voided paid and written-off invoices. The rule is
+    // _shared/invoice-void.ts, shared with the screens that offer the button.
     if (action === "void") {
       const { invoice_id } = body;
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
-        .select("stripe_invoice_id")
+        .select("id, status, amount_due, amount_paid, stripe_invoice_id")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
@@ -1071,45 +1098,74 @@ serve(async (req) => {
       }
       if (!inv) throw new Error("Invoice not found");
 
-      if (!inv.stripe_invoice_id) {
-        // Preserve amount_paid: zeroing it erased real partial payments.
-        // voided_at / void_reason existed from the start and were never written,
-        // so a voided invoice recorded neither when nor why.
-        await supabase
-          .from("invoices")
-          .update({
-            status: "void",
-            voided_at: new Date().toISOString(),
-            void_reason: (body.reason as string)?.slice(0, 500) || null,
-            voided_by: userId,
-          })
-          .eq("id", invoice_id)
-          .eq("company_id", companyId);
-        return new Response(JSON.stringify({ success: true }), {
+      // Refused before anything is written or asked of Stripe.
+      const decision = invoiceVoidDecision(inv);
+      if (decision.kind === "already_void") {
+        return new Response(JSON.stringify({ success: true, already: true }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
+      if (decision.kind === "refuse") {
+        return new Response(JSON.stringify({ error: decision.message, code: decision.code }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+          status: 409,
+        });
+      }
 
-      // Handle already-voided or paid invoices idempotently
-      try {
-        const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
-        if (stripeInv.status === "void") {
-          // Already voided — just update local
-        } else if (stripeInv.status === "paid") {
-          throw new Error("Cannot void a paid invoice");
-        } else {
-          await stripe.invoices.voidInvoice(inv.stripe_invoice_id);
+      // Stripe is asked what it holds, and its answer decides, never an error
+      // message. Only an invoice Stripe still considers collectable is voided
+      // there; a Stripe draft or void needs nothing, and one Stripe says is paid
+      // is refused even when the local row has not caught up yet.
+      let voidedInStripe: string | null = null;
+      if (inv.stripe_invoice_id) {
+        let stripeStatus: string | null = null;
+        let stripeExists = true;
+        try {
+          stripeStatus = (await stripe.invoices.retrieve(inv.stripe_invoice_id)).status ?? null;
+        } catch (e) {
+          if ((e as { code?: unknown } | null)?.code !== "resource_missing") throw e;
+          stripeExists = false;
+          console.warn("[manage-invoices] void: the Stripe invoice no longer exists; voiding the local invoice only", {
+            companyId,
+            invoiceId: invoice_id,
+            stripeInvoiceId: inv.stripe_invoice_id,
+          });
         }
-      } catch (voidErr) {
-        const voidMsg = voidErr instanceof Error ? voidErr.message : String(voidErr);
-        if (!voidMsg.toLowerCase().includes("already") && !voidMsg.toLowerCase().includes("void")) {
-          throw voidErr;
+        const stripeRefusal = stripeExists ? stripeVoidRefusal(stripeStatus) : null;
+        if (stripeRefusal) {
+          return new Response(JSON.stringify({ error: stripeRefusal.message, code: stripeRefusal.code }), {
+            headers: { ...corsHeaders, "Content-Type": "application/json" },
+            status: 409,
+          });
+        }
+        if (stripeExists && (stripeStatus === "open" || stripeStatus === "uncollectible")) {
+          try {
+            await stripe.invoices.voidInvoice(inv.stripe_invoice_id);
+            voidedInStripe = inv.stripe_invoice_id;
+          } catch (stripeVoidErr) {
+            // The customer may have paid the hosted invoice a moment ago, or
+            // another void won the race. Ask again rather than read the error.
+            const after = await stripe.invoices.retrieve(inv.stripe_invoice_id).then(
+              (i) => i.status ?? null,
+              () => null,
+            );
+            const paidRefusal = stripeVoidRefusal(after);
+            if (paidRefusal) {
+              return new Response(JSON.stringify({ error: paidRefusal.message, code: paidRefusal.code }), {
+                headers: { ...corsHeaders, "Content-Type": "application/json" },
+                status: 409,
+              });
+            }
+            if (after !== "void") throw stripeVoidErr;
+          }
         }
       }
-      // Preserve collected money — zeroing amount_paid erased real partial
-      // payments from the DB and hid them from the Payments list. (Stripe
-      // rejects voiding paid invoices above, so paid never reaches here.)
-      await supabase
+
+      // One conditional statement. Collected money is preserved: zeroing
+      // amount_paid erased real partial payments. The status filter re-checks
+      // the rule, so a payment or write-off that landed since the read makes it
+      // match nothing instead of being voided over.
+      const { data: voided, error: voidErr } = await supabase
         .from("invoices")
         .update({
           status: "void",
@@ -1118,7 +1174,33 @@ serve(async (req) => {
           voided_by: userId,
         })
         .eq("id", invoice_id)
-        .eq("company_id", companyId);
+        .eq("company_id", companyId)
+        .in("status", [...VOIDABLE_INVOICE_STATUSES])
+        .select("id");
+      if (voidErr) {
+        console.error("[manage-invoices] void: invoice update failed", {
+          companyId,
+          invoiceId: invoice_id,
+          voidedInStripe,
+          error: voidErr,
+        });
+        throw new Error("Could not void this invoice");
+      }
+      if (!voided || voided.length === 0) {
+        console.error("[manage-invoices] void: the invoice changed before it could be voided; left as it is", {
+          companyId,
+          invoiceId: invoice_id,
+          // Set when this call voided the Stripe twin while the local row moved on.
+          voidedInStripe,
+        });
+        return new Response(
+          JSON.stringify({
+            error: "This invoice changed while it was being voided, so it was left as it is. Reload it and check.",
+            code: "changed",
+          }),
+          { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 409 },
+        );
+      }
 
       return new Response(JSON.stringify({ success: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },

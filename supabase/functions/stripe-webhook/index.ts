@@ -17,6 +17,7 @@ import { heldPaymentNotice, settledPaymentDisposition } from "../_shared/invoice
 // off the link's PaymentIntent, so that no two copies of the parsing can
 // disagree about which invoices a batch covers.
 import { parseBatchAllocations } from "../_shared/batch-allocations.ts";
+import { disputeOpenedStaffNote, paymentFailedStaffNote, withNoteLine } from "../_shared/invoice-notes.ts";
 import { type PaymentEmails, sendPaymentEmails } from "../_shared/payment-emails.ts";
 import { decideIntentCredit, type IntentLedgerRow } from "../_shared/intent-credit.ts";
 import {
@@ -653,19 +654,6 @@ async function resolveDepositHold(opts: {
 }
 
 /**
- * The next value for a `notes` column, or null when the line is already there.
- *
- * Idempotent by substring, because this event is redelivered and
- * payment_intent.processing can write the same line for the same money — both
- * go through inFlightPaymentNote so the strings are identical.
- */
-function notesWithLine(prior: string | null | undefined, line: string): string | null {
-  const existing = (prior ?? "").trim();
-  if (existing.includes(line)) return null;
-  return existing ? `${existing}\n${line}` : line;
-}
-
-/**
  * Append one customer-visible line to an INVOICE's notes, once.
  *
  * There are two of these, one per table, with the relation spelled as a LITERAL
@@ -701,7 +689,10 @@ async function appendNoteToInvoice(
     console.error(`Invoice ${invoiceId} not found${companyId ? ` in company ${companyId}` : ""}; payment status NOT recorded`, context);
     return;
   }
-  const next = notesWithLine(row.notes, line);
+  // withNoteLine is idempotent by substring: this event is redelivered, and
+  // payment_intent.processing can write the same line for the same money; both
+  // go through inFlightPaymentNote so the strings are identical.
+  const next = withNoteLine(row.notes, line);
   if (next === null) {
     console.log(`Invoice ${invoiceId} already carries this payment note — not repeating it`);
     return;
@@ -718,6 +709,125 @@ async function appendNoteToInvoice(
     console.error(`The payment-status note matched NO ROWS on invoice ${invoiceId} in company ${row.company_id}`, context);
   } else {
     console.log(`Invoice ${invoiceId}: recorded "${line}"`);
+  }
+}
+
+/**
+ * Record a payment problem on an invoice for the OFFICE, once (XC-10).
+ *
+ * A declined payment's bank reason and a dispute's reason, amount and deadline
+ * were appended to the invoice's customer-facing message, which the portal
+ * shows the homeowner and the invoice prints. They belong in internal_notes,
+ * the office's own column, with the same fencing and row-count check as
+ * appendNoteToInvoice.
+ *
+ * internal_notes arrives with a HELD migration
+ * (20260917090000_invoices_internal_notes_and_contract_text.sql). Until it is
+ * applied the read answers 42703, and the line goes to an activity_log row on
+ * the invoice instead, once. It never falls back to the customer's message.
+ * InvoiceDetail's Internal notes card and the activity feed show those rows,
+ * so the office still sees a dispute's respond-by date. Apply the migration
+ * before (or together with) deploying this function all the same, so the line
+ * lives on the invoice row; never deploy this ahead of both the migration and
+ * the front end that reads the activity_log rows.
+ */
+async function appendStaffNoteToInvoice(
+  invoiceId: string,
+  companyId: string | null,
+  line: string,
+  context: Record<string, unknown>,
+): Promise<void> {
+  const readQuery = supabase
+    .from("invoices")
+    .select("id, company_id, internal_notes")
+    .eq("id", invoiceId);
+  if (companyId) readQuery.eq("company_id", companyId);
+  const { data: row, error: readErr } = await readQuery.maybeSingle();
+
+  if (readErr && readErr.code === "42703") {
+    const bareQuery = supabase
+      .from("invoices")
+      .select("id, company_id")
+      .eq("id", invoiceId);
+    if (companyId) bareQuery.eq("company_id", companyId);
+    const { data: bare, error: bareErr } = await bareQuery.maybeSingle();
+    if (bareErr || !bare) {
+      console.error(`Could not read invoice ${invoiceId} to log a payment problem for the office; NOT recorded`, {
+        ...context,
+        line,
+        error: bareErr,
+      });
+      return;
+    }
+    const { data: logged, error: loggedErr } = await supabase
+      .from("activity_log")
+      .select("id")
+      .eq("company_id", bare.company_id)
+      .eq("entity_type", "invoice")
+      .eq("entity_id", invoiceId)
+      .eq("action", "invoice_payment_problem")
+      .eq("entity_label", line)
+      .limit(1);
+    if (loggedErr) {
+      console.error(`Could not check the activity log for invoice ${invoiceId}; payment problem NOT recorded`, {
+        ...context,
+        line,
+        error: loggedErr,
+      });
+      return;
+    }
+    if (logged && logged.length > 0) {
+      console.log(`Invoice ${invoiceId} already has this payment problem in the activity log — not repeating it`);
+      return;
+    }
+    const { error: logErr } = await supabase.from("activity_log").insert({
+      company_id: bare.company_id,
+      user_id: null,
+      action: "invoice_payment_problem",
+      entity_type: "invoice",
+      entity_id: invoiceId,
+      entity_label: line,
+      metadata: context,
+    });
+    if (logErr) {
+      console.error(`Could not log a payment problem for invoice ${invoiceId}; NOT recorded`, { ...context, line, error: logErr });
+    } else {
+      console.log(`Invoice ${invoiceId}: logged "${line}" for the office (internal_notes is not there yet)`);
+    }
+    return;
+  }
+  if (readErr) {
+    console.error(`Could not read invoice ${invoiceId} to record a payment problem for the office; NOT recorded`, {
+      ...context,
+      line,
+      error: readErr,
+    });
+    return;
+  }
+  if (!row) {
+    console.error(`Invoice ${invoiceId} not found${companyId ? ` in company ${companyId}` : ""}; payment problem NOT recorded`, {
+      ...context,
+      line,
+    });
+    return;
+  }
+  const next = withNoteLine(row.internal_notes, line);
+  if (next === null) {
+    console.log(`Invoice ${invoiceId} already carries this payment problem in its internal notes — not repeating it`);
+    return;
+  }
+  const { data: noted, error: noteErr } = await supabase
+    .from("invoices")
+    .update({ internal_notes: next })
+    .eq("id", invoiceId)
+    .eq("company_id", row.company_id)
+    .select("id");
+  if (noteErr) {
+    console.error(`Could not record the payment problem on invoice ${invoiceId}`, { ...context, line, error: noteErr });
+  } else if (!noted || noted.length === 0) {
+    console.error(`The payment-problem note matched NO ROWS on invoice ${invoiceId} in company ${row.company_id}`, { ...context, line });
+  } else {
+    console.log(`Invoice ${invoiceId}: recorded "${line}" for the office`);
   }
 }
 
@@ -742,7 +852,7 @@ async function appendNoteToQuote(
     console.error(`Quote ${quoteId} not found${companyId ? ` in company ${companyId}` : ""}; payment status NOT recorded`, context);
     return;
   }
-  const next = notesWithLine(row.notes, line);
+  const next = withNoteLine(row.notes, line);
   if (next === null) {
     console.log(`Quote ${quoteId} already carries this payment note — not repeating it`);
     return;
@@ -2779,16 +2889,16 @@ serve(async (req) => {
         // SCOPED to the tenant Stripe named, exactly as charge.refunded now is.
         const { data: failedInv, error: invoicesError } = await firstInvoiceMatch<{
           id: string;
-          notes: string | null;
+          company_id: string;
         }>([
           ["stripe_payment_intent_id", () => {
-            const q = supabase.from("invoices").select("id, notes")
+            const q = supabase.from("invoices").select("id, company_id")
               .eq("stripe_payment_intent_id", paymentIntent.id).limit(1);
             if (eventCompanyId) q.eq("company_id", eventCompanyId);
             return q;
           }],
           ["stripe_invoice_id", () => {
-            const q = supabase.from("invoices").select("id, notes")
+            const q = supabase.from("invoices").select("id, company_id")
               .eq("stripe_invoice_id", paymentIntent.id).limit(1);
             if (eventCompanyId) q.eq("company_id", eventCompanyId);
             return q;
@@ -2812,7 +2922,6 @@ serve(async (req) => {
             `payment_intent.payment_failed: no invoice is linked to ${paymentIntent.id}; nothing to note (${failureMessage})`,
           );
         } else {
-          const invoices = [failedInv];
           // `status: "failed"` is not a member of invoice_status — the enum is
           // (draft, sent, partial, paid, void, bad_debt, refunded,
           // partially_refunded) and Postgres answers 22P02, proven live. The
@@ -2823,26 +2932,17 @@ serve(async (req) => {
           // not change what the invoice is: it is still outstanding, at
           // whatever draft/sent/partial state it already held, and inventing a
           // status would be Stripe's vocabulary overwriting this schema's.
-          // Record the reason and leave the status alone. Appending rather than
-          // overwriting `notes` keeps whatever a human wrote there — and the
-          // prior value comes from the read above, which is error-checked.
-          const prior = invoices[0].notes?.trim();
-          const line = `Payment failed: ${failureMessage}`;
-          const { data: noted, error } = await supabase
-            .from("invoices")
-            .update({ notes: prior ? `${prior}\n${line}` : line })
-            .eq("id", invoices[0].id)
-            .select("id");
-
-          // Row count CHECKED — the note is the ONLY record of this failure, so
-          // "the UPDATE ran and changed nothing" must not print as success.
-          if (error) console.error("Error recording payment failure on invoice:", error);
-          else if (!noted || noted.length === 0) {
-            console.error(
-              `payment_intent.payment_failed: the note UPDATE matched NO ROWS for invoice ${invoices[0].id}; the failure reason is recorded nowhere`,
-              { paymentIntent: paymentIntent.id, failureMessage },
-            );
-          } else console.log(`Invoice ${invoices[0].id} payment failure recorded: ${failureMessage}`);
+          // Record the reason for the office and leave the status alone.
+          //
+          // XC-10. For the office only: the bank's decline reason went into the
+          // customer's message, which the portal shows the homeowner. The
+          // helper appends once, on the row's own company, and checks the rows.
+          await appendStaffNoteToInvoice(
+            failedInv.id,
+            failedInv.company_id,
+            paymentFailedStaffNote({ message: failureMessage, paymentIntentId: paymentIntent.id, atUnix: event.created }),
+            { paymentIntent: paymentIntent.id, failureMessage },
+          );
         }
         break;
       }
@@ -2864,16 +2964,16 @@ serve(async (req) => {
           // that carries a RESPONSE DEADLINE.
           const { data: disputedInv, error: invoicesError } = await firstInvoiceMatch<{
             id: string;
-            notes: string | null;
+            company_id: string;
           }>([
             ["stripe_payment_intent_id", () => {
-              const q = supabase.from("invoices").select("id, notes")
+              const q = supabase.from("invoices").select("id, company_id")
                 .eq("stripe_payment_intent_id", paymentIntentId).limit(1);
               if (eventCompanyId) q.eq("company_id", eventCompanyId);
               return q;
             }],
             ["stripe_invoice_id", () => {
-              const q = supabase.from("invoices").select("id, notes")
+              const q = supabase.from("invoices").select("id, company_id")
                 .eq("stripe_invoice_id", paymentIntentId).limit(1);
               if (eventCompanyId) q.eq("company_id", eventCompanyId);
               return q;
@@ -2899,7 +2999,6 @@ serve(async (req) => {
               },
             );
           } else {
-            const invoices = [disputedInv];
             // Same 22P02 as payment_failed above: `disputed` is not in
             // invoice_status, so this UPDATE was rejected outright and the
             // dispute note never reached the row — on an event that carries a
@@ -2908,27 +3007,25 @@ serve(async (req) => {
             // Nor is there a status to move to. The customer has paid; a bank
             // is contesting it. Reversing to `void` or `refunded` would state
             // an outcome that has not happened, and `bad_debt` is a
-            // write-off decision a human makes. The dispute is recorded as a
-            // note against the invoice and the status is left telling the
+            // write-off decision a human makes. The dispute is recorded for the
+            // office against the invoice and the status is left telling the
             // truth about the money as it stands.
-            const prior = invoices[0].notes?.trim();
-            const line = `Dispute opened: ${dispute.reason || "unknown reason"} (Amount: $${(dispute.amount / 100).toFixed(2)})`;
-            const { data: noted, error } = await supabase
-              .from("invoices")
-              .update({ notes: prior ? `${prior}\n${line}` : line })
-              .eq("id", invoices[0].id)
-              .select("id");
-
-            // Row count CHECKED: a dispute carries a response deadline, and a
-            // zero-row UPDATE that reports itself as success is how nobody in
-            // the CRM ever learns the charge was contested.
-            if (error) console.error("Error recording dispute on invoice:", error);
-            else if (!noted || noted.length === 0) {
-              console.error(
-                `charge.dispute.created: the note UPDATE matched NO ROWS for invoice ${invoices[0].id}; dispute ${dispute.id} is recorded nowhere and has a response deadline`,
-                { paymentIntentId, reason: dispute.reason },
-              );
-            } else console.log(`Invoice ${invoices[0].id} dispute recorded: ${dispute.id}`);
+            //
+            // XC-10. For the office only, with the deadline: the reason and
+            // amount went into the customer's message, which the portal shows
+            // the homeowner. The helper appends once, on the row's own company,
+            // and checks the rows, since a lost dispute note has a deadline.
+            await appendStaffNoteToInvoice(
+              disputedInv.id,
+              disputedInv.company_id,
+              disputeOpenedStaffNote({
+                reason: dispute.reason,
+                amountCents: dispute.amount,
+                disputeId: dispute.id,
+                dueByUnix: dispute.evidence_details?.due_by,
+              }),
+              { paymentIntentId, disputeId: dispute.id, reason: dispute.reason },
+            );
           }
         }
         break;

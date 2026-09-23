@@ -9,7 +9,7 @@ import { usePermissions } from "@/hooks/usePermissions";
 import { PERMISSION_KEYS } from "@/lib/permission-keys";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format, subDays, startOfMonth, startOfYear, subMonths, subYears } from "date-fns";
-import { Plus, Loader2, Send, Ban, FileText, Search, ChevronUp, ChevronDown, MoreHorizontal, Check, Calendar, RefreshCw, Trash2, Power, PowerOff, AlertTriangle, CreditCard } from "lucide-react";
+import { Plus, Loader2, Send, Ban, FileText, Search, ChevronUp, ChevronDown, MoreHorizontal, Check, CheckCircle, Calendar, RefreshCw, Trash2, Power, PowerOff, AlertTriangle, CreditCard } from "lucide-react";
 import CustomerCombobox from "@/components/CustomerCombobox";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,6 +28,9 @@ import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
 import { parseDateOnly } from "@/lib/date-only";
 // The statuses the office may take a payment on, shared with Collect Payment and manage-invoices (IP-10).
 import { isOfficePayableInvoiceStatus } from "../../supabase/functions/_shared/invoice-payable";
+// Which invoices may be voided, shared with the invoice page and manage-invoices (IP-22).
+import { officeOffersVoid } from "../../supabase/functions/_shared/invoice-void";
+import { extractEdgeFunctionError } from "@/lib/edge-errors";
 import {
   invoiceListStats,
   invoiceListStatus,
@@ -363,9 +366,20 @@ export default function Invoices() {
       const { data, error } = await supabase.functions.invoke("manage-invoices", {
         body: { action, invoice_id: invoiceId },
       });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
-      toast({ title: action === "finalize" ? "Invoice sent" : action === "sync" ? "Status synced" : "Invoice voided" });
+      // A refused void answers 409 with its reason (IP-22); show that, not "non-2xx".
+      if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
+      // IP-24. finalize only records that the invoice went out; on a draft with
+      // no Stripe invoice nobody is emailed or texted. The old toast, Invoice
+      // sent, told the office a customer had been billed when nobody had been
+      // contacted. The invoice page already says Marked as sent for this call.
+      if (action === "finalize") {
+        toast({
+          title: "Marked as sent",
+          description: "No email or text was sent. Open the invoice to email or text it to the customer.",
+        });
+      } else {
+        toast({ title: action === "sync" ? "Status synced" : "Invoice voided" });
+      }
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
     } catch (err: any) {
       toast({ title: "Error", description: err.message, variant: "destructive" });
@@ -393,16 +407,19 @@ export default function Invoices() {
     if (bulkVoiding || selectedIds.size === 0) return;
     setBulkVoiding(true);
     const ids = Array.from(selectedIds);
-    const failed: string[] = [];
+    // Every selected row is sent, and manage-invoices refuses the ones that
+    // must not be voided: paid, written off, refunded (IP-22). Each refusal
+    // keeps its reason so the office learns why a row was skipped instead of
+    // a bare count of failures.
+    const failed: { id: string; message: string }[] = [];
     for (const id of ids) {
       try {
         const { data, error } = await supabase.functions.invoke("manage-invoices", {
           body: { action: "void", invoice_id: id },
         });
-        if (error) throw error;
-        if (data?.error) throw new Error(data.error);
-      } catch {
-        failed.push(id);
+        if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
+      } catch (err: any) {
+        failed.push({ id, message: err?.message || "Something went wrong" });
       }
     }
     setBulkVoiding(false);
@@ -411,9 +428,17 @@ export default function Invoices() {
       toast({ title: `${ids.length} invoice(s) voided` });
       setSelectedIds(new Set());
     } else {
+      // The skipped rows stay selected, so they are the ones still in view.
+      setSelectedIds(new Set(failed.map((f) => f.id)));
+      const label = (id: string) => {
+        const inv = invoices.find((i: any) => i.id === id);
+        return `#${inv?.invoice_number || id.slice(0, 6).toUpperCase()}`;
+      };
+      const listed = failed.slice(0, 3).map((f) => `${label(f.id)}: ${f.message}`).join(" ");
+      const more = failed.length > 3 ? ` and ${failed.length - 3} more` : "";
       toast({
         title: "Some invoices could not be voided",
-        description: `${ids.length - failed.length} succeeded, ${failed.length} failed.`,
+        description: `${ids.length - failed.length} voided. Not voided: ${listed}${more}`,
         variant: "destructive",
       });
     }
@@ -1056,11 +1081,12 @@ export default function Invoices() {
                                 >
                                   {actionPendingId === inv.id
                                     ? <Loader2 className="h-3.5 w-3.5 mr-2 animate-spin" />
-                                    : <Send className="h-3.5 w-3.5 mr-2" />}
-                                  Send Invoice
+                                    : <CheckCircle className="h-3.5 w-3.5 mr-2" />}
+                                  Mark as Sent
                                 </DropdownMenuItem>
                               )}
-                              {[ "sent", "open" ].includes(inv.status) && (
+                              {/* The invoice page's rule: sent or part-paid, nothing settled (IP-22, IP-24). */}
+                              {officeOffersVoid(inv) && (
                                 <DropdownMenuItem
                                   disabled={actionPendingId === inv.id}
                                   onClick={() => setConfirmVoidId(inv.id)}
@@ -1072,7 +1098,11 @@ export default function Invoices() {
                                   Void Invoice
                                 </DropdownMenuItem>
                               )}
-                              {inv.status === "paid" && <DropdownMenuItem disabled>No actions</DropdownMenuItem>}
+                              {inv.status !== "draft" &&
+                                !officeOffersVoid(inv) &&
+                                !(isOfficePayableInvoiceStatus(inv.status) && inv.amount_due - inv.amount_paid > 0) && (
+                                  <DropdownMenuItem disabled>No actions</DropdownMenuItem>
+                                )}
                             </DropdownMenuContent>
                           </DropdownMenu>
                         </td>
@@ -1104,14 +1134,14 @@ export default function Invoices() {
                         {balance > 0 && balance !== inv.amount_due && <span className="text-[11px]">Bal: {formatCents(balance)}</span>}
                       </div>
                     </div>
-                    {(inv.status === "draft" || ["sent","open"].includes(inv.status)) && (
+                    {(inv.status === "draft" || officeOffersVoid(inv)) && (
                       <div className="flex gap-2 pt-1 border-t border-border" onClick={e => e.stopPropagation()}>
                         {inv.status === "draft" && (
                           <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => handleAction(inv.id, "finalize")} className="gap-1 text-xs h-11 px-3">
-                            {actionPendingId === inv.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />} Send
+                            {actionPendingId === inv.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckCircle className="h-3 w-3" />} Mark as Sent
                           </Button>
                         )}
-                        {["sent", "open"].includes(inv.status) && (
+                        {officeOffersVoid(inv) && (
                           <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => setConfirmVoidId(inv.id)} className="gap-1 text-xs h-11 px-3 text-destructive">
                             {actionPendingId === inv.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Ban className="h-3 w-3" />} Void
                           </Button>
@@ -1161,7 +1191,7 @@ export default function Invoices() {
           <AlertDialogHeader>
             <AlertDialogTitle>Void {selectedIds.size} invoice{selectedIds.size === 1 ? "" : "s"}?</AlertDialogTitle>
             <AlertDialogDescription>
-              All selected invoices will be voided. Payments already recorded on them stay on the books. Invoices that fail to void are skipped and reported.
+              Paid, written-off and refunded invoices can't be voided; they are skipped and listed. Payments already recorded on the others stay on the books.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

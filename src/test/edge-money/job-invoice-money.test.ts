@@ -3,12 +3,18 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  DEPOSIT_CREDIT_LABEL,
   invoiceAdjustmentLines,
   invoiceAmountDueCents,
+  invoiceChargesSubtotal,
+  invoiceCreditsDollars,
   invoiceDiscountDollars,
+  invoiceFormControls,
   invoiceTaxDollars,
+  isDepositCreditLine,
   jobPrefillDepositCreditCents,
   splitInvoiceAdjustmentLines,
+  type InvoiceFormControls,
   type InvoiceFormLine,
   type JobInvoiceStanding,
 } from "@/lib/job-invoice-money";
@@ -290,7 +296,7 @@ describe("Create Invoice uses these rules", () => {
     );
     expect(invoiceCreate).not.toMatch(/\.in\(\s*"status"/);
     expect(invoiceCreate).toContain("jobPrefillDepositCreditCents({");
-    expect(invoiceCreate).toContain("Less: Deposit already paid");
+    expect(invoiceCreate).toMatch(/description: DEPOSIT_CREDIT_LABEL,/);
   });
 
   it("the prefill never runs on a cached snapshot of the job", () => {
@@ -319,5 +325,320 @@ describe("Create Invoice uses these rules", () => {
     expect(firstInvoke).toBeGreaterThan(-1);
     expect(guard).toBeLessThan(firstInvoke);
     expect(handleSave.slice(guard, firstInvoke)).toMatch(/return;/);
+  });
+});
+
+/**
+ * XC-03. The job prefill puts the quote's paid deposit on the form as an
+ * ordinary line, "Less: Deposit already paid", and the page worked its
+ * discount and tax out from a subtotal that already had the credit taken off.
+ * A deposit is money already paid against the quote's total, tax included (the
+ * quote taxes before its deposit, and so does the Deposit field), so the invoice
+ * charged tax on goods less the deposit and under-billed by deposit x rate. The
+ * credit stays an editable line, but it is outside the discount and tax base and
+ * prints after the Tax line.
+ */
+describe("the deposit credit comes off after tax (XC-03)", () => {
+  const line = (description: string, unit_amount: number, quantity = 1, detailDescription = ""): InvoiceFormLine => ({
+    description,
+    detailDescription,
+    quantity,
+    unit_amount,
+  });
+  const credit = (dollars: number, detail = "") => line(DEPOSIT_CREDIT_LABEL, -dollars, 1, detail);
+
+  it("the label is the one every job invoice already carries", () => {
+    expect(DEPOSIT_CREDIT_LABEL).toBe("Less: Deposit already paid");
+  });
+
+  it("a $200 job with a $50 deposit, $10 off and 7% tax is taxed on $190, not $140", () => {
+    const form = [line("Pump rebuild", 200), credit(50)];
+    expect(invoiceChargesSubtotal(form)).toBe(200);
+    expect(invoiceCreditsDollars(form)).toBe(-50);
+    const discount = invoiceDiscountDollars(invoiceChargesSubtotal(form), "dollar", 10);
+    const tax = invoiceTaxDollars(invoiceChargesSubtotal(form), discount, 7);
+    expect(tax).toBe(13.3);
+    // The old base: every line, credit included.
+    const everyLine = form.reduce((s, l) => s + l.quantity * l.unit_amount, 0);
+    expect(invoiceTaxDollars(everyLine, discount, 7)).toBe(9.8);
+
+    const saved = [line("Pump rebuild", 200), line("Discount", -10), line("Tax (7%)", tax), credit(50)];
+    expect(invoiceAmountDueCents(saved)).toBe(15_330);
+  });
+
+  it("a percent discount comes off the goods, not the goods less the deposit", () => {
+    const form = [line("Pump rebuild", 200), credit(50)];
+    expect(invoiceDiscountDollars(invoiceChargesSubtotal(form), "percent", 10)).toBe(20);
+  });
+
+  it("a job invoice saved this way reopens with its discount and tax controls, the credit still a line", () => {
+    const stored = [line("Pump rebuild", 200), credit(50), line("Discount", -10), line("Tax (7%)", 13.3)];
+    const split = splitInvoiceAdjustmentLines(stored);
+    expect(split.items).toEqual([line("Pump rebuild", 200), credit(50)]);
+    expect(split.discount).toEqual({ type: "dollar", value: 10 });
+    expect(split.taxRate).toBe(7);
+    expect(split.depositDollars).toBeNull();
+  });
+
+  it("an invoice taxed the old way, net of the credit, comes back exactly as stored", () => {
+    const legacy = [line("Pump rebuild", 200), credit(50), line("Discount", -10), line("Tax (7%)", 9.8)];
+    expect(splitInvoiceAdjustmentLines(legacy)).toEqual({ items: legacy, discount: null, taxRate: null, depositDollars: null });
+  });
+
+  it("only a negative line with exactly that label is a credit; a note on it changes nothing", () => {
+    expect(isDepositCreditLine(credit(50))).toBe(true);
+    expect(isDepositCreditLine(line(`  ${DEPOSIT_CREDIT_LABEL} `, -50))).toBe(true);
+    expect(isDepositCreditLine(credit(50, "paid by check 1042"))).toBe(true);
+    expect(isDepositCreditLine(line(DEPOSIT_CREDIT_LABEL, 50))).toBe(false);
+    expect(isDepositCreditLine(line(DEPOSIT_CREDIT_LABEL, 0))).toBe(false);
+    for (const lookAlike of ["Less: Deposit", "less: deposit already paid", "Less: Deposit already paid (quote)", "Deposit already paid"]) {
+      expect(isDepositCreditLine(line(lookAlike, -50)), lookAlike).toBe(false);
+    }
+    // Two credit units at -$25 are still a credit.
+    expect(isDepositCreditLine(line(DEPOSIT_CREDIT_LABEL, -25, 2))).toBe(true);
+    expect(invoiceCreditsDollars([line(DEPOSIT_CREDIT_LABEL, -25, 2), line("Service", 90)])).toBe(-50);
+  });
+});
+
+/**
+ * IP-23. A new invoice saved with "Save and Send as Text" (or Email, where the
+ * portal email is used) stays on the form, which now becomes that invoice's
+ * edit screen, and the edit loader reads the stored invoice back over the live
+ * form. The loader only ever turned controls on, so when the stored lines did
+ * not rebuild to the cent (a line typed with a generated label, a priced line
+ * with no name that Save drops but the subtotal counted) the Discount and Tax
+ * came back as ordinary lines while the session's controls stayed on, and the
+ * next Save charged them a second time.
+ */
+describe("reopening an invoice sets every control from its stored lines (IP-23)", () => {
+  const line = (description: string, unit_amount: number, quantity = 1, detailDescription = ""): InvoiceFormLine => ({
+    description,
+    detailDescription,
+    quantity,
+    unit_amount,
+  });
+  const OFF: Omit<InvoiceFormControls, "lineItems"> = {
+    discountType: "dollar",
+    discountValue: 0,
+    showDiscount: false,
+    taxRate: 0,
+    showTax: false,
+    depositAmount: 0,
+    showDeposit: false,
+  };
+
+  type WireLine = { description: string; quantity: number; unit_amount: number };
+
+  /** What handleSave sends for this form: InvoiceCreate's own steps, in order. */
+  function saveCents(form: InvoiceFormControls): WireLine[] {
+    // The page works discount and tax out from every line on the form, named
+    // or not, and leaves the deposit credit out of that base (XC-03).
+    const base = invoiceChargesSubtotal(form.lineItems);
+    const discountDollars = invoiceDiscountDollars(base, form.discountType, form.discountValue);
+    const taxDollars = invoiceTaxDollars(base, discountDollars, form.taxRate);
+    const valid = form.lineItems.filter((l) => l.description?.trim());
+    const finalItems = [
+      ...valid.filter((l) => !isDepositCreditLine(l)),
+      ...invoiceAdjustmentLines({
+        discountType: form.discountType,
+        discountValue: form.discountValue,
+        discountDollars,
+        taxRate: form.taxRate,
+        taxDollars,
+        depositDollars: form.depositAmount,
+      }),
+      ...valid.filter((l) => isDepositCreditLine(l)),
+    ];
+    return finalItems.map((l) => ({
+      description: l.detailDescription?.trim() ? `${l.description} — ${l.detailDescription.trim()}` : l.description,
+      quantity: l.quantity,
+      unit_amount: Math.round(l.unit_amount * 100),
+    }));
+  }
+
+  /** The edit loader: stored wire lines back to form lines, then the controls. */
+  function reopen(stored: WireLine[]): InvoiceFormControls {
+    const items = stored.map((li) => {
+      const sep = li.description.indexOf(" — ");
+      return {
+        description: sep >= 0 ? li.description.slice(0, sep) : li.description,
+        detailDescription: sep >= 0 ? li.description.slice(sep + 3) : "",
+        quantity: li.quantity,
+        unit_amount: li.unit_amount / 100,
+      };
+    });
+    return invoiceFormControls(splitInvoiceAdjustmentLines(items));
+  }
+
+  const multiset = (lines: WireLine[]) =>
+    lines.map((l) => `${l.description}|${l.quantity}|${l.unit_amount}`).sort();
+
+  it("an invoice whose lines do not rebuild reopens with every control off and every line as stored", () => {
+    const stored = [line("Service", 30), line("Tax (7%)", 1), line("Tax (7%)", 2.17)];
+    expect(invoiceFormControls(splitInvoiceAdjustmentLines(stored))).toEqual({ ...OFF, lineItems: stored });
+  });
+
+  it("an invoice whose lines rebuild reopens with each control on and only the office's lines", () => {
+    const stored = [line("Service", 100), line("Discount (10%)", -10), line("Tax (7%)", 6.3), line("Less: Deposit", -20)];
+    expect(invoiceFormControls(splitInvoiceAdjustmentLines(stored))).toEqual({
+      lineItems: [line("Service", 100)],
+      discountType: "percent",
+      discountValue: 10,
+      showDiscount: true,
+      taxRate: 7,
+      showTax: true,
+      depositAmount: 20,
+      showDeposit: true,
+    });
+  });
+
+  const sessions: Array<[string, InvoiceFormControls, WireLine[]]> = [
+    [
+      "a line typed with the generated label, then 7% tax",
+      { ...OFF, lineItems: [line("Service", 30), line("Tax (7%)", 1)], taxRate: 7, showTax: true },
+      [
+        { description: "Service", quantity: 1, unit_amount: 3_000 },
+        { description: "Tax (7%)", quantity: 1, unit_amount: 100 },
+        { description: "Tax (7%)", quantity: 1, unit_amount: 217 },
+      ],
+    ],
+    [
+      "a priced line with no name, taxed but not saved",
+      { ...OFF, lineItems: [line("Service", 30), line("", 5)], taxRate: 7, showTax: true },
+      [
+        { description: "Service", quantity: 1, unit_amount: 3_000 },
+        { description: "Tax (7%)", quantity: 1, unit_amount: 245 },
+      ],
+    ],
+    [
+      "a line typed as Discount, and nothing else",
+      { ...OFF, lineItems: [line("Discount", -5)] },
+      [{ description: "Discount", quantity: 1, unit_amount: -500 }],
+    ],
+    [
+      "a service with $10 off and 7% tax",
+      { ...OFF, lineItems: [line("Service", 100)], discountValue: 10, showDiscount: true, taxRate: 7, showTax: true },
+      [
+        { description: "Service", quantity: 1, unit_amount: 10_000 },
+        { description: "Discount", quantity: 1, unit_amount: -1_000 },
+        { description: "Tax (7%)", quantity: 1, unit_amount: 630 },
+      ],
+    ],
+    [
+      "a job invoice with its deposit credit, $10 off and 7% tax",
+      {
+        ...OFF,
+        lineItems: [line("Pump rebuild", 200), line(DEPOSIT_CREDIT_LABEL, -50)],
+        discountValue: 10,
+        showDiscount: true,
+        taxRate: 7,
+        showTax: true,
+      },
+      [
+        { description: "Pump rebuild", quantity: 1, unit_amount: 20_000 },
+        { description: "Discount", quantity: 1, unit_amount: -1_000 },
+        { description: "Tax (7%)", quantity: 1, unit_amount: 1_330 },
+        { description: DEPOSIT_CREDIT_LABEL, quantity: 1, unit_amount: -5_000 },
+      ],
+    ],
+  ];
+
+  for (const [name, session, expected] of sessions) {
+    it(`saving the reopened form sends the stored lines again: ${name}`, () => {
+      const created = saveCents(session);
+      expect(multiset(created), "the create").toEqual(multiset(expected));
+      const reopened = reopen(created);
+      expect(multiset(saveCents(reopened)), "the update after reopening").toEqual(multiset(created));
+    });
+  }
+
+  it("a line typed as Discount alone reopens as the discount control, with no second Discount line", () => {
+    const reopened = reopen([{ description: "Discount", quantity: 1, unit_amount: -500 }]);
+    expect(reopened).toEqual({ ...OFF, lineItems: [], discountValue: 5, showDiscount: true });
+  });
+
+  it("keeping the session's tax control on over lines that did not rebuild charges tax a second time", () => {
+    const created = saveCents(sessions[0][1]);
+    const reopened = reopen(created);
+    const stale = saveCents({ ...reopened, taxRate: 7, showTax: true });
+    expect(stale.filter((l) => l.description === "Tax (7%)").map((l) => l.unit_amount)).toEqual([100, 217, 232]);
+  });
+});
+
+describe("Create Invoice saves, reopens and sends by these rules", () => {
+  const invoiceCreate = source("src/pages/InvoiceCreate.tsx").replace(/\r\n/g, "\n");
+  const handleSave = (() => {
+    const start = invoiceCreate.indexOf("const handleSave = async");
+    return invoiceCreate.slice(start, invoiceCreate.indexOf("\n  };\n", start));
+  })();
+  const loader = (() => {
+    const start = invoiceCreate.indexOf("if (editData && !editPrepopulated) {");
+    const end = invoiceCreate.indexOf("setEditPrepopulated(true);", start);
+    expect(start, "the edit loader was not found").toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    return invoiceCreate.slice(start, end);
+  })();
+
+  it("works discount and tax out from the charges, and prints the deposit credit after the tax (XC-03)", () => {
+    expect(invoiceCreate).toMatch(/invoiceChargesSubtotal\(lineItems\)/);
+    expect(invoiceCreate).toMatch(/invoiceDiscountDollars\(\s*chargesSubtotal/);
+    expect(invoiceCreate).toMatch(/invoiceTaxDollars\(\s*chargesSubtotal/);
+    expect(invoiceCreate).not.toMatch(/invoiceTaxDollars\(\s*subtotal\b/);
+    const finalItems = handleSave.slice(handleSave.indexOf("const finalItems = ["));
+    const adjustments = finalItems.indexOf("invoiceAdjustmentLines(");
+    const credits = finalItems.indexOf(".filter(isDepositCreditLine)");
+    expect(finalItems.indexOf(".filter((l) => !isDepositCreditLine(l))")).toBeGreaterThan(-1);
+    expect(adjustments).toBeGreaterThan(-1);
+    expect(credits, "the deposit credit is not printed after the discount and tax").toBeGreaterThan(adjustments);
+  });
+
+  it("a create that stays on the form becomes that invoice's edit screen (IP-23)", () => {
+    const create = handleSave.slice(handleSave.indexOf('action: "create"'));
+    const nav = /if \((.*)\)\s*navigate\(`\/invoices\/new\?edit=\$\{newInvoiceId\}`,\s*\{\s*replace:\s*true\s*\}\)/.exec(create);
+    expect(nav, "the create branch does not switch to the edit screen").not.toBeNull();
+    expect(nav![1]).toContain("stayOnPage");
+    expect(nav![1]).toContain("newInvoiceId");
+  });
+
+  it("the loader sets every control from the stored lines, and leaves a form with no stored lines alone (IP-23)", () => {
+    expect(loader).toContain("(editData.invoice_line_items || []).length > 0");
+    expect(loader).toContain("invoiceFormControls(splitInvoiceAdjustmentLines(");
+    for (const [setter, field] of [
+      ["setLineItems", "lineItems"],
+      ["setDiscountType", "discountType"],
+      ["setDiscountValue", "discountValue"],
+      ["setShowDiscount", "showDiscount"],
+      ["setTaxRate", "taxRate"],
+      ["setShowTax", "showTax"],
+      ["setDepositAmount", "depositAmount"],
+      ["setShowDeposit", "showDeposit"],
+    ]) {
+      expect(loader, setter).toContain(`${setter}(controls.${field})`);
+    }
+    for (const onlyOn of ["setShowDiscount(true)", "setShowTax(true)", "setShowDeposit(true)", "split.items.length > 0"]) {
+      expect(loader, onlyOn).not.toContain(onlyOn);
+    }
+  });
+
+  it("the loader does not empty the internal notes box when the row has no such column (IP-23)", () => {
+    expect(loader).toMatch(/if \(editData\.internal_notes !== undefined\)\s*\{?\s*setInternalNotes\(editData\.internal_notes/);
+  });
+
+  it("a new invoice is emailed through the route its company can use (IP-27)", () => {
+    expect(invoiceCreate).toMatch(/import\s*\{[^}]*\bnewInvoiceSendRoute\b[^}]*\}\s*from\s*"@\/lib\/invoice-send-route"/);
+    const fn = invoiceCreate.slice(invoiceCreate.indexOf("const sendNewInvoiceByEmail = async"));
+    const body = fn.slice(0, fn.indexOf("\n  };\n"));
+    expect(body).toContain("newInvoiceSendRoute(");
+    const draft = body.indexOf("handleSave(false, true)");
+    const dialog = body.indexOf("setEmailDialogOpen(true)");
+    expect(draft, "the portal route does not save a draft first").toBeGreaterThan(-1);
+    expect(dialog).toBeGreaterThan(draft);
+
+    const review = invoiceCreate.slice(0, invoiceCreate.indexOf("Review and Send"));
+    expect(review.slice(review.lastIndexOf("<Button"))).toContain("sendNewInvoiceByEmail()");
+    const saveAndEmail = invoiceCreate.slice(0, invoiceCreate.indexOf("Save and Send as Email"));
+    const item = saveAndEmail.slice(saveAndEmail.lastIndexOf("<DropdownMenuItem"));
+    expect(item).toContain("sendNewInvoiceByEmail()");
+    expect(item).not.toContain("handleSave(true)");
   });
 });

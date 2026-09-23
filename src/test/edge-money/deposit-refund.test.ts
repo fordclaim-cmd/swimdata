@@ -111,6 +111,12 @@ describe("charge.dispute.created looks in both columns and says so when neither 
   });
 
   it("checks the row count of the note it writes", () => {
-    expect(handler).toMatch(/matched NO ROWS for invoice/);
+    // The note goes through appendStaffNoteToInvoice (XC-10), which checks the
+    // rows its internal_notes update touched.
+    expect(handler).toMatch(/appendStaffNoteToInvoice\(/);
+    const helperStart = src.indexOf("async function appendStaffNoteToInvoice(");
+    const helper = src.slice(helperStart, src.indexOf("async function appendNoteToQuote(", helperStart));
+    expect(helperStart).toBeGreaterThan(-1);
+    expect(helper).toMatch(/matched NO ROWS on invoice/);
   });
 });
