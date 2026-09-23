@@ -18,6 +18,7 @@ import {
   PORTAL_IN_FLIGHT_LIST_CAP,
   portalBankPaymentOptions,
   portalChargeableCents,
+  portalHostedInvoiceInFlightCents,
   portalInFlightListCreatedGte,
   portalInvoiceInFlightCents,
   portalInvoiceStanding,
@@ -28,7 +29,12 @@ import {
   stripeRefusedPaymentMethodType,
 } from "../_shared/invoice-payable.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
-import { depositBilledOnJobInvoice, portalQuoteDepositStanding } from "../_shared/quote-deposit-open.ts";
+import {
+  depositBilledOnJobInvoice,
+  portalDepositIntentsOnDecline,
+  portalDepositSucceededIntentIds,
+  portalQuoteDepositStanding,
+} from "../_shared/quote-deposit-open.ts";
 import { portalQuoteAnswer, portalQuoteDepositOnFile, portalQuoteHidden } from "../_shared/portal-quote-answer.ts";
 import {
   PORTAL_SAVABLE_METHOD_TYPES,
@@ -501,6 +507,175 @@ async function listPortalInvoiceIntents(
     return null;
   }
   return intents;
+}
+
+/**
+ * What the emailed Stripe-hosted invoice has taken or is taking that the row
+ * does not show yet, or null when it could not all be read (IP-07 review).
+ *
+ * manage-invoices sends a Stripe invoice for the same balance, and the
+ * PaymentIntent behind a payment on that invoice is Stripe's own. It has no
+ * invoice_id in its metadata, so the in-flight sum above never counts it, and a
+ * bank payment through the emailed link is "processing" for days before
+ * invoice.paid books anything. The Stripe invoice's own payments list is the
+ * record of it (_shared/invoice-payable.ts decides what counts).
+ *
+ * An intent's status is taken from the customer's list already read when it is
+ * there, and fetched otherwise: the hosted invoice can sit on a different
+ * customer than the one the portal stored. Nothing here is cancelled. Those
+ * intents belong to Stripe's invoice, and cancelling one would break the link
+ * the homeowner was emailed. Like the list read, a read that threw or was cut
+ * short answers null, never "nothing is clearing".
+ */
+async function readHostedInvoiceInFlightCents(
+  stripe: Stripe,
+  invoice: { id: string; stripe_invoice_id: string; amount_paid: number | null },
+  listed: ReadonlyArray<Stripe.PaymentIntent>,
+): Promise<number | null> {
+  const where = { invoiceId: invoice.id, stripeInvoiceId: invoice.stripe_invoice_id };
+  try {
+    const stripeInvoice = await stripe.invoices.retrieve(invoice.stripe_invoice_id);
+    const hostedPayments: Array<{
+      status?: string | null;
+      amount_requested?: number | null;
+      payment?: { type?: string | null; payment_intent?: string | { id?: string | null } | null } | null;
+    }> = await stripe.invoicePayments
+      .list({ invoice: invoice.stripe_invoice_id, limit: 100 })
+      .autoPagingToArray({ limit: PORTAL_IN_FLIGHT_LIST_CAP + 1 });
+    if (hostedPayments.length > PORTAL_IN_FLIGHT_LIST_CAP) {
+      console.error("[client-portal] the hosted invoice's payment list was truncated; not trusting it", {
+        ...where, count: hostedPayments.length, cap: PORTAL_IN_FLIGHT_LIST_CAP,
+      });
+      return null;
+    }
+    const statusById = new Map<string, string>();
+    for (const intent of listed) {
+      if (typeof intent.id === "string" && typeof intent.status === "string") statusById.set(intent.id, intent.status);
+    }
+    const payments = [];
+    for (const hp of hostedPayments) {
+      let intentStatus: string | null = null;
+      // Only an open payment's intent matters, and only one backed by an intent
+      // can be told apart; an open payment of any other kind fails closed.
+      if (hp.status === "open" && hp.payment?.type === "payment_intent") {
+        const ref = hp.payment.payment_intent;
+        const intentId = typeof ref === "string" ? ref : ref?.id ?? null;
+        if (intentId) {
+          intentStatus = statusById.get(intentId) ?? null;
+          if (intentStatus === null) {
+            const intent = await stripe.paymentIntents.retrieve(intentId);
+            intentStatus = typeof intent?.status === "string" ? intent.status : null;
+          }
+        }
+      }
+      payments.push({ status: hp.status ?? null, amount_requested: hp.amount_requested ?? null, intentStatus });
+    }
+    const cents = portalHostedInvoiceInFlightCents({
+      stripeAmountPaidCents: stripeInvoice?.amount_paid,
+      localAmountPaidCents: invoice.amount_paid,
+      payments,
+    });
+    if (cents === null) {
+      console.error("[client-portal] could not tell what the hosted invoice has clearing; not trusting it", where);
+      return null;
+    }
+    return cents;
+  } catch (e) {
+    console.error("[client-portal] could not read the hosted invoice's payments", {
+      ...where, error: e instanceof Error ? e.message : String(e),
+    });
+    return null;
+  }
+}
+
+/** More Stripe customers than this on one email is not one homeowner; the decline read refuses rather than guess. */
+const PORTAL_DEPOSIT_CUSTOMERS_CAP = 20;
+
+/**
+ * The PaymentIntents a quote's deposit could have been minted on, or null when
+ * they could not all be read (QT-02 review).
+ *
+ * create_deposit_payment_intent mints on the first Stripe customer found by the
+ * homeowner's email, or on a new customer when there is none or no email, and
+ * nothing stores which. So this lists every customer with that email and the
+ * intents on each. With no email every deposit went to a throwaway customer
+ * that cannot be found again, so the whole account is listed instead. Either
+ * way the list is bounded by the quote's created_at, which no deposit intent
+ * for it can predate, and asks for one past the cap so a cut list is
+ * recognisable. A read that threw or was cut short answers null, and null must
+ * never be read as "no open forms": that is the answer that lets a declined
+ * quote be paid.
+ */
+async function listPortalQuoteDepositIntents(
+  stripe: Stripe,
+  quote: { id: string; created_at: string | null },
+  cust: { email: string | null },
+): Promise<Stripe.PaymentIntent[] | null> {
+  const gte = portalInFlightListCreatedGte(quote.created_at);
+  const created = gte !== null ? { created: { gte } } : {};
+  const where = { quoteId: quote.id, byEmail: Boolean(cust.email) };
+  try {
+    let intents: Stripe.PaymentIntent[] = [];
+    if (cust.email) {
+      const customers = await stripe.customers.list({ email: cust.email, limit: 100 });
+      if (customers.has_more || customers.data.length > PORTAL_DEPOSIT_CUSTOMERS_CAP) {
+        console.error("[client-portal] too many Stripe customers share this email to read their deposit forms", {
+          ...where, count: customers.data.length, cap: PORTAL_DEPOSIT_CUSTOMERS_CAP,
+        });
+        return null;
+      }
+      for (const customer of customers.data) {
+        const room = PORTAL_IN_FLIGHT_LIST_CAP + 1 - intents.length;
+        if (room <= 0) break;
+        const page: Stripe.PaymentIntent[] = await stripe.paymentIntents
+          .list({ customer: customer.id, limit: 100, ...created })
+          .autoPagingToArray({ limit: room });
+        intents = intents.concat(page);
+      }
+    } else {
+      intents = await stripe.paymentIntents
+        .list({ limit: 100, ...created })
+        .autoPagingToArray({ limit: PORTAL_IN_FLIGHT_LIST_CAP + 1 });
+    }
+    if (intents.length > PORTAL_IN_FLIGHT_LIST_CAP) {
+      console.error("[client-portal] this quote's deposit intent list was truncated; not trusting it", {
+        ...where, count: intents.length, cap: PORTAL_IN_FLIGHT_LIST_CAP,
+      });
+      return null;
+    }
+    return intents;
+  } catch (e) {
+    console.error("[client-portal] could not list this quote's deposit intents", {
+      ...where, error: e instanceof Error ? e.message : String(e),
+    });
+    return null;
+  }
+}
+
+/**
+ * Which of these deposit intent ids a deposit invoice already carries, or null
+ * when the invoices could not be read (QT-02 review). Every deposit booking
+ * writes its "Deposit for Quote" invoice with the intent id
+ * (invoices_stripe_pi_uk), so that row is what says the money was written down.
+ */
+async function readBookedDepositIntentIds(ids: string[], companyId: string): Promise<Set<string> | null> {
+  const booked = new Set<string>();
+  for (let i = 0; i < ids.length; i += 100) {
+    const chunk = ids.slice(i, i + 100);
+    const { data: rows, error: rowsErr } = await supabase
+      .from("invoices")
+      .select("stripe_payment_intent_id")
+      .eq("company_id", companyId)
+      .in("stripe_payment_intent_id", chunk);
+    if (rowsErr) {
+      console.error("[client-portal] could not read which deposit intents are booked", { companyId, count: ids.length, error: rowsErr });
+      return null;
+    }
+    for (const row of (rows || []) as Array<{ stripe_payment_intent_id: string | null }>) {
+      if (row.stripe_payment_intent_id) booked.add(row.stripe_payment_intent_id);
+    }
+  }
+  return booked;
 }
 
 /**
@@ -1044,6 +1219,19 @@ Deno.serve(async (req) => {
         }
         inFlightCents = cents;
       }
+      if (invoice.stripe_invoice_id) {
+        // A payment through the emailed Stripe invoice is clearing too, and its
+        // intent names no invoice, so the sum above never saw it (IP-07 review).
+        const hosted = await readHostedInvoiceInFlightCents(
+          stripe,
+          { id: invoice.id, stripe_invoice_id: invoice.stripe_invoice_id, amount_paid: invoice.amount_paid },
+          listed ?? [],
+        );
+        if (hosted === null) {
+          return json({ error: "Could not confirm whether a payment is already clearing; please try again" }, 503);
+        }
+        inFlightCents += hosted;
+      }
       // What is clearing comes off what is charged, as the deposit path does
       // with required - paid - held. With all of it clearing there is nothing to
       // charge, and the page says so instead of offering Pay again.
@@ -1569,7 +1757,8 @@ Deno.serve(async (req) => {
         .from("quotes")
         // quote_number and deposit_paid_cents feed the deposit read below, and
         // deposit_paid_cents is also what the write compares against.
-        .select("id, status, quote_number, deposit_paid_cents")
+        // created_at bounds the deposit intent read (QT-02 review).
+        .select("id, status, quote_number, deposit_paid_cents, created_at")
         .eq("id", quote_id)
         .eq("customer_id", customerId)
         .eq("company_id", portalCompanyId)
@@ -1616,6 +1805,71 @@ Deno.serve(async (req) => {
           error: "A deposit has been paid on this quote, so it can't be declined online. Please contact us to cancel it.",
           code: "deposit_on_file",
         }, 409);
+      }
+
+      // Nor while a deposit form for this quote can still be paid (QT-02
+      // review). A deposit intent minted while the quote was open never expires,
+      // and a form left open in another tab confirms straight with Stripe, so a
+      // declined quote could still be paid and the deposit recorded on it. A
+      // deposit already moving refuses the decline as a deposit on file does;
+      // an open form is cancelled first, and the decline is written only once
+      // every cancel went through. A form confirmed in the moment between the
+      // list and its cancel refuses the cancel, and the retry then sees it
+      // moving and answers deposit_on_file.
+      const { data: declineCust, error: declineCustErr } = await supabase
+        .from("customers")
+        .select("email")
+        .eq("id", customerId)
+        .eq("company_id", portalCompanyId)
+        .maybeSingle();
+      if (declineCustErr) {
+        console.error("[client-portal] customer read failed; not recording a decline", {
+          companyId: portalCompanyId, customerId, quoteId: quote_id, error: declineCustErr,
+        });
+        return json({ error: "Could not record your response; please try again" }, 503);
+      }
+      // A company with no connected Stripe account cannot have minted a portal
+      // deposit form, and a decline must not answer "not set up to accept
+      // online payments", so there is nothing to read or cancel there.
+      let declineStripe: Stripe | null = null;
+      try {
+        declineStripe = await getStripe(portalCompanyId);
+      } catch (e) {
+        if (!(e instanceof ConnectNotReadyError)) throw e;
+        console.log("[client-portal] no connected Stripe account; no deposit forms to cancel before a decline", {
+          companyId: portalCompanyId, quoteId: quote_id, code: e.code,
+        });
+      }
+      if (declineStripe) {
+        const depositIntents = await listPortalQuoteDepositIntents(declineStripe, quote, { email: declineCust?.email ?? null });
+        if (!depositIntents) return json({ error: "Could not record your response; please try again" }, 503);
+        const succeededDepositIds = portalDepositSucceededIntentIds(quote.id, depositIntents);
+        const bookedDeposits = succeededDepositIds.length > 0
+          ? await readBookedDepositIntentIds(succeededDepositIds, portalCompanyId)
+          : new Set<string>();
+        if (!bookedDeposits) return json({ error: "Could not record your response; please try again" }, 503);
+        const onDecline = portalDepositIntentsOnDecline(quote.id, depositIntents, bookedDeposits);
+        if (!onDecline) return json({ error: "Could not record your response; please try again" }, 503);
+        if (onDecline.blocked) {
+          return json({
+            error: "A deposit has been paid on this quote, so it can't be declined online. Please contact us to cancel it.",
+            code: "deposit_on_file",
+          }, 409);
+        }
+        for (const intentId of onDecline.toCancel) {
+          try {
+            await declineStripe.paymentIntents.cancel(intentId, { cancellation_reason: "abandoned" });
+            console.log("[client-portal] cancelled an open deposit form before a decline", {
+              companyId: portalCompanyId, quoteId: quote.id, paymentIntentId: intentId,
+            });
+          } catch (e) {
+            console.error("[client-portal] could not cancel an open deposit form; not recording the decline", {
+              companyId: portalCompanyId, quoteId: quote.id, paymentIntentId: intentId,
+              error: e instanceof Error ? e.message : String(e),
+            });
+            return json({ error: "Could not record your response; please try again" }, 503);
+          }
+        }
       }
 
       // COMPARE AND SET on what was read. The write was fenced on the id and

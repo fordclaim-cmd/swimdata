@@ -262,6 +262,30 @@ describe("client-portal", () => {
     }
   });
 
+  it("create_payment_intent counts a payment clearing on the emailed Stripe invoice before it charges, and fails closed (IP-07 review)", () => {
+    const block = portalAction("create_payment_intent");
+    expect(invoiceSelectColumns(block, "create_payment_intent")).toEqual(expect.arrayContaining(["stripe_invoice_id", "amount_paid"]));
+    const gate = at(block, "portalInvoiceStanding(", "create_payment_intent");
+    const hosted = at(block, "readHostedInvoiceInFlightCents(", "create_payment_intent");
+    const chargeable = at(block, "portalChargeableCents(", "create_payment_intent");
+    const mint = at(block, "stripe.paymentIntents.create(", "create_payment_intent");
+    expect(hosted).toBeGreaterThan(gate);
+    expect(hosted, "the hosted read must feed what may be charged").toBeLessThan(chargeable);
+    expect(hosted).toBeLessThan(mint);
+    const after = block.slice(hosted, chargeable);
+    expect(after, "a hosted read that failed must refuse, not charge").toMatch(/=== null\)[\s\S]*503/);
+    expect(after).toMatch(/inFlightCents \+= /);
+
+    const helper = slice(read(CLIENT_PORTAL), "async function readHostedInvoiceInFlightCents(", "const PORTAL_DEPOSIT_CUSTOMERS_CAP", CLIENT_PORTAL);
+    expect(helper).toContain("portalHostedInvoiceInFlightCents(");
+    expect(helper).toMatch(/try \{[\s\S]*\} catch/);
+    expect(helper).toContain("return null;");
+    expect(helper).not.toMatch(/\bthrow\b/);
+    // Those intents are Stripe's own invoice's; cancelling one breaks the link
+    // the homeowner was emailed.
+    expect(helper).not.toContain("paymentIntents.cancel(");
+  });
+
   it("confirm_payment reads status, passes the source, and holds before it can credit", () => {
     const block = portalAction("confirm_payment");
     expect(invoiceSelectColumns(block, "confirm_payment")).toContain("status");
