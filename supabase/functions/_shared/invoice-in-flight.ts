@@ -29,26 +29,39 @@
  * an intent the moment it exists, and paymentIntents.search can lag, up to an
  * hour during incidents, which the ten-minute key does not cover.
  *
- * Collect Payment's saved-method debit is the third, and it names no invoice:
- * manage-invoices collect_payment writes only type "invoice_payment_batch", the
- * CRM customer_id and the amounts, on the saved method's Stripe customer. A bank
- * debit there answers "processing" exactly like auto_charge's, so while one is
- * clearing for this invoice's customer it may be paying this invoice, and the
- * charge is refused. That can hold up Charge ACH on the customer's other
- * invoices for the few days the debit takes; a second debit of somebody's bank
- * account is worse. Only a clearing batch refuses. Once it settles nothing
- * credits it today and nothing says which invoices it paid, so refusing on it
- * would block every invoice of the customer for thirty days with no way to clear
- * the refusal. Crediting that debit, and collect_payment running this check
- * itself, is IP-57.
+ * Collect Payment takes money two more ways, and neither intent carries
+ * metadata.invoice_id. Both carry type "invoice_payment_batch" and the CRM
+ * customer_id (the stripe-webhook PaymentIntent handler credits only an intent
+ * that names an invoice, so neither is credited twice).
+ *
+ * - A payment link (Checkout) also carries the allocation list, the same
+ *   alloc_0…alloc_n the webhook credits the session by (batch-allocations.ts).
+ *   So it names the invoices it pays exactly: while it clears it refuses a
+ *   charge on those invoices and on no others, and once it has succeeded it
+ *   refuses on them until the webhook has booked it, like an intent that names
+ *   the invoice. Its Stripe customer is the one Collect Payment resolves by the
+ *   payer's email, or for a payer without one, a customer it stamps on the
+ *   allocated invoices; auto_charge lists both.
+ * - A saved method's off-session debit carries no allocations. A bank debit
+ *   there answers "processing" exactly like auto_charge's, so while one is
+ *   clearing for this invoice's customer it may be paying this invoice, and the
+ *   charge is refused. That can hold up Charge ACH on the customer's other
+ *   invoices for the few days the debit takes; a second debit of somebody's
+ *   bank account is worse. Only a clearing debit refuses. Once it settles
+ *   nothing credits it today and nothing says which invoices it paid, so
+ *   refusing on it would block every invoice of the customer for thirty days
+ *   with no way to clear the refusal. Crediting that debit, and collect_payment
+ *   running this check itself, is IP-57.
  *
  * Fail closed. A scan cut short by the page cap answers "unknown", and a list or
  * ledger read that throws propagates, so the caller refuses the charge rather
  * than guessing.
  *
- * No imports, like the other _shared money modules, so the Deno function and
- * src/test/edge-money/invoice-in-flight.test.ts load the same file.
+ * Its only import is batch-allocations.ts, which has none, so the Deno function
+ * and src/test/edge-money/invoice-in-flight.test.ts load the same files.
  */
+
+import { parseBatchAllocations } from "./batch-allocations.ts";
 
 /** How far back an intent can still be processing. ACH settles in days. */
 export const IN_FLIGHT_LOOKBACK_SECONDS = 30 * 24 * 60 * 60;
@@ -84,8 +97,9 @@ export type InFlightDecision =
       /** clearing: processing or held. unrecorded: succeeded, not yet on the invoice. */
       state: "clearing" | "unrecorded";
       /**
-       * invoice: the intent's metadata names this invoice. customer: a Collect
-       * Payment debit for this invoice's customer that names no invoice (always
+       * invoice: the intent's metadata names this invoice, by invoice_id or a
+       * payment link's allocations. customer: a Collect Payment saved-method
+       * debit for this invoice's customer that names no invoice (always
        * clearing).
        */
       matchedBy: "invoice" | "customer";
@@ -100,14 +114,32 @@ function isClearing(intent: IntentSummary): boolean {
   return (IN_FLIGHT_INTENT_STATUSES as readonly string[]).includes(intent.status);
 }
 
+/**
+ * What a Collect Payment link's allocation list gives this invoice, or null
+ * when the intent is not such a batch or its list does not name the invoice.
+ */
+function allocatedCents(intent: IntentSummary, invoiceId: string): number | null {
+  if (intent.metadata?.type !== "invoice_payment_batch") return null;
+  const mine = parseBatchAllocations(intent.metadata).filter((a) => a.invoiceId === invoiceId);
+  return mine.length > 0 ? mine.reduce((sum, a) => sum + a.cents, 0) : null;
+}
+
+/** The intent pays this invoice: its invoice_id, or a payment link's allocation list, says so. */
+function namesInvoice(intent: IntentSummary, invoiceId: string): boolean {
+  return intent.metadata?.invoice_id === invoiceId || allocatedCents(intent, invoiceId) !== null;
+}
+
 function isClearingFor(intent: IntentSummary, invoiceId: string): boolean {
-  return isClearing(intent) && intent.metadata?.invoice_id === invoiceId;
+  return isClearing(intent) && namesInvoice(intent, invoiceId);
 }
 
 /**
- * A Collect Payment batch for this CRM customer, still clearing. The type is
- * required: auto_charge's own intents carry customer_id too, and one of those
- * for another invoice names that invoice, so it says nothing about this one.
+ * A Collect Payment saved-method debit for this CRM customer, still clearing.
+ * The type is required: auto_charge's own intents carry customer_id too, and
+ * one of those for another invoice names that invoice, so it says nothing about
+ * this one. So is the absence of an allocation list: a payment link that has
+ * one says exactly which invoices it pays, and isClearingFor matches it on
+ * those.
  */
 function isClearingBatchFor(intent: IntentSummary, crmCustomerId: string | null | undefined): boolean {
   return (
@@ -115,13 +147,14 @@ function isClearingBatchFor(intent: IntentSummary, crmCustomerId: string | null 
     crmCustomerId !== "" &&
     isClearing(intent) &&
     intent.metadata?.type === "invoice_payment_batch" &&
-    intent.metadata?.customer_id === crmCustomerId
+    intent.metadata?.customer_id === crmCustomerId &&
+    parseBatchAllocations(intent.metadata).length === 0
   );
 }
 
 /** Succeeded intents for the invoice that the invoice's own stamp does not account for. */
 function unstampedSucceeded(intents: IntentSummary[], invoiceId: string, stamp: string | null): IntentSummary[] {
-  return intents.filter((i) => i.status === "succeeded" && i.metadata?.invoice_id === invoiceId && i.id !== stamp);
+  return intents.filter((i) => i.status === "succeeded" && namesInvoice(i, invoiceId) && i.id !== stamp);
 }
 
 function newest(intents: IntentSummary[]): IntentSummary {
@@ -132,26 +165,30 @@ function inFlight(
   state: "clearing" | "unrecorded",
   matchedBy: "invoice" | "customer",
   intent: IntentSummary,
+  invoiceId: string,
 ): InFlightDecision {
+  // A payment link's share for this invoice is its allocation. Otherwise
   // base_amount_cents is what autopay credits (the balance, without the card
-  // fee), and a batch's total across its invoices without the fee; a portal
-  // intent carries no such key and its amount is the figure.
+  // fee), and a saved-method batch's total across its invoices without the fee;
+  // a portal intent carries no such key and its amount is the figure.
+  const allocated = matchedBy === "invoice" ? allocatedCents(intent, invoiceId) : null;
   const base = Number(intent.metadata?.base_amount_cents);
   return {
     kind: "in_flight",
     state,
     matchedBy,
     intentId: intent.id,
-    cents: Number.isFinite(base) && base > 0 ? base : intent.amount,
+    cents: allocated ?? (Number.isFinite(base) && base > 0 ? base : intent.amount),
     isAch: (intent.payment_method_types ?? []).includes("us_bank_account"),
     created: intent.created,
   };
 }
 
 /**
- * Of the intents carrying this invoice's id, the newest one still clearing is
- * reported; failing that, the newest Collect Payment batch still clearing for
- * the invoice's customer; failing that, the newest succeeded intent for the
+ * Of the intents that name this invoice (its id, or a payment link's
+ * allocations), the newest one still clearing is reported; failing that, the
+ * newest Collect Payment saved-method debit still clearing for the invoice's
+ * customer; failing that, the newest succeeded intent for the
  * invoice that is neither its stamp nor in `recordedIntentIds` (the payments
  * ledger's answer). A clearing intent wins because its outcome is still open,
  * and one that names the invoice wins because it certainly pays it.
@@ -170,17 +207,17 @@ export function decideInFlightCharge(input: {
   recordedIntentIds: ReadonlySet<string> | null;
 }): InFlightDecision {
   const clearing = input.intents.filter((i) => isClearingFor(i, input.invoiceId));
-  if (clearing.length > 0) return inFlight("clearing", "invoice", newest(clearing));
+  if (clearing.length > 0) return inFlight("clearing", "invoice", newest(clearing), input.invoiceId);
 
   const batches = input.intents.filter((i) => isClearingBatchFor(i, input.crmCustomerId));
-  if (batches.length > 0) return inFlight("clearing", "customer", newest(batches));
+  if (batches.length > 0) return inFlight("clearing", "customer", newest(batches), input.invoiceId);
 
   const succeeded = unstampedSucceeded(input.intents, input.invoiceId, input.invoiceStampIntentId);
   if (succeeded.length > 0) {
     const recorded = input.recordedIntentIds;
     if (recorded === null) return { kind: "unknown" };
     const unrecorded = succeeded.filter((i) => !recorded.has(i.id));
-    if (unrecorded.length > 0) return inFlight("unrecorded", "invoice", newest(unrecorded));
+    if (unrecorded.length > 0) return inFlight("unrecorded", "invoice", newest(unrecorded), input.invoiceId);
   }
   return input.complete ? { kind: "clear" } : { kind: "unknown" };
 }
@@ -202,6 +239,11 @@ export async function scanForInFlightInvoicePayment(input: {
   invoiceId: string;
   /** invoices.customer_id, which a Collect Payment batch names instead of an invoice. */
   crmCustomerId: string | null | undefined;
+  /**
+   * Every Stripe customer an intent for this invoice or its customer can sit
+   * on: the saved methods', invoices.stripe_customer_id, and the one Collect
+   * Payment resolves by the payer's email.
+   */
   customerIds: Array<string | null | undefined>;
   createdGte: number;
   maxPages?: number;

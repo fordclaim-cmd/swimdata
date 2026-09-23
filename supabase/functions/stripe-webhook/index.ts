@@ -12,6 +12,11 @@ import {
   reconcileDepositPaid,
 } from "../_shared/deposit-reconciliation.ts";
 import { heldPaymentNotice, settledPaymentDisposition } from "../_shared/invoice-payable.ts";
+// The allocation list a Collect Payment checkout carries. Shared with
+// manage-invoices, which writes it, and with the in-flight scan, which reads it
+// off the link's PaymentIntent, so that no two copies of the parsing can
+// disagree about which invoices a batch covers.
+import { parseBatchAllocations } from "../_shared/batch-allocations.ts";
 import { type PaymentEmails, sendPaymentEmails } from "../_shared/payment-emails.ts";
 import { decideIntentCredit, type IntentLedgerRow } from "../_shared/intent-credit.ts";
 import {
@@ -138,28 +143,6 @@ async function recordDepositPaymentRow(args: {
       payErr,
     );
   }
-}
-
-/**
- * The allocation list a Collect Payment checkout carries, in integer cents.
- *
- * Chunked across alloc_0…alloc_n because a single Stripe metadata VALUE caps at
- * 500 characters. Extracted so the crediting path and the in-flight/returned
- * path below cannot disagree about which invoices a batch session covers — a
- * second copy of this parsing is exactly how one of them would eventually note
- * a payment on a different set of invoices from the set that gets credited.
- */
-function parseBatchAllocations(metadata: Record<string, string>): Array<{ invoiceId: string; cents: number }> {
-  const chunkCount = Number(metadata.alloc_count) || 0;
-  return Array.from({ length: chunkCount }, (_, i) => metadata[`alloc_${i}`] || "")
-    .join(",")
-    .split(",")
-    .filter(Boolean)
-    .map((entry) => {
-      const [invoiceId, cents] = entry.split(":");
-      return { invoiceId, cents: Number(cents) };
-    })
-    .filter((a) => a.invoiceId && Number.isFinite(a.cents) && a.cents > 0);
 }
 
 /**

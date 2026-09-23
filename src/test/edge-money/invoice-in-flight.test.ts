@@ -41,6 +41,13 @@ import {
  * of those is clearing for this invoice's customer, Charge ACH is refused too,
  * because it may be paying this invoice. (That the debit is never credited when
  * it settles, and that collect_payment runs no scan of its own, is IP-57.)
+ *
+ * A Collect Payment link (Checkout) used to put its metadata on the session
+ * only, so its PaymentIntent carried none, and it sat on the Stripe customer
+ * found by the payer's email, or on none at all. A link payment clearing for
+ * days, or succeeded while its webhook lagged, was invisible and the office's
+ * Charge ACH took the balance again. Its intent now carries the batch type, the
+ * customer and the allocation list, on a Stripe customer auto_charge lists.
  */
 
 const INVOICE = "inv-1";
@@ -333,6 +340,103 @@ describe("a Collect Payment debit that names the customer rather than the invoic
   });
 });
 
+describe("a Collect Payment link names the invoices it pays in its allocation list", () => {
+  // What manage-invoices' collect_payment Checkout branch now puts on the
+  // session's PaymentIntent (payment_intent_data.metadata): $140.00 for this
+  // invoice and $60.50 for another, with no invoice_id.
+  const linkMetadata = (over: Record<string, string> = {}): Record<string, string> => ({
+    type: "invoice_payment_batch",
+    customer_id: CUSTOMER,
+    base_amount_cents: "20050",
+    surcharge_cents: "0",
+    alloc_count: "1",
+    alloc_0: `${INVOICE}:14000,inv-2:6050`,
+    ...over,
+  });
+  const link = (over: Partial<IntentSummary> = {}): IntentSummary =>
+    intent({ id: "pi_link", amount: 20_050, metadata: linkMetadata(), ...over });
+
+  it("while it clears it refuses a charge on this invoice, at this invoice's share", () => {
+    expect(
+      decideInFlightCharge({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents: [link()], complete: true, ...NOTHING_RECORDED }),
+    ).toEqual({
+      kind: "in_flight",
+      state: "clearing",
+      matchedBy: "invoice",
+      intentId: "pi_link",
+      cents: 14_000,
+      isAch: true,
+      created: 1_000,
+    });
+  });
+
+  it("and not on an invoice of the customer it does not pay", () => {
+    expect(
+      decideInFlightCharge({ invoiceId: "inv-3", crmCustomerId: CUSTOMER, intents: [link()], complete: true, ...NOTHING_RECORDED }),
+    ).toEqual({ kind: "clear" });
+  });
+
+  it("once it has succeeded it refuses until the webhook has booked it or stamped it on the invoice", () => {
+    const paid = link({ status: "succeeded", payment_method_types: ["card"] });
+    expect(
+      decideInFlightCharge({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents: [paid], complete: true, ...NOTHING_RECORDED }),
+    ).toMatchObject({ kind: "in_flight", state: "unrecorded", matchedBy: "invoice", intentId: "pi_link", cents: 14_000, isAch: false });
+    expect(
+      decideInFlightCharge({
+        invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents: [paid], complete: true,
+        invoiceStampIntentId: null, recordedIntentIds: new Set(["pi_link"]),
+      }),
+    ).toEqual({ kind: "clear" });
+    expect(
+      decideInFlightCharge({
+        invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents: [paid], complete: true,
+        invoiceStampIntentId: "pi_link", recordedIntentIds: new Set<string>(),
+      }),
+    ).toEqual({ kind: "clear" });
+  });
+
+  it("a failed or abandoned link payment refuses nothing", () => {
+    for (const status of ["requires_payment_method", "canceled"]) {
+      expect(
+        decideInFlightCharge({ invoiceId: INVOICE, crmCustomerId: CUSTOMER, intents: [link({ status })], complete: true, ...NOTHING_RECORDED }),
+        status,
+      ).toEqual({ kind: "clear" });
+    }
+  });
+
+  it("a saved-method debit, which carries no list, still refuses on every invoice of the customer only while it clears", () => {
+    const saved = intent({
+      id: "pi_saved",
+      metadata: { type: "invoice_payment_batch", customer_id: CUSTOMER, base_amount_cents: "14000", surcharge_cents: "0" },
+    });
+    expect(
+      decideInFlightCharge({ invoiceId: "inv-3", crmCustomerId: CUSTOMER, intents: [saved], complete: true, ...NOTHING_RECORDED }),
+    ).toMatchObject({ kind: "in_flight", matchedBy: "customer", intentId: "pi_saved" });
+    expect(
+      decideInFlightCharge({
+        invoiceId: "inv-3", crmCustomerId: CUSTOMER, intents: [{ ...saved, status: "succeeded" }], complete: true, ...NOTHING_RECORDED,
+      }),
+    ).toEqual({ kind: "clear" });
+  });
+
+  it("the scan stops at a clearing link payment for this invoice without reading the ledger", async () => {
+    let ledgerReads = 0;
+    const d = await scanForInFlightInvoicePayment({
+      invoiceId: INVOICE, crmCustomerId: CUSTOMER,
+      customerIds: ["cus_link"],
+      createdGte: 0,
+      invoiceStampIntentId: null,
+      listPage: async () => ({ data: [link()], has_more: true }),
+      readRecordedIntentIds: async () => {
+        ledgerReads++;
+        return [];
+      },
+    });
+    expect(d).toMatchObject({ kind: "in_flight", state: "clearing", matchedBy: "invoice", intentId: "pi_link" });
+    expect(ledgerReads).toBe(0);
+  });
+});
+
 describe("scanForInFlightInvoicePayment", () => {
   type Page = { data: IntentSummary[]; has_more: boolean };
   /** No stamp, and a ledger that has booked nothing. */
@@ -599,6 +703,44 @@ describe("a second Charge ACH is refused while the first debit is outstanding", 
     expect(r.code).toBe("payment_in_flight");
   });
 
+  it("while a Collect Payment link's bank debit is processing on the Stripe customer found by the payer's email", async () => {
+    // The office sent a payment link for $140.00 and the homeowner paid by
+    // bank. collect_payment resolved the Stripe customer by email, which is
+    // neither the autopay method's nor the invoice's, and the intent carries
+    // only the batch metadata. The invoice page never saw a charge submitted.
+    const linkDebit: IntentSummary = {
+      id: "pi_link_debit",
+      status: "processing",
+      amount: 14_000,
+      created: TWO_DAYS_AGO,
+      metadata: {
+        type: "invoice_payment_batch",
+        customer_id: "cust-1",
+        base_amount_cents: "14000",
+        surcharge_cents: "0",
+        alloc_count: "1",
+        alloc_0: `${INVOICE}:14000`,
+      },
+      payment_method_types: ["us_bank_account"],
+    };
+    const d = await scanForInFlightInvoicePayment({
+      invoiceId: INVOICE, crmCustomerId: "cust-1",
+      customerIds: ["cus_autopay", "cus_portal", "cus_by_email"],
+      createdGte: Math.floor(Date.now() / 1000) - IN_FLIGHT_LOOKBACK_SECONDS,
+      listPage: async (customer) =>
+        customer === "cus_by_email" ? { data: [linkDebit], has_more: false } : { data: [], has_more: false },
+      invoiceStampIntentId: null,
+      readRecordedIntentIds: async () => [],
+    });
+    expect(d).toMatchObject({ kind: "in_flight", state: "clearing", matchedBy: "invoice", intentId: "pi_link_debit", cents: 14_000, isAch: true });
+    if (d.kind === "clear") throw new Error("expected a refusal");
+    const r = inFlightChargeRefusal(d, 1042);
+    expect(r.status).toBe(409);
+    expect(r.code).toBe("payment_in_flight");
+    expect(r.error).toContain("$140.00");
+    expect(r.error).toContain("invoice #1042");
+  });
+
   it("but not once it is booked, or once it has failed", async () => {
     expect(await scan("succeeded", ["pi_first_debit"])).toEqual({ kind: "clear" });
     expect(await scan("requires_payment_method", [])).toEqual({ kind: "clear" });
@@ -692,7 +834,7 @@ describe("auto_charge looks for a payment in flight before it issues a draft or 
     const scan = at("scanForInFlightInvoicePayment(");
     expect(scan).toBeLessThan(at("issueDraftsForCharge("));
     expect(scan).toBeLessThan(at("stripe.paymentIntents.create("));
-    at("pm.stripe_customer_id, inv.stripe_customer_id");
+    at("pm.stripe_customer_id,\n            inv.stripe_customer_id,");
     at("stripe.paymentIntents.list(");
     at("IN_FLIGHT_LOOKBACK_SECONDS");
     expect(at("inFlightChargeRefusal(")).toBeLessThan(at("issueDraftsForCharge("));
@@ -717,7 +859,28 @@ describe("auto_charge looks for a payment in flight before it issues a draft or 
     expect(readBlock).toContain('.eq("company_id", companyId)');
     expect(readBlock).not.toContain('.eq("autopay_enabled"');
     expect(readBlock).toMatch(/if \(savedMethodsErr\) throw savedMethodsErr;/);
-    at("customerIds: [pm.stripe_customer_id, inv.stripe_customer_id, ...savedStripeCustomerIds]");
+    at("...savedStripeCustomerIds,");
+  });
+
+  it("lists the Stripe customers a Collect Payment link can sit on, read inside the check and before the draft", () => {
+    const scan = at("scanForInFlightInvoicePayment(");
+    const checkStart = at("let inFlight: InFlightDecision;");
+    // Every Stripe customer stamped on this customer's invoices, which is
+    // where a link for a payer without an email puts its intent.
+    const stamped = at(".not(\"stripe_customer_id\", \"is\", null)");
+    const stampedRead = block.slice(block.lastIndexOf('.from("invoices")', stamped), stamped);
+    expect(stampedRead).toContain('.eq("company_id", companyId)');
+    expect(stampedRead).toContain('.eq("customer_id", inv.customer_id)');
+    expect(block).toMatch(/if \(stampedInvoicesErr\) throw stampedInvoicesErr;/);
+    // The customers Stripe finds by the payer's email, which collect_payment
+    // resolves a link's customer by.
+    const byEmail = at("stripe.customers.list({ email: payerEmail");
+    for (const i of [stamped, byEmail]) {
+      expect(i).toBeGreaterThan(checkStart);
+      expect(i).toBeLessThan(scan);
+    }
+    at("...invoiceStripeCustomerIds,");
+    at("...emailStripeCustomerIds,");
   });
 
   it("gives the scan the invoice's intent stamp and a payments ledger read, before the draft is issued", () => {
@@ -729,5 +892,67 @@ describe("auto_charge looks for a payment in flight before it issues a draft or 
   it("a failed Stripe or ledger read refuses with in_flight_check_incomplete instead of a 500", () => {
     expect(at('inFlightChargeRefusal({ kind: "unknown" }')).toBeLessThan(at("issueDraftsForCharge("));
     expect(block).not.toContain("Could not check whether a payment for this invoice is already clearing");
+  });
+});
+
+describe("collect_payment puts a payment link's intent where auto_charge looks", () => {
+  const HERE = path.dirname(fileURLToPath(import.meta.url));
+  const ROOT = path.resolve(HERE, "..", "..", "..");
+  const src = readFileSync(path.join(ROOT, "supabase/functions/manage-invoices/index.ts"), "utf8").replace(/\r\n/g, "\n");
+  const start = src.indexOf('if (action === "collect_payment") {');
+  const end = src.indexOf('if (action === "create_subscription") {');
+  const block = src.slice(start, end);
+  const checkoutStart = block.indexOf("// ── 3. Stripe Checkout");
+  const checkout = block.slice(checkoutStart);
+  const savedBranch = block.slice(block.indexOf("// ── 1. Charge a payment method already on file ──"), checkoutStart);
+  const session = checkout.slice(checkout.indexOf("stripe.checkout.sessions.create("));
+  const intentData = session.slice(session.indexOf("payment_intent_data: {"), session.indexOf("success_url:"));
+
+  it("finds the Checkout branch", () => {
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    expect(checkoutStart).toBeGreaterThan(0);
+    expect(intentData.length).toBeGreaterThan(0);
+  });
+
+  it("the session's PaymentIntent carries the batch type, the customer and the allocation list", () => {
+    expect(intentData).toContain('type: "invoice_payment_batch"');
+    expect(intentData).toContain("customer_id: payerId");
+    expect(intentData).toContain("base_amount_cents: String(baseCents)");
+    expect(intentData).toContain("...allocMeta");
+    expect(checkout).toContain("const allocMeta = batchAllocationMetadata(");
+  });
+
+  it("and never an invoice_id, which stripe-webhook's PaymentIntent handler would credit a second time", () => {
+    expect(intentData).not.toMatch(/\binvoice_id\b/);
+  });
+
+  it("keeps saving the method opt-in, for a payer found by email, inside the same payment_intent_data", () => {
+    expect(intentData).toContain('...(save_payment_method && payerStripeId ? { setup_future_usage: "off_session" as const } : {})');
+    expect(session.match(/payment_intent_data/g)).toHaveLength(1);
+  });
+
+  it("always names a Stripe customer, stamped on invoices that have none before the drafts are issued and the link exists", () => {
+    expect(session).toContain("customer: sessionStripeId,");
+    expect(session).not.toContain("customer_email:");
+    const resolve = checkout.indexOf("const sessionStripeId = payerStripeId ??");
+    const stamp = checkout.indexOf(".update({ stripe_customer_id: sessionStripeId })");
+    const issue = checkout.indexOf("issueDraftsForCharge(draftIds)");
+    const create = checkout.indexOf("stripe.checkout.sessions.create(");
+    expect(resolve).toBeGreaterThan(0);
+    expect(stamp).toBeGreaterThan(resolve);
+    expect(stamp).toBeLessThan(issue);
+    expect(stamp).toBeLessThan(create);
+    const stampWrite = checkout.slice(stamp, checkout.indexOf("if (stampErr)", stamp));
+    expect(stampWrite).toContain('.eq("company_id", companyId)');
+    expect(stampWrite).toContain('.is("stripe_customer_id", null)');
+    expect(checkout).toMatch(/if \(stampErr\) \{/);
+  });
+
+  it("a saved-method debit carries no allocation list, since nothing credits it when it settles (IP-57)", () => {
+    const intent = savedBranch.slice(savedBranch.indexOf("stripe.paymentIntents.create("), savedBranch.indexOf("idempotencyKey:"));
+    expect(intent).toContain('type: "invoice_payment_batch"');
+    expect(intent).not.toContain("allocMeta");
+    expect(intent).not.toMatch(/alloc_/);
   });
 });
