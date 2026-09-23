@@ -66,7 +66,8 @@ export interface JobInsightsRailProps {
   /** true when the notes query FAILED (distinct from an empty list). */
   notesError: boolean;
   savingNote: boolean;
-  onAddNote: (body: string) => void;
+  /** Resolves true once the note is saved; false leaves the draft in the box. */
+  onAddNote: (body: string) => Promise<boolean>;
   onDeleteNote: (noteId: string) => void;
 }
 
@@ -241,11 +242,13 @@ export default function JobInsightsRail({
 
   const trimmedDraft = draft.trim();
 
-  function handleSaveNote() {
+  async function handleSaveNote() {
     if (!trimmedDraft || savingNote) return;
-    onAddNote(trimmedDraft);
-    // The parent owns the write and toasts on failure; the composer resets so a
-    // successful note is not left sitting in the box looking unsaved.
+    const saved = await onAddNote(trimmedDraft);
+    // The parent owns the write and toasts on failure. The composer resets only
+    // once the parent reports the note saved: a failed save leaves the typed
+    // note in the box, which the error toast tells the user to copy.
+    if (!saved) return;
     setDraft("");
     setComposerOpen(false);
   }
@@ -436,7 +439,7 @@ export default function JobInsightsRail({
                     <Button variant="ghost" size="sm" onClick={handleCancelNote}>
                       Cancel
                     </Button>
-                    <Button size="sm" disabled={savingNote || !trimmedDraft} onClick={handleSaveNote}>
+                    <Button size="sm" disabled={savingNote || !trimmedDraft} onClick={() => void handleSaveNote()}>
                       Save
                     </Button>
                   </div>

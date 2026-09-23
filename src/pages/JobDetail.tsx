@@ -56,6 +56,7 @@ import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
 import { JobPhotos } from "@/components/JobPhotos";
 import ScheduleVisitDialog from "@/components/ScheduleVisitDialog";
 import ActivityFeedSheet from "@/components/ActivityFeedSheet";
+import { completedAtOnStatusChange } from "@/lib/job-status";
 import { openTimeEntryKey } from "@/hooks/useOpenJobTimeEntry";
 import { JOB_ACTION_UNAVAILABLE } from "@/components/job/job-action-reasons";
 import { jobQuoteTotals } from "@/lib/job-quote-totals";
@@ -971,12 +972,7 @@ export default function JobDetail() {
     async (next: JobStatus) => {
       if (!id || !job) return;
       setUpdating(true);
-      const completedAt =
-        next === "complete"
-          ? new Date().toISOString()
-          : job.status === "complete"
-            ? null
-            : job.completed_at;
+      const completedAt = completedAtOnStatusChange(job, next, new Date().toISOString());
       const { data, error } = await supabase
         .from("jobs")
         .update({ status: next, completed_at: completedAt })
@@ -1383,9 +1379,11 @@ export default function JobDetail() {
   );
 
   const handleAddNote = useCallback(
-    async (body: string) => {
+    // Resolves whether the note saved, so the composer keeps the typed text
+    // when it did not.
+    async (body: string): Promise<boolean> => {
       const trimmed = body.trim();
-      if (!id || !trimmed || !user?.id) return;
+      if (!id || !trimmed || !user?.id) return false;
       setSavingNote(true);
       const { error } = await supabase
         .from("job_notes")
@@ -1399,10 +1397,11 @@ export default function JobDetail() {
           }),
           variant: "destructive",
         });
-        return;
+        return false;
       }
       queryClient.invalidateQueries({ queryKey: ["job-notes", id] });
       toast({ title: "Note added" });
+      return true;
     },
     [id, user?.id, queryClient, toast],
   );
@@ -2086,7 +2085,7 @@ export default function JobDetail() {
               notesEnabled={notesEnabled}
               notesError={notesError}
               savingNote={savingNote}
-              onAddNote={(body) => void handleAddNote(body)}
+              onAddNote={handleAddNote}
               onDeleteNote={(noteId) => void handleDeleteNote(noteId)}
             />
           </div>
@@ -2240,7 +2239,7 @@ export default function JobDetail() {
               notesEnabled={notesEnabled}
               notesError={notesError}
               savingNote={savingNote}
-              onAddNote={(body) => void handleAddNote(body)}
+              onAddNote={handleAddNote}
               onDeleteNote={(noteId) => void handleDeleteNote(noteId)}
             />
           </div>
@@ -2343,7 +2342,11 @@ export default function JobDetail() {
         docSettings={docSettings}
       />
 
-      <ActivityFeedSheet open={historyOpen} onOpenChange={setHistoryOpen} />
+      <ActivityFeedSheet
+        open={historyOpen}
+        onOpenChange={setHistoryOpen}
+        entity={job ? { type: "job", id: job.id } : undefined}
+      />
     </div>
   );
 }

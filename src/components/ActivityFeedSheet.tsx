@@ -171,9 +171,15 @@ function amountSuffix(a: any): string | null {
 interface Props {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /**
+   * Show one record's history instead of the company feed. The job page's
+   * "Job history" button passes its job; without it this is the top bar's
+   * company-wide feed.
+   */
+  entity?: { type: "job"; id: string };
 }
 
-export default function ActivityFeedSheet({ open, onOpenChange }: Props) {
+export default function ActivityFeedSheet({ open, onOpenChange, entity }: Props) {
   const { user } = useAuth();
   const navigate = useNavigate();
   const [showSettings, setShowSettings] = useState(false);
@@ -184,7 +190,7 @@ export default function ActivityFeedSheet({ open, onOpenChange }: Props) {
   }, [prefs]);
 
   const { data, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ["activity-feed-sheet", user?.id],
+    queryKey: ["activity-feed-sheet", user?.id, entity?.type ?? null, entity?.id ?? null],
     enabled: !!user && open,
     staleTime: 1000 * 30,
     refetchInterval: open ? 1000 * 30 : false,
@@ -193,12 +199,12 @@ export default function ActivityFeedSheet({ open, onOpenChange }: Props) {
       // { data: null, error }. Unbound, that error becomes `activities || []`,
       // and the sheet's empty state says "No activity yet": a broken feed and a
       // quiet day render identically, so nobody goes looking.
+      let activityQuery = supabase.from("activity_log").select("*");
+      // Every job action logs with entity_type 'job' and the job's id, and
+      // activity_entity_idx covers the pair.
+      if (entity) activityQuery = activityQuery.eq("entity_type", entity.type).eq("entity_id", entity.id);
       const [{ data: activities, error: activitiesErr }, { data: profiles, error: profilesErr }] = await Promise.all([
-        supabase
-          .from("activity_log")
-          .select("*")
-          .order("created_at", { ascending: false })
-          .limit(100),
+        activityQuery.order("created_at", { ascending: false }).limit(100),
         supabase.from("profiles").select("user_id, full_name, avatar_url"),
       ]);
       if (activitiesErr) throw activitiesErr;
@@ -211,8 +217,11 @@ export default function ActivityFeedSheet({ open, onOpenChange }: Props) {
 
   const items = useMemo(() => {
     const list = (data?.activities || []).map((a) => ({ ...a, _cat: categorize(a) }));
+    // Customize Feed shapes the company feed. It must not empty one job's
+    // history for someone who switched Jobs off there.
+    if (entity) return list;
     return list.filter((a) => a._cat && prefs[a._cat]);
-  }, [data?.activities, prefs]);
+  }, [data?.activities, prefs, entity]);
 
   const handleClick = (a: any) => {
     onOpenChange(false);
@@ -236,7 +245,7 @@ export default function ActivityFeedSheet({ open, onOpenChange }: Props) {
       >
         {/* Header */}
         <div className="flex items-center justify-between px-5 pt-5 pb-3 shrink-0">
-          <h2 className="text-xl font-bold text-foreground">Activity Feed</h2>
+          <h2 className="text-xl font-bold text-foreground">{entity ? "Job history" : "Activity Feed"}</h2>
           <button
             onClick={() => onOpenChange(false)}
             aria-label="Close"
@@ -246,24 +255,26 @@ export default function ActivityFeedSheet({ open, onOpenChange }: Props) {
           </button>
         </div>
 
-        {/* Customize / Back button */}
-        <div className="px-5 pb-3 shrink-0">
-          <button
-            onClick={() => setShowSettings((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border text-sm font-semibold text-[hsl(var(--success))] hover:bg-muted/40 transition-colors"
-          >
-            {showSettings ? (
-              <>
-                <ChevronLeft className="h-4 w-4" strokeWidth={2.5} /> Back
-              </>
-            ) : (
-              "Customize Feed"
-            )}
-          </button>
-        </div>
+        {/* Customize / Back button. The switches shape the company feed only. */}
+        {!entity && (
+          <div className="px-5 pb-3 shrink-0">
+            <button
+              onClick={() => setShowSettings((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border text-sm font-semibold text-[hsl(var(--success))] hover:bg-muted/40 transition-colors"
+            >
+              {showSettings ? (
+                <>
+                  <ChevronLeft className="h-4 w-4" strokeWidth={2.5} /> Back
+                </>
+              ) : (
+                "Customize Feed"
+              )}
+            </button>
+          </div>
+        )}
 
         <div className="flex-1 overflow-y-auto">
-          {showSettings ? (
+          {showSettings && !entity ? (
             <div className="px-5 divide-y divide-border">
               {CATEGORY_ORDER.map((cat) => (
                 <div key={cat} className="flex items-center justify-between py-4">
@@ -298,7 +309,9 @@ export default function ActivityFeedSheet({ open, onOpenChange }: Props) {
               <div className="inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-muted mb-3">
                 <Bell className="h-7 w-7 text-muted-foreground/50" strokeWidth={2.5} />
               </div>
-              <p className="text-sm font-medium text-muted-foreground">No activity yet</p>
+              <p className="text-sm font-medium text-muted-foreground">
+                {entity ? "No history for this job yet" : "No activity yet"}
+              </p>
             </div>
           ) : (
             <div className="divide-y divide-border">
