@@ -53,7 +53,7 @@ export default function MobileCreateFab() {
   }
 
   return (
-    <div className="md:hidden">
+    <div className="md:hidden print:hidden">
       {open && (
         <div
           className="fixed inset-0 z-40 bg-background/80 backdrop-blur-sm"

@@ -40,6 +40,15 @@ export const INVOICE_STATUS_FILTERS = [
 
 export type InvoiceStatusFilter = (typeof INVOICE_STATUS_FILTERS)[number];
 
+/**
+ * IP-35. The invoices that mean a customer was billed, for the Uninvoiced
+ * worklist's "no invoice sent or paid this month". Every status but draft and
+ * void was issued to the customer: partial is sent and part-paid, and a
+ * refunded or written-off invoice was still sent. The worklist read only paid
+ * and sent, so a part-paid customer was offered a second bill for the month.
+ */
+export const BILLED_INVOICE_STATUSES = ["sent", "partial", "paid", "partially_refunded", "refunded", "bad_debt"] as const;
+
 export function isAwaitingPayment(status: string | null | undefined): boolean {
   return isPayableInvoiceStatus(status);
 }

@@ -410,11 +410,11 @@ export default function InvoiceDetail() {
       />
 
       <div className="p-4 md:p-6 lg:p-8 pb-24 max-w-5xl mx-auto space-y-6">
-        <StatusStripe status={status} className="-mt-2 md:-mt-3" />
+        <StatusStripe status={status} className="-mt-2 md:-mt-3 print:hidden" />
 
-        {/* Top bar */}
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+        {/* Top bar. None of it belongs on the printed invoice (IP-33). */}
+        <div className="flex items-center justify-between gap-3 print:hidden">
+          <div className="hidden md:flex items-center gap-3">
             <Button variant="ghost" size="icon" onClick={() => navigate(-1)} className="shrink-0 hidden md:flex">
               <ArrowLeft className="h-5 w-5" />
             </Button>
@@ -425,7 +425,8 @@ export default function InvoiceDetail() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          {/* Wraps on a phone, so a long "Charge Card •••• 4242" stays on screen (IP-31). */}
+          <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
             {/* Collect payment — the primary action while money is still owed */}
             {/* Not disabled while a charge is in progress: recording cash or a
                 check there cannot take the money twice. See the warning below. */}
@@ -452,24 +453,27 @@ export default function InvoiceDetail() {
                 Charge {autopayMethod.payment_type === "card" ? "Card" : "ACH"} •••• {autopayMethod.last4}
               </Button>
             )}
+            {/* Send Text Message, Edit and More Actions are desktop-only: on a
+                phone the sticky bar's Send Invoice and its menu hold the same
+                actions, and this row ran off the screen (IP-31). */}
             {isDraft && (
               <Button
                 onClick={() => setSmsDialogOpen(true)}
                 disabled={!!actionLoading}
                 variant="outline"
-                className="gap-1.5"
+                className="gap-1.5 hidden md:inline-flex"
               >
                 <MessageSquare className="h-4 w-4" />
                 Send Text Message
               </Button>
             )}
-            <Button variant="outline" size="sm" className="gap-1.5 bg-card" onClick={() => navigate(`/invoices/new?edit=${id}`)}>
+            <Button variant="outline" size="sm" className="gap-1.5 bg-card hidden md:inline-flex" onClick={() => navigate(`/invoices/new?edit=${id}`)}>
               <Pencil className="h-4 w-4" /> Edit
             </Button>
 
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="outline" size="sm" className="gap-1.5 bg-card">
+                <Button variant="outline" size="sm" className="gap-1.5 bg-card hidden md:inline-flex">
                   <MoreHorizontal className="h-4 w-4" /> More Actions
                 </Button>
               </DropdownMenuTrigger>
@@ -823,12 +827,12 @@ export default function InvoiceDetail() {
           </Card>
         )}
 
-        <RecordProvenance record={invoice as any} className="px-1" />
+        <RecordProvenance record={invoice as any} className="px-1 print:hidden" />
       </div>
 
       {/* Mobile sticky action bar */}
       <div className={cn(
-        "md:hidden fixed bottom-0 left-0 right-0 z-50 bg-card/95 backdrop-blur-sm border-t border-border px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] flex gap-2 items-stretch",
+        "md:hidden print:hidden fixed bottom-0 left-0 right-0 z-50 bg-card/95 backdrop-blur-sm border-t border-border px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] flex gap-2 items-stretch",
         keyboardVisible && "hidden"
       )}>
         {isDraft && (
@@ -885,16 +889,38 @@ export default function InvoiceDetail() {
             <DropdownMenuItem onClick={() => setClientPreviewOpen(true)}>
               <Eye className="h-4 w-4 mr-2" /> View as Client
             </DropdownMenuItem>
-            {offersVoid && (
+            {/* The same Mark as Sent and Write Off the desktop menu has: the
+                top row's More Actions is hidden on a phone (IP-31). */}
+            {status === "draft" && (
               <>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  onClick={() => setConfirmVoidOpen(true)}
-                  disabled={!!actionLoading}
-                  className="text-destructive focus:text-destructive"
-                >
-                  <Ban className="h-4 w-4 mr-2" /> Void Invoice
+                <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">Mark as…</DropdownMenuLabel>
+                <DropdownMenuItem onClick={() => handleAction("finalize")} disabled={!!actionLoading}>
+                  <CheckCircle className="h-4 w-4 mr-2" /> {invoice.stripe_invoice_id ? "Sent (Stripe emails the customer)" : "Sent"}
                 </DropdownMenuItem>
+              </>
+            )}
+            {(offersVoid || (isSentOrOpen && balance > 0)) && (
+              <>
+                <DropdownMenuSeparator />
+                {offersVoid && (
+                  <DropdownMenuItem
+                    onClick={() => setConfirmVoidOpen(true)}
+                    disabled={!!actionLoading}
+                    className="text-destructive focus:text-destructive"
+                  >
+                    <Ban className="h-4 w-4 mr-2" /> Void Invoice
+                  </DropdownMenuItem>
+                )}
+                {isSentOrOpen && balance > 0 && (
+                  <DropdownMenuItem
+                    onClick={() => setWriteOffOpen(true)}
+                    disabled={!!actionLoading}
+                    className="text-destructive focus:text-destructive"
+                  >
+                    <Ban className="h-4 w-4 mr-2" /> Write Off as Bad Debt
+                  </DropdownMenuItem>
+                )}
               </>
             )}
           </DropdownMenuContent>

@@ -1384,10 +1384,6 @@ test.describe("invoices office: desktop", () => {
   });
 
   test("a recurring setup with day 0 and a negative amount is refused", async ({ signedIn: page }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-invoices-office-3: the recurring form saves a negative amount and day 0, which the generator can never run",
-    );
     test.setTimeout(120_000);
     const cust = await seedCustomer(page, "recbad");
     await page.goto("/invoices");
@@ -1421,10 +1417,6 @@ test.describe("invoices office: desktop", () => {
   test("the uninvoiced worklist hides customers billed this month, part-paid included, matches what it loaded, and starts an invoice from a pool", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-invoices-office-4: the worklist counts only paid and sent invoices as billed, so a pool whose invoice this month is part-paid is offered for invoicing again",
-    );
     test.setTimeout(420_000);
 
     interface WorklistLocation {
@@ -1820,7 +1812,7 @@ test.describe("invoices office: desktop", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-invoices-office-6: a refused edit still rewrites a sent invoice's header, two email dialogs stack, and the dialog opens after a failed save",
+      "Known bug T-invoices-office-6: a refused edit still rewrites a sent invoice's header (IP-09)",
     );
     test.setTimeout(300_000);
     const cust = await seedCustomer(page, "edit");
@@ -1937,7 +1929,7 @@ test.describe("invoices office: desktop", () => {
   }) => {
     test.fail(
       test.info().project.name === "chromium",
-      "Known bug T-invoices-office-7: notes the form calls internal print on the invoice and show in View as Client, the print carries the page's action buttons, and the account balance leaves out partially refunded invoices",
+      "Known bug T-invoices-office-7: the account balance leaves out partially refunded invoices (IP-50); internal notes need IP-14's internal_notes column, which the e2e database does not have yet",
     );
     test.setTimeout(240_000);
     const cust = await seedCustomer(page, "print");
@@ -2352,10 +2344,6 @@ test.describe("invoices office: phone", () => {
   test("recurring tab: with a setup on file there is still a way to add one, and its actions stay on screen", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-invoices-office-14: on a phone, once one recurring setup exists there is no control to add another, and the table clips the row actions off the screen",
-    );
     test.setTimeout(120_000);
     const cust = await seedCustomer(page, "recph");
     const description = `${runTag()} phone recurring`;
@@ -2601,10 +2589,6 @@ test.describe("invoices office: phone", () => {
   test("invoice page bars: More Actions stays on screen, and the sticky bar's menu reaches Write Off and Mark as Sent", async ({
     signedIn: page,
   }) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-invoices-office-18: on a phone the invoice page's top action row runs off the right edge, and the sticky bar's menu has no Write Off or Mark as Sent",
-    );
     test.setTimeout(180_000);
     const cust = await seedCustomer(page, "bars");
     let sent = await seedInvoice(page, cust.id, { description: `${runTag()} bars sent`, cents: 9_100 });

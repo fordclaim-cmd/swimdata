@@ -29,7 +29,7 @@ const KeyboardDismissButton = forwardRef<HTMLButtonElement>(function KeyboardDis
       ref={ref}
       onClick={handleDismiss}
       onTouchStart={(e) => { e.preventDefault(); handleDismiss(); }}
-      className="fixed right-3 z-[9999] flex items-center justify-center w-8 h-8 rounded-full bg-muted/90 border border-border shadow-md backdrop-blur-sm mobile-keyboard-safe-footer lg:hidden"
+      className="fixed right-3 z-[9999] flex items-center justify-center w-8 h-8 rounded-full bg-muted/90 border border-border shadow-md backdrop-blur-sm mobile-keyboard-safe-footer lg:hidden print:hidden"
       style={{ marginBottom: "0.5rem" }}
       aria-label="Dismiss keyboard"
     >
