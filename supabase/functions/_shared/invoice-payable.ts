@@ -31,10 +31,9 @@
 /**
  * The statuses a homeowner may be offered payment on, and an intent minted for.
  *
- * Deliberately narrower than the office's list: CollectPayment.tsx's
- * PAYABLE_STATUSES also takes "draft", because the office may take money
- * against an invoice it has not sent yet and a homeowner may not. Do not
- * "align" the two.
+ * Deliberately narrower than the office's list, OFFICE_PAYABLE_INVOICE_STATUSES
+ * below, which also takes "draft": the office may take money against an
+ * invoice it has not sent yet and a homeowner may not. Do not "align" the two.
  */
 export const PAYABLE_INVOICE_STATUSES = ["sent", "partial", "partially_refunded"] as const;
 
@@ -44,6 +43,33 @@ export function isPayableInvoiceStatus(status: string | null | undefined): boole
 
 /** What client-portal's create_payment_intent puts in metadata.source. */
 const PORTAL_INTENT_SOURCE = "client_portal";
+
+/**
+ * The statuses the OFFICE may take a payment on: Collect Payment's list, the
+ * invoice page's Collect Payment and Charge Card buttons, and the auto_charge
+ * and collect_payment actions (IP-10).
+ *
+ * The invoice page used to offer Charge Card on anything not paid or void, and
+ * auto_charge refused only "paid", so an invoice written off as bad debt, or
+ * refunded, could be charged to the customer's saved card, and a void one
+ * through a direct call.
+ *
+ *   - "draft" is in: the office may charge an invoice it has not sent.
+ *     auto_charge and collect_payment issue it before any Stripe object can move
+ *     its money (IP-04).
+ *   - "partially_refunded" is in: refunding part of a paid invoice leaves a real
+ *     balance, and leaving it out made that balance uncollectable.
+ *   - "refunded" is out: every cent went back, so there is nothing to collect
+ *     until someone raises a new invoice. "bad_debt" is out: the office gave up
+ *     collecting it on purpose. "paid" and "void" take no payment.
+ *
+ * A status this code does not know is out: fail closed on taking money.
+ */
+export const OFFICE_PAYABLE_INVOICE_STATUSES = ["draft", "sent", "partial", "partially_refunded"] as const;
+
+export function isOfficePayableInvoiceStatus(status: string | null | undefined): boolean {
+  return typeof status === "string" && (OFFICE_PAYABLE_INVOICE_STATUSES as readonly string[]).includes(status);
+}
 
 export type PortalInvoiceStanding =
   | { kind: "payable"; remainingCents: number }
@@ -500,7 +526,8 @@ export type SettledPaymentDisposition =
  * which tags source "autopay" (its intents from before IP-02 tag none). Only
  * the portal's source is special here. For an ACH autopay debit the webhook is
  * the ONLY writer of that money, so an office charge against a draft keeps
- * crediting as it always has (until auto_charge itself refuses drafts, IP-10).
+ * crediting as it always has. Office charges on drafts stay allowed (see
+ * OFFICE_PAYABLE_INVOICE_STATUSES), and the charge issues the draft first.
  * A portal intent against a draft cannot have been offered by anything this
  * module allows, so it is held. Void is held under every source. A null or unknown status is held
  * too: it means a select lost the column, and holding is loud where crediting

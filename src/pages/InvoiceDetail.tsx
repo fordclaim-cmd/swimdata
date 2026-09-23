@@ -12,7 +12,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
 import {
   ArrowLeft, MoreHorizontal, Mail, CheckCircle, Eye, Download, Printer,
-  Ban, Send, Loader2, FileText, Pencil, MessageSquare, CreditCard,
+  Ban, Send, Loader2, FileText, Pencil, MessageSquare, CreditCard, AlertTriangle,
 } from "lucide-react";
 import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
 import { Button } from "@/components/ui/button";
@@ -35,8 +35,15 @@ import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { useOfflineSync } from "@/hooks/useOfflineSync";
 import { WifiOff } from "lucide-react";
 import { parseDateOnly } from "@/lib/date-only";
-import { extractEdgeFunctionError } from "@/lib/edge-errors";
+import { extractEdgeFunctionError, extractEdgeFunctionErrorDetails } from "@/lib/edge-errors";
 import { syncResultToast } from "@/lib/invoice-sync-toast";
+import { autoChargeOutcome } from "@/lib/auto-charge-outcome";
+import { finalizeOutcomeToast } from "@/lib/invoice-finalize-outcome";
+// Which invoices the office may take money on, and which a customer is still
+// asked to pay: the rules manage-invoices and the portal enforce.
+import { isOfficePayableInvoiceStatus, isPayableInvoiceStatus, PAYABLE_INVOICE_STATUSES } from "../../supabase/functions/_shared/invoice-payable";
+// Which invoices may be voided, shared with the list and manage-invoices (IP-22).
+import { officeOffersVoid } from "../../supabase/functions/_shared/invoice-void";
 
 const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: string }> = {
   draft: { label: "Draft", dotColor: "bg-muted-foreground", bgColor: "bg-muted" },
@@ -71,6 +78,9 @@ export default function InvoiceDetail() {
   const [emailDialogOpen, setEmailDialogOpen] = useState(false);
   const [smsDialogOpen, setSmsDialogOpen] = useState(false);
   const [autoChargeLoading, setAutoChargeLoading] = useState(false);
+  // The invoice whose charge was submitted and is still clearing (IP-11). Keyed
+  // by id so moving to another invoice without unmounting does not carry it.
+  const [chargeSubmittedFor, setChargeSubmittedFor] = useState<string | null>(null);
   const [clientPreviewOpen, setClientPreviewOpen] = useState(false);
   // Void is destructive — confirm first.
   const [confirmVoidOpen, setConfirmVoidOpen] = useState(false);
@@ -110,6 +120,28 @@ export default function InvoiceDetail() {
     retry: isOnline ? 2 : false,
   });
 
+  // Declines and disputes Stripe reported for this invoice (XC-10). The webhook
+  // writes them into the invoice's internal-notes column once it exists; until
+  // the held migration adds it, they land in activity_log instead, and this is
+  // the only place on the invoice the office sees a dispute's respond-by date.
+  // RLS keeps activity_log to the viewer's company.
+  const { data: paymentProblems = [] } = useQuery({
+    queryKey: ["invoice-payment-problems", id],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("activity_log")
+        .select("id, entity_label, created_at")
+        .eq("entity_type", "invoice")
+        .eq("entity_id", id!)
+        .eq("action", "invoice_payment_problem")
+        .order("created_at", { ascending: false });
+      if (error) throw error;
+      return data ?? [];
+    },
+    enabled: canAccess && !!id && isOnline,
+    retry: isOnline ? 2 : false,
+  });
+
   // Fetch invoice disclaimer from document settings
   const { data: docSettings } = useQuery({
     queryKey: ["document-settings-for-invoice-detail"],
@@ -139,12 +171,15 @@ export default function InvoiceDetail() {
   const { data: accountBalanceCents } = useQuery({
     queryKey: ["customer-account-balance", invoice?.customer_id, invoice?.id],
     queryFn: async () => {
+      // IP-50. What the customer still owes is the portal's own payable rule,
+      // so a partially refunded invoice with a balance counts. A failed read
+      // throws, which hides the line instead of printing $0.00 owed.
       const { data, error } = await supabase
         .from("invoices")
         .select("id, amount_due, amount_paid, status")
         .eq("customer_id", invoice!.customer_id)
-        .in("status", ["sent", "partial"]);
-      if (error) return 0;
+        .in("status", [...PAYABLE_INVOICE_STATUSES]);
+      if (error) throw error;
       return (data || [])
         .filter((r: any) => r.id !== invoice!.id)
         .reduce((sum: number, r: any) => sum + Math.max(0, (r.amount_due || 0) - (r.amount_paid || 0)), 0);
@@ -167,6 +202,11 @@ export default function InvoiceDetail() {
     enabled: !!invoice?.customer_id,
   });
 
+  // IP-11. auto_charge answers 200 for a charge that did not succeed, and an
+  // ACH debit normally comes back "processing" and clears days later. This used
+  // to toast "Payment collected successfully!" and log a completed payment for
+  // every 200. The outcome decides the words, and only money collected is
+  // logged as a payment.
   const handleAutoCharge = async () => {
     if (!id) return;
     setAutoChargeLoading(true);
@@ -174,15 +214,44 @@ export default function InvoiceDetail() {
       const { data, error } = await supabase.functions.invoke("manage-invoices", {
         body: { action: "auto_charge", invoice_id: id },
       });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
-      toast({ title: "Payment collected successfully!" });
-      logActivity({ action: "completed", entityType: "invoice", entityId: id!, entityLabel: `Invoice #${invoice?.invoice_number}`, metadata: { payment: true } });
-      queryClient.invalidateQueries({ queryKey: ["invoice", id] });
-      queryClient.invalidateQueries({ queryKey: ["invoices"] });
+      if (error || data?.error) {
+        const { message, code } = await extractEdgeFunctionErrorDetails(error, data);
+        if (code === "payment_in_flight") {
+          // The server found an earlier payment for this invoice still clearing,
+          // or one that went through and is not recorded yet, and charged
+          // nothing. Not a failure the office should retry.
+          setChargeSubmittedFor(id);
+          toast({ title: "Not charged: a payment for this invoice is already in progress", description: message });
+          return;
+        }
+        if (code === "in_flight_check_incomplete") {
+          // Stripe or the payments ledger could not be read, so the server did
+          // not charge. The button stays free: the check may succeed next time.
+          toast({ title: "Charge not attempted", description: message, variant: "destructive" });
+          return;
+        }
+        throw new Error(message);
+      }
+      const outcome = autoChargeOutcome(data, { isCard: autopayMethod?.payment_type === "card" });
+      toast({
+        title: outcome.title,
+        description: outcome.description,
+        variant: outcome.kind === "not_collected" ? "destructive" : undefined,
+      });
+      // A submitted debit leaves the balance owed until it clears, so the
+      // button would invite a second debit. The server refuses that too; this
+      // only spares the office the refusal for the rest of the visit.
+      if (outcome.kind === "submitted") setChargeSubmittedFor(id);
+      if (outcome.kind === "collected") {
+        logActivity({ action: "completed", entityType: "invoice", entityId: id, entityLabel: `Invoice #${invoice?.invoice_number}`, metadata: { payment: true } });
+      }
     } catch (err: any) {
       toast({ title: "Auto-charge failed", description: err.message, variant: "destructive" });
     } finally {
+      // Every outcome can have changed the invoice: a charge on a draft issues
+      // it first, whether or not the money has arrived.
+      queryClient.invalidateQueries({ queryKey: ["invoice", id] });
+      queryClient.invalidateQueries({ queryKey: ["invoices"] });
       setAutoChargeLoading(false);
     }
   };
@@ -243,20 +312,21 @@ export default function InvoiceDetail() {
       });
       // The function's own words ("The Stripe copy of this invoice has a
       // different total...", "This invoice changed while it was syncing..."),
-      // not the SDK's "Edge Function returned a non-2xx status code".
+      // and a refused void's reason (IP-22), not the SDK's "Edge Function
+      // returned a non-2xx status code".
       if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
       if (action === "sync") {
         // What the sync did, not "Status synced" for an invoice with nothing to
         // sync (IP-39).
         toast(syncResultToast(data));
+      } else if (action === "finalize") {
+        // "Marked as sent", not "Invoice sent": with mark_only the function
+        // emails nobody and answers emailed: false. A deployment older than
+        // mark_only has Stripe email a draft with a Stripe invoice, and answers
+        // without emailed, so the row's stripe_invoice_id stands in (IP-24).
+        toast(finalizeOutcomeToast(data, invoice?.stripe_invoice_id, "No email was sent — use Send to email the customer."));
       } else {
-        toast({
-          // "Marked as sent", not "Invoice sent". finalize does NOT email anyone —
-          // it records that the invoice went out. Saying "sent" here is how the
-          // office ends up believing a customer was contacted when they were not.
-          title: action === "finalize" ? "Marked as sent" : "Invoice voided",
-          description: action === "finalize" ? "No email was sent — use Send to email the customer." : undefined,
-        });
+        toast({ title: "Invoice voided" });
       }
       queryClient.invalidateQueries({ queryKey: ["invoice", id] });
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
@@ -328,11 +398,22 @@ export default function InvoiceDetail() {
   const subtotal = lineItems.reduce((s: number, li: any) => s + (li.amount || 0), 0);
   const balance = invoice.amount_due - invoice.amount_paid;
   const status = invoice.status || "draft";
+  // IP-10. Both payment buttons checked only "not paid or void", so an invoice
+  // written off as bad debt, or refunded, offered Charge Card and Collect
+  // Payment. The office rule is the one auto_charge and collect_payment enforce.
+  const canTakePayment = balance > 0 && isOfficePayableInvoiceStatus(status);
+  // The invoice's own contract when it has one ("" is none), else the company
+  // default (IP-18). Before the contract_text column exists the key is absent,
+  // and every invoice prints the default as it always did.
+  const contractText = invoice.contract_text ?? docSettings?.invoice_contract_disclaimer ?? "";
   const statusConfig = STATUS_CONFIG[status] || STATUS_CONFIG.draft;
   const isDraft = status === "draft";
   // A part-paid invoice is still an open, actionable invoice — it can be
   // voided, re-sent and previewed like any other unpaid one.
   const isSentOrOpen = ["sent", "open", "partial"].includes(status);
+  // Void is offered where manage-invoices allows it: a sent or part-paid
+  // invoice whose payments do not already cover it (IP-22).
+  const offersVoid = officeOffersVoid(invoice);
   const customerAddress = location
     ? `${location.address}${location.city ? `, ${location.city}` : ""}${location.state ? `, ${location.state}` : ""} ${location.zip || ""}`
     : null;
@@ -346,11 +427,11 @@ export default function InvoiceDetail() {
       />
 
       <div className="p-4 md:p-6 lg:p-8 pb-24 max-w-5xl mx-auto space-y-6">
-        <StatusStripe status={status} className="-mt-2 md:-mt-3" />
+        <StatusStripe status={status} className="-mt-2 md:-mt-3 print:hidden" />
 
-        {/* Top bar */}
-        <div className="flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+        {/* Top bar. None of it belongs on the printed invoice (IP-33). */}
+        <div className="flex items-center justify-between gap-3 print:hidden">
+          <div className="hidden md:flex items-center gap-3">
             <Button variant="ghost" size="icon" onClick={() => navigate(-1)} className="shrink-0 hidden md:flex">
               <ArrowLeft className="h-5 w-5" />
             </Button>
@@ -361,19 +442,27 @@ export default function InvoiceDetail() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          {/* Wraps on a phone, so a long "Charge Card •••• 4242" stays on screen (IP-31). */}
+          <div className="flex flex-1 flex-wrap items-center justify-end gap-2">
             {/* Collect payment — the primary action while money is still owed */}
-            {balance > 0 && status !== "paid" && status !== "void" && (
-              <Button onClick={() => navigate(`/invoices/${id}/collect-payment`)} className="gap-1.5">
+            {/* Not disabled while a charge is in progress: recording cash or a
+                check there cannot take the money twice. See the warning below. */}
+            {canTakePayment && (
+              <Button
+                onClick={() => navigate(`/invoices/${id}/collect-payment`)}
+                title={chargeSubmittedFor === id ? "A payment for this invoice is already in progress" : undefined}
+                className="gap-1.5"
+              >
                 <CreditCard className="h-4 w-4" />
                 Collect Payment
               </Button>
             )}
-            {/* Auto-charge button if customer has autopay and invoice is unpaid */}
-            {autopayMethod && status !== "paid" && status !== "void" && (
+            {/* Auto-charge button if customer has autopay and the invoice can still take a payment */}
+            {autopayMethod && canTakePayment && (
               <Button
                 onClick={handleAutoCharge}
-                disabled={autoChargeLoading}
+                disabled={autoChargeLoading || chargeSubmittedFor === id}
+                title={chargeSubmittedFor === id ? "A payment for this invoice is still clearing" : undefined}
                 className="gap-1.5 bg-card"
                 variant="outline"
               >
@@ -381,24 +470,27 @@ export default function InvoiceDetail() {
                 Charge {autopayMethod.payment_type === "card" ? "Card" : "ACH"} •••• {autopayMethod.last4}
               </Button>
             )}
+            {/* Send Text Message, Edit and More Actions are desktop-only: on a
+                phone the sticky bar's Send Invoice and its menu hold the same
+                actions, and this row ran off the screen (IP-31). */}
             {isDraft && (
               <Button
                 onClick={() => setSmsDialogOpen(true)}
                 disabled={!!actionLoading}
                 variant="outline"
-                className="gap-1.5"
+                className="gap-1.5 hidden md:inline-flex"
               >
                 <MessageSquare className="h-4 w-4" />
                 Send Text Message
               </Button>
             )}
-            <Button variant="outline" size="sm" className="gap-1.5 bg-card" onClick={() => navigate(`/invoices/new?edit=${id}`)}>
+            <Button variant="outline" size="sm" className="gap-1.5 bg-card hidden md:inline-flex" onClick={() => navigate(`/invoices/new?edit=${id}`)}>
               <Pencil className="h-4 w-4" /> Edit
             </Button>
 
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="outline" size="sm" className="gap-1.5 bg-card">
+                <Button variant="outline" size="sm" className="gap-1.5 bg-card hidden md:inline-flex">
                   <MoreHorizontal className="h-4 w-4" /> More Actions
                 </Button>
               </DropdownMenuTrigger>
@@ -423,7 +515,8 @@ export default function InvoiceDetail() {
                     finalize is the no-send path: status='sent' + issued_at. */}
                 {status === "draft" && (
                   <DropdownMenuItem onClick={() => handleAction("finalize")} disabled={!!actionLoading}>
-                    <CheckCircle className="h-4 w-4 mr-2" /> Sent
+                    {/* With a Stripe invoice, finalize has Stripe email the customer (IP-24). */}
+                    <CheckCircle className="h-4 w-4 mr-2" /> {invoice.stripe_invoice_id ? "Sent (Stripe emails the customer)" : "Sent"}
                   </DropdownMenuItem>
                 )}
 
@@ -438,17 +531,19 @@ export default function InvoiceDetail() {
                   <Eye className="h-4 w-4 mr-2" /> View as Client
                 </DropdownMenuItem>
 
-                {isSentOrOpen && (
+                {(offersVoid || (isSentOrOpen && balance > 0)) && (
                   <>
                     <DropdownMenuSeparator />
-                    <DropdownMenuItem
-                      onClick={() => setConfirmVoidOpen(true)}
-                      disabled={!!actionLoading}
-                      className="text-destructive focus:text-destructive"
-                    >
-                      <Ban className="h-4 w-4 mr-2" /> Void Invoice
-                    </DropdownMenuItem>
-                    {balance > 0 && (
+                    {offersVoid && (
+                      <DropdownMenuItem
+                        onClick={() => setConfirmVoidOpen(true)}
+                        disabled={!!actionLoading}
+                        className="text-destructive focus:text-destructive"
+                      >
+                        <Ban className="h-4 w-4 mr-2" /> Void Invoice
+                      </DropdownMenuItem>
+                    )}
+                    {isSentOrOpen && balance > 0 && (
                       <DropdownMenuItem
                         onClick={() => setWriteOffOpen(true)}
                         disabled={!!actionLoading}
@@ -463,6 +558,23 @@ export default function InvoiceDetail() {
             </DropdownMenu>
           </div>
         </div>
+
+        {/* IP-11. Charge is locked once a payment for this invoice is found in
+            progress, but Collect Payment runs no such check yet (IP-57): a saved
+            method or a payment link there would take the money a second time. */}
+        {chargeSubmittedFor === id && canTakePayment && (
+          <div
+            role="status"
+            data-testid="payment-in-progress-warning"
+            className="rounded-xl border border-warning-surface bg-warning-surface/40 p-4 flex gap-3 print:hidden"
+          >
+            <AlertTriangle className="h-5 w-5 text-warning-on-surface shrink-0 mt-0.5" />
+            <p className="text-sm text-foreground">
+              A payment for this invoice is already in progress. You can still record cash or a check with Collect
+              Payment, but don't charge a saved card or bank account or send a payment link until the balance updates.
+            </p>
+          </div>
+        )}
 
         {/* Invoice document card — Jobber: plain white sheet, no accent stripe */}
         <Card className="border-border overflow-hidden print:shadow-none print:border-0">
@@ -516,7 +628,10 @@ export default function InvoiceDetail() {
                     </span>
                   </div>
                 )}
-                {docSettings?.invoice_late_stamp && invoice.due_date && invoice.status !== "paid" && invoice.status !== "void" && parseDateOnly(invoice.due_date) < new Date() && (
+                {/* Past Due only on an invoice the customer is still asked to pay.
+                    "Not paid or void" stamped written-off and refunded invoices
+                    too (IP-20). */}
+                {docSettings?.invoice_late_stamp && invoice.due_date && isPayableInvoiceStatus(invoice.status) && parseDateOnly(invoice.due_date) < new Date() && (
                   <div className="mt-2 inline-block bg-destructive/10 text-destructive text-xs font-bold uppercase px-2.5 py-1 rounded border border-destructive/20">
                     Past Due
                   </div>
@@ -643,12 +758,12 @@ export default function InvoiceDetail() {
             )}
 
             {/* Contract / Disclaimer */}
-            {docSettings?.invoice_contract_disclaimer && (
+            {contractText && (
               <>
                 <Separator />
                 <div>
                   <h4 className="font-semibold text-foreground text-sm mb-1">Contract / Disclaimer</h4>
-                  <p className="text-sm text-muted-foreground whitespace-pre-wrap">{docSettings.invoice_contract_disclaimer}</p>
+                  <p className="text-sm text-muted-foreground whitespace-pre-wrap">{contractText}</p>
                 </div>
               </>
             )}
@@ -667,8 +782,9 @@ export default function InvoiceDetail() {
               </>
             )}
 
-            {/* Return payment stub (tear-off for #8 envelopes) */}
-            {docSettings?.invoice_return_stub && invoice.status !== "paid" && invoice.status !== "void" && (
+            {/* Return payment stub (tear-off for #8 envelopes). Not on a
+                written-off or refunded invoice, which asks for no payment. */}
+            {docSettings?.invoice_return_stub && (invoice.status === "draft" || isPayableInvoiceStatus(invoice.status)) && (
               <>
                 <Separator />
                 <div className="border-t-2 border-dashed border-border pt-4">
@@ -698,12 +814,42 @@ export default function InvoiceDetail() {
           </CardContent>
         </Card>
 
-        <RecordProvenance record={invoice as any} className="px-1" />
+        {/* The office's own notes (IP-14). Outside the document card and hidden
+            in print: they were saved into notes, which prints, shows in View
+            as Client and reaches the portal. */}
+        {(invoice.internal_notes || paymentProblems.length > 0) && (
+          <Card className="border-border print:hidden">
+            <CardContent className="p-4 md:p-6 space-y-1">
+              <h4 className="font-semibold text-foreground text-sm">Internal notes</h4>
+              <p className="text-xs text-muted-foreground">
+                Only your team sees these: not printed, not in View as Client, not in the customer portal.
+              </p>
+              {invoice.internal_notes && (
+                <p className="text-sm text-foreground whitespace-pre-wrap pt-1">{invoice.internal_notes}</p>
+              )}
+              {paymentProblems.length > 0 && (
+                <div className="pt-2 space-y-1.5">
+                  <h5 className="text-xs font-semibold text-foreground">Payment problems reported by Stripe</h5>
+                  {paymentProblems.map((p) => (
+                    <div key={p.id} className="text-sm">
+                      <p className="text-foreground whitespace-pre-wrap">{p.entity_label}</p>
+                      <p className="text-[11px] text-muted-foreground">
+                        {format(new Date(p.created_at), "MMM dd, yyyy h:mm a")}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        )}
+
+        <RecordProvenance record={invoice as any} className="px-1 print:hidden" />
       </div>
 
       {/* Mobile sticky action bar */}
       <div className={cn(
-        "md:hidden fixed bottom-0 left-0 right-0 z-50 bg-card/95 backdrop-blur-sm border-t border-border px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] flex gap-2 items-stretch",
+        "md:hidden print:hidden fixed bottom-0 left-0 right-0 z-50 bg-card/95 backdrop-blur-sm border-t border-border px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] flex gap-2 items-stretch",
         keyboardVisible && "hidden"
       )}>
         {isDraft && (
@@ -760,16 +906,38 @@ export default function InvoiceDetail() {
             <DropdownMenuItem onClick={() => setClientPreviewOpen(true)}>
               <Eye className="h-4 w-4 mr-2" /> View as Client
             </DropdownMenuItem>
-            {isSentOrOpen && (
+            {/* The same Mark as Sent and Write Off the desktop menu has: the
+                top row's More Actions is hidden on a phone (IP-31). */}
+            {status === "draft" && (
               <>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  onClick={() => setConfirmVoidOpen(true)}
-                  disabled={!!actionLoading}
-                  className="text-destructive focus:text-destructive"
-                >
-                  <Ban className="h-4 w-4 mr-2" /> Void Invoice
+                <DropdownMenuLabel className="text-xs text-muted-foreground font-normal">Mark as…</DropdownMenuLabel>
+                <DropdownMenuItem onClick={() => handleAction("finalize")} disabled={!!actionLoading}>
+                  <CheckCircle className="h-4 w-4 mr-2" /> {invoice.stripe_invoice_id ? "Sent (Stripe emails the customer)" : "Sent"}
                 </DropdownMenuItem>
+              </>
+            )}
+            {(offersVoid || (isSentOrOpen && balance > 0)) && (
+              <>
+                <DropdownMenuSeparator />
+                {offersVoid && (
+                  <DropdownMenuItem
+                    onClick={() => setConfirmVoidOpen(true)}
+                    disabled={!!actionLoading}
+                    className="text-destructive focus:text-destructive"
+                  >
+                    <Ban className="h-4 w-4 mr-2" /> Void Invoice
+                  </DropdownMenuItem>
+                )}
+                {isSentOrOpen && balance > 0 && (
+                  <DropdownMenuItem
+                    onClick={() => setWriteOffOpen(true)}
+                    disabled={!!actionLoading}
+                    className="text-destructive focus:text-destructive"
+                  >
+                    <Ban className="h-4 w-4 mr-2" /> Write Off as Bad Debt
+                  </DropdownMenuItem>
+                )}
               </>
             )}
           </DropdownMenuContent>
@@ -893,6 +1061,11 @@ export default function InvoiceDetail() {
         invoiceId={invoice.id}
         companyName={company?.company_name || "Your Company"}
         totalFormatted={formatCents(invoice.amount_due)}
+        onSent={() => {
+          // send-document-sms moves a draft to sent; refetch so the page stops offering Send Invoice again (IP-43).
+          queryClient.invalidateQueries({ queryKey: ["invoice", id] });
+          queryClient.invalidateQueries({ queryKey: ["invoices"] });
+        }}
       />
 
       <ClientPreviewDialog

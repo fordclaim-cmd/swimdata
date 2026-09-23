@@ -50,6 +50,7 @@ money, security, migrations or a product decision.
 - **IP-20** (high) The invoices list shows written-off and refunded invoices as 'Draft' and counts them as money owed
 - **IP-21** (high) The portal ignores the invoice's card and bank payment switches
 - **IP-22** (high) Void has no safety check: bulk void voids paid and written-off invoices, and a Stripe-paid invoice can be voided
+- **IP-57** (high) Collect Payment with a saved bank account reports an error, never credits the debit, and can debit the customer again
 - **JB-01** (high) 'Create new item' on the job form saves the catalog item at its cost instead of its selling price
 - **JB-02** (high) A dispatcher's Schedule calendar shows only their own work, with no Unassigned row and no add-visit button
 - **JB-03** (high) A tech with a job already open can clock payroll time onto a job the office just deleted
@@ -1329,6 +1330,14 @@ The account balance printed on an invoice counts only sent and part-paid invoice
 - **Confidence:** verifier and an independent skeptic. Found by a failing test.
 - **Claims:** `T-invoices-office-7`
 - **Tests:** e2e/invoices-office.spec.ts — invoices office: desktop › internal notes stay off paper and out of the client preview, the print has no app chrome, and balances include part-refunded invoices
+
+### IP-57 · high · Collect Payment with a saved bank account reports an error, never credits the debit, and can debit the customer again
+
+Filed from the IP-11 code review. Collect Payment charged to a saved bank account answers 'processing', and the page shows that as a failure. The debit names no invoice, only the customer and the amount, so when it settles nothing credits it and the invoices keep reading owed. Collect Payment also never checks for a payment already in progress, so while a Charge ACH or an earlier Collect Payment debit is still clearing, a saved method or a Checkout bank payment there debits the customer again. Charge ACH now refuses while such a debit is clearing (IP-11), and the invoice page warns against charging again from Collect Payment, but once the debit settles uncredited, either button takes the money a second time.
+
+- **Where:** supabase/functions/manage-invoices/index.ts collect_payment (the saved-method intent's metadata is only type, customer_id and amounts; a non-succeeded intent answers success:false with error 'Payment processing'; no in-flight check before issueDraftsForCharge in the saved or Checkout branch; the Checkout session puts no metadata on its intent); supabase/functions/stripe-webhook/index.ts payment_intent.succeeded (credits only quote deposits and intents with invoice_id); src/pages/CollectPayment.tsx (throws on data.error)
+- **Fix:** Owned by the payments lane. Run scanForInFlightInvoicePayment for every allocated invoice before issueDraftsForCharge in both branches and answer the same 409s; write the allocations on the saved-method and Checkout intents and credit a settled batch intent per allocation in payment_intent.succeeded, with payments rows carrying the intent id; let _shared/invoice-in-flight.ts match an allocation naming the invoice, clearing or settled but unbooked; show 'processing' on Collect Payment as submitted, not failed. *(needs review)*
+- **Confidence:** two independent reviewers. Found by code reading.
 
 ## Conversions, money chain, roles, dashboards and search
 

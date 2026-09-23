@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  OFFICE_PAYABLE_INVOICE_STATUSES,
   PAYABLE_INVOICE_STATUSES,
   PORTAL_IN_FLIGHT_LIST_CAP,
   SETTLED_PAYMENT_APPLIES_TO,
   heldPaymentNotice,
+  isOfficePayableInvoiceStatus,
   isPayableInvoiceStatus,
   officeNotificationAddress,
   PORTAL_OPEN_INTENT_STATUSES,
@@ -76,6 +78,37 @@ describe("the shared status lists", () => {
       expect(isPayableInvoiceStatus(s), s).toBe((PAYABLE_INVOICE_STATUSES as readonly string[]).includes(s));
     }
     for (const s of [null, undefined, "", "overdue", "SENT"]) expect(isPayableInvoiceStatus(s), String(s)).toBe(false);
+  });
+});
+
+describe("office payability (IP-10)", () => {
+  // Charge Card on the invoice page checked only that the status was not paid
+  // or void, and auto_charge refused only "paid". So an invoice written off as
+  // bad debt, or refunded, could be charged to the customer's saved card, and a
+  // void one through a direct call. The office takes money on exactly these.
+  it("is draft, sent, partial and partially_refunded", () => {
+    expect([...OFFICE_PAYABLE_INVOICE_STATUSES]).toEqual(["draft", "sent", "partial", "partially_refunded"]);
+  });
+
+  it("isOfficePayableInvoiceStatus matches the list over every invoice_status and nothing else", () => {
+    const office = Object.fromEntries(INVOICE_STATUS_ENUM.map((s) => [s, isOfficePayableInvoiceStatus(s)]));
+    expect(office).toEqual({
+      draft: true,
+      sent: true,
+      partial: true,
+      paid: false,
+      void: false,
+      bad_debt: false,
+      refunded: false,
+      partially_refunded: true,
+    });
+    for (const s of [null, undefined, "", "open", "SENT"]) expect(isOfficePayableInvoiceStatus(s), String(s)).toBe(false);
+  });
+
+  it("takes everything a homeowner may pay, plus drafts", () => {
+    for (const s of PAYABLE_INVOICE_STATUSES) expect(isOfficePayableInvoiceStatus(s), s).toBe(true);
+    expect(isPayableInvoiceStatus("draft")).toBe(false);
+    expect(isOfficePayableInvoiceStatus("draft")).toBe(true);
   });
 });
 

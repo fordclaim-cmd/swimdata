@@ -803,15 +803,16 @@ async function openInvoiceFromJobPage(page: Page, jobId: string, via: "load" | "
   else await navigateInApp(page, `/jobs/${jobId}`);
   await jobPageReady(page);
 
-  // InvoiceCreate's LAST prefill read is every invoice on the job, for the deposit
-  // credit (select=status,amount_paid). JobDetail's own invoices query selects id first.
+  // InvoiceCreate's LAST prefill read is every invoice on the job, which decides
+  // whether the quote is copied (select=status,invoice_line_items(description)).
+  // JobDetail's own invoices query selects id first.
   const prefilled = page
     .waitForResponse(
       (r) =>
         r.request().method() === "GET" &&
         /\/rest\/v1\/invoices\?/.test(r.url()) &&
         decodeURIComponent(r.url()).includes(`job_id=eq.${jobId}`) &&
-        decodeURIComponent(r.url()).includes("select=status,amount_paid"),
+        decodeURIComponent(r.url()).includes("select=status,invoice_line_items(description)"),
       { timeout: 45_000 },
     )
     .catch(() => null);
@@ -1659,10 +1660,6 @@ test.describe("job -> invoice (desktop and phone)", () => {
   test("Create Invoice from the job page bills the quote: its deposit, discount and tax, and no optional line", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-chain-conversions-money-3, T-chain-conversions-money-5: the invoice prefill taxes the goods after the paid deposit has already been subtracted",
-    );
     test.setTimeout(240_000);
     const fence = await Fence.install(page);
     const customer = await seedCustomer(page, testInfo, "Job Invoice");
@@ -1801,12 +1798,11 @@ test.describe("job -> invoice (desktop and phone)", () => {
 test.describe("invoices against job state (desktop)", () => {
   test.skip(({ isMobile }) => isMobile, "The phone path to the invoice form is covered by the job -> invoice test");
 
-  test("a second invoice from a job credits what the job has already paid, so the quote is not billed twice", async ({
-    signedIn: page,
-  }, testInfo) => {
+  test("a second invoice from a job copies none of the quote and credits nothing", async ({ signedIn: page }, testInfo) => {
     test.setTimeout(240_000);
     const fence = await Fence.install(page);
-    const customer = await seedCustomer(page, testInfo, "Deposit Credit");
+    const customer = await seedCustomer(page, testInfo, "Second Paid");
+    const REPAIR = 40_000;
 
     // ── A job whose first invoice was paid by check. No deposit anywhere.
     const plain = await seedQuote(page, customer.id, {
@@ -1841,19 +1837,152 @@ test.describe("invoices against job state (desktop)", () => {
     expect(firstAfter.status).toBe("paid");
     expect(firstAfter.amount_paid).toBe(20_000);
 
-    // Create Invoice prefills the whole quote again; what the job has already
-    // paid comes off it, so the customer is billed $200 in total, not $400.
-    const again = await saveInvoiceFromJobPage(page, job1.id, fence);
+    // The first invoice billed the quote. The second is a separate repair: it
+    // opens with none of the quote and says why, and bills only what is added.
+    const again = await saveInvoiceFromJobPage(page, job1.id, fence, async (p) => {
+      await expect(
+        vis(p.getByRole("note").filter({ hasText: "This job already has 1 invoice" })).first(),
+        "the form does not say why the quote was not copied",
+      ).toBeVisible({ timeout: 20_000 });
+      await addInvoiceLine(p, `${customer.tag} Pump: seal repair`, "400");
+    });
     expect(again.body.draft_only, "Save must be a draft-only create; anything else reaches Stripe").toBe(true);
-    const againLines = wireLines(again.body).map(lineCents);
+    const lines = wireLines(again.body);
     expect(
-      againLines.filter((c) => c > 0).reduce((sum, c) => sum + c, 0),
-      "control: Create Invoice did not prefill the quote's $200 of lines",
-    ).toBe(20_000);
+      lines.filter((l) => l.description.includes("Cartridge filter")).map(lineCents),
+      `the second invoice billed the quote's line again (IP-51): ${JSON.stringify(lines)}`,
+    ).toEqual([]);
+    expect(depositCredits(again.body), `the second invoice carries a credit: ${JSON.stringify(lines)}`).toEqual([]);
     expect(
-      againLines.reduce((sum, c) => sum + c, 0),
-      `the second invoice bills the quote again on top of the paid invoice: ${JSON.stringify(wireLines(again.body))}`,
-    ).toBe(0);
+      lines.reduce((sum, l) => sum + lineCents(l), 0),
+      `the second invoice is not the repair the office added: ${JSON.stringify(lines)}`,
+    ).toBe(REPAIR);
+    const invoice = await one<{ amount_due: number }>(
+      page,
+      `invoices?select=amount_due&id=eq.${again.invoiceId}`,
+      "second invoice from the job",
+    );
+    expect(invoice.amount_due).toBe(REPAIR);
+
+    fence.expectQuiet();
+  });
+
+  test("a second invoice while the first is still a draft bills neither the quote, its deposit nor its discount again", async ({
+    signedIn: page,
+  }, testInfo) => {
+    test.setTimeout(300_000);
+    const fence = await Fence.install(page);
+    const customer = await seedCustomer(page, testInfo, "Second Unpaid");
+    const MAIN = 20_000;
+    const DEPOSIT = 5_000;
+    const DISCOUNT = 2_000;
+    const REPAIR = 40_000;
+
+    const quote = await seedQuote(page, customer.id, {
+      subject: `${customer.tag} Pump rebuild`,
+      status: "approved",
+      lines: [{ description: `${customer.tag} Pump rebuild: labor and seals`, cents: MAIN }],
+      amountTotal: MAIN - DISCOUNT,
+      discountCents: DISCOUNT,
+      depositPaidCents: DEPOSIT,
+    });
+    const job = await seed<{ id: string }>(page, "jobs", {
+      customer_id: customer.id,
+      title: `${customer.tag} Pump rebuild`,
+      quote_id: quote.id,
+      status: "complete",
+    });
+
+    // The first invoice, through the page: the quote, less its discount and deposit. Left a draft.
+    const first = await saveInvoiceFromJobPage(page, job.id, fence);
+    const firstLines = wireLines(first.body);
+    expect(depositCredits(first.body), "control: the first invoice did not credit the deposit").toEqual([-DEPOSIT]);
+    expect(
+      firstLines.filter((l) => /^Discount\b/.test(l.description)).map(lineCents),
+      "control: the first invoice did not carry the quote's discount",
+    ).toEqual([-DISCOUNT]);
+    expect(await statusOf(page, "invoices", first.invoiceId)).toBe("draft");
+    const mark = await markDocument(page);
+
+    const second = await saveInvoiceFromJobPage(
+      page,
+      job.id,
+      fence,
+      async (p) => {
+        await expect(
+          vis(p.getByRole("note").filter({ hasText: "deposit is credited only on the job's first invoice" })).first(),
+          "the form does not name the quote's deposit",
+        ).toBeVisible({ timeout: 20_000 });
+        await addInvoiceLine(p, `${customer.tag} Heater: igniter repair`, "400");
+      },
+      "in-app",
+    );
+    expect(await sameDocument(page, mark), "the page reloaded between the two invoices, so no cached read was tested").toBe(
+      true,
+    );
+    expect(second.body.draft_only, "Save must be a draft-only create; anything else reaches Stripe").toBe(true);
+    const lines = wireLines(second.body);
+    expect(
+      lines.filter((l) => l.description.includes("Pump rebuild")).map(lineCents),
+      `the second invoice billed the quote's line again (IP-51): ${JSON.stringify(lines)}`,
+    ).toEqual([]);
+    expect(depositCredits(second.body), `the second invoice credited the deposit again (IP-51): ${JSON.stringify(lines)}`).toEqual(
+      [],
+    );
+    expect(
+      lines.filter((l) => /^Discount\b/.test(l.description)).map(lineCents),
+      `the second invoice took the quote's discount off again (IP-52): ${JSON.stringify(lines)}`,
+    ).toEqual([]);
+    expect(lines.reduce((sum, l) => sum + lineCents(l), 0)).toBe(REPAIR);
+
+    fence.expectQuiet();
+  });
+
+  test("an add-on the customer accepted is billed from the quote's add-on list, once", async ({ signedIn: page }, testInfo) => {
+    test.setTimeout(300_000);
+    const fence = await Fence.install(page);
+    const customer = await seedCustomer(page, testInfo, "Options Add");
+    const PICKED = 25_000;
+    const OTHER = 40_000;
+    const DEPOSIT = 5_000;
+    const jobId = await seedOptionsOnlyJob(page, customer, { heaterCents: PICKED, depositCents: DEPOSIT });
+    const heater = `${customer.tag} Gas heater: install`;
+    const pump = `${customer.tag} Heat pump: install`;
+    const addOnRow = (p: Page, name: string): Locator => vis(p.getByRole("listitem").filter({ hasText: name })).first();
+
+    const first = await saveInvoiceFromJobPage(page, jobId, fence, async (p) => {
+      await expect(addOnRow(p, heater), "the form does not list the quote's add-ons (IP-56)").toBeVisible({ timeout: 20_000 });
+      await expect(addOnRow(p, pump)).toBeVisible();
+      await addOnRow(p, heater).getByRole("button", { name: "Add", exact: true }).click();
+      await expect(addOnRow(p, heater).getByRole("button", { name: "On this invoice" })).toBeDisabled();
+    });
+    const lines = wireLines(first.body);
+    expect(
+      lines.filter((l) => l.description.includes("[OPTIONAL]")).map((l) => l.description),
+      "an add-on was billed with its [OPTIONAL] prefix",
+    ).toEqual([]);
+    expect(lines.filter((l) => l.description === heater).map(lineCents)).toEqual([PICKED]);
+    expect(depositCredits(first.body)).toEqual([-DEPOSIT]);
+    expect(lines.reduce((sum, l) => sum + lineCents(l), 0)).toBe(PICKED - DEPOSIT);
+    const mark = await markDocument(page);
+
+    // The customer later takes the heat pump too. The heater is marked billed,
+    // and adding the pump brings back no deposit credit.
+    const second = await saveInvoiceFromJobPage(
+      page,
+      jobId,
+      fence,
+      async (p) => {
+        await expect(addOnRow(p, heater).getByRole("button", { name: "Already billed" })).toBeDisabled({ timeout: 20_000 });
+        await addOnRow(p, pump).getByRole("button", { name: "Add", exact: true }).click();
+      },
+      "in-app",
+    );
+    expect(await sameDocument(page, mark)).toBe(true);
+    const secondLines = wireLines(second.body);
+    expect(secondLines.map((l) => l.description)).toEqual([pump]);
+    expect(depositCredits(second.body)).toEqual([]);
+    expect(secondLines.reduce((sum, l) => sum + lineCents(l), 0)).toBe(OTHER);
 
     fence.expectQuiet();
   });

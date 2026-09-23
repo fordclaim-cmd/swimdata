@@ -212,6 +212,18 @@ export function mergeStripeInvoiceSync(local: LocalInvoiceForSync, stripe: Strip
         "Amounts synced. Stripe voided this invoice but payments are recorded here; void it here if intended.",
       );
     }
+    // IP-22. write_off voids the Stripe twin itself, and money collected here
+    // is money Stripe never saw, so Stripe's void never replaces a paid,
+    // written-off or refunded status, even at $0 recorded. The same list as
+    // _shared/invoice-void.ts syncMayOverwriteWithVoid, kept inline because
+    // this module imports nothing; invoice-void.test.ts checks they agree.
+    if (localStatus === "paid" || localStatus === "bad_debt" || localStatus === "refunded" || localStatus === "partially_refunded") {
+      return unchanged(
+        `Amounts synced. Stripe has this invoice as void, but it is ${
+          localStatus === "paid" ? "paid" : localStatus === "bad_debt" ? "written off" : "refunded"
+        } here, so the status was left unchanged.`,
+      );
+    }
     return set("void");
   }
 

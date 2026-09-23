@@ -9,6 +9,7 @@ import { parseDateOnly } from "@/lib/date-only";
 // quote total. Imports nothing, like deposit-matcher.
 import { requiredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
 import { billableQuoteLines } from "../../supabase/functions/_shared/quote-lines";
+import { isPayableInvoiceStatus } from "../../supabase/functions/_shared/invoice-payable";
 
 interface ClientPreviewDialogProps {
   open: boolean;
@@ -203,7 +204,11 @@ function InvoiceClientView({ data, docSettings }: { data: any; docSettings?: any
   const lineItems = data.invoice_line_items || [];
   const subtotal = lineItems.reduce((s: number, li: any) => s + (li.amount || 0), 0);
   const balance = data.amount_due - (data.amount_paid || 0);
-  const isOverdue = data.due_date && data.status !== "paid" && data.status !== "void" && parseDateOnly(data.due_date) < new Date();
+  // Past due only while the customer is still asked to pay: the printed
+  // invoice's rule. "Not paid or void" also stamped written-off and refunded
+  // invoices (IP-20).
+  const isOverdue = data.due_date && isPayableInvoiceStatus(data.status) && parseDateOnly(data.due_date) < new Date();
+  const contractText: string = data.contract_text ?? docSettings?.invoice_contract_disclaimer ?? "";
 
   return (
     <>
@@ -305,13 +310,14 @@ function InvoiceClientView({ data, docSettings }: { data: any; docSettings?: any
         </>
       )}
 
-      {/* Contract */}
-      {(data.contract_text || docSettings?.invoice_contract_disclaimer) && (
+      {/* Contract: the invoice's own ("" is none), else the company default,
+          as the printed invoice decides it (IP-18). */}
+      {contractText && (
         <>
           <Separator />
           <div>
             <h4 className="font-semibold text-foreground text-sm mb-1">Contract / Disclaimer</h4>
-            <p className="text-sm text-muted-foreground whitespace-pre-wrap">{data.contract_text || docSettings.invoice_contract_disclaimer}</p>
+            <p className="text-sm text-muted-foreground whitespace-pre-wrap">{contractText}</p>
           </div>
         </>
       )}
@@ -330,7 +336,7 @@ function InvoiceClientView({ data, docSettings }: { data: any; docSettings?: any
       )}
 
       {/* Return payment stub */}
-      {docSettings?.invoice_return_stub && data.status !== "paid" && data.status !== "void" && (
+      {docSettings?.invoice_return_stub && (data.status === "draft" || isPayableInvoiceStatus(data.status)) && (
         <>
           <Separator />
           <div className="border-t-2 border-dashed border-border pt-4">

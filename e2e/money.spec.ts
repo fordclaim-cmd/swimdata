@@ -188,6 +188,13 @@ interface InvoiceRow {
  *
  * amount_due and amount_paid are CENTS despite lacking the `_cents` suffix
  * every other money column here uses, so the balance is computed, not read.
+ *
+ * The statuses are the office's payable list (OFFICE_PAYABLE_INVOICE_STATUSES in
+ * supabase/functions/_shared/invoice-payable.ts, written out because specs do
+ * not import from supabase/functions). auto_charge and collect_payment refuse
+ * anything else as invoice_not_payable BEFORE the first Stripe access, so a
+ * refunded invoice with a balance, possible since IP-05, would never reach the
+ * Connect refusal the tests below assert.
  */
 async function invoiceWithBalance(page: Page): Promise<InvoiceRow | null> {
   const rows = (await restSelect(
@@ -197,7 +204,7 @@ async function invoiceWithBalance(page: Page): Promise<InvoiceRow | null> {
   return (
     rows.find(
       (r) =>
-        !["paid", "void", "bad_debt"].includes(r.status) &&
+        ["draft", "sent", "partial", "partially_refunded"].includes(r.status) &&
         (r.amount_due || 0) - (r.amount_paid || 0) > 0,
     ) ?? null
   );

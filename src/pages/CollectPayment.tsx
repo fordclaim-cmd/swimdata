@@ -7,7 +7,6 @@ import {
 } from "lucide-react";
 
 import { supabase } from "@/integrations/supabase/client";
-import type { Database } from "@/integrations/supabase/types";
 import { useAuth } from "@/hooks/useAuth";
 import { useToast } from "@/hooks/use-toast";
 import { logActivity } from "@/lib/activity-log";
@@ -25,18 +24,10 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import PaymentReceiptEmailDialog from "@/components/PaymentReceiptEmailDialog";
 import { ToastAction } from "@/components/ui/toast";
 import { extractEdgeFunctionErrorDetails } from "@/lib/edge-errors";
-
-/**
- * Statuses that still owe money and can therefore take a payment.
- *
- * partially_refunded belongs here. Refunding part of a paid invoice leaves a
- * real balance outstanding, and omitting it made that balance UNCOLLECTABLE:
- * the invoice vanished from Collect Payment with no way to charge the remainder.
- * `refunded` is excluded deliberately — every cent has gone back, so there is
- * nothing to collect until someone issues a new invoice.
- */
-const PAYABLE_STATUSES: Database["public"]["Enums"]["invoice_status"][] =
-  ["draft", "sent", "partial", "partially_refunded"];
+// The statuses the office may take a payment on, shared with the invoice page
+// and with manage-invoices collect_payment and auto_charge (IP-10). Why each
+// status is in or out is written there.
+import { OFFICE_PAYABLE_INVOICE_STATUSES } from "../../supabase/functions/_shared/invoice-payable";
 
 type SortField = "invoice_number" | "due_date" | "amount_due" | "balance";
 
@@ -101,7 +92,7 @@ export default function CollectPayment() {
         .from("invoices")
         .select("id, invoice_number, due_date, amount_due, amount_paid, status, property_id, description")
         .eq("customer_id", customerId!)
-        .in("status", PAYABLE_STATUSES);
+        .in("status", [...OFFICE_PAYABLE_INVOICE_STATUSES]);
       if (error) throw error;
       return (data || [])
         .map((inv) => ({ ...inv, balance: Math.max(0, (inv.amount_due || 0) - (inv.amount_paid || 0)) }))

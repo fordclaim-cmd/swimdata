@@ -31,13 +31,16 @@ import { syncResultToast } from "@/lib/invoice-sync-toast";
 import { useToast } from "@/hooks/use-toast";
 import { format, formatDistanceToNow } from "date-fns";
 import {
-  Plus, Pencil, MapPin, Clock, Loader2, Archive, MessageCircle, Send,
+  Plus, Pencil, MapPin, Clock, Loader2, Archive, MessageCircle, CheckCircle,
   Phone, FileText, ChevronDown, Trash2, DollarSign, Ban, RefreshCw,
   Mail, User, StickyNote, CalendarDays, Navigation, MoreHorizontal,
   FileQuestion, Wrench, Receipt, Home, CreditCard, Star, Tag,
   Inbox, ClipboardCheck, CircleDollarSign, Users, Zap,
 } from "lucide-react";
 import { AlertTriangle } from "lucide-react";
+import { extractEdgeFunctionError } from "@/lib/edge-errors";
+// Which invoices may be voided, shared with the invoice list and manage-invoices (IP-22).
+import { officeOffersVoid } from "../../supabase/functions/_shared/invoice-void";
 import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -57,6 +60,7 @@ import MobileHeader from "@/components/MobileHeader";
 import CommsTab from "@/components/CommsTab";
 import AutopayLinkDialog from "@/components/AutopayLinkDialog";
 import { parseDateOnly, toDateOnlyString } from "@/lib/date-only";
+import { finalizeActionLabel, finalizeOutcomeToast } from "@/lib/invoice-finalize-outcome";
 
 interface CustomerData { id: string; name: string; first_name?: string | null; last_name?: string | null; email: string | null; phone: string | null; notes: string | null; created_at: string; status?: string; customer_type?: string; business_name?: string | null; name_source?: string | null; lead_source?: string | null; lead_pipeline_status?: string | null; }
 interface ContactData { id: string; customer_id: string; name: string; phone: string | null; email: string | null; role: string | null; sort_order: number; }
@@ -100,7 +104,7 @@ function CustomerBillingTab({ customerId }: { customerId: string }) {
   const { data: invoices = [], isLoading, refetch } = useQuery({
     queryKey: ["customer-invoices", customerId],
     queryFn: async () => {
-      const { data, error } = await supabase.from("invoices").select("id, invoice_number, description, status, created_at, amount_due, amount_paid, paid_at").eq("customer_id", customerId).order("created_at", { ascending: false });
+      const { data, error } = await supabase.from("invoices").select("id, invoice_number, description, status, created_at, amount_due, amount_paid, paid_at, stripe_invoice_id").eq("customer_id", customerId).order("created_at", { ascending: false });
       if (error) throw error;
       return data;
     },
@@ -108,13 +112,19 @@ function CustomerBillingTab({ customerId }: { customerId: string }) {
     staleTime: 1000 * 60 * 5,
   });
 
-  const handleAction = async (invoiceId: string, action: "finalize" | "sync" | "void") => {
+  const handleAction = async (invoiceId: string, action: "finalize" | "sync" | "void", stripeInvoiceId?: string | null) => {
     try {
       const { data, error } = await supabase.functions.invoke("manage-invoices", { body: { action, invoice_id: invoiceId } });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
-      // A sync reports what it did: an invoice with no Stripe link has nothing to sync (IP-39).
-      toast(action === "sync" ? syncResultToast(data) : { title: action === "finalize" ? "Invoice sent" : "Invoice voided" });
+      // A refused void answers 409 with its reason (IP-22).
+      if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
+      // finalize contacts nobody unless the draft has a Stripe invoice, which
+      // Stripe then emails; the toast says which (IP-24). A sync reports what
+      // it did: an invoice with no Stripe link has nothing to sync (IP-39).
+      if (action === "finalize") {
+        toast(finalizeOutcomeToast(data, stripeInvoiceId));
+      } else {
+        toast(action === "sync" ? syncResultToast(data) : { title: "Invoice voided" });
+      }
       refetch();
     } catch (err: any) {
       toast({ title: "Error", description: err.message, variant: "destructive" });
@@ -151,13 +161,13 @@ function CustomerBillingTab({ customerId }: { customerId: string }) {
             {inv.amount_paid > 0 && <p className="text-xs text-success-on-surface">Paid: {formatCents(inv.amount_paid)}</p>}
             <div className="flex gap-2 mt-2">
               {inv.status === "draft" && (
-                <Button size="sm" variant="outline" onClick={() => handleAction(inv.id, "finalize")} className="gap-1 text-xs"><Send className="h-3 w-3" /> Send</Button>
+                <Button size="sm" variant="outline" onClick={() => handleAction(inv.id, "finalize", inv.stripe_invoice_id)} className="gap-1 text-xs"><CheckCircle className="h-3 w-3" /> {finalizeActionLabel(inv.stripe_invoice_id)}</Button>
               )}
-              {["sent", "open"].includes(inv.status) && (
-                <>
-                  <Button size="sm" variant="outline" onClick={() => handleAction(inv.id, "sync")} className="gap-1 text-xs"><RefreshCw className="h-3 w-3" /> Sync</Button>
-                  <Button size="sm" variant="outline" onClick={() => handleAction(inv.id, "void")} className="gap-1 text-xs text-destructive"><Ban className="h-3 w-3" /> Void</Button>
-                </>
+              {inv.status === "sent" && (
+                <Button size="sm" variant="outline" onClick={() => handleAction(inv.id, "sync")} className="gap-1 text-xs"><RefreshCw className="h-3 w-3" /> Sync</Button>
+              )}
+              {officeOffersVoid(inv) && (
+                <Button size="sm" variant="outline" onClick={() => handleAction(inv.id, "void")} className="gap-1 text-xs text-destructive"><Ban className="h-3 w-3" /> Void</Button>
               )}
             </div>
           </div>

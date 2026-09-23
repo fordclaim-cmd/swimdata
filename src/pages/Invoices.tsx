@@ -9,7 +9,7 @@ import { usePermissions } from "@/hooks/usePermissions";
 import { PERMISSION_KEYS } from "@/lib/permission-keys";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format, subDays, startOfMonth, startOfYear, subMonths, subYears } from "date-fns";
-import { Plus, Loader2, Send, Ban, FileText, Search, ChevronUp, ChevronDown, MoreHorizontal, Check, Calendar, RefreshCw, Trash2, Power, PowerOff, AlertTriangle, CreditCard } from "lucide-react";
+import { Plus, Loader2, Send, Ban, FileText, Search, ChevronUp, ChevronDown, MoreHorizontal, Check, CheckCircle, Calendar, RefreshCw, Trash2, Power, PowerOff, AlertTriangle, CreditCard } from "lucide-react";
 import CustomerCombobox from "@/components/CustomerCombobox";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -28,10 +28,28 @@ import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
 import { parseDateOnly } from "@/lib/date-only";
 import { csvCell } from "@/lib/csv";
 import { saveCsv } from "@/lib/save-file";
+// The statuses the office may take a payment on, shared with Collect Payment and manage-invoices (IP-10).
+import { isOfficePayableInvoiceStatus } from "../../supabase/functions/_shared/invoice-payable";
+// Which invoices may be voided, shared with the invoice page and manage-invoices (IP-22).
+import { officeOffersVoid } from "../../supabase/functions/_shared/invoice-void";
+import { extractEdgeFunctionError } from "@/lib/edge-errors";
+import { parseRecurringInvoiceInput } from "@/lib/recurring-invoice-input";
+import { finalizeActionLabel, finalizeOutcomeToast } from "@/lib/invoice-finalize-outcome";
+import {
+  BILLED_INVOICE_STATUSES,
+  invoiceListStats,
+  invoiceListStatus,
+  matchesInvoiceSearch,
+  matchesInvoiceStatusFilter,
+  type InvoiceStatusFilter,
+} from "@/lib/invoice-list-status";
 
 // Jobber invoice status language: Draft, Awaiting Payment (sent/open/partial),
 // Paid, Past due. Colors follow Atlantis status semantics. "partial" is the
 // status stripe-webhook writes for partially paid invoices.
+//
+// bad_debt, refunded and partially_refunded had no entry, so the badge fell
+// back to "Draft" for all three (IP-20). The labels are the invoice page's.
 const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: string }> = {
   draft: { label: "Draft", dotColor: STATUS_DOT.neutral, bgColor: STATUS_BADGE.neutral },
   sent: { label: "Awaiting Payment", dotColor: STATUS_DOT.warning, bgColor: STATUS_BADGE.warning },
@@ -39,6 +57,9 @@ const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: 
   partial: { label: "Partially Paid", dotColor: STATUS_DOT.warning, bgColor: STATUS_BADGE.warning },
   paid: { label: "Paid", dotColor: STATUS_DOT.success, bgColor: STATUS_BADGE.success },
   void: { label: "Void", dotColor: STATUS_DOT.destructive, bgColor: STATUS_BADGE.destructive },
+  bad_debt: { label: "Bad Debt", dotColor: STATUS_DOT.destructive, bgColor: STATUS_BADGE.destructive },
+  refunded: { label: "Refunded", dotColor: STATUS_DOT.neutral, bgColor: STATUS_BADGE.neutral },
+  partially_refunded: { label: "Partially Refunded", dotColor: STATUS_DOT.warning, bgColor: STATUS_BADGE.warning },
   uncollectible: { label: "Uncollectible", dotColor: STATUS_DOT.destructive, bgColor: STATUS_BADGE.destructive },
   past_due: { label: "Past due", dotColor: STATUS_DOT.destructive, bgColor: STATUS_BADGE.destructive },
 };
@@ -57,7 +78,7 @@ export default function Invoices() {
 
   const [activeTab, setActiveTab] = useState<"invoices" | "recurring" | "uninvoiced">("invoices");
   const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
+  const [statusFilter, setStatusFilter] = useState<InvoiceStatusFilter>("all");
   const [statusSearchQuery, setStatusSearchQuery] = useState("");
   const [statusPopoverOpen, setStatusPopoverOpen] = useState(false);
   const [dateRange, setDateRange] = useState<"all" | "last_week" | "last_30" | "last_month" | "this_year" | "last_year" | "custom">("all");
@@ -140,7 +161,7 @@ export default function Invoices() {
       for (let from = 0; from < 50000; from += PAGE) {
         let q = supabase
           .from("invoices")
-          .select("id, status, description, invoice_number, amount_due, amount_paid, due_date, created_at, customer_id, customers(name, email)");
+          .select("id, status, description, invoice_number, amount_due, amount_paid, due_date, created_at, customer_id, stripe_invoice_id, customers(name, email)");
         if (dateFrom) q = q.gte("created_at", dateFrom.toISOString());
         if (dateTo) q = q.lte("created_at", dateTo.toISOString());
         const { data, error } = await q
@@ -264,9 +285,11 @@ export default function Invoices() {
           // but `open` is not a member of the invoice_status enum (draft, sent,
           // partial, paid, void, bad_debt, refunded, partially_refunded), so it
           // never matched anything. Sent server-side it is not merely dead — it
-          // is a 22P02 that fails the whole read. The effective set is kept
-          // exactly as it behaved: paid or sent.
-          .in("status", ["paid", "sent"])
+          // is a 22P02 that fails the whole read. Paid or sent alone left out a
+          // part-paid invoice (partial), so that customer was offered a second
+          // bill this month (IP-35). Every issued status counts; only draft and
+          // void do not.
+          .in("status", [...BILLED_INVOICE_STATUSES])
           .order("id")
           .range(from, to),
       ),
@@ -291,65 +314,22 @@ export default function Invoices() {
   const uninvoicedLoading = monthlyLoading || subsLoading || autopayLoading;
 
   // --- Summary stats (void invoices excluded from all metrics) ---
-  const stats = useMemo(() => {
-    const live = invoices.filter((i: any) => i.status !== "void");
-    const isAwaiting = (i: any) => !["paid", "void", "draft"].includes(i.status);
-    const pastDue = live.filter((i: any) => {
-      if (!isAwaiting(i)) return false;
-      if (!i.due_date) return false;
-      return String(i.due_date).slice(0, 10) < todayIso;
-    });
-    const notYetDue = live.filter((i: any) => {
-      if (!isAwaiting(i)) return false;
-      if (!i.due_date) return true;
-      return String(i.due_date).slice(0, 10) >= todayIso;
-    });
-    const awaitingAll = live.filter(isAwaiting);
-    const sent = live.filter((i: any) => ["sent", "open", "partial"].includes(i.status));
-    const drafts = live.filter((i: any) => i.status === "draft");
-    const paid = live.filter((i: any) => i.status === "paid");
-    const totalDue = live.reduce((s: number, i: any) => s + (i.amount_due || 0), 0);
-    const avgInvoice = live.length > 0 ? totalDue / live.length : 0;
-    return {
-      pastDueCount: pastDue.length,
-      pastDueAmount: pastDue.reduce((s: number, i: any) => s + (i.amount_due || 0), 0),
-      notYetDueCount: notYetDue.length,
-      awaitingAllCount: awaitingAll.length,
-      sentCount: sent.length,
-      sentAmount: sent.reduce((s: number, i: any) => s + (i.amount_due || 0), 0),
-      draftCount: drafts.length,
-      draftAmount: drafts.reduce((s: number, i: any) => s + (i.amount_due || 0), 0),
-      totalInvoices: live.length,
-      totalAmount: totalDue,
-      avgInvoice,
-      paidCount: paid.length,
-    };
-  }, [invoices, todayIso]);
+  // Awaiting payment is sent, partial and partially refunded; the money lines
+  // are what is still owed; each status option counts the rows it lists. See
+  // src/lib/invoice-list-status.ts for what this got wrong before (IP-20).
+  const stats = useMemo(() => invoiceListStats(invoices, todayIso), [invoices, todayIso]);
 
   // --- Filtering & sorting ---
   const filteredInvoices = useMemo(() => {
-    // Hide void invoices unless the user explicitly filters by void
-    const source = statusFilter === "void"
-      ? invoices
-      : invoices.filter((inv: any) => inv.status !== "void");
-    let result = [...source].map((inv: any) => {
-      const isPastDue = !["paid", "void", "draft"].includes(inv.status) && inv.due_date && String(inv.due_date).slice(0, 10) < todayIso;
-      return { ...inv, _effectiveStatus: isPastDue ? "past_due" : inv.status };
-    });
-    if (statusFilter === "past_due") result = result.filter((inv) => inv._effectiveStatus === "past_due");
-    else if (statusFilter === "not_yet_due") result = result.filter((inv) => !["paid", "void", "draft"].includes(inv.status) && inv._effectiveStatus !== "past_due");
-    else if (statusFilter === "awaiting_all") result = result.filter((inv) => !["paid", "void", "draft"].includes(inv.status));
-    else if (statusFilter !== "all") result = result.filter((inv) => inv._effectiveStatus === statusFilter);
+    // Void invoices are listed only when the user filters by void.
+    let result = invoices
+      .filter((inv: any) => matchesInvoiceStatusFilter(inv, statusFilter, todayIso))
+      .map((inv: any) => ({ ...inv, _effectiveStatus: invoiceListStatus(inv, todayIso) }));
     // No date filter here on purpose: the fetch above already applied the
     // selected window server-side. Re-filtering client-side is what let the
     // control offer ranges the fetch never went and got.
     if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
-      result = result.filter((inv) =>
-        inv.customers?.name?.toLowerCase().includes(q) ||
-        inv.description?.toLowerCase().includes(q) ||
-        inv.id?.toLowerCase().includes(q)
-      );
+      result = result.filter((inv) => matchesInvoiceSearch(inv, searchQuery));
     }
     result.sort((a, b) => {
       let aVal: any, bVal: any;
@@ -382,16 +362,24 @@ export default function Invoices() {
     return sortDir === "asc" ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />;
   };
 
-  const handleAction = async (invoiceId: string, action: "finalize" | "sync" | "void") => {
+  const handleAction = async (invoiceId: string, action: "finalize" | "sync" | "void", stripeInvoiceId?: string | null) => {
     if (actionPendingId) return;
     setActionPendingId(invoiceId);
     try {
       const { data, error } = await supabase.functions.invoke("manage-invoices", {
         body: { action, invoice_id: invoiceId },
       });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
-      toast({ title: action === "finalize" ? "Invoice sent" : action === "sync" ? "Status synced" : "Invoice voided" });
+      // A refused void answers 409 with its reason (IP-22); show that, not "non-2xx".
+      if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
+      // IP-24. finalize only records that the invoice went out on a draft with
+      // no Stripe invoice; on one with a Stripe invoice, Stripe emails the
+      // customer. The toast says which, so the office neither thinks a customer
+      // was billed when nobody was contacted nor contacts them a second time.
+      if (action === "finalize") {
+        toast(finalizeOutcomeToast(data, stripeInvoiceId));
+      } else {
+        toast({ title: action === "sync" ? "Status synced" : "Invoice voided" });
+      }
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
     } catch (err: any) {
       toast({ title: "Error", description: err.message, variant: "destructive" });
@@ -419,16 +407,19 @@ export default function Invoices() {
     if (bulkVoiding || selectedIds.size === 0) return;
     setBulkVoiding(true);
     const ids = Array.from(selectedIds);
-    const failed: string[] = [];
+    // Every selected row is sent, and manage-invoices refuses the ones that
+    // must not be voided: paid, written off, refunded (IP-22). Each refusal
+    // keeps its reason so the office learns why a row was skipped instead of
+    // a bare count of failures.
+    const failed: { id: string; message: string }[] = [];
     for (const id of ids) {
       try {
         const { data, error } = await supabase.functions.invoke("manage-invoices", {
           body: { action: "void", invoice_id: id },
         });
-        if (error) throw error;
-        if (data?.error) throw new Error(data.error);
-      } catch {
-        failed.push(id);
+        if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
+      } catch (err: any) {
+        failed.push({ id, message: err?.message || "Something went wrong" });
       }
     }
     setBulkVoiding(false);
@@ -437,9 +428,17 @@ export default function Invoices() {
       toast({ title: `${ids.length} invoice(s) voided` });
       setSelectedIds(new Set());
     } else {
+      // The skipped rows stay selected, so they are the ones still in view.
+      setSelectedIds(new Set(failed.map((f) => f.id)));
+      const label = (id: string) => {
+        const inv = invoices.find((i: any) => i.id === id);
+        return `#${inv?.invoice_number || id.slice(0, 6).toUpperCase()}`;
+      };
+      const listed = failed.slice(0, 3).map((f) => `${label(f.id)}: ${f.message}`).join(" ");
+      const more = failed.length > 3 ? ` and ${failed.length - 3} more` : "";
       toast({
         title: "Some invoices could not be voided",
-        description: `${ids.length - failed.length} succeeded, ${failed.length} failed.`,
+        description: `${ids.length - failed.length} voided. Not voided: ${listed}${more}`,
         variant: "destructive",
       });
     }
@@ -450,15 +449,20 @@ export default function Invoices() {
       toast({ title: "Missing fields", description: "Customer and amount are required", variant: "destructive" });
       return;
     }
+    // The generator never bills a day it cannot match or an amount of $0 or less (IP-34).
+    const parsed = parseRecurringInvoiceInput(recurringAmount, recurringDay);
+    if (parsed.ok === false) {
+      toast({ title: "Check the recurring invoice", description: parsed.message, variant: "destructive" });
+      return;
+    }
     setSavingRecurring(true);
     try {
-      const amountCents = Math.round(parseFloat(recurringAmount) * 100);
       const { error } = await supabase.from("recurring_invoice_configs").insert({
         customer_id: recurringCustomerId,
         property_id: recurringLocationId || null,
         description: recurringDescription || "Monthly Pool Service",
-        amount: amountCents,
-        day_of_month: parseInt(recurringDay),
+        amount: parsed.amountCents,
+        day_of_month: parsed.dayOfMonth,
       });
       if (error) throw error;
       toast({ title: "Recurring invoice created" });
@@ -695,7 +699,7 @@ export default function Invoices() {
                     </div>
                     <div>
                       <Label className="text-xs text-muted-foreground">Amount ($) *</Label>
-                      <Input type="number" step="0.01" min="0" placeholder="0.00" value={recurringAmount} onChange={(e) => setRecurringAmount(e.target.value)} />
+                      <Input type="number" step="0.01" min="0.01" placeholder="0.00" value={recurringAmount} onChange={(e) => setRecurringAmount(e.target.value)} />
                     </div>
                     <div>
                       <Label className="text-xs text-muted-foreground">Day of Month (1-28)</Label>
@@ -712,6 +716,15 @@ export default function Invoices() {
               </Card>
             )}
 
+            {/* The header's New Recurring is desktop-only, and the empty state's
+                Create Recurring goes away once a setup exists, so a phone needs
+                its own way to add another (IP-29). */}
+            {!recurringLoading && recurringConfigs.length > 0 && !showRecurringForm && (
+              <div className="md:hidden flex justify-end">
+                <Button size="sm" variant="outline" onClick={() => setShowRecurringForm(true)} className="gap-1.5"><Plus className="h-4 w-4" /> New Recurring</Button>
+              </div>
+            )}
+
             {/* Recurring List */}
             {recurringLoading ? (
               <div className="flex justify-center py-12"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div>
@@ -722,33 +735,38 @@ export default function Invoices() {
                 <Button size="sm" variant="outline" onClick={() => setShowRecurringForm(true)} className="mt-3 gap-1.5"><Plus className="h-4 w-4" /> Create Recurring</Button>
               </div>
             ) : (
-              <div className="rounded-xl glass-panel overflow-hidden">
+              // On a phone only Client, Amount and the actions fit; the client cell
+              // carries the description, day and status instead (IP-29).
+              <div className="rounded-xl glass-panel overflow-x-auto">
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-border">
                       <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Client</th>
-                      <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Description</th>
+                      <th className="hidden md:table-cell px-4 py-3 text-left text-xs font-medium text-muted-foreground">Description</th>
                       <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground">Amount</th>
-                      <th className="px-4 py-3 text-center text-xs font-medium text-muted-foreground">Day</th>
-                      <th className="px-4 py-3 text-center text-xs font-medium text-muted-foreground">Status</th>
-                      <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Last Generated</th>
+                      <th className="hidden md:table-cell px-4 py-3 text-center text-xs font-medium text-muted-foreground">Day</th>
+                      <th className="hidden md:table-cell px-4 py-3 text-center text-xs font-medium text-muted-foreground">Status</th>
+                      <th className="hidden md:table-cell px-4 py-3 text-left text-xs font-medium text-muted-foreground">Last Generated</th>
                       <th className="px-4 py-3 w-10"></th>
                     </tr>
                   </thead>
                   <tbody>
                     {recurringConfigs.map((cfg: any) => (
                       <tr key={cfg.id} className="border-b border-border last:border-b-0 hover:bg-muted/30">
-                        <td className="px-4 py-3 font-semibold text-foreground">{cfg.customers?.name || "Unknown"}</td>
-                        <td className="px-4 py-3 text-muted-foreground">{cfg.description}</td>
+                        <td className="px-4 py-3 font-semibold text-foreground">
+                          {cfg.customers?.name || "Unknown"}
+                          <p className="md:hidden text-xs font-normal text-muted-foreground mt-0.5">{cfg.description} · {ordinalSuffix(cfg.day_of_month)} · {cfg.active ? "Active" : "Paused"}</p>
+                        </td>
+                        <td className="hidden md:table-cell px-4 py-3 text-muted-foreground">{cfg.description}</td>
                         <td className="px-4 py-3 text-right font-medium text-foreground">{formatCents(cfg.amount)}</td>
-                        <td className="px-4 py-3 text-center text-muted-foreground">{ordinalSuffix(cfg.day_of_month)}</td>
-                        <td className="px-4 py-3 text-center">
+                        <td className="hidden md:table-cell px-4 py-3 text-center text-muted-foreground">{ordinalSuffix(cfg.day_of_month)}</td>
+                        <td className="hidden md:table-cell px-4 py-3 text-center">
                           <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-medium ${cfg.active ? "bg-success-surface text-success-on-surface" : "bg-muted text-muted-foreground"}`}>
                             <span className={`h-1.5 w-1.5 rounded-full ${cfg.active ? "bg-success" : "bg-muted-foreground"}`} />
                             {cfg.active ? "Active" : "Paused"}
                           </span>
                         </td>
-                        <td className="px-4 py-3 text-muted-foreground text-xs">{cfg.last_generated_at ? format(new Date(cfg.last_generated_at), "MMM d, yyyy") : "Never"}</td>
+                        <td className="hidden md:table-cell px-4 py-3 text-muted-foreground text-xs">{cfg.last_generated_at ? format(new Date(cfg.last_generated_at), "MMM d, yyyy") : "Never"}</td>
                         <td className="px-4 py-3">
                           <DropdownMenu>
                             <DropdownMenuTrigger asChild>
@@ -867,16 +885,22 @@ export default function Invoices() {
                   />
                 </div>
                 <div className="py-1 max-h-64 overflow-y-auto">
-                  {[
+                  {/* Each count is the number of rows that option lists. The
+                      Sent option used to show the Overview's sent-and-partial
+                      count while listing only sent invoices not yet past due. */}
+                  {([
                     { value: "all", label: "All", dotColor: "", count: null },
-                    { value: "past_due", label: "Awaiting payment: past due", dotColor: "bg-destructive", count: stats.pastDueCount },
-                    { value: "not_yet_due", label: "Awaiting payment: not yet due", dotColor: STATUS_DOT.warning, count: stats.notYetDueCount },
-                    { value: "awaiting_all", label: "Awaiting payment: all", dotColor: "bg-warning/70", count: stats.awaitingAllCount },
-                    { value: "draft", label: "Draft", dotColor: "bg-muted-foreground", count: stats.draftCount },
-                    { value: "sent", label: "Sent", dotColor: STATUS_DOT.warning, count: stats.sentCount },
-                    { value: "paid", label: "Paid", dotColor: STATUS_DOT.success, count: stats.paidCount },
-                    { value: "void", label: "Void", dotColor: "bg-destructive", count: invoices.filter((i: any) => i.status === "void").length },
-                  ]
+                    { value: "past_due", label: "Awaiting payment: past due", dotColor: "bg-destructive", count: stats.optionCounts.past_due },
+                    { value: "not_yet_due", label: "Awaiting payment: not yet due", dotColor: STATUS_DOT.warning, count: stats.optionCounts.not_yet_due },
+                    { value: "awaiting_all", label: "Awaiting payment: all", dotColor: "bg-warning/70", count: stats.optionCounts.awaiting_all },
+                    { value: "draft", label: "Draft", dotColor: "bg-muted-foreground", count: stats.optionCounts.draft },
+                    { value: "sent", label: "Sent", dotColor: STATUS_DOT.warning, count: stats.optionCounts.sent },
+                    { value: "paid", label: "Paid", dotColor: STATUS_DOT.success, count: stats.optionCounts.paid },
+                    { value: "bad_debt", label: "Bad Debt", dotColor: STATUS_DOT.destructive, count: stats.optionCounts.bad_debt },
+                    { value: "refunded", label: "Refunded", dotColor: STATUS_DOT.neutral, count: stats.optionCounts.refunded },
+                    { value: "partially_refunded", label: "Partially Refunded", dotColor: STATUS_DOT.warning, count: stats.optionCounts.partially_refunded },
+                    { value: "void", label: "Void", dotColor: "bg-destructive", count: stats.optionCounts.void },
+                  ] satisfies Array<{ value: InvoiceStatusFilter; label: string; dotColor: string; count: number | null }>)
                     .filter(s => !statusSearchQuery || s.label.toLowerCase().includes(statusSearchQuery.toLowerCase()))
                     .map((s) => (
                     <button
@@ -1057,7 +1081,7 @@ export default function Invoices() {
                               <Button variant="ghost" size="sm" className="h-7 w-7 p-0" aria-label="Invoice actions"><MoreHorizontal className="h-4 w-4" /></Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end">
-                              {!["paid", "void", "bad_debt"].includes(inv.status) && (
+                              {isOfficePayableInvoiceStatus(inv.status) && inv.amount_due - inv.amount_paid > 0 && (
                                 <DropdownMenuItem onClick={() => navigate(`/invoices/${inv.id}/collect-payment`)}>
                                   <CreditCard className="h-3.5 w-3.5 mr-2" />
                                   Collect Payment
@@ -1066,15 +1090,16 @@ export default function Invoices() {
                               {inv.status === "draft" && (
                                 <DropdownMenuItem
                                   disabled={actionPendingId === inv.id}
-                                  onClick={() => handleAction(inv.id, "finalize")}
+                                  onClick={() => handleAction(inv.id, "finalize", inv.stripe_invoice_id)}
                                 >
                                   {actionPendingId === inv.id
                                     ? <Loader2 className="h-3.5 w-3.5 mr-2 animate-spin" />
-                                    : <Send className="h-3.5 w-3.5 mr-2" />}
-                                  Send Invoice
+                                    : <CheckCircle className="h-3.5 w-3.5 mr-2" />}
+                                  {finalizeActionLabel(inv.stripe_invoice_id)}
                                 </DropdownMenuItem>
                               )}
-                              {[ "sent", "open" ].includes(inv.status) && (
+                              {/* The invoice page's rule: sent or part-paid, nothing settled (IP-22, IP-24). */}
+                              {officeOffersVoid(inv) && (
                                 <DropdownMenuItem
                                   disabled={actionPendingId === inv.id}
                                   onClick={() => setConfirmVoidId(inv.id)}
@@ -1086,7 +1111,11 @@ export default function Invoices() {
                                   Void Invoice
                                 </DropdownMenuItem>
                               )}
-                              {inv.status === "paid" && <DropdownMenuItem disabled>No actions</DropdownMenuItem>}
+                              {inv.status !== "draft" &&
+                                !officeOffersVoid(inv) &&
+                                !(isOfficePayableInvoiceStatus(inv.status) && inv.amount_due - inv.amount_paid > 0) && (
+                                  <DropdownMenuItem disabled>No actions</DropdownMenuItem>
+                                )}
                             </DropdownMenuContent>
                           </DropdownMenu>
                         </td>
@@ -1118,14 +1147,14 @@ export default function Invoices() {
                         {balance > 0 && balance !== inv.amount_due && <span className="text-[11px]">Bal: {formatCents(balance)}</span>}
                       </div>
                     </div>
-                    {(inv.status === "draft" || ["sent","open"].includes(inv.status)) && (
+                    {(inv.status === "draft" || officeOffersVoid(inv)) && (
                       <div className="flex gap-2 pt-1 border-t border-border" onClick={e => e.stopPropagation()}>
                         {inv.status === "draft" && (
-                          <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => handleAction(inv.id, "finalize")} className="gap-1 text-xs h-11 px-3">
-                            {actionPendingId === inv.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Send className="h-3 w-3" />} Send
+                          <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => handleAction(inv.id, "finalize", inv.stripe_invoice_id)} className="gap-1 text-xs h-11 px-3">
+                            {actionPendingId === inv.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <CheckCircle className="h-3 w-3" />} {finalizeActionLabel(inv.stripe_invoice_id)}
                           </Button>
                         )}
-                        {["sent", "open"].includes(inv.status) && (
+                        {officeOffersVoid(inv) && (
                           <Button size="sm" variant="outline" disabled={actionPendingId === inv.id} onClick={() => setConfirmVoidId(inv.id)} className="gap-1 text-xs h-11 px-3 text-destructive">
                             {actionPendingId === inv.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Ban className="h-3 w-3" />} Void
                           </Button>
@@ -1175,7 +1204,7 @@ export default function Invoices() {
           <AlertDialogHeader>
             <AlertDialogTitle>Void {selectedIds.size} invoice{selectedIds.size === 1 ? "" : "s"}?</AlertDialogTitle>
             <AlertDialogDescription>
-              All selected invoices will be voided. Payments already recorded on them stay on the books. Invoices that fail to void are skipped and reported.
+              Paid, written-off and refunded invoices can't be voided; they are skipped and listed. Payments already recorded on the others stay on the books.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
