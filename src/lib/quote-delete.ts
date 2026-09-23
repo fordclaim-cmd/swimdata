@@ -16,8 +16,8 @@
  *     that settles it finds no quote to credit.
  *
  * So a quote that money or a job came from is refused, whatever the caller's
- * role. Every other quote is left to the existing permission rule (an admin, or
- * the owner of an unsent draft). Money is checked first, so a quote with both a
+ * role. Every other quote is left to the existing permission rule (the account
+ * owner only, as the database's role fence has it). Money is checked first, so a quote with both a
  * deposit and a job is told about the deposit.
  *
  * The counts are optional because the page can only take them with reads: left

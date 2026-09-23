@@ -111,6 +111,7 @@ function renderPage() {
       <MemoryRouter initialEntries={["/quotes/q-1"]}>
         <Routes>
           <Route path="/quotes/:id" element={<QuoteDetail />} />
+          <Route path="/quotes/:id/collect-deposit" element={<div>collect deposit page</div>} />
           <Route path="*" element={<div>navigated away</div>} />
         </Routes>
       </MemoryRouter>
@@ -267,5 +268,56 @@ describe("QuoteDetail delete (QT-05)", () => {
     );
     expect(fakeSupabase.rpcCalls).toEqual([{ fn: "quote_deposit_holds_in_flight", args: { p_quote_id: "q-1" } }]);
     await waitFor(() => expect(toasts.calls).toContainEqual(expect.objectContaining({ title: "Quote deleted" })));
+  });
+});
+
+describe("QuoteDetail delete is offered to the account owner only (QT-28)", () => {
+  it("a manager who created an unsent draft is not offered Delete, because the database lets only the owner delete a quote", async () => {
+    auth.isAdmin = false;
+    auth.isManager = true;
+    auth.userId = "user-1"; // BASE_QUOTE.created_by
+    servePage({ ...BASE_QUOTE });
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findAllByText(/^● /);
+
+    for (const more of screen.getAllByRole("button", { name: "More" })) {
+      await user.click(more);
+      await screen.findByRole("menuitem", { name: "Convert to Job" });
+      expect(screen.queryByRole("menuitem", { name: "Delete" })).toBeNull();
+      await user.keyboard("{Escape}");
+    }
+  });
+});
+
+describe("QuoteDetail on a phone reaches Collect Deposit (QT-25)", () => {
+  it("the phone bar's More menu has Collect Deposit, and it opens the deposit screen", async () => {
+    servePage({ ...BASE_QUOTE });
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findAllByText(/^● /);
+
+    // Both bars render in jsdom; the phone bar comes first in the DOM.
+    await user.click(screen.getAllByRole("button", { name: "More" })[0]);
+    await user.click(await screen.findByRole("menuitem", { name: "Collect Deposit" }));
+    expect(await screen.findByText("collect deposit page")).toBeTruthy();
+  });
+});
+
+describe("QuoteDetail read-only totals (QT-24)", () => {
+  it("the footer subtotal leaves out an optional add-on, as amount_total does", async () => {
+    servePage({ ...BASE_QUOTE, amount_total: 15000 }, (call) =>
+      call.op === "select" && call.table === "quote_line_items"
+        ? ok([
+            ...LINES,
+            { id: "li-2", quote_id: "q-1", description: "[OPTIONAL] Light: LED", quantity: 1, unit_amount: 4000, amount: 4000, sort_order: 1, product_id: null, image_url: null },
+          ])
+        : undefined,
+    );
+    renderPage();
+    await screen.findByText("Light");
+
+    const label = screen.getByText("Subtotal");
+    expect(label.nextElementSibling?.textContent).toBe("$150.00");
   });
 });

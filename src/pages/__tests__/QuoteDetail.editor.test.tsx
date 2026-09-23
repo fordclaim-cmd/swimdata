@@ -440,3 +440,13 @@ describe("QuoteDetail line editor photos (QT-19)", () => {
     expect((insert?.payload as Row[]).map((r) => r.image_url)).toEqual([uploads[0], "quote-images/co-1/q-1/old.jpg"]);
   });
 });
+
+describe("QuoteDetail line editor has no text-only line (QT-27)", () => {
+  it("offers no 'Add Text': a quote line is always priced, so it could only add another priced line", async () => {
+    servePage(QUOTE);
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+    expect(screen.queryByRole("button", { name: "Add Text" })).toBeNull();
+  });
+});

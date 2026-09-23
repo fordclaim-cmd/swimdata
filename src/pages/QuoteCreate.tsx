@@ -69,6 +69,27 @@ interface LineItem {
   product_id: string | null;
 }
 
+/**
+ * The quote_line_items row a form line becomes. Save writes it, and the client
+ * preview shows it, so the preview is exactly what the customer will be sent
+ * (QT-27): the "[OPTIONAL] " prefix, and amounts in cents.
+ */
+function toLineFields(li: LineItem, i: number): QuoteLineFields {
+  return {
+    description: li.optional ? `[OPTIONAL] ${li.name}: ${li.description}` : `${li.name}: ${li.description}`,
+    quantity: li.quantity,
+    unit_amount: Math.round(li.unit_amount * 100),
+    amount: Math.round(li.quantity * li.unit_amount * 100),
+    sort_order: i,
+    // The catalogue row this line came from. Null for a free-typed line,
+    // which is legitimate — the job page renders an em dash for those
+    // rather than inventing a cost. There is deliberately no cost written
+    // here: quote_line_items carries no cost column, so cost is resolved
+    // downstream by joining this id to products_services.unit_cost_cents.
+    product_id: li.product_id,
+  };
+}
+
 export default function QuoteCreate() {
   const { isAdmin, isManager, user, companyId } = useAuth();
   const canAccess = isAdmin || isManager;
@@ -96,6 +117,10 @@ export default function QuoteCreate() {
   const [internalNotes, setInternalNotes] = useState("");
   const [contractText, setContractText] = useState("");
   const [showContract, setShowContract] = useState(true);
+  const [applyContractToFuture, setApplyContractToFuture] = useState(false);
+  // The contract text last made the tenant default from this form, so saving
+  // again with the same text does not write it again.
+  const lastDefaultWrittenRef = useRef<string | null>(null);
   const [discountAmount, setDiscountAmount] = useState(0);
   const [showDiscount, setShowDiscount] = useState(false);
   const [taxRate, setTaxRate] = useState(0);
@@ -163,7 +188,7 @@ export default function QuoteCreate() {
   const { data: docSettings } = useQuery({
     queryKey: ["document-settings-for-quote"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("document_settings").select("quote_contract_disclaimer, quote_deposit_language").maybeSingle();
+      const { data, error } = await supabase.from("document_settings").select("quote_contract_disclaimer, quote_deposit_language, quote_refer_as_estimate, quote_show_qty, quote_show_unit_price, quote_show_total_cost, quote_show_totals_footer").maybeSingle();
       if (error) throw error;
       return data;
     },
@@ -334,7 +359,40 @@ export default function QuoteCreate() {
   // to Job, which act on the returned id themselves. For them a save with
   // nothing to write returns quietly, and never marks the quote sent: the send
   // functions do that once the message has actually gone.
+  // "Apply to all future quotes" used to be wired to nothing (QT-26). The
+  // default is the same document_settings field Settings > Business Profiles
+  // edits, with the same upsert, and the same roles reach both screens. It runs
+  // only after the quote saved, and a failure here never undoes that save.
+  const saveContractAsDefault = async () => {
+    const text = contractText;
+    const { error } = await supabase
+      .from("document_settings")
+      .upsert({ quote_contract_disclaimer: text }, { onConflict: "company_id" });
+    if (error) {
+      toast({
+        title: "Contract not made the default",
+        description: `Quote saved, but the contract wasn't made the default: ${error.message}`,
+        variant: "destructive",
+      });
+      return;
+    }
+    lastDefaultWrittenRef.current = text;
+    queryClient.invalidateQueries({ queryKey: ["document-settings-for-quote"] });
+    queryClient.invalidateQueries({ queryKey: ["document-settings"] });
+    toast({ title: "Contract saved as the default for new quotes" });
+  };
+
+  // Every save goes through here, so a saved quote (insert, update, or the
+  // unchanged paths the send buttons use) is what lets the default be written.
   const handleSave = async (andSend = false, stayOnPage = false, callerContinues = false) => {
+    const savedId = await saveQuote(andSend, stayOnPage, callerContinues);
+    if (savedId && applyContractToFuture && showContract && contractText !== lastDefaultWrittenRef.current) {
+      await saveContractAsDefault();
+    }
+    return savedId;
+  };
+
+  const saveQuote = async (andSend = false, stayOnPage = false, callerContinues = false): Promise<string | undefined> => {
     const errors: typeof validationErrors = {};
     if (!selectedCustomerId) errors.client = true;
     if (selectedCustomerId && locations.length > 0 && !selectedLocationId) errors.location = true;
@@ -383,19 +441,6 @@ export default function QuoteCreate() {
       deposit_type: depositMode === "deposit" ? depositType : "percent",
       deposit_value: depositMode === "deposit" ? depositValue : 0,
     };
-    const lineFields = (li: LineItem, i: number): QuoteLineFields => ({
-      description: li.optional ? `[OPTIONAL] ${li.name}: ${li.description}` : `${li.name}: ${li.description}`,
-      quantity: li.quantity,
-      unit_amount: Math.round(li.unit_amount * 100),
-      amount: Math.round(li.quantity * li.unit_amount * 100),
-      sort_order: i,
-      // The catalogue row this line came from. Null for a free-typed line,
-      // which is legitimate — the job page renders an em dash for those
-      // rather than inventing a cost. There is deliberately no cost written
-      // here: quote_line_items carries no cost column, so cost is resolved
-      // downstream by joining this id to products_services.unit_cost_cents.
-      product_id: li.product_id,
-    });
     const imageKey = (file: File | null) => {
       if (!file) return null;
       const reg = imageFilesRef.current;
@@ -408,7 +453,7 @@ export default function QuoteCreate() {
     };
     const formSnapshot = JSON.stringify({
       quoteFields,
-      lines: validItems.map((li, i) => ({ ...lineFields(li, i), image: imageKey(li.image_file) })),
+      lines: validItems.map((li, i) => ({ ...toLineFields(li, i), image: imageKey(li.image_file) })),
     });
     // Uploads each line's photo (once per File) and returns the lines to write,
     // each with the stored path of its photo. That path used to be uploaded and
@@ -420,7 +465,7 @@ export default function QuoteCreate() {
           const path = await uploadImage(li.image_file, quoteId, i);
           if (path) stored.set(li.image_file, path);
         }
-        return { ...lineFields(li, i), image_url: li.image_file ? stored.get(li.image_file) ?? null : null };
+        return { ...toLineFields(li, i), image_url: li.image_file ? stored.get(li.image_file) ?? null : null };
       }));
 
     // Removes the photos uploaded since `uploadsBefore` and forgets them, so no
@@ -830,9 +875,9 @@ export default function QuoteCreate() {
                     ]);
                   }}
                 />
-                <Button type="button" variant="outline" onClick={addLineItem} className="gap-1.5 text-primary border-primary/30 hover:bg-primary/5">
-                  Add Text
-                </Button>
+                {/* No "Add Text": a quote line is always priced (quantity > 0),
+                    so it only added another priced line. Free text belongs in
+                    the client message or the contract (QT-27). */}
               </div>
             )}
           </div>
@@ -966,7 +1011,11 @@ export default function QuoteCreate() {
               />
             </div>
             <div className="flex items-center gap-2">
-              <Checkbox id="apply-future" />
+              <Checkbox
+                id="apply-future"
+                checked={applyContractToFuture}
+                onCheckedChange={(v) => setApplyContractToFuture(v === true)}
+              />
               <label htmlFor="apply-future" className="text-sm text-muted-foreground cursor-pointer">Apply to all future quotes</label>
             </div>
           </div>
@@ -1086,19 +1135,24 @@ export default function QuoteCreate() {
             open={clientPreviewOpen}
             onOpenChange={setClientPreviewOpen}
             type="quote"
+            // The fields the preview reads, built as Save builds them, so it
+            // shows what the customer will get (QT-27). It used to pass the
+            // lines under a key the preview never reads, with no amounts.
             data={{
               subject: title || null,
-              customers: { name: selectedCustomer.name },
+              customers: { name: selectedCustomer.name, email: selectedCustomer.email, phone: selectedCustomer.phone },
+              locations: locations.find((l: any) => l.id === selectedLocationId) ?? null,
+              line_items: lineItems.filter((li) => li.name.trim()).map(toLineFields),
+              discount_amount: discountCents,
+              tax_rate: taxRate,
+              deposit_mode: depositMode,
+              deposit_type: depositMode === "deposit" ? depositType : "percent",
+              deposit_value: depositMode === "deposit" ? depositValue : 0,
+              notes: notes || null,
+              contract_text: showContract ? contractText : null,
               amount_total: totalCents,
-              quote_line_items: lineItems
-                .filter((li) => li.name.trim())
-                .map((li) => ({
-                  description: li.optional ? `[OPTIONAL] ${li.name}: ${li.description}` : `${li.name}: ${li.description}`,
-                  quantity: li.quantity,
-                  unit_amount: Math.round(li.unit_amount * 100),
-                  image_url: li.image_preview || null,
-                })),
             }}
+            docSettings={docSettings}
           />
           <QuoteSmsDialog
             open={smsDialogOpen}
