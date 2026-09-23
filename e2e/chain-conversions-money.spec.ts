@@ -61,8 +61,6 @@ import { settle } from "./fixtures/network";
  *   - Convert to Job does not copy the work order's booked date, time or
  *     assignee: the work order keeps its own visit, and copying it would book
  *     the same stop twice.
- *   - Convert to Quote copies the work order's description into the quote's
- *     Client Message; the portal already shows that text to the homeowner.
  *   - A draft invoice moves its job to 'invoiced' (lifecycle.spec.ts step 4).
  *   - A job converted from a quote reaches its work order through the quote,
  *     not through jobs.work_order_id, and gets no salesperson from created_by.
@@ -600,6 +598,33 @@ async function workOrderAction(page: Page, action: "Convert to Quote" | "Convert
 }
 
 /**
+ * The labels RequestDetail's More offers: the desktop dropdown's items, or the
+ * phone's "Work Order Actions" sheet's buttons. `until` waits for one label to
+ * appear first, because what a work order became is read beside the work order
+ * and its items can arrive a moment after the menu opens. The menu is closed
+ * again before returning.
+ */
+async function workOrderMenuItems(page: Page, until?: RegExp): Promise<string[]> {
+  const more = pageButton(page, "More").first();
+  await expect(more, "the work order page never rendered its More control").toBeVisible({ timeout: 30_000 });
+  await more.click();
+  if (isPhone(page)) {
+    const sheet = vis(page.getByRole("dialog").filter({ hasText: "Work Order Actions" }));
+    await expect(sheet).toBeVisible();
+    if (until) await expect(sheet.getByRole("button", { name: until }).first()).toBeVisible({ timeout: 15_000 });
+    const labels = (await sheet.getByRole("button").allTextContents()).map((s) => s.trim()).filter(Boolean);
+    await page.keyboard.press("Escape");
+    await expect(sheet).toHaveCount(0, { timeout: 5_000 });
+    return labels;
+  }
+  await expect(page.getByRole("menuitem", { name: "Print" })).toBeVisible();
+  if (until) await expect(page.getByRole("menuitem", { name: until }).first()).toBeVisible({ timeout: 15_000 });
+  const labels = (await page.getByRole("menuitem").allTextContents()).map((s) => s.trim());
+  await closeMenu(page);
+  return labels;
+}
+
+/**
  * Close an open Radix dropdown and wait until it is really gone. Clicking the
  * trigger again while the closing menu is still mounted lands as an "outside"
  * pointerdown on the old layer, and the new menu never opens.
@@ -898,7 +923,7 @@ test.describe("work order -> quote (desktop)", () => {
   }, testInfo) => {
     test.fail(
       testInfo.project.name === "chromium",
-      "Known bug T-chain-conversions-money-15, T-chain-conversions-money-16: an already-converted work order can be converted into a second quote, and a failed 'converted' update after the quote saves is not reported",
+      "Known bug T-chain-conversions-money-16: a failed 'converted' update after the quote saves is not reported",
     );
     test.setTimeout(240_000);
     const fence = await Fence.install(page);
@@ -951,8 +976,21 @@ test.describe("work order -> quote (desktop)", () => {
 
     // ── Converting the already-converted work order again. A fix may hide the
     //    menu item OR refuse on the form, so neither absence fails here — only
-    //    a second quote row does.
+    //    a second quote row does. The unmarked describe 'a work order converts
+    //    once' asserts the menu and the form refusal outright.
     await page.goto(`/requests/${wo.id}`);
+    await expect
+      .soft(
+        vis(page.getByRole("combobox").filter({ hasText: /^Converted$/ })),
+        "the converted work order's status control does not say Converted",
+      )
+      .toBeVisible({ timeout: 20_000 });
+    expect
+      .soft(
+        (await workOrderMenuItems(page, /^Open Quote #\d+$/)).some((l) => /^Open Quote #\d+$/.test(l)),
+        "a converted work order does not offer the quote it became",
+      )
+      .toBe(true);
     if (await workOrderAction(page, "Convert to Quote")) {
       await page.waitForURL(QUOTE_FORM, { timeout: 30_000 }).catch(() => undefined);
       const titleInput = page.getByPlaceholder("Title", { exact: true });
@@ -1020,6 +1058,57 @@ test.describe("work order -> quote (desktop)", () => {
 
     fence.expectQuiet();
   });
+
+  test("Convert to Quote keeps the work order's description in the office's notes, not the homeowner's Client Message", async ({
+    signedIn: page,
+  }, testInfo) => {
+    test.setTimeout(180_000);
+    const fence = await Fence.install(page);
+    const customer = await seedCustomer(page, testInfo, "WO Message");
+    const property = await seed<{ id: string }>(page, "properties", {
+      customer_id: customer.id,
+      nickname: `${customer.tag} Pool`,
+      line1: `14 ${customer.tag} Gate Way`,
+      city: "Tampa",
+      state: "FL",
+      postal_code: "33601",
+    });
+    // What a work order raised from a lead carries (its Phone and Source
+    // lines) next to the office's own triage: none of it was written for the
+    // homeowner.
+    const description = `Phone: (561) 555-0100\nSource: ${customer.tag} referral\nOffice: gate code 4411, owner disputes last bill`;
+    const wo = await seed<{ id: string; title: string }>(page, "work_orders", {
+      customer_id: customer.id,
+      property_id: property.id,
+      title: `${customer.tag} Check the gate latch`,
+      description,
+    });
+
+    await page.goto(`/requests/${wo.id}`);
+    expect(await workOrderAction(page, "Convert to Quote"), "Convert to Quote is not offered").toBe(true);
+    await page.waitForURL(QUOTE_FORM, { timeout: 30_000 });
+    await expect(
+      page.getByPlaceholder("Leave an internal note for yourself or a team member"),
+      "the work order's description is not in the quote's internal notes, where staff can see it",
+    ).toHaveValue(description, { timeout: 30_000 });
+
+    const saved = await saveConvertedQuote(page, wo.title, `${customer.tag} Latch check`);
+    expect(saved, "Save Quote never POSTed").not.toBeNull();
+    expect(saved!.status, `quote insert rejected: ${saved!.body.slice(0, 300)}`).toBe(201);
+
+    const quote = await one<{ id: string; notes: string | null; internal_notes: string | null }>(
+      page,
+      `quotes?select=id,notes,internal_notes&work_order_id=eq.${wo.id}`,
+      "quote converted from the work order",
+    );
+    expect(
+      quote.notes,
+      "the work order's description became the homeowner's Client Message (QuoteCreate prefilled setNotes)",
+    ).toBeNull();
+    expect(quote.internal_notes).toBe(description);
+
+    fence.expectQuiet();
+  });
 });
 
 /* ══════════════════════════════════════════════════════════════════════════
@@ -1028,12 +1117,12 @@ test.describe("work order -> quote (desktop)", () => {
  * ══════════════════════════════════════════════════════════════════════════ */
 
 test.describe("work order -> job (desktop and phone)", () => {
-  test("Convert to Job links and closes the work order, keeps the reported problem, and asks for a client when the work order has none", async ({
+  test("Convert to Job links and closes the work order, and keeps the reported problem", async ({
     signedIn: page,
   }, testInfo) => {
     test.fail(
       true,
-      "Known bug T-chain-conversions-money-11, T-chain-conversions-money-12, T-chain-conversions-money-13: the work order's description is prefilled into Instructions but never saved on the job, and a work order with no client sends customer=null and posts it",
+      "Known bug T-chain-conversions-money-11, T-chain-conversions-money-13: the work order's description is prefilled into Instructions but never saved on the job",
     );
     test.setTimeout(240_000);
     const fence = await Fence.install(page);
@@ -1090,52 +1179,214 @@ test.describe("work order -> job (desktop and phone)", () => {
       )
       .toContain(problem);
 
-    // ── A work order with no client.
+    // ── A converted work order is not offered Convert to Job again. The
+    //    unmarked describe 'a work order converts once' asserts this outright.
+    await page.goto(`/requests/${wo.id}`);
+    expect
+      .soft(await workOrderAction(page, "Convert to Job"), "the converted work order still offers Convert to Job")
+      .toBe(false);
+
+    fence.expectQuiet();
+  });
+
+  test("a work order with no client asks for a client on Save Job instead of posting customer null", async ({
+    signedIn: page,
+  }, testInfo) => {
+    test.setTimeout(180_000);
+    const fence = await Fence.install(page);
+    // Only for the tag and the stale-run sweep: the work order has no client.
+    const customer = await seedCustomer(page, testInfo, "WO Orphan");
     const orphan = await seed<{ id: string; title: string }>(
       page,
       "work_orders",
       { title: `${customer.tag} Walk-in with no client yet`, description: "Came to the counter." },
       true,
     );
-    await page.goto(`/requests/${orphan.id}`);
-    // Not offering the conversion at all would also be a correct answer here.
-    if (await workOrderAction(page, "Convert to Job")) {
-      await page.waitForURL(JOB_FORM, { timeout: 30_000 });
-      expect
-        .soft(
-          page.url(),
-          "a work order with no client sends customer=null (RequestDetail.tsx:448/:483), which JobCreate keeps as the string 'null'",
-        )
-        .not.toContain("customer=null");
-      await expect(vis(page.getByPlaceholder("Title", { exact: true })).first()).toHaveValue(orphan.title, {
-        timeout: 30_000,
-      });
 
-      const jobPosts: string[] = [];
-      const onRequest = (r: Request): void => {
-        if (r.method() === "POST" && /\/rest\/v1\/jobs(?:\?|$)/.test(r.url())) jobPosts.push(r.postData() ?? "");
-      };
-      page.on("request", onRequest);
+    await page.goto(`/requests/${orphan.id}`);
+    // An open work order with no client is still offered the conversion; the
+    // form asks for the client.
+    expect(await workOrderAction(page, "Convert to Job"), "Convert to Job is not offered").toBe(true);
+    await page.waitForURL(JOB_FORM, { timeout: 30_000 });
+    expect(
+      new URL(page.url()).searchParams.has("customer"),
+      "a work order with no client put customer= in the conversion link",
+    ).toBe(false);
+    await expect(vis(page.getByPlaceholder("Title", { exact: true })).first()).toHaveValue(orphan.title, {
+      timeout: 30_000,
+    });
+
+    const jobPosts: string[] = [];
+    const onRequest = (r: Request): void => {
+      if (r.method() === "POST" && /\/rest\/v1\/jobs(?:\?|$)/.test(r.url())) jobPosts.push(r.postData() ?? "");
+    };
+    page.on("request", onRequest);
+    try {
       await vis(page.getByRole("button", { name: "Save Job", exact: true })).first().click();
-      await waitUntil(page, () => jobPosts.length > 0, 6_000);
+      await expect(vis(page.getByText("Choose a client for this job")).first()).toBeVisible({ timeout: 10_000 });
+      await waitUntil(page, () => jobPosts.length > 0, 3_000);
+    } finally {
       page.off("request", onRequest);
-      expect
-        .soft(
-          jobPosts,
-          "Save Job posted a job for a work order with no client instead of asking for one — it fails on the uuid",
-        )
-        .toEqual([]);
-      await expect
-        .soft(
-          vis(page.getByText("Choose a client for this job")).first(),
-          "the form should ask for a client rather than send customer_id 'null'",
-        )
-        .toBeVisible({ timeout: 5_000 });
     }
+    expect(jobPosts, "Save Job posted a job for a work order with no client").toEqual([]);
     expect(await select(page, `jobs?select=id&work_order_id=eq.${orphan.id}`)).toEqual([]);
     expect(await statusOf(page, "work_orders", orphan.id), "a failed conversion closed the work order").not.toBe(
       "converted",
     );
+
+    fence.expectQuiet();
+  });
+});
+
+/* ══════════════════════════════════════════════════════════════════════════
+ * 2b. A work order converts once
+ *     XC-11: once a work order became a quote or a job, the menu offers what it
+ *     became instead of Convert, and a stale or typed conversion link saves
+ *     nothing. A job in the trash is not a conversion.
+ * ══════════════════════════════════════════════════════════════════════════ */
+
+test.describe("a work order converts once", () => {
+  test.describe("with a quote (desktop)", () => {
+    test.skip(({ isMobile }) => isMobile, "Desktop quote form; the phone line-item picker is a different flow");
+
+    test("a work order that became a quote offers Open Quote instead of Convert, and stale quote and job links save nothing", async ({
+      signedIn: page,
+    }, testInfo) => {
+      test.setTimeout(240_000);
+      const fence = await Fence.install(page);
+      const customer = await seedCustomer(page, testInfo, "WO Once");
+      const wo = await seed<{ id: string; title: string }>(page, "work_orders", {
+        customer_id: customer.id,
+        title: `${customer.tag} Heater once`,
+        description: "Converted once already.",
+        status: "new",
+      });
+      const quote = await seedQuote(page, customer.id, {
+        subject: `${customer.tag} Heater once quote`,
+        status: "sent",
+        lines: [{ description: `${customer.tag} Heater diagnostic`, cents: 9_500 }],
+        extra: { work_order_id: wo.id },
+      });
+
+      // ── The menu offers the quote, not a conversion
+      await page.goto(`/requests/${wo.id}`);
+      const labels = await workOrderMenuItems(page, /^Open Quote #\d+$/);
+      expect(labels, "a work order with a quote still offers Convert to Quote").not.toContain("Convert to Quote");
+      expect(labels, "a work order with a quote still offers Convert to Job").not.toContain("Convert to Job");
+      expect(labels.filter((l) => /^Open Quote #\d+$/.test(l)), `More offers ${labels.join(" | ")}`).toHaveLength(1);
+      await pageButton(page, "More").first().click();
+      await page.getByRole("menuitem", { name: /^Open Quote #\d+$/ }).click();
+      await page.waitForURL(new RegExp(`/quotes/${quote.id}(?:[?#]|$)`), { timeout: 30_000 });
+
+      const posts: string[] = [];
+      const onRequest = (r: Request): void => {
+        if (r.method() === "POST" && /\/rest\/v1\/(quotes|jobs)(?:\?|$)/.test(r.url())) posts.push(r.url());
+      };
+      page.on("request", onRequest);
+      try {
+        // ── A stale Convert to Quote link
+        await page.goto(`/quotes/new?customer=${customer.id}&requestId=${wo.id}`);
+        await expect(page.getByPlaceholder("Title", { exact: true })).toHaveValue(wo.title, { timeout: 30_000 });
+        await fillFirstQuoteLine(page, `${customer.tag} Heater diagnostic again`, "95.00");
+        await page.getByRole("button", { name: "Save Quote" }).click();
+        await expect(vis(page.getByText(/already converted/)).first()).toBeVisible({ timeout: 15_000 });
+        await waitUntil(page, () => posts.length > 0, 2_000);
+        expect(posts, "a stale Convert to Quote link posted a second quote").toEqual([]);
+
+        // ── A stale Convert to Job link
+        await page.goto(`/jobs/new?customer=${customer.id}&requestId=${wo.id}`);
+        await expect(vis(page.getByPlaceholder("Title", { exact: true })).first()).toHaveValue(wo.title, {
+          timeout: 30_000,
+        });
+        await vis(page.getByRole("button", { name: "Save Job", exact: true })).first().click();
+        await expect(vis(page.getByText(/already converted/)).first()).toBeVisible({ timeout: 15_000 });
+        await expect(vis(page.getByText(/Convert Quote #\d+ to a job instead/)).first()).toBeVisible();
+        await waitUntil(page, () => posts.length > 0, 2_000);
+        expect(posts, "a stale Convert to Job link posted a job").toEqual([]);
+      } finally {
+        page.off("request", onRequest);
+      }
+
+      expect(await select(page, `quotes?select=id&work_order_id=eq.${wo.id}`)).toHaveLength(1);
+      expect(await select(page, `jobs?select=id&work_order_id=eq.${wo.id}`)).toEqual([]);
+      expect(await statusOf(page, "work_orders", wo.id), "a refused conversion changed the work order").toBe("new");
+
+      fence.expectQuiet();
+    });
+  });
+
+  test("a converted work order offers no Convert and refuses a stale job link, and a job in the trash does not count as a conversion", async ({
+    signedIn: page,
+  }, testInfo) => {
+    test.setTimeout(240_000);
+    const fence = await Fence.install(page);
+    const customer = await seedCustomer(page, testInfo, "WO Converted");
+
+    // ── Marked converted, nothing linked (how 46 legacy work orders look)
+    const converted = await seed<{ id: string; title: string }>(page, "work_orders", {
+      customer_id: customer.id,
+      title: `${customer.tag} Converted long ago`,
+      status: "converted",
+    });
+    await page.goto(`/requests/${converted.id}`);
+    await expect(
+      vis(page.getByRole("combobox").filter({ hasText: /^Converted$/ })),
+      "a converted work order's status control does not say Converted",
+    ).toBeVisible({ timeout: 30_000 });
+    const labels = await workOrderMenuItems(page);
+    expect(labels, `More offers ${labels.join(" | ")}`).not.toContain("Convert to Quote");
+    expect(labels, `More offers ${labels.join(" | ")}`).not.toContain("Convert to Job");
+
+    const jobPosts: string[] = [];
+    const onRequest = (r: Request): void => {
+      if (r.method() === "POST" && /\/rest\/v1\/jobs(?:\?|$)/.test(r.url())) jobPosts.push(r.postData() ?? "");
+    };
+    page.on("request", onRequest);
+    try {
+      await page.goto(`/jobs/new?customer=${customer.id}&requestId=${converted.id}`);
+      await expect(vis(page.getByPlaceholder("Title", { exact: true })).first()).toHaveValue(converted.title, {
+        timeout: 30_000,
+      });
+      await vis(page.getByRole("button", { name: "Save Job", exact: true })).first().click();
+      await expect(vis(page.getByText(/already converted/)).first()).toBeVisible({ timeout: 15_000 });
+      await waitUntil(page, () => jobPosts.length > 0, 2_000);
+    } finally {
+      page.off("request", onRequest);
+    }
+    expect(jobPosts, "a stale Convert to Job link posted a job for a converted work order").toEqual([]);
+    expect(await select(page, `jobs?select=id&work_order_id=eq.${converted.id}`)).toEqual([]);
+
+    // ── Its only job is in the trash, so it converts
+    const reopened = await seed<{ id: string; title: string }>(page, "work_orders", {
+      customer_id: customer.id,
+      title: `${customer.tag} Job was trashed`,
+      status: "new",
+    });
+    const trashed = await seed<{ id: string }>(page, "jobs", {
+      customer_id: customer.id,
+      title: `${customer.tag} Mistaken job`,
+      work_order_id: reopened.id,
+      status: "unscheduled",
+    });
+    await trashJob(page, trashed.id);
+    await page.goto(`/requests/${reopened.id}`);
+    expect(
+      await workOrderAction(page, "Convert to Job"),
+      "a work order whose only job is in the trash is not offered Convert to Job",
+    ).toBe(true);
+    await page.waitForURL(JOB_FORM, { timeout: 30_000 });
+    await expect(vis(page.getByPlaceholder("Title", { exact: true })).first()).toHaveValue(reopened.title, {
+      timeout: 30_000,
+    });
+    const post = await captureResponse(page, "POST", /\/rest\/v1\/jobs(?:\?|$)/, () =>
+      vis(page.getByRole("button", { name: "Save Job", exact: true })).first().click(),
+    );
+    expect(post, "Save Job never POSTed").not.toBeNull();
+    expect(post!.status, `job insert rejected: ${post!.body.slice(0, 300)}`).toBe(201);
+    expect(
+      await select(page, `jobs?select=id&work_order_id=eq.${reopened.id}&deleted_at=is.null`),
+      "the work order should have exactly one live job",
+    ).toHaveLength(1);
 
     fence.expectQuiet();
   });

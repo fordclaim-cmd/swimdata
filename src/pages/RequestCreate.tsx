@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import { logActivity } from "@/lib/activity-log";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
@@ -23,6 +23,13 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { Calendar } from "@/components/ui/calendar";
+import { SERVICE_TIME_WINDOW, SERVICE_TIME_WINDOW_MESSAGE, serviceTimeInWindow } from "@/lib/work-order-rules";
+
+// Whether a client is still a lead. customers.status, not lead_pipeline_status:
+// converting a lead (LeadDetail) sets status 'active' and leaves the pipeline
+// column at 'won' or wherever it was, so that column called paying clients
+// leads.
+const isLeadCustomer = (c: { status?: string | null } | null | undefined): boolean => c?.status === "lead";
 
 export default function RequestCreate() {
   const navigate = useNavigate();
@@ -99,11 +106,12 @@ export default function RequestCreate() {
   // makes "all" true. The trailing .order("id") gives the pages a unique
   // tiebreaker so no row is skipped or repeated across a boundary.
   //
-  // lead_pipeline_status rides along here because the picker's second section
-  // (clients with no property of their own) needs it: it used to come from a
-  // second, separate select of the same table. Two full passes over customers
-  // was already wasteful at 1000 rows and is 1503 rows twice now that both
-  // page properly.
+  // status rides along here because the picker's second section (clients with
+  // no property of their own) and the trigger label leads by it: it used to
+  // come from a second, separate select of the same table. Two full passes over
+  // customers was already wasteful at 1000 rows and is 1503 rows twice now that
+  // both page properly. It replaces lead_pipeline_status, which a converted
+  // client keeps (see isLeadCustomer).
   const { data: customers = [] } = useQuery({
     queryKey: ["customers"],
     staleTime: 0,
@@ -112,22 +120,53 @@ export default function RequestCreate() {
       await paginateAll<any>((from, to) =>
         supabase
           .from("customers")
-          .select("id, name, email, phone, address, city, state, zip, lead_pipeline_status")
+          .select("id, name, email, phone, address, city, state, zip, status")
           .order("name")
           .order("id")
           .range(from, to)
       ),
   });
 
-  const { data: allLocations = [] } = useQuery({
+  // staleTime 0 and refetchOnMount 'always' still hand back the list cached on
+  // an earlier visit to this form (gcTime is 15 minutes) while this read runs,
+  // and adding a pool on a client's page does not invalidate this key. So
+  // anything that decides which pools a client has waits for the read made on
+  // this mount (isFetchedAfterMount), as InvoiceCreate does for its job.
+  //
+  // Active properties only, as in JobCreate: an archived pool (the Pools page,
+  // a bulk archive, or archiving its client) is never offered or preselected.
+  // A client whose pools are all archived is then offered like a client with
+  // no pool, against their billing address. activePropertiesOf still checks
+  // `active`, which costs nothing and keeps that rule in one place if this read
+  // ever widens.
+  const {
+    data: allLocations = [],
+    isSuccess: locationsSucceeded,
+    isFetchedAfterMount: locationsFetchedAfterMount,
+    isError: locationsFailed,
+    error: locationsError,
+    refetch: refetchLocations,
+  } = useQuery({
     queryKey: ["all-locations"],
     staleTime: 0,
     refetchOnMount: "always",
     queryFn: async () =>
       await paginateAll<any>((from, to) =>
-        supabase.from("locations").select("id, name, address, city, state, zip, customer_id").order("name").order("id").range(from, to)
+        supabase
+          .from("locations")
+          .select("id, name, address, city, state, zip, customer_id, active")
+          .eq("active", true)
+          .order("name")
+          .order("id")
+          .range(from, to)
       ),
   });
+  // isFetchedAfterMount is true after a failed read too, and while the retry of
+  // a read that has never succeeded runs, React Query puts the query back to
+  // pending with no error, so isError is false in that window and the list is
+  // still the empty default. Only a read on this mount that succeeded says
+  // which pools a client has.
+  const locationsReady = locationsFetchedAfterMount && locationsSucceeded;
 
   const { data: agents = [] } = useQuery({
     queryKey: ["route-techs"],
@@ -140,6 +179,29 @@ export default function RequestCreate() {
   const selectedCustomer = customers.find((c) => c.id === customerId);
   const selectedLocation = allLocations.find((l) => l.id === locationId);
   const selectedLead = !selectedLocation ? customers.find((c) => c.id === customerId) : null;
+
+  const activePropertiesOf = useCallback(
+    (cid: string) =>
+      allLocations.filter(
+        (l: { customer_id: string | null; active: boolean | null }) => l.customer_id === cid && l.active !== false,
+      ),
+    [allLocations],
+  );
+
+  // Opened from a client's page (?customer=): a client with exactly one active
+  // property gets it, since a work order for a client with a pool belongs at
+  // the pool; saving it against the billing address instead is what WO-04 was.
+  // A client with several gets no guess (Save asks). Decided once, and only
+  // from this mount's own read, never the cached list: a client who has just
+  // had a second pool added would otherwise get the first one picked for them.
+  const [presetPropertyApplied, setPresetPropertyApplied] = useState(false);
+  useEffect(() => {
+    if (presetPropertyApplied || !preCustomer || leadId || !locationsReady) return;
+    setPresetPropertyApplied(true);
+    if (locationId || customerId !== preCustomer) return;
+    const props = activePropertiesOf(preCustomer);
+    if (props.length === 1) setLocationId(props[0].id);
+  }, [presetPropertyApplied, preCustomer, leadId, locationsReady, activePropertiesOf, locationId, customerId]);
 
   // Build combined customer-location list for search (clients with no property
   // of their own, leads included, appear as customer-only entries).
@@ -173,10 +235,10 @@ export default function RequestCreate() {
       .map((c: any) => ({
         customerId: c.id,
         locationId: null,
-        label: c.lead_pipeline_status ? `${c.name} (Lead)` : c.name,
+        label: isLeadCustomer(c) ? `${c.name} (Lead)` : c.name,
         sub: [c.address, c.city, c.state].filter(Boolean).join(", ") || "No address on file",
         custName: c.name,
-        isLead: !!c.lead_pipeline_status,
+        isLead: isLeadCustomer(c),
       }));
     return [...locationOptions, ...customerOnlyOptions];
   }, [customers, allLocations]);
@@ -192,17 +254,48 @@ export default function RequestCreate() {
       toast.error("Please select a work order type");
       return;
     }
+    // Marked required, and nothing else stops it: with no client there is no
+    // property and no address to snapshot either, so the insert wrote a work
+    // order with nobody to bill and nowhere to send a tech.
+    if (!customerId) {
+      toast.error("Please select a customer or location");
+      return;
+    }
+    if (!locationId) {
+      // Whether this client has a pool is known only from this mount's read.
+      // An empty, failed or cached list here let Save through with the billing
+      // address for a client who has pools, and so did the retry below while it
+      // was still running.
+      if (locationsFailed) {
+        toast.error("Couldn't load this client's properties", { description: locationsError?.message });
+        void refetchLocations();
+        return;
+      }
+      if (!locationsReady) {
+        toast.error("Still loading this client's properties", { description: "Try again in a moment." });
+        return;
+      }
+      const activeCount = activePropertiesOf(customerId).length;
+      if (activeCount > 0) {
+        toast.error(
+          "Pick which property this work order is for",
+          activeCount > 1
+            ? { description: `${selectedCustomer?.name ?? "This client"} has ${activeCount} properties.` }
+            : undefined,
+        );
+        setCustLocSearch(selectedCustomer?.name ?? "");
+        setShowCustLocPicker(true);
+        return;
+      }
+    }
     if (!scheduledDate) {
       toast.error("Please select a service date");
       return;
     }
-    if (scheduledTime) {
-      const [hh, mm] = scheduledTime.split(":").map(Number);
-      const mins = hh * 60 + mm;
-      if (mins < 6 * 60 || mins > 20 * 60) {
-        toast.error("Service time must be between 6:00 AM and 8:00 PM");
-        return;
-      }
+    // The same window the detail page's edit and reschedule enforce.
+    if (!serviceTimeInWindow(scheduledTime)) {
+      toast.error(SERVICE_TIME_WINDOW_MESSAGE);
+      return;
     }
     if (!assignedTo) {
       toast.error("Please assign a tech");
@@ -475,7 +568,7 @@ export default function RequestCreate() {
                       {selectedCustomer && selectedLocation
                         ? `${selectedCustomer.name} — ${selectedLocation.name}`
                         : selectedLead
-                        ? `${selectedLead.name} (Lead)`
+                        ? `${selectedLead.name}${isLeadCustomer(selectedLead) ? " (Lead)" : ""}`
                         : "Select..."}
                     </span>
                     <Search className="h-4 w-4 text-muted-foreground" />
@@ -531,7 +624,7 @@ export default function RequestCreate() {
                       {selectedLocation
                         ? selectedLocation.name
                         : selectedLead
-                        ? `${selectedLead.name}${(selectedLead as any).lead_pipeline_status ? " (Lead)" : ""}`
+                        ? `${selectedLead.name}${isLeadCustomer(selectedLead) ? " (Lead)" : ""}`
                         : selectedCustomer?.name}
                     </p>
                     <p className={hasAddr ? "text-muted-foreground" : "text-amber-700"}>
@@ -632,8 +725,8 @@ export default function RequestCreate() {
                 <Input
                   type="time"
                   step={60}
-                  min="06:00"
-                  max="20:00"
+                  min={SERVICE_TIME_WINDOW.min}
+                  max={SERVICE_TIME_WINDOW.max}
                   value={scheduledTime}
                   onChange={(e) => setScheduledTime(e.target.value)}
                   disabled={!scheduledDate}

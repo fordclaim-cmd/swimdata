@@ -6,6 +6,9 @@ import { QueryClient } from "@tanstack/react-query";
 export const workOrderKeys = {
   lists: () => ["requests"] as const,
   detail: (id: string | null | undefined) => ["request", id] as const,
+  // Under the detail key on purpose: invalidating or removing a work order's
+  // detail (as both conversion forms and delete do) refreshes what it became.
+  conversions: (id: string | null | undefined) => ["request", id, "conversions"] as const,
   myRouteVisits: () => ["my-routes-today-visits"] as const,
   myRouteExtras: () => ["my-routes-today-extras"] as const,
   myRouteLocations: () => ["my-routes-locations"] as const,

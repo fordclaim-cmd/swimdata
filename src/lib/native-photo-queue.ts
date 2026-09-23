@@ -457,6 +457,9 @@ async function writeRow(item: NativeQueueItem): Promise<boolean> {
       caption: item.opts.caption ?? null,
       visit_id: item.opts.visitId ?? null,
       job_id: item.opts.jobId ?? null,
+      // Items queued before this field existed carry no workOrderId and write
+      // null, which is what every photo got until then.
+      work_order_id: item.opts.workOrderId ?? null,
       body_of_water_id: item.opts.waterBodyId ?? null,
       lat: item.lat,
       lng: item.lng,

@@ -338,7 +338,10 @@ function parseLineDescription(raw: string | null): {
 export default function JobDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const { user, isAdmin, isManager } = useAuth();
+  // isReporter: a read-only seat writes nothing -- the database's role fence
+  // refuses its clock entries, notes, photos, visits and jobs -- so none of
+  // those controls is offered to it.
+  const { user, isAdmin, isManager, isReporter } = useAuth();
   /** The ROLE half of "may edit". The record half — whether this job is in the
    *  trash — is folded in below, once the job itself has loaded. */
   const canManage = isAdmin || isManager;
@@ -1449,7 +1452,7 @@ export default function JobDetail() {
     const closed = job?.status === "complete" || job?.status === "invoiced";
     return [
       { key: "reopen", enabled: true, visible: !!canEdit && closed },
-      { key: "create_similar", enabled: true, visible: true },
+      { key: "create_similar", enabled: true, visible: !isReporter },
       {
         key: "followup_email",
         enabled: false,
@@ -1484,11 +1487,11 @@ export default function JobDetail() {
       {
         key: "schedule_visit",
         enabled: !trashed,
-        visible: true,
+        visible: !isReporter,
         disabledReason: "This job is in the trash. Restore it before scheduling a visit.",
       },
     ];
-  }, [job?.status, canEdit, trashed]);
+  }, [job?.status, canEdit, trashed, isReporter]);
 
   const handleMoreAction = useCallback(
     (key: JobMoreActionKey) => {
@@ -1663,6 +1666,15 @@ export default function JobDetail() {
   };
 
   const openScheduleVisit = () => {
+    // The button is hidden for a read-only seat; this is the fence behind it.
+    if (isReporter) {
+      toast({
+        title: "Your account is read-only",
+        description: "It can view records and run reports, but can't add or change them.",
+        variant: "destructive",
+      });
+      return;
+    }
     if (trashed) {
       refuseWhileTrashed();
       return;
@@ -1687,7 +1699,9 @@ export default function JobDetail() {
    * dropping it outright would leave the tech with a running timer and no
    * control to end it, which is the one failure the clock cannot have.
    */
-  const canClock = jobOpen && !!myProfileId && (!trashed || clockedInHere);
+  // A read-only seat can never have a running entry (its job_time_entries
+  // insert is refused), so leaving it out cannot strand a running clock.
+  const canClock = !isReporter && jobOpen && !!myProfileId && (!trashed || clockedInHere);
 
   const trashedOnLabel = (() => {
     if (!job.deleted_at) return null;
@@ -1884,6 +1898,7 @@ export default function JobDetail() {
               notesEnabled={notesEnabled}
               notesError={notesError}
               savingNote={savingNote}
+              canAddNotes={!isReporter}
               onAddNote={(body) => void handleAddNote(body)}
               onDeleteNote={(noteId) => void handleDeleteNote(noteId)}
             />
@@ -1948,6 +1963,7 @@ export default function JobDetail() {
             // jobs.scheduled_time is a single TEXT start; no window is stored.
             arrivalWindowLabel={job.scheduled_time || "Anytime"}
             arrivalWindowEditable={false}
+            canScheduleVisit={!isReporter}
             onScheduleVisit={openScheduleVisit}
             onOpenVisit={(visitId) => navigate(`/visit/${visitId}`)}
             reminderSentence={REMINDER_SENTENCE}
@@ -2038,6 +2054,7 @@ export default function JobDetail() {
               notesEnabled={notesEnabled}
               notesError={notesError}
               savingNote={savingNote}
+              canAddNotes={!isReporter}
               onAddNote={(body) => void handleAddNote(body)}
               onDeleteNote={(noteId) => void handleDeleteNote(noteId)}
             />
@@ -2105,7 +2122,7 @@ export default function JobDetail() {
           <DropdownMenuContent align="end" className="w-56">
             {/* Scheduling, editing and invoicing are all withdrawn while the
                 job is in the trash; viewing it is not. */}
-            {!trashed && (
+            {!trashed && !isReporter && (
               <DropdownMenuItem onClick={openScheduleVisit}>Schedule Visit</DropdownMenuItem>
             )}
             {canEdit && (

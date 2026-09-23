@@ -104,6 +104,8 @@ export interface JobScheduleBillingProps {
   arrivalWindowLabel: string;
   /** Literal false — no arrival-window column exists. */
   arrivalWindowEditable: false;
+  /** false for a read-only seat, whose visit insert the database refuses. */
+  canScheduleVisit: boolean;
   onScheduleVisit: () => void;
   onOpenVisit: (visitId: string) => void;
   /** Static product copy, e.g. "When the job is marked closed". */
@@ -259,6 +261,7 @@ export default function JobScheduleBilling({
   checklistsEditable,
   arrivalWindowLabel,
   arrivalWindowEditable,
+  canScheduleVisit,
   onScheduleVisit,
   onOpenVisit,
   reminderSentence,
@@ -295,15 +298,17 @@ export default function JobScheduleBilling({
             <div className="space-y-4 border-b border-border px-6 py-4">
               <div className="flex items-center justify-between gap-3">
                 <h2 className="text-base font-bold text-foreground">Scheduled visits</h2>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="shrink-0 gap-1.5 bg-card"
-                  onClick={onScheduleVisit}
-                >
-                  <CalendarPlus className="h-4 w-4" />
-                  Schedule Visit
-                </Button>
+                {canScheduleVisit && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="shrink-0 gap-1.5 bg-card"
+                    onClick={onScheduleVisit}
+                  >
+                    <CalendarPlus className="h-4 w-4" />
+                    Schedule Visit
+                  </Button>
+                )}
               </div>
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">

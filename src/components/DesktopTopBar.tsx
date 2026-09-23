@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { Search, Users, Waves, X, User as UserIcon, LogOut, Bell, Plus } from "lucide-react";
-import { visibleCreateActions, type CreateRole } from "@/lib/create-actions";
+import { visibleCreateActions } from "@/lib/create-actions";
 import { supabase } from "@/integrations/supabase/client";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/useAuth";
@@ -52,7 +52,9 @@ type QuickSearch = { results: QuickResult[]; total: number };
 export default function DesktopTopBar() {
   const navigate = useNavigate();
   const { user, signOut, role } = useAuth();
-  const createActions = visibleCreateActions((role || "agent") as CreateRole);
+  // The role as it is, not cast to a narrower type: the old cast turned a
+  // read-only seat into 'agent' and offered it creates the database refuses.
+  const createActions = visibleCreateActions(role ?? "agent");
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [feedOpen, setFeedOpen] = useState(false);

@@ -739,10 +739,6 @@ test.describe("role resolution in the browser", () => {
   });
 
   test("a read-only seat is not offered creates the database refuses", async ({ signedInAsTech: tech }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-roles-shell-dashboards-search-26: the desktop '+' offers a read-only seat Client and Work order, which the database refuses",
-    );
     const uid = await sessionUserId(tech);
     try {
       await stubRole(tech, "reporter");
@@ -835,10 +831,6 @@ test.describe("read-only seat", () => {
     signedIn: owner,
     signedInAsTech: tech,
   }) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-roles-shell-dashboards-search-27: a read-only seat is shown New Work Order, the status select, Clock In, Upload, Add note, Schedule Visit and the job form, all refused by the database, and a refused status change is reported as 'Status updated'",
-    );
     test.setTimeout(150_000);
     const tag = newTag();
     const customer = await seedCustomer(owner, tag);
@@ -903,12 +895,31 @@ test.describe("read-only seat", () => {
         .toBe(true);
       await expect.soft(titleBox, "a read-only seat gets the whole JobCreate form").toHaveCount(0);
 
+      // ── New Work Order by URL: work_orders INSERT refuses read_only too.
+      await tech.goto("/requests/new");
+      await expect
+        .soft(tech, "a read-only seat was left on the New Work Order form")
+        .toHaveURL(/\/requests$/, { timeout: 20_000 });
+      await expect
+        .soft(vis(tech.getByText("Service Date")), "a read-only seat gets the New Work Order form")
+        .toHaveCount(0);
+
       // ── The work order's status select, driven to a refused write.
       await tech.goto(`/requests/${wo.id}`);
       await workOrderPageReady(tech, customer.name);
       await settle(tech);
+      await expect
+        .soft(vis(tech.getByRole("button", { name: "Upload", exact: true })), "a read-only seat is offered work order photo Upload")
+        .toHaveCount(0);
+      await expect
+        .soft(tech.getByPlaceholder("Add notes about this work order..."), "a read-only seat is offered the work order note box")
+        .toHaveCount(0);
       const statusSelect = vis(tech.getByRole("combobox").filter({ hasText: /^New$/ }));
       await expect.soft(statusSelect, "a read-only seat is offered the work order status select").toHaveCount(0);
+      // With the select gone this branch no longer runs for a read-only seat.
+      // That a zero-row status update is reported as refused is asserted in
+      // work-orders.spec.ts ('a status change the database refuses is reported
+      // as refused, not as saved') and in RequestDetail.writes.test.tsx.
       if ((await statusSelect.count()) > 0) {
         await statusSelect.first().click();
         await tech.getByRole("option", { name: "Closed", exact: true }).click();

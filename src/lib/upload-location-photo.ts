@@ -25,6 +25,8 @@ export type UploadLocationPhotoOpts = {
   caption?: string | null;
   visitId?: string | null;
   jobId?: string | null;
+  /** Work order the photo was taken on (visit_photos.work_order_id). */
+  workOrderId?: string | null;
   /** Optional body of water (extra pool/spa) this photo belongs to. */
   waterBodyId?: string | null;
   /** If provided, reuse a pre-captured geotag (e.g. one geo capture for a batch). */
@@ -243,6 +245,7 @@ export async function uploadLocationPhoto(
       caption: opts.caption ?? null,
       visit_id: opts.visitId ?? null,
       job_id: opts.jobId ?? null,
+      work_order_id: opts.workOrderId ?? null,
       body_of_water_id: opts.waterBodyId ?? null,
       lat: geo?.lat ?? null,
       lng: geo?.lng ?? null,

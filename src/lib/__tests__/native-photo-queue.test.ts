@@ -405,9 +405,27 @@ describe("upload events", () => {
     // alias for it.
     expect(h.state.upserts[0].storage_path).toBe(`location-photos/${item.storagePath}`);
     expect(h.state.upserts[0].taken_at).toBe(item.capturedAt);
+    // Not taken on a work order, so the row says so rather than leaving the
+    // column to whatever a retried upsert last wrote.
+    expect(h.state.upserts[0].work_order_id).toBeNull();
     expect(await q.countNativeQueue()).toBe(0);
     expect(h.files.has(item.localPath)).toBe(false);
     expect(h.state.acknowledged).toContain("e1");
+  });
+
+  it("records the work order a queued photo was taken on", async () => {
+    // A photo from a work order's Photos card used to be written with no work
+    // order at all, so that card (which reads by work order) could never show it.
+    const q = await loadQueue();
+    await q.initNativePhotoQueue();
+    await enqueueQuiet(q, "a.jpg", { ...OPTS, workOrderId: "wo-1" });
+    await q.flushNativeQueue();
+    await tick();
+    const [queued] = await q.listNativeQueue();
+    await emit({ name: "completed", id: queued.uploadId!, eventId: "e1", payload: { statusCode: 200 } });
+
+    expect(h.state.upserts).toHaveLength(1);
+    expect(h.state.upserts[0].work_order_id).toBe("wo-1");
   });
 
   it("keeps the item and leaves the event unacknowledged when the row write fails", async () => {
