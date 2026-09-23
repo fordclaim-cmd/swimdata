@@ -52,7 +52,7 @@ function serve() {
   fakeSupabase.respond((call: FakeCall) => {
     const { table, op } = call;
     if (op === "select") {
-      if (table === "customers") return ok([{ id: "c1", name: "Jane Homeowner", email: "jane@example.com", phone: null }]);
+      if (table === "customers") return ok([{ id: "0c1c1c1c-0000-4000-8000-000000000001", name: "Jane Homeowner", email: "jane@example.com", phone: null }]);
       if (table === "company_settings") {
         return ok({ company_name: "Test Pools", email: "office@test", allow_deposits: true, default_deposit_type: "percent", default_deposit_value: 0 });
       }
@@ -68,7 +68,7 @@ function renderForm() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={["/quotes/new?customer=c1"]}>
+      <MemoryRouter initialEntries={["/quotes/new?customer=0c1c1c1c-0000-4000-8000-000000000001"]}>
         <Routes>
           <Route path="/quotes/new" element={<QuoteCreate />} />
         </Routes>

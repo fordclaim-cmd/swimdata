@@ -85,12 +85,12 @@ function serve() {
   fakeSupabase.respond((call: FakeCall) => {
     const { table, op } = call;
     if (op === "select") {
-      if (table === "customers") return ok([{ id: "c1", name: "Jane Homeowner", email: "jane@example.com", phone: "+15555550100" }]);
+      if (table === "customers") return ok([{ id: "0c1c1c1c-0000-4000-8000-000000000001", name: "Jane Homeowner", email: "jane@example.com", phone: "+15555550100" }]);
       if (table === "company_settings") return ok({ company_name: "Test Pools", email: "office@test", allow_deposits: false });
       if (table === "document_settings") return ok(null);
       if (table === "quotes" && call.columns === "status") return ok({ status: db.status });
       if (table === "quotes") {
-        return db.conversionRead ?? ok({ subject: "Texted", notes: null, customer_id: "c1", property_id: null, amount_total: 0, status: db.status, converted_at: null });
+        return db.conversionRead ?? ok({ subject: "Texted", notes: null, customer_id: "0c1c1c1c-0000-4000-8000-000000000001", property_id: null, amount_total: 0, status: db.status, converted_at: null });
       }
       if (table === "quote_line_items") return ok([{ id: "li-old" }]);
       return ok([]);
@@ -113,7 +113,7 @@ function renderForm() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={["/quotes/new?customer=c1"]}>
+      <MemoryRouter initialEntries={["/quotes/new?customer=0c1c1c1c-0000-4000-8000-000000000001"]}>
         <Routes>
           <Route path="/quotes/new" element={<QuoteCreate />} />
         </Routes>
@@ -182,7 +182,7 @@ describe("QuoteCreate after the quote was saved once (QT-04)", () => {
       "update quotes",
     ]);
     const update = writes[2];
-    expect(update.payload).toMatchObject({ subject: "Retitled after texting", customer_id: "c1" });
+    expect(update.payload).toMatchObject({ subject: "Retitled after texting", customer_id: "0c1c1c1c-0000-4000-8000-000000000001" });
     expect(update.payload).not.toHaveProperty("status");
     expect(eqValue(update, "id")).toBe("q1");
     expect(eqValue(update, "status")).toBe("draft");
@@ -252,7 +252,7 @@ describe("QuoteCreate after the quote was saved once (QT-04)", () => {
     db.conversionRead = ok({
       subject: "Texted",
       notes: null,
-      customer_id: "c1",
+      customer_id: "0c1c1c1c-0000-4000-8000-000000000001",
       property_id: null,
       amount_total: 0,
       status: "converted",

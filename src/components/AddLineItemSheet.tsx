@@ -77,11 +77,10 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave, allowDeci
     const parsedPrice = parseFloat(unitPrice) || 0;
     // At least 1: a quantity of 0 or less is refused by the invoice, and a
     // negative one beside larger lines slipped past the negative-total check.
-    let parsedQty = Math.max(1, parseInt(quantity) || 1);
-    if (allowDecimalQuantity) {
-      const typed = toNumber(quantity, Number.NaN);
-      parsedQty = Number.isFinite(typed) && typed > 0 ? typed : 1;
-    }
+    const parsedQty = Math.max(1, parseInt(quantity) || 1);
+    // A quote keeps a fractional quantity (QT-30); still never 0 or less.
+    const typedQty = allowDecimalQuantity ? toNumber(quantity, Number.NaN) : Number.NaN;
+    const lineQty = allowDecimalQuantity ? (Number.isFinite(typedQty) && typedQty > 0 ? typedQty : 1) : parsedQty;
 
     // The catalog row this line becomes, so the form can link the line to it
     // (QT-13). Null when the switch is off or the catalog refused the row.
@@ -119,7 +118,7 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave, allowDeci
       description: description.trim(),
       type,
       unit_price: parsedPrice,
-      quantity: parsedQty,
+      quantity: lineQty,
       service_date: serviceDate ? format(serviceDate, "yyyy-MM-dd") : undefined,
       product_id: productId,
     });

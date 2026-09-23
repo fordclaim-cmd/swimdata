@@ -89,7 +89,7 @@ function serve() {
     if (custom) return custom;
     const { table, op } = call;
     if (op === "select") {
-      if (table === "customers") return ok([{ id: "c1", name: "Jane Homeowner", email: "jane@example.com", phone: "+15555550100" }]);
+      if (table === "customers") return ok([{ id: "0c1c1c1c-0000-4000-8000-000000000001", name: "Jane Homeowner", email: "jane@example.com", phone: "+15555550100" }]);
       if (table === "company_settings") return ok({ company_name: "Test Pools", email: "office@test", allow_deposits: false });
       if (table === "document_settings") return ok(null);
       if (table === "quotes") return ok({ status: "draft" });
@@ -110,7 +110,7 @@ function renderForm() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={["/quotes/new?customer=c1"]}>
+      <MemoryRouter initialEntries={["/quotes/new?customer=0c1c1c1c-0000-4000-8000-000000000001"]}>
         <Routes>
           <Route path="/quotes/new" element={<QuoteCreate />} />
         </Routes>
