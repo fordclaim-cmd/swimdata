@@ -88,3 +88,20 @@ export function portalQuoteDepositOnFile(paidCents: unknown, heldCents: unknown)
   };
   return onFile(paidCents) || onFile(heldCents);
 }
+
+export type PortalQuoteListGroup = "approved" | "awaiting" | "converted" | "declined" | "archived";
+
+/**
+ * The section of the portal's quote list a quote is filed under (QT-23). A
+ * declined quote used to fall through to "Awaiting Response", which told the
+ * homeowner the company was still waiting on an answer they had already given.
+ * It gets its own section, so the list says what they did.
+ */
+export function portalQuoteListGroup(status: string | null | undefined): PortalQuoteListGroup {
+  const s = (status || "").toLowerCase();
+  if (s === "approved") return "approved";
+  if (s === "converted" || s === "accepted") return "converted";
+  if (s === "declined") return "declined";
+  if (s === "archived" || s === "rejected" || s === "expired") return "archived";
+  return "awaiting";
+}

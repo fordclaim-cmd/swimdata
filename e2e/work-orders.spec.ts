@@ -24,6 +24,7 @@ import {
   type TestRole,
 } from "./fixtures/auth";
 import { invokeFunction, projectUrl, restSelect, restWrite } from "./fixtures/api";
+import { canonicalWorkOrderType } from "../supabase/functions/_shared/work-order-types";
 import { settle } from "./fixtures/network";
 
 /**
@@ -2760,10 +2761,6 @@ test.describe("contact links, print and portal requests", () => {
   });
 
   test("a portal service request lands as a new work order the office can find and filter", async ({ browser }, ti) => {
-    test.fail(
-      test.info().project.name === "chromium",
-      "Known bug T-work-orders-21: a homeowner's portal request is stored with type 'service', which no Type filter option on the work order list selects",
-    );
     test.skip(phoneProject(ti), "One create_request per run (rate limited per token and IP); it runs in the chromium project");
     const { sh, seeds } = await contactBlock.get(browser, ti);
     const page = sh.owner.page;
@@ -2792,13 +2789,16 @@ test.describe("contact links, print and portal requests", () => {
     disposeRow("work_orders", (request as WorkOrderRow).id);
     const id = (request as WorkOrderRow).id;
 
-    expect(await workOrder(page, id)).toMatchObject({
+    const row = await workOrder(page, id);
+    expect(row).toMatchObject({
       customer_id: seeds.portalClient.id,
       title,
-      work_order_type: "service",
       property_id: null,
       status: "new",
     });
+    // The deployed function may still write the legacy "service"; the office
+    // reads both as Service Call (WO-17).
+    expect(canonicalWorkOrderType((row as { work_order_type?: string | null }).work_order_type)).toBe("Service Call");
 
     const listed = await invokeFunction(page, "client-portal", { token, action: "list_requests" });
     expect(listed.status, listed.body.slice(0, 300)).toBe(200);

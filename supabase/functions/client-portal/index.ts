@@ -55,6 +55,15 @@ import {
   rateLimitedResponse,
 } from "../_shared/rate-limit.ts";
 import { portalRateLimitRules } from "../_shared/portal-rate-limits.ts";
+import { PORTAL_REQUEST_WORK_ORDER_TYPE } from "../_shared/work-order-types.ts";
+import {
+  PORTAL_STRIPE_CUSTOMER_OWNER_KEY,
+  PORTAL_STRIPE_CUSTOMER_RETRIEVE_CAP,
+  portalDepositStripeCustomer,
+  portalOwnedStripeCustomerIds,
+  portalReferencedIdsToRetrieve,
+  type PortalStripeCustomerCandidate,
+} from "../_shared/portal-stripe-customer.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -655,6 +664,144 @@ async function remintCancelledDepositReplay(
   return current;
 }
 
+/**
+ * The Stripe customers on the connected account that are this CRM customer's,
+ * or null when a read or a Stripe call failed (IP-46).
+ *
+ * The first customer for the email is no longer the answer: two CRM customers
+ * who share an email would see and detach each other's cards. The candidates are
+ * the customers the email returns and the ones this CRM customer's own rows name
+ * (customer_payment_methods, then invoices newest first), and
+ * _shared/portal-stripe-customer.ts decides which are owned. Referenced ids past
+ * PORTAL_STRIPE_CUSTOMER_RETRIEVE_CAP are hidden and logged, never refused, and
+ * a referenced customer Stripe no longer has is skipped. null means only that
+ * something could not be read, and callers answer it with a retryable 503.
+ */
+async function resolvePortalStripeCustomers(
+  stripe: Stripe,
+  args: { companyId: string; customerId: string; email: string | null },
+): Promise<Array<{ id: string; viaEmail: boolean }> | null> {
+  const where = { companyId: args.companyId, customerId: args.customerId };
+  const { data: savedRows, error: savedErr } = await supabase
+    .from("customer_payment_methods")
+    .select("stripe_customer_id")
+    .eq("company_id", args.companyId)
+    .eq("customer_id", args.customerId);
+  if (savedErr) {
+    console.error("[client-portal] could not read the saved methods' Stripe customers", { ...where, error: savedErr });
+    return null;
+  }
+  const { data: invoiceRows, error: invoiceErr } = await supabase
+    .from("invoices")
+    .select("stripe_customer_id")
+    .eq("company_id", args.companyId)
+    .eq("customer_id", args.customerId)
+    .not("stripe_customer_id", "is", null)
+    .order("created_at", { ascending: false })
+    .limit(50);
+  if (invoiceErr) {
+    console.error("[client-portal] could not read the invoices' Stripe customers", { ...where, error: invoiceErr });
+    return null;
+  }
+  const savedIds = (savedRows ?? []).map((r) => r.stripe_customer_id).filter((id): id is string => typeof id === "string" && id !== "");
+  const invoiceIds = (invoiceRows ?? []).map((r) => r.stripe_customer_id).filter((id): id is string => typeof id === "string" && id !== "");
+
+  const candidates: PortalStripeCustomerCandidate[] = [];
+  const metadataOwner = (c: { metadata?: Record<string, string> | null }): string | null => {
+    const v = c.metadata?.[PORTAL_STRIPE_CUSTOMER_OWNER_KEY];
+    return typeof v === "string" && v !== "" ? v : null;
+  };
+  try {
+    if (args.email) {
+      const listed = await stripe.customers.list({ email: args.email, limit: 10 });
+      for (const c of listed.data) candidates.push({ id: c.id, metadataCustomerId: metadataOwner(c), viaEmail: true });
+    }
+    const plan = portalReferencedIdsToRetrieve({
+      savedMethodIds: savedIds,
+      invoiceIdsNewestFirst: invoiceIds,
+      alreadyListed: new Set(candidates.map((c) => c.id)),
+      cap: PORTAL_STRIPE_CUSTOMER_RETRIEVE_CAP,
+    });
+    if (plan.dropped.length > 0) {
+      console.warn("[client-portal] more referenced Stripe customers than the portal reads; the rest are hidden", {
+        ...where, dropped: plan.dropped,
+      });
+    }
+    for (const id of plan.retrieve) {
+      const got = await stripe.customers.retrieve(id).catch((e: unknown) => {
+        // A legacy id Stripe no longer has must not lock the homeowner out.
+        if ((e as { code?: string } | null)?.code === "resource_missing") return null;
+        throw e;
+      });
+      if (!got) {
+        console.warn("[client-portal] a referenced Stripe customer no longer exists; skipped", { ...where, stripeCustomer: id });
+        continue;
+      }
+      const customer = got as { deleted?: boolean; metadata?: Record<string, string> | null };
+      if (customer.deleted) candidates.push({ id, deleted: true, metadataCustomerId: null, viaEmail: false });
+      else candidates.push({ id, metadataCustomerId: metadataOwner(customer), viaEmail: false });
+    }
+  } catch (e) {
+    console.error("[client-portal] could not read the homeowner's Stripe customers", {
+      ...where, error: e instanceof Error ? e.message : String(e),
+    });
+    return null;
+  }
+
+  const ids = [...new Set(candidates.map((c) => c.id))];
+  const referencedByOthers = new Set<string>();
+  if (ids.length > 0) {
+    const { data: otherSaved, error: otherSavedErr } = await supabase
+      .from("customer_payment_methods")
+      .select("customer_id, stripe_customer_id")
+      .eq("company_id", args.companyId)
+      .in("stripe_customer_id", ids)
+      .neq("customer_id", args.customerId)
+      .limit(1000);
+    if (otherSavedErr) {
+      console.error("[client-portal] could not read who else references these Stripe customers", { ...where, error: otherSavedErr });
+      return null;
+    }
+    const { data: otherInvoices, error: otherInvoicesErr } = await supabase
+      .from("invoices")
+      .select("customer_id, stripe_customer_id")
+      .eq("company_id", args.companyId)
+      .in("stripe_customer_id", ids)
+      .neq("customer_id", args.customerId)
+      .limit(1000);
+    if (otherInvoicesErr) {
+      console.error("[client-portal] could not read who else references these Stripe customers", { ...where, error: otherInvoicesErr });
+      return null;
+    }
+    for (const r of [...(otherSaved ?? []), ...(otherInvoices ?? [])]) {
+      if (r.stripe_customer_id && r.customer_id !== args.customerId) referencedByOthers.add(r.stripe_customer_id);
+    }
+  }
+
+  let emailSharedInCompany = false;
+  if (args.email) {
+    const { count, error: sharedErr } = await supabase
+      .from("customers")
+      .select("id", { count: "exact", head: true })
+      .eq("company_id", args.companyId)
+      .eq("email", args.email)
+      .neq("id", args.customerId);
+    if (sharedErr) {
+      console.error("[client-portal] could not read whether this email is shared in the company", { ...where, error: sharedErr });
+      return null;
+    }
+    emailSharedInCompany = (count ?? 0) > 0;
+  }
+
+  return portalOwnedStripeCustomerIds({
+    customerId: args.customerId,
+    referencedIds: [...savedIds, ...invoiceIds],
+    referencedByOthers,
+    candidates,
+    emailSharedInCompany,
+  });
+}
+
 /** More Stripe customers than this on one email is not one homeowner; the decline read refuses rather than guess. */
 const PORTAL_DEPOSIT_CUSTOMERS_CAP = 20;
 
@@ -662,9 +809,10 @@ const PORTAL_DEPOSIT_CUSTOMERS_CAP = 20;
  * The PaymentIntents a quote's deposit could have been minted on, or null when
  * they could not all be read (QT-02 review).
  *
- * create_deposit_payment_intent mints on the first Stripe customer found by the
- * homeowner's email, or on a new customer when there is none or no email, and
- * nothing stores which. So this lists every customer with that email and the
+ * create_deposit_payment_intent mints on an owned Stripe customer this email
+ * list returns, or on a new customer carrying the email (IP-46,
+ * portalDepositStripeCustomer), and nothing stores which. The two must agree: a
+ * deposit is only ever minted on a customer this listing reads (QT-02). So this lists every customer with that email and the
  * intents on each. With no email every deposit went to a throwaway customer
  * that cannot be found again, so the whole account is listed instead. Either
  * way the list is bounded by the quote's created_at, which no deposit intent
@@ -1207,28 +1355,38 @@ Deno.serve(async (req) => {
           });
           return json({ error: "Could not start this payment; please try again" }, 503);
         }
-        const sc = await stripe.customers.create({ name: cust?.name, email: cust?.email || undefined });
+        // Reuse the homeowner's own Stripe customer (IP-46). This created a new
+        // one for every invoice with none, so the references piled up and a
+        // card saved on one invoice was on a customer the wallet never read.
+        const owned = await resolvePortalStripeCustomers(stripe, {
+          companyId: portalCompanyId, customerId, email: cust?.email || null,
+        });
+        if (!owned) return json({ error: "Could not start this payment; please try again" }, 503);
+        const reused = owned[0]?.id ?? null;
+        const candidateId = reused
+          ?? (await stripe.customers.create({ name: cust?.name, email: cust?.email || undefined, metadata: { customer_id: customerId } })).id;
         // Only while the invoice names no customer. Nothing else writes
         // stripe_customer_id on an existing invoice, so once one is stored it
         // stays stored.
         const { data: claimed, error: claimErr } = await supabase
           .from("invoices")
-          .update({ stripe_customer_id: sc.id })
+          .update({ stripe_customer_id: candidateId })
           .eq("id", invoice_id)
           .eq("company_id", portalCompanyId)
           .is("stripe_customer_id", null)
           .select("stripe_customer_id");
         if (claimErr) {
           console.error("[client-portal] could not store the Stripe customer on the invoice; no intent minted", {
-            companyId: portalCompanyId, customerId, invoiceId: invoice_id, unusedStripeCustomer: sc.id, error: claimErr,
+            companyId: portalCompanyId, customerId, invoiceId: invoice_id, candidateStripeCustomer: candidateId, error: claimErr,
           });
           return json({ error: "Could not start this payment; please try again" }, 503);
         }
         if (claimed && claimed.length > 0) {
-          // This request created that customer seconds ago and no one else has
-          // its id, so it has no intents and nothing on it can be clearing.
-          stripeCustomerId = sc.id;
-          listed = undefined;
+          // A customer this request created seconds ago has no intents and
+          // nothing on it can be clearing. A reused one may carry intents from
+          // other invoices or a second tab, so they are read.
+          stripeCustomerId = candidateId;
+          listed = reused ? await listPortalInvoiceIntents(stripe, stripeCustomerId, invoice) : undefined;
         } else {
           // A concurrent request (a second tab) stored its own customer first.
           // Use that one, never the customer just created, and read what is
@@ -1241,12 +1399,12 @@ Deno.serve(async (req) => {
             .maybeSingle();
           if (storedErr || !stored?.stripe_customer_id) {
             console.error("[client-portal] lost the Stripe customer claim and could not read the stored one; no intent minted", {
-              companyId: portalCompanyId, customerId, invoiceId: invoice_id, unusedStripeCustomer: sc.id, error: storedErr,
+              companyId: portalCompanyId, customerId, invoiceId: invoice_id, candidateStripeCustomer: candidateId, error: storedErr,
             });
             return json({ error: "Could not start this payment; please try again" }, 503);
           }
-          console.warn("[client-portal] another request stored this invoice's Stripe customer first; the one just created is unused", {
-            companyId: portalCompanyId, invoiceId: invoice_id, unusedStripeCustomer: sc.id,
+          console.warn("[client-portal] another request stored this invoice's Stripe customer first; using that one", {
+            companyId: portalCompanyId, invoiceId: invoice_id, candidateStripeCustomer: candidateId, reused: Boolean(reused),
           });
           stripeCustomerId = stored.stripe_customer_id;
           listed = await listPortalInvoiceIntents(stripe, stripeCustomerId, invoice);
@@ -1793,7 +1951,8 @@ Deno.serve(async (req) => {
     if (action === "list_quotes") {
       const { data, error } = await supabase
         .from("quotes")
-        .select("id, subject, status, amount_total, created_at, sent_at, location:locations(name, address, city, state, zip)")
+        // quote_number: the card shows the number the email and the office use (QT-23).
+        .select("id, quote_number, subject, status, amount_total, created_at, sent_at, location:locations(name, address, city, state, zip)")
         .eq("customer_id", customerId)
         .eq("company_id", portalCompanyId)
         // A draft is the office still working on it, and it was listed here, so
@@ -2392,11 +2551,16 @@ Deno.serve(async (req) => {
         });
         return json({ error: "Could not start this payment; please try again" }, 503);
       }
-      const list = cust?.email
-        ? await stripe.customers.list({ email: cust.email, limit: 1 })
-        : { data: [] as any[] };
-      const stripeCustomerId = list.data[0]?.id
-        || (await stripe.customers.create({ name: cust?.name, email: cust?.email || undefined })).id;
+      // The homeowner's own Stripe customer, not the first for the email
+      // (IP-46), and only one decline_quote's listing reads, so a declined
+      // quote's open deposit form is always found and cancelled (QT-02). See
+      // portalDepositStripeCustomer and listPortalQuoteDepositIntents.
+      const owned = await resolvePortalStripeCustomers(stripe, {
+        companyId: portalCompanyId, customerId, email: cust?.email || null,
+      });
+      if (!owned) return json({ error: "Could not start this payment; please try again" }, 503);
+      const stripeCustomerId = portalDepositStripeCustomer(owned, Boolean(cust?.email))
+        || (await stripe.customers.create({ name: cust?.name, email: cust?.email || undefined, metadata: { customer_id: customerId } })).id;
 
       // Credit-card surcharge (configurable in Admin → Settings; ACH stays fee-free)
       // Scoped by company_id, and the default is 0.
@@ -2972,7 +3136,10 @@ Deno.serve(async (req) => {
     }
 
     if (action === "create_request") {
-      const { title, description, work_order_type } = body as { title?: string; description?: string; work_order_type?: string };
+      // The type is not the homeowner's to pick: the office's list is the
+      // vocabulary, and "service" (the old default) was in none of its filters
+      // or badges, so a portal request could not be found by type (WO-17).
+      const { title, description } = body as { title?: string; description?: string };
       if (!title) return json({ error: "title required" }, 400);
       const { data, error } = await supabase
         .from("work_orders")
@@ -2984,7 +3151,7 @@ Deno.serve(async (req) => {
           customer_id: customerId,
           title,
           description: description || null,
-          work_order_type: work_order_type || "service",
+          work_order_type: PORTAL_REQUEST_WORK_ORDER_TYPE,
           status: "new",
         })
         .select()
@@ -3020,28 +3187,46 @@ Deno.serve(async (req) => {
         });
         return json({ error: "Could not load your saved payment methods; please try again" }, 503);
       }
-      if (!cust?.email) return json({ methods: [] });
-      const stripeCustomers = await stripe.customers.list({ email: cust.email, limit: 1 });
-      if (!stripeCustomers.data.length) return json({ methods: [] });
-      const pms = await stripe.paymentMethods.list({ customer: stripeCustomers.data[0].id, type: "card" });
-      const acct = await stripe.paymentMethods.list({ customer: stripeCustomers.data[0].id, type: "us_bank_account" });
-      const methods = [
-        ...pms.data.map((p) => ({
-          id: p.id,
-          type: "card",
-          brand: p.card?.brand,
-          last4: p.card?.last4,
-          exp_month: p.card?.exp_month,
-          exp_year: p.card?.exp_year,
-        })),
-        ...acct.data.map((p) => ({
-          id: p.id,
-          type: "bank",
-          bank_name: p.us_bank_account?.bank_name,
-          last4: p.us_bank_account?.last4,
-        })),
-      ];
-      return json({ methods });
+      // Every Stripe customer that is this homeowner's, and none that is only
+      // someone else's with the same email (IP-46). A card saved while paying an
+      // invoice sits on that invoice's customer, which the first customer for
+      // the email often is not.
+      const owned = await resolvePortalStripeCustomers(stripe, {
+        companyId: portalCompanyId, customerId, email: cust?.email || null,
+      });
+      if (!owned) return json({ error: "Could not load your saved payment methods; please try again" }, 503);
+      // Cards first, then banks, each method once however many owned customers
+      // it is read through.
+      const cards: Array<Record<string, unknown>> = [];
+      const banks: Array<Record<string, unknown>> = [];
+      const seenMethods = new Set<string>();
+      for (const { id } of owned) {
+        const pms = await stripe.paymentMethods.list({ customer: id, type: "card" });
+        const acct = await stripe.paymentMethods.list({ customer: id, type: "us_bank_account" });
+        for (const p of pms.data) {
+          if (seenMethods.has(p.id)) continue;
+          seenMethods.add(p.id);
+          cards.push({
+            id: p.id,
+            type: "card",
+            brand: p.card?.brand,
+            last4: p.card?.last4,
+            exp_month: p.card?.exp_month,
+            exp_year: p.card?.exp_year,
+          });
+        }
+        for (const p of acct.data) {
+          if (seenMethods.has(p.id)) continue;
+          seenMethods.add(p.id);
+          banks.push({
+            id: p.id,
+            type: "bank",
+            bank_name: p.us_bank_account?.bank_name,
+            last4: p.us_bank_account?.last4,
+          });
+        }
+      }
+      return json({ methods: [...cards, ...banks] });
     }
 
     // ── WALLET — create SetupIntent so the client can add a payment method ──
@@ -3062,9 +3247,14 @@ Deno.serve(async (req) => {
         return json({ error: "Could not start this; please try again" }, 503);
       }
       if (!cust?.email) return json({ error: "Customer email required to save a payment method" }, 400);
-      const list = await stripe.customers.list({ email: cust.email, limit: 1 });
-      const stripeCustomerId = list.data[0]?.id
-        || (await stripe.customers.create({ name: cust?.name || undefined, email: cust.email })).id;
+      // Saved onto a customer that is this homeowner's (IP-46); a new one is
+      // stamped with the CRM customer so it is never mistaken for another's.
+      const owned = await resolvePortalStripeCustomers(stripe, {
+        companyId: portalCompanyId, customerId, email: cust.email,
+      });
+      if (!owned) return json({ error: "Could not start this; please try again" }, 503);
+      const stripeCustomerId = owned[0]?.id
+        || (await stripe.customers.create({ name: cust?.name || undefined, email: cust.email, metadata: { customer_id: customerId } })).id;
       // Card and US bank account only, named, where this used to take every
       // method the connected account enables (IP-26). A saved Link or Cash App
       // method was recorded for the office as its raw type, and the office books
@@ -3171,12 +3361,18 @@ Deno.serve(async (req) => {
         });
         return json({ error: "Could not remove that payment method; please try again" }, 503);
       }
-      if (!cust?.email) return json({ error: "Not allowed" }, 403);
-      const list = await stripe.customers.list({ email: cust.email, limit: 1 });
-      const stripeCustomerId = list.data[0]?.id;
-      if (!stripeCustomerId) return json({ error: "Not allowed" }, 403);
+      // The method must be on a Stripe customer that is this homeowner's
+      // (IP-46). The first customer for the email was shared by every CRM
+      // customer with that email, so one could detach another's card. These
+      // are the same customers the wallet lists.
+      const owned = await resolvePortalStripeCustomers(stripe, {
+        companyId: portalCompanyId, customerId, email: cust?.email || null,
+      });
+      if (!owned) return json({ error: "Could not remove that payment method; please try again" }, 503);
       const pm = await stripe.paymentMethods.retrieve(payment_method_id);
-      if (pm.customer !== stripeCustomerId) return json({ error: "Not allowed" }, 403);
+      if (!(typeof pm.customer === "string" && owned.some((c) => c.id === pm.customer))) {
+        return json({ error: "Not allowed" }, 403);
+      }
       await stripe.paymentMethods.detach(payment_method_id);
       // And the office's copy (IP-26). A method saved in the portal is recorded
       // in customer_payment_methods now, so without this a method the homeowner

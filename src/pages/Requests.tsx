@@ -19,6 +19,7 @@ import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
 import { format } from "date-fns";
 import { STATUS_BADGE, STATUS_DOT } from "@/lib/status-colors";
+import { REQUEST_TYPE_CONFIG, WORK_ORDER_TYPES, canonicalWorkOrderType, requestTypeConfigFor } from "@/lib/request-types";
 import { parseDateOnly } from "@/lib/date-only";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { formatPhoneNumber } from "@/components/PhoneInput";
@@ -33,16 +34,6 @@ const displayPhone = (raw?: string | null) => {
     return formatPhoneNumber(raw);
   }
   return raw;
-};
-
-const requestTypeConfig: Record<string, { label: string; color: string; dot: string }> = {
-  "Service Call": { label: "Service Call", color: STATUS_BADGE.info, dot: STATUS_DOT.info },
-  "New Client Pool Inspection": { label: "New Client Pool Inspection", color: STATUS_BADGE.success, dot: STATUS_DOT.success },
-  "Paid Pool Inspection": { label: "Paid Pool Inspection", color: STATUS_BADGE.success, dot: STATUS_DOT.success },
-  "Plaster and Tile Inspection": { label: "Plaster and Tile Inspection", color: STATUS_BADGE.purple, dot: STATUS_DOT.purple },
-  "Repair": { label: "Repair", color: STATUS_BADGE.warning, dot: STATUS_DOT.warning },
-  "Pool Startup": { label: "Pool Startup", color: STATUS_BADGE.purple, dot: STATUS_DOT.purple },
-  "Filter Clean": { label: "Filter Clean", color: STATUS_BADGE.cyan, dot: STATUS_DOT.cyan },
 };
 
 const statusConfig: Record<string, { label: string; color: string; dot: string }> = {
@@ -108,6 +99,18 @@ export default function Requests() {
 
   // Compute an effective status client-side because the stored data only ever
   // holds "new" / "closed" — mirrors the Invoices page pattern.
+  // Types on loaded rows that are not in the shared list, offered as their raw
+  // text so every row stays reachable from the Type filter.
+  const extraTypes = useMemo(() => {
+    const known = new Set<string>(WORK_ORDER_TYPES);
+    const out = new Set<string>();
+    for (const r of requests) {
+      const raw = r.work_order_type;
+      if (raw && !canonicalWorkOrderType(raw) && !known.has(raw)) out.add(raw);
+    }
+    return [...out].sort((a, b) => a.localeCompare(b));
+  }, [requests]);
+
   const withEffective = useMemo(() => {
     const startOfToday = new Date();
     startOfToday.setHours(0, 0, 0, 0);
@@ -158,7 +161,10 @@ export default function Requests() {
     // "All" means all *active* work orders — archived ones stay out of the
     // working list and are only reachable via Status → Archived.
     else list = list.filter((r) => r._effectiveStatus !== "closed");
-    if (typeFilter !== "all") list = list.filter((r) => r.work_order_type === typeFilter);
+    // Read through the canonical spelling, so a legacy or differently-cased
+    // type (a portal request stored as "service") is found by its option
+    // (WO-17). A type outside the list is matched as its raw text.
+    if (typeFilter !== "all") list = list.filter((r) => (canonicalWorkOrderType(r.work_order_type) ?? r.work_order_type) === typeFilter);
     if (search.trim()) {
       const q = search.toLowerCase();
       list = list.filter(
@@ -449,8 +455,11 @@ export default function Requests() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All</SelectItem>
-                {Object.entries(requestTypeConfig).map(([key, cfg]) => (
+                {Object.entries(REQUEST_TYPE_CONFIG).map(([key, cfg]) => (
                   <SelectItem key={key} value={key}>{cfg.label}</SelectItem>
+                ))}
+                {extraTypes.map((t) => (
+                  <SelectItem key={t} value={t}>{t}</SelectItem>
                 ))}
               </SelectContent>
             </Select>
@@ -483,7 +492,7 @@ export default function Requests() {
         ) : (
           visibleRequests.map((req) => {
               const cfg = statusConfig[req._effectiveStatus] || statusConfig[req.status] || statusConfig.new;
-            const typeCfg = requestTypeConfig[req.work_order_type] || null;
+            const typeCfg = requestTypeConfigFor(req.work_order_type);
             return (
               <div
                 key={req.id}
@@ -620,7 +629,7 @@ export default function Requests() {
 
               visibleRequests.map((req) => {
                 const cfg = statusConfig[req._effectiveStatus] || statusConfig[req.status] || statusConfig.new;
-                const typeCfg = requestTypeConfig[req.work_order_type] || null;
+                const typeCfg = requestTypeConfigFor(req.work_order_type);
                 return (
                   <TableRow
                     key={req.id}

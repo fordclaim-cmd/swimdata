@@ -6,6 +6,7 @@ import {
   portalQuoteAnswerable,
   portalQuoteDepositOnFile,
   portalQuoteHidden,
+  portalQuoteListGroup,
 } from "../../../supabase/functions/_shared/portal-quote-answer";
 import { portalQuoteDepositStanding } from "../../../supabase/functions/_shared/quote-deposit-open";
 
@@ -86,5 +87,21 @@ describe("portalQuoteDepositOnFile: money that stops an online decline", () => {
     expect(portalQuoteDepositOnFile(Number.NaN, 0)).toBe(true);
     expect(portalQuoteDepositOnFile(0, undefined)).toBe(true);
     expect(portalQuoteDepositOnFile(Number.POSITIVE_INFINITY, 0)).toBe(true);
+  });
+});
+
+describe("portalQuoteListGroup: where the portal's quote list files a quote (QT-23)", () => {
+  it("a declined quote gets its own section instead of Awaiting Response", () => {
+    expect(portalQuoteListGroup("declined")).toBe("declined");
+    expect(portalQuoteListGroup("sent")).toBe("awaiting");
+    expect(portalQuoteListGroup("viewed")).toBe("awaiting");
+    expect(portalQuoteListGroup("approved")).toBe("approved");
+    expect(portalQuoteListGroup("converted")).toBe("converted");
+    expect(portalQuoteListGroup("accepted")).toBe("converted");
+    expect(portalQuoteListGroup("expired")).toBe("archived");
+    expect(portalQuoteListGroup("rejected")).toBe("archived");
+    expect(portalQuoteListGroup("archived")).toBe("archived");
+    expect(portalQuoteListGroup("DECLINED")).toBe("declined");
+    expect(portalQuoteListGroup(null)).toBe("awaiting");
   });
 });
