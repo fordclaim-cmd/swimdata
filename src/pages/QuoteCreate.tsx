@@ -27,11 +27,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Checkbox } from "@/components/ui/checkbox";
 import { Separator } from "@/components/ui/separator";
 import { MoneyInput } from "@/components/ui/money-input";
+import { QuantityInput } from "@/components/ui/quantity-input";
 import { toCents, toDollars, toNumber } from "@/lib/money";
 import { useToast } from "@/hooks/use-toast";
 import { removeStoredPaths } from "@/lib/storage-utils";
 import { tenantPath } from "@/lib/storage-paths";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
+import { reportDbError } from "@/lib/db-errors";
 import { useCompanyIdentity } from "@/lib/company";
 import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
 import { insertQuoteLineRows, replaceQuoteLineItems, type QuoteLineFields } from "@/lib/quote-line-items";
@@ -39,6 +41,8 @@ import { existingJobForQuote, isSecondJobForQuote, quoteWasConverted } from "@/l
 import { quoteTotalProblem } from "@/lib/quote-totals";
 // The one deposit rule every reader uses, edge functions included (QT-06).
 import { configuredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
+// The invoice's whole-cent line rule, so a quote line can always be invoiced (QT-30).
+import { lineAmountProblem, wholeCentLineAmount } from "../../supabase/functions/_shared/line-amount";
 
 let nextLineId = 1;
 function makeLineId() { return `li-${nextLineId++}`; }
@@ -79,7 +83,7 @@ function toLineFields(li: LineItem, i: number): QuoteLineFields {
     description: li.optional ? `[OPTIONAL] ${li.name}: ${li.description}` : `${li.name}: ${li.description}`,
     quantity: li.quantity,
     unit_amount: Math.round(li.unit_amount * 100),
-    amount: Math.round(li.quantity * li.unit_amount * 100),
+    amount: lineCents(li),
     sort_order: i,
     // The catalogue row this line came from. Null for a free-typed line,
     // which is legitimate — the job page renders an em dash for those
@@ -88,6 +92,17 @@ function toLineFields(li: LineItem, i: number): QuoteLineFields {
     // downstream by joining this id to products_services.unit_cost_cents.
     product_id: li.product_id,
   };
+}
+
+/**
+ * The line's amount in cents, from its whole-cent price. A quantity can be
+ * fractional (QT-30), so the amount is quantity times the rounded price, not a
+ * float product rounded late. The Math.round fallback only feeds what the form
+ * shows: save refuses a line that does not come to whole cents first.
+ */
+function lineCents(li: Pick<LineItem, "quantity" | "unit_amount">): number {
+  const unit = Math.round(li.unit_amount * 100);
+  return wholeCentLineAmount(li.quantity, unit) ?? Math.round(li.quantity * unit);
 }
 
 export default function QuoteCreate() {
@@ -273,9 +288,10 @@ export default function QuoteCreate() {
 
   const selectedCustomer = useMemo(() => customers.find(c => c.id === selectedCustomerId), [customers, selectedCustomerId]);
 
-  const subtotal = useMemo(() => lineItems.filter(li => !li.optional).reduce((s, li) => s + li.quantity * li.unit_amount, 0), [lineItems]);
+  // Summed from each line's own cents, so the total is exactly the lines saved.
+  const subtotalCents = useMemo(() => lineItems.filter(li => !li.optional).reduce((s, li) => s + lineCents(li), 0), [lineItems]);
+  const subtotal = subtotalCents / 100;
   const discountCents = Math.round(discountAmount * 100);
-  const subtotalCents = Math.round(subtotal * 100);
   const taxAmount = Math.round((subtotalCents - discountCents) * taxRate / 100);
   const totalCents = subtotalCents - discountCents + taxAmount;
 
@@ -425,6 +441,19 @@ export default function QuoteCreate() {
     const validItems = lineItems.filter(li => li.name.trim());
     if (validItems.length === 0) return;
 
+    // A fractional quantity is kept (QT-30), but a line whose quantity times
+    // price is not whole cents would be refused by manage-invoices when the job
+    // is invoiced, in these same words. Refused here, before anything is written.
+    const unbillable = validItems.findIndex(li => wholeCentLineAmount(li.quantity, Math.round(li.unit_amount * 100)) === null);
+    if (unbillable >= 0) {
+      toast({
+        title: lineAmountProblem(unbillable + 1),
+        description: "Change the quantity or the price so the line comes to an exact amount.",
+        variant: "destructive",
+      });
+      return;
+    }
+
     // What the quote row carries from the form, on the first save and on every
     // later one.
     const quoteFields = {
@@ -495,18 +524,42 @@ export default function QuoteCreate() {
     // from a later save that finishes a quote kept when its lines failed. Later
     // saves update this quote (and the SMS dialog targets it), the unmount
     // cleanup leaves its photos alone, and its work order is converted.
-    const completeFirstSave = async (quoteId: string, sent: boolean) => {
+    //
+    // It reports whether the work order is still open. Its update used to throw
+    // away the error and the row count, so a refused update left the work order
+    // open, where it could be converted into a second quote, under a "Quote
+    // saved" toast (XC-26). No neq('status','converted') fence: a work order
+    // already converted would then report itself as still open.
+    const completeFirstSave = async (quoteId: string, sent: boolean): Promise<{ workOrderStillOpen: boolean; error: unknown }> => {
       quoteSavedRef.current = true;
       lastSavedSnapshotRef.current = formSnapshot;
       setSavedQuoteId(quoteId);
       logActivity({ action: "created", entityType: "quote", entityId: quoteId, entityLabel: title || "Quote", metadata: { sent } });
       queryClient.invalidateQueries({ queryKey: ["quotes"] });
 
-      if (requestId) {
-        await supabase.from("work_orders").update({ status: "converted" as any }).eq("id", requestId);
-        invalidateWorkOrderRelated(queryClient, requestId);
-      }
+      if (!requestId) return { workOrderStillOpen: false, error: null };
+      const { data: convertedRows, error: convertError } = await supabase
+        .from("work_orders")
+        .update({ status: "converted" as any })
+        .eq("id", requestId)
+        .select("id");
+      invalidateWorkOrderRelated(queryClient, requestId);
+      return { workOrderStillOpen: !!convertError || (convertedRows?.length ?? 0) === 0, error: convertError };
     };
+
+    // The save's LAST toast when the work order could not be marked converted.
+    // Only one toast shows at a time (TOAST_LIMIT = 1), so a warning raised
+    // before the success toast would be replaced by it at once.
+    const workOrderStillOpenToast = (error: unknown) =>
+      toast({
+        title: "Quote saved, but the work order is still open",
+        description: error
+          ? reportDbError("work order convert", error, {
+              fallback: "The work order couldn't be marked as converted. Close it by hand so nobody converts it twice.",
+            })
+          : "The work order couldn't be marked as converted. Close it by hand so nobody converts it twice.",
+        variant: "destructive",
+      });
 
     // Takes back a first save whose lines failed, so no priced quote is left
     // with no lines and Save again inserts one quote, not a second beside it
@@ -612,16 +665,18 @@ export default function QuoteCreate() {
           if (!updated || updated.length === 0) {
             throw new Error("The quote was sent or changed elsewhere before these edits saved.");
           }
+          let workOrder: { workOrderStillOpen: boolean; error: unknown } = { workOrderStillOpen: false, error: null };
           if (lastSavedSnapshotRef.current === null) {
             // The kept quote is whole now: record it as created, as the insert does.
-            await completeFirstSave(savedQuoteId, markSent);
+            workOrder = await completeFirstSave(savedQuoteId, markSent);
           } else {
             lastSavedSnapshotRef.current = formSnapshot;
             quoteSavedRef.current = true;
             logActivity({ action: "updated", entityType: "quote", entityId: savedQuoteId, entityLabel: title || "Quote", metadata: { sent: markSent } });
             queryClient.invalidateQueries({ queryKey: ["quotes"] });
           }
-          toast({ title: markSent ? "Quote saved and marked sent" : "Quote saved" });
+          if (workOrder.workOrderStillOpen) workOrderStillOpenToast(workOrder.error);
+          else toast({ title: markSent ? "Quote saved and marked sent" : "Quote saved" });
         } else if (!callerContinues) {
           toast({ title: "Quote saved" });
         }
@@ -675,13 +730,17 @@ export default function QuoteCreate() {
           .select("id");
         if (markErr || !marked || marked.length === 0) {
           // The quote and its lines are stored; only the status is not.
-          await completeFirstSave(quote.id, false);
-          throw new Error("The quote was saved as a draft but not marked sent. Press Mark as Awaiting Response again.");
+          const { workOrderStillOpen } = await completeFirstSave(quote.id, false);
+          throw new Error(
+            "The quote was saved as a draft but not marked sent. Press Mark as Awaiting Response again." +
+              (workOrderStillOpen ? " The work order is still open too; close it by hand." : ""),
+          );
         }
       }
 
-      await completeFirstSave(quote.id, markSent);
-      toast({ title: markSent ? "Quote created and sent" : "Quote saved as draft" });
+      const workOrder = await completeFirstSave(quote.id, markSent);
+      if (workOrder.workOrderStillOpen) workOrderStillOpenToast(workOrder.error);
+      else toast({ title: markSent ? "Quote created and sent" : "Quote saved as draft" });
 
       if (!stayOnPage) navigate("/quotes");
       return quote.id as string;
@@ -829,6 +888,7 @@ export default function QuoteCreate() {
               <LineItemPickerSheet
                 open={addLineItemOpen}
                 onOpenChange={setAddLineItemOpen}
+                allowDecimalQuantity
                 onItemsSelected={(items) => {
                   setLineItems((prev) => [
                     ...prev.filter(li => li.name),
@@ -1417,10 +1477,10 @@ function LineItemRow({
         </div>
         <div>
           <Label className="text-xs text-muted-foreground">Quantity</Label>
-          <Input
-            type="number" min={1}
+          {/* Decimals are kept: parseInt saved 1.5 hours as 1 (QT-30). */}
+          <QuantityInput
             value={item.quantity}
-            onChange={e => onUpdate("quantity", parseInt(e.target.value) || 1)}
+            onChange={q => onUpdate("quantity", q)}
             className="mt-1 h-11 text-center"
           />
         </div>
@@ -1437,7 +1497,7 @@ function LineItemRow({
         <div>
           <Label className="text-xs text-muted-foreground">Total</Label>
           <Input
-            value={`$${(item.quantity * item.unit_amount).toFixed(2)}`}
+            value={`$${(lineCents(item) / 100).toFixed(2)}`}
             disabled
             className="mt-1 h-11 bg-muted/30 text-foreground font-medium"
           />

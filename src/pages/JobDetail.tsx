@@ -26,6 +26,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
 import { useCompany } from "@/hooks/useCompany";
 import { useToast } from "@/hooks/use-toast";
+import { PRINT_UNAVAILABLE_TOAST, printCurrentPage } from "@/lib/print-document";
 import { useKeyboardVisible } from "@/hooks/useKeyboardVisible";
 import { logActivity } from "@/lib/activity-log";
 import { paginateAll } from "@/lib/paginate";
@@ -1507,7 +1508,8 @@ export default function JobDetail() {
           downloadCostsCsv();
           return;
         case "print_pdf":
-          window.print();
+          // The iOS app ignores window.print(), so say so there (XC-28).
+          if (printCurrentPage() === "unavailable") toast(PRINT_UNAVAILABLE_TOAST);
           return;
         case "view_as_client":
           setClientPreviewOpen(true);
@@ -1537,7 +1539,7 @@ export default function JobDetail() {
           return;
       }
     },
-    [job, navigate, handleReopen, downloadCostsCsv, trashed, refuseWhileTrashed],
+    [job, navigate, handleReopen, downloadCostsCsv, trashed, refuseWhileTrashed, toast],
   );
 
   /* ── Loading / not found / failed ─────────────────────────────────────── */

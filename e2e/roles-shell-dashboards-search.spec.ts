@@ -1687,10 +1687,6 @@ test.describe("iOS shell print and download", () => {
   test("Print or Save PDF on a quote tells the person something when no print window opens", async ({
     signedIn: owner,
   }) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-roles-shell-dashboards-search-36: in the iOS app Print or Save PDF on a quote gets no window from window.open and returns without printing, sharing or saying anything",
-    );
     const tag = newTag();
     const customer = await seedCustomer(owner, tag);
     const quote = await seedRow<QuoteRow>(owner, "quotes", QUOTE_COLS, {
@@ -1713,8 +1709,9 @@ test.describe("iOS shell print and download", () => {
     await more.click();
     await owner.getByRole("menuitem", { name: "Print or Save PDF" }).click();
 
-    // The path under test ran: it asked for a _blank window.
-    await expect.poll(async () => (await readSpy(owner)).opens.length, { timeout: 5_000 }).toBeGreaterThan(0);
+    // No window.open precondition here: the fix deliberately never opens a
+    // _blank window inside the app. The poll below (prints + shares + toasts)
+    // is what proves the click landed and was answered.
     await expect
       .poll(
         async () => {
@@ -1779,10 +1776,6 @@ test.describe("iOS shell print and download", () => {
   test("the phone job and invoice print entries do not rely on window.print, which the iOS app ignores", async ({
     signedIn: owner,
   }) => {
-    test.fail(
-      test.info().project.name === "mobile",
-      "Known bug T-roles-shell-dashboards-search-38: in the iOS app the job's Print or Save PDF and the invoice's Print / PDF call window.print(), which does nothing there",
-    );
     test.setTimeout(150_000);
     const tag = newTag();
     const customer = await seedCustomer(owner, tag);

@@ -35,3 +35,24 @@ export function billableQuoteLines<T extends { description: string | null }>(
 ): T[] {
   return (lines ?? []).filter((line) => !isOptionalQuoteLine(line.description));
 }
+
+/**
+ * A quote line's stored description, `${optional ? "[OPTIONAL] " : ""}${name}: ${description}`,
+ * back as its parts. The prefix is removed with slice(), never replace(), so a
+ * second "[OPTIONAL] " inside the description body survives, and the split is
+ * on the first ": " so a name like "Pump 2:1 Ratio" stays whole. This is the
+ * rule JobDetail's parseLineDescription already follows; the printed quote
+ * (QT-31) reads it from here.
+ */
+export function splitQuoteLineDescription(raw: string | null | undefined): {
+  name: string;
+  description: string;
+  optional: boolean;
+} {
+  let text = raw ?? "";
+  const optional = isOptionalQuoteLine(text);
+  if (optional) text = text.slice(OPTIONAL_QUOTE_LINE_PREFIX.length);
+  const idx = text.indexOf(": ");
+  if (idx < 0) return { name: text, description: "", optional };
+  return { name: text.slice(0, idx), description: text.slice(idx + 2), optional };
+}

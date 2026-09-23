@@ -450,3 +450,41 @@ describe("QuoteDetail line editor has no text-only line (QT-27)", () => {
     expect(screen.queryByRole("button", { name: "Add Text" })).toBeNull();
   });
 });
+
+describe("QuoteDetail line editor quantity (QT-30)", () => {
+  it("a quantity of 2.5 at $100.00 is saved as 2.5, amount 25000, and the total follows", async () => {
+    servePage(QUOTE);
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    const qty = screen.getAllByRole("spinbutton")[0];
+    await user.clear(qty);
+    await user.type(qty, "2.5");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(titles()).toContain("Line items updated"));
+
+    const insert = fakeSupabase.writes("quote_line_items").find((c) => c.op === "insert");
+    expect((insert?.payload as Row[])[0]).toMatchObject({ quantity: 2.5, unit_amount: 10000, amount: 25000 });
+    expect(fakeSupabase.writes("quotes")[0].payload).toMatchObject({ amount_total: 30000 });
+  });
+
+  it("a line that does not come to whole cents is refused before anything is written", async () => {
+    servePage(QUOTE);
+    const user = userEvent.setup();
+    renderPage();
+    await openEditor(user);
+
+    const qty = screen.getAllByRole("spinbutton")[0];
+    await user.clear(qty);
+    await user.type(qty, "1.005");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(toasts.calls).toContainEqual(
+        expect.objectContaining({ title: "Line 1: quantity times price must come to a whole number of cents.", variant: "destructive" }),
+      ),
+    );
+    expect(fakeSupabase.writes()).toEqual([]);
+  });
+});

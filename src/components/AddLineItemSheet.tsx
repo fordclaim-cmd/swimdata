@@ -12,6 +12,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import { reportDbError } from "@/lib/db-errors";
+import { toNumber } from "@/lib/money";
 import { format } from "date-fns";
 
 interface AddLineItemSheetProps {
@@ -27,9 +28,15 @@ interface AddLineItemSheetProps {
     /** The catalog row saved from this sheet, or null when none was saved. */
     product_id: string | null;
   }) => void;
+  /**
+   * Keep a fractional quantity (1.5) instead of truncating it. Quotes take
+   * decimals (QT-30); the invoice and job forms take whole units by design
+   * (e2e/invoices-office.spec.ts), so they leave this off and keep parseInt.
+   */
+  allowDecimalQuantity?: boolean;
 }
 
-export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLineItemSheetProps) {
+export default function AddLineItemSheet({ open, onOpenChange, onSave, allowDecimalQuantity = false }: AddLineItemSheetProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
@@ -68,7 +75,11 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLine
     setSaving(true);
 
     const parsedPrice = parseFloat(unitPrice) || 0;
-    const parsedQty = parseInt(quantity) || 1;
+    let parsedQty = parseInt(quantity) || 1;
+    if (allowDecimalQuantity) {
+      const typed = toNumber(quantity, Number.NaN);
+      parsedQty = Number.isFinite(typed) && typed > 0 ? typed : 1;
+    }
 
     // The catalog row this line becomes, so the form can link the line to it
     // (QT-13). Null when the switch is off or the catalog refused the row.
@@ -194,8 +205,9 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLine
             <div className="relative">
               <Input
                 type="number"
-                inputMode="numeric"
-                min="1"
+                inputMode={allowDecimalQuantity ? "decimal" : "numeric"}
+                step={allowDecimalQuantity ? "any" : undefined}
+                min={allowDecimalQuantity ? "0" : "1"}
                 value={quantity}
                 onChange={(e) => setQuantity(e.target.value)}
                 placeholder="1"

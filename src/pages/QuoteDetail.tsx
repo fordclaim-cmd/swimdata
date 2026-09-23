@@ -27,6 +27,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { MoneyInput } from "@/components/ui/money-input";
+import { QuantityInput } from "@/components/ui/quantity-input";
 import { toCents, toDollars, toNumber } from "@/lib/money";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger, DropdownMenuLabel } from "@/components/ui/dropdown-menu";
@@ -49,14 +50,20 @@ import { removeStoredPaths } from "@/lib/storage-utils";
 // The one deposit rule every reader uses, edge functions included (QT-06).
 import { configuredDepositCents, requiredDepositCents } from "../../supabase/functions/_shared/quote-deposit";
 import { billableQuoteLines } from "../../supabase/functions/_shared/quote-lines";
+// The invoice's whole-cent line rule, so a quote line can always be invoiced (QT-30).
+import { lineAmountProblem, wholeCentLineAmount } from "../../supabase/functions/_shared/line-amount";
 import {
   DEPOSIT_DESCRIPTION_PREFILTER,
   depositDescriptionMatcher,
 } from "../../supabase/functions/_shared/deposit-matcher";
+// The paid-figure rule Collect Deposit and the edge functions apply (QT-32).
+import { reconcileDepositPaid } from "../../supabase/functions/_shared/deposit-reconciliation";
 import { quoteDeleteBlocker } from "@/lib/quote-delete";
 import { existingJobForQuote, isSecondJobForQuote, quoteWasConverted } from "@/lib/quote-conversion";
 import { quoteTotalProblem } from "@/lib/quote-totals";
 import { STATUS_BADGE } from "@/lib/status-colors";
+import { buildQuotePrintHtml } from "@/lib/quote-print";
+import { PRINT_UNAVAILABLE_TOAST, printHtmlDocument } from "@/lib/print-document";
 
 interface EditLineItem {
   id: string;
@@ -81,6 +88,17 @@ interface EditLineItem {
   product_id: string | null;
 }
 
+/**
+ * The line's amount in cents, from its whole-cent price. A quantity can be
+ * fractional (QT-30), so the amount is quantity times the rounded price, not a
+ * float product rounded late. The Math.round fallback only feeds what the
+ * editor shows: Save refuses a line that does not come to whole cents first.
+ */
+function lineCents(li: Pick<EditLineItem, "quantity" | "unit_amount">): number {
+  const unit = Math.round(li.unit_amount * 100);
+  return wholeCentLineAmount(li.quantity, unit) ?? Math.round(li.quantity * unit);
+}
+
 export default function QuoteDetail() {
   const { id } = useParams<{ id: string }>();
   const { isAdmin, isManager, user, companyId } = useAuth();
@@ -92,7 +110,6 @@ export default function QuoteDetail() {
   const [acting, setActing] = useState(false);
   const [smsDialogOpen, setSmsDialogOpen] = useState(false);
   const [emailDialogOpen, setEmailDialogOpen] = useState(false);
-  const printRef = useRef<HTMLDivElement>(null);
   const [clientPreviewOpen, setClientPreviewOpen] = useState(false);
 
   // Inline editing states
@@ -169,7 +186,7 @@ export default function QuoteDetail() {
   const { data: docSettings } = useQuery({
     queryKey: ["document-settings-for-quote-detail"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("document_settings").select("quote_deposit_language, quote_show_qty, quote_show_unit_price, quote_show_total_cost, quote_show_totals_footer, quote_refer_as_estimate, quote_show_signature_line").maybeSingle();
+      const { data, error } = await supabase.from("document_settings").select("quote_deposit_language, quote_show_qty, quote_show_unit_price, quote_show_total_cost, quote_show_totals_footer, quote_refer_as_estimate, quote_show_signature_line, style_show_company_name").maybeSingle();
       if (error) throw error;
       return data;
     },
@@ -198,9 +215,34 @@ export default function QuoteDetail() {
   const { name: tenantName } = useCompanyIdentity();
   const quoteFromName = tenantName || "us";
 
-  // Invoices carry no quote_id, so the deposit ledger lives on the quote row
-  // itself (quotes.deposit_paid_cents) rather than on a list of invoices.
-  const totalDepositPaidCents = Number(quote?.deposit_paid_cents || 0);
+  // The deposit invoices that may belong to this quote. Invoices carry no
+  // quote_id, so they are found by description, exactly as Collect Deposit
+  // finds them: the same key, columns and prefilter, so the two screens share
+  // one cached answer.
+  const { data: depositInvoices, isError: depositInvoicesFailed } = useQuery({
+    queryKey: ["quote-deposit-invoices", id, quote?.customer_id],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("invoices")
+        .select("amount_paid, status, description")
+        .eq("customer_id", quote.customer_id)
+        .ilike("description", DEPOSIT_DESCRIPTION_PREFILTER);
+      if (error) throw error;
+      return (data ?? []) as Array<{ amount_paid: number | null; status: string | null; description: string | null }>;
+    },
+    enabled: canAccess && !!quote?.customer_id,
+  });
+
+  // What has been paid towards the deposit, by the rule Collect Deposit, the
+  // portal and collect-deposit use (QT-32). The ledger on the quote row alone
+  // missed a paid deposit invoice whose ledger credit was lost, and kept
+  // counting one that was refunded. Until the invoices are read, or if they
+  // can't be, this is the ledger figure; it is only ever displayed.
+  const isThisQuotesDeposit = quote ? depositDescriptionMatcher(quote.id, quote.quote_number) : () => false;
+  const totalDepositPaidCents = reconcileDepositPaid(
+    quote?.deposit_paid_cents,
+    (depositInvoices ?? []).filter((i) => isThisQuotesDeposit(i.description)),
+  ).paidCents;
 
   const { data: allProfiles = [] } = useQuery({
     queryKey: ["route-techs"],
@@ -212,9 +254,10 @@ export default function QuoteDetail() {
   });
 
   // ─── Computed totals for edit mode ───
-  const editSubtotal = useMemo(() => editLineItems.filter(li => !li.optional).reduce((s, li) => s + li.quantity * li.unit_amount, 0), [editLineItems]);
+  // Summed from each line's own cents, so the total is exactly the lines saved.
+  const editSubtotalCents = useMemo(() => editLineItems.filter(li => !li.optional).reduce((s, li) => s + lineCents(li), 0), [editLineItems]);
+  const editSubtotal = editSubtotalCents / 100;
   const editDiscountCents = Math.round(editDiscount * 100);
-  const editSubtotalCents = Math.round(editSubtotal * 100);
   const editTaxAmount = Math.round((editSubtotalCents - editDiscountCents) * editTaxRate / 100);
   const editTotalCents = editSubtotalCents - editDiscountCents + editTaxAmount;
 
@@ -236,6 +279,7 @@ export default function QuoteDetail() {
     queryClient.invalidateQueries({ queryKey: ["quote", id] });
     queryClient.invalidateQueries({ queryKey: ["quote-line-items", id] });
     queryClient.invalidateQueries({ queryKey: ["quote-deposit-payments", id] });
+    queryClient.invalidateQueries({ queryKey: ["quote-deposit-invoices", id] });
     queryClient.invalidateQueries({ queryKey: ["quotes"] });
   };
 
@@ -327,6 +371,18 @@ export default function QuoteDetail() {
   };
 
   const handleSaveLineItems = async () => {
+    // A fractional quantity is kept (QT-30), but a line whose quantity times
+    // price is not whole cents would be refused by manage-invoices when the job
+    // is invoiced, in these same words. Refused before anything is written.
+    const unbillable = editLineItems.findIndex(li => wholeCentLineAmount(li.quantity, Math.round(li.unit_amount * 100)) === null);
+    if (unbillable >= 0) {
+      toast({
+        title: lineAmountProblem(unbillable + 1),
+        description: "Change the quantity or the price so the line comes to an exact amount.",
+        variant: "destructive",
+      });
+      return;
+    }
     // A discount can take a quote to $0, never below (QT-15). The same refusal
     // as the new-quote form, before anything is uploaded or written.
     const totalProblem = quoteTotalProblem(editSubtotalCents, editDiscountCents, editTotalCents);
@@ -364,7 +420,7 @@ export default function QuoteDetail() {
           description: desc,
           quantity: li.quantity,
           unit_amount: Math.round(li.unit_amount * 100),
-          amount: Math.round(li.quantity * li.unit_amount * 100),
+          amount: lineCents(li),
           sort_order: idx,
           // Preserved across the line replacement below. No cost is written
           // here — quote_line_items has no cost column; cost is resolved
@@ -447,7 +503,8 @@ export default function QuoteDetail() {
         id: li.id,
         name,
         description,
-        quantity: li.quantity,
+        // numeric in the database, so it can arrive as a string.
+        quantity: Number(li.quantity),
         unit_amount: li.unit_amount / 100, // stored as cents
         optional,
         image_url: li.image_url || null,
@@ -763,57 +820,6 @@ export default function QuoteDetail() {
     }
   };
 
-  const handlePrintPDF = () => {
-    const content = printRef.current;
-    if (!content) return;
-    const printWindow = window.open("", "_blank");
-    if (!printWindow) return;
-    const esc = (s: any) =>
-      String(s ?? "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
-    printWindow.document.write(`
-      <html><head><title>Quote - ${esc(quote?.subject || "Quote")}</title>
-      <style>
-        body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; padding: 40px; color: #1a1a1a; }
-        table { width: 100%; border-collapse: collapse; margin: 20px 0; }
-        th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #e5e5e5; }
-        th { background: #f5f5f5; font-size: 12px; font-weight: 600; text-transform: uppercase; }
-        .text-right { text-align: right; }
-        .header { display: flex; justify-content: space-between; margin-bottom: 30px; }
-        .title { font-size: 28px; font-weight: 700; }
-        .meta { color: #666; font-size: 14px; }
-        .total-row { font-weight: 700; font-size: 16px; }
-        .section { margin-bottom: 20px; }
-        .section h3 { font-size: 13px; font-weight: 600; color: #888; margin-bottom: 6px; }
-        @media print { body { padding: 20px; } }
-      </style></head><body>
-      <div class="header">
-        <div><div class="title">Quote</div><div class="meta">${esc(quote?.subject || "")}</div></div>
-        <div class="meta">${format(new Date(quote?.created_at), "MMM d, yyyy")}</div>
-      </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-bottom:30px">
-        <div class="section"><h3>Client</h3>${quote?.customers?.customer_type === "commercial" && quote?.customers?.business_name ? `<div><strong>${esc(quote.customers.business_name)}</strong></div>` : ""}<div>${esc(quote?.customers?.name || "")}</div><div>${esc(quote?.customers?.email || "")}</div><div>${esc(quote?.customers?.phone || "")}</div></div>
-        <div class="section"><h3>Property</h3><div>${esc(quote?.locations?.name || "")}</div><div>${esc(quote?.locations?.address || "")}</div></div>
-      </div>
-      <table><thead><tr><th>Description</th><th>Qty</th><th class="text-right">Unit Price</th><th class="text-right">Total</th></tr></thead><tbody>
-      ${lineItems.map(li => `<tr><td>${esc(li.description)}</td><td>${esc(li.quantity)}</td><td class="text-right">${formatCents(li.unit_amount)}</td><td class="text-right">${formatCents(li.amount)}</td></tr>`).join("")}
-      </tbody></table>
-      <div style="text-align:right;margin-top:20px">
-        ${quote?.discount_amount > 0 ? `<div>Discount: -${formatCents(quote.discount_amount)}</div>` : ""}
-        ${quote?.tax_rate > 0 ? `<div>Tax (${quote.tax_rate}%): ${formatCents(Math.round(quote.amount_total * quote.tax_rate / (100 + quote.tax_rate)))}</div>` : ""}
-        <div class="total-row">Total: ${formatCents(quote?.amount_total || 0)}</div>
-      </div>
-      ${quote?.notes ? `<div style="margin-top:30px;padding:16px;background:#f9f9f9;border-radius:8px"><strong>Notes:</strong><br/>${esc(quote.notes)}</div>` : ""}
-      </body></html>
-    `);
-    printWindow.document.close();
-    printWindow.print();
-  };
-
   if (isLoading) return <div className="flex min-h-[50vh] items-center justify-center"><div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" /></div>;
   if (!quote) return <div className="text-center py-20 text-muted-foreground">Quote not found</div>;
 
@@ -829,6 +835,10 @@ export default function QuoteDetail() {
   // delete a quote (QT-28).
   const canDeleteQuote = isAdmin && !quoteDeleteBlocker(quote);
   const depositMode = quote.deposit_mode || "none";
+  // The row is read with select("*"), so the key is there exactly when the
+  // held quotes.salesperson_id migration has been applied. Nothing may name the
+  // column in a select or filter before then: PostgREST would refuse it.
+  const hasSalespersonColumn = Object.prototype.hasOwnProperty.call(quote, "salesperson_id");
   const depositAmountCents = requiredDepositCents(quote) ?? 0;
 
   const quoteNumber =
@@ -836,6 +846,50 @@ export default function QuoteDetail() {
       ? String((quote as any).quote_number).padStart(3, "0")
       : (id?.slice(0, 8).toUpperCase() || "");
   const docLabel = docSettings?.quote_refer_as_estimate ? "Estimate" : "Quote";
+
+  // The printed quote is built from the same facts the page shows (QT-31): line
+  // names without the "[OPTIONAL] " prefix, the document settings, the company,
+  // the deposit, what has been paid and the contract. In the iOS app there is
+  // no print window, so it is shared as a file instead (XC-28).
+  const handlePrintPDF = async () => {
+    const html = buildQuotePrintHtml({
+      docLabel,
+      quoteNumber,
+      subject: quote.subject ?? null,
+      createdAt: quote.created_at ?? null,
+      companyName: tenantName || "",
+      showCompanyName: docSettings?.style_show_company_name !== false,
+      customer: quote.customers ?? null,
+      location: quote.locations ?? null,
+      lines: lineItems,
+      show: {
+        qty: docSettings?.quote_show_qty !== false,
+        unitPrice: docSettings?.quote_show_unit_price !== false,
+        lineTotal: docSettings?.quote_show_total_cost !== false,
+        totalsFooter: docSettings?.quote_show_totals_footer !== false,
+      },
+      discountCents: Number(quote.discount_amount) || 0,
+      taxRate: Number(quote.tax_rate) || 0,
+      amountTotalCents: Number(quote.amount_total) || 0,
+      depositMode,
+      depositAmountCents,
+      depositLanguage: docSettings?.quote_deposit_language ?? null,
+      depositPaidCents: totalDepositPaidCents,
+      notes: quote.notes ?? null,
+      contractText: quote.contract_text ?? null,
+    });
+    const outcome = await printHtmlDocument(html, `${docLabel}-${quoteNumber}.html`);
+    if (outcome === "blocked") {
+      toast({
+        title: "Print window blocked",
+        description: "Allow pop-ups for this site, then choose Print or Save PDF again.",
+        variant: "destructive",
+      });
+    } else if (outcome === "unavailable") {
+      toast(PRINT_UNAVAILABLE_TOAST);
+    }
+    // "shared": the share sheet itself is the feedback.
+  };
 
   return (
     <div className="min-h-screen bg-background pb-20">
@@ -1028,7 +1082,7 @@ export default function QuoteDetail() {
 
       <div className="w-full px-4 md:px-6 py-6 grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-6">
         {/* Main content */}
-        <div className="space-y-6" ref={printRef}>
+        <div className="space-y-6">
 
           {/* Client card + meta */}
            <Card>
@@ -1089,68 +1143,75 @@ export default function QuoteDetail() {
                     <span className="text-muted-foreground">{docLabel} #</span>
                     <span className="font-medium">{quoteNumber}</span>
                   </div>
-                  {/* Sales Person */}
-                  <div className="flex justify-between items-center">
-                    <span className="text-muted-foreground">Sales person</span>
-                    {isDraft ? (
-                      <Select
-                        value={quote.created_by || ""}
-                        onValueChange={async (val) => {
-                          await saveField({ created_by: val });
-                        }}
-                      >
-                        <SelectTrigger className="w-[180px] h-7 text-sm border-none shadow-none px-0 justify-end">
-                          <SelectValue placeholder="Assign">
-                            {(() => {
-                              const p = allProfiles.find((p: any) => p.user_id === quote.created_by);
-                              if (!p) return "Assign";
-                              return (
-                                <span className="flex items-center gap-1.5">
-                                  <Avatar className="h-4 w-4">
-                                    <AvatarFallback className="text-[8px] bg-primary/10 text-primary">
+                  {/* Sales person. It used to show and save quotes.created_by, which
+                      is who saved the quote: the Quotes list filters "Created by"
+                      on it, so picking a sales person rewrote the creator and moved
+                      the quote in that filter (QT-29). It has its own column,
+                      salesperson_id, and the row is offered only once the row
+                      carries it, i.e. once migration 20260923120000 is applied. */}
+                  {hasSalespersonColumn && (
+                    <div className="flex justify-between items-center">
+                      <span className="text-muted-foreground">Sales person</span>
+                      {isDraft ? (
+                        <Select
+                          value={quote.salesperson_id || ""}
+                          onValueChange={async (val) => {
+                            await saveField({ salesperson_id: val });
+                          }}
+                        >
+                          <SelectTrigger className="w-[180px] h-7 text-sm border-none shadow-none px-0 justify-end">
+                            <SelectValue placeholder="Assign">
+                              {(() => {
+                                const p = allProfiles.find((p: any) => p.user_id === quote.salesperson_id);
+                                if (!p) return "Assign";
+                                return (
+                                  <span className="flex items-center gap-1.5">
+                                    <Avatar className="h-4 w-4">
+                                      <AvatarFallback className="text-[8px] bg-primary/10 text-primary">
+                                        {p.full_name?.split(" ").map((n: string) => n[0]).join("").slice(0, 2)}
+                                      </AvatarFallback>
+                                    </Avatar>
+                                    {p.full_name}
+                                  </span>
+                                );
+                              })()}
+                            </SelectValue>
+                          </SelectTrigger>
+                          <SelectContent>
+                            {allProfiles.map((p: any) => (
+                              <SelectItem key={p.user_id} value={p.user_id}>
+                                <span className="flex items-center gap-2">
+                                  <Avatar className="h-5 w-5">
+                                    <AvatarFallback className="text-[10px] bg-primary/10 text-primary">
                                       {p.full_name?.split(" ").map((n: string) => n[0]).join("").slice(0, 2)}
                                     </AvatarFallback>
                                   </Avatar>
                                   {p.full_name}
                                 </span>
-                              );
-                            })()}
-                          </SelectValue>
-                        </SelectTrigger>
-                        <SelectContent>
-                          {allProfiles.map((p: any) => (
-                            <SelectItem key={p.user_id} value={p.user_id}>
-                              <span className="flex items-center gap-2">
-                                <Avatar className="h-5 w-5">
-                                  <AvatarFallback className="text-[10px] bg-primary/10 text-primary">
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      ) : (
+                        <span className="flex items-center gap-1.5">
+                          {(() => {
+                            const p = allProfiles.find((p: any) => p.user_id === quote.salesperson_id);
+                            if (!p) return <span className="text-muted-foreground">—</span>;
+                            return (
+                              <>
+                                <Avatar className="h-4 w-4">
+                                  <AvatarFallback className="text-[8px] bg-primary/10 text-primary">
                                     {p.full_name?.split(" ").map((n: string) => n[0]).join("").slice(0, 2)}
                                   </AvatarFallback>
                                 </Avatar>
-                                {p.full_name}
-                              </span>
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    ) : (
-                      <span className="flex items-center gap-1.5">
-                        {(() => {
-                          const p = allProfiles.find((p: any) => p.user_id === quote.created_by);
-                          if (!p) return <span className="text-muted-foreground">—</span>;
-                          return (
-                            <>
-                              <Avatar className="h-4 w-4">
-                                <AvatarFallback className="text-[8px] bg-primary/10 text-primary">
-                                  {p.full_name?.split(" ").map((n: string) => n[0]).join("").slice(0, 2)}
-                                </AvatarFallback>
-                              </Avatar>
-                              <span className="font-medium">{p.full_name}</span>
-                            </>
-                          );
-                        })()}
-                      </span>
-                    )}
-                  </div>
+                                <span className="font-medium">{p.full_name}</span>
+                              </>
+                            );
+                          })()}
+                        </span>
+                      )}
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <span className="text-muted-foreground">Created</span>
                     <span>{format(new Date(quote.created_at), "MMM dd, yyyy")}</span>
@@ -1196,6 +1257,9 @@ export default function QuoteDetail() {
                       <span className="text-muted-foreground">Deposit Remaining</span>
                       <span className="font-semibold">{formatCents(depositAmountCents - totalDepositPaidCents)}</span>
                     </div>
+                  )}
+                  {!editingLineItems && depositInvoicesFailed && (depositMode === "deposit" || totalDepositPaidCents > 0) && (
+                    <p className="text-xs text-muted-foreground">Deposit invoices couldn't be checked; this may be out of date.</p>
                   )}
                   {quote.valid_until && (
                     <div className="flex justify-between">
@@ -1895,10 +1959,10 @@ function EditableLineItemRow({
         </div>
         <div>
           <Label className="text-xs text-muted-foreground">Quantity</Label>
-          <Input
-            type="number" min={1}
+          {/* Decimals are kept: parseInt saved 2.5 as 2 (QT-30). */}
+          <QuantityInput
             value={item.quantity}
-            onChange={e => onUpdate("quantity", parseInt(e.target.value) || 1)}
+            onChange={q => onUpdate("quantity", q)}
             className="mt-1 h-11 text-center"
           />
         </div>
@@ -1915,7 +1979,7 @@ function EditableLineItemRow({
         <div>
           <Label className="text-xs text-muted-foreground">Total</Label>
           <Input
-            value={`$${(item.quantity * item.unit_amount).toFixed(2)}`}
+            value={`$${(lineCents(item) / 100).toFixed(2)}`}
             disabled
             className="mt-1 h-11 bg-muted/30 text-foreground font-medium"
           />

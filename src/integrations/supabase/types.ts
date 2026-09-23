@@ -4789,6 +4789,7 @@ export type Database = {
           property_id: string | null
           quote_number: number | null
           rejected_at: string | null
+          salesperson_id: string | null
           sent_at: string | null
           status: Database["public"]["Enums"]["quote_status"]
           subject: string | null
@@ -4823,6 +4824,7 @@ export type Database = {
           property_id?: string | null
           quote_number?: number | null
           rejected_at?: string | null
+          salesperson_id?: string | null
           sent_at?: string | null
           status?: Database["public"]["Enums"]["quote_status"]
           subject?: string | null
@@ -4857,6 +4859,7 @@ export type Database = {
           property_id?: string | null
           quote_number?: number | null
           rejected_at?: string | null
+          salesperson_id?: string | null
           sent_at?: string | null
           status?: Database["public"]["Enums"]["quote_status"]
           subject?: string | null
@@ -4910,6 +4913,13 @@ export type Database = {
             isOneToOne: false
             referencedRelation: "v_property_water"
             referencedColumns: ["company_id", "property_id"]
+          },
+          {
+            foreignKeyName: "quotes_salesperson_same_tenant"
+            columns: ["company_id", "salesperson_id"]
+            isOneToOne: false
+            referencedRelation: "profiles"
+            referencedColumns: ["company_id", "id"]
           },
           {
             foreignKeyName: "quotes_work_order_same_tenant"

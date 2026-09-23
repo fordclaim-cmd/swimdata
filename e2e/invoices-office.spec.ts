@@ -1660,8 +1660,8 @@ test.describe("invoices office: desktop", () => {
     await expect(pick, "the seeded catalogue item was not offered").toBeVisible({ timeout: 20_000 });
     await pick.click();
     await expect.poll(async () => Number(await lineField(page, "Unit price").inputValue())).toBe(40);
-    // Whole units: every create form (invoice, quote, job) takes integer
-    // quantities by design, so a fractional quantity is not asserted.
+    // Whole units: the invoice and job forms take whole quantities by design,
+    // so a fractional quantity is not asserted here; quotes take decimals.
     const qty = lineField(page, "Quantity");
     await qty.fill("3");
     await qty.blur();
