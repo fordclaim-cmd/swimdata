@@ -1,4 +1,5 @@
 import { toCents, toDollars } from "@/lib/money";
+import { isOptionalQuoteLine, quoteAddOnDescription } from "../../supabase/functions/_shared/quote-lines";
 
 /**
  * Money rules for Create Invoice (/invoices/new), kept out of the page so they
@@ -8,58 +9,142 @@ import { toCents, toDollars } from "@/lib/money";
 /** An invoice already raised against the job, as the prefill reads it. */
 export interface JobInvoiceStanding {
   status: string | null;
-  amount_paid: number | null;
+  /** Its line descriptions, for the add-on list's "Already billed" (IP-56). */
+  lines?: readonly { description: string | null }[] | null;
 }
 
-export interface JobPrefillDepositCreditInput {
-  /** Lines the prefill puts on the form: the quote's billable lines, or the job's estimate. */
-  prefilledLineCount: number;
+/** Whether any invoice on the job is not void. A null status counts as live. */
+export function jobHasLiveInvoice(jobInvoices: readonly JobInvoiceStanding[] | null | undefined): boolean {
+  return (jobInvoices ?? []).some((inv) => inv.status !== "void");
+}
+
+export interface JobInvoicePrefillInput {
   /** EVERY invoice on the job, whatever its status. */
   jobInvoices: readonly JobInvoiceStanding[] | null | undefined;
+  /** The quote's billable lines, as form lines (unit_amount in dollars). */
+  billableQuoteLines: readonly InvoiceFormLine[];
+  /** The job's own estimate, billed when the quote has no line to bill. */
+  estimate: { title: string; cents: number };
   /** quotes.deposit_paid_cents of the job's quote. */
   quoteDepositPaidCents: number | null | undefined;
+  /** quotes.discount_amount of the job's quote, in cents. */
+  quoteDiscountCents: number | null | undefined;
+}
+
+export interface JobInvoicePrefill {
+  /** The lines the form opens with, before any deposit credit. */
+  items: InvoiceFormLine[];
+  /** The "Less: Deposit already paid" credit, in cents. 0 means no credit line. */
+  depositCreditCents: number;
+  /** The dollar discount the form opens with, in cents. */
+  discountCents: number;
+  /** How many invoices on the job are not void. Above 0, nothing was copied. */
+  earlierLiveInvoiceCount: number;
+  /** The quote's deposit, named in the form's notice only (never a line) when nothing was copied. */
+  uncreditedNoticeDepositCents: number;
 }
 
 /**
- * The "Less: Deposit already paid" credit Create Invoice prefills from a job,
- * in cents. 0 means no credit line.
+ * What Create Invoice copies from a job (IP-51, IP-52).
  *
- * The credit has two sources, and each is right only in its own case.
+ * The job's first live invoice bills the quote: its billable lines (or the
+ * job's estimate when there are none), its deposit credit and its discount.
+ * It carries them whether or not it has been paid since, so a draft, sent,
+ * partial or refunded invoice counts as much as a paid one. A void invoice
+ * billed nothing, so its replacement is the first again.
  *
- * What earlier invoices on the job were paid (status 'paid'). A deposit
- * invoice is never among them: its writers set no job_id. The prefill bills
- * the quote's lines again on every invoice from the job, and this credit
- * cancels what was already paid for them. So it is credited only beside
- * prefilled lines. With no line prefilled it cancels nothing, and crediting it
- * billed a later invoice short by everything the customer had paid before.
- *
- * The deposit taken on the quote (the quote row is the deposit ledger, since
- * invoices carry no quote_id). Beside prefilled lines it is credited as it
- * always was. With no line prefilled (a quote of nothing but optional add-ons,
- * where a flat deposit can still be collected) it stands alone, but only while
- * the quote's deposit has not been billed against yet: while the job has no
- * invoice other than void ones. The first live invoice carried the deposit
- * whether or not it has been paid since, so a draft, sent, partial or refunded
- * invoice counts as much as a paid one. A void invoice billed nothing, so its
- * replacement carries the credit.
+ * Every later invoice bills only what the office adds. The prefill used to copy
+ * the whole quote onto every invoice from the job and offset it with what
+ * earlier invoices had been paid, which netted to zero only when the first
+ * invoice billed exactly the quote and was paid in full; unpaid, the quote was
+ * billed twice and the deposit taken off twice, and the discount came off every
+ * invoice. A credit on a later invoice offsets nothing it bills, and nothing
+ * here can tell whether the office already handled the deposit some other way
+ * (took the credit off the first invoice, moved it to the Deposit field, or
+ * refunded it), so it is never credited automatically. The page names the
+ * deposit in its notice instead and leaves it to the office.
  */
-export function jobPrefillDepositCreditCents({
-  prefilledLineCount,
+export function jobInvoicePrefill({
   jobInvoices,
+  billableQuoteLines,
+  estimate,
   quoteDepositPaidCents,
-}: JobPrefillDepositCreditInput): number {
-  const invoices = jobInvoices ?? [];
-  const paidOnJobCents = invoices
-    .filter((inv) => inv.status === "paid")
-    .reduce((sum, inv) => sum + (inv.amount_paid || 0), 0);
-  if (paidOnJobCents > 0) return prefilledLineCount > 0 ? paidOnJobCents : 0;
+  quoteDiscountCents,
+}: JobInvoicePrefillInput): JobInvoicePrefill {
+  const depositCents = Math.max(0, Number(quoteDepositPaidCents || 0));
+  const earlierLiveInvoiceCount = (jobInvoices ?? []).filter((inv) => inv.status !== "void").length;
+  if (earlierLiveInvoiceCount > 0) {
+    return {
+      items: [],
+      depositCreditCents: 0,
+      discountCents: 0,
+      earlierLiveInvoiceCount,
+      uncreditedNoticeDepositCents: depositCents,
+    };
+  }
 
-  const quoteDepositCents = Number(quoteDepositPaidCents || 0);
-  if (quoteDepositCents <= 0) return 0;
-  if (prefilledLineCount > 0) return quoteDepositCents;
+  // Only a positive estimate becomes a line. A quote of nothing but optional
+  // add-ons bills no line, and with a discount its amount_total (and so the
+  // estimated_cost the conversion copied) is negative; a negative line named
+  // after the job is nothing the customer bought. Such a quote can still have
+  // had a flat deposit collected on it, so the credit below stands alone.
+  let items: InvoiceFormLine[] = billableQuoteLines.map((li) => ({ ...li }));
+  if (items.length === 0 && estimate.cents > 0) {
+    items = [{ description: estimate.title, detailDescription: "", quantity: 1, unit_amount: toDollars(estimate.cents) }];
+  }
+  return {
+    items,
+    depositCreditCents: depositCents,
+    discountCents: Math.max(0, Number(quoteDiscountCents || 0)),
+    earlierLiveInvoiceCount: 0,
+    uncreditedNoticeDepositCents: 0,
+  };
+}
 
-  const quoteDepositNotYetBilled = !invoices.some((inv) => inv.status !== "void");
-  return quoteDepositNotYetBilled ? quoteDepositCents : 0;
+/** One of the quote's add-ons, as the invoice form offers it. */
+export interface QuoteAddOnOffer {
+  /** The name without "[OPTIONAL] ", as the invoice line bills it. */
+  description: string;
+  quantity: number;
+  /** Dollars, as the form holds prices. */
+  unit_amount: number;
+  /** Where it is billed already: this form, a live invoice on the job, or nowhere. */
+  alreadyOn: "form" | "invoice" | null;
+}
+
+/** An invoice line's name: the text before the " — " that Save joins a detail with. */
+const lineName = (description: string | null | undefined): string => (description ?? "").split(" — ")[0].trim();
+
+/**
+ * IP-56. The quote's add-ons, for the office to bill one the customer accepted
+ * after the quote was sent ("Mark as optional" can be unticked only on a
+ * draft). Nothing is added automatically. An add-on is marked when a live
+ * invoice on the job, or this form, already has a line of that name, so the
+ * office does not bill it twice.
+ */
+export function unbilledQuoteAddOns(
+  optionalLines: readonly { description: string | null; quantity: number | null; unit_amount: number | null }[] | null | undefined,
+  jobInvoices: readonly JobInvoiceStanding[] | null | undefined,
+  formLines: readonly { description: string }[],
+): QuoteAddOnOffer[] {
+  const billed = new Set(
+    (jobInvoices ?? [])
+      .filter((inv) => inv.status !== "void")
+      .flatMap((inv) => (inv.lines ?? []).map((l) => lineName(l.description))),
+  );
+  const onForm = new Set(formLines.map((l) => lineName(l.description)));
+  return (optionalLines ?? [])
+    .filter((line) => isOptionalQuoteLine(line.description))
+    .map((line) => {
+      const description = quoteAddOnDescription(line.description);
+      const name = description.trim();
+      return {
+        description,
+        quantity: Number(line.quantity || 1),
+        unit_amount: toDollars(Number(line.unit_amount || 0)),
+        alreadyOn: billed.has(name) ? ("invoice" as const) : onForm.has(name) ? ("form" as const) : null,
+      };
+    });
 }
 
 /**

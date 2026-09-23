@@ -12,34 +12,37 @@ import {
   invoiceFormControls,
   invoiceTaxDollars,
   isDepositCreditLine,
-  jobPrefillDepositCreditCents,
+  jobHasLiveInvoice,
+  jobInvoicePrefill,
   splitInvoiceAdjustmentLines,
+  unbilledQuoteAddOns,
   type InvoiceFormControls,
   type InvoiceFormLine,
   type JobInvoiceStanding,
 } from "@/lib/job-invoice-money";
 
 /**
- * THE DEPOSIT CREDIT CREATE INVOICE PREFILLS FROM A JOB, AND THE TOTAL IT SAVES.
+ * WHAT CREATE INVOICE PREFILLS FROM A JOB, AND THE TOTAL IT SAVES.
  *
- * /invoices/new?jobId= copies the job's billable quote lines onto the form and
- * adds a "Less: Deposit already paid" line. That credit has two sources, and
- * each is right only in its own case:
+ * /invoices/new?jobId= copies the job's billable quote lines onto the form, the
+ * quote's discount, and a "Less: Deposit already paid" line for the deposit
+ * taken on the quote (quotes.deposit_paid_cents). A job with no quote lines to
+ * bill prefills its estimate instead.
  *
- *   - What earlier invoices on the job were paid (status 'paid'). It cancels
- *     the quote lines the prefill bills a second time, so it is credited only
- *     beside prefilled lines.
- *   - The deposit taken on the quote (quotes.deposit_paid_cents). A quote of
- *     nothing but optional add-ons prefills no line, yet a deposit can have been
- *     paid on it, so this credit can stand alone. But only once: the first job
- *     invoice that is not void has already carried it, whether or not that
- *     invoice has been paid yet.
+ * All of that belongs to the job's FIRST live invoice, and only to it (IP-51,
+ * IP-52). The prefill used to copy the whole quote onto every invoice from the
+ * job and then credit what earlier invoices had been paid, or the deposit
+ * again, so a second invoice for a separate repair billed the quote a second
+ * time, took the deposit off twice while the first was unpaid, and took the
+ * quote's discount off again. Now a job whose invoices are all void (or that
+ * has none) prefills the quote, its deposit credit and its discount; any
+ * earlier invoice that is not void means none of them is copied, and the form
+ * says so. A void invoice billed nothing, so its replacement is the first.
  *
- * Crediting the deposit again on a later invoice billed the customer short by
- * the deposit, and a form that opens with nothing but that credit sends a
- * negative invoice. Save now refuses any invoice that totals below zero before
- * manage-invoices is called, because "Review and Send" creates the Stripe
- * customer, invoice and items before the database refuses the row.
+ * A form that opens with nothing but the credit sends a negative invoice, so
+ * Save refuses any invoice that totals below zero before manage-invoices is
+ * called, because "Review and Send" creates the Stripe customer, invoice and
+ * items before the database refuses the row.
  */
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -47,98 +50,169 @@ const ROOT = path.resolve(HERE, "..", "..", "..");
 const source = (rel: string): string => readFileSync(path.join(ROOT, rel), "utf8");
 
 const DEPOSIT = 5_000;
-const inv = (status: string | null, amount_paid: number | null = 0): JobInvoiceStanding => ({ status, amount_paid });
+const DISCOUNT = 2_000;
+const inv = (status: string | null, lines: string[] = []): JobInvoiceStanding => ({
+  status,
+  lines: lines.map((description) => ({ description })),
+});
+const formLine = (description: string, dollars: number): InvoiceFormLine => ({
+  description,
+  detailDescription: "",
+  quantity: 1,
+  unit_amount: dollars,
+});
+const QUOTE_LINES = [formLine("Pump rebuild: labor and seals", 200), formLine("Filter: clean", 15)];
+const NO_ESTIMATE = { title: "Pump rebuild", cents: 0 };
+const prefill = (
+  jobInvoices: readonly JobInvoiceStanding[] | null | undefined,
+  over: Partial<Parameters<typeof jobInvoicePrefill>[0]> = {},
+) =>
+  jobInvoicePrefill({
+    jobInvoices,
+    billableQuoteLines: QUOTE_LINES,
+    estimate: NO_ESTIMATE,
+    quoteDepositPaidCents: DEPOSIT,
+    quoteDiscountCents: DISCOUNT,
+    ...over,
+  });
+const LIVE_STATUSES = ["draft", "sent", "partial", "paid", "refunded", "partially_refunded", "bad_debt", null];
 
-describe("jobPrefillDepositCreditCents: beside prefilled quote lines (unchanged)", () => {
-  it("the first invoice from a job credits the deposit paid on its quote", () => {
-    expect(
-      jobPrefillDepositCreditCents({ prefilledLineCount: 2, jobInvoices: [], quoteDepositPaidCents: DEPOSIT }),
-    ).toBe(DEPOSIT);
+describe("jobHasLiveInvoice", () => {
+  it("any invoice that is not void is live, a null status included; none, or only void ones, is not", () => {
+    expect(jobHasLiveInvoice([])).toBe(false);
+    expect(jobHasLiveInvoice(null)).toBe(false);
+    expect(jobHasLiveInvoice(undefined)).toBe(false);
+    expect(jobHasLiveInvoice([inv("void"), inv("void")])).toBe(false);
+    for (const status of LIVE_STATUSES) expect(jobHasLiveInvoice([inv("void"), inv(status)]), String(status)).toBe(true);
+  });
+});
+
+describe("jobInvoicePrefill: the job's first live invoice bills the quote (IP-51, IP-52)", () => {
+  it("with no invoice yet, the quote's lines, its deposit credit and its discount are all carried", () => {
+    for (const none of [[], null, undefined]) {
+      expect(prefill(none)).toEqual({
+        items: QUOTE_LINES,
+        depositCreditCents: DEPOSIT,
+        discountCents: DISCOUNT,
+        earlierLiveInvoiceCount: 0,
+        uncreditedNoticeDepositCents: 0,
+      });
+    }
   });
 
-  it("once the job has paid invoices, what they were paid is the credit, and the quote deposit is not added on top", () => {
-    expect(
-      jobPrefillDepositCreditCents({
-        prefilledLineCount: 1,
-        jobInvoices: [inv("paid", 20_000), inv("paid", 3_000), inv("partial", 7_000), inv("void", 1_000)],
-        quoteDepositPaidCents: DEPOSIT,
-      }),
-    ).toBe(23_000);
+  it("a job whose only invoices were voided has billed nothing, so the replacement is the first", () => {
+    expect(prefill([inv("void"), inv("void", ["Pump rebuild: labor and seals"])])).toEqual(prefill([]));
   });
 
-  it("an earlier invoice that is not paid leaves the quote deposit as the credit beside the lines", () => {
-    for (const status of ["draft", "sent", "partial", "refunded"]) {
-      expect(
-        jobPrefillDepositCreditCents({
-          prefilledLineCount: 1,
-          jobInvoices: [inv(status, status === "partial" ? 2_000 : 0)],
-          quoteDepositPaidCents: DEPOSIT,
-        }),
-        status,
-      ).toBe(DEPOSIT);
+  it("a quote with no deposit or discount carries neither", () => {
+    const p = prefill([], { quoteDepositPaidCents: 0, quoteDiscountCents: null });
+    expect(p.items).toEqual(QUOTE_LINES);
+    expect(p.depositCreditCents).toBe(0);
+    expect(p.discountCents).toBe(0);
+    expect(prefill([], { quoteDepositPaidCents: -100, quoteDiscountCents: -5 })).toMatchObject({
+      depositCreditCents: 0,
+      discountCents: 0,
+    });
+  });
+
+  it("a quote of optional add-ons only prefills no line and still credits its deposit on the first invoice", () => {
+    const p = prefill([], { billableQuoteLines: [] });
+    expect(p.items).toEqual([]);
+    expect(p.depositCreditCents).toBe(DEPOSIT);
+  });
+
+  it("the items are a copy: editing the form does not reach back into the query's data", () => {
+    expect(prefill([]).items).not.toBe(QUOTE_LINES);
+  });
+});
+
+describe("jobInvoicePrefill: a later invoice copies none of the quote (IP-51, IP-52)", () => {
+  it("any earlier live invoice, paid or not, means no quote line, no deposit credit and no discount", () => {
+    for (const status of LIVE_STATUSES) {
+      expect(prefill([inv("void"), inv(status)]), String(status)).toEqual({
+        items: [],
+        depositCreditCents: 0,
+        discountCents: 0,
+        earlierLiveInvoiceCount: 1,
+        uncreditedNoticeDepositCents: DEPOSIT,
+      });
+    }
+  });
+
+  it("counts every earlier live invoice, and names no deposit when the quote had none", () => {
+    const p = prefill([inv("paid"), inv("void"), inv("draft")], { quoteDepositPaidCents: 0 });
+    expect(p.earlierLiveInvoiceCount).toBe(2);
+    expect(p.uncreditedNoticeDepositCents).toBe(0);
+  });
+
+  it("a first invoice whose credit line was removed by hand still leaves the second with no credit, only the notice", () => {
+    const p = prefill([inv("sent", ["Pump rebuild: labor and seals", "Filter: clean", "Tax (7%)"])]);
+    expect(p.depositCreditCents).toBe(0);
+    expect(p.uncreditedNoticeDepositCents).toBe(DEPOSIT);
+    expect(p.items).toEqual([]);
+  });
+
+  it("whatever the deposit ledger says, a later invoice is credited nothing", () => {
+    for (const ledger of [DEPOSIT, 23_000, 0, null]) {
+      expect(prefill([inv("paid", [DEPOSIT_CREDIT_LABEL])], { quoteDepositPaidCents: ledger }).depositCreditCents).toBe(0);
     }
   });
 });
 
-describe("jobPrefillDepositCreditCents: with no prefilled line", () => {
-  it("the job's first invoice credits the quote deposit on its own", () => {
-    expect(
-      jobPrefillDepositCreditCents({ prefilledLineCount: 0, jobInvoices: [], quoteDepositPaidCents: DEPOSIT }),
-    ).toBe(DEPOSIT);
-    expect(
-      jobPrefillDepositCreditCents({ prefilledLineCount: 0, jobInvoices: null, quoteDepositPaidCents: DEPOSIT }),
-    ).toBe(DEPOSIT);
+describe("jobInvoicePrefill: a job billed from its estimate", () => {
+  const ESTIMATE = { title: "Heater: igniter repair", cents: 12_550 };
+
+  it("the first invoice bills the estimate as one line, named after the job", () => {
+    const p = prefill([], { billableQuoteLines: [], estimate: ESTIMATE, quoteDepositPaidCents: 0, quoteDiscountCents: 0 });
+    expect(p.items).toEqual([formLine("Heater: igniter repair", 125.5)]);
   });
 
-  it("a later invoice credits nothing: any earlier invoice that is not void already carried the deposit, paid or not", () => {
-    for (const status of ["draft", "sent", "partial", "refunded", "partially_refunded", "bad_debt", "paid", null]) {
-      expect(
-        jobPrefillDepositCreditCents({
-          prefilledLineCount: 0,
-          jobInvoices: [inv("void"), inv(status, 0)],
-          quoteDepositPaidCents: DEPOSIT,
-        }),
-        String(status),
-      ).toBe(0);
+  it("a later invoice does not bill the estimate again", () => {
+    const p = prefill([inv("draft")], { billableQuoteLines: [], estimate: ESTIMATE, quoteDepositPaidCents: 0 });
+    expect(p.items).toEqual([]);
+    expect(p.earlierLiveInvoiceCount).toBe(1);
+  });
+
+  it("only a positive estimate becomes a line, and quote lines win over it", () => {
+    for (const cents of [0, -2_000]) {
+      expect(prefill([], { billableQuoteLines: [], estimate: { title: "x", cents } }).items).toEqual([]);
     }
-  });
-
-  it("what earlier invoices were paid offsets no line, so it is never credited alone", () => {
-    expect(
-      jobPrefillDepositCreditCents({
-        prefilledLineCount: 0,
-        jobInvoices: [inv("paid", 20_000)],
-        quoteDepositPaidCents: DEPOSIT,
-      }),
-    ).toBe(0);
-  });
-
-  it("a job whose only earlier invoices were voided has billed nothing, so the replacement carries the deposit", () => {
-    expect(
-      jobPrefillDepositCreditCents({
-        prefilledLineCount: 0,
-        jobInvoices: [inv("void"), inv("void", 2_000)],
-        quoteDepositPaidCents: DEPOSIT,
-      }),
-    ).toBe(DEPOSIT);
+    expect(prefill([], { estimate: ESTIMATE }).items).toEqual(QUOTE_LINES);
   });
 });
 
-describe("jobPrefillDepositCreditCents: nothing to credit", () => {
-  it("no deposit and nothing paid is no credit line, however many lines are prefilled", () => {
-    for (const prefilledLineCount of [0, 1]) {
-      expect(jobPrefillDepositCreditCents({ prefilledLineCount, jobInvoices: [], quoteDepositPaidCents: 0 })).toBe(0);
-      expect(
-        jobPrefillDepositCreditCents({ prefilledLineCount, jobInvoices: undefined, quoteDepositPaidCents: null }),
-      ).toBe(0);
-      expect(
-        jobPrefillDepositCreditCents({
-          prefilledLineCount,
-          jobInvoices: [inv("paid", 0), inv("paid", null)],
-          quoteDepositPaidCents: undefined,
-        }),
-      ).toBe(0);
-    }
+describe("unbilledQuoteAddOns: the quote's optional add-ons, offered on the form (IP-56)", () => {
+  const heater = { description: "[OPTIONAL] Gas heater: install", quantity: 1, unit_amount: 25_000 };
+  const pump = { description: "[OPTIONAL] Heat pump: install", quantity: 2, unit_amount: 40_050 };
+
+  it("lists each add-on without the prefix, its price in dollars, and nothing billed yet", () => {
+    expect(unbilledQuoteAddOns([heater, pump], [], [])).toEqual([
+      { description: "Gas heater: install", quantity: 1, unit_amount: 250, alreadyOn: null },
+      { description: "Heat pump: install", quantity: 2, unit_amount: 400.5, alreadyOn: null },
+    ]);
+    expect(unbilledQuoteAddOns(null, null, [])).toEqual([]);
+  });
+
+  it("an add-on already on a live job invoice is marked, including one saved with a note after ' — '", () => {
+    const res = unbilledQuoteAddOns(
+      [heater, pump],
+      [inv("paid", ["Gas heater: install — 40k BTU, per the customer's call"]), inv("draft", ["Heat pump: install"])],
+      [],
+    );
+    expect(res.map((a) => a.alreadyOn)).toEqual(["invoice", "invoice"]);
+  });
+
+  it("a void invoice billed nothing, so its add-on is offered again", () => {
+    expect(unbilledQuoteAddOns([heater], [inv("void", ["Gas heater: install"])], [])[0].alreadyOn).toBeNull();
+  });
+
+  it("an add-on already on this form is marked, whatever its detail text", () => {
+    const onForm = { ...formLine("Gas heater: install", 250), detailDescription: "per the call" };
+    expect(unbilledQuoteAddOns([heater, pump], [], [onForm]).map((a) => a.alreadyOn)).toEqual(["form", null]);
+  });
+
+  it("a line that is not an add-on is not offered", () => {
+    expect(unbilledQuoteAddOns([{ description: "Pump rebuild", quantity: 1, unit_amount: 100 }], [], [])).toEqual([]);
   });
 });
 
@@ -287,16 +361,33 @@ describe("Create Invoice uses these rules", () => {
     expect(invoiceCreate).not.toMatch(/editData[^\n]*tax_rate/);
   });
 
-  it("the job prefill reads every invoice on the job, not only paid ones, and takes its credit from the helper", () => {
+  it("the job prefill reads every invoice on every job, and takes what to copy from jobInvoicePrefill (IP-51, IP-52)", () => {
     expect(invoiceCreate).toMatch(
-      /import\s*\{[^}]*\bjobPrefillDepositCreditCents\b[^}]*\}\s*from\s*"@\/lib\/job-invoice-money"/,
+      /import\s*\{[^}]*\bjobInvoicePrefill\b[^}]*\}\s*from\s*"@\/lib\/job-invoice-money"/,
     );
     expect(invoiceCreate).toMatch(
-      /\.from\("invoices"\)\s*\.select\("status, amount_paid"\)\s*\.eq\("job_id", jobId\);/,
+      /\.from\("invoices"\)\s*\.select\("status, invoice_line_items\(description\)"\)\s*\.eq\("job_id", jobId\);/,
     );
     expect(invoiceCreate).not.toMatch(/\.in\(\s*"status"/);
-    expect(invoiceCreate).toContain("jobPrefillDepositCreditCents({");
+    expect(invoiceCreate).toContain("jobInvoicePrefill({");
+    expect(invoiceCreate).not.toContain("jobPrefillDepositCreditCents");
     expect(invoiceCreate).toMatch(/description: DEPOSIT_CREDIT_LABEL,/);
+    // A job with no quote bills its estimate, so its earlier invoices must be
+    // read too: the invoices read is not inside the quote branch.
+    const quoteBranch = invoiceCreate.indexOf("if ((job as any).quote_id) {");
+    const invoicesRead = invoiceCreate.indexOf('.select("status, invoice_line_items(description)")');
+    expect(quoteBranch).toBeGreaterThan(-1);
+    const branchEnd = invoiceCreate.indexOf("\n      }\n", quoteBranch);
+    expect(invoicesRead, "the job's invoices are read only when it has a quote").toBeGreaterThan(branchEnd);
+    // The estimate fallback lives in the helper now, not inline in the page.
+    expect(invoiceCreate).not.toMatch(/items\.length === 0 && Number\(job\.estimated_cost\)/);
+  });
+
+  it("the quote's discount reaches the form only through the helper (IP-52)", () => {
+    const effect = invoiceCreate.slice(invoiceCreate.indexOf("if (jobData && jobFetchedAfterMount && !prepopulated"));
+    const body = effect.slice(0, effect.indexOf("setPrepopulated(true);"));
+    expect(body).toMatch(/setDiscountValue\(toDollars\(discountCents\)\)/);
+    expect(body).not.toContain("quoteDiscountCents");
   });
 
   it("the prefill never runs on a cached snapshot of the job", () => {
@@ -307,8 +398,18 @@ describe("Create Invoice uses these rules", () => {
     expect(query, "the job-for-invoice query was not found").not.toBeNull();
     expect(query![0]).toMatch(/\bstaleTime:\s*0,/);
     expect(query![0]).toMatch(/\bgcTime:\s*0,/);
+    // IP-55. The read seeds the form once, so a refetch can only hide a form
+    // in progress behind the error screen when it fails.
+    expect(query![0]).toMatch(/\brefetchOnReconnect:\s*false,/);
+    expect(query![0]).toMatch(/\brefetchOnWindowFocus:\s*false,/);
     expect(invoiceCreate).toMatch(/isFetchedAfterMount:\s*jobFetchedAfterMount/);
     expect(invoiceCreate).toMatch(/if\s*\(\s*jobData\s*&&\s*jobFetchedAfterMount\s*&&\s*!prepopulated/);
+  });
+
+  it("a failed refetch after a good read does not hide the form or block Save (IP-55)", () => {
+    expect(invoiceCreate).toMatch(/if \(jobId && jobReadFailed && !jobData\)/);
+    expect(invoiceCreate).not.toMatch(/if \(jobId && jobReadFailed\) \{/);
+    expect(invoiceCreate).toMatch(/const jobBlocked = !!jobId && \(trashedJob \|\| \(jobReadFailed && !jobData\)\);/);
   });
 
   it("Save refuses an invoice below zero before any manage-invoices call", () => {
@@ -640,5 +741,12 @@ describe("Create Invoice saves, reopens and sends by these rules", () => {
     const item = saveAndEmail.slice(saveAndEmail.lastIndexOf("<DropdownMenuItem"));
     expect(item).toContain("sendNewInvoiceByEmail()");
     expect(item).not.toContain("handleSave(true)");
+  });
+
+  it("the email dialog opens only after a save returned an invoice (IP-53)", () => {
+    expect(invoiceCreate).not.toMatch(/\.then\(\(\) => setEmailDialogOpen\(true\)\)/);
+    const opens = [...invoiceCreate.matchAll(/handleSave\(false, true\)[\s\S]{0,80}?setEmailDialogOpen\(true\)/g)];
+    expect(opens.length, "no save-then-email path was found").toBeGreaterThan(0);
+    for (const m of opens) expect(m[0], m[0]).toMatch(/if \(id\) setEmailDialogOpen\(true\)/);
   });
 });
