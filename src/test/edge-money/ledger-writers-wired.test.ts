@@ -423,10 +423,13 @@ describe("a refund gives back money the invoice never counted first (XC-06 revie
     expect(helper).toMatch(/if \(ledgerRowsErr\) throw ledgerRowsErr;/);
   });
 
-  it("refund_charge passes the step of the linked row it moved; a refund matched through the Stripe invoice and a manual refund pass none", () => {
+  it("refund_charge passes the step of the linked row it moved; an unlinked row touches no invoice, and a manual refund passes none", () => {
     const block = refundCharge();
     expect(block).toMatch(/applyRefundToInvoice\(row\.invoice_id, delta, step\)/);
-    expect(block).toMatch(/applyRefundToInvoice\(matchedInvoiceId, \{\s*paidDeltaCents: step\.toCents - step\.fromCents,\s*dueDeltaCents: 0,\s*\}\)/);
+    // An unlinked row is money held off an invoice: ledger only, and Stripe is
+    // never asked which invoice it paid (IP-17 review).
+    expect(count(block, "applyRefundToInvoice(")).toBe(1);
+    expect(block).not.toContain("matchedInvoiceId");
     expect(manualRefund()).toContain("applyRefundToInvoice(inv.id, { paidDeltaCents: refundCents, dueDeltaCents: 0 })");
   });
 
