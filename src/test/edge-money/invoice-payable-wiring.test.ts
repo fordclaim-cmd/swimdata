@@ -276,7 +276,7 @@ describe("client-portal", () => {
     expect(after, "a hosted read that failed must refuse, not charge").toMatch(/=== null\)[\s\S]*503/);
     expect(after).toMatch(/inFlightCents \+= /);
 
-    const helper = slice(read(CLIENT_PORTAL), "async function readHostedInvoiceInFlightCents(", "const PORTAL_DEPOSIT_CUSTOMERS_CAP", CLIENT_PORTAL);
+    const helper = slice(read(CLIENT_PORTAL), "async function readHostedInvoiceInFlightCents(", "const PORTAL_DEPOSIT_REMINT_CAP", CLIENT_PORTAL);
     expect(helper).toContain("portalHostedInvoiceInFlightCents(");
     expect(helper).toMatch(/try \{[\s\S]*\} catch/);
     expect(helper).toContain("return null;");
@@ -284,6 +284,25 @@ describe("client-portal", () => {
     // Those intents are Stripe's own invoice's; cancelling one breaks the link
     // the homeowner was emailed.
     expect(helper).not.toContain("paymentIntents.cancel(");
+  });
+
+  it("reads the hosted invoice only for an in_ id, and a Stripe invoice gone from the account refuses nothing (IP-07 review)", () => {
+    const block = portalAction("create_payment_intent");
+    const hosted = at(block, "readHostedInvoiceInFlightCents(", "create_payment_intent");
+    // The checkout credit stamps a pi_ in stripe_invoice_id; reading that as an
+    // invoice threw every time and the balance could never be paid.
+    const guard = block.lastIndexOf("stripeInvoiceIdIsHosted(invoice.stripe_invoice_id)", hosted);
+    expect(guard, "the hosted read must be guarded by stripeInvoiceIdIsHosted").toBeGreaterThanOrEqual(0);
+    // The guard is the condition of the block the read sits in, not an earlier one.
+    expect(block.slice(guard, hosted)).not.toMatch(/\n\s*\}\s*\n/);
+
+    const helper = slice(read(CLIENT_PORTAL), "async function readHostedInvoiceInFlightCents(", "const PORTAL_DEPOSIT_REMINT_CAP", CLIENT_PORTAL);
+    const retrieve = at(helper, "stripe.invoices.retrieve(", "readHostedInvoiceInFlightCents");
+    const missing = at(helper, "if (stripeResourceMissing(retrieveError)) {", "readHostedInvoiceInFlightCents");
+    expect(missing).toBeGreaterThan(retrieve);
+    // Missing answers 0; any other failed read still answers null (a 503).
+    const branch = helper.slice(missing, at(helper, "stripe.invoicePayments", "readHostedInvoiceInFlightCents"));
+    expect(branch).toMatch(/^if \(stripeResourceMissing\(retrieveError\)\) \{[\s\S]{0,300}return 0;\s*\}[\s\S]*return null;/);
   });
 
   it("confirm_payment reads status, passes the source, and holds before it can credit", () => {

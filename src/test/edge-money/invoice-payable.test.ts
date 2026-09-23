@@ -20,7 +20,9 @@ import {
   portalStaleIntentsToCancel,
   portalSucceededIntentIdsToCheck,
   settledPaymentDisposition,
+  stripeInvoiceIdIsHosted,
   stripeRefusedPaymentMethodType,
+  stripeResourceMissing,
 } from "../../../supabase/functions/_shared/invoice-payable";
 
 /**
@@ -682,5 +684,49 @@ describe("officeNotificationAddress", () => {
     );
     expect(officeNotificationAddress({ paymentNotificationEmail: "", companyEmail: "n/a", held: true })).toBeNull();
     expect(officeNotificationAddress({ paymentNotificationEmail: null, companyEmail: null, held: true })).toBeNull();
+  });
+});
+
+describe("the emailed Stripe invoice the portal reads for payments clearing on it (IP-07 review)", () => {
+  // invoices.stripe_invoice_id is not always an in_ id: the webhook's checkout
+  // credit stamps the Checkout PaymentIntent (pi_) there, and that invoice can
+  // stay partial and payable. Reading it as an invoice threw every time, and the
+  // portal answered 503 on every attempt to pay the balance.
+  describe("stripeInvoiceIdIsHosted: only an in_ id names a Stripe invoice", () => {
+    it("is true for an in_ id", () => {
+      expect(stripeInvoiceIdIsHosted("in_1PqRsT")).toBe(true);
+    });
+
+    it("is false for a pi_ the checkout credit stamped, and for nothing at all", () => {
+      expect(stripeInvoiceIdIsHosted("pi_3AbC")).toBe(false);
+      expect(stripeInvoiceIdIsHosted("")).toBe(false);
+      expect(stripeInvoiceIdIsHosted(null)).toBe(false);
+      expect(stripeInvoiceIdIsHosted(undefined)).toBe(false);
+      expect(stripeInvoiceIdIsHosted("IN_1PqRsT")).toBe(false);
+    });
+  });
+
+  // A Stripe invoice that does not exist on this connected account (deleted, or
+  // made on an account the company has since reconnected away from) cannot
+  // collect anything, so it has nothing clearing. Any other failure still fails
+  // closed.
+  describe("stripeResourceMissing: Stripe says the thing is not there", () => {
+    it("is true for resource_missing and for the 'No such' message, on either spelling of the type", () => {
+      expect(stripeResourceMissing({ type: "StripeInvalidRequestError", code: "resource_missing" })).toBe(true);
+      expect(stripeResourceMissing({ rawType: "invalid_request_error", code: "resource_missing" })).toBe(true);
+      expect(
+        stripeResourceMissing({ type: "StripeInvalidRequestError", message: "No such invoice: 'in_123'" }),
+      ).toBe(true);
+    });
+
+    it("is false for anything else, which still fails closed", () => {
+      expect(stripeResourceMissing({ type: "StripeConnectionError", message: "socket hang up" })).toBe(false);
+      expect(stripeResourceMissing({ type: "StripeAPIError", code: "resource_missing" })).toBe(false);
+      expect(stripeResourceMissing({ type: "StripeRateLimitError", code: "rate_limit" })).toBe(false);
+      expect(stripeResourceMissing({ type: "StripeInvalidRequestError", code: "parameter_invalid_integer" })).toBe(false);
+      expect(stripeResourceMissing(new Error("No such invoice: 'in_123'"))).toBe(false);
+      expect(stripeResourceMissing(null)).toBe(false);
+      expect(stripeResourceMissing("resource_missing")).toBe(false);
+    });
   });
 });

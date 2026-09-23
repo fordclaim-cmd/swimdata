@@ -26,11 +26,14 @@ import {
   portalReplayedIntentUnusable,
   portalStaleIntentsToCancel,
   portalSucceededIntentIdsToCheck,
+  stripeInvoiceIdIsHosted,
+  stripeResourceMissing,
   stripeRefusedPaymentMethodType,
 } from "../_shared/invoice-payable.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
 import {
   depositBilledOnJobInvoice,
+  depositReplayNeedsRemint,
   portalDepositIntentsOnDecline,
   portalDepositSucceededIntentIds,
   portalQuoteDepositStanding,
@@ -525,7 +528,11 @@ async function listPortalInvoiceIntents(
  * customer than the one the portal stored. Nothing here is cancelled. Those
  * intents belong to Stripe's invoice, and cancelling one would break the link
  * the homeowner was emailed. Like the list read, a read that threw or was cut
- * short answers null, never "nothing is clearing".
+ * short answers null, never "nothing is clearing". The one exception is a
+ * Stripe invoice that is not on this account at all (deleted, or made on an
+ * account the company has since reconnected away from): it cannot collect
+ * anything, so nothing is clearing through it, and answering null would refuse
+ * the homeowner's payment on every attempt.
  */
 async function readHostedInvoiceInFlightCents(
   stripe: Stripe,
@@ -534,7 +541,22 @@ async function readHostedInvoiceInFlightCents(
 ): Promise<number | null> {
   const where = { invoiceId: invoice.id, stripeInvoiceId: invoice.stripe_invoice_id };
   try {
-    const stripeInvoice = await stripe.invoices.retrieve(invoice.stripe_invoice_id);
+    let retrieveError: unknown = null;
+    const stripeInvoice = await stripe.invoices.retrieve(invoice.stripe_invoice_id).catch((e: unknown) => {
+      retrieveError = e;
+      return null;
+    });
+    if (!stripeInvoice) {
+      const error = retrieveError instanceof Error ? retrieveError.message : String(retrieveError);
+      if (stripeResourceMissing(retrieveError)) {
+        console.warn("[client-portal] the invoice's Stripe invoice is not on this account; nothing can be clearing through it", {
+          ...where, error,
+        });
+        return 0;
+      }
+      console.error("[client-portal] could not read the hosted invoice", { ...where, error });
+      return null;
+    }
     const hostedPayments: Array<{
       status?: string | null;
       amount_requested?: number | null;
@@ -586,6 +608,51 @@ async function readHostedInvoiceInFlightCents(
     });
     return null;
   }
+}
+
+/** Cancelled deposit replays re-minted under a fresh key before the last try goes unkeyed. */
+const PORTAL_DEPOSIT_REMINT_CAP = 3;
+
+/**
+ * The deposit intent a homeowner can actually confirm, given the one the keyed
+ * create handed back (QT-02 review).
+ *
+ * The deposit key is a hash of the params, and none of them change when a
+ * declined quote goes back to sent, so for a day Stripe replays the first
+ * answer for that key, even though decline_quote has since cancelled that
+ * intent. A replay reports the status the intent had when it was created, so
+ * the intent is read again. A cancelled one is minted anew under a key naming
+ * it, so a retry of this request gets the same new intent; if that one was
+ * cancelled too, the next key names it, and the last try goes without a key.
+ * A read that fails hands back what the create answered: that is no worse than
+ * before this check, and the homeowner is never left without a form.
+ */
+async function remintCancelledDepositReplay(
+  stripe: Stripe,
+  intent: Stripe.PaymentIntent,
+  params: Parameters<Stripe["paymentIntents"]["create"]>[0],
+  depositIntentKey: string,
+  where: Record<string, unknown>,
+): Promise<Stripe.PaymentIntent> {
+  let current = intent;
+  for (let attempt = 0; attempt < PORTAL_DEPOSIT_REMINT_CAP; attempt++) {
+    let status: string | null;
+    try {
+      status = (await stripe.paymentIntents.retrieve(current.id)).status ?? null;
+    } catch (e) {
+      console.warn("[client-portal] could not re-read the deposit intent; handing back the one created", {
+        ...where, paymentIntentId: current.id, error: e instanceof Error ? e.message : String(e),
+      });
+      return current;
+    }
+    if (!depositReplayNeedsRemint(status)) return current;
+    console.warn("[client-portal] the idempotent deposit create replayed a cancelled intent; minting a new one", {
+      ...where, replayedPaymentIntentId: current.id, attempt,
+    });
+    if (attempt === PORTAL_DEPOSIT_REMINT_CAP - 1) return await stripe.paymentIntents.create(params);
+    current = await stripe.paymentIntents.create(params, { idempotencyKey: `${depositIntentKey}-remint-${current.id}` });
+  }
+  return current;
 }
 
 /** More Stripe customers than this on one email is not one homeowner; the decline read refuses rather than guess. */
@@ -1219,9 +1286,12 @@ Deno.serve(async (req) => {
         }
         inFlightCents = cents;
       }
-      if (invoice.stripe_invoice_id) {
+      if (invoice.stripe_invoice_id && stripeInvoiceIdIsHosted(invoice.stripe_invoice_id)) {
         // A payment through the emailed Stripe invoice is clearing too, and its
         // intent names no invoice, so the sum above never saw it (IP-07 review).
+        // Only an in_ id is a Stripe invoice: the webhook's checkout credit
+        // stamps the Checkout PaymentIntent's pi_ id in this column, and that
+        // payment is already on the row, so there is no hosted invoice to read.
         const hosted = await readHostedInvoiceInFlightCents(
           stripe,
           { id: invoice.id, stripe_invoice_id: invoice.stripe_invoice_id, amount_paid: invoice.amount_paid },
@@ -2431,6 +2501,9 @@ Deno.serve(async (req) => {
       let intent: Stripe.PaymentIntent;
       try {
         intent = await stripe.paymentIntents.create(intentParams, { idempotencyKey: depositIntentKey });
+        intent = await remintCancelledDepositReplay(stripe, intent, intentParams, depositIntentKey, {
+          companyId: portalCompanyId, customerId, quoteId: quote.id,
+        });
       } catch (e) {
         if (isIdempotencyConflict(e)) {
           console.error("[client-portal] deposit intent idempotency key collided even though it is derived from the params; retrying without it", {

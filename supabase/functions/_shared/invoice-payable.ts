@@ -365,6 +365,34 @@ export function stripeRefusedPaymentMethodType(e: unknown): boolean {
 }
 
 /**
+ * Whether an invoices.stripe_invoice_id names a Stripe invoice (IP-07 review).
+ *
+ * manage-invoices stores an in_ id there, but the webhook's checkout credit
+ * stamps the Checkout PaymentIntent's pi_ id in the same column and can leave
+ * the invoice partial, which is still payable. Only an in_ id can be read as
+ * the emailed hosted invoice.
+ */
+export function stripeInvoiceIdIsHosted(id: string | null | undefined): boolean {
+  return typeof id === "string" && id.startsWith("in_");
+}
+
+/**
+ * Whether Stripe refused a request because the object it names does not exist
+ * on this account: deleted, or made on a connected account the company has
+ * since reconnected away from. Stripe calls that an invalid request with code
+ * resource_missing and a "No such ..." message; manage-invoices' delete tells
+ * it apart the same way. A network failure or Stripe outage is not this.
+ */
+export function stripeResourceMissing(e: unknown): boolean {
+  if (!e || typeof e !== "object") return false;
+  const err = e as { type?: unknown; rawType?: unknown; code?: unknown; message?: unknown };
+  const invalidRequest = err.type === "StripeInvalidRequestError" || err.rawType === "invalid_request_error";
+  if (!invalidRequest) return false;
+  if (err.code === "resource_missing") return true;
+  return typeof err.message === "string" && err.message.toLowerCase().startsWith("no such ");
+}
+
+/**
  * The methods the portal page offers, less bank once Stripe refused it in this
  * portal session (QT-11). Every document a token opens belongs to one company,
  * so one refusal holds for all of them.
