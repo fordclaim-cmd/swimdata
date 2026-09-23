@@ -13,15 +13,43 @@ import {
 import { chargeAttemptLeftNoMoneyInFlight, invoiceDeleteBlocker } from "../_shared/invoice-delete.ts";
 import { decideIntentCredit, type IntentCreditDecision } from "../_shared/intent-credit.ts";
 import { sendPaymentEmails } from "../_shared/payment-emails.ts";
+import { heldPaymentNotice } from "../_shared/invoice-payable.ts";
+import { hostedInvoiceSettlement } from "../_shared/hosted-invoice-payments.ts";
+import {
+  bookHostedInvoicePayments,
+  type HostedInvoiceLedger,
+  readHostedInvoiceLedger,
+} from "../_shared/hosted-invoice-ledger.ts";
 import {
   invoiceAfterRefund,
   invoiceShareOfRefund,
   ledgerRefundStatus,
   planChargeRefund,
+  refundDeltaNetOfUnapplied,
+  type RefundStep,
   SURCHARGE_LINE_PREFIX,
   surchargeOnInvoiceFrom,
+  unappliedLedgerCents,
 } from "../_shared/refund-ledger.ts";
 import { isDepositInvoiceDescription, pickRefundedDepositQuote, type RefundableQuote } from "../_shared/deposit-refund.ts";
+import { checkInvoiceLines } from "../_shared/invoice-lines.ts";
+import {
+  invoiceSendDecision,
+  isStripeResourceMissing,
+  stripeTwinFinalizeDecision,
+  stripeTwinTotalsAgree,
+} from "../_shared/invoice-send.ts";
+import { mergeStripeInvoiceSync } from "../_shared/invoice-sync.ts";
+import { invoiceWriteOffDecision } from "../_shared/invoice-write-off.ts";
+import { ledgerInvoiceForCharge } from "../_shared/charge-invoice-link.ts";
+import {
+  enrollmentFields,
+  monthlyServiceLookupKey,
+  reusableMonthlyPrice,
+  SUBSCRIPTION_INVITE_TYPE,
+  subscriptionPeriod,
+  toSubStatus,
+} from "../_shared/subscription-enrollment.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -58,92 +86,10 @@ function describeError(err: unknown): string {
   return String(err);
 }
 
-/**
- * Stripe's subscription vocabulary is not this schema's.
- *
- * `customer_subscriptions.status` is the enum sub_status, whose members are
- * (active, past_due, paused, cancelled) — British spelling, four values.
- * Stripe's are (active, trialing, past_due, unpaid, incomplete,
- * incomplete_expired, canceled, paused) — American spelling, eight values.
- * Every place this function wrote Stripe's value straight through, or wrote the
- * literal "canceled", Postgres answered 22P02 and rejected the ENTIRE
- * statement. Proven live against this project:
- *
- *   update customer_subscriptions set status = 'canceled'
- *     -> 22P02 invalid input value for enum sub_status: "canceled"
- *   update customer_subscriptions set status = 'trialing'
- *     -> 22P02 invalid input value for enum sub_status: "trialing"
- *
- * So `cancel_subscription` cancelled the subscription at Stripe and then failed
- * to record it — the CRM still shows the customer as subscribed. And the
- * create/link inserts died whenever Stripe answered anything but "active" or
- * "past_due", leaving a subscription that bills every month with no row here at
- * all.
- *
- * Returning null for an unrecognised status is deliberate: a status this map
- * has never seen must not be guessed into a value that decides whether a
- * customer is billed. Callers omit `status` and log instead.
- */
-const SUB_STATUS_BY_STRIPE: Record<string, "active" | "past_due" | "paused" | "cancelled"> = {
-  active: "active",
-  // A trial is a live subscription; this schema has no separate trial state.
-  trialing: "active",
-  past_due: "past_due",
-  // Stripe gave up retrying, but the subscription is not cancelled.
-  unpaid: "past_due",
-  // First invoice unpaid — owed, not cancelled.
-  incomplete: "past_due",
-  incomplete_expired: "cancelled",
-  canceled: "cancelled",
-  paused: "paused",
-};
-function toSubStatus(stripeStatus: string | null | undefined) {
-  return (stripeStatus && SUB_STATUS_BY_STRIPE[stripeStatus]) || null;
-}
-
-/**
- * Stripe's INVOICE vocabulary -> our `invoice_status` enum.
- *
- * The same defect as SUB_STATUS_BY_STRIPE above, one table over. `sync` wrote
- * `status: stripeInv.status || "draft"` straight into the column, but the two
- * vocabularies only overlap on three values:
- *
- *   Stripe: draft, open, paid, uncollectible, void
- *   Ours:   draft, sent, partial, paid, void, bad_debt, refunded,
- *           partially_refunded
- *
- * Proven live against this project:
- *   update invoices set status='open', amount_paid=9500 where id=...
- *     -> 22P02 invalid input value for enum invoice_status: "open"
- *   ... and the same for 'uncollectible'.
- *
- * Postgres rejects the WHOLE statement, so `amount_due` and `amount_paid` --
- * the numbers the office actually syncs for -- never landed either. A sync that
- * appeared to succeed (nothing read the update's result) left the invoice
- * showing stale money.
- *
- * `open` most nearly means `sent`: Stripe has finalised and issued it, nothing
- * has been collected. `uncollectible` most nearly means `bad_debt`: legitimate,
- * not going to be collected, stays in the history as a loss.
- *
- * Anything this map has never seen returns null and the caller OMITS `status`
- * rather than inventing one. A status that overstates what happened to the
- * money -- guessing "paid", or defaulting to "draft" over an invoice Stripe
- * already issued -- is worse than a status that did not move.
- */
-const INVOICE_STATUS_BY_STRIPE: Record<
-  string,
-  "draft" | "sent" | "paid" | "void" | "bad_debt"
-> = {
-  draft: "draft",
-  open: "sent",
-  paid: "paid",
-  uncollectible: "bad_debt",
-  void: "void",
-};
-function toInvoiceStatus(stripeStatus: string | null | undefined) {
-  return (stripeStatus && INVOICE_STATUS_BY_STRIPE[stripeStatus]) || null;
-}
+// Stripe's subscription and invoice status vocabularies, and why each value
+// maps where it does, live in _shared/subscription-enrollment.ts (toSubStatus)
+// and _shared/invoice-sync.ts (toInvoiceStatus), so stripe-webhook and the tests
+// read the same tables this function writes with.
 
 serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -382,7 +328,12 @@ serve(async (req) => {
       }
     };
 
-    const issueDraftsForCharge = async (draftIds: string[]): Promise<Array<{ id: string; updated_at: string }>> => {
+    // Takes the drafts as they were priced, not just their ids: see the amount
+    // check at the end.
+    const issueDraftsForCharge = async (
+      drafts: Array<{ id: string; amount_due: number | null; amount_paid: number | null }>,
+    ): Promise<Array<{ id: string; updated_at: string }>> => {
+      const draftIds = [...new Set(drafts.map((d) => d.id))];
       if (draftIds.length === 0) return [];
       // A tenant that cannot take card payments is refused with its drafts
       // untouched, not one line later with them already issued.
@@ -393,12 +344,17 @@ serve(async (req) => {
         .in("id", draftIds)
         .eq("company_id", companyId)
         .eq("status", "draft")
-        .select("id, updated_at");
+        .select("id, updated_at, amount_due, amount_paid");
       if (issueErr) {
         console.error("[manage-invoices] could not issue a draft before charging it", { companyId, draftIds, error: issueErr });
         throw new Error("Could not mark the draft invoice as issued; no payment was attempted");
       }
-      const issued = (issuedRows ?? []) as Array<{ id: string; updated_at: string }>;
+      const issued = (issuedRows ?? []) as Array<{
+        id: string;
+        updated_at: string;
+        amount_due: number | null;
+        amount_paid: number | null;
+      }>;
       if (issued.length < draftIds.length) {
         // A row that is still here but was not ours to issue was moved past
         // draft by someone else, so it is just as undeletable. A row that is
@@ -420,7 +376,180 @@ serve(async (req) => {
           );
         }
       }
+      // The caller priced the charge from a read taken before this write, and
+      // an edit saved in between passed update's compare-and-set, because
+      // nothing had touched updated_at yet. The amounts this write returned are
+      // the invoice as it was issued, so a difference from the priced ones
+      // means the charge would take a stale total. An edit after this write is
+      // refused by update's draft guard.
+      const cents = (n: number | null | undefined) => Math.round(Number(n) || 0);
+      const edited = issued.some((row) => {
+        const priced = drafts.find((d) => d.id === row.id);
+        return !priced || cents(priced.amount_due) !== cents(row.amount_due) ||
+          cents(priced.amount_paid) !== cents(row.amount_paid);
+      });
+      if (edited) {
+        console.warn("[manage-invoices] a draft was edited between pricing and issuing its charge; nothing charged", {
+          companyId,
+          draftIds,
+        });
+        await releaseIssuedDrafts(issued);
+        throw new Error(
+          "An invoice in this payment was edited while the payment was being prepared, so no payment was attempted. Reload and try again.",
+        );
+      }
       return issued;
+    };
+
+    // ── ONE MONTHLY PRICE PER PROPERTY AND AMOUNT ──
+    //
+    // create_subscription and create_subscription_link used to create a new
+    // Product and Price on every call, so each invite or retry left another
+    // identical "Monthly Pool Service" Product in the connected account. The
+    // Price is found by a lookup key naming the property and the amount now,
+    // and reused only when Checkout would accept it: the price active and its
+    // product active. Otherwise a fresh one is created and transfer_lookup_key
+    // moves the key onto it in the same call, away from a price or product that
+    // was archived, so there is no retry loop. The Product keeps the name
+    // customers see today; metadata.lookup_key is what tells these apart from
+    // the older duplicates, which may be archived without breaking anything.
+    const monthlyServicePriceId = async (args: { locationId: string; amountCents: number; label: string }): Promise<string> => {
+      const lookupKey = monthlyServiceLookupKey(args.locationId, args.amountCents);
+      const existing = await stripe.prices.list({
+        lookup_keys: [lookupKey],
+        active: true,
+        expand: ["data.product"],
+        limit: 10,
+      });
+      const reusable = reusableMonthlyPrice(existing.data, args.amountCents);
+      if (reusable) return reusable;
+
+      const created = await stripe.prices.create({
+        unit_amount: args.amountCents,
+        currency: "usd",
+        recurring: { interval: "month" },
+        lookup_key: lookupKey,
+        transfer_lookup_key: true,
+        product_data: {
+          name: `Monthly Pool Service - ${args.label}`,
+          metadata: { location_id: args.locationId, lookup_key: lookupKey },
+        },
+      });
+      return created.id;
+    };
+
+    // ── WHICH INVOICE A STRIPE CHARGE PAID ──
+    //
+    // Basil removed Charge.invoice (IP-17). A payment made on a Stripe-hosted
+    // invoice is found through Stripe's invoice payments instead, by the payment
+    // intent that settled it. A Stripe error is not handled here, so its one
+    // caller, crmInvoiceForCharge, decides what a failed lookup means.
+    // refund_charge never asks: a payments row with no invoice_id is unlinked on
+    // purpose.
+    const stripeInvoiceIdForPaymentIntent = async (paymentIntentId: string | null): Promise<string | null> => {
+      if (!paymentIntentId) return null;
+      const { data } = await stripe.invoicePayments.list({
+        payment: { type: "payment_intent", payment_intent: paymentIntentId },
+        limit: 1,
+      });
+      const invoice = (data as Array<{ invoice?: string | { id?: string } | null }>)[0]?.invoice;
+      return typeof invoice === "string" ? invoice : invoice?.id ?? null;
+    };
+
+    // The CRM invoice a charge paid, for the transaction page. This tenant's
+    // payments ledger answers first (_shared/charge-invoice-link.ts), and only a
+    // charge the ledger has no row for is looked up at Stripe. Best effort, like
+    // the page's other lookups: a failure is logged and the charge is shown with
+    // no invoice.
+    const crmInvoiceForCharge = async (charge: {
+      id: string;
+      payment_intent: string | { id: string } | null;
+    }): Promise<{ id: string; invoice_number: string | number | null } | null> => {
+      const pi = typeof charge.payment_intent === "string" ? charge.payment_intent : charge.payment_intent?.id ?? null;
+
+      // payments_stripe_charge_uk allows at most one row per charge.
+      const { data: byCharge, error: byChargeErr } = await supabase
+        .from("payments")
+        .select("invoice_id")
+        .eq("company_id", companyId)
+        .eq("stripe_charge_id", charge.id);
+      if (byChargeErr) {
+        console.error("[manage-invoices] charge ledger lookup failed; shown with no invoice", {
+          companyId,
+          chargeId: charge.id,
+          error: byChargeErr,
+        });
+        return null;
+      }
+      let link = ledgerInvoiceForCharge(byCharge ?? []);
+
+      if (!link.decided && pi) {
+        // Older rows recorded the payment intent rather than the charge.
+        const { data: byIntent, error: byIntentErr } = await supabase
+          .from("payments")
+          .select("invoice_id")
+          .eq("company_id", companyId)
+          .eq("stripe_payment_intent_id", pi);
+        if (byIntentErr) {
+          console.error("[manage-invoices] payment intent ledger lookup failed; shown with no invoice", {
+            companyId,
+            chargeId: charge.id,
+            error: byIntentErr,
+          });
+          return null;
+        }
+        link = ledgerInvoiceForCharge(byIntent ?? []);
+      }
+
+      let invoiceId = link.invoiceId;
+      if (!link.decided) {
+        // No ledger row at all: a payment on a Stripe-hosted invoice that was
+        // never recorded here as a payment.
+        let stripeInvoiceId: string | null;
+        try {
+          stripeInvoiceId = await stripeInvoiceIdForPaymentIntent(pi);
+        } catch (e) {
+          console.error("[manage-invoices] Stripe invoice lookup for a charge failed; shown with no invoice", {
+            companyId,
+            chargeId: charge.id,
+            error: describeError(e),
+          });
+          return null;
+        }
+        if (!stripeInvoiceId) return null;
+        const { data: byStripe, error: byStripeErr } = await supabase
+          .from("invoices")
+          .select("id")
+          .eq("company_id", companyId)
+          .eq("stripe_invoice_id", stripeInvoiceId)
+          .maybeSingle();
+        if (byStripeErr) {
+          console.error("[manage-invoices] invoice lookup by Stripe invoice failed; shown with no invoice", {
+            companyId,
+            chargeId: charge.id,
+            error: byStripeErr,
+          });
+          return null;
+        }
+        invoiceId = byStripe?.id ?? null;
+      }
+      if (!invoiceId) return null;
+
+      const { data: inv, error: invErr } = await supabase
+        .from("invoices")
+        .select("id, invoice_number")
+        .eq("id", invoiceId)
+        .eq("company_id", companyId)
+        .maybeSingle();
+      if (invErr) {
+        console.error("[manage-invoices] linked invoice lookup failed; shown with no invoice", {
+          companyId,
+          chargeId: charge.id,
+          error: invErr,
+        });
+        return null;
+      }
+      return inv ? { id: inv.id, invoice_number: inv.invoice_number ?? null } : null;
     };
 
     // ── CREATE INVOICE ──
@@ -439,7 +568,54 @@ serve(async (req) => {
       } = body;
       if (!customer_id || !line_items?.length) throw new Error("customer_id and line_items required");
 
-      const totalAmount = line_items.reduce((sum: number, li: any) => sum + (li.quantity * li.unit_amount), 0);
+      // Every line is judged before Stripe or the database sees any of it, and
+      // the rows and total written below are the ones judged. The total used to
+      // be summed from the raw request, and a line the database then refused
+      // left an invoice with that total and no lines (IP-15).
+      const lineCheck = checkInvoiceLines(line_items);
+      if (lineCheck.ok === false) {
+        return new Response(JSON.stringify({ error: lineCheck.message, code: "invalid_line_items" }), {
+          status: 400,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      const totalAmount = lineCheck.totalCents;
+
+      // The job an invoice bills must be this company's and not in the trash,
+      // judged before Stripe or the database is touched. Only Create Invoice
+      // refused a trashed job, so a direct call, or the form left open while
+      // someone trashed the job, billed deleted work (XC-30). A job that is not
+      // this company's is answered as not found; it used to fail the insert
+      // only after the Stripe invoice had been made.
+      if (job_id) {
+        const { data: job, error: jobErr } = await supabase
+          .from("jobs")
+          /* soft-delete-ok: reads deleted_at on purpose, to refuse a trashed job by name rather than as not found */
+          .select("id, deleted_at")
+          .eq("id", job_id)
+          .eq("company_id", companyId)
+          .maybeSingle();
+        if (jobErr) {
+          console.error("[manage-invoices] create: could not read the job being invoiced; nothing was created", {
+            companyId,
+            jobId: job_id,
+            error: jobErr,
+          });
+          throw new Error("Could not check the job this invoice is for, so nothing was created. Try again.");
+        }
+        if (!job) {
+          return new Response(
+            JSON.stringify({ error: "The job this invoice is for was not found, so nothing was created.", code: "job_not_found" }),
+            { status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
+        }
+        if (job.deleted_at) {
+          return new Response(
+            JSON.stringify({ error: "This job is in the trash. Restore it before invoicing it.", code: "job_in_trash" }),
+            { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
+        }
+      }
 
       let stripeCustomerId: string | null = null;
       let stripeInvoiceId: string | null = null;
@@ -493,12 +669,12 @@ serve(async (req) => {
         });
         stripeInvoiceId = stripeInvoice.id;
 
-        for (const li of line_items) {
+        for (const li of lineCheck.rows) {
           await stripe.invoiceItems.create({
             customer: stripeCustomerId,
             invoice: stripeInvoiceId,
             description: li.description,
-            amount: li.quantity * li.unit_amount,
+            amount: li.amount,
             currency: "usd",
           });
         }
@@ -539,16 +715,54 @@ serve(async (req) => {
         .single();
       if (insertError) throw insertError;
 
-      // Save line items
-      const lineItemRows = line_items.map((li: any) => ({
+      // Save line items. The result used to be ignored, so a refused line left
+      // the invoice just written with a total and nothing under it, the job
+      // marked invoiced, and the office told it saved.
+      const lineItemRows = lineCheck.rows.map((li) => ({
         company_id: companyId,
         invoice_id: invoice.id,
         description: li.description,
         quantity: li.quantity,
         unit_amount: li.unit_amount,
-        amount: li.quantity * li.unit_amount,
+        amount: li.amount,
       }));
-      await supabase.from("invoice_line_items").insert(lineItemRows);
+      const { error: lineItemsErr } = await supabase.from("invoice_line_items").insert(lineItemRows);
+      if (lineItemsErr) {
+        console.error("[manage-invoices] create: line items were refused; taking the new invoice back out", {
+          companyId,
+          invoiceId: invoice.id,
+          error: lineItemsErr,
+        });
+        // The row this call wrote a moment ago, and only while it is still that
+        // row: a draft with nothing paid. Anything else means another writer
+        // has already acted on it, and it is left for the office to see.
+        const { error: undoErr } = await supabase
+          .from("invoices")
+          .delete()
+          .eq("id", invoice.id)
+          .eq("company_id", companyId)
+          .eq("status", "draft")
+          .eq("amount_paid", 0);
+        if (undoErr) {
+          console.error("[manage-invoices] create: the invoice whose line items were refused could not be removed", {
+            companyId,
+            invoiceId: invoice.id,
+            error: undoErr,
+          });
+        }
+        if (stripeInvoiceId) {
+          try {
+            await stripe.invoices.del(stripeInvoiceId);
+          } catch (delErr) {
+            console.error("[manage-invoices] create: the Stripe draft of a refused invoice could not be deleted", {
+              companyId,
+              stripeInvoiceId,
+              error: describeError(delErr),
+            });
+          }
+        }
+        throw new Error("Could not save the invoice's line items, so the invoice was not created.");
+      }
 
       // Advance the source job to "invoiced".
       //
@@ -569,9 +783,9 @@ serve(async (req) => {
           .eq("company_id", companyId)
           // Do not advance a job the operator has trashed. A zero-row UPDATE is
           // a success in Postgres, so this stays silent by design: the invoice
-          // is already written and the caller must not be made to retry. The
-          // real fence is in src/pages/InvoiceCreate.tsx, which no longer loads
-          // a trashed job to invoice in the first place.
+          // is already written and the caller must not be made to retry. A
+          // trashed job is refused above, before anything is written; this only
+          // covers a job trashed in the moments since.
           .is("deleted_at", null);
         if (jobStatusError) {
           console.error("[manage-invoices] invoice created but job not marked invoiced", {
@@ -589,12 +803,20 @@ serve(async (req) => {
     // ── FINALIZE (SEND) INVOICE ──
     if (action === "finalize") {
       const { invoice_id } = body;
-      // amount_paid is selected so the finalize UPDATE can merge Stripe's figure
-      // with the local ledger instead of overwriting it. See the note at the
-      // write site.
+      // InvoiceDetail's Mark as: Sent records that the office delivered the
+      // invoice itself, and tells the office no email was sent, so Stripe must
+      // not email it either (IP-38). The other callers of finalize (Save and
+      // Send, and the Send buttons on the invoice list and the customer's
+      // billing tab) mean send, and keep having Stripe email the hosted invoice.
+      const markOnly = body.mark_only === true;
+      // status and amount_due are read so an invoice that has already gone out
+      // is left alone, and so a Stripe twin's total can be compared with the
+      // invoice's own before it is finalized. amount_paid is read so the write
+      // below can merge Stripe's figure with the local ledger instead of
+      // overwriting it.
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
-        .select("stripe_invoice_id, amount_paid")
+        .select("stripe_invoice_id, status, amount_due, amount_paid")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
@@ -604,23 +826,105 @@ serve(async (req) => {
       }
       if (!inv) throw new Error("Invoice not found");
 
+      // Only a draft is sent. Anything else has already gone out, or been paid,
+      // voided or written off, and this wrote 'sent' over all of them. A retry
+      // or a double press lands here, so it answers success without a write.
+      if (inv.status !== "draft") {
+        return new Response(JSON.stringify({ success: true, already_sent: true, status: inv.status }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
       if (!inv.stripe_invoice_id) {
-        // No Stripe invoice — just mark as sent locally
-        await supabase
+        // No Stripe invoice — just mark as sent locally, from draft only, and
+        // say so when it did not land rather than reporting a send.
+        const { error: markErr } = await supabase
           .from("invoices")
           .update({ status: "sent", issued_at: new Date().toISOString() })
           .eq("id", invoice_id)
-          .eq("company_id", companyId);
-        return new Response(JSON.stringify({ success: true }), {
+          .eq("company_id", companyId)
+          .eq("status", "draft");
+        if (markErr) {
+          console.error("[manage-invoices] finalize: could not mark the invoice sent", { companyId, invoiceId: invoice_id, error: markErr });
+          throw new Error("Could not mark the invoice as sent");
+        }
+        return new Response(JSON.stringify({ success: true, emailed: false }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
 
       // Handle repeated/concurrent send attempts safely (idempotent behavior)
       let stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+
+      // A twin Stripe voided or marked uncollectible cannot be sent, and
+      // marking the invoice sent over it would leave the two disagreeing about
+      // whether anything is owed. Sync brings that status here instead.
+      if (stripeInv.status === "void" || stripeInv.status === "uncollectible") {
+        console.warn("[manage-invoices] finalize: the Stripe copy is closed; not sent", {
+          companyId,
+          invoiceId: invoice_id,
+          stripeStatus: stripeInv.status,
+        });
+        return new Response(
+          JSON.stringify({
+            error:
+              "The Stripe copy of this invoice is voided or marked uncollectible in Stripe, so it was not sent. Sync it to bring that status here.",
+            code: "stripe_closed",
+          }),
+          { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+      // An open twin under a local draft was issued at its own total, by a
+      // legacy edit or by a finalize whose write here failed. Sending it would
+      // have Stripe email the customer a hosted page for a different amount,
+      // and a finalized Stripe invoice cannot take new lines, so the only fix
+      // is a corrected invoice.
+      if (stripeInv.status === "open" && !stripeTwinTotalsAgree(stripeInv.amount_due, inv.amount_due)) {
+        console.warn("[manage-invoices] finalize: Stripe open invoice total differs from the invoice; not sent", {
+          companyId,
+          invoiceId: invoice_id,
+          stripeAmountDue: stripeInv.amount_due,
+          amountDue: inv.amount_due,
+        });
+        return new Response(
+          JSON.stringify({
+            error:
+              "The Stripe copy of this invoice was already issued with a different total, so it was not sent. Void this invoice and create a corrected one.",
+            code: "stripe_out_of_sync",
+          }),
+          { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+
       if (stripeInv.status === "draft") {
+        // Stripe's copy of the lines is best-effort (update logs and carries on
+        // when its Stripe sync fails), so a draft twin can hold an old total.
+        // Finalizing it would have Stripe email the customer a hosted page at
+        // that amount, and this used to copy that amount over the invoice's own.
+        if (!stripeTwinTotalsAgree(stripeInv.amount_due, inv.amount_due)) {
+          console.warn("[manage-invoices] finalize: Stripe draft total differs from the invoice; not sent", {
+            companyId,
+            invoiceId: invoice_id,
+            stripeAmountDue: stripeInv.amount_due,
+            amountDue: inv.amount_due,
+          });
+          return new Response(
+            JSON.stringify({
+              error:
+                "The Stripe copy of this invoice has a different total from the invoice, so it was not sent. Save the invoice again to update Stripe, then send it.",
+              code: "stripe_out_of_sync",
+            }),
+            { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
+        }
         try {
-          stripeInv = await stripe.invoices.finalizeInvoice(inv.stripe_invoice_id);
+          // auto_advance off for Mark as Sent, as send_portal_email does, so
+          // Stripe neither emails the finalized invoice now nor on its own
+          // schedule later.
+          stripeInv = await stripe.invoices.finalizeInvoice(
+            inv.stripe_invoice_id,
+            markOnly ? { auto_advance: false } : undefined,
+          );
         } catch (finalizeError) {
           const finalizeMsg = finalizeError instanceof Error ? finalizeError.message : String(finalizeError);
           if (
@@ -636,50 +940,99 @@ serve(async (req) => {
         }
       }
 
-      if (stripeInv.status === "open") {
+      // Stripe's send emails the customer the hosted invoice, so Mark as Sent
+      // skips it. emailed goes back in the response so a caller can say which
+      // one happened.
+      let emailed = false;
+      if (stripeInv.status === "open" && !markOnly) {
         try {
           await stripe.invoices.sendInvoice(inv.stripe_invoice_id);
+          emailed = true;
         } catch (sendError) {
           const sendMsg = sendError instanceof Error ? sendError.message : String(sendError);
           // Ignore duplicate-send errors so the endpoint remains idempotent
           if (!sendMsg.toLowerCase().includes("already")) {
             throw sendError;
           }
+          emailed = true;
         }
       }
 
-      await supabase
+      // The status follows the money, by the rule Sync uses
+      // (_shared/invoice-sync.ts). This wrote paid whenever Stripe said paid,
+      // but Stripe marks a twin paid when a customer credit balance covers it,
+      // with nothing collected, and the invoice here then read paid with $0
+      // recorded against its total. It is sent now; a $0 invoice is still paid.
+      // amount_due is not written: the invoice's own total is the one the
+      // office saved, and the twin was just checked against it.
+      const merge = mergeStripeInvoiceSync(
+        { status: "draft", amount_due: inv.amount_due, amount_paid: inv.amount_paid },
+        {
+          status: stripeInv.status,
+          amount_due: stripeInv.amount_due,
+          amount_paid: stripeInv.amount_paid,
+          paid_at_unix: stripeInv.status_transitions?.paid_at ?? null,
+        },
+      );
+      const issuedStatus = merge.patch.status;
+      if (issuedStatus !== "sent" && issuedStatus !== "partial" && issuedStatus !== "paid") {
+        // Stripe left the twin a draft, or closed it, between the checks above
+        // and now. Nothing here says the invoice went out.
+        console.warn("[manage-invoices] finalize: Stripe did not issue the invoice; not marked sent", {
+          companyId,
+          invoiceId: invoice_id,
+          stripeStatus: stripeInv.status,
+          mergedStatus: issuedStatus ?? null,
+        });
+        return new Response(
+          JSON.stringify({
+            error: merge.message ?? "Stripe did not issue this invoice, so it was not marked sent. Sync it.",
+            code: "stripe_status",
+          }),
+          { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+      // From draft only, so a payment or another send that got here first is
+      // kept. amount_paid is the merge's floor, as in sync, because the row may
+      // already carry a counter payment Stripe never saw.
+      const { error: markErr } = await supabase
         .from("invoices")
         .update({
-          status: stripeInv.status === "paid" ? "paid" : "sent",
+          status: issuedStatus,
           issued_at: new Date().toISOString(),
-          amount_due: stripeInv.amount_due,
-          // Floor, not overwrite -- same reasoning as `sync`. A freshly
-          // finalized Stripe invoice has collected nothing, but the local row
-          // may already carry a counter payment Stripe never saw.
-          amount_paid: Math.max(Number(inv.amount_paid) || 0, stripeInv.amount_paid),
-          paid_at: stripeInv.status === "paid" && (stripeInv as any).status_transitions?.paid_at
-            ? new Date((stripeInv as any).status_transitions.paid_at * 1000).toISOString()
-            : null,
+          amount_paid: merge.patch.amount_paid,
+          paid_at: merge.patch.paid_at,
         })
         .eq("id", invoice_id)
-        .eq("company_id", companyId);
+        .eq("company_id", companyId)
+        .eq("status", "draft");
+      if (markErr) {
+        console.error("[manage-invoices] finalize: sent at Stripe but not marked sent here", {
+          companyId,
+          invoiceId: invoice_id,
+          stripeStatus: stripeInv.status,
+          error: markErr,
+        });
+        throw new Error("Could not mark the invoice as sent");
+      }
 
-      return new Response(JSON.stringify({ success: true }), {
+      return new Response(JSON.stringify({ success: true, emailed }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
 
     // ── SEND PORTAL EMAIL ──
-    // Finalizes the Stripe invoice (without triggering Stripe's hosted email)
-    // and sends OUR branded transactional email containing the client-portal pay link.
+    // Sends OUR branded transactional email containing the client-portal pay
+    // link. Nothing about the invoice changes until that email is out: then a
+    // draft is marked sent, and only then is its Stripe twin finalized, when
+    // that is safe. See _shared/invoice-send.ts (IP-13).
     if (action === "send_portal_email") {
       const { invoice_id } = body;
       if (!invoice_id) throw new Error("invoice_id required");
 
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
-        .select("id, stripe_invoice_id, customer_id, invoice_number, amount_due, amount_paid, due_date")
+        .select("id, status, stripe_invoice_id, customer_id, invoice_number, amount_due, amount_paid, due_date")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
@@ -689,28 +1042,41 @@ serve(async (req) => {
       }
       if (!inv) throw new Error("Invoice not found");
 
-      // Finalize without auto_advance email (mark as ready but do not let Stripe email it)
-      let hostedInvoiceUrl: string | null = null;
+      // Emailing never re-issues an invoice. This wrote 'sent' over whatever the
+      // invoice was, so emailing a part-paid, paid, written-off or voided
+      // invoice put it back to sent. A void, written-off or refunded invoice is
+      // refused here, before any Stripe call or token, because its link would
+      // offer nothing to pay.
+      const sendDecision = invoiceSendDecision(inv);
+      if (sendDecision.kind === "refuse") {
+        return new Response(JSON.stringify({ error: sendDecision.message, code: sendDecision.code }), {
+          status: 409,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      // The Stripe twin is only held back here: auto_advance off, so Stripe
+      // neither finalizes nor emails it on its own schedule. It used to be
+      // finalized right here, so any failure below (no customer email, no
+      // token, a failed send) left a draft invoice with an OPEN twin, and
+      // process-automations mails that twin's hosted page as the reminder pay
+      // link, at whatever total Stripe last had.
+      let twin: Stripe.Invoice | null = null;
       if (inv.stripe_invoice_id) {
-        const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
-        if (stripeInv.status === "draft") {
-          try {
-            // auto_advance=false prevents Stripe from auto-sending its own hosted email
-            await stripe.invoices.update(inv.stripe_invoice_id, { auto_advance: false });
-            const finalized = await stripe.invoices.finalizeInvoice(inv.stripe_invoice_id, { auto_advance: false } as any);
-            hostedInvoiceUrl = (finalized as any).hosted_invoice_url || null;
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            if (!msg.toLowerCase().includes("already") && !msg.toLowerCase().includes("non-draft")) {
-              throw e;
-            }
-          }
+        try {
+          twin = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+        } catch (twinErr) {
+          // A twin deleted at Stripe has no hosted page, so the portal link in
+          // this email is the only way to pay and it still goes out. Any other
+          // failure stops the send here, before anything has changed.
+          if (!isStripeResourceMissing(twinErr)) throw twinErr;
+          console.warn("[manage-invoices] send_portal_email: the Stripe copy no longer exists; sending without it", {
+            companyId,
+            invoiceId: invoice_id,
+          });
         }
-        if (!hostedInvoiceUrl) {
-          try {
-            const refreshed = await stripe.invoices.retrieve(inv.stripe_invoice_id);
-            hostedInvoiceUrl = (refreshed as any).hosted_invoice_url || null;
-          } catch (_) { /* ignore */ }
+        if (twin && twin.status === "draft") {
+          await stripe.invoices.update(inv.stripe_invoice_id, { auto_advance: false });
         }
       }
 
@@ -807,13 +1173,6 @@ serve(async (req) => {
         ? new Date(inv.due_date).toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" })
         : null;
 
-      // Mark invoice as sent in our DB
-      await supabase
-        .from("invoices")
-        .update({ status: "sent", issued_at: new Date().toISOString() })
-        .eq("id", invoice_id)
-        .eq("company_id", companyId);
-
       // Send via internal transactional pipeline.
       //
       // THE BEARER. This used to forward the END USER's `authHeader` with an
@@ -875,24 +1234,105 @@ serve(async (req) => {
           status: sendRes.status,
           error: sendRes.error,
         });
+        // Nothing has changed yet: the invoice keeps its status and a Stripe
+        // twin is still a draft, so the office can simply try again.
         throw new Error("Could not send email");
       }
 
-      return new Response(JSON.stringify({ success: true, portal_url: portalUrl }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      // The email is out. From here nothing throws: a failure is logged and
+      // reported alongside the success, because the customer has the link.
+      const warnings: string[] = [];
+      let statusUpdated = false;
+      if (sendDecision.markSent) {
+        // From draft only, so a charge or another send that moved the invoice
+        // on while this email was going out is never written over. The row
+        // comes back with its amounts, so the twin below is compared with the
+        // invoice as it was marked, not as it was read before the email.
+        const { data: marked, error: markErr } = await supabase
+          .from("invoices")
+          .update({ status: "sent", issued_at: new Date().toISOString() })
+          .eq("id", invoice_id)
+          .eq("company_id", companyId)
+          .eq("status", "draft")
+          .select("id, amount_due, amount_paid");
+        if (markErr) {
+          console.error("[manage-invoices] send_portal_email: emailed but not marked sent", {
+            companyId,
+            invoiceId: invoice_id,
+            error: markErr,
+          });
+          warnings.push("The email was sent, but the invoice could not be marked as sent. Mark it as sent from the invoice.");
+        } else if (!marked || marked.length === 0) {
+          console.warn("[manage-invoices] send_portal_email: the invoice left draft before this send could mark it", {
+            companyId,
+            invoiceId: invoice_id,
+          });
+        }
+        const markedRow = !markErr && marked?.length === 1 ? marked[0] : null;
+        statusUpdated = markedRow !== null;
+
+        // Finalized last, and only by the send that moved the invoice off
+        // draft, with nothing paid and the same total, so Stripe's hosted page
+        // never bills a different amount from the invoice. A resend never gets
+        // here: a sent invoice whose twin is still a draft may have a debit or
+        // a Checkout session in flight (see _shared/invoice-send.ts). The twin
+        // is read again because an edit's Stripe sync or a payment can reach it
+        // while the email goes out.
+        if (twin && twin.status === "draft" && markedRow) {
+          try {
+            const current = await stripe.invoices.retrieve(inv.stripe_invoice_id);
+            const finalize = stripeTwinFinalizeDecision({
+              twinStatus: current.status,
+              twinAmountDue: current.amount_due,
+              markedByThisSend: true,
+              localAmountDue: markedRow.amount_due,
+              localAmountPaid: markedRow.amount_paid,
+            });
+            if (finalize.finalize) {
+              await stripe.invoices.finalizeInvoice(inv.stripe_invoice_id, { auto_advance: false });
+            } else {
+              console.warn("[manage-invoices] send_portal_email: Stripe twin left as a draft", {
+                companyId,
+                invoiceId: invoice_id,
+                reason: finalize.reason,
+              });
+            }
+          } catch (finalizeErr) {
+            console.error("[manage-invoices] send_portal_email: emailed, but the Stripe twin could not be finalized", {
+              companyId,
+              invoiceId: invoice_id,
+              error: describeError(finalizeErr),
+            });
+          }
+        } else if (twin && twin.status === "draft" && markErr) {
+          console.warn("[manage-invoices] send_portal_email: Stripe twin left as a draft because the invoice was not marked sent", {
+            companyId,
+            invoiceId: invoice_id,
+          });
+        }
+      }
+
+      return new Response(
+        JSON.stringify({
+          success: true,
+          portal_url: portalUrl,
+          status_updated: statusUpdated,
+          ...(warnings.length > 0 ? { warning: warnings.join(" ") } : {}),
+        }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
     }
 
     // ── SYNC STATUS from Stripe ──
     if (action === "sync") {
       const { invoice_id } = body;
-      // amount_paid is selected so the merge below has the LOCAL figure to
-      // compare against. Without it `inv.amount_paid` is undefined, Number()
-      // makes that 0, and Math.max(0, stripe) is exactly the overwrite being
-      // fixed -- the same bug, one layer down and invisible.
+      // Both amounts and the status are read because the merge below compares
+      // the invoice's own ledger with Stripe's; updated_at is read so the write
+      // lands only on the row that was merged. customer_id and invoice_number
+      // are for the payments rows this books (XC-06).
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
-        .select("stripe_invoice_id, status, amount_paid")
+        .select("stripe_invoice_id, status, amount_due, amount_paid, updated_at, customer_id, invoice_number")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .maybeSingle();
@@ -905,85 +1345,106 @@ serve(async (req) => {
       if (!inv) throw new Error("Invoice not found");
 
       if (!inv.stripe_invoice_id) {
-        // No Stripe link — return current local status
-        return new Response(JSON.stringify({ status: inv.status, message: "No payment provider linked" }), {
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
+        // No Stripe link, so nothing is read or written. synced: false tells the
+        // screens to say so instead of "Status synced" (IP-39).
+        return new Response(
+          JSON.stringify({
+            status: inv.status,
+            synced: false,
+            message: "This invoice is not linked to Stripe, so there is nothing to sync.",
+          }),
+          { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
       }
 
       const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
 
-      // Money first: these two are the reason anyone presses Sync, and they are
-      // written whether or not Stripe's status maps onto ours. Bundling an
-      // unmapped status in with them is what made Postgres reject the entire
-      // UPDATE and take amount_due/amount_paid down with it.
-      // Stripe's figure is a FLOOR, not the truth. This overwrote amount_paid
-      // with what the hosted Stripe invoice had collected, which erased every
-      // payment recorded locally -- cash, check, Collect Payment -- that Stripe
-      // never saw. Two sources of truth for one balance, and Sync was the
-      // button that picked the wrong one. The local ledger can only ever be
-      // ahead of Stripe (it knows everything Stripe knows plus what was taken
-      // at the counter), so the merged value is the larger of the two.
-      const localPaid = Number(inv.amount_paid) || 0;
-      const updateData: Record<string, unknown> = {
-        amount_due: stripeInv.amount_due,
-        amount_paid: Math.max(localPaid, stripeInv.amount_paid),
-      };
-
-      let mappedStatus:
-        | "draft"
-        | "sent"
-        | "partial"
-        | "paid"
-        | "void"
-        | "bad_debt"
-        | null = toInvoiceStatus(stripeInv.status);
-      // Stripe says "open" for anything finalised and not settled, including an
-      // invoice it has taken a part-payment against. Our enum distinguishes the
-      // two, and the distinction comes from Stripe's OWN numbers rather than
-      // from a guess: money has arrived, but not all of it.
-      if (
-        mappedStatus === "sent" &&
-        typeof stripeInv.amount_paid === "number" &&
-        typeof stripeInv.amount_due === "number" &&
-        stripeInv.amount_paid > 0 &&
-        stripeInv.amount_paid < stripeInv.amount_due
-      ) {
-        mappedStatus = "partial";
+      // ── THE HOSTED INVOICE'S OWN PAYMENTS, AND THE REFUNDS RECORDED ON THEM (XC-06) ──
+      //
+      // Sync marked a hosted invoice paid from Stripe's figure and wrote no
+      // payments row, so the payment could not be refunded in the app. It books
+      // the rows now, and that makes a refund recordable, which Stripe's
+      // Invoice.amount_paid never reflects. Pressing Sync right after a refund
+      // would otherwise write the refunded money back as collected. The invoice
+      // was read above, BEFORE this ledger read: both refund writers move the
+      // ledger first, so this order cannot see a refunded invoice beside a ledger
+      // that does not show the refund yet.
+      let ledger: HostedInvoiceLedger = { planned: [], skipped: [], toInsert: [], refundedCents: 0, foreign: [] };
+      if (stripeInv.amount_paid > 0) {
+        try {
+          ledger = await readHostedInvoiceLedger(supabase, stripe, {
+            companyId,
+            invoiceId: invoice_id,
+            stripeInvoiceId: inv.stripe_invoice_id,
+          });
+        } catch (ledgerReadErr) {
+          console.error("[manage-invoices] sync: could not read the hosted invoice's payments", {
+            companyId,
+            invoiceId: invoice_id,
+            stripeInvoiceId: inv.stripe_invoice_id,
+            error: ledgerReadErr instanceof Error ? ledgerReadErr.message : String(ledgerReadErr),
+          });
+          throw new Error("Could not read the payments on this Stripe invoice; sync not attempted");
+        }
       }
+      // Whether the money Stripe collected applies to this invoice at all, and
+      // Stripe's amount_paid NET of the refunds recorded on its own payments
+      // rows. Money on a void invoice is held (IP-01): it is booked below with
+      // invoice_id null and never raises the invoice's figures.
+      const settlement = hostedInvoiceSettlement({
+        localStatus: inv.status,
+        localPaidCents: Number(inv.amount_paid) || 0,
+        amountDueCents: stripeInv.amount_due,
+        stripePaidCents: stripeInv.amount_paid || 0,
+        stripeSaysPaid: stripeInv.status === "paid",
+        refundedCents: ledger.refundedCents,
+      });
 
-      // collect_payment and auto_charge issue a draft locally without
-      // finalizing its Stripe invoice, so Stripe can still say "draft" for an
-      // invoice that has a Checkout session or an ACH debit in flight. Demoting
-      // it would make it deletable again, which is exactly what issuing it
-      // prevents.
-      const keepIssuedStatus = mappedStatus === "draft" && inv.status !== "draft";
-
-      if (mappedStatus && !keepIssuedStatus) {
-        updateData.status = mappedStatus;
-      } else if (!mappedStatus) {
-        // Never pass an unmapped value through. The local status stays put and
-        // the caller is told the sync was partial, instead of the whole write
-        // dying on a 22P02 that nothing read.
-        console.error("[manage-invoices] sync: unmapped Stripe invoice status; local status left unchanged", {
+      // The invoice here is the ledger. Stripe can add money it collected and
+      // move a status forward where the two agree; it cannot take away a card
+      // fee, a counter payment, a write-off or a refund recorded here, all of
+      // which this used to overwrite. See _shared/invoice-sync.ts (IP-16).
+      // Stripe's collected figure goes in net of the refunds recorded on its own
+      // rows, and as nothing when the money is held (XC-06), so Stripe's gross
+      // is never the floor.
+      const merge = mergeStripeInvoiceSync(inv, {
+        status: stripeInv.status,
+        amount_due: stripeInv.amount_due,
+        amount_paid: settlement.kind === "apply" ? settlement.netStripeCents : 0,
+        paid_at_unix: stripeInv.status_transitions?.paid_at ?? null,
+        refunds_netted: true,
+      });
+      if (!merge.statusSynced) {
+        console.warn("[manage-invoices] sync: status left unchanged", {
           companyId,
           invoiceId: invoice_id,
           stripeStatus: stripeInv.status ?? null,
           localStatus: inv.status,
+          message: merge.message,
         });
       }
 
-      if (stripeInv.status === "paid") {
-        updateData.paid_at = new Date((stripeInv as any).status_transitions?.paid_at * 1000 || Date.now()).toISOString();
-      }
-
-      const { error: syncUpdateErr } = await supabase
+      // updated_at is set by touch_updated_at on every write, so matching it
+      // writes only over the invoice as it was merged. A refund, a counter
+      // payment or the webhook landing between the read and this write makes it
+      // match nothing, instead of the sync putting the older amounts back over it.
+      const { data: synced, error: syncUpdateErr } = await supabase
         .from("invoices")
-        .update(updateData)
+        // The patch's own keys, named so the schema audit checks them. A key
+        // the merge left out is undefined here, and an undefined key is not
+        // sent, so the column keeps its value.
+        .update({
+          amount_due: merge.patch.amount_due,
+          amount_paid: merge.patch.amount_paid,
+          status: merge.patch.status,
+          paid_at: merge.patch.paid_at,
+        })
         .eq("id", invoice_id)
-        .eq("company_id", companyId);
-      // An unchecked result here is how the 22P02 stayed invisible: the office
-      // saw "Synced" over an invoice whose amounts had not moved.
+        .eq("company_id", companyId)
+        .eq("updated_at", inv.updated_at)
+        .select("id");
+      // An unchecked result here is how a 22P02 once stayed invisible: the
+      // office saw "Synced" over an invoice whose amounts had not moved.
       if (syncUpdateErr) {
         console.error("[manage-invoices] sync: invoice update failed", {
           companyId,
@@ -993,17 +1454,72 @@ serve(async (req) => {
         });
         throw new Error("Could not save the synced invoice status or amounts");
       }
+      if (!synced || synced.length === 0) {
+        return new Response(
+          JSON.stringify({
+            error:
+              "This invoice changed while it was syncing (a payment may have just been recorded), so nothing was written. Sync it again.",
+            code: "changed",
+          }),
+          { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
+
+      const messages: string[] = merge.message ? [merge.message] : [];
+
+      // The payments rows, after the amounts are saved. A failure here does not
+      // fail the sync, because the amounts are right; it is reported, and the
+      // next Sync or the webhook books what is still missing.
+      let ledgerSynced = true;
+      try {
+        if (settlement.kind === "hold") {
+          // Money on a void invoice is held, as IP-01 holds it: booked with
+          // invoice_id null and never applied. The webhook leaves the note on
+          // the invoice; the office is told here in the response.
+          if (ledger.planned.length > 0) {
+            const notice = heldPaymentNotice({
+              cents: ledger.planned.reduce((sum, r) => sum + r.net_cents, 0),
+              invoiceStatus: settlement.invoiceStatus,
+              origin: "Stripe-hosted invoice",
+              invoiceNumber: inv.invoice_number,
+              invoiceId: invoice_id,
+              paidAtUnix: stripeInv.status_transitions?.paid_at ?? stripeInv.created,
+            });
+            messages.push(notice.officeReference);
+            await bookHostedInvoicePayments(supabase, "manage-invoices", {
+              companyId,
+              invoiceId: null,
+              customerId: inv.customer_id,
+              rows: ledger.toInsert,
+              notes: notice.ledgerNote,
+            });
+          }
+        } else {
+          await bookHostedInvoicePayments(supabase, "manage-invoices", {
+            companyId,
+            invoiceId: invoice_id,
+            customerId: inv.customer_id,
+            rows: ledger.toInsert,
+            notes: "Paid on the Stripe-hosted invoice",
+          });
+        }
+      } catch (bookErr) {
+        ledgerSynced = false;
+        console.error("[manage-invoices] sync: amounts saved but the hosted payments were NOT booked", {
+          companyId,
+          invoiceId: invoice_id,
+          error: bookErr instanceof Error ? bookErr.message : String(bookErr),
+        });
+        messages.push("The payments on this Stripe invoice could not be added to Payments yet; press Sync again.");
+      }
 
       return new Response(
         JSON.stringify({
-          status: keepIssuedStatus ? inv.status : (mappedStatus ?? inv.status),
+          status: merge.resultStatus,
           stripe_status: stripeInv.status ?? null,
-          status_synced: mappedStatus !== null && !keepIssuedStatus,
-          ...(keepIssuedStatus
-            ? { message: "Amounts synced. Stripe still has this invoice as a draft, but it has already been issued here, so the status was left unchanged." }
-            : mappedStatus
-            ? {}
-            : { message: `Amounts synced. Stripe status "${stripeInv.status ?? "unknown"}" has no equivalent here, so the status was left unchanged.` }),
+          status_synced: merge.statusSynced,
+          ...(ledgerSynced ? {} : { ledger_synced: false }),
+          ...(messages.length > 0 ? { message: messages.join(" ") } : {}),
         }),
         {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -1097,9 +1613,11 @@ serve(async (req) => {
         throw new Error("A reason is required to write off an invoice");
       }
 
+      // updated_at is read so the write below lands only on the invoice as it
+      // was judged here.
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
-        .select("id, status, amount_due, amount_paid, stripe_invoice_id")
+        .select("id, status, amount_due, amount_paid, stripe_invoice_id, updated_at")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
@@ -1109,22 +1627,63 @@ serve(async (req) => {
       }
       if (!inv) throw new Error("Invoice not found");
 
-      const outstanding = (inv.amount_due || 0) - (inv.amount_paid || 0);
-      if (outstanding <= 0) {
-        throw new Error("Nothing to write off — this invoice is fully paid.");
-      }
-      if (inv.status === "void") {
-        throw new Error("This invoice was voided, so there is no debt to write off.");
-      }
-      if (inv.status === "bad_debt") {
+      // Refused before Stripe or the invoice is touched. This used to let a
+      // draft that was never sent be booked as a loss, and a fully refunded
+      // invoice too, since a refund leaves amount_due in place (IP-41). The rule
+      // is _shared/invoice-write-off.ts.
+      const decision = invoiceWriteOffDecision(inv);
+      if (decision.kind === "already") {
         return new Response(JSON.stringify({ success: true, already: true }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
+      if (decision.kind === "refuse") {
+        return new Response(JSON.stringify({ error: decision.message, code: decision.code }), {
+          status: 409,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      // amount_paid is preserved deliberately: a partly-paid invoice written off
+      // is a loss of the REMAINDER, and zeroing it would erase money actually
+      // collected.
+      //
+      // A compare-and-set on updated_at, which touch_updated_at bumps on every
+      // write, as update and sync do. This wrote bad_debt with no condition, so
+      // a payment that settled between the read above and this write (and
+      // marked the invoice paid) was overwritten with a loss.
+      const { data: woRows, error: woErr } = await supabase
+        .from("invoices")
+        .update({
+          status: "bad_debt",
+          written_off_at: new Date().toISOString(),
+          write_off_reason: String(reason).slice(0, 500),
+          written_off_by: userId,
+        })
+        .eq("id", invoice_id)
+        .eq("company_id", companyId)
+        .eq("updated_at", inv.updated_at)
+        .select("id");
+      if (woErr) throw woErr;
+      if (!woRows?.length) {
+        return new Response(
+          JSON.stringify({
+            error:
+              "This invoice changed while it was being written off, so nothing was written off. Reload it and check whether a payment was just recorded.",
+            code: "changed",
+          }),
+          { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+        );
+      }
 
       // Stop Stripe chasing a debt we have given up on. Best-effort: the
       // write-off is our accounting decision and must not fail because Stripe
-      // is unreachable or the invoice was already voided there.
+      // is unreachable or the invoice was already voided there. It runs only
+      // once the write-off is recorded: voiding first could leave an invoice
+      // still open here whose Stripe copy could no longer be paid, when the
+      // write failed or lost the race. Money that still settles against the
+      // twin lands as a recovery, because SETTLED_PAYMENT_APPLIES_TO includes
+      // bad_debt.
       if (inv.stripe_invoice_id) {
         try {
           const stripeInv = await stripe.invoices.retrieve(inv.stripe_invoice_id);
@@ -1136,23 +1695,8 @@ serve(async (req) => {
         }
       }
 
-      // amount_paid is preserved deliberately: a partly-paid invoice written off
-      // is a loss of the REMAINDER, and zeroing it would erase money actually
-      // collected.
-      const { error: woErr } = await supabase
-        .from("invoices")
-        .update({
-          status: "bad_debt",
-          written_off_at: new Date().toISOString(),
-          write_off_reason: String(reason).slice(0, 500),
-          written_off_by: userId,
-        })
-        .eq("id", invoice_id)
-        .eq("company_id", companyId);
-      if (woErr) throw woErr;
-
       return new Response(
-        JSON.stringify({ success: true, written_off_cents: outstanding }),
+        JSON.stringify({ success: true, written_off_cents: decision.outstandingCents }),
         { headers: { ...corsHeaders, "Content-Type": "application/json" } },
       );
     }
@@ -1178,7 +1722,7 @@ serve(async (req) => {
 
       const { data: inv, error: invErr } = await supabase
         .from("invoices")
-        .select("stripe_invoice_id, status, amount_paid")
+        .select("stripe_invoice_id, status, amount_paid, job_id")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
         .single();
@@ -1282,6 +1826,54 @@ serve(async (req) => {
         }
       }
 
+      // create moves a job to invoiced, drafts included, and nothing moved it
+      // back, so a job whose only invoice was deleted read Invoiced for good and
+      // never showed Requires Invoicing, which only a complete job does (XC-07).
+      // With no invoice left that bills it (a void one does not), it goes back to
+      // complete. The status it had before it was invoiced is not stored, and
+      // Invoiced and Complete are closed alike everywhere else, so this only
+      // brings back the flag.
+      //
+      // Not fatal: the invoice is already gone, and a retry would only be told
+      // it was not found.
+      // Only a job still at invoiced moves, so one the office has since moved by
+      // hand, or put in the trash, is left alone. A create for the same job
+      // between the count and the update can leave it complete with a live
+      // invoice; the job page and the Jobs list look for invoices before they
+      // flag it, so only the pipeline count would be off.
+      if (inv.job_id) {
+        const { count: liveInvoices, error: liveErr } = await supabase
+          .from("invoices")
+          .select("id", { count: "exact", head: true })
+          .eq("company_id", companyId)
+          .eq("job_id", inv.job_id)
+          .neq("status", "void");
+        if (liveErr || liveInvoices === null) {
+          console.error("[manage-invoices] invoice deleted, but its job's remaining invoices could not be counted; the job keeps its status", {
+            companyId,
+            invoiceId: invoice_id,
+            jobId: inv.job_id,
+            error: liveErr,
+          });
+        } else if (liveInvoices === 0) {
+          const { error: jobErr } = await supabase
+            .from("jobs")
+            .update({ status: "complete" })
+            .eq("id", inv.job_id)
+            .eq("company_id", companyId)
+            .eq("status", "invoiced")
+            .is("deleted_at", null);
+          if (jobErr) {
+            console.error("[manage-invoices] invoice deleted, but its job was not put back to complete", {
+              companyId,
+              invoiceId: invoice_id,
+              jobId: inv.job_id,
+              error: jobErr,
+            });
+          }
+        }
+      }
+
       return new Response(JSON.stringify({ success: true }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
@@ -1301,20 +1893,100 @@ serve(async (req) => {
       } = body;
       if (!invoice_id) throw new Error("invoice_id required");
 
-      // Fetch the existing invoice to check Stripe status
+      // Lines are judged before anything is read or written. Leaving
+      // line_items out keeps the lines as they are; anything else must be a
+      // valid set (IP-15).
+      const lineCheck = line_items !== undefined && line_items !== null ? checkInvoiceLines(line_items) : null;
+      if (lineCheck && lineCheck.ok === false) {
+        return new Response(JSON.stringify({ error: lineCheck.message, code: "invalid_line_items" }), {
+          status: 400,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      const newLines = lineCheck && lineCheck.ok ? lineCheck : null;
+
+      // amount_paid and updated_at are read for the guards and for the
+      // compare-and-set on the one invoice write below.
       const { data: existingInv, error: existingInvErr } = await supabase
         .from("invoices")
-        .select("stripe_invoice_id, status, accept_card, accept_ach")
+        .select("stripe_invoice_id, status, accept_card, accept_ach, amount_paid, amount_due, updated_at")
         .eq("id", invoice_id)
         .eq("company_id", companyId)
-        .single();
-      if (existingInvErr && existingInvErr.code !== "PGRST116") {
+        .maybeSingle();
+      if (existingInvErr) {
         console.error("[manage-invoices] Could not read this invoice; update not attempted", { companyId, error: existingInvErr });
         throw new Error("Could not read this invoice; update not attempted");
       }
+      // A missing invoice used to fall through every guard and report success.
+      if (!existingInv) throw new TenantAuthError(404, "Not found");
 
-      // Update invoice record
-      const updateData: any = {};
+      // Every edit is refused before anything is written, the header included.
+      // This used to write the description, notes and due date first and only
+      // then refuse the lines, so a refused edit still rewrote a sent invoice
+      // (IP-09). A sent invoice's amount is what the customer was asked to pay
+      // and its due date drives past-due; changing either goes through void
+      // and a corrected invoice.
+      if (existingInv.status !== "draft") {
+        return new Response(JSON.stringify({
+          error: "This invoice has been sent, so it can no longer be edited. Void it and create a corrected invoice instead.",
+          code: "not_draft",
+        }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+      // A draft that carries money is not really a draft (invoiceDeleteBlocker
+      // says the same): re-pricing it would leave what was paid against a total
+      // nobody agreed to.
+      if (Math.round(Number(existingInv.amount_paid) || 0) > 0) {
+        return new Response(JSON.stringify({
+          error: "This invoice has payments recorded against it, so it can no longer be edited. Void it or refund the payments instead.",
+          code: "not_draft",
+        }), { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+
+      // collect_payment and auto_charge issue a draft without finalizing its
+      // Stripe twin, and send_portal_email finalizes the twin last, so a twin
+      // can already be open. Its hosted page is what payment reminders link
+      // to, and a finalized Stripe invoice cannot take new lines, so an edit it
+      // would not follow is refused rather than left billing the old total.
+      let twin: Stripe.Invoice | null = null;
+      if (existingInv.stripe_invoice_id) {
+        try {
+          twin = await stripe.invoices.retrieve(existingInv.stripe_invoice_id);
+        } catch (twinErr) {
+          // This used to log and carry on, writing here without knowing whether
+          // the twin was issued, which is the split the guard below prevents.
+          // Two failures are safe to edit through, without the Stripe sync: a
+          // twin deleted at Stripe has no hosted page, and a tenant whose
+          // Stripe connection is not ready has no reminders mailing one
+          // (process-automations skips it), while finalize refuses a stale twin
+          // once it is reconnected. Anything else might be an open twin.
+          if (isStripeResourceMissing(twinErr) || twinErr instanceof ConnectNotReadyError) {
+            console.warn("[manage-invoices] update: the Stripe copy is gone or Stripe is not connected; it will not be updated", {
+              companyId,
+              invoiceId: invoice_id,
+              error: describeError(twinErr),
+            });
+          } else {
+            console.error("[manage-invoices] update: the Stripe copy could not be read; nothing was changed", {
+              companyId,
+              invoiceId: invoice_id,
+              error: describeError(twinErr),
+            });
+            return new Response(JSON.stringify({
+              error: "Could not check the Stripe copy of this invoice, so nothing was changed. Try again.",
+              code: "stripe_unavailable",
+            }), { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+          }
+        }
+        if (twin && twin.status !== "draft") {
+          return new Response(JSON.stringify({
+            error:
+              "This invoice was already issued in Stripe, so it can no longer be edited here. Sync it, then void it and create a corrected invoice if it needs changes.",
+            code: "issued_in_stripe",
+          }), { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+        }
+      }
+
+      const updateData: Record<string, unknown> = {};
       if (description !== undefined) updateData.description = description || null;
       if (notes !== undefined) updateData.notes = notes || null;
       if (due_date !== undefined) updateData.due_date = due_date || null;
@@ -1323,97 +1995,167 @@ serve(async (req) => {
       // branch above. The columns and their backing tables do not exist here.
       if (accept_card !== undefined) updateData.accept_card = !!accept_card;
       if (accept_ach !== undefined) updateData.accept_ach = !!accept_ach;
+      if (newLines) updateData.amount_due = newLines.totalCents;
 
-      if (Object.keys(updateData).length > 0) {
-        await supabase.from("invoices").update(updateData).eq("id", invoice_id).eq("company_id", companyId);
+      if (Object.keys(updateData).length === 0) {
+        return new Response(JSON.stringify({ success: true }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
       }
 
-      // Replace line items if provided
-      if (line_items && line_items.length > 0) {
-        // Guard: once an invoice has been sent, its amount is what Stripe
-        // bills and what the customer sees. Silently changing it here leaves
-        // the CRM out of sync with Stripe (which only re-syncs for drafts).
-        // Editing a sent invoice must go through void + recreate.
-        const editableStatuses = ["draft"];
-        if (existingInv && !editableStatuses.includes(existingInv.status)) {
-          return new Response(JSON.stringify({
-            error: "This invoice has been sent, so its line items can no longer be edited. Void it and create a corrected invoice instead.",
-          }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      // Replacing the lines used to be delete, insert, write the total, none of
+      // it checked, so a refused insert left the invoice with a total and no
+      // lines. Now the new lines go in first, the invoice is written as a
+      // compare-and-set, and only then do the old lines come out, by id. At no
+      // step does the invoice have a total with no lines under it.
+      let oldIds: string[] = [];
+      let newIds: string[] = [];
+      if (newLines) {
+        const { data: oldRows, error: oldRowsErr } = await supabase
+          .from("invoice_line_items")
+          .select("id")
+          .eq("invoice_id", invoice_id)
+          .eq("company_id", companyId);
+        if (oldRowsErr) {
+          console.error("[manage-invoices] update: could not read the current line items", { companyId, invoiceId: invoice_id, error: oldRowsErr });
+          throw new Error("Could not read the invoice's current line items; nothing was changed.");
         }
-        // Delete old line items
-        await supabase.from("invoice_line_items").delete().eq("invoice_id", invoice_id).eq("company_id", companyId);
+        oldIds = (oldRows ?? []).map((row) => row.id as string);
 
-        const totalAmount = line_items.reduce((sum: number, li: any) => sum + (li.quantity * li.unit_amount), 0);
+        const { data: inserted, error: insertErr } = await supabase
+          .from("invoice_line_items")
+          .insert(newLines.rows.map((li) => ({
+            company_id: companyId,
+            invoice_id,
+            description: li.description,
+            quantity: li.quantity,
+            unit_amount: li.unit_amount,
+            amount: li.amount,
+          })))
+          .select("id");
+        if (insertErr) {
+          console.error("[manage-invoices] update: new line items were refused", { companyId, invoiceId: invoice_id, error: insertErr });
+          throw new Error("Could not save the new line items; nothing was changed.");
+        }
+        newIds = (inserted ?? []).map((row) => row.id as string);
+      }
 
-        // Insert new line items
-        const lineItemRows = line_items.map((li: any) => ({
-          company_id: companyId,
-          invoice_id,
-          description: li.description,
-          quantity: li.quantity,
-          unit_amount: li.unit_amount,
-          amount: li.quantity * li.unit_amount,
-        }));
-        await supabase.from("invoice_line_items").insert(lineItemRows);
-
-        // Update total
-        await supabase.from("invoices").update({ amount_due: totalAmount }).eq("id", invoice_id).eq("company_id", companyId);
-
-        // Sync line items to Stripe if invoice is still a draft
-        if (existingInv?.stripe_invoice_id && existingInv.status === "draft") {
-          try {
-            // Remove existing Stripe invoice items
-            const existingItems = await stripe.invoiceItems.list({
-              invoice: existingInv.stripe_invoice_id,
-              limit: 100,
+      // updated_at is set by touch_updated_at on every write, so matching it,
+      // with status still draft, writes only over the invoice as it was read.
+      // A second save of the same draft, a Send, or a charge that issued it in
+      // the meantime makes this match nothing, and this save backs out.
+      const { data: saved, error: saveErr } = await supabase
+        .from("invoices")
+        .update(updateData)
+        .eq("id", invoice_id)
+        .eq("company_id", companyId)
+        .eq("status", "draft")
+        .eq("updated_at", existingInv.updated_at)
+        .select("id");
+      if (saveErr || !saved || saved.length === 0) {
+        if (newIds.length > 0) {
+          const { error: backOutErr } = await supabase
+            .from("invoice_line_items")
+            .delete()
+            .eq("company_id", companyId)
+            .in("id", newIds);
+          if (backOutErr) {
+            console.error("[manage-invoices] update: the line items of an unsaved edit could not be removed", {
+              companyId,
+              invoiceId: invoice_id,
+              error: backOutErr,
             });
-            for (const item of existingItems.data) {
-              await stripe.invoiceItems.del(item.id);
-            }
-
-            // Re-fetch Stripe invoice to get customer ID
-            const stripeInv = await stripe.invoices.retrieve(existingInv.stripe_invoice_id);
-
-            // Add updated line items to Stripe
-            for (const li of line_items) {
-              await stripe.invoiceItems.create({
-                customer: stripeInv.customer as string,
-                invoice: existingInv.stripe_invoice_id,
-                description: li.description,
-                amount: li.quantity * li.unit_amount,
-                currency: "usd",
-              });
-            }
-
-            // Update Stripe invoice metadata
-            if (description !== undefined || due_date !== undefined) {
-              const stripeUpdate: any = {};
-              if (description !== undefined) stripeUpdate.description = description || undefined;
-              if (due_date) {
-                stripeUpdate.days_until_due = Math.max(1, Math.ceil((new Date(due_date).getTime() - Date.now()) / 86400000));
-              }
-              if (Object.keys(stripeUpdate).length > 0) {
-                await stripe.invoices.update(existingInv.stripe_invoice_id, stripeUpdate);
-              }
-            }
-
-            // Sync payment-method toggles to Stripe.
-            const finalCard = accept_card !== undefined ? !!accept_card : !!existingInv.accept_card;
-            const finalAch = accept_ach !== undefined ? !!accept_ach : !!existingInv.accept_ach;
-            if (accept_card !== undefined || accept_ach !== undefined) {
-              const pmTypes: string[] = [];
-              if (finalCard) pmTypes.push("card");
-              if (finalAch) pmTypes.push("us_bank_account");
-              await stripe.invoices.update(existingInv.stripe_invoice_id, {
-                payment_settings: {
-                  payment_method_types: pmTypes.length > 0 ? pmTypes : undefined,
-                },
-              } as any);
-            }
-          } catch (stripeErr) {
-            console.error("[manage-invoices] Failed to sync update to Stripe:", stripeErr);
-            // Don't throw — local update succeeded, Stripe sync is best-effort for drafts
           }
+        }
+        if (saveErr) {
+          console.error("[manage-invoices] update: invoice write failed", { companyId, invoiceId: invoice_id, error: saveErr });
+          throw new Error("Could not save the invoice; nothing was changed.");
+        }
+        return new Response(JSON.stringify({
+          error:
+            "This invoice was changed, sent or charged while you were editing it, so nothing was saved. Reload it and make your changes again.",
+          code: "changed",
+        }), { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+
+      if (oldIds.length > 0) {
+        const { error: oldDeleteErr } = await supabase
+          .from("invoice_line_items")
+          .delete()
+          .eq("company_id", companyId)
+          .in("id", oldIds);
+        if (oldDeleteErr) {
+          // The invoice carries the right total and both sets of lines. A
+          // second save reads both as old and replaces them.
+          console.error("[manage-invoices] update: saved, but the previous line items were not removed", {
+            companyId,
+            invoiceId: invoice_id,
+            error: oldDeleteErr,
+          });
+          throw new Error("The invoice was saved, but its previous line items could not be removed. Save it again to clear them.");
+        }
+      }
+
+      // Sync line items to Stripe, only once the invoice here is saved and
+      // only while its twin is still a draft.
+      if (newLines && existingInv.stripe_invoice_id && !twin) {
+        console.warn("[manage-invoices] update: the Stripe copy was not read, so it was not updated", {
+          companyId,
+          invoiceId: invoice_id,
+        });
+      }
+      if (newLines && twin && twin.status === "draft") {
+        try {
+          // Remove existing Stripe invoice items
+          const existingItems = await stripe.invoiceItems.list({
+            invoice: existingInv.stripe_invoice_id,
+            limit: 100,
+          });
+          for (const item of existingItems.data) {
+            await stripe.invoiceItems.del(item.id);
+          }
+
+          // Add updated line items to Stripe, on the customer the twin was
+          // read with above.
+          const twinCustomer = typeof twin.customer === "string" ? twin.customer : twin.customer?.id;
+          for (const li of newLines.rows) {
+            await stripe.invoiceItems.create({
+              customer: twinCustomer,
+              invoice: existingInv.stripe_invoice_id,
+              description: li.description,
+              amount: li.amount,
+              currency: "usd",
+            });
+          }
+
+          // Update Stripe invoice metadata
+          if (description !== undefined || due_date !== undefined) {
+            const stripeUpdate: { description?: string; days_until_due?: number } = {};
+            if (description !== undefined) stripeUpdate.description = description || undefined;
+            if (due_date) {
+              stripeUpdate.days_until_due = Math.max(1, Math.ceil((new Date(due_date).getTime() - Date.now()) / 86400000));
+            }
+            if (Object.keys(stripeUpdate).length > 0) {
+              await stripe.invoices.update(existingInv.stripe_invoice_id, stripeUpdate);
+            }
+          }
+
+          // Sync payment-method toggles to Stripe.
+          const finalCard = accept_card !== undefined ? !!accept_card : !!existingInv.accept_card;
+          const finalAch = accept_ach !== undefined ? !!accept_ach : !!existingInv.accept_ach;
+          if (accept_card !== undefined || accept_ach !== undefined) {
+            const pmTypes: string[] = [];
+            if (finalCard) pmTypes.push("card");
+            if (finalAch) pmTypes.push("us_bank_account");
+            await stripe.invoices.update(existingInv.stripe_invoice_id, {
+              payment_settings: {
+                payment_method_types: pmTypes.length > 0 ? pmTypes : undefined,
+              },
+            });
+          }
+        } catch (stripeErr) {
+          console.error("[manage-invoices] Failed to sync update to Stripe:", stripeErr);
+          // Don't throw — local update succeeded, Stripe sync is best-effort for drafts
         }
       }
 
@@ -1559,6 +2301,92 @@ serve(async (req) => {
 
       const charges = await stripe.charges.list(params);
 
+      // Basil removed Charge.invoice (IP-17), so this sent invoice_id undefined
+      // for every charge. The invoice now comes from this tenant's payments
+      // ledger: by charge, then by payment intent for older rows. That is two
+      // reads for the page rather than a Stripe call per charge, so a payment on
+      // a Stripe-hosted invoice with no ledger row shows no invoice here; its
+      // transaction page still finds it. A failed read is logged and leaves the
+      // charges with no invoice rather than failing the list.
+      type ChargeRef = { id: string; payment_intent: string | { id: string } | null };
+      const intentOf = (ref: ChargeRef): string | null =>
+        typeof ref.payment_intent === "string" ? ref.payment_intent : ref.payment_intent?.id ?? null;
+      const chargeRefs = charges.data as ChargeRef[];
+      const linkedInvoiceIds = new Map<string, string>();
+      const linkedInvoices = new Map<string, { id: string; invoice_number: string | number | null }>();
+      if (chargeRefs.length > 0) {
+        const { data: byCharge, error: byChargeErr } = await supabase
+          .from("payments")
+          .select("stripe_charge_id, invoice_id")
+          .eq("company_id", companyId)
+          .in("stripe_charge_id", chargeRefs.map((ref) => ref.id));
+        if (byChargeErr) {
+          console.error("[manage-invoices] list_charges: charge ledger lookup failed; charges listed with no invoice", {
+            companyId,
+            error: byChargeErr,
+          });
+        } else {
+          const rowsByCharge = new Map<string, Array<{ invoice_id: string | null }>>();
+          for (const row of (byCharge ?? []) as Array<{ stripe_charge_id: string; invoice_id: string | null }>) {
+            rowsByCharge.set(row.stripe_charge_id, [...(rowsByCharge.get(row.stripe_charge_id) ?? []), row]);
+          }
+          const undecided: ChargeRef[] = [];
+          for (const ref of chargeRefs) {
+            const link = ledgerInvoiceForCharge(rowsByCharge.get(ref.id) ?? []);
+            if (link.invoiceId) linkedInvoiceIds.set(ref.id, link.invoiceId);
+            else if (!link.decided) undecided.push(ref);
+          }
+
+          const intentIds = [...new Set(undecided.map(intentOf).filter((pi): pi is string => !!pi))];
+          if (intentIds.length > 0) {
+            const { data: byIntent, error: byIntentErr } = await supabase
+              .from("payments")
+              .select("stripe_payment_intent_id, invoice_id")
+              .eq("company_id", companyId)
+              .in("stripe_payment_intent_id", intentIds);
+            if (byIntentErr) {
+              console.error("[manage-invoices] list_charges: payment intent ledger lookup failed; those charges listed with no invoice", {
+                companyId,
+                error: byIntentErr,
+              });
+            } else {
+              const rowsByIntent = new Map<string, Array<{ invoice_id: string | null }>>();
+              for (const row of (byIntent ?? []) as Array<{ stripe_payment_intent_id: string; invoice_id: string | null }>) {
+                rowsByIntent.set(row.stripe_payment_intent_id, [...(rowsByIntent.get(row.stripe_payment_intent_id) ?? []), row]);
+              }
+              for (const ref of undecided) {
+                const pi = intentOf(ref);
+                const link = ledgerInvoiceForCharge(pi ? rowsByIntent.get(pi) ?? [] : []);
+                if (link.invoiceId) linkedInvoiceIds.set(ref.id, link.invoiceId);
+              }
+            }
+          }
+
+          const invoiceIds = [...new Set(linkedInvoiceIds.values())];
+          if (invoiceIds.length > 0) {
+            const { data: invoiceRows, error: invoiceRowsErr } = await supabase
+              .from("invoices")
+              .select("id, invoice_number")
+              .eq("company_id", companyId)
+              .in("id", invoiceIds);
+            if (invoiceRowsErr) {
+              console.error("[manage-invoices] list_charges: linked invoice lookup failed; charges listed with no invoice", {
+                companyId,
+                error: invoiceRowsErr,
+              });
+            } else {
+              const byId = new Map(
+                ((invoiceRows ?? []) as Array<{ id: string; invoice_number: string | number | null }>).map((row) => [row.id, row]),
+              );
+              for (const [chargeId, invoiceId] of linkedInvoiceIds) {
+                const row = byId.get(invoiceId);
+                if (row) linkedInvoices.set(chargeId, { id: row.id, invoice_number: row.invoice_number ?? null });
+              }
+            }
+          }
+        }
+      }
+
       return new Response(JSON.stringify({
         charges: charges.data.map((c: any) => ({
           id: c.id,
@@ -1576,7 +2404,8 @@ serve(async (req) => {
           card_brand: c.payment_method_details?.card?.brand || null,
           card_last4: c.payment_method_details?.card?.last4 || null,
           description: c.description,
-          invoice_id: c.invoice,
+          invoice_id: linkedInvoices.get(c.id)?.id ?? null,
+          invoice_number: linkedInvoices.get(c.id)?.invoice_number ?? null,
           receipt_url: c.receipt_url,
           metadata: c.metadata,
         })),
@@ -1856,8 +2685,9 @@ serve(async (req) => {
       // A draft is issued before it is charged, and goes back only when the
       // charge provably moved nothing. An ACH debit answers "processing" and
       // books nothing here for days; a draft in that state must not be
-      // deletable. See issueDraftsForCharge.
-      const issued = inv.status === "draft" ? await issueDraftsForCharge([inv.id]) : [];
+      // deletable. See issueDraftsForCharge, which also refuses when the draft
+      // was edited after `balance` was read.
+      const issued = inv.status === "draft" ? await issueDraftsForCharge([inv]) : [];
 
       // Create a PaymentIntent and charge off-session
       const feeLineDescription = `Credit Card Processing Fee (${surchargePctLabel}%)`;
@@ -2190,7 +3020,10 @@ serve(async (req) => {
       // them before Stripe can move money against them (see
       // issueDraftsForCharge); a record-only payment needs nothing, because
       // settle() moves each invoice off draft before it writes a payments row.
-      const draftIds = [...new Set(priced.filter((p) => p.invoice.status === "draft").map((p) => p.invoice.id))];
+      // Each is passed as it was priced, once, so an edit saved since is caught.
+      const drafts = [
+        ...new Map(priced.filter((p) => p.invoice.status === "draft").map((p) => [p.invoice.id, p.invoice])).values(),
+      ];
 
       // A saved method decides card-vs-ACH, and therefore the surcharge, so it
       // has to be resolved before anything is priced.
@@ -2302,7 +3135,7 @@ serve(async (req) => {
 
       // ── 1. Charge a payment method already on file ──
       if (isSaved) {
-        const issued = await issueDraftsForCharge(draftIds);
+        const issued = await issueDraftsForCharge(drafts);
         let paymentIntent: Stripe.PaymentIntent;
         try {
           paymentIntent = await stripe.paymentIntents.create({
@@ -2435,7 +3268,7 @@ serve(async (req) => {
       // The session URL stays payable for up to 24 hours and writes nothing to
       // the invoice until the webhook, so its drafts are issued first and stay
       // issued once the URL has been handed back.
-      const issued = await issueDraftsForCharge(draftIds);
+      const issued = await issueDraftsForCharge(drafts);
       let session: Stripe.Checkout.Session;
       try {
         session = await stripe.checkout.sessions.create({
@@ -2515,10 +3348,12 @@ serve(async (req) => {
       const { customer_id, location_id, price_override } = body;
       if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
 
-      // Get location service_cost
+      // Get location service_cost. customer_id is read so a property belonging
+      // to another client is refused: the enrollment row would otherwise tie
+      // this customer's billing to someone else's pool.
       const { data: location, error: locationErr } = await supabase
         .from("locations")
-        .select("service_cost, name, address")
+        .select("service_cost, name, address, customer_id")
         .eq("id", location_id)
         .eq("company_id", companyId)
         .single();
@@ -2527,6 +3362,12 @@ serve(async (req) => {
         throw new Error("Could not read this property's service cost; no subscription was created");
       }
       if (!location) throw new Error("Location not found");
+      if (location.customer_id !== customer_id) {
+        return new Response(JSON.stringify({ error: "This property belongs to a different client." }), {
+          status: 400,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
 
       // price_override arrives in DOLLARS; locations.service_cost is stored in CENTS.
       const overrideCents = (typeof price_override === "number" && price_override > 0)
@@ -2539,7 +3380,15 @@ serve(async (req) => {
 
       // If a price_override was provided, update the location's service_cost (cents).
       if (overrideCents !== null && overrideCents !== location.service_cost) {
-        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id).eq("company_id", companyId);
+        const { error: serviceCostErr } = await supabase
+          .from("locations")
+          .update({ service_cost: overrideCents })
+          .eq("id", location_id)
+          .eq("company_id", companyId);
+        if (serviceCostErr) {
+          console.error("[manage-invoices] create_subscription: the new monthly price was not saved", { companyId, location_id, error: serviceCostErr });
+          throw new Error("Could not save the new monthly price; no subscription was started");
+        }
       }
 
       const { data: customer, error: customerErr } = await supabase
@@ -2580,18 +3429,22 @@ serve(async (req) => {
 
       const hasSavedMethod = savedMethods && savedMethods.length > 0;
 
-      // Create a Stripe product + price for this location
-      const product = await stripe.products.create({
-        name: `Monthly Pool Service - ${location.name || location.address}`,
-        metadata: { location_id, customer_id },
+      const priceId = await monthlyServicePriceId({
+        locationId: location_id,
+        amountCents,
+        label: location.name || location.address,
       });
 
-      const price = await stripe.prices.create({
-        product: product.id,
-        unit_amount: amountCents,
-        currency: "usd",
-        recurring: { interval: "month" },
-      });
+      // Carried on the subscription itself, and on a Checkout session below:
+      // the webhook records a Checkout enrollment from it, for the tenant
+      // Stripe stamps on the event, and only when it names that tenant.
+      const inviteMetadata = {
+        type: SUBSCRIPTION_INVITE_TYPE,
+        company_id: companyId,
+        customer_id,
+        location_id,
+        amount_cents: String(amountCents),
+      };
 
       if (hasSavedMethod) {
         // Set default payment method on Stripe customer
@@ -2599,20 +3452,22 @@ serve(async (req) => {
           invoice_settings: { default_payment_method: savedMethods[0].stripe_payment_method_id },
         });
 
-        // Create subscription directly
+        // Create subscription directly. No Checkout session means no Checkout
+        // event, so this action is the one writer of this enrollment's row.
         const subscription = await stripe.subscriptions.create({
           customer: stripeCustomerId,
-          items: [{ price: price.id }],
+          items: [{ price: priceId }],
           default_payment_method: savedMethods[0].stripe_payment_method_id,
-          metadata: { location_id, customer_id },
+          metadata: inviteMetadata,
         });
 
-        // Save to our DB. See SUB_STATUS_BY_STRIPE: a freshly created
-        // subscription commonly comes back "incomplete", which is a 22P02
-        // against sub_status and would have thrown away this whole row — a
-        // subscription billing monthly at Stripe and invisible in the CRM.
-        const mappedStatus = toSubStatus(subscription.status);
-        if (!mappedStatus) {
+        // Save to our DB. See toSubStatus in _shared/subscription-enrollment.ts:
+        // a freshly created subscription commonly comes back "incomplete", and
+        // passing that through was a 22P02 that threw away this whole row — a
+        // subscription billing monthly at Stripe and invisible in the CRM. The
+        // period comes off the items (basil), and never throws.
+        const fields = enrollmentFields(subscription, amountCents);
+        if (!toSubStatus(subscription.status)) {
           console.error("[manage-invoices] unmapped Stripe subscription status; recording as past_due", {
             companyId, subscriptionId: subscription.id, stripeStatus: subscription.status,
           });
@@ -2624,14 +3479,12 @@ serve(async (req) => {
           property_id: location_id,
           stripe_subscription_id: subscription.id,
           stripe_customer_id: stripeCustomerId,
-          stripe_price_id: price.id,
-          // status is NOT NULL here, so an unmapped value cannot simply be
-          // omitted. past_due is the conservative stand-in: it shows the
-          // subscription as needing attention rather than silently "active".
-          status: mappedStatus ?? "past_due",
-          amount: amountCents,
-          current_period_start: new Date(subscription.current_period_start * 1000).toISOString(),
-          current_period_end: new Date(subscription.current_period_end * 1000).toISOString(),
+          status: fields.status,
+          amount: fields.amount,
+          interval: fields.interval,
+          stripe_price_id: fields.stripe_price_id,
+          current_period_start: fields.current_period_start,
+          current_period_end: fields.current_period_end,
         });
         // The customer is now being billed monthly by Stripe. If that fact did
         // not reach our books, saying "success" is a lie with a price on it.
@@ -2648,17 +3501,18 @@ serve(async (req) => {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       } else {
-        // No saved payment method — create a Checkout Session in subscription mode
-        // Legacy host, hard-coded; see ../_shared/app-url.ts. Base for the
-        // Stripe success_url / cancel_url built just below.
-        const origin = req.headers.get("origin") || appUrl();
+        // No saved payment method — create a Checkout Session in subscription
+        // mode. The webhook records the enrollment when it completes, so the
+        // return URL carries no ids for this page to act on, and it is built
+        // from appUrl(), never the request's Origin.
         const session = await stripe.checkout.sessions.create({
           customer: stripeCustomerId,
           mode: "subscription",
-          line_items: [{ price: price.id, quantity: 1 }],
-          success_url: `${origin}/payments?tab=subscriptions&sub_success=true&customer_id=${customer_id}&location_id=${location_id}`,
-          cancel_url: `${origin}/payments?tab=subscriptions`,
-          metadata: { customer_id, location_id },
+          line_items: [{ price: priceId, quantity: 1 }],
+          success_url: `${appUrl()}/payments?tab=subscriptions&sub_checkout=complete`,
+          cancel_url: `${appUrl()}/payments?tab=subscriptions`,
+          metadata: inviteMetadata,
+          subscription_data: { metadata: inviteMetadata },
         });
 
         return new Response(JSON.stringify({ success: true, checkout_url: session.url }), {
@@ -2672,9 +3526,11 @@ serve(async (req) => {
       const { customer_id, location_id, price_override } = body;
       if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
 
+      // customer_id is read so a property belonging to another client is
+      // refused; see create_subscription.
       const { data: location, error: locationErr } = await supabase
         .from("locations")
-        .select("service_cost, name, address")
+        .select("service_cost, name, address, customer_id")
         .eq("id", location_id)
         .eq("company_id", companyId)
         .single();
@@ -2683,6 +3539,12 @@ serve(async (req) => {
         throw new Error("Could not read this property's service cost; no autopay link was created");
       }
       if (!location) throw new Error("Location not found");
+      if (location.customer_id !== customer_id) {
+        return new Response(JSON.stringify({ error: "This property belongs to a different client." }), {
+          status: 400,
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
 
       // price_override arrives in DOLLARS; locations.service_cost is stored in CENTS.
       const overrideCents = (typeof price_override === "number" && price_override > 0)
@@ -2695,7 +3557,15 @@ serve(async (req) => {
 
       // If a price_override was provided, update the location's service_cost (cents).
       if (overrideCents !== null && overrideCents !== location.service_cost) {
-        await supabase.from("locations").update({ service_cost: overrideCents }).eq("id", location_id).eq("company_id", companyId);
+        const { error: serviceCostErr } = await supabase
+          .from("locations")
+          .update({ service_cost: overrideCents })
+          .eq("id", location_id)
+          .eq("company_id", companyId);
+        if (serviceCostErr) {
+          console.error("[manage-invoices] create_subscription_link: the new monthly price was not saved", { companyId, location_id, error: serviceCostErr });
+          throw new Error("Could not save the new monthly price; no subscription was started");
+        }
       }
 
       const { data: customer, error: customerErr } = await supabase
@@ -2720,29 +3590,34 @@ serve(async (req) => {
         stripeCustomerId = (await stripe.customers.create({ name: customer.name })).id;
       }
 
-      const product = await stripe.products.create({
-        name: `Monthly Pool Service - ${location.name || location.address}`,
-        metadata: { location_id, customer_id },
-      });
-      const price = await stripe.prices.create({
-        product: product.id,
-        unit_amount: amountCents,
-        currency: "usd",
-        recurring: { interval: "month" },
+      const priceId = await monthlyServicePriceId({
+        locationId: location_id,
+        amountCents,
+        label: location.name || location.address,
       });
 
-      // Legacy host, hard-coded; see ../_shared/app-url.ts. Base for the
-      // Stripe success_url / cancel_url built just below.
-      const origin = req.headers.get("origin") || appUrl();
+      // The homeowner opens this link, so the enrollment is recorded by the
+      // webhook from this metadata, never by a page they land on. It used to
+      // return to the office-only /payments page, which only a signed-in office
+      // user could open, and that page was the only thing that ever recorded
+      // an enrollment (IP-06). The subscription carries the same tags.
+      const inviteMetadata = {
+        type: SUBSCRIPTION_INVITE_TYPE,
+        company_id: companyId,
+        customer_id,
+        location_id,
+        amount_cents: String(amountCents),
+      };
       const session = await stripe.checkout.sessions.create({
         customer: stripeCustomerId,
         mode: "subscription",
         // Force ACH for recurring service to avoid card processing fees on every cycle.
         payment_method_types: ["us_bank_account"],
-        line_items: [{ price: price.id, quantity: 1 }],
-        success_url: `${origin}/payments?tab=subscriptions&sub_success=true&customer_id=${customer_id}&location_id=${location_id}`,
-        cancel_url: `${origin}/payments?tab=subscriptions`,
-        metadata: { customer_id, location_id },
+        line_items: [{ price: priceId, quantity: 1 }],
+        success_url: `${appUrl()}/enrollment-complete`,
+        cancel_url: `${appUrl()}/enrollment-complete?cancelled=1`,
+        metadata: inviteMetadata,
+        subscription_data: { metadata: inviteMetadata },
       });
 
       return new Response(JSON.stringify({ checkout_url: session.url }), {
@@ -2907,6 +3782,13 @@ serve(async (req) => {
 
 
     // ── SAVE SUBSCRIPTION RESULT (after checkout success) ──
+    //
+    // No Checkout session created since the webhook began recording
+    // enrollments returns here: those carry metadata.type subscription_invite
+    // and are recorded by stripe-webhook for the tenant on the event. This
+    // stays only for sessions created before that (a Checkout session lives 24
+    // hours), which carry no such metadata and which the webhook ignores, so
+    // there is still exactly one writer for each. It can be removed after that.
     if (action === "save_subscription_result") {
       const { customer_id, location_id } = body;
       if (!customer_id || !location_id) throw new Error("customer_id and location_id required");
@@ -2957,7 +3839,7 @@ serve(async (req) => {
       }
 
       if (!existing || existing.length === 0) {
-        // Mapped, not passed through — see SUB_STATUS_BY_STRIPE.
+        // Mapped, not passed through — see toSubStatus.
         const mappedStatus = toSubStatus(sub.status);
         if (!mappedStatus) {
           console.error("[manage-invoices] unmapped Stripe subscription status; recording as past_due", {
@@ -2974,8 +3856,10 @@ serve(async (req) => {
           stripe_price_id: sub.items.data[0]?.price?.id || null,
           status: mappedStatus ?? "past_due",
           amount: sub.items.data[0]?.price?.unit_amount || 0,
-          current_period_start: new Date(sub.current_period_start * 1000).toISOString(),
-          current_period_end: new Date(sub.current_period_end * 1000).toISOString(),
+          // Off the items under the basil API; the old top-level read threw
+          // RangeError here, before the row or the payment method was saved.
+          current_period_start: subscriptionPeriod(sub).start,
+          current_period_end: subscriptionPeriod(sub).end,
         });
         if (linkErr) {
           console.error("[manage-invoices] failed to link Stripe subscription", {
@@ -3055,7 +3939,7 @@ serve(async (req) => {
       if (!sub) throw new Error("Subscription not found");
 
       const stripeSub = await stripe.subscriptions.retrieve(sub.stripe_subscription_id);
-      // Mapped, not passed through — see SUB_STATUS_BY_STRIPE. "trialing" alone
+      // Mapped, not passed through — see toSubStatus. "trialing" alone
       // was enough to make this whole UPDATE a 22P02, which meant the period
       // dates and canceled_at never synced either.
       const mappedStatus = toSubStatus(stripeSub.status);
@@ -3067,11 +3951,15 @@ serve(async (req) => {
           companyId, subscriptionId: stripeSub.id, stripeStatus: stripeSub.status,
         });
       }
+      // The period is on the items under the basil API. Reading it off the
+      // subscription threw RangeError, so no sync ever saved; a period Stripe
+      // does not give is written as null rather than failing the sync.
+      const period = subscriptionPeriod(stripeSub);
       const { error: syncErr } = await supabase
         .from("customer_subscriptions")
         .update({
-          current_period_start: new Date(stripeSub.current_period_start * 1000).toISOString(),
-          current_period_end: new Date(stripeSub.current_period_end * 1000).toISOString(),
+          current_period_start: period.start,
+          current_period_end: period.end,
           canceled_at: stripeSub.canceled_at ? new Date(stripeSub.canceled_at * 1000).toISOString() : null,
           ...(mappedStatus ? { status: mappedStatus } : {}),
         })
@@ -3110,7 +3998,7 @@ serve(async (req) => {
       // "canceled" was a 22P02 that rejected this UPDATE outright, so every
       // cancellation left the CRM showing the customer as still subscribed
       // while Stripe had already stopped billing. Mapped through
-      // SUB_STATUS_BY_STRIPE from the object Stripe actually returned, so the
+      // toSubStatus from the object Stripe actually returned, so the
       // spelling lives in exactly one place.
       const cancelStatus = toSubStatus(canceled.status) ?? "cancelled";
       const { error: cancelErr } = await supabase.from("customer_subscriptions").update({
@@ -3250,28 +4138,18 @@ serve(async (req) => {
       const { charge_id } = body;
       if (!charge_id) throw new Error("charge_id required");
 
+      // Only the customer is expanded. Basil removed Charge.invoice, and asking
+      // Stripe to expand it made this action fail for every charge, so the page
+      // read "Payment not found" (IP-17).
       const charge = await stripe.charges.retrieve(charge_id, {
-        expand: ["customer", "invoice"],
+        expand: ["customer"],
       });
 
       const customer = charge.customer as Stripe.Customer | null;
-      const invoice = charge.invoice as Stripe.Invoice | null;
       const pmd = charge.payment_method_details;
 
-      // Try to find internal invoice number
-      let invoiceNumber: string | null = null;
-      if (invoice?.id) {
-        const { data: inv, error: invErr } = await supabase
-          .from("invoices")
-          .select("invoice_number")
-          .eq("stripe_invoice_id", invoice.id)
-          .eq("company_id", companyId)
-          .maybeSingle();
-        if (invErr) {
-          console.error("[manage-invoices] invoice-number lookup failed; the receipt shows no invoice number", { companyId, error: invErr });
-        }
-        if (inv) invoiceNumber = String(inv.invoice_number);
-      }
+      // The CRM invoice the charge paid, which the page opens by its id.
+      const linked = await crmInvoiceForCharge(charge);
 
       // Build billing address
       let billingAddress: string | null = null;
@@ -3322,8 +4200,8 @@ serve(async (req) => {
           card_exp_year: pmd?.card?.exp_year || null,
           card_name: charge.billing_details?.name || null,
           description: charge.description,
-          invoice_id: invoice?.id || null,
-          invoice_number: invoiceNumber,
+          invoice_id: linked?.id ?? null,
+          invoice_number: linked?.invoice_number != null ? String(linked.invoice_number) : null,
           receipt_url: charge.receipt_url,
           billing_address: billingAddress,
           metadata: charge.metadata || null,
@@ -3346,10 +4224,24 @@ serve(async (req) => {
     // landing in between is re-read rather than overwritten. The fee share of a
     // surcharge booked onto the invoice comes off amount_due as well.
     //
+    // XC-06 review. `refunding` is the ledger step of a payments row LINKED to
+    // this invoice, which refund_charge has already moved. A hosted-invoice
+    // payment on an invoice another route had already paid is booked linked
+    // without ever raising amount_paid, so a refund of that duplicate would take
+    // the other route's money off the invoice. What this invoice's ledger holds
+    // beyond amount_paid goes back first (_shared/refund-ledger.ts
+    // unappliedLedgerCents). The invoice is read BEFORE its ledger, inside the
+    // loop: a refund landing in between shows in the ledger, and if it also
+    // moved the invoice the compare-and-set below fails and reads both again.
+    // A manual refund passes no step: its money was never in this invoice's
+    // ledger. (refund_charge no longer matches an unlinked row's refund to an
+    // invoice through Stripe at all; that refund is ledger-only, IP-17 review.)
+    //
     // This write is never best-effort. Callers must let its error escape.
     const applyRefundToInvoice = async (
       invoiceId: string,
       delta: { paidDeltaCents: number; dueDeltaCents: number },
+      refunding?: RefundStep,
     ): Promise<{
       amount_paid: number;
       amount_due: number;
@@ -3367,7 +4259,28 @@ serve(async (req) => {
           .maybeSingle();
         if (readErr) throw readErr;
         if (!row) throw new Error(`Invoice ${invoiceId} was not found while recording a refund against it`);
-        const next = invoiceAfterRefund(row, delta);
+        let netDelta = delta;
+        if (refunding) {
+          const { data: ledgerRows, error: ledgerRowsErr } = await supabase
+            .from("payments")
+            .select("id, amount_cents, net_cents, refunded_cents, status")
+            .eq("company_id", companyId)
+            .eq("invoice_id", invoiceId);
+          if (ledgerRowsErr) throw ledgerRowsErr;
+          const uncounted = unappliedLedgerCents(row.amount_paid, ledgerRows || [], refunding);
+          netDelta = refundDeltaNetOfUnapplied(delta, uncounted);
+          if (uncounted > 0) {
+            console.log("[manage-invoices] refund first gives back money this invoice never counted (paid more than once)", {
+              companyId,
+              invoiceId,
+              paymentRowId: refunding.rowId,
+              uncounted_cents: uncounted,
+              refund_paid_delta_cents: delta.paidDeltaCents,
+              applied_paid_delta_cents: netDelta.paidDeltaCents,
+            });
+          }
+        }
+        const next = invoiceAfterRefund(row, netDelta);
         if (next.kind === "no_change") {
           return {
             amount_paid: row.amount_paid,
@@ -3688,7 +4601,7 @@ serve(async (req) => {
 
           const delta = invoiceShareOfRefund(row, step.fromCents, step.toCents, surchargeOnInvoice);
           if (row.invoice_id) {
-            const applied = await applyRefundToInvoice(row.invoice_id, delta);
+            const applied = await applyRefundToInvoice(row.invoice_id, delta, step);
             invoiceStatus = applied.status;
             await uncreditRefundedDeposit({
               invoiceId: row.invoice_id,
@@ -3698,46 +4611,20 @@ serve(async (req) => {
               context: { charge_id, refund_id: refund.id },
             });
           } else {
-            // Rows written before payments.invoice_id was populated only know the
-            // Stripe invoice, so fall back to matching on that. A held payment's
-            // row has invoice_id null on purpose and no Stripe invoice, so it
-            // never reaches the invoice it was held off.
-            const charge = expandedCharge ?? await stripe.charges.retrieve(charge_id);
-            const stripeInvoiceId = typeof charge.invoice === "string" ? charge.invoice : charge.invoice?.id;
-            let matchedInvoiceId: string | null = null;
-            if (stripeInvoiceId) {
-              const { data, error } = await supabase
-                .from("invoices")
-                .select("id")
-                .eq("stripe_invoice_id", stripeInvoiceId)
-                .eq("company_id", companyId)
-                .maybeSingle();
-              if (error) throw error;
-              matchedInvoiceId = data?.id ?? null;
-            }
-            if (matchedInvoiceId) {
-              const applied = await applyRefundToInvoice(matchedInvoiceId, {
-                paidDeltaCents: step.toCents - step.fromCents,
-                dueDeltaCents: 0,
-              });
-              invoiceStatus = applied.status;
-              await uncreditRefundedDeposit({
-                invoiceId: matchedInvoiceId,
-                customerId: applied.customer_id,
-                description: applied.description,
-                refundedCents: applied.appliedBaseCents,
-                context: { charge_id, refund_id: refund.id },
-              });
-            } else {
-              // A charge need not belong to an invoice -- a deposit taken at the
-              // door does not -- so this is not a failure. It is still worth
-              // seeing, because it means the refund has no invoice trail.
-              console.warn("[manage-invoices] refund has no linked invoice", {
-                companyId,
-                charge_id,
-                refund_id: refund.id,
-              });
-            }
+            // A payments row with no invoice_id is unlinked on purpose: money held
+            // off an invoice that could not take it (IP-01, XC-06), or a deposit
+            // whose invoice could not be made. Its refund is recorded in the ledger
+            // only, as stripe-webhook's charge.refunded records it, so the invoice
+            // ends the same whichever writer gets here first. Stripe is not asked
+            // which invoice the charge paid: for money held off a void Stripe-hosted
+            // invoice it names that invoice, and the refund would turn the void
+            // invoice "refunded" (IP-17 review). No writer leaves invoice_id null for
+            // any other reason, and production had no such row on 2026-09-17.
+            console.warn("[manage-invoices] refund has no linked invoice", {
+              companyId,
+              charge_id,
+              refund_id: refund.id,
+            });
           }
         }
         if (!settled) {

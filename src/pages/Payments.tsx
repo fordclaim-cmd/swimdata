@@ -26,6 +26,11 @@ import MobileHeader from "@/components/MobileHeader";
 import PageHeader from "@/components/patterns/PageHeader";
 import GradientPanelHeader from "@/components/patterns/GradientPanelHeader";
 import { parseDateOnly } from "@/lib/date-only";
+import {
+  matchesPaymentsTabFilter,
+  paymentsTabFilterLabel,
+  PAYMENTS_TAB_STATUS_FILTERS,
+} from "@/lib/payments-tab-status";
 
 /** `payments.method` enum → what the office calls it. */
 const METHOD_LABELS: Record<string, string> = {
@@ -81,34 +86,30 @@ type ChargeRow = {
   card_brand: string | null;
   card_last4: string | null;
   description: string | null;
+  // The CRM invoice the charge paid, from the payments ledger, not a Stripe in_ id.
   invoice_id: string | null;
+  invoice_number: string | number | null;
   receipt_url: string | null;
   metadata: Record<string, string> | null;
 };
 
 const statusBadge = (status: string) => {
   // Jobber payment statuses: Succeeded (green), Pending (blue),
-  // Refunded (amber), Failed/Disputed (red), Voided (grey).
-  // NOTE: the backend writes three spellings for partially refunded —
-  // "partial" (stripe-webhook), "partially_refunded" (refund_charge), and
-  // "partial_refund" (filters) — normalize them all here.
+  // Refunded (amber), Voided (grey).
+  // NOTE: these are invoice_status values. "partial" is a part-paid invoice;
+  // "partially_refunded" is the one partially-refunded status, and both refund
+  // writers write it. Disputes and failed charges set no invoice status (IP-48).
   switch (status) {
     case "paid":
       return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-success-on-surface bg-success-surface border border-success/20 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-success" />Succeeded</span>;
-    case "open":
     case "sent":
       return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-info-on-surface bg-info-surface border border-info/20 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-info" />Pending</span>;
     case "refunded":
       return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-warning-on-surface bg-warning-surface border border-warning/30 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-warning" />Refunded</span>;
     case "partial":
       return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-info-on-surface bg-info-surface border border-info/20 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-info" />Partial payment</span>;
-    case "partial_refund":
     case "partially_refunded":
       return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-warning-on-surface bg-warning-surface border border-warning/30 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-warning" />Partially refunded</span>;
-    case "disputed":
-      return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-critical-on-surface bg-critical-surface border border-destructive/20 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-destructive" />In dispute</span>;
-    case "failed":
-      return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-critical-on-surface bg-critical-surface border border-destructive/20 rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-destructive" />Failed</span>;
     case "void":
       return <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground bg-muted border border-border rounded-full px-2.5 py-0.5"><span className="h-1.5 w-1.5 rounded-full bg-muted-foreground" />Voided</span>;
     default:
@@ -184,6 +185,7 @@ export default function Payments() {
   const [confirmCancelSubId, setConfirmCancelSubId] = useState<string | null>(null);
   const setupHandledRef = useRef(false);
   const subSuccessHandledRef = useRef(false);
+  const subCheckoutHandledRef = useRef(false);
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
@@ -205,13 +207,8 @@ export default function Payments() {
       );
       // Only include invoices that represent actual payment activity.
       // Unpaid / sent invoices belong on the Invoices page, not Payments.
-      const PAYMENT_STATUSES = new Set([
-        "paid",
-        "refunded",
-        "partial_refund",
-        "disputed",
-        "failed",
-      ]);
+      // amount_paid > 0 below admits part-paid invoices.
+      const PAYMENT_STATUSES = new Set(["paid", "refunded", "partially_refunded"]);
       const rows = (data || []).filter((inv: any) =>
         PAYMENT_STATUSES.has(inv.status) || (inv.amount_paid ?? 0) > 0
       );
@@ -520,7 +517,6 @@ export default function Payments() {
 
   // Stats
   const paidPayments = payments.filter(p => p.status === "paid");
-  const pendingPayments = payments.filter(p => p.status === "open" || p.status === "sent");
 
   const availableFunds = paidPayments
     .filter(p => p.paid_at && new Date(p.paid_at) >= subDays(new Date(), 7))
@@ -551,12 +547,7 @@ export default function Payments() {
   // Filtering
   const filtered = useMemo(() => {
     let result = payments;
-    if (statusFilter === "paid") result = result.filter(p => p.status === "paid");
-    else if (statusFilter === "pending") result = result.filter(p => p.status === "open" || p.status === "sent");
-    else if (statusFilter === "failed") result = result.filter(p => p.status === "failed");
-    else if (statusFilter === "disputed") result = result.filter(p => p.status === "disputed");
-    else if (statusFilter === "refunded") result = result.filter(p => p.status === "refunded");
-    else if (statusFilter === "partial_refund") result = result.filter(p => p.status === "partial_refund");
+    result = result.filter(p => matchesPaymentsTabFilter(statusFilter, p.status));
 
     if (search.trim()) {
       const q = search.toLowerCase();
@@ -634,7 +625,27 @@ export default function Payments() {
     }
   }, [searchParams]);
 
-  // Handle subscription success redirect
+  // An office-started enrollment Checkout returns here. stripe-webhook records
+  // the subscription in the background, so the list is refreshed now and once
+  // more a few seconds later, and nothing is read from the URL but the flag.
+  useEffect(() => {
+    if (searchParams.get("sub_checkout") !== "complete" || subCheckoutHandledRef.current) return;
+    subCheckoutHandledRef.current = true;
+    toast({ title: "Enrollment received. It will appear in the list within a minute." });
+    queryClient.invalidateQueries({ queryKey: ["customer-subscriptions"] });
+    // Not cleared on unmount: the refresh is harmless if the page has gone.
+    window.setTimeout(() => {
+      queryClient.invalidateQueries({ queryKey: ["customer-subscriptions"] });
+    }, 5_000);
+    navigate("/payments?tab=subscriptions", { replace: true });
+  }, [searchParams, navigate, queryClient, toast]);
+
+  // Handle subscription success redirect.
+  //
+  // Only Checkout sessions created before stripe-webhook recorded enrollments
+  // still return with sub_success (a session lives 24 hours); newer ones return
+  // with sub_checkout above and carry nothing for this to act on. This can be
+  // removed once those have expired.
   useEffect(() => {
     if (subSuccessHandledRef.current) return;
     const subSuccess = searchParams.get("sub_success");
@@ -763,7 +774,7 @@ export default function Payments() {
                       <Button variant="outline" className="gap-2 text-sm font-medium rounded-full bg-muted border-transparent text-foreground hover:bg-muted">
                         Status
                         <span className="text-muted-foreground/50">|</span>
-                        <span>{statusFilter === "all" ? "All" : statusFilter === "paid" ? "Succeeded" : statusFilter === "pending" ? "Pending" : statusFilter === "disputed" ? "In dispute" : statusFilter === "refunded" ? "Refunded" : statusFilter === "partial_refund" ? "Partially refunded" : "Failed"}</span>
+                        <span>{paymentsTabFilterLabel(statusFilter)}</span>
                       </Button>
                     </PopoverTrigger>
                   <PopoverContent className="w-64 p-0" align="start">
@@ -776,15 +787,7 @@ export default function Payments() {
                       />
                     </div>
                     <div className="py-1 max-h-64 overflow-y-auto">
-                      {[
-                        { value: "all", label: "All" },
-                        { value: "pending", label: "Pending" },
-                        { value: "paid", label: "Succeeded" },
-                        { value: "disputed", label: "In dispute" },
-                        { value: "refunded", label: "Refunded" },
-                        { value: "partial_refund", label: "Partially refunded" },
-                        { value: "failed", label: "Failed" },
-                      ]
+                      {PAYMENTS_TAB_STATUS_FILTERS
                         .filter(s => !statusSearchQuery || s.label.toLowerCase().includes(statusSearchQuery.toLowerCase()))
                         .map((s) => (
                         <button
@@ -1267,7 +1270,7 @@ export default function Payments() {
                               {tipCents > 0 ? formatStripeCents(tipCents) : ""}
                             </TableCell>
                             <TableCell className="text-sm text-foreground">
-                              {c.invoice_id ? c.invoice_id.replace("in_", "").slice(0, 6) : "—"}
+                              {c.invoice_number != null ? `#${c.invoice_number}` : "—"}
                             </TableCell>
                             <TableCell>
                               {c.receipt_url && (

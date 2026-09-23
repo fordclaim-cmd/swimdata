@@ -1,5 +1,5 @@
-import { createContext, useContext, useEffect, useState, ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { createContext, useContext, useEffect, useRef, useState, ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import type { User, Session } from "@supabase/supabase-js";
 
@@ -151,6 +151,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // the real getSession() call below refreshes it in the background.
   const [sessionLoading, setSessionLoading] = useState(!stored);
 
+  // The query cache outlives a sign-out, and signing in does not reload the
+  // page. Most lists key their cache by what they show rather than by who is
+  // looking, and stay fresh for minutes, so without a hand-over the next person
+  // on a shared tablet or office PC -- possibly in another company -- is shown
+  // the last person's cached lists with no refetch. The cache is cleared when
+  // the auth event names a different person (or nobody), not only in signOut()
+  // below, because ForcePasswordChange and a revoked refresh token sign out
+  // without going through it. Search's user-scoped query keys stay as a second
+  // fence.
+  const queryClient = useQueryClient();
+  const cacheOwnerId = useRef<string | null>(stored?.user?.id ?? null);
+
   // Role lives in React Query keyed by user id, so a role change picks up on
   // refetch/invalidation without needing to close the tab.
   const roleQuery = useQuery({
@@ -196,6 +208,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setSessionLoading(false);
     }, 4000);
 
+    const handOverCache = (next: User | null) => {
+      const nextId = next?.id ?? null;
+      if (cacheOwnerId.current !== null && cacheOwnerId.current !== nextId) queryClient.clear();
+      cacheOwnerId.current = nextId;
+    };
+
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
       (_event, session) => {
         clearTimeout(timeout);
@@ -204,6 +222,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setSessionLoading(false);
           return;
         }
+        // Reached only with a session or a real sign-out, so a technician whose
+        // refresh failed out of signal keeps the cache their route depends on.
+        handOverCache(session?.user ?? null);
         setSession(session);
         setUser(session?.user ?? null);
         setSessionLoading(false);
@@ -221,9 +242,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (session) {
+        handOverCache(session.user);
         setSession(session);
         setUser(session.user);
       } else if (!readStoredSession()) {
+        handOverCache(null);
         setSession(null);
         setUser(null);
       }
@@ -237,7 +260,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearTimeout(timeout);
       subscription.unsubscribe();
     };
-  }, []);
+    // queryClient is the app's singleton, so this still runs once.
+  }, [queryClient]);
 
   // Never report ready while a signed-in user's role is still unknown —
   // otherwise guards see (user, role === null) and bounce them off money pages.

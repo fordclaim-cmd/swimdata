@@ -34,6 +34,8 @@ import { DocumentCompanyHeader } from "@/components/DocumentCompanyHeader";
 import { useOfflineSync } from "@/hooks/useOfflineSync";
 import { WifiOff } from "lucide-react";
 import { parseDateOnly } from "@/lib/date-only";
+import { extractEdgeFunctionError } from "@/lib/edge-errors";
+import { syncResultToast } from "@/lib/invoice-sync-toast";
 
 const STATUS_CONFIG: Record<string, { label: string; dotColor: string; bgColor: string }> = {
   draft: { label: "Draft", dotColor: "bg-muted-foreground", bgColor: "bg-muted" },
@@ -234,20 +236,27 @@ export default function InvoiceDetail() {
     setActionLoading(action);
     try {
       const { data, error } = await supabase.functions.invoke("manage-invoices", {
-        body: { action, invoice_id: id },
+        // finalize from this page is Mark as: Sent, so mark_only has the
+        // function finalize a Stripe twin without Stripe emailing it (IP-38).
+        body: { action, invoice_id: id, ...(action === "finalize" ? { mark_only: true } : {}) },
       });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
-      toast({
-        // "Marked as sent", not "Invoice sent". finalize does NOT email anyone —
-        // it records that the invoice went out. Saying "sent" here is how the
-        // office ends up believing a customer was contacted when they were not.
-        title:
-          action === "finalize" ? "Marked as sent"
-          : action === "sync" ? "Status synced"
-          : "Invoice voided",
-        description: action === "finalize" ? "No email was sent — use Send to email the customer." : undefined,
-      });
+      // The function's own words ("The Stripe copy of this invoice has a
+      // different total...", "This invoice changed while it was syncing..."),
+      // not the SDK's "Edge Function returned a non-2xx status code".
+      if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
+      if (action === "sync") {
+        // What the sync did, not "Status synced" for an invoice with nothing to
+        // sync (IP-39).
+        toast(syncResultToast(data));
+      } else {
+        toast({
+          // "Marked as sent", not "Invoice sent". finalize does NOT email anyone —
+          // it records that the invoice went out. Saying "sent" here is how the
+          // office ends up believing a customer was contacted when they were not.
+          title: action === "finalize" ? "Marked as sent" : "Invoice voided",
+          description: action === "finalize" ? "No email was sent — use Send to email the customer." : undefined,
+        });
+      }
       queryClient.invalidateQueries({ queryKey: ["invoice", id] });
       queryClient.invalidateQueries({ queryKey: ["invoices"] });
     } catch (err: any) {
@@ -268,8 +277,9 @@ export default function InvoiceDetail() {
       const { data, error } = await supabase.functions.invoke("manage-invoices", {
         body: { action: "write_off", invoice_id: id, reason },
       });
-      if (error) throw error;
-      if (data?.error) throw new Error(data.error);
+      // The function's refusal ("This invoice changed while it was being
+      // written off..."), not the SDK's non-2xx status line.
+      if (error || data?.error) throw new Error(await extractEdgeFunctionError(error, data));
       toast({
         title: "Written off as bad debt",
         description: `${formatCents(data?.written_off_cents ?? balance)} recorded as uncollectible.`,
@@ -842,15 +852,21 @@ export default function InvoiceDetail() {
               custom_message: body || undefined,
             },
           });
-          if (error) {
-            toast({ title: "Error", description: error.message, variant: "destructive" });
-            throw error;
+          // A refusal (a void or written-off invoice) comes back as a 409 with
+          // the reason in its body; show that, not the SDK's status line.
+          if (error || data?.error) {
+            const message = await extractEdgeFunctionError(error, data);
+            toast({ title: "Error", description: message, variant: "destructive" });
+            throw new Error(message);
           }
-          if (data?.error) {
-            toast({ title: "Error", description: data.error, variant: "destructive" });
-            throw new Error(data.error);
+          // The email is out, but something after it did not land (the
+          // invoice could not be marked sent). Not an error: the customer has
+          // the link. The office is told what to do.
+          if (data?.warning) {
+            toast({ title: "Email sent", description: data.warning });
+          } else {
+            toast({ title: "Invoice sent" });
           }
-          toast({ title: "Invoice sent" });
           queryClient.invalidateQueries({ queryKey: ["invoice", id] });
           queryClient.invalidateQueries({ queryKey: ["invoices"] });
         }}

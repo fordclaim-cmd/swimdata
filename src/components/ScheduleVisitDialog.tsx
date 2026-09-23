@@ -14,7 +14,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { Loader2, Trash2, Plus, User, X } from "lucide-react";
+import { Loader2, Plus, User, X } from "lucide-react";
 import { Link } from "react-router-dom";
 
 interface ScheduleVisitDialogProps {
@@ -43,13 +43,6 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
   // The seeds for the fields that start from `job`, shared by the useState
   // initializers and by the reset on close so the two can never drift.
   const seedAgentIds = () => (job?.assigned_agent_id ? [job.assigned_agent_id] : []);
-  const seedLineItems = () => [
-    {
-      description: jobTypeLabels[job?.job_type] || job?.title || "Service",
-      qty: 1,
-      unitPrice: 0,
-    },
-  ];
 
   // null means "the user has not touched the title", so the field keeps
   // tracking the computed default. Once they type — INCLUDING typing it empty —
@@ -59,36 +52,35 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
   const [visitTitle, setVisitTitle] = useState<string | null>(null);
   const [instructions, setInstructions] = useState("");
   const [startDate, setStartDate] = useState(today);
-  const [endDate, setEndDate] = useState(today);
   const [startTime, setStartTime] = useState("");
-  const [endTime, setEndTime] = useState("");
   const [anyTime, setAnyTime] = useState(true);
   const [scheduleLater, setScheduleLater] = useState(false);
   const [selectedAgentIds, setSelectedAgentIds] = useState<string[]>(seedAgentIds);
   const [saving, setSaving] = useState(false);
 
-  const [lineItems, setLineItems] =
-    useState<{ description: string; qty: number; unitPrice: number }[]>(seedLineItems);
+  // There are no End date, End time or Line items inputs any more. The dialog
+  // collected all three and handleSave never read them: a visits row has only a
+  // start date and time (duration_minutes is the RECORDED length of a finished
+  // visit), and job line items come from the quote. Offering fields that are
+  // silently thrown away told the office a priced line or an end time had been
+  // saved when nothing had.
 
   /**
    * This dialog is mounted PERSISTENTLY by src/pages/JobDetail.tsx, so nothing
    * unmounts it between visits and no state clears itself. Every close path
    * therefore has to put the form back to its seeded state: the title is now
-   * PERSISTED to visits.title, so a title (or instructions, or a line item)
-   * left over from one visit would silently ride along on the next visit
-   * scheduled from the same page.
+   * PERSISTED to visits.title, so a title (or instructions) left over from one
+   * visit would silently ride along on the next visit scheduled from the same
+   * page.
    */
   const resetForm = () => {
     setVisitTitle(null);
     setInstructions("");
     setStartDate(today);
-    setEndDate(today);
     setStartTime("");
-    setEndTime("");
     setAnyTime(true);
     setScheduleLater(false);
     setSelectedAgentIds(seedAgentIds());
-    setLineItems(seedLineItems());
   };
 
   // The single close path — the overlay/Escape close Radix drives, Cancel, and
@@ -106,18 +98,6 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
   // What the "Visit title" field is showing, which is what Save must store:
   // the user is looking at this string and clicking Save on it.
   const effectiveTitle = visitTitle ?? defaultTitle;
-
-  const addLineItem = () => {
-    setLineItems([...lineItems, { description: "", qty: 1, unitPrice: 0 }]);
-  };
-
-  const removeLineItem = (idx: number) => {
-    setLineItems(lineItems.filter((_, i) => i !== idx));
-  };
-
-  const updateLineItem = (idx: number, field: string, value: any) => {
-    setLineItems(lineItems.map((li, i) => (i === idx ? { ...li, [field]: value } : li)));
-  };
 
   const toggleAgent = (agentId: string) => {
     setSelectedAgentIds((prev) =>
@@ -141,12 +121,43 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
 
     setSaving(true);
     try {
+      // The team goes first. The upsert is idempotent, so a failure here leaves
+      // nothing written and pressing Save again is safe. It used to run after
+      // the visit insert: a failed upsert then reported "Error scheduling visit"
+      // over a visit that already existed, with Save still enabled, and the
+      // retry booked a second visit (job-linked visits are exempt from the
+      // one-live-visit-per-pool-per-day index, so nothing stopped it).
+      if (job.id) {
+        // The error was unbound here once, so a failed team write still
+        // reported success and the job page refreshed to a team that had never
+        // saved.
+        const { error: teamError } = await supabase
+          .from("job_team_members")
+          .upsert(
+            selectedAgentIds.map((agentId) => ({ job_id: job.id, agent_id: agentId })),
+            { onConflict: "job_id,agent_id" },
+          );
+        if (teamError) throw teamError;
+      }
+
+      // "Schedule later" books no visit. visits.scheduled_date cannot be null,
+      // so today's date used to stand in for "later", and that put the visit on
+      // the technician's route for today. The job stays Unscheduled, which is
+      // what Schedule later means on the job form.
+      if (scheduleLater) {
+        queryClient.invalidateQueries({ queryKey: ["job-team-members"] });
+        queryClient.invalidateQueries({ queryKey: ["job-detail"] });
+        toast({ title: "Team saved", description: "No visit was booked, and the job stays unscheduled." });
+        closeWith(false);
+        return;
+      }
+
       // Create a single visit with the first selected agent as primary
       const primaryAgentId = selectedAgentIds[0];
-      const { data: visitData, error: visitError } = await supabase.from("visits").insert({
+      const { error: visitError } = await supabase.from("visits").insert({
         property_id: job.property_id,
         agent_id: primaryAgentId,
-        scheduled_date: scheduleLater ? today : startDate,
+        scheduled_date: startDate,
         // visits.visit_type is enum public.visit_type ('recurring' | 'one_off' |
         // 'callback'). jobs.job_type is FREE TEXT for the KIND of work — 'repair',
         // 'filter clean', 'green-to-clean', 'service_call' — and NONE of those is
@@ -169,20 +180,14 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
       }).select("id").single();
       if (visitError) throw visitError;
 
-      // Save all selected agents as team members on the job
-      if (job.id && selectedAgentIds.length > 0) {
-        const teamRows = selectedAgentIds.map(agentId => ({
-          job_id: job.id,
-          agent_id: agentId,
-        }));
-        // Upsert to avoid duplicates. The error was unbound here, so a failed
-        // team write still reported "Visit scheduled successfully" and the job
-        // page refreshed to a team that had never saved.
-        const { error: teamError } = await supabase
-          .from("job_team_members")
-          .upsert(teamRows, { onConflict: "job_id,agent_id" });
-        if (teamError) throw teamError;
-      }
+      // The job itself is not written: it keeps its status, date and lead. A
+      // dated job with a lead is a route stop of its own (My Routes, the tech
+      // route page, the Route Dashboard and the Schedule grid all read jobs by
+      // assigned_agent_id and scheduled_date), so dating it here would put a
+      // second stop beside this visit, and that stop would stay behind when the
+      // visit is moved, skipped or removed, or land on a lead who is not on
+      // this visit. Whether a booked visit should mark its job scheduled is an
+      // open owner decision (JB-06 in docs/e2e-known-bugs-2026-09-16.md).
 
       queryClient.invalidateQueries({ queryKey: ["job-visits"] });
       queryClient.invalidateQueries({ queryKey: ["job-detail"] });
@@ -210,9 +215,12 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
             <div className="space-y-3">
               <div>
                 <Label className="text-xs text-muted-foreground">Visit title</Label>
+                {/* The title and instructions belong to a visit, and Schedule
+                    later books none, so they are off with the date and time. */}
                 <Input
                   value={effectiveTitle}
                   onChange={(e) => setVisitTitle(e.target.value)}
+                  disabled={scheduleLater}
                   className="h-9"
                 />
               </div>
@@ -221,6 +229,7 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
                 <Textarea
                   value={instructions}
                   onChange={(e) => setInstructions(e.target.value)}
+                  disabled={scheduleLater}
                   placeholder="Instructions"
                   className="min-h-[80px] text-sm"
                 />
@@ -268,7 +277,7 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
           {/* Visit schedule row */}
           <div className="space-y-3">
             <p className="text-sm font-semibold text-foreground">Visit schedule</p>
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 gap-3">
               <div>
                 <Label className="text-xs text-muted-foreground">Start date</Label>
                 <Input
@@ -280,31 +289,11 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
                 />
               </div>
               <div>
-                <Label className="text-xs text-muted-foreground">End date</Label>
-                <Input
-                  type="date"
-                  value={endDate}
-                  onChange={(e) => setEndDate(e.target.value)}
-                  disabled={scheduleLater}
-                  className="h-9 text-sm"
-                />
-              </div>
-              <div>
                 <Label className="text-xs text-muted-foreground">Start time</Label>
                 <Input
                   type="time"
                   value={startTime}
                   onChange={(e) => setStartTime(e.target.value)}
-                  disabled={anyTime || scheduleLater}
-                  className="h-9 text-sm"
-                />
-              </div>
-              <div>
-                <Label className="text-xs text-muted-foreground">End time</Label>
-                <Input
-                  type="time"
-                  value={endTime}
-                  onChange={(e) => setEndTime(e.target.value)}
                   disabled={anyTime || scheduleLater}
                   className="h-9 text-sm"
                 />
@@ -380,63 +369,6 @@ export default function ScheduleVisitDialog({ open, onOpenChange, job, agents }:
             ) : (
               <p className="text-xs text-muted-foreground">No team members assigned</p>
             )}
-          </div>
-
-          <Separator />
-
-          {/* Line Items */}
-          <div>
-            <div className="flex items-center justify-between mb-3">
-              <p className="text-sm font-semibold text-foreground">Line items</p>
-              <Button variant="outline" size="sm" onClick={addLineItem}>
-                <Plus className="h-3.5 w-3.5 mr-1" /> Add Line Item
-              </Button>
-            </div>
-            <div className="border border-border rounded-lg overflow-hidden">
-              <div className="grid grid-cols-[1fr_80px_100px_100px_40px] gap-2 px-3 py-2 bg-muted/40 text-xs font-semibold text-muted-foreground uppercase">
-                <span>Product / Service</span>
-                <span className="text-center">Qty.</span>
-                <span className="text-right">Unit Price</span>
-                <span className="text-right">Visit Total</span>
-                <span></span>
-              </div>
-              {lineItems.map((li, idx) => (
-                <div key={idx} className="grid grid-cols-[1fr_80px_100px_100px_40px] gap-2 px-3 py-2 items-center border-t border-border">
-                  <Input
-                    value={li.description}
-                    onChange={(e) => updateLineItem(idx, "description", e.target.value)}
-                    className="h-8 text-sm"
-                    placeholder="Description"
-                  />
-                  <Input
-                    type="number"
-                    value={li.qty}
-                    onChange={(e) => updateLineItem(idx, "qty", parseFloat(e.target.value) || 0)}
-                    className="h-8 text-sm text-center"
-                    min={0}
-                  />
-                  <Input
-                    type="number"
-                    value={li.unitPrice || ""}
-                    onChange={(e) => updateLineItem(idx, "unitPrice", parseFloat(e.target.value) || 0)}
-                    className="h-8 text-sm text-right"
-                    placeholder="-"
-                    min={0}
-                    step={0.01}
-                  />
-                  <span className="text-sm text-right">
-                    {li.unitPrice > 0 ? `$${(li.qty * li.unitPrice).toFixed(2)}` : "-"}
-                  </span>
-                  <button
-                    onClick={() => removeLineItem(idx)}
-                    className="text-destructive hover:text-destructive/80 transition-colors"
-                    type="button"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
-              ))}
-            </div>
           </div>
 
           {/* Footer */}

@@ -1203,7 +1203,7 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
   }) => {
     test.fail(
       true,
-      "Known bug T-quote-delivery-deposits-portal-25, T-quote-delivery-deposits-portal-26: Collect Deposit ignores Name on card, Save card and Change, loses the card fee after in-app navigation, and the phone quote page has no way to reach it",
+      "Known bug T-quote-delivery-deposits-portal-25, T-quote-delivery-deposits-portal-26: Collect Deposit loses the card fee after in-app navigation, and the phone quote page has no way to reach it",
     );
     test.setTimeout(150_000);
     await Outbound.install(owner);
@@ -1281,18 +1281,12 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
     await expect(manager.getByText("includes 3% card fee")).toBeVisible();
     await expect(manager.getByText("Credit Card Processing Fee (3%)")).toBeVisible();
 
-    // The card form's own controls.
-    const typedName = `${customer.tag} Cardholder`;
-    await manager.getByPlaceholder("Name on card").fill(typedName);
+    // The card form's own controls. Stripe Checkout collects the cardholder's
+    // name, so the screen has no Name on card field of its own.
+    await expect(manager.getByPlaceholder("Name on card")).toHaveCount(0);
     const saveCard = manager.getByRole("checkbox", { name: "Save card for future use" });
     await saveCard.click();
     await expect(saveCard).toBeChecked();
-    const dialogsBefore = await manager.getByRole("dialog").count();
-    await manager.getByRole("button", { name: "Change", exact: true }).click();
-    const dialogsOpened = (await manager.getByRole("dialog").count()) - dialogsBefore;
-    const addressEditors = dialogsOpened + (await manager.getByRole("textbox", { name: /address|street/i }).count());
-    expect.soft(addressEditors, "the billing address 'Change' link does nothing").toBeGreaterThan(0);
-    if (dialogsOpened > 0) await manager.keyboard.press("Escape");
 
     const popup = manager.context().waitForEvent("page", { timeout: 30_000 });
     await manager.getByRole("button", { name: `Charge ${usd(4120)}`, exact: true }).click();
@@ -1307,12 +1301,8 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
       description: `Deposit for Quote #${idPrefix(quote.id)}`,
     });
     expect(charge.action, "the card charge went down the manual-record path").toBeUndefined();
-    expect.soft(charge.customer_name, "the name typed into 'Name on card' is never sent").toBe(typedName);
     expect
-      .soft(
-        [charge.save_card, charge.save_method, charge.setup_future_usage].some(Boolean),
-        "'Save card for future use' was ticked but nothing in the charge request asks to save it",
-      )
+      .soft(charge.save_payment_method, "'Save card for future use' was ticked but the charge request does not ask to save it")
       .toBe(true);
 
     const checkout = await popup;
@@ -1324,6 +1314,10 @@ test.describe("quote delivery, portal and checkout (desktop and phone)", () => {
     const after = await one<QuoteState>(owner, `quotes?select=${QUOTE_STATE}&id=eq.${quote.id}`, "charged quote");
     expect(after.deposit_paid_cents, "opening a checkout credited the deposit ledger").toBe(0);
     expect(out.count("collect-deposit", "record_manual_deposit")).toBe(0);
+
+    // The billing address belongs to the client, so Change opens the client.
+    await manager.getByRole("button", { name: "Change", exact: true }).click();
+    await manager.waitForURL(new RegExp(`/customer/${customer.id}$`), { timeout: 30_000 });
   });
 });
 
@@ -1378,13 +1372,15 @@ test.describe("deposits in the office (desktop)", () => {
     await expect(cells.paid).toHaveText(usd(0));
     await expect(cells.outstanding).toHaveText(usd(10000));
 
-    // Name on card, the billing Change link and Save card must not write or charge anything.
+    // The card form's controls must not write or charge anything.
     writes.length = 0;
-    const nameOnCard = page.getByPlaceholder("Name on card");
-    await expect(nameOnCard).toHaveValue(customer.name);
-    await nameOnCard.fill(`${customer.tag} Cardholder`);
-    await page.getByRole("button", { name: "Change", exact: true }).click();
-    await page.getByRole("checkbox", { name: "Save card for future use" }).click();
+    await expect(page.getByPlaceholder("Name on card")).toHaveCount(0);
+    // Save card is a card-only choice; the default method is a bank payment.
+    await expect(page.getByRole("checkbox", { name: "Save card for future use" })).toHaveCount(0);
+    await chooseMethod(page, /^Credit\/debit card/);
+    const saveCard = page.getByRole("checkbox", { name: "Save card for future use" });
+    await saveCard.click();
+    await expect(saveCard).toBeChecked();
     await settle(page, 3_000);
     expect(writes, "a card-form control wrote or charged something").toEqual([]);
     expect(out.calls.filter((c) => c.stubbed || c.fn === "collect-deposit")).toEqual([]);
@@ -1449,6 +1445,13 @@ test.describe("deposits in the office (desktop)", () => {
 
     const schema = net.schemaFailures().filter((f) => DEPOSIT_TABLES.some((t) => f.startsWith(`${t}:`)));
     expect(schema, schema.join("\n")).toEqual([]);
+
+    // Last, so the client page's own reads never reach the schema check above:
+    // the billing address belongs to the client, so Change opens the client.
+    await page.goto(`/quotes/${quote.id}/collect-deposit`);
+    await collectDepositReady(page, customer);
+    await page.getByRole("button", { name: "Change", exact: true }).click();
+    await page.waitForURL(new RegExp(`/customer/${customer.id}$`), { timeout: 30_000 });
   });
 
   test("a manual deposit on a declined quote is refused", async ({ signedIn: page }) => {

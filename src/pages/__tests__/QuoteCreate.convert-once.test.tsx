@@ -6,7 +6,7 @@
  * stale tab, a second tab or a typed /quotes/new?requestId= never sees that
  * menu. The fresh read QuoteCreate makes just before its insert is the only
  * fence, so these cases render the real form over the REAL conversion check
- * (@/lib/work-order-conversion is not mocked) and assert on the writes the form
+ * (@/lib/work-order-convertible is not mocked) and assert on the writes the form
  * makes. The control case (q1) proves the harness reaches an insert, so a
  * broken harness reads as a failure rather than a pass.
  */

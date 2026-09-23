@@ -293,3 +293,157 @@ describe("manage-invoices refund_charge and record_manual_refund (IP-05)", () =>
     expect(block).toMatch(/if \(row\.stripe_charge_id \|\| row\.stripe_payment_intent_id\) continue;/);
   });
 });
+
+describe("hosted Stripe invoices reach the payments ledger without undoing refunds (XC-06)", () => {
+  const HOSTED_LEDGER = "supabase/functions/_shared/hosted-invoice-ledger.ts";
+  const hostedPaid = () =>
+    between(
+      read(WEBHOOK),
+      'if (event.type === "invoice.paid" || event.type === "invoice.payment_succeeded")',
+      "return new Response(JSON.stringify({ received: true })",
+      WEBHOOK,
+    );
+  const sync = () => between(read(MANAGE_INVOICES), 'if (action === "sync")', "// ── VOID INVOICE ──", MANAGE_INVOICES);
+
+  it("both writers import the shared netting and the shared ledger writer", () => {
+    for (const f of [MANAGE_INVOICES, WEBHOOK]) {
+      expect(read(f), f).toContain('from "../_shared/hosted-invoice-payments.ts"');
+      expect(read(f), f).toContain('from "../_shared/hosted-invoice-ledger.ts"');
+    }
+    expect(read(HOSTED_LEDGER)).toContain('from "./hosted-invoice-payments.ts"');
+  });
+
+  it("invoice.paid reads the invoice, then the ledger, then writes by compare-and-set, then books", () => {
+    const block = hostedPaid();
+    const select = at(block, '"id, company_id, customer_id, invoice_number, notes, amount_due, amount_paid, status"', "invoice.paid");
+    const ledger = at(block, "readHostedInvoiceLedger(", "invoice.paid", select);
+    const settle = at(block, "hostedInvoiceSettlement(", "invoice.paid", ledger);
+    const updateAt = /\.update\(\{\s*status: settlement\.status/.exec(block.slice(settle));
+    expect(updateAt, "invoice.paid: no invoice write from the settlement after it is computed").not.toBeNull();
+    const update = settle + (updateAt?.index ?? 0);
+    const applied = /bookHostedInvoicePayments\(supabase, "stripe-webhook", \{\s*companyId: inv\.company_id,\s*invoiceId: inv\.id,/.exec(block.slice(update));
+    expect(applied, "invoice.paid: the ledger is not booked, linked to the invoice, after its compare-and-set").not.toBeNull();
+    const book = update + (applied?.index ?? 0);
+    const cas = block.slice(update, book);
+    expect(cas).toContain('.eq("company_id", inv.company_id)');
+    expect(cas).toContain('.eq("amount_paid", inv.amount_paid)');
+    expect(cas).toContain('.eq("status", inv.status)');
+    expect(block).not.toContain("already paid — skipping");
+    expect(block).not.toContain("Math.max(");
+    // A connected account's objects are read on that account.
+    expect(block).toContain("stripeAccount: event.account");
+    // A void invoice holds the money off the invoice, as IP-01 does for intents.
+    expect(block).toContain('origin: "Stripe-hosted invoice"');
+    // IP-01: held money is never linked to a void invoice. Pinned inside the hold
+    // branch itself, which comes before the apply compare-and-set, so an
+    // `invoiceId: null` elsewhere in the handler cannot stand in for it.
+    const holdAt = at(block, 'if (settlement.kind === "hold")', "invoice.paid", settle);
+    expect(holdAt, "invoice.paid: the hold branch is not before the apply compare-and-set").toBeLessThan(update);
+    const holdBranch = block.slice(holdAt, update);
+    expect(holdBranch).toMatch(/bookHostedInvoicePayments\(supabase, "stripe-webhook", \{\s*companyId: inv\.company_id,\s*invoiceId: null,/);
+    // invoice.paid and invoice.payment_succeeded both arrive; only the delivery whose insert landed emails the office.
+    expect(holdBranch).toContain("booked > 0");
+  });
+
+  it("sync nets recorded refunds before it writes, and never takes Stripe's gross as the floor", () => {
+    const block = sync();
+    const update = at(block, ".update({", "sync");
+    // The invoice is read first, then its ledger (see ORDERING in hosted-invoice-payments.ts).
+    const ledgerRead = at(block, "readHostedInvoiceLedger(", "sync", at(block, '.from("invoices")', "sync"));
+    const settle = at(block, "hostedInvoiceSettlement(", "sync", ledgerRead);
+    // Sync writes only the shared merge's patch (IP-16, pinned by invoice-writes-wired.test.ts),
+    // and the merge is handed Stripe's figure NET of the recorded refunds, or nothing for held money.
+    const merge = at(block, "mergeStripeInvoiceSync(", "sync", settle);
+    expect(merge).toBeLessThan(update);
+    const mergeCall = block.slice(merge, block.indexOf("});", merge));
+    expect(mergeCall).toContain('amount_paid: settlement.kind === "apply" ? settlement.netStripeCents : 0,');
+    expect(mergeCall).toContain("refunds_netted: true");
+    expect(mergeCall, "sync hands the merge Stripe's gross").not.toContain("stripeInv.amount_paid");
+    expect(block).not.toContain("Math.max(localPaid, stripeInv.amount_paid)");
+    // A compare-and-set on the invoice as read: a refund or payment since moves updated_at.
+    expect(block.slice(update)).toContain('.eq("updated_at", inv.updated_at)');
+    const saved = at(block, "syncUpdateErr", "sync");
+    expect(at(block, "bookHostedInvoicePayments(", "sync", saved)).toBeGreaterThan(saved);
+    // IP-01: held money is never linked to a void invoice. The hold branch books
+    // with invoice_id null and the apply branch links to this invoice.
+    const hold = at(block, 'if (settlement.kind === "hold")', "sync", saved);
+    const holdBranch = block.slice(hold, at(block, "} else {", "sync", hold));
+    expect(holdBranch).toContain('origin: "Stripe-hosted invoice"');
+    expect(holdBranch).toMatch(/bookHostedInvoicePayments\(supabase, "manage-invoices", \{\s*companyId,\s*invoiceId: null,/);
+    expect(block.slice(hold)).toMatch(/\} else \{\s*await bookHostedInvoicePayments\(supabase, "manage-invoices", \{\s*companyId,\s*invoiceId: invoice_id,/);
+  });
+
+  it("the ledger writer lists the invoice's paid payments and guards on a read wider than it writes", () => {
+    const src = read(HOSTED_LEDGER);
+    for (const needle of ["invoicePayments.list(", 'status: "paid"', '.from("payments")', '.in("stripe_payment_intent_id"', "refunded_cents", '"23505"']) {
+      expect(src, needle).toContain(needle);
+    }
+    const read_ = between(src, "export async function readHostedInvoiceLedger(", "export async function bookHostedInvoicePayments(", HOSTED_LEDGER);
+    expect(read_).not.toContain('.eq("company_id"');
+  });
+});
+
+describe("a refund gives back money the invoice never counted first (XC-06 review)", () => {
+  const LEDGER_SELECT = '.select("id, amount_cents, net_cents, refunded_cents, status")';
+
+  /**
+   * Inside the compare-and-set loop: the invoice is read, THEN its ledger, and
+   * only then is the delta computed. Reading the ledger first could pair a stale
+   * ledger with an invoice another refund already moved, and the compare-and-set
+   * would not catch it.
+   */
+  function ordered(helper: string, what: string): void {
+    const loop = at(helper, "for (let attempt = 0;", what);
+    const invoiceRead = at(helper, '.from("invoices")', what, loop);
+    const ledgerRead = at(helper, '.from("payments")', what, invoiceRead);
+    const select = at(helper, LEDGER_SELECT, what, ledgerRead);
+    const scoped = helper.slice(select, at(helper, "unappliedLedgerCents(", what, select));
+    expect(scoped, `${what}: the ledger read is not fenced to the company`).toMatch(/\.eq\("company_id", companyId\)/);
+    expect(scoped, `${what}: the ledger read is not this invoice's`).toMatch(/\.eq\("invoice_id", invoiceId\)/);
+    const net = at(helper, "refundDeltaNetOfUnapplied(", what, select);
+    expect(at(helper, "invoiceAfterRefund(", what, net), `${what}: the invoice delta is computed before the uncounted money is taken out`).toBeGreaterThan(net);
+    // Only a refund of a row linked to this invoice reads the ledger.
+    expect(helper.slice(loop, ledgerRead)).toMatch(/if \(refunding\)/);
+  }
+
+  it("both writers import the shared rule", () => {
+    for (const f of [MANAGE_INVOICES, WEBHOOK]) {
+      const src = read(f);
+      const from = src.indexOf('from "../_shared/refund-ledger.ts"');
+      expect(from, f).toBeGreaterThan(0);
+      const importBlock = src.slice(src.lastIndexOf("import {", from), from);
+      expect(importBlock, f).toContain("unappliedLedgerCents");
+      expect(importBlock, f).toContain("refundDeltaNetOfUnapplied");
+    }
+  });
+
+  it("manage-invoices applyRefundToInvoice reads this invoice's ledger after the invoice, checks the error, and nets it before the write", () => {
+    const helper = officeApplyRefund();
+    ordered(helper, "applyRefundToInvoice");
+    expect(helper).toMatch(/if \(ledgerRowsErr\) throw ledgerRowsErr;/);
+  });
+
+  it("refund_charge passes the step of the linked row it moved; an unlinked row touches no invoice, and a manual refund passes none", () => {
+    const block = refundCharge();
+    expect(block).toMatch(/applyRefundToInvoice\(row\.invoice_id, delta, step\)/);
+    // An unlinked row is money held off an invoice: ledger only, and Stripe is
+    // never asked which invoice it paid (IP-17 review).
+    expect(count(block, "applyRefundToInvoice(")).toBe(1);
+    expect(block).not.toContain("matchedInvoiceId");
+    expect(manualRefund()).toContain("applyRefundToInvoice(inv.id, { paidDeltaCents: refundCents, dueDeltaCents: 0 })");
+  });
+
+  it("stripe-webhook applyRefundDeltaToInvoice does the same, and a failed ledger read applies nothing", () => {
+    const helper = webhookRefundHelper();
+    ordered(helper, "applyRefundDeltaToInvoice");
+    expect(helper).toMatch(/if \(ledgerRowsErr\) \{\s*console\.error\(unapplied, \{ \.\.\.context, error: ledgerRowsErr \}\);\s*return null;/);
+  });
+
+  it("charge.refunded passes the step of the row it moved; the no-row branch passes none", () => {
+    const handler = webhookRefund();
+    expect(count(handler, "applyRefundDeltaToInvoice(")).toBe(2);
+    expect(handler).toMatch(/applyRefundDeltaToInvoice\(\{\s*invoiceId: row\.invoice_id,[^}]*refunding: step,/);
+    const noRow = handler.slice(at(handler, "── No ledger row for this charge. ──", "charge.refunded"));
+    expect(noRow).not.toContain("refunding:");
+  });
+});

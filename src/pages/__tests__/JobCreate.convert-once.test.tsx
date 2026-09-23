@@ -4,7 +4,7 @@
  * instead of posting it (WO-09).
  *
  * As in QuoteCreate.convert-once, the form is rendered over the REAL conversion
- * check (@/lib/work-order-conversion is not mocked), because the fresh read
+ * check (@/lib/work-order-convertible is not mocked), because the fresh read
  * just before the insert is the only fence a stale tab or a typed URL meets.
  * The control case (j1) proves the harness reaches an insert.
  */

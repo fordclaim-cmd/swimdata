@@ -27,6 +27,7 @@ import {
 import { useAuth } from "@/hooks/useAuth";
 import { tenantPath } from "@/lib/storage-paths";
 import { openExternal } from "@/lib/open-external";
+import { syncResultToast } from "@/lib/invoice-sync-toast";
 import { useToast } from "@/hooks/use-toast";
 import { format, formatDistanceToNow } from "date-fns";
 import {
@@ -112,7 +113,8 @@ function CustomerBillingTab({ customerId }: { customerId: string }) {
       const { data, error } = await supabase.functions.invoke("manage-invoices", { body: { action, invoice_id: invoiceId } });
       if (error) throw error;
       if (data?.error) throw new Error(data.error);
-      toast({ title: action === "finalize" ? "Invoice sent" : action === "sync" ? "Status synced" : "Invoice voided" });
+      // A sync reports what it did: an invoice with no Stripe link has nothing to sync (IP-39).
+      toast(action === "sync" ? syncResultToast(data) : { title: action === "finalize" ? "Invoice sent" : "Invoice voided" });
       refetch();
     } catch (err: any) {
       toast({ title: "Error", description: err.message, variant: "destructive" });
@@ -1539,8 +1541,14 @@ export default function CustomerDetail() {
                                 className="h-7 w-7"
                                 onClick={async () => {
                                   if (!window.confirm("Delete this note?")) return;
-                                  const { error } = await supabase.from("customer_comments").delete().eq("id", n.id);
+                                  // A delete that RLS refuses matches no rows and returns no error.
+                                  const { data, error } = await supabase.from("customer_comments").delete().eq("id", n.id).select("id");
                                   if (error) { toast({ title: "Could not delete note", variant: "destructive" }); return; }
+                                  if (!data?.length) {
+                                    toast({ title: "Note not deleted", description: "You may not have permission to remove this note.", variant: "destructive" });
+                                    refetchNotes();
+                                    return;
+                                  }
                                   refetchNotes();
                                   toast({ title: "Note deleted" });
                                 }}
@@ -1780,7 +1788,7 @@ export default function CustomerDetail() {
                               <p className="text-sm font-medium text-foreground">{entry.description}</p>
                               {entry.status === "paid" && entry.type === "invoice" && <span className="inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" /> paid</span>}
                               {entry.status === "draft" && entry.type === "invoice" && <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-muted text-muted-foreground">draft</span>}
-                              {entry.status === "open" && entry.type === "invoice" && <span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200">sent</span>}
+                              {entry.status === "sent" && entry.type === "invoice" &&<span className="inline-flex items-center text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200">sent</span>}
                             </div>
                           </div>
                           <span className="text-sm font-semibold whitespace-nowrap text-foreground">
@@ -2045,11 +2053,17 @@ export default function CustomerDetail() {
               onClick={async () => {
                 if (!id || !user) return;
                 setNoteSaving(true);
-                const { error } = editingNoteId
-                  ? await supabase.from("customer_comments").update({ body: noteBody.trim(), property_id: noteLocationId || null }).eq("id", editingNoteId)
-                  : await supabase.from("customer_comments").insert({ customer_id: id!, user_id: user.id, body: noteBody.trim(), property_id: noteLocationId || null });
+                // An edit that RLS refuses matches no rows and returns no error, so
+                // both writes return the row and an empty result is a refusal.
+                const { data, error } = editingNoteId
+                  ? await supabase.from("customer_comments").update({ body: noteBody.trim(), property_id: noteLocationId || null }).eq("id", editingNoteId).select("id")
+                  : await supabase.from("customer_comments").insert({ customer_id: id!, user_id: user.id, body: noteBody.trim(), property_id: noteLocationId || null }).select("id");
                 setNoteSaving(false);
                 if (error) { toast({ title: "Could not save note", variant: "destructive" }); return; }
+                if (!data?.length) {
+                  toast({ title: "Note not saved", description: "You can only edit your own notes.", variant: "destructive" });
+                  return;
+                }
                 setNoteOpen(false);
                 setNoteBody("");
                 setNoteLocationId("");
@@ -2416,7 +2430,7 @@ export default function CustomerDetail() {
             {[
               { label: "Work Order", icon: Inbox, color: "text-[hsl(25,80%,50%)]", path: `/requests/new?customer=${id}` },
               { label: "Task", icon: ClipboardCheck, color: "text-[hsl(210,60%,40%)]", path: `/tasks?customer=${id}` },
-              { label: "Expense", icon: Receipt, color: "text-[hsl(25,60%,40%)]", path: `/expenses?customer=${id}` },
+              { label: "Expense", icon: Receipt, color: "text-[hsl(25,60%,40%)]", path: `/expenses?new=1&customer=${id}` },
               { label: "Invoice", icon: CircleDollarSign, color: "text-[hsl(200,60%,35%)]", path: `/invoices/new?customer=${id}` },
               { label: "Quote", icon: FileText, color: "text-[hsl(345,40%,40%)]", path: `/quotes/new?customer=${id}` },
               { label: "Job", icon: Wrench, color: "text-[hsl(120,50%,35%)]", path: `/jobs/new?customer=${id}` },

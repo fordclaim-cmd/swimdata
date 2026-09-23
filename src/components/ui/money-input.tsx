@@ -13,6 +13,14 @@ export interface MoneyInputProps
   showSymbol?: boolean;
   /** Allow negative amounts (credits/refund lines). Defaults to false. */
   allowNegative?: boolean;
+  /**
+   * The largest amount the field accepts, in integer cents. Anything above it
+   * is reported as this and shown as this once the field loses focus. A parent
+   * that caps the value itself cannot fix the text: capping down to the value
+   * the field already held changes nothing, so the sync effect never runs and
+   * the field keeps showing what was typed (IP-44).
+   */
+  maxCents?: number;
 }
 
 /**
@@ -22,7 +30,7 @@ export interface MoneyInputProps
  * 100x scaling and NaN-write bugs that come from ad-hoc parseFloat(...) * 100.
  */
 export const MoneyInput = React.forwardRef<HTMLInputElement, MoneyInputProps>(
-  ({ valueCents, onChangeCents, showSymbol = true, allowNegative = false, className, onBlur, ...props }, ref) => {
+  ({ valueCents, onChangeCents, showSymbol = true, allowNegative = false, maxCents, className, onBlur, ...props }, ref) => {
     // Local text state so partial input ("1.", "", "-") stays editable.
     const [text, setText] = React.useState<string>(() =>
       valueCents ? String(toDollars(valueCents)) : ""
@@ -36,17 +44,21 @@ export const MoneyInput = React.forwardRef<HTMLInputElement, MoneyInputProps>(
       setText((prev) => (toCents(prev) === valueCents ? prev : next));
     }, [valueCents]);
 
+    const cap = (cents: number) => (maxCents !== undefined && cents > maxCents ? maxCents : cents);
+
     const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
       const raw = e.target.value;
       const pattern = allowNegative ? /^-?\d*\.?\d{0,2}$/ : /^\d*\.?\d{0,2}$/;
       if (raw !== "" && !pattern.test(raw)) return;
+      // The typed text stays as typed while focused; the parent already sees
+      // the capped figure, and the text catches up on blur.
       setText(raw);
-      onChangeCents(toCents(raw));
+      onChangeCents(cap(toCents(raw)));
     };
 
     const handleBlur = (e: React.FocusEvent<HTMLInputElement>) => {
       focusedRef.current = false;
-      const cents = toCents(text);
+      const cents = cap(toCents(text));
       setText(cents ? toDollars(cents).toFixed(2) : "");
       onChangeCents(cents);
       onBlur?.(e);

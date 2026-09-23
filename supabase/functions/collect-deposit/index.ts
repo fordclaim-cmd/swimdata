@@ -4,6 +4,7 @@ import { requireTenant, TenantAuthError, type TenantCaller } from "../_shared/te
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
 import { appUrl } from "../_shared/app-url.ts";
 import { type DepositInvoiceRow, reconcileDepositPaid } from "../_shared/deposit-reconciliation.ts";
+import { depositCardSave } from "../_shared/checkout-payment-method.ts";
 
 // "Does this invoice description record a deposit against THIS quote?" — the
 // ONE implementation, shared with client-portal, stripe-webhook and the office
@@ -452,6 +453,7 @@ serve(async (req) => {
       description,
       payment_method_type,
       payment_method,
+      save_payment_method,
     } = body;
     if (!quote_id) throw new Error("quote_id is required");
 
@@ -637,20 +639,56 @@ serve(async (req) => {
     // "Neither apiKey nor config.authenticator provided" on a missing key.
     const stripe = await connectedStripe(supabaseAdmin, caller.companyId);
 
+    // ── "Save card for future use" (QT-20) ──
+    //
+    // A kept card lives on the Stripe customer this session names, and the
+    // portal wallet finds that customer by the email on the client's row. So
+    // when the office asks to keep the card, the customer is found by the row
+    // read here, inside the tenant, and not by the address the browser sent.
+    // A session that keeps nothing reads nothing and is built as it always was.
+    let payerRow: { name: string | null; email: string | null } | null = null;
+    if (save_payment_method === true && payment_method_type === "card") {
+      const { data: payer, error: payerErr } = await supabaseAdmin
+        .from("customers")
+        .select("name, email")
+        .eq("id", state.quote.customer_id)
+        .eq("company_id", caller.companyId)
+        .maybeSingle();
+      if (payerErr) {
+        console.error("[collect-deposit] Could not read the client; no checkout was created", {
+          companyId: caller.companyId, quoteId: quote_id, error: payerErr,
+        });
+        throw new Error("Could not read the client; no checkout was created");
+      }
+      payerRow = payer ?? null;
+    }
+    const cardSave = depositCardSave({
+      saveRequested: save_payment_method,
+      paymentMethodType: payment_method_type,
+      payer: payerRow,
+      requestEmail: customer_email,
+      requestName: customer_name,
+    });
+
     // Find or create Stripe customer
     let customerId: string | undefined;
-    if (customer_email) {
-      const customers = await stripe.customers.list({ email: customer_email, limit: 1 });
+    if (cardSave.lookupEmail) {
+      const customers = await stripe.customers.list({ email: cardSave.lookupEmail, limit: 1 });
       if (customers.data.length > 0) {
         customerId = customers.data[0].id;
       } else {
         const newCustomer = await stripe.customers.create({
-          email: customer_email,
-          name: customer_name || undefined,
+          email: cardSave.lookupEmail,
+          name: cardSave.lookupName || undefined,
         });
         customerId = newCustomer.id;
       }
     }
+
+    // Stripe keeps the card only when asked to on the session, and there has to
+    // be a customer to keep it on. stripe-webhook records it in
+    // customer_payment_methods once the deposit settles, from the metadata below.
+    const savePaymentMethod = cardSave.save && !!customerId;
 
     // Legacy host, hard-coded. This is the base for the Stripe Checkout
     // success_url and cancel_url below: a request without an Origin header
@@ -670,7 +708,7 @@ serve(async (req) => {
     // idempotency key and the thing sent to Stripe cannot drift apart.
     const sessionParams = {
       customer: customerId,
-      customer_email: customerId ? undefined : customer_email,
+      customer_email: customerId ? undefined : cardSave.lookupEmail,
       line_items: [
         {
           price_data: {
@@ -697,6 +735,9 @@ serve(async (req) => {
       ],
       mode: "payment",
       payment_method_types: paymentMethodTypes,
+      // Spread only when the card is kept, so a session that keeps nothing has
+      // exactly the params, and so the idempotency fingerprint, it always had.
+      ...(savePaymentMethod ? { payment_intent_data: { setup_future_usage: "off_session" as const } } : {}),
       success_url: `${origin}/quotes/${quote_id}?deposit=success`,
       cancel_url: `${origin}/quotes/${quote_id}/collect-deposit`,
       metadata: {
@@ -714,6 +755,9 @@ serve(async (req) => {
         deposit_in_flight_cents_at_checkout: String(state.heldCents),
         remaining_deposit_cents: String(state.remainingCents),
         surcharge_cents: String(surchargeCents),
+        // What stripe-webhook needs to record the kept card: the client, from
+        // the quote, and this tenant, from the caller. Never from the request.
+        ...(savePaymentMethod ? { save_pm: "1", customer_id: state.quote.customer_id, company_id: caller.companyId } : {}),
       },
     };
     const depositSessionKey = `quote-deposit-${quote_id}-${await paramsFingerprint(sessionParams)}`;

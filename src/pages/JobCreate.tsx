@@ -22,7 +22,7 @@ import { reportDbError } from "@/lib/db-errors";
 import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { fetchRouteTechs } from "@/lib/route-techs";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
-import { checkWorkOrderConvertible } from "@/lib/work-order-conversion";
+import { checkWorkOrderConvertible } from "@/lib/work-order-convertible";
 import { uuidParam } from "@/lib/work-order-rules";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";

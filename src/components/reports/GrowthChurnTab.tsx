@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { fetchRouteChanges, type RouteChangeItem } from "@/lib/route-changes";
 import { formatCents } from "@/lib/money";
+import { csvLine } from "@/lib/csv";
 import { format, startOfWeek, endOfWeek, startOfMonth, endOfMonth, subDays, isSameMonth } from "date-fns";
 import { Link } from "react-router-dom";
 import { TrendingUp, TrendingDown, Loader2, Scale, Download } from "lucide-react";
@@ -104,9 +105,7 @@ function toCsv(rows: Row[], kind: "lost" | "gained") {
     kind === "lost" ? r.notes || "" : r.serviceRequested || "",
     (r.fee / 100).toFixed(2),
   ]);
-  return [head, ...body]
-    .map((cols) => cols.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(","))
-    .join("\n");
+  return [head, ...body].map((cols) => csvLine(cols)).join("\n");
 }
 
 function download(name: string, csv: string) {

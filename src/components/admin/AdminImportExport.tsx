@@ -18,6 +18,7 @@ import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { csvCell, stripCsvFormulaGuard } from "@/lib/csv";
 
 const DAYS_MAP: Record<string, number> = {
   sunday: 0, sun: 0, monday: 1, mon: 1, tuesday: 2, tue: 2, tues: 2,
@@ -121,6 +122,9 @@ const LEAD_FIELD_ORDER: ImportField[] = ["customer_name","customer_phone","custo
 function parseCSV(text: string): { headers: string[]; rows: string[][] } {
   const lines = text.split(/\r?\n/).filter((l) => l.trim());
   if (lines.length === 0) return { headers: [], rows: [] };
+  // The export puts a ' before a cell a spreadsheet would run as a formula; it
+  // comes off here so an exported file imports exactly as it was written.
+  const cell = (raw: string) => stripCsvFormulaGuard(raw.trim()).trim();
   const parseLine = (line: string) => {
     const result: string[] = [];
     let current = "";
@@ -130,10 +134,10 @@ function parseCSV(text: string): { headers: string[]; rows: string[][] } {
       if (ch === '"') {
         if (inQuotes && line[i + 1] === '"') { current += '"'; i++; }
         else inQuotes = !inQuotes;
-      } else if (ch === "," && !inQuotes) { result.push(current.trim()); current = ""; }
+      } else if (ch === "," && !inQuotes) { result.push(cell(current)); current = ""; }
       else current += ch;
     }
-    result.push(current.trim());
+    result.push(cell(current));
     return result;
   };
   const headers = parseLine(lines[0]);
@@ -654,7 +658,9 @@ export default function AdminImportExport() {
     if (ragged) {
       throw new Error(`${filename}: ${ragged.length} values under ${csvHeaders.length} headers — export aborted.`);
     }
-    const escape = (v: string) => (v.includes(",") || v.includes('"') || v.includes("\n")) ? `"${v.replace(/"/g, '""')}"` : v;
+    // Quoted only where needed, since the importer above reads this file back;
+    // a cell that would run as a formula still gets its guard.
+    const escape = (v: string) => csvCell(v, "when-needed");
     const csv = [csvHeaders.map(escape).join(","), ...csvRows.map((r) => r.map(escape).join(","))].join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);

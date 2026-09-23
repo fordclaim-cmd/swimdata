@@ -35,7 +35,7 @@ import { tenantPath } from "@/lib/storage-paths";
 import { invalidateWorkOrderRelated } from "@/lib/query-keys";
 import { useCompanyIdentity } from "@/lib/company";
 import { useProductsServices, useInvalidateProductsServices, productPrice } from "@/hooks/use-products-services";
-import { checkWorkOrderConvertible } from "@/lib/work-order-conversion";
+import { checkWorkOrderConvertible } from "@/lib/work-order-convertible";
 import { uuidParam } from "@/lib/work-order-rules";
 
 let nextLineId = 1;

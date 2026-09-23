@@ -13,15 +13,28 @@ import {
 } from "../_shared/deposit-reconciliation.ts";
 import { heldPaymentNotice, settledPaymentDisposition } from "../_shared/invoice-payable.ts";
 import { type PaymentEmails, sendPaymentEmails } from "../_shared/payment-emails.ts";
+import { approveQuoteForPaidDeposit } from "../_shared/quote-deposit-approval.ts";
+import { hostedInvoiceSettlement } from "../_shared/hosted-invoice-payments.ts";
+import { bookHostedInvoicePayments, readHostedInvoiceLedger } from "../_shared/hosted-invoice-ledger.ts";
 import { decideIntentCredit, type IntentLedgerRow } from "../_shared/intent-credit.ts";
 import {
   invoiceAfterRefund,
   invoiceShareOfRefund,
   ledgerRefundStatus,
   planChargeRefund,
+  refundDeltaNetOfUnapplied,
+  type RefundStep,
   SURCHARGE_LINE_PREFIX,
   surchargeOnInvoiceFrom,
+  unappliedLedgerCents,
 } from "../_shared/refund-ledger.ts";
+import { retainPaymentMethodTenant, savedPaymentMethodRow } from "../_shared/checkout-payment-method.ts";
+import {
+  enrollmentFields,
+  enrollmentFromCheckout,
+  SUBSCRIPTION_INVITE_TYPE,
+  toSubStatus,
+} from "../_shared/subscription-enrollment.ts";
 
 // Constructed lazily. Stripe v18 throws "Neither apiKey nor config.authenticator
 // provided" when handed an empty string, and at module scope that crash takes the
@@ -364,14 +377,23 @@ async function uncreditRefundedDeposit(opts: {
  * already moved when it runs, so a redelivery would find the refund recorded and
  * repair nothing; a failure is logged for a human instead, and null tells the
  * caller not to un-credit a deposit for a write that did not happen.
+ *
+ * `refunding` (XC-06 review) is the ledger step of a payments row LINKED to
+ * this invoice, already moved. A hosted-invoice payment on an invoice another
+ * route had already paid is booked linked without ever raising amount_paid, so
+ * what this invoice's ledger holds beyond amount_paid goes back first
+ * (_shared/refund-ledger.ts unappliedLedgerCents). The invoice is read before
+ * its ledger, for the reason manage-invoices applyRefundToInvoice gives. The
+ * no-row branch passes no step: that charge's money is in no ledger row.
  */
 async function applyRefundDeltaToInvoice(opts: {
   invoiceId: string;
   companyId: string;
   delta: { paidDeltaCents: number; dueDeltaCents: number };
+  refunding?: RefundStep;
   context: Record<string, unknown>;
 }): Promise<{ company_id: string; customer_id: string | null; description: string | null; appliedBaseCents: number } | null> {
-  const { invoiceId, companyId, delta, context } = opts;
+  const { invoiceId, companyId, delta, refunding, context } = opts;
   const unapplied = `LEDGER RECORDS THE REFUND BUT INVOICE ${invoiceId} WAS NOT DECREMENTED BY ${delta.paidDeltaCents} CENTS - reconcile by hand`;
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -389,7 +411,29 @@ async function applyRefundDeltaToInvoice(opts: {
         console.error(unapplied, { ...context, reason: `invoice not found in company ${companyId}` });
         return null;
       }
-      const next = invoiceAfterRefund(inv, delta);
+      let netDelta = delta;
+      if (refunding) {
+        // Not guessed past: without this invoice's ledger the refund could take
+        // another payment's money off the invoice, so nothing is applied.
+        const { data: ledgerRows, error: ledgerRowsErr } = await supabase
+          .from("payments")
+          .select("id, amount_cents, net_cents, refunded_cents, status")
+          .eq("company_id", companyId)
+          .eq("invoice_id", invoiceId);
+        if (ledgerRowsErr) {
+          console.error(unapplied, { ...context, error: ledgerRowsErr });
+          return null;
+        }
+        const uncounted = unappliedLedgerCents(inv.amount_paid, ledgerRows || [], refunding);
+        netDelta = refundDeltaNetOfUnapplied(delta, uncounted);
+        if (uncounted > 0) {
+          console.log(
+            `charge.refunded: invoice ${invoiceId} never counted ${uncounted} cents of its ledger (paid more than once); ${delta.paidDeltaCents - netDelta.paidDeltaCents} cents of this refund give that back and do not come off amount_paid`,
+            { ...context },
+          );
+        }
+      }
+      const next = invoiceAfterRefund(inv, netDelta);
       if (next.kind === "no_change") {
         return { company_id: inv.company_id, customer_id: inv.customer_id, description: inv.description, appliedBaseCents: 0 };
       }
@@ -410,7 +454,7 @@ async function applyRefundDeltaToInvoice(opts: {
       }
       if (written && written.length > 0) {
         console.log(
-          `Invoice ${invoiceId} refunded ${delta.paidDeltaCents} cents (amount_paid now ${next.amount_paid}, status ${next.status})`,
+          `Invoice ${invoiceId} refunded ${netDelta.paidDeltaCents} cents (amount_paid now ${next.amount_paid}, status ${next.status})`,
         );
         return {
           company_id: inv.company_id,
@@ -780,6 +824,79 @@ async function appendNoteToQuote(
 }
 
 /**
+ * "Save card for future use" was ticked on a Checkout that has now settled:
+ * record the method Stripe kept, so it shows up on the next Collect Payment
+ * screen and in the portal wallet. Collect Payment's batch Checkouts and
+ * Collect Deposit's deposit Checkouts both come through here (QT-20).
+ *
+ * The tenant the row lands in is decided by retainPaymentMethodTenant: the
+ * EVENT's tenant, never a metadata.company_id that contradicts it. The customer
+ * is also re-read inside that tenant before anything is stored; a customer id
+ * that is not ours is simply not ours.
+ *
+ * The intent and the payment method are read ON THE EVENT'S CONNECTED ACCOUNT.
+ * getStripe() is the platform's client, and a Connect tenant's Checkout lives
+ * on the tenant's account, so reading it with the platform key alone answered
+ * "no such payment_intent" and no Connect tenant ever had a card saved.
+ *
+ * Never throws. Recording the card is a convenience; the payment itself has
+ * already been credited by the time this runs, and must not be retried or
+ * failed because of it.
+ */
+async function retainCheckoutPaymentMethod(opts: {
+  session: Stripe.Checkout.Session;
+  metadata: Record<string, string>;
+  eventCompanyId: string | null;
+  stripeAccount: string | null;
+}): Promise<void> {
+  const { session, metadata, eventCompanyId } = opts;
+  const paymentIntentId = (session.payment_intent as string) || null;
+  const pmTenant = retainPaymentMethodTenant(metadata, eventCompanyId, paymentIntentId);
+  if (!pmTenant || !paymentIntentId) return;
+  const requestOptions = opts.stripeAccount ? [{ stripeAccount: opts.stripeAccount }] : [];
+
+  try {
+    const { data: pmCustomer, error: pmCustomerErr } = await supabase
+      .from("customers")
+      .select("id")
+      .eq("id", metadata.customer_id)
+      .eq("company_id", pmTenant)
+      .maybeSingle();
+    if (pmCustomerErr) throw pmCustomerErr;
+    if (!pmCustomer) {
+      throw new Error(`customer ${metadata.customer_id} is not in tenant ${pmTenant}; payment method not saved`);
+    }
+    const pi = await getStripe().paymentIntents.retrieve(paymentIntentId, ...requestOptions);
+    const pmId = typeof pi.payment_method === "string" ? pi.payment_method : pi.payment_method?.id;
+    if (!pmId) return;
+    const pm = await getStripe().paymentMethods.retrieve(pmId, ...requestOptions);
+    const row = savedPaymentMethodRow({
+      tenantId: pmTenant,
+      customerId: metadata.customer_id,
+      stripeCustomerId: typeof pi.customer === "string" ? pi.customer : pi.customer?.id,
+      pm,
+    });
+    // Spelled out column by column so schema:audit can check every one it writes.
+    const { error: pmErr } = await supabase.from("customer_payment_methods").insert({
+      company_id: row.company_id,
+      customer_id: row.customer_id,
+      stripe_customer_id: row.stripe_customer_id,
+      stripe_payment_method_id: row.stripe_payment_method_id,
+      payment_type: row.payment_type,
+      brand: row.brand,
+      last4: row.last4,
+      exp_month: row.exp_month,
+      exp_year: row.exp_year,
+      is_default: row.is_default,
+      autopay_enabled: row.autopay_enabled,
+    });
+    if (pmErr) console.error("Error saving payment method:", pmErr);
+  } catch (e) {
+    console.error("Could not save payment method from checkout:", { sessionId: session.id, companyId: pmTenant, error: e });
+  }
+}
+
+/**
  * A checkout session whose money has NOT settled — either still clearing, or
  * returned by the bank.
  *
@@ -878,6 +995,155 @@ async function recordUnsettledCheckout(opts: {
     `${eventType} ${session.id}: ${amountPaidCents} cents did not settle and this session carries no shape we can annotate (type=${metadata.type ?? "none"}); the customer sees no trail`,
     context,
   );
+}
+
+/**
+ * ── A MONTHLY-BILLING ENROLLMENT, RECORDED WHEN ITS CHECKOUT COMPLETES ──
+ *
+ * manage-invoices' create_subscription_link and create_subscription start the
+ * enrollment as a Checkout session in subscription mode, tagged
+ * metadata.type = subscription_invite. The homeowner completes it, so nothing
+ * in the app is there to record it: only save_subscription_result ever wrote
+ * customer_subscriptions, for a signed-in office user landing on /payments,
+ * and a homeowner never does (IP-06). The subscription billed monthly at
+ * Stripe and never appeared in the CRM.
+ *
+ * Not gated on settled money: the subscription exists at Stripe whether or not
+ * its first ACH debit has cleared, and the async_payment events rerun this and
+ * refresh the status.
+ *
+ * The tenant is the connected account on the event, and metadata.company_id
+ * must name it (enrollmentFromCheckout). The customer and the property are then
+ * re-read inside that tenant, and a row is written only when both are there
+ * and the property belongs to that customer. This is load-bearing:
+ * customer_subscriptions.customer_id has a plain foreign key to customers(id),
+ * not the composite tenant key invoices have, so another tenant's customer id
+ * would be accepted, and list_subscriptions would show that customer's name
+ * and email. A refusal is logged and answered 200, because a retry cannot make
+ * the rows appear. A failed read or write throws, so the dedup claim is
+ * released and Stripe redelivers.
+ *
+ * It saves no payment method and changes no billing preference: the homeowner
+ * agreed to a monthly subscription, not to other invoices being charged to that
+ * account. That stays an explicit action in the office.
+ */
+async function recordSubscriptionEnrollment(opts: {
+  session: Stripe.Checkout.Session;
+  metadata: Record<string, string>;
+  eventCompanyId: string | null;
+  account: string | null;
+  eventId: string;
+  eventType: string;
+}): Promise<void> {
+  const { session, metadata, eventCompanyId, account, eventId, eventType } = opts;
+  const idOf = (v: unknown): string | null =>
+    typeof v === "string" ? v : v && typeof v === "object" && typeof (v as { id?: unknown }).id === "string" ? (v as { id: string }).id : null;
+  const context = { eventId, eventType, sessionId: session.id, account };
+
+  const decision = enrollmentFromCheckout({
+    metadata,
+    eventCompanyId,
+    mode: session.mode,
+    subscriptionId: idOf(session.subscription),
+    stripeCustomerId: idOf(session.customer),
+  });
+  if (decision.kind === "refuse") {
+    console.error(`${eventType} ${eventId}: subscription enrollment NOT recorded: ${decision.reason}`, context);
+    return;
+  }
+  const { companyId, customerId, locationId, subscriptionId, stripeCustomerId } = decision;
+
+  const { data: customer, error: customerErr } = await supabase
+    .from("customers")
+    .select("id")
+    .eq("id", customerId)
+    .eq("company_id", companyId)
+    .maybeSingle();
+  if (customerErr) {
+    console.error(`${eventType} ${eventId}: enrollment customer lookup failed`, { ...context, error: customerErr });
+    throw new Error(`Could not read customer ${customerId} for subscription ${subscriptionId}`);
+  }
+  const { data: location, error: locationErr } = await supabase
+    .from("locations")
+    .select("id, customer_id")
+    .eq("id", locationId)
+    .eq("company_id", companyId)
+    .maybeSingle();
+  if (locationErr) {
+    console.error(`${eventType} ${eventId}: enrollment property lookup failed`, { ...context, error: locationErr });
+    throw new Error(`Could not read property ${locationId} for subscription ${subscriptionId}`);
+  }
+  if (!customer || !location || location.customer_id !== customerId) {
+    console.error(
+      `${eventType} ${eventId}: subscription ${subscriptionId} names customer ${customerId} and property ${locationId}, which are not one client of company ${companyId}; NOT recorded`,
+      { ...context, customerFound: !!customer, locationFound: !!location },
+    );
+    return;
+  }
+
+  const subscription = await getStripe().subscriptions.retrieve(subscriptionId, { stripeAccount: account });
+  const fallbackCents = Number(metadata.amount_cents);
+  const fields = enrollmentFields(subscription, Number.isSafeInteger(fallbackCents) ? fallbackCents : 0);
+  if (!toSubStatus(subscription.status)) {
+    console.error(`${eventType} ${eventId}: unmapped Stripe subscription status; recording as past_due`, {
+      ...context,
+      subscriptionId,
+      stripeStatus: subscription.status,
+    });
+  }
+
+  // One row per subscription in the tenant. completed and the async events
+  // for the same session all land here; the later ones refresh the row.
+  const { data: existing, error: existingErr } = await supabase
+    .from("customer_subscriptions")
+    .select("id")
+    .eq("company_id", companyId)
+    .eq("stripe_subscription_id", subscriptionId)
+    .limit(1);
+  if (existingErr) {
+    console.error(`${eventType} ${eventId}: enrollment dedup check failed`, { ...context, error: existingErr });
+    throw new Error(`Could not check whether subscription ${subscriptionId} is already recorded`);
+  }
+
+  if (existing && existing.length > 0) {
+    const { error: refreshErr } = await supabase
+      .from("customer_subscriptions")
+      .update({
+        status: fields.status,
+        amount: fields.amount,
+        interval: fields.interval,
+        stripe_price_id: fields.stripe_price_id,
+        current_period_start: fields.current_period_start,
+        current_period_end: fields.current_period_end,
+      })
+      .eq("id", existing[0].id)
+      .eq("company_id", companyId);
+    if (refreshErr) {
+      console.error(`${eventType} ${eventId}: enrollment refresh failed`, { ...context, error: refreshErr });
+      throw new Error(`Could not refresh subscription ${subscriptionId}`);
+    }
+    console.log(`${eventType} ${eventId}: subscription ${subscriptionId} refreshed (${fields.status})`, context);
+    return;
+  }
+
+  const { error: insertErr } = await supabase.from("customer_subscriptions").insert({
+    company_id: companyId,
+    customer_id: customerId,
+    property_id: locationId,
+    stripe_subscription_id: subscriptionId,
+    stripe_customer_id: stripeCustomerId,
+    status: fields.status,
+    amount: fields.amount,
+    interval: fields.interval,
+    stripe_price_id: fields.stripe_price_id,
+    current_period_start: fields.current_period_start,
+    current_period_end: fields.current_period_end,
+  });
+  if (insertErr) {
+    console.error(`${eventType} ${eventId}: subscription billing at Stripe but NOT recorded`, { ...context, error: insertErr });
+    throw new Error(`Could not record subscription ${subscriptionId}`);
+  }
+  console.log(`${eventType} ${eventId}: subscription ${subscriptionId} recorded for customer ${customerId} (${fields.status})`, context);
 }
 
 // Every payment email in this file goes out through the shared sender, which
@@ -1020,6 +1286,21 @@ serve(async (req) => {
           }
         }
 
+        // A monthly-billing enrollment is not a payment to settle. Its
+        // subscription is recorded, or refreshed on the async events, and
+        // nothing below applies to it.
+        if (metadata.type === SUBSCRIPTION_INVITE_TYPE) {
+          await recordSubscriptionEnrollment({
+            session,
+            metadata,
+            eventCompanyId,
+            account: event.account ?? null,
+            eventId: event.id,
+            eventType: event.type,
+          });
+          break;
+        }
+
         // Everything below is in integer cents; divide only at the render boundary.
         // Credit only the base amount — any card surcharge is a processor fee, not invoice credit.
         const amountPaidCents =
@@ -1070,44 +1351,18 @@ serve(async (req) => {
           // we could not read is the amount_paid wipe in another costume.
           if (quoteError) console.error("Error loading quote for deposit:", quoteError);
 
-          // Only approve when the payment actually covers the expected deposit
-          // -- AND only when the fenced read above actually found the quote.
-          // The read is scoped to the event's tenant; this UPDATE was not, and
-          // it did not check whether the read came back empty. So a connected
-          // account could pay $1 on its own Stripe account with metadata naming
-          // ANOTHER tenant's quote and expected_deposit_cents "1": the fenced
-          // read returned null (logged, not fatal), 1 >= 1 held, and the update
-          // flipped the victim's quote to approved by id alone. Both halves are
-          // attacker-controlled metadata; the quote row is the only fact we
-          // hold, so nothing is written unless we hold it.
-          const expectedCents = Number(metadata.expected_deposit_cents) || 0;
+          // Approval is decided AFTER the ledger credit below, by
+          // approveQuoteForPaidDeposit, and never from metadata. It used to be
+          // decided here from metadata.expected_deposit_cents against THIS
+          // payment, only for a quote still `sent` (QT-09): opening the quote in
+          // the portal made it `viewed`, and a deposit finished by a second,
+          // partial checkout never covered the whole figure on its own. The
+          // quote row's own tenant is still the only fence: a connected account
+          // naming another tenant's quote in metadata finds no row above, and
+          // nothing is approved or credited.
           if (!quote) {
             console.error(
               `quote_deposit: quote ${metadata.quote_id} not found in tenant ${eventCompanyId ?? "(none)"}; approval and ledger credit both skipped`,
-            );
-          }
-          if (quote && expectedCents > 0 && amountPaidCents >= expectedCents) {
-            const { data: approved, error } = await supabase
-              .from("quotes")
-              .update({ status: "approved", approved_at: new Date().toISOString() })
-              .eq("id", metadata.quote_id)
-              .eq("company_id", quote.company_id)
-              .eq("status", "sent") // only if still in sent status
-              .select("id");
-
-            // Zero rows is EXPECTED here (the quote had already moved on from
-            // `sent`) and is not an error — but it is not the success the old
-            // "else console.log(...marked approved)" claimed either, and that
-            // line was printed even when nothing changed.
-            if (error) console.error("Error updating quote:", error);
-            else if (!approved || approved.length === 0) {
-              console.log(
-                `Quote ${metadata.quote_id} not marked approved: no row in status 'sent' matched (already approved, or moved on)`,
-              );
-            } else console.log(`Quote ${metadata.quote_id} marked approved via deposit payment`);
-          } else {
-            console.log(
-              `Quote ${metadata.quote_id} partial deposit (${amountPaidCents} of ${expectedCents} cents) — not approving`
             );
           }
 
@@ -1407,6 +1662,17 @@ serve(async (req) => {
             }
           }
 
+          // A paid deposit is the customer's yes (QT-09). Asked of the quote's
+          // ledger now that this payment is credited, on the fresh,
+          // already-recorded and 23505 paths alike: the writer that banked it
+          // first may have been one that never approved.
+          if (quote) {
+            await approveQuoteForPaidDeposit(supabase, "stripe-webhook", {
+              quoteId: metadata.quote_id,
+              companyId: quote.company_id,
+            });
+          }
+
           // The money landed, so the hold stops counting. LAST, deliberately —
           // after the deposit invoice and after the ledger credit.
           //
@@ -1429,6 +1695,12 @@ serve(async (req) => {
             note: `${event.type}: settled and recorded`,
             context: { sessionId: session.id, paymentIntentId },
           });
+
+          // "Save card for future use" on Collect Deposit (QT-20). After the
+          // credit and the hold, so keeping the card can never delay either.
+          // Only a card is kept, and a card Checkout settles once, on
+          // checkout.session.completed; a redelivery is dropped at the top.
+          await retainCheckoutPaymentMethod({ session, metadata, eventCompanyId, stripeAccount: event.account ?? null });
         }
 
         if (metadata.type === "invoice_payment" && metadata.invoice_id) {
@@ -1651,54 +1923,10 @@ serve(async (req) => {
             if (payErr) console.error("Error recording payment row:", payErr);
           }
 
-          // "Save card for future use" was ticked — retain the method Stripe
-          // just kept for us so it shows up on the next Collect Payment screen.
-          // The tenant this row lands in is the EVENT's tenant, never
-          // metadata.company_id. Metadata is written by whoever created the
-          // Checkout Session, and on a Connect endpoint that is any tenant's
-          // owner on their own account -- so a saved-card row could be written
-          // into another company's customer_payment_methods by naming it here.
-          // The customer is also re-read inside that tenant before anything is
-          // stored; a customer id that is not ours is simply not ours.
-          const pmTenant = eventCompanyId ?? metadata.company_id;
-          if (
-            metadata.save_pm === "1" && session.payment_intent && pmTenant && metadata.customer_id &&
-            (!eventCompanyId || !metadata.company_id || metadata.company_id === eventCompanyId)
-          ) {
-            try {
-              const { data: pmCustomer, error: pmCustomerErr } = await supabase
-                .from("customers")
-                .select("id")
-                .eq("id", metadata.customer_id)
-                .eq("company_id", pmTenant)
-                .maybeSingle();
-              if (pmCustomerErr) throw pmCustomerErr;
-              if (!pmCustomer) {
-                throw new Error(`customer ${metadata.customer_id} is not in tenant ${pmTenant}; payment method not saved`);
-              }
-              const pi = await getStripe().paymentIntents.retrieve(session.payment_intent as string);
-              const pmId = typeof pi.payment_method === "string" ? pi.payment_method : pi.payment_method?.id;
-              if (pmId) {
-                const pm = await getStripe().paymentMethods.retrieve(pmId);
-                const { error: pmErr } = await supabase.from("customer_payment_methods").insert({
-                  company_id: pmTenant,
-                  customer_id: metadata.customer_id,
-                  stripe_customer_id: typeof pi.customer === "string" ? pi.customer : pi.customer?.id,
-                  stripe_payment_method_id: pmId,
-                  payment_type: pm.type,
-                  brand: pm.card?.brand || (pm as unknown as { us_bank_account?: { bank_name?: string } }).us_bank_account?.bank_name || null,
-                  last4: pm.card?.last4 || (pm as unknown as { us_bank_account?: { last4?: string } }).us_bank_account?.last4 || null,
-                  exp_month: pm.card?.exp_month || null,
-                  exp_year: pm.card?.exp_year || null,
-                  is_default: false,
-                  autopay_enabled: false,
-                });
-                if (pmErr) console.error("Error saving payment method:", pmErr);
-              }
-            } catch (e) {
-              console.error("Could not save payment method from checkout:", e);
-            }
-          }
+          // "Save card for future use" was ticked on Collect Payment. The
+          // routine reads the intent on the connected account the Checkout
+          // ran on; see its header (QT-20).
+          await retainCheckoutPaymentMethod({ session, metadata, eventCompanyId, stripeAccount: event.account ?? null });
 
           const { data: firstInvoice, error: firstInvoiceError } = await supabase
             .from("invoices")
@@ -2074,6 +2302,14 @@ serve(async (req) => {
               customerEmailFallback: null,
             });
           }
+
+          // A paid deposit is the customer's yes (QT-09). This branch never
+          // approved at all, so a portal deposit left the quote waiting.
+          // Asked of the ledger after the credit, on the 23505 path too.
+          await approveQuoteForPaidDeposit(supabase, "stripe-webhook", {
+            quoteId: quote.id,
+            companyId: quote.company_id,
+          });
 
           // The money landed. Same ordering argument as the checkout path: the
           // hold comes off AFTER the invoice and the ledger credit, and it comes
@@ -2633,6 +2869,7 @@ serve(async (req) => {
                 invoiceId: row.invoice_id,
                 companyId: row.company_id,
                 delta: invoiceShareOfRefund(row, step.fromCents, step.toCents, surchargeOnInvoice),
+                refunding: step,
                 context: { ...context, paymentRowId: row.id },
               });
               // ── AND UN-CREDIT THE QUOTE. ──
@@ -2959,6 +3196,15 @@ serve(async (req) => {
     // `finalize` sends a real Stripe Invoice; its payments emit invoice.paid /
     // invoice.payment_succeeded. Without these handlers the emailed-invoice
     // path never auto-marked paid — someone had to press Sync.
+    //
+    // XC-06. This branch used to set status and amount_paid and write NO
+    // payments row, so the money could not be refunded in the app: refund_charge
+    // and charge.refunded find money only through payments. It now books the
+    // row. That makes a refund recordable, and Stripe's Invoice.amount_paid does
+    // not move on a refund, so the invoice write below takes Stripe's figure net
+    // of the refunds already recorded on this Stripe invoice's own rows
+    // (_shared/hosted-invoice-payments.ts). A late or redelivered event can no
+    // longer write a refunded invoice back to paid.
     if (event.type === "invoice.paid" || event.type === "invoice.payment_succeeded") {
       const stripeInv = event.data.object as Stripe.Invoice;
       // Our rows store the Stripe Invoice id in stripe_invoice_id (the
@@ -2970,48 +3216,169 @@ serve(async (req) => {
       // the four, and the only one that writes money. "Stripe ids are globally
       // unique" was already rejected as an argument at the deposit dedup read;
       // being consistent about it is the whole point of the rule.
+      //
+      // customer_id, invoice_number and notes are for the payments row and for
+      // the note a held payment leaves on the invoice.
       const invQuery = supabase
         .from("invoices")
-        .select("id, amount_due, amount_paid, status")
+        .select("id, company_id, customer_id, invoice_number, notes, amount_due, amount_paid, status")
         .eq("stripe_invoice_id", stripeInv.id);
       if (eventCompanyId) invQuery.eq("company_id", eventCompanyId);
       const { data: inv, error: invError } = await invQuery.maybeSingle();
 
-      // Without this branch a failed read printed the reassuring "unknown
-      // Stripe invoice — skipping" at log level LOG, and a real emailed
-      // invoice stayed unpaid in the CRM forever. Stripe has already been
-      // answered 200 by the time anyone notices.
+      // Nothing is written yet, so a failed read THROWS: the catch below
+      // releases this event's dedup claim and Stripe redelivers. It used to log
+      // and answer 200, which left a real emailed invoice unpaid in the CRM for
+      // good.
       if (invError) {
-        console.error(
-          `${event.type}: lookup failed for Stripe invoice ${stripeInv.id}; payment of ${stripeInv.amount_paid || 0} cents NOT applied`,
-          { error: invError },
+        throw new Error(
+          `${event.type}: lookup failed for Stripe invoice ${stripeInv.id}; payment of ${stripeInv.amount_paid || 0} cents NOT applied (${invError.message})`,
         );
-      } else if (!inv) {
+      }
+      if (!inv) {
         console.log(`invoice.paid for unknown Stripe invoice ${stripeInv.id} — skipping`);
-      } else if (inv.status === "paid") {
-        console.log(`Invoice ${inv.id} already paid — skipping`);
       } else {
-        const paidCents = stripeInv.amount_paid || 0;
-        const newPaid = Math.max(inv.amount_paid || 0, paidCents);
-        const newStatus = paidCents >= (stripeInv.amount_due || inv.amount_due || 0) ? "paid" : "partial";
-        const { data: marked, error } = await supabase
-          .from("invoices")
-          .update({
-            status: newStatus,
-            amount_paid: newPaid,
-            paid_at: new Date().toISOString(),
-          })
-          .eq("id", inv.id)
-          .select("id");
-        // Row count CHECKED — an emailed invoice that stays unpaid in the CRM
-        // because a zero-row UPDATE reported success is the "someone had to
-        // press Sync" bug this branch was added to remove.
-        if (error) console.error(`Error marking invoice ${inv.id} paid from webhook:`, error);
-        else if (!marked || marked.length === 0) {
-          console.error(
-            `${event.type}: the UPDATE matched NO ROWS for invoice ${inv.id}; ${paidCents} cents paid on Stripe invoice ${stripeInv.id} are NOT applied`,
-          );
-        } else console.log(`Invoice ${inv.id} marked ${newStatus} via Stripe hosted invoice (${paidCents} cents)`);
+        // INVOICE FIRST, LEDGER SECOND. Both refund writers move
+        // payments.refunded_cents before they move the invoice, so reading in
+        // this order, and compare-and-setting on the invoice figures read above,
+        // never pairs a refunded invoice with a ledger that does not show the
+        // refund yet. A Stripe or ledger read that fails throws here, with
+        // nothing written.
+        const ledger = await readHostedInvoiceLedger(supabase, getStripe(), {
+          companyId: inv.company_id,
+          invoiceId: inv.id,
+          stripeInvoiceId: stripeInv.id,
+          // The webhook's client is the platform's; a connected account's
+          // invoice payments are read on that account.
+          requestOptions: event.account ? { stripeAccount: event.account } : undefined,
+        });
+        const settlement = hostedInvoiceSettlement({
+          localStatus: inv.status,
+          localPaidCents: inv.amount_paid,
+          amountDueCents: stripeInv.amount_due || inv.amount_due || 0,
+          stripePaidCents: stripeInv.amount_paid || 0,
+          stripeSaysPaid: stripeInv.status === "paid",
+          refundedCents: ledger.refundedCents,
+        });
+
+        if (settlement.kind === "hold") {
+          // IP-01's rule for a void invoice, the same one the PaymentIntent
+          // branch asks: the invoice's figures and status never move, the cash
+          // goes in the ledger with invoice_id null (linked, a refund would turn
+          // the void invoice "refunded"), and the office is told once.
+          const heldCents = ledger.planned.reduce((sum, r) => sum + r.net_cents, 0);
+          if (ledger.planned.length === 0) {
+            console.error(
+              `${event.type}: Stripe invoice ${stripeInv.id} reports payment but invoice ${inv.id} is ${settlement.invoiceStatus} and no settled Stripe payment was found to hold; nothing recorded`,
+              { companyId: inv.company_id, stripePaidCents: stripeInv.amount_paid || 0 },
+            );
+          } else {
+            const notice = heldPaymentNotice({
+              cents: heldCents,
+              invoiceStatus: settlement.invoiceStatus,
+              origin: "Stripe-hosted invoice",
+              invoiceNumber: inv.invoice_number,
+              invoiceId: inv.id,
+              paidAtUnix: stripeInv.status_transitions?.paid_at ?? event.created,
+            });
+            console.error(
+              `PAID A STRIPE-HOSTED INVOICE THAT IS ${settlement.invoiceStatus.toUpperCase()} -- ${heldCents} cents NOT applied to invoice ${inv.id}`,
+              { stripeInvoice: stripeInv.id, companyId: inv.company_id },
+            );
+
+            const { booked } = await bookHostedInvoicePayments(supabase, "stripe-webhook", {
+              companyId: inv.company_id,
+              invoiceId: null,
+              customerId: inv.customer_id,
+              rows: ledger.toInsert,
+              notes: notice.ledgerNote,
+            });
+
+            const heldPrior = inv.notes?.trim();
+            if (heldPrior && heldPrior.includes(notice.invoiceNote)) {
+              console.log(`Invoice ${inv.id} already notes the held hosted-invoice payment`);
+            } else {
+              const { data: heldNoted, error: heldNoteErr } = await supabase
+                .from("invoices")
+                .update({ notes: heldPrior ? `${heldPrior}\n${notice.invoiceNote}` : notice.invoiceNote })
+                .eq("id", inv.id)
+                .eq("company_id", inv.company_id)
+                .select("id");
+              if (heldNoteErr) {
+                console.error(`Could not note the held hosted-invoice payment on invoice ${inv.id}`, heldNoteErr);
+              } else if (!heldNoted || heldNoted.length === 0) {
+                console.error(
+                  `Held hosted-invoice payment note matched NO ROWS on invoice ${inv.id} in company ${inv.company_id}`,
+                  { stripeInvoice: stripeInv.id },
+                );
+              }
+            }
+
+            // invoice.paid and invoice.payment_succeeded both arrive for one
+            // payment, each with its own event id. Only the delivery whose insert
+            // landed tells the office.
+            if (booked > 0) {
+              await dispatchPaymentEmails({
+                companyId: inv.company_id,
+                amountPaidCents: ledger.toInsert.reduce((sum, r) => sum + r.net_cents, 0),
+                paymentType: "invoice_payment",
+                reference: null,
+                customerId: inv.customer_id,
+                customerEmailFallback: null,
+                held: notice,
+              });
+            }
+          }
+        } else {
+          if (settlement.changed) {
+            // A compare-and-set on what was read. A refund, a counter payment or
+            // the other hosted event landing in between changes one of these, and
+            // the throw below lets the redelivery read it all again.
+            const { data: marked, error } = await supabase
+              .from("invoices")
+              .update({
+                status: settlement.status ?? inv.status,
+                amount_paid: settlement.amountPaid,
+                ...(settlement.status === "paid" ? { paid_at: new Date().toISOString() } : {}),
+              })
+              .eq("id", inv.id)
+              .eq("company_id", inv.company_id)
+              .eq("amount_paid", inv.amount_paid)
+              .eq("status", inv.status)
+              .select("id");
+            // Row count CHECKED — an emailed invoice that stays unpaid in the CRM
+            // because a zero-row UPDATE reported success is the "someone had to
+            // press Sync" bug this branch was added to remove. Nothing is booked
+            // yet on either throw.
+            if (error) {
+              throw new Error(`${event.type}: could not apply Stripe invoice ${stripeInv.id} to invoice ${inv.id} (${error.message})`);
+            }
+            if (!marked || marked.length === 0) {
+              throw new Error(
+                `${event.type}: invoice ${inv.id} changed while Stripe invoice ${stripeInv.id} was being applied; the redelivery re-reads it`,
+              );
+            }
+            console.log(
+              `Invoice ${inv.id} marked ${settlement.status} via Stripe hosted invoice (${settlement.amountPaid} cents paid, ${ledger.refundedCents} refunded here)`,
+            );
+          } else {
+            console.log(
+              `Invoice ${inv.id} already reflects Stripe invoice ${stripeInv.id} (${ledger.refundedCents} cents refunded here are kept)`,
+            );
+          }
+
+          // The row refund_charge and charge.refunded need. A throw here, after
+          // the invoice write, is deliberate: the redelivery finds the invoice
+          // already reflecting Stripe (changed false) and only books the ledger,
+          // and a redelivery after a refund nets it out and writes nothing.
+          await bookHostedInvoicePayments(supabase, "stripe-webhook", {
+            companyId: inv.company_id,
+            invoiceId: inv.id,
+            customerId: inv.customer_id,
+            rows: ledger.toInsert,
+            notes: "Paid on the Stripe-hosted invoice",
+          });
+        }
       }
     }
 

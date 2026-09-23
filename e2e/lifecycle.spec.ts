@@ -611,7 +611,9 @@ test("7. voiding or writing off an invoice does not resurrect its job", async ()
 
   // Write-off is the other terminal state, and the distinction matters: void
   // says the invoice should never have existed, bad_debt says it was real and
-  // will not be collected. Needs a live invoice, and the first one is now void.
+  // will not be collected. A write-off needs an invoice that was issued, because
+  // a draft is refused (IP-41), and the first one is now void. So a second
+  // invoice is created and marked sent, the way the office's Mark as Sent does.
   const second = await invokeFunction(page, "manage-invoices", {
     action: "create",
     customer_id: customerId,
@@ -625,6 +627,20 @@ test("7. voiding or writing off an invoice does not resurrect its job", async ()
     "invoices",
     (second.json as { invoice: { id: string } }).invoice.id,
   );
+
+  // It has no Stripe twin (draft_only), so finalize only marks it sent here and
+  // emails nobody.
+  const sentSecond = await invokeFunction(page, "manage-invoices", {
+    action: "finalize",
+    invoice_id: secondInvoiceId,
+    mark_only: true,
+  });
+  expect(sentSecond.status, `finalize failed: ${sentSecond.body.slice(0, 300)}`).toBe(200);
+  const sentRow = await one<{ status: string }>(
+    `invoices?id=eq.${secondInvoiceId}&select=status`,
+    "second invoice after Mark as Sent",
+  );
+  expect(sentRow.status, "Mark as Sent did not mark the rebill sent").toBe("sent");
 
   const writeOff = await invokeFunction(page, "manage-invoices", {
     action: "write_off",
