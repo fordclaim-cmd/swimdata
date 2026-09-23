@@ -1861,7 +1861,7 @@ test.describe("invoices against job state (desktop)", () => {
   }, testInfo) => {
     test.fail(
       testInfo.project.name === "chromium",
-      "Known bug T-chain-conversions-money-19, T-chain-conversions-money-20, T-chain-conversions-money-21: deleting a job's only invoice leaves the job 'invoiced', a void invoice still stops a completed job showing Requires Invoicing, and manage-invoices bills a job in the trash",
+      "Known bug T-chain-conversions-money-19, T-chain-conversions-money-21: deleting a job's only invoice leaves the job 'invoiced', and manage-invoices bills a job in the trash",
     );
     test.setTimeout(300_000);
     const fence = await Fence.install(page);

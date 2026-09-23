@@ -56,7 +56,7 @@ import { ClientPreviewDialog } from "@/components/ClientPreviewDialog";
 import { JobPhotos } from "@/components/JobPhotos";
 import ScheduleVisitDialog from "@/components/ScheduleVisitDialog";
 import ActivityFeedSheet from "@/components/ActivityFeedSheet";
-import { completedAtOnStatusChange } from "@/lib/job-status";
+import { completedAtOnStatusChange, jobNeedsInvoice } from "@/lib/job-status";
 import { openTimeEntryKey } from "@/hooks/useOpenJobTimeEntry";
 import { JOB_ACTION_UNAVAILABLE } from "@/components/job/job-action-reasons";
 import { jobQuoteTotals } from "@/lib/job-quote-totals";
@@ -352,6 +352,8 @@ export default function JobDetail() {
   /** The ROLE half of "may edit". The record half — whether this job is in the
    *  trash — is folded in below, once the job itself has loaded. */
   const canManage = isAdmin || isManager;
+  // The same rule as InvoiceCreate's canAccess: anyone else is sent to /home.
+  const canCreateInvoice = canManage;
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const keyboardVisible = useKeyboardVisible();
@@ -1829,8 +1831,15 @@ export default function JobDetail() {
       }
     : null;
 
+  // A void invoice billed nothing, so it does not clear the flag: the Jobs list
+  // and the Home pipeline count such a job as still needing an invoice. The
+  // Billing card keeps listing the void invoice; only this label ignores it.
   const derivedStatusLabel =
-    job.status === "complete" && !invoicesFailed && invoices.length === 0
+    !invoicesFailed &&
+    jobNeedsInvoice(
+      job.status,
+      invoices.map((i) => i.status),
+    )
       ? "Requires Invoicing"
       : null;
 
@@ -1854,6 +1863,12 @@ export default function JobDetail() {
   const goToInvoiceCreate = () => {
     if (trashed) {
       refuseWhileTrashed();
+      return;
+    }
+    // Every entry point already hides for these roles; this stops a future one
+    // from bouncing a technician off /invoices/new to /home without a word.
+    if (!canCreateInvoice) {
+      toast({ title: "Only owners and dispatchers can create invoices", variant: "destructive" });
       return;
     }
     navigate(`/invoices/new?jobId=${job.id}`);
@@ -1952,6 +1967,7 @@ export default function JobDetail() {
         quote={quoteLink}
         canEdit={canEdit}
         trashed={trashed}
+        canCreateInvoice={canCreateInvoice}
         updating={updating}
         savingTitle={savingTitle}
         railCollapsed={railCollapsed}
@@ -2154,6 +2170,7 @@ export default function JobDetail() {
             reminderSentence={REMINDER_SENTENCE}
             invoices={invoiceRows}
             invoicesError={invoicesFailed}
+            canCreateInvoice={canCreateInvoice}
             onCreateInvoice={goToInvoiceCreate}
             onOpenInvoice={(invoiceId) => navigate(`/invoices/${invoiceId}`)}
           />
@@ -2289,12 +2306,21 @@ export default function JobDetail() {
           >
             <Play className="h-4 w-4" /> Clock In
           </Button>
-        ) : (
+        ) : canCreateInvoice ? (
           <Button
             className="flex-1 h-11 gap-2 text-sm font-semibold"
             onClick={goToInvoiceCreate}
           >
             Create Invoice
+          </Button>
+        ) : (
+          // Only owners and dispatchers can open /invoices/new, so everyone else
+          // gets the next thing they can do on a live job.
+          <Button
+            className="flex-1 h-11 gap-2 text-sm font-semibold"
+            onClick={openScheduleVisit}
+          >
+            Schedule Visit
           </Button>
         )}
         <DropdownMenu>
@@ -2314,7 +2340,7 @@ export default function JobDetail() {
                 Edit Job
               </DropdownMenuItem>
             )}
-            {!trashed && (
+            {!trashed && canCreateInvoice && (
               <DropdownMenuItem onClick={goToInvoiceCreate}>Create Invoice</DropdownMenuItem>
             )}
             <DropdownMenuItem onClick={() => setClientPreviewOpen(true)}>

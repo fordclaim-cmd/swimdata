@@ -2092,10 +2092,6 @@ test.describe("both layouts", () => {
   test("job photos: a JPEG and an MP4 in the tenant folder, a failed gallery read, and the lightbox", async ({
     signedIn,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-field-schedule-photos-21, T-jobs-field-schedule-photos-27, S-jobs-photos-upload: a failed gallery read shows 'No photos yet.' and no error",
-    );
     test.setTimeout(360_000);
     adoptCleanupPage(signedIn);
     await fenceFunctions(signedIn);
@@ -2320,10 +2316,6 @@ test.describe("both layouts", () => {
     signedIn,
     signedInAsTech,
   }, testInfo) => {
-    test.fail(
-      true,
-      "Known bug T-jobs-field-schedule-photos-22, T-jobs-field-schedule-photos-28, S-rp-job-phone-bottom-bar: the job page offers a technician Create Invoice, and /invoices/new then drops them on /home",
-    );
     test.setTimeout(240_000);
     adoptCleanupPage(signedIn);
     await fenceFunctions(signedIn, signedInAsTech);
