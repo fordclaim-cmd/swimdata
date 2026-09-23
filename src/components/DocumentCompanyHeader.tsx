@@ -37,7 +37,11 @@ const ALIGN: Record<Layout, string> = {
 
 export function DocumentCompanyHeader() {
   const { data: company, isLoading: companyLoading } = useQuery({
-    queryKey: ["company-settings"],
+    // Its own key, because this select is narrow: sharing ["company-settings"]
+    // handed the pages that read the whole row (the card surcharge above all)
+    // this five-column row instead. The prefix still gets the Settings tabs'
+    // invalidations.
+    queryKey: ["company-settings", "document-header"],
     queryFn: async () => {
       const { data, error: companySettingsError } = await supabase
         .from("company_settings")

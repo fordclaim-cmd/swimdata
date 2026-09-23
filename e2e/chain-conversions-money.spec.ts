@@ -921,10 +921,6 @@ test.describe("work order -> quote (desktop)", () => {
   test("Convert to Quote carries the work order and its property, refuses a second conversion, and reports a failed status update", async ({
     signedIn: page,
   }, testInfo) => {
-    test.fail(
-      testInfo.project.name === "chromium",
-      "Known bug T-chain-conversions-money-16: a failed 'converted' update after the quote saves is not reported",
-    );
     test.setTimeout(240_000);
     const fence = await Fence.install(page);
     const customer = await seedCustomer(page, testInfo, "WO Quote");
@@ -1403,10 +1399,6 @@ test.describe("quote -> job (desktop)", () => {
     signedIn: owner,
     signedInAsManager: manager,
   }, testInfo) => {
-    test.fail(
-      testInfo.project.name === "chromium",
-      "Known bug T-chain-conversions-money-6, T-chain-conversions-money-7: Mark as Approved, Archive and bulk Archive overwrite a converted quote's status, which re-enables Convert to Job and lets one quote make a second job",
-    );
     test.setTimeout(420_000);
     const ownerFence = await Fence.install(owner);
     const managerFence = await Fence.install(manager);

@@ -102,3 +102,21 @@ export function quoteTotalsBreakdown(input: {
     reconciles: subtotalCents - discountCents + taxCents === totalCents,
   };
 }
+
+/**
+ * A quote line's stored description, `${optional ? "[OPTIONAL] " : ""}${name}: ${description}`,
+ * back as its parts. The prefix is removed with slice(), never replace(), so a
+ * second "[OPTIONAL] " inside the description body survives, and the split is
+ * on the first ": " so a name like "Pump 2:1 Ratio" stays whole. This is the
+ * rule JobDetail's parseLineDescription already follows; the printed quote
+ * (QT-31) reads it from here.
+ */
+export function splitQuoteLineDescription(raw: string | null | undefined): {
+  name: string;
+  description: string;
+  optional: boolean;
+} {
+  // Same rule as quoteLineParts (the portal's reader, QT-23); one implementation.
+  const { name, detail, optional } = quoteLineParts(raw);
+  return { name, description: detail, optional };
+}

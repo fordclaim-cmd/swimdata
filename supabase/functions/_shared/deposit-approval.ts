@@ -15,10 +15,12 @@
  * what lets a redelivery or the second of two writers ask again without
  * counting one payment twice.
  *
- * No imports, like invoice-payable.ts, so src/test/edge-money/ can test it
- * directly. The writer that reads and updates the quote is
+ * Its one import is quote-deposit.ts, which has none, so src/test/edge-money/
+ * can still test it directly. The writer that reads and updates the quote is
  * quote-deposit-approval.ts.
  */
+
+import { requiredDepositCents } from "./quote-deposit.ts";
 
 /**
  * The statuses a paid deposit approves. A paid deposit is the customer's yes.
@@ -45,14 +47,11 @@ export interface DepositApprovalQuote {
 export function depositRequiredCents(
   q: Pick<DepositApprovalQuote, "amount_total" | "deposit_mode" | "deposit_type" | "deposit_value">,
 ): number {
-  const totalCents = Number(q.amount_total) || 0;
-  const depositValue = Number(q.deposit_value) || 0;
-  if (q.deposit_mode === "deposit" && depositValue > 0) {
-    return q.deposit_type === "percent"
-      ? Math.round((totalCents * depositValue) / 100)
-      : Math.round(depositValue * 100);
-  }
-  return totalCents;
+  // QT-06: a configured deposit is never more than the quote total, the same
+  // rule every other deposit reader uses. Uncapped, a deposit typed above the
+  // total could never be covered by what the homeowner is asked to pay, so the
+  // quote would never approve.
+  return requiredDepositCents(q) ?? (Number(q.amount_total) || 0);
 }
 
 /** True when the quote is still awaiting an answer and its ledger covers the deposit. */

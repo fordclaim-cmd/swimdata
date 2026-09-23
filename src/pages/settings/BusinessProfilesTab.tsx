@@ -5,6 +5,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { fetchProfile, AGENT_TYPE_LABELS } from "@/lib/pool-data";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
+import { PRINT_UNAVAILABLE_TOAST, printCurrentPage } from "@/lib/print-document";
 import { StorageImage } from "@/components/StorageImage";
 import { compressImage } from "@/lib/image-compress";
 import { tenantPath } from "@/lib/storage-paths";
@@ -802,7 +803,8 @@ function BusinessProfileContent() {
               <Button variant="outline" onClick={() => setDocSettingsOpen(false)}>Cancel</Button>
               <Button onClick={saveDocSettings}>Save Changes</Button>
             </div>
-            <Button variant="outline" onClick={() => window.print()}>Preview PDF</Button>
+            {/* The iOS app ignores window.print(), so say so there (XC-28). */}
+            <Button variant="outline" onClick={() => { if (printCurrentPage() === "unavailable") toast(PRINT_UNAVAILABLE_TOAST); }}>Preview PDF</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

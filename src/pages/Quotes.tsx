@@ -8,6 +8,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { usePermissions } from "@/hooks/usePermissions";
 import { PERMISSION_KEYS } from "@/lib/permission-keys";
 import { STATUS_DOT, STATUS_BADGE } from "@/lib/status-colors";
+import { quoteStatusDisplay } from "@/lib/quote-status";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { Plus, Search, ArrowUp, ArrowDown, FileText, ChevronRight, ChevronDown, Check, Calendar, Archive, X } from "lucide-react";
@@ -35,23 +36,9 @@ const dateRangeOptions: { value: DateRange; label: string }[] = [
   { value: "custom", label: "Custom range" },
 ];
 
-// KEYED ON THE quote_status ENUM. This map carried `rejected` and
-// `changes_requested`, which the enum cannot produce, and lacked `viewed` and
-// `declined`, which it produces constantly -- so 41 viewed quotes and 25
-// declined ones fell through the `|| statusConfig.draft` fallback and rendered
-// as "Draft". A quote the homeowner had already opened looked unsent; a quote
-// they had turned down looked like it had never gone out. Record<QuoteStatus>
-// makes the next enum change a compile error instead of a mislabel.
-type QuoteStatus = "draft" | "sent" | "viewed" | "approved" | "declined" | "expired" | "converted";
-const statusConfig: Record<QuoteStatus, { label: string; dotColor: string }> = {
-  draft: { label: "Draft", dotColor: STATUS_DOT.neutral },
-  sent: { label: "Awaiting response", dotColor: STATUS_DOT.warning },
-  viewed: { label: "Viewed", dotColor: STATUS_DOT.info },
-  approved: { label: "Approved", dotColor: STATUS_DOT.success },
-  converted: { label: "Converted", dotColor: STATUS_DOT.primary },
-  declined: { label: "Declined", dotColor: STATUS_DOT.destructive },
-  expired: { label: "Archived", dotColor: STATUS_DOT.neutral },
-};
+// Status labels and tones come from src/lib/quote-status.ts, keyed on the
+// quote_status enum and shared with the quote page, whose own copy once badged
+// viewed and declined quotes "Draft" while this list named them correctly.
 /** Sent OR viewed: both are "in the customer's hands, no answer yet". */
 const AWAITING: readonly string[] = ["sent", "viewed"];
 
@@ -251,13 +238,27 @@ export default function Quotes() {
     if (selectedIds.size === 0) return;
     setBulkArchiving(true);
     const ids = Array.from(selectedIds);
-    const { error } = await supabase.from("quotes").update({ status: "expired" }).in("id", ids);
+    const { data: archived, error } = await supabase
+      .from("quotes")
+      .update({ status: "expired" })
+      .in("id", ids)
+      // A quote that became a job keeps saying so: archiving it overwrote
+      // 'converted', its page offered Convert to Job again, and one quote made
+      // a second job (XC-02). Skipped in the database, then counted below.
+      .neq("status", "converted")
+      .is("converted_at", null)
+      .select("id");
     setBulkArchiving(false);
     if (error) {
       toast({ title: "Error", description: error.message, variant: "destructive" });
       return;
     }
-    toast({ title: `${ids.length} quote(s) archived` });
+    const done = archived?.length ?? 0;
+    const skipped = ids.length - done;
+    toast({
+      title: `${done} quote(s) archived`,
+      ...(skipped > 0 ? { description: `${skipped} not archived: a quote that became a job stays converted.` } : {}),
+    });
     setSelectedIds(new Set());
     queryClient.invalidateQueries({ queryKey: ["quotes"] });
   };
@@ -375,7 +376,7 @@ export default function Quotes() {
                 </div>
                 <div className="max-h-60 overflow-y-auto py-1">
                   {filteredStatuses.map(s => {
-                    const dotColor = s.value === "all" ? "" : statusConfig[s.value]?.dotColor || "";
+                    const dotColor = s.value === "all" ? "" : STATUS_DOT[quoteStatusDisplay(s.value).tone];
                     return (
                       <button
                         key={s.value}
@@ -554,7 +555,8 @@ export default function Quotes() {
           {/* Mobile card list */}
           <div className="md:hidden space-y-2">
             {visibleQuotes.map((quote) => {
-              const sc = statusConfig[quote.status] || statusConfig.draft;
+              const statusDisplay = quoteStatusDisplay(quote.status);
+              const sc = { label: statusDisplay.label, dotColor: STATUS_DOT[statusDisplay.tone] };
               return (
                 <div
                   key={quote.id}
@@ -612,7 +614,8 @@ export default function Quotes() {
               </TableHeader>
               <TableBody>
                 {visibleQuotes.map((quote) => {
-                  const sc = statusConfig[quote.status] || statusConfig.draft;
+                  const statusDisplay = quoteStatusDisplay(quote.status);
+                  const sc = { label: statusDisplay.label, dotColor: STATUS_DOT[statusDisplay.tone] };
                   const propertyAddr = quote.locations
                     ? `${quote.locations.address || ""}${quote.locations.city ? `, ${quote.locations.city}` : ""}${quote.locations.state ? `, ${quote.locations.state}` : ""} ${quote.locations.zip || ""}`
                     : "—";

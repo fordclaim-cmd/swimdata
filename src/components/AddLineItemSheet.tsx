@@ -12,6 +12,7 @@ import { supabase } from "@/integrations/supabase/client";
 import { useQueryClient } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
 import { reportDbError } from "@/lib/db-errors";
+import { toNumber } from "@/lib/money";
 import { format } from "date-fns";
 
 interface AddLineItemSheetProps {
@@ -24,10 +25,18 @@ interface AddLineItemSheetProps {
     unit_price: number;
     quantity: number;
     service_date?: string;
+    /** The catalog row saved from this sheet, or null when none was saved. */
+    product_id: string | null;
   }) => void;
+  /**
+   * Keep a fractional quantity (1.5) instead of truncating it. Quotes take
+   * decimals (QT-30); the invoice and job forms take whole units by design
+   * (e2e/invoices-office.spec.ts), so they leave this off and keep parseInt.
+   */
+  allowDecimalQuantity?: boolean;
 }
 
-export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLineItemSheetProps) {
+export default function AddLineItemSheet({ open, onOpenChange, onSave, allowDecimalQuantity = false }: AddLineItemSheetProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
@@ -68,19 +77,27 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLine
     const parsedPrice = parseFloat(unitPrice) || 0;
     // At least 1: a quantity of 0 or less is refused by the invoice, and a
     // negative one beside larger lines slipped past the negative-total check.
-    const parsedQty = Math.max(1, parseInt(quantity) || 1);
+    let parsedQty = Math.max(1, parseInt(quantity) || 1);
+    if (allowDecimalQuantity) {
+      const typed = toNumber(quantity, Number.NaN);
+      parsedQty = Number.isFinite(typed) && typed > 0 ? typed : 1;
+    }
+
+    // The catalog row this line becomes, so the form can link the line to it
+    // (QT-13). Null when the switch is off or the catalog refused the row.
+    let productId: string | null = null;
 
     // Optionally save to products_services catalog
     if (saveToCatalog) {
       // The price only. This sheet collects no cost, and it used to write the
       // sale price into unit_cost as well, so every later pick of the item
       // recorded its price as its cost (JB-10). An unknown cost stays unknown.
-      const { error: catalogError } = await supabase.from("products_services").insert({
+      const { data: created, error: catalogError } = await supabase.from("products_services").insert({
         name: name.trim(),
         description: description.trim() || null,
         type,
         unit_price_cents: Math.round(parsedPrice * 100),
-      });
+      }).select("id").single();
       if (catalogError) {
         // The line still reaches the form below; only the catalog copy failed,
         // and a technician's insert is refused by design. Say so rather than
@@ -93,6 +110,7 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLine
       } else {
         queryClient.invalidateQueries({ queryKey: ["products-services-picker"] });
         queryClient.invalidateQueries({ queryKey: ["products-services"] });
+        productId = created.id;
       }
     }
 
@@ -103,6 +121,7 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLine
       unit_price: parsedPrice,
       quantity: parsedQty,
       service_date: serviceDate ? format(serviceDate, "yyyy-MM-dd") : undefined,
+      product_id: productId,
     });
 
     setSaving(false);
@@ -188,8 +207,9 @@ export default function AddLineItemSheet({ open, onOpenChange, onSave }: AddLine
             <div className="relative">
               <Input
                 type="number"
-                inputMode="numeric"
-                min="1"
+                inputMode={allowDecimalQuantity ? "decimal" : "numeric"}
+                step={allowDecimalQuantity ? "any" : undefined}
+                min={allowDecimalQuantity ? "0" : "1"}
                 value={quantity}
                 onChange={(e) => setQuantity(e.target.value)}
                 placeholder="1"

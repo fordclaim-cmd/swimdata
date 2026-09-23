@@ -126,6 +126,18 @@ describe("required SQLSTATE coverage", () => {
     ).toMatch(/phone number is already used/i);
   });
 
+  it("a 23505 on jobs_one_job_per_quote says the quote already has a job (XC-02)", () => {
+    expect(
+      humanizeDbError(
+        pgError({
+          code: "23505",
+          message: 'duplicate key value violates unique constraint "jobs_one_job_per_quote"',
+          details: "Key (quote_id)=(0b6f7a52-1c1e-4d7c-9d0e-2f4b1c7e8a90) already exists.",
+        }),
+      ),
+    ).toBe("This quote already has a job, so a second one was not made. Open the quote to find its job.");
+  });
+
   it("23503 tells apart 'still has children' from 'parent is gone'", () => {
     const blockedDelete = humanizeDbError(
       pgError({

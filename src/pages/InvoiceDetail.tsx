@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { useToast } from "@/hooks/use-toast";
+import { PRINT_UNAVAILABLE_TOAST, printCurrentPage } from "@/lib/print-document";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem,
   DropdownMenuSeparator, DropdownMenuTrigger, DropdownMenuLabel,
@@ -298,7 +299,10 @@ export default function InvoiceDetail() {
   const formatCents = (cents: number) =>
     `$${(cents / 100).toLocaleString("en-US", { minimumFractionDigits: 2 })}`;
 
-  const handlePrint = () => window.print();
+  // The iOS app ignores window.print(), so say so there rather than nothing (XC-28).
+  const handlePrint = () => {
+    if (printCurrentPage() === "unavailable") toast(PRINT_UNAVAILABLE_TOAST);
+  };
 
   if (isLoading) {
     return (
