@@ -2,6 +2,7 @@ import { useState, useRef, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { Search, Users, Waves, X, User as UserIcon, LogOut, Bell, Plus } from "lucide-react";
 import { visibleCreateActions } from "@/lib/create-actions";
+import { sanitizeOrFilterTerm } from "@/lib/postgrest-search";
 import { supabase } from "@/integrations/supabase/client";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/useAuth";
@@ -27,15 +28,8 @@ interface QuickResult {
 /** How many matches the dropdown will show. The footer reports the true total. */
 const SHOWN = 10;
 
-/**
- * PostgREST's `or=` is a comma-separated list of filters and reads `,` `(` `)`
- * as grammar, so those characters in a search term change what the query MEANS
- * rather than being searched for; `%` and `*` are both ilike wildcards there.
- * Blank those out. Apostrophes and underscores are deliberately kept — they
- * are safe in an unquoted value (verified against the live tenant) and dropping
- * them would break O'Brien and first_last@… for no gain.
- */
-const sanitize = (s: string) => s.replace(/[,()"\\%*]/g, " ").replace(/\s+/g, " ").trim();
+/** `,` `(` `)` are or= grammar and `%` `*` are wildcards; see sanitizeOrFilterTerm. */
+const sanitize = sanitizeOrFilterTerm;
 
 /**
  * A digits-only term should still find "555-0102". The browser used to strip

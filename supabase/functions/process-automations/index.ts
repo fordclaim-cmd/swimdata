@@ -1,5 +1,6 @@
 import { isServiceRoleCaller } from "../_shared/service-role.ts";
 import { appUrl } from "../_shared/app-url.ts";
+import { fillAutomationEmailHtml, fillAutomationText } from "../_shared/automation-message.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.98.0";
 import { corsHeaders } from "https://esm.sh/@supabase/supabase-js@2.98.0/cors";
 import Stripe from "https://esm.sh/stripe@18.5.0";
@@ -507,12 +508,12 @@ Deno.serve(async (req) => {
           "{{company_name}}": companyName,
         };
 
-        let body = step.body_template;
-        let subject = step.subject || "";
-        for (const [key, val] of Object.entries(vars)) {
-          body = body.replaceAll(key, val);
-          subject = subject.replaceAll(key, val);
-        }
+        // The email body is escaped (automation-message.ts): the customer's
+        // name can come from the public lead form. SMS and the subject are
+        // plain text and take the values as they are.
+        const template = String(step.body_template ?? "");
+        const body = fillAutomationText(template, vars);
+        const subject = fillAutomationText(step.subject || "", vars);
 
         // Send based on channel
         const sent: string[] = [];
@@ -532,7 +533,7 @@ Deno.serve(async (req) => {
               payload: {
                 to: customer.email,
                 subject,
-                html: `<div style="font-family:sans-serif;white-space:pre-line;">${body}</div>`,
+                html: fillAutomationEmailHtml(template, vars),
                 from_name: companyName,
                 purpose: "transactional",
                 template_name: "automation_reminder",
