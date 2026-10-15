@@ -2,6 +2,7 @@ import { useState, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { useTechNames } from "@/hooks/useTechNames";
+import { sanitizeOrFilterTerm } from "@/lib/postgrest-search";
 import { format } from "date-fns";
 import { useNavigate } from "react-router-dom";
 import { Loader2, Search, ExternalLink, RefreshCw } from "lucide-react";
@@ -104,8 +105,11 @@ export default function AdminAuditLog() {
       if (entityFilter !== "all") q = q.eq("entity_type", entityFilter);
       if (actionFilter !== "all") q = q.eq("action", actionFilter);
       if (userFilter !== "all") q = q.eq("user_id", userFilter);
-      if (search.trim()) {
-        const s = `%${search.trim()}%`;
+      // Raw text in or= is filter grammar: a comma or parenthesis typed in the
+      // search box rewrote the filter instead of being searched for.
+      const term = sanitizeOrFilterTerm(search);
+      if (term) {
+        const s = `%${term}%`;
         q = q.or(`entity_label.ilike.${s},action.ilike.${s},entity_type.ilike.${s}`);
       }
 

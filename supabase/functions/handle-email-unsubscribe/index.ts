@@ -118,7 +118,8 @@ Deno.serve(async (req) => {
   if (suppressError) {
     console.error('Failed to suppress email', {
       error: suppressError,
-      email: tokenRecord.email,
+      // The token row names the address; logs need not.
+      tokenId: tokenRecord.id,
       companyId: tokenRecord.company_id,
     })
     return jsonResponse({ error: 'Failed to process unsubscribe' }, 500)
@@ -137,12 +138,13 @@ Deno.serve(async (req) => {
     .maybeSingle()
 
   if (updateError) {
-    console.error('Suppressed, but failed to mark token as used', { error: updateError, token })
+    // Not the token itself: it is a credential that unsubscribes this address.
+    console.error('Suppressed, but failed to mark token as used', { error: updateError, tokenId: tokenRecord.id })
   } else if (!updated) {
     return jsonResponse({ success: true, reason: 'already_unsubscribed' })
   }
 
-  console.log('Email unsubscribed', { email: tokenRecord.email, companyId: tokenRecord.company_id })
+  console.log('Email unsubscribed', { tokenId: tokenRecord.id, companyId: tokenRecord.company_id })
 
   return jsonResponse({ success: true })
 })
