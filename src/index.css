@@ -216,6 +216,7 @@ body:has(.marketing-page) {
 
     --app-viewport-height: 100dvh;
     --keyboard-inset-height: 0px;
+    --keyboard-layout-inset: 0px;
   }
 
   .dark {
@@ -307,6 +308,14 @@ body:has(.marketing-page) {
     font-weight: 700;
     letter-spacing: normal;
     color: hsl(197 90% 12%);
+  }
+
+  .dark h1, .dark h2, .dark h3, .dark h4, .dark h5, .dark h6 {
+    color: hsl(var(--foreground));
+  }
+
+  table, .tabular-nums {
+    font-variant-numeric: tabular-nums;
   }
 
   /* Inputs always selectable */
@@ -452,7 +461,10 @@ body:has(.marketing-page) {
   }
 
   .mobile-keyboard-safe-list {
-    max-height: calc(var(--app-viewport-height) - 10rem - var(--keyboard-inset-height));
+    max-height: max(
+      9rem,
+      calc(var(--app-viewport-height) - 10rem - var(--keyboard-layout-inset, 0px))
+    );
     -webkit-overflow-scrolling: touch;
   }
 
@@ -546,4 +558,9 @@ html.native textarea,
 html.native [contenteditable="true"] {
   -webkit-user-select: text;
   user-select: text;
+}
+
+/* Hide the floating + button while any panel/dialog is open so it never covers action buttons */
+body:has([role="dialog"][data-state="open"]) .mobile-create-fab {
+  display: none;
 }

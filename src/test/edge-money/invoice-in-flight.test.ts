@@ -949,10 +949,11 @@ describe("collect_payment puts a payment link's intent where auto_charge looks",
     expect(checkout).toMatch(/if \(stampErr\) \{/);
   });
 
-  it("a saved-method debit carries no allocation list, since nothing credits it when it settles (IP-57)", () => {
+  it("a saved-method debit carries the allocation list and collect_payment_saved source so stripe-webhook credits it on settlement (IP-57)", () => {
     const intent = savedBranch.slice(savedBranch.indexOf("stripe.paymentIntents.create("), savedBranch.indexOf("idempotencyKey:"));
     expect(intent).toContain('type: "invoice_payment_batch"');
-    expect(intent).not.toContain("allocMeta");
-    expect(intent).not.toMatch(/alloc_/);
+    expect(intent).toContain('source: "collect_payment_saved"');
+    expect(intent).toContain("...savedAllocMeta");
+    expect(savedBranch).toContain("const savedAllocMeta = batchAllocationMetadata(");
   });
 });

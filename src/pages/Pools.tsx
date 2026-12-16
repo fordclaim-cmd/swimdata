@@ -167,13 +167,18 @@ export default function Pools() {
         supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", false),
         supabase.from("locations").select("id", { count: "exact", head: true }).eq("active", true).is("assigned_agent_id", null),
       ]);
+      if (activeRes.error) throw activeRes.error;
+      if (archivedRes.error) throw archivedRes.error;
+      if (unassignedRes.error) throw unassignedRes.error;
       return { active: activeRes.count ?? 0, archived: archivedRes.count ?? 0, unassigned: unassignedRes.count ?? 0 };
     },
     staleTime: 5 * 60 * 1000,
   });
 
+  const isArchivedView = statusFilter === "archived";
+
   const { data: locations = [], isLoading: loading } = useQuery({
-    queryKey: ["pools-locations", statusFilter, user?.id, isAdmin, isManager, isOffice, isReporter],
+    queryKey: ["pools-locations", isArchivedView ? "archived" : "active", user?.id, isAdmin, isManager, isOffice, isReporter],
     queryFn: async () => {
       if (!user) return [];
       // Access level decides visibility — nothing else. This used to widen
@@ -192,21 +197,22 @@ export default function Pools() {
         return await paginateAll((from, to) =>
           supabase
             .from("locations")
-            .select("*, customers(id, name)")
-            .eq("active", statusFilter !== "archived")
+            .select("*, customers(id, name, customer_type)")
+            .eq("active", !isArchivedView)
             .order("day_of_week")
             .order("id")
             .range(from, to)
         );
       } else {
         const locs = await fetchMyLocations();
-        return statusFilter === "archived" ? locs.filter((l: any) => l.active === false) : locs.filter((l: any) => l.active !== false);
+        return isArchivedView ? locs.filter((l: any) => l.active === false) : locs.filter((l: any) => l.active !== false);
       }
 
     },
     enabled: !!user,
     staleTime: 2 * 60 * 1000,
     gcTime: 10 * 60 * 1000,
+    placeholderData: (prev) => prev,
   });
 
   const invalidatePools = useCallback(() => {
@@ -219,11 +225,21 @@ export default function Pools() {
     staleTime: 2 * 60 * 1000,
   });
 
-  const getTechName = (agentId: string | null) => {
-    if (!agentId) return "Unassigned";
-    const tech = techs.find(t => t.user_id === agentId);
-    return tech?.full_name || "Unknown";
-  };
+  const techNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const t of techs) {
+      if (t.user_id) map.set(t.user_id, t.full_name || "Unknown");
+    }
+    return map;
+  }, [techs]);
+
+  const getTechName = useCallback(
+    (agentId: string | null) => {
+      if (!agentId) return "Unassigned";
+      return techNameById.get(agentId) || "Unknown";
+    },
+    [techNameById],
+  );
 
   const actorNames = useTechNames();
   const actorName = (userId: string | null | undefined) =>
@@ -235,13 +251,15 @@ export default function Pools() {
 
 
   const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
     let result = locations.filter((l) => {
       const matchesSearch =
-        l.name.toLowerCase().includes(search.toLowerCase()) ||
-        l.address.toLowerCase().includes(search.toLowerCase()) ||
-        l.customers?.name?.toLowerCase().includes(search.toLowerCase()) ||
-        l.city?.toLowerCase().includes(search.toLowerCase()) ||
-        l.service_notes?.toLowerCase().includes(search.toLowerCase());
+        !q ||
+        l.name.toLowerCase().includes(q) ||
+        l.address.toLowerCase().includes(q) ||
+        l.customers?.name?.toLowerCase().includes(q) ||
+        l.city?.toLowerCase().includes(q) ||
+        l.service_notes?.toLowerCase().includes(q);
 
       const matchesTech =
         techFilter === "all" ||
@@ -308,7 +326,7 @@ export default function Pools() {
     });
 
     return result;
-  }, [locations, search, techFilter, cityFilter, statusFilter, typeFilter, stopsFilter, schedules, sortKey, sortDir, techs]);
+  }, [locations, search, techFilter, cityFilter, statusFilter, typeFilter, stopsFilter, schedules, sortKey, sortDir, getTechName]);
 
   const { visibleItems, hasMore, sentinelRef, totalCount } = useInfiniteScroll(filtered);
 

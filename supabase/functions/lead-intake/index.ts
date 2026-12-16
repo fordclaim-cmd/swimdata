@@ -5,21 +5,12 @@ import {
   enforceRateLimits,
   rateLimitedResponse,
 } from "../_shared/rate-limit.ts";
+import { constantTimeEqual } from "../_shared/secret.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-webhook-secret",
 };
-
-/** Length-safe constant-time string comparison for shared secrets. */
-function safeEqualSecret(a: string, b: string): boolean {
-  const ea = new TextEncoder().encode(a);
-  const eb = new TextEncoder().encode(b);
-  let diff = ea.length ^ eb.length;
-  const n = Math.min(ea.length, eb.length);
-  for (let i = 0; i < n; i++) diff |= ea[i]! ^ eb[i]!;
-  return diff === 0;
-}
 
 serve(async (req) => {
   if (req.method === "OPTIONS") {
@@ -69,7 +60,7 @@ serve(async (req) => {
       for (const [key, value] of Object.entries(allEnv)) {
         if (!key.startsWith("LEAD_INTAKE_SECRET")) continue;
         // Constant-time compare so response timing cannot probe the secret.
-        if (!value || !safeEqualSecret(value, authHeader)) continue;
+        if (!value || !constantTimeEqual(value, authHeader)) continue;
         isAuthorized = true;
         // Extract suffix tag (e.g. LEAD_INTAKE_SECRET_LISTICLE -> "LISTICLE")
         if (key === "LEAD_INTAKE_SECRET") {
@@ -248,10 +239,8 @@ serve(async (req) => {
 
     const idempotency_key = sanitize(body.idempotency_key, 200);
 
-    // Spam scoring (numeric) + junk flag (boolean)
-    const rawSpam = body.spam_score != null && body.spam_score !== "" ? Number(body.spam_score) : null;
-    const spam_score = rawSpam != null && Number.isFinite(rawSpam) ? rawSpam : null;
-    const is_junk = body.is_junk === true || body.is_junk === "true" || body.is_junk === 1 || body.is_junk === "1";
+    // Caller-supplied spam_score / is_junk are ignored so untrusted form
+    // payloads cannot classify legitimate leads as junk or spoof scores.
 
     // --- TCPA consent fields (stored raw, no length cap) ---
     const trimOrNull = (v: unknown): string | null => {
@@ -318,10 +307,6 @@ serve(async (req) => {
       pool_size, pool_type, zone,
       has_spa: body.has_spa !== undefined ? has_spa : null,
       estimate_low, estimate_high,
-    });
-    const intakeDetail = compact({
-      spam_score,
-      is_junk: body.is_junk !== undefined ? is_junk : null,
     });
 
     /** Shallow-merge a sub-object into an existing lead_details blob. */
@@ -398,19 +383,15 @@ serve(async (req) => {
       ? (notes ? `${poolDetailsBlock}\n\n${notes}` : poolDetailsBlock)
       : notes;
 
-    // Check for duplicate by email or phone.
-    //
-    // Both reads are fenced to this tenant and both bind their error. Unfenced,
-    // a lead for one company matched another company's customer and the update
-    // path below then wrote into that other tenant's row. Unbound, a failed read
-    // reads as "no duplicate" and creates a second record for a customer we
-    // already have.
+    // Check for duplicate by email or phone (leads only — never overwrite or
+    // append untrusted form submissions onto an active/archived customer row).
     let existingCustomer: { id: string; name: string } | null = null;
     if (email) {
       const { data, error } = await supabase
         .from("customers")
         .select("id, name")
         .eq("company_id", companyId)
+        .eq("status", "lead")
         .eq("email", email)
         .maybeSingle();
       if (error) {
@@ -430,6 +411,7 @@ serve(async (req) => {
         .from("customers")
         .select("id, name")
         .eq("company_id", companyId)
+        .eq("status", "lead")
         .eq("phone", phone)
         .maybeSingle();
       if (error) {
@@ -493,7 +475,6 @@ serve(async (req) => {
         };
         mergeSection(merged, "attribution", attributionDetail);
         mergeSection(merged, "quote", quoteDetail);
-        mergeSection(merged, "intake", intakeDetail);
         if (writeConsent) mergeSection(merged, "consent", consentDetail);
         updatePayload.lead_details = merged;
       }
@@ -522,8 +503,6 @@ serve(async (req) => {
         console.error("[lead-intake] update failed", { customerId: existingCustomer.id, error: updateError });
         return new Response(JSON.stringify({
           error: "Failed to update lead",
-          details: updateError.message,
-          code: updateError.code,
         }), {
           status: 500,
           headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -570,7 +549,6 @@ serve(async (req) => {
           ...(Object.keys(attributionDetail).length ? { attribution: attributionDetail } : {}),
           ...(Object.keys(consentDetail).length ? { consent: consentDetail } : {}),
           ...(Object.keys(quoteDetail).length ? { quote: quoteDetail } : {}),
-          ...(Object.keys(intakeDetail).length ? { intake: intakeDetail } : {}),
         },
       })
       .select("id")
@@ -580,9 +558,6 @@ serve(async (req) => {
       console.error("Insert error:", insertError);
       return new Response(JSON.stringify({
         error: "Failed to create lead",
-        details: insertError.message,
-        code: insertError.code,
-        hint: insertError.hint,
       }), {
         status: 500,
         headers: { ...corsHeaders, "Content-Type": "application/json" },

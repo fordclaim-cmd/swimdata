@@ -3,25 +3,26 @@ import type { CapacitorConfig } from "@capacitor/cli";
 // Capacitor is the shipping strategy for iOS and Android. Decided 2026-09-04;
 // see docs/superpowers/specs/2026-09-04-ios-capacitor-polish-design.md.
 //
-// Set CAP_ENV=release before `npx cap sync` / building in Android Studio to
-// produce a release build that loads the bundled web assets instead of a dev server.
-const isRelease = process.env.CAP_ENV === "release";
+// Native builds ship the web assets INSIDE the app by default, so `npx cap sync`
+// never accidentally ships a localhost binary and the app opens offline.
+// Set CAP_ENV=live before `npx cap sync` only when you want a hot-reload dev build.
+const isLiveReload = process.env.CAP_ENV === "live";
 
 const config: CapacitorConfig = {
   appId: "com.onepolerapp.app",
   appName: "OnePolerApp",
   webDir: "dist",
-  ...(isRelease
-    ? {}
-    : {
+  ...(isLiveReload
+    ? {
         server: {
-          // Local dev server by default. Never point this at a deployed app you
-          // do not own — the native shell would load that app's live data.
+          // Local dev server only when CAP_ENV=live. Never point this at a
+          // deployed app you do not own — the native shell would load that app's live data.
           url: process.env.CAP_DEV_SERVER_URL ?? "http://localhost:8080",
           cleartext: true,
           allowNavigation: ["*.supabase.co"],
         },
-      }),
+      }
+    : {}),
   ios: {
     // "never": the web view runs to the bottom edge and the page pads itself
     // with env(safe-area-inset-bottom) (tab bar, action bars, FABs already do).
@@ -39,6 +40,9 @@ const config: CapacitorConfig = {
   },
   plugins: {
     Camera: { presentationStyle: "fullScreen" },
+    // Android 15+ forces edge-to-edge; this plugin pads the webview by the
+    // real system-bar insets so headers/tab bars aren't cut off.
+    EdgeToEdge: { statusBarColor: "#1a7cc1", navigationBarColor: "#ffffff" },
     // Capacitor's Style enum is named after the BACKGROUND: "DARK" = light
     // (white) icons for a dark background, which is what the navy launch bar and
     // the blue in-app bar need. "LIGHT" gave black icons on navy. Keep in sync

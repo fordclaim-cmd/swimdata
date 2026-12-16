@@ -5,6 +5,7 @@ import { invokeFunction } from "../_shared/invoke-function.ts";
 // What a quote's deposit asks for, never more than the quote total. The one
 // rule every deposit reader uses (QT-06); do not reintroduce a local copy.
 import { requiredDepositCents } from "../_shared/quote-deposit.ts";
+import { isRecipientOnFile, loadCustomerRecipientsOnFile } from "../_shared/recipients.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -74,6 +75,29 @@ Deno.serve(async (req) => {
         error: customerErr,
       });
       return json({ error: "Could not verify the customer's email; nothing was sent" }, 502);
+    }
+
+    if (recipientOverride) {
+      const { onFile, error: recErr } = await loadCustomerRecipientsOnFile(
+        supabase,
+        caller.companyId,
+        quote.customer_id,
+        customer,
+      );
+      if (recErr || !onFile) {
+        console.error("[send-quote-email] customer contacts lookup failed", {
+          customerId: quote.customer_id,
+          companyId: caller.companyId,
+          error: recErr,
+        });
+        return json({ error: "Could not verify the customer's contacts; nothing was sent" }, 502);
+      }
+      if (!isRecipientOnFile("email", recipientOverride, onFile)) {
+        return json(
+          { error: "Recipient email must be on file for this customer (add it to customer contacts first)" },
+          400,
+        );
+      }
     }
 
     const recipient = recipientOverride || customer?.email || null;

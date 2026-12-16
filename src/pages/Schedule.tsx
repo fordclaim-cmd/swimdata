@@ -1,5 +1,6 @@
-import { useState, useEffect, useMemo, useCallback, useRef } from "react";
+import { useState, useMemo, useCallback, useRef } from "react";
 import { useNavigate } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { paginateAll } from "@/lib/paginate";
 import { resolveLocationNames } from "@/lib/location-embed";
@@ -95,23 +96,15 @@ export default function Schedule() {
   const canViewAll = isAdmin || isManager;
   const { toast } = useToast();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
 
   const viewMode = "Week";
   const [currentDate, setCurrentDate] = useState(new Date());
-  const [techs, setTechs] = useState<TechProfile[]>([]);
-  const [visits, setVisits] = useState<VisitData[]>([]);
-  const [unscheduledVisits, setUnscheduledVisits] = useState<UnscheduledItem[]>([]);
-  const [unscheduledError, setUnscheduledError] = useState<unknown>(null);
-  // Retry handle for the unscheduled bin: the loader lives inside its effect,
-  // so a counter in the dependency list is what re-runs it.
-  const [unscheduledReload, setUnscheduledReload] = useState(0);
-  const [loading, setLoading] = useState(true);
   const [showScheduled, setShowScheduled] = useState(true);
   const [sourceFilter, setSourceFilter] = useState<"all" | "visit" | "job" | "request">("all");
   const [showUnscheduled, setShowUnscheduled] = useState(true);
   const [unscheduledFilter, setUnscheduledFilter] = useState<"requests" | "all">("requests");
   const [showMap, setShowMap] = useState(true);
-  const [mapKey, setMapKey] = useState<string | null>(null);
   const [expandedCell, setExpandedCell] = useState<string | null>(null); // "techId-dayIdx"
   const [collapsedTechs, setCollapsedTechs] = useState<Set<string>>(new Set());
 
@@ -141,12 +134,15 @@ export default function Schedule() {
   const startStr = format(weekDays[0], "yyyy-MM-dd");
   const endStr = format(weekDays[6], "yyyy-MM-dd");
 
-  const mapKeyFromHook = __useMapKey();
-  useEffect(() => { if (mapKeyFromHook) setMapKey(mapKeyFromHook); }, [mapKeyFromHook]);
+  const mapKey = __useMapKey();
 
-  // Load techs
-  useEffect(() => {
-    async function loadTechs() {
+  // Load techs via React Query so switching tabs doesn't re-fetch every time.
+  // Gated on !authLoading so we never fetch one-person scope before the role resolves.
+  const { data: techs = [] } = useQuery<TechProfile[]>({
+    queryKey: ["schedule-techs", canViewAll ? "all" : user?.id],
+    enabled: !!user && !authLoading,
+    staleTime: 5 * 60 * 1000,
+    queryFn: async () => {
       if (canViewAll) {
         const { data, error } = await supabase.from("profiles").select("user_id, full_name").order("full_name");
         // `data || []` on a failed read emptied the tech list, and the tech list
@@ -156,269 +152,245 @@ export default function Schedule() {
         if (error) {
           console.error("Schedule: tech list load failed", error);
           toast({ title: "Could not load technicians", description: error.message, variant: "destructive" });
-          return;
+          throw error;
         }
-        setTechs(data || []);
-      } else if (user) {
-        const { data, error } = await supabase.from("profiles").select("user_id, full_name").eq("user_id", user.id).single();
-        if (error) {
-          console.error("Schedule: own profile load failed", error);
-          toast({ title: "Could not load your profile", description: error.message, variant: "destructive" });
-          return;
-        }
-        if (data) setTechs([data]);
+        return data || [];
       }
-    }
-    // Not before the role is known: until then every seat reads as one person,
-    // and the one-profile list would stand in for the crew.
-    if (user && !authLoading) loadTechs();
-    // `toast` is the module-scope function from use-toast.ts:137, returned
-    // unchanged by every useToast() call, so listing it cannot re-run this.
-  }, [user, authLoading, canViewAll, toast]);
+      const { data, error } = await supabase.from("profiles").select("user_id, full_name").eq("user_id", user!.id).single();
+      if (error) {
+        console.error("Schedule: own profile load failed", error);
+        toast({ title: "Could not load your profile", description: error.message, variant: "destructive" });
+        throw error;
+      }
+      return data ? [data] : [];
+    },
+  });
 
-  // Load visits + jobs for the week. Any missing recurring visits for the
-  // viewed range are generated server-side first.
-  const loadVisits = async () => {
-    setLoading(true);
+  // Load visits + jobs for the week via React Query. Any missing recurring visits
+  // for the viewed range are generated server-side first.
+  const {
+    data: visits = [],
+    isLoading: visitsLoading,
+    refetch: refetchVisits,
+  } = useQuery<VisitData[]>({
+    queryKey: ["schedule-week", startStr, endStr, canViewAll ? "all" : user?.id],
+    // Waits for the role. Until it is known every seat looks like a technician,
+    // so the first load ran the one-person reads, and nothing stops that slower
+    // scoped result from landing after the company-wide one and replacing it.
+    enabled: !!user && !authLoading,
+    staleTime: 60 * 1000,
+    placeholderData: (prev) => prev,
+    queryFn: async () => {
+      const today = new Date();
+      const weekStartDate = new Date(`${startStr}T00:00:00`);
+      const days = Array.from({ length: 7 }, (_, i) => addDays(weekStartDate, i));
 
-    const today = new Date();
-    const thirtyDaysOut = addDays(today, 30);
-
-    // Materialise the viewed week (capped at 30 days out, as before) through
-    // the database rather than building rows in the browser.
-    //
-    // The previous client-side loop could never have worked against this
-    // schema: it sent visit_type "weekly_maintenance" (not a member of
-    // visit_type: recurring | one_off | callback), used
-    // onConflict "agent_id,property_id,scheduled_date" for which no unique
-    // constraint exists, and never set route_assignment_id -- so anything it
-    // did create would have been orphaned from its route and later deleted as
-    // stale by rebuild_route_day.
-    //
-    // materialize_my_route_visits is tenant-scoped, idempotent, and derives the
-    // cadence (weekly / biweekly / monthly) from route_assignments.
-    const jitDays = weekDays.filter((d) => {
-      const diff = differenceInDays(d, today);
-      return diff >= 0 && diff <= 30;
-    });
-
-    // Two ways of getting this off the critical path have been tried and
-    // MEASURED, and both are here as a warning rather than as code. Running
-    // the materialiser beside the four reads instead of before them cost more
-    // than the ~400ms of waiting it saved (1968ms -> 2263ms, median of five):
-    // it is a write, and it contends with the reads it is meant to feed.
-    // Trimming the nested customers(name) out of the visits embed below saved
-    // 165ms on that one query (1123ms -> 959ms with the names read alongside)
-    // and moved this page's wall clock by nothing at all, because the tail is
-    // set by whichever of ~30 concurrent requests finishes last.
-    if (jitDays.length > 0) {
-      const { error: jitErr } = await supabase.rpc("materialize_my_route_visits", {
-        _start: format(jitDays[0], "yyyy-MM-dd"),
-        _end: format(jitDays[jitDays.length - 1], "yyyy-MM-dd"),
-      });
-      // Surface failures -- a silently-dropped batch looked like data loss
-      // (empty week) with no hint anything went wrong.
-      if (jitErr) console.error("Visit generation failed:", jitErr.message);
-    }
-
-    // Now fetch the actual data for the week.
-    //
-    // Every one of these is paged. A week of this board is not a small result:
-    // the seeded tenant has 1215 visits in the current 7-day window and the
-    // unpaged query returned exactly 1000 of them, so 215 stops were missing
-    // from the grid with a success response, no warning, and per-tech counts
-    // that simply read low. A dispatcher assigning work off an incomplete
-    // board has no way to tell -- which is why this is paged rather than
-    // capped with a "showing first N" notice.
-    // The grid prints a name, an address and a map pin. Every one of those is a
-    // plain column on `properties`, so these read the table and alias the view's
-    // names back on rather than paying for its three per-row laterals.
-    const GRID_LOCATION =
-      "locations:properties(id,name:nickname,address:line1,lat:latitude,lng:longitude,customers(name))";
-    const JOB_COLUMNS =
-      "id, assigned_agent_id, property_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, " + GRID_LOCATION;
-
-    // Each of the three reads below keeps its own query variable name. They are
-    // assignee-filtered on three different columns -- visits.agent_id,
-    // jobs.assigned_agent_id, work_orders.assigned_to -- because the tables
-    // genuinely disagree, and while all three were called `q` the schema audit
-    // resolved every `.eq()` against the last `.from()` in the enclosing scope
-    // and reported two of them as errors against `work_orders`.
-    const visitsPromise = paginateAll<any>((from, to) => {
-      let visitsQ = supabase
-        .from("visits")
-        .select("id, agent_id, property_id, scheduled_date, scheduled_time, status, visit_type, started_at, completed_at, " + GRID_LOCATION)
-        .gte("scheduled_date", startStr)
-        .lte("scheduled_date", endStr)
-        // scheduled_time is nullable and far from unique, so it cannot carry
-        // the paging on its own -- id breaks the ties.
-        .order("scheduled_time", { ascending: true })
-        .order("id", { ascending: true })
-        .range(from, to);
-      if (!canViewAll) visitsQ = visitsQ.eq("agent_id", user!.id);
-      return visitsQ;
-    });
-
-    const jobsPromise = paginateAll<any>((from, to) => {
-      let jobsQ = supabase
-        .from("jobs")
-        .select(JOB_COLUMNS)
-        .gte("scheduled_date", startStr)
-        .lte("scheduled_date", endStr)
-        // A trashed job is not scheduled work. `jobs` is soft-deleted -- the row
-        // stays and only `deleted_at` is set -- so without this filter deleting a
-        // job left it sitting on the calendar for the whole office to work from.
-        // This grid never shows trash, so the filter is unconditional here.
-        .is("deleted_at", null)
-        .order("id", { ascending: true })
-        .range(from, to);
-      if (!canViewAll) jobsQ = jobsQ.eq("assigned_agent_id", user!.id);
-      return jobsQ;
-    });
-
-    const requestsPromise = paginateAll<any>((from, to) => {
-      let workOrdersQ = supabase
-        .from("work_orders")
-        .select("id, assigned_to, title, work_order_type, scheduled_date, scheduled_time, status, " + GRID_LOCATION)
-        .gte("scheduled_date", startStr)
-        .lte("scheduled_date", endStr)
-        .not("status", "in", "(closed,cancelled)")
-        .order("id", { ascending: true })
-        .range(from, to);
-      if (!canViewAll) workOrdersQ = workOrdersQ.eq("assigned_to", user!.id);
-      return workOrdersQ;
-    });
-
-    // Also pick up jobs where the current user is on the team (multi-tech assignments)
-    const teamJobsPromise = (async (): Promise<any[]> => {
-      if (canViewAll) return [];
-      // `tm || []` on a failed read produced an empty id list, and the early
-      // return below then reported "no team jobs" -- so a tech assigned to a
-      // multi-tech job saw a week with that job simply missing, with nothing
-      // anywhere saying the lookup had failed.
+      // Materialise the viewed week (capped at 30 days out, as before) through
+      // the database rather than building rows in the browser.
       //
-      // Deliberately NOT thrown: the Promise.all below catches and substitutes
-      // `[[], [], [], []]`, so throwing here would blank the ENTIRE week --
-      // visits, jobs and work orders included -- over one secondary lookup.
-      // Surface it and degrade only this slice.
-      const { data: tm, error: tmErr } = await supabase
-        .from("job_team_members")
-        .select("job_id")
-        .eq("agent_id", user!.id);
-      if (tmErr) {
-        console.error("Schedule: team job membership lookup failed", tmErr);
-        toast({
-          title: "Some jobs may be missing",
-          description: "Could not load the jobs you are on as a team member.",
-          variant: "destructive",
+      // materialize_my_route_visits is tenant-scoped, idempotent, and derives the
+      // cadence (weekly / biweekly / monthly) from route_assignments.
+      const jitDays = days.filter((d) => {
+        const diff = differenceInDays(d, today);
+        return diff >= 0 && diff <= 30;
+      });
+
+      if (jitDays.length > 0) {
+        const { error: jitErr } = await supabase.rpc("materialize_my_route_visits", {
+          _start: format(jitDays[0], "yyyy-MM-dd"),
+          _end: format(jitDays[jitDays.length - 1], "yyyy-MM-dd"),
         });
-        return [];
+        // Surface failures -- a silently-dropped batch looked like data loss
+        // (empty week) with no hint anything went wrong.
+        if (jitErr) console.error("Visit generation failed:", jitErr.message);
       }
-      const ids = (tm || []).map((r: any) => r.job_id);
-      if (ids.length === 0) return [];
-      return await paginateAll<any>((from, to) =>
-        supabase
-          .from("jobs")
-          .select(JOB_COLUMNS)
-          .in("id", ids)
+
+      // Now fetch the actual data for the week.
+      // The grid prints a name, an address and a map pin. Every one of those is a
+      // plain column on `properties`, so these read the table and alias the view's
+      // names back on rather than paying for its three per-row laterals.
+      const GRID_LOCATION =
+        "locations:properties(id,name:nickname,address:line1,lat:latitude,lng:longitude,customers(name))";
+      const JOB_COLUMNS =
+        "id, assigned_agent_id, property_id, scheduled_date, scheduled_time, status, job_type, title, priority, completed_at, " + GRID_LOCATION;
+
+      // Each of the three reads below keeps its own query variable name. They are
+      // assignee-filtered on three different columns -- visits.agent_id,
+      // jobs.assigned_agent_id, work_orders.assigned_to -- because the tables
+      // genuinely disagree, and while all three were called `q` the schema audit
+      // resolved every `.eq()` against the last `.from()` in the enclosing scope
+      // and reported two of them as errors against `work_orders`.
+      const visitsPromise = paginateAll<any>((from, to) => {
+        let visitsQ = supabase
+          .from("visits")
+          .select("id, agent_id, property_id, scheduled_date, scheduled_time, status, visit_type, started_at, completed_at, " + GRID_LOCATION)
           .gte("scheduled_date", startStr)
           .lte("scheduled_date", endStr)
-          // Same fence as the primary read above: job_team_members rows outlive
-          // the soft-delete, so a trashed multi-tech job would otherwise come
-          // back through this second path after the first one dropped it.
+          // scheduled_time is nullable and far from unique, so it cannot carry
+          // the paging on its own -- id breaks the ties.
+          .order("scheduled_time", { ascending: true })
+          .order("id", { ascending: true })
+          .range(from, to);
+        if (!canViewAll) visitsQ = visitsQ.eq("agent_id", user!.id);
+        return visitsQ;
+      });
+
+      const jobsPromise = paginateAll<any>((from, to) => {
+        let jobsQ = supabase
+          .from("jobs")
+          .select(JOB_COLUMNS)
+          .gte("scheduled_date", startStr)
+          .lte("scheduled_date", endStr)
+          // A trashed job is not scheduled work. `jobs` is soft-deleted -- the row
+          // stays and only `deleted_at` is set -- so without this filter deleting a
+          // job left it sitting on the calendar for the whole office to work from.
+          // This grid never shows trash, so the filter is unconditional here.
           .is("deleted_at", null)
           .order("id", { ascending: true })
-          .range(from, to)
-      );
-    })();
-
-    const [visitRows, jobRows, teamJobRows, requestRows] = await Promise.all([
-      visitsPromise, jobsPromise, teamJobsPromise, requestsPromise,
-    ]).catch((err) => {
-      // Same class as everything else fixed on this pass: this substitutes four
-      // empty arrays, and an empty week is what a genuinely free week looks
-      // like. The log alone is not enough -- nobody has the console open.
-      console.error("Schedule load failed", err);
-      toast({
-        title: "Schedule could not be loaded",
-        description: "This week is showing as empty because the query failed, not because it is free.",
-        variant: "destructive",
+          .range(from, to);
+        if (!canViewAll) jobsQ = jobsQ.eq("assigned_agent_id", user!.id);
+        return jobsQ;
       });
-      return [[], [], [], []] as any[][];
-    });
 
-    // `properties.nickname` is blank for most pools; the view folded in the street
-    // line and the grid still expects that single `name`.
-    [visitRows, jobRows, teamJobRows, requestRows].forEach((rows) => resolveLocationNames(rows as any[]));
+      const requestsPromise = paginateAll<any>((from, to) => {
+        let workOrdersQ = supabase
+          .from("work_orders")
+          .select("id, assigned_to, title, work_order_type, scheduled_date, scheduled_time, status, " + GRID_LOCATION)
+          .gte("scheduled_date", startStr)
+          .lte("scheduled_date", endStr)
+          .not("status", "in", "(closed,cancelled)")
+          .order("id", { ascending: true })
+          .range(from, to);
+        if (!canViewAll) workOrdersQ = workOrdersQ.eq("assigned_to", user!.id);
+        return workOrdersQ;
+      });
 
-    // Merge primary + team jobs, dedup by id, and ensure team jobs show on the current user's row
-    const mergedJobsMap = new Map<string, any>();
-    (jobRows as any[]).forEach((j) => mergedJobsMap.set(j.id, j));
-    (teamJobRows as any[]).forEach((j) => {
-      const existing = mergedJobsMap.get(j.id);
-      // For anyone without the company view, surface as their own row so it
-      // appears under their tech
-      const row = !canViewAll ? { ...j, assigned_agent_id: user!.id } : j;
-      if (!existing) mergedJobsMap.set(j.id, row);
-    });
-    const mergedJobs = Array.from(mergedJobsMap.values());
+      // Also pick up jobs where the current user is on the team (multi-tech assignments)
+      const teamJobsPromise = (async (): Promise<any[]> => {
+        if (canViewAll) return [];
+        const { data: tm, error: tmErr } = await supabase
+          .from("job_team_members")
+          .select("job_id")
+          .eq("agent_id", user!.id);
+        if (tmErr) {
+          console.error("Schedule: team job membership lookup failed", tmErr);
+          toast({
+            title: "Some jobs may be missing",
+            description: "Could not load the jobs you are on as a team member.",
+            variant: "destructive",
+          });
+          return [];
+        }
+        const ids = (tm || []).map((r: any) => r.job_id);
+        if (ids.length === 0) return [];
+        return await paginateAll<any>((from, to) =>
+          supabase
+            .from("jobs")
+            .select(JOB_COLUMNS)
+            .in("id", ids)
+            .gte("scheduled_date", startStr)
+            .lte("scheduled_date", endStr)
+            // Same fence as the primary read above: job_team_members rows outlive
+            // the soft-delete, so a trashed multi-tech job would otherwise come
+            // back through this second path after the first one dropped it.
+            .is("deleted_at", null)
+            .order("id", { ascending: true })
+            .range(from, to)
+        );
+      })();
 
-    // A null assignee is folded onto the sentinel agent so the row below can
-    // group it. Reads for anyone without the company view are
-    // `.eq(<assignee>, user.id)`, so nulls never reach here for a technician --
-    // the Unassigned row is a dispatcher view.
-    const visitItems: VisitData[] = (visitRows as any[]).map((v) => ({
-      ...v,
-      agent_id: v.agent_id || UNASSIGNED_AGENT_ID,
-      source: "visit" as const,
-    }));
+      const [visitRows, jobRows, teamJobRows, requestRows] = await Promise.all([
+        visitsPromise, jobsPromise, teamJobsPromise, requestsPromise,
+      ]).catch((err) => {
+        // Same class as everything else fixed on this pass: this substitutes four
+        // empty arrays, and an empty week is what a genuinely free week looks
+        // like. The log alone is not enough -- nobody has the console open.
+        console.error("Schedule load failed", err);
+        toast({
+          title: "Schedule could not be loaded",
+          description: "This week is showing as empty because the query failed, not because it is free.",
+          variant: "destructive",
+        });
+        return [[], [], [], []] as any[][];
+      });
 
-    const jobItems: VisitData[] = mergedJobs.map((j) => ({
-      id: j.id,
-      agent_id: j.assigned_agent_id || UNASSIGNED_AGENT_ID,
-      property_id: j.property_id,
-      scheduled_date: j.scheduled_date,
-      scheduled_time: j.scheduled_time,
-      status: j.status,
-      visit_type: j.job_type,
-      started_at: null,
-      completed_at: j.completed_at,
-      source: "job" as const,
-      jobTitle: j.title,
-      jobPriority: j.priority,
-      locations: j.locations,
-    }));
+      // `properties.nickname` is blank for most pools; the view folded in the street
+      // line and the grid still expects that single `name`.
+      [visitRows, jobRows, teamJobRows, requestRows].forEach((rows) => resolveLocationNames(rows as any[]));
 
-    const requestItems: VisitData[] = (requestRows as any[]).map((r) => ({
-      id: r.id,
-      agent_id: r.assigned_to || UNASSIGNED_AGENT_ID,
-      property_id: r.locations?.id || "",
-      scheduled_date: r.scheduled_date,
-      scheduled_time: r.scheduled_time || null,
-      status: r.status,
-      visit_type: "request",
-      started_at: null,
-      completed_at: null,
-      source: "request" as const,
-      jobTitle: r.title,
-      requestType: r.work_order_type,
-      locations: r.locations,
-    }));
+      // Merge primary + team jobs, dedup by id, and ensure team jobs show on the current user's row
+      const mergedJobsMap = new Map<string, any>();
+      (jobRows as any[]).forEach((j) => mergedJobsMap.set(j.id, j));
+      (teamJobRows as any[]).forEach((j) => {
+        const existing = mergedJobsMap.get(j.id);
+        // For anyone without the company view, surface as their own row so it
+        // appears under their tech
+        const row = !canViewAll ? { ...j, assigned_agent_id: user!.id } : j;
+        if (!existing) mergedJobsMap.set(j.id, row);
+      });
+      const mergedJobs = Array.from(mergedJobsMap.values());
 
-    setVisits([...visitItems, ...jobItems, ...requestItems]);
-    setLoading(false);
-  };
+      // A null assignee is folded onto the sentinel agent so the row below can
+      // group it. Reads for anyone without the company view are
+      // `.eq(<assignee>, user.id)`, so nulls never reach here for a technician --
+      // the Unassigned row is a dispatcher view.
+      const visitItems: VisitData[] = (visitRows as any[]).map((v) => ({
+        ...v,
+        agent_id: v.agent_id || UNASSIGNED_AGENT_ID,
+        source: "visit" as const,
+      }));
 
-  // Waits for the role. Until it is known every seat looks like a technician,
-  // so the first load ran the one-person reads, and nothing stops that slower
-  // scoped result from landing after the company-wide one and replacing it.
-  useEffect(() => { if (user && !authLoading) loadVisits(); }, [user, authLoading, startStr, endStr, canViewAll]);
+      const jobItems: VisitData[] = mergedJobs.map((j) => ({
+        id: j.id,
+        agent_id: j.assigned_agent_id || UNASSIGNED_AGENT_ID,
+        property_id: j.property_id,
+        scheduled_date: j.scheduled_date,
+        scheduled_time: j.scheduled_time,
+        status: j.status,
+        visit_type: j.job_type,
+        started_at: null,
+        completed_at: j.completed_at,
+        source: "job" as const,
+        jobTitle: j.title,
+        jobPriority: j.priority,
+        locations: j.locations,
+      }));
 
-  // Load unscheduled (visits with no agent or status issues)
-  // Only re-run when the date range changes, not on every visits state change
-  useEffect(() => {
-    async function loadUnscheduled() {
-      // For now, show jobs that are pending/unassigned
+      const requestItems: VisitData[] = (requestRows as any[]).map((r) => ({
+        id: r.id,
+        agent_id: r.assigned_to || UNASSIGNED_AGENT_ID,
+        property_id: r.locations?.id || "",
+        scheduled_date: r.scheduled_date,
+        scheduled_time: r.scheduled_time || null,
+        status: r.status,
+        visit_type: "request",
+        started_at: null,
+        completed_at: null,
+        source: "request" as const,
+        jobTitle: r.title,
+        requestType: r.work_order_type,
+        locations: r.locations,
+      }));
+
+      return [...visitItems, ...jobItems, ...requestItems];
+    },
+  });
+
+  const loading = authLoading || visitsLoading;
+  const loadVisits = useCallback(() => {
+    void refetchVisits();
+  }, [refetchVisits]);
+
+  // Load unscheduled (jobs with no date + unassigned work orders) via React Query
+  const {
+    data: unscheduledVisits = [],
+    error: unscheduledError,
+    refetch: refetchUnscheduled,
+  } = useQuery<UnscheduledItem[]>({
+    queryKey: ["schedule-unscheduled"],
+    staleTime: 2 * 60 * 1000,
+    retry: false,
+    queryFn: async () => {
       const BIN_LOCATION =
         "locations:properties(name:nickname,address:line1,city,zip:postal_code,customers(name))";
       const [{ data: jobData, error: jobErr }, { data: reqData, error: reqErr }] = await Promise.all([
@@ -452,14 +424,11 @@ export default function Schedule() {
       // both errors collapsed into `jobData || []` and the bin rendered "No
       // unscheduled items" -- the one sentence that means "everything is
       // scheduled". Work that nobody has put on the board is precisely the work
-      // that gets forgotten, so say the read failed and keep whatever the bin
-      // already held rather than replacing it with an empty one.
+      // that gets forgotten, so surface the error instead.
       if (jobErr || reqErr) {
         console.error("Unscheduled bin load failed", jobErr || reqErr);
-        setUnscheduledError(jobErr || reqErr);
-        return;
+        throw (jobErr || reqErr);
       }
-      setUnscheduledError(null);
       resolveLocationNames(jobData || []);
       resolveLocationNames(reqData || []);
 
@@ -481,10 +450,9 @@ export default function Schedule() {
         locations: r.locations,
         source: "request",
       }));
-      setUnscheduledVisits([...requestItems, ...jobItems]);
-    }
-    loadUnscheduled();
-  }, [startStr, endStr, unscheduledReload]);
+      return [...requestItems, ...jobItems];
+    },
+  });
 
   // Get visits for a specific tech + day
   const getVisitsForTechDay = (techId: string, date: Date) => {
@@ -617,7 +585,7 @@ export default function Schedule() {
       }
       toast({ title: "Visit added" });
       setShowAdd(false);
-      loadVisits();
+      void queryClient.invalidateQueries({ queryKey: ["schedule-week"] });
     } finally {
       addInFlight.current = false;
       setAddSaving(false);
@@ -1262,7 +1230,7 @@ export default function Schedule() {
                     variant="inline"
                     title="Couldn't load unscheduled work"
                     error={unscheduledError}
-                    onRetry={() => setUnscheduledReload((n) => n + 1)}
+                    onRetry={() => void refetchUnscheduled()}
                   />
                 ) : filteredUnscheduled.length === 0 ? (
                   <p className="text-sm text-muted-foreground text-center py-6">No unscheduled items</p>

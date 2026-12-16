@@ -6,6 +6,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { logActivity } from "@/lib/activity-log";
 import { StorageImage } from "@/components/StorageImage";
 import { PhotoLightbox, type LightboxPhoto } from "@/components/PhotoLightbox";
+import { QueuedPhotoStrip } from "@/components/QueuedPhotoStrip";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { PhoneLink } from "@/components/PhoneLink";
 
@@ -23,7 +24,7 @@ import { Navigation, Camera, Send, MapPin, Clock, CheckCircle2, MessageCircle, L
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { takePhoto } from "@/lib/camera";
 import WaterBodySelector, { MAIN_BODY, bodyIdFor, filterByBody, useWaterBodies } from "@/components/WaterBodySelector";
-import { uploadPhotoWithOutbox } from "@/lib/photo-outbox";
+import { uploadPhotoWithOutbox, countQueuedPhotosForVisit, subscribePhotoOutbox } from "@/lib/photo-outbox";
 import { cacheGet } from "@/lib/offline-cache";
 import { cacheVisitDetail } from "@/lib/offline-route-cache";
 import { RecommendedUpgrades } from "@/components/RecommendedUpgrades";
@@ -60,6 +61,12 @@ const DAY_NAMES: Record<number, string> = {
 // `pool_guides.title` is NOT NULL. The visit screen only ever maintains the one
 // guide per pool and never surfaces its title, so it writes a fixed one.
 const GUIDE_TITLE = "Pool Guide";
+
+// GPS-only RPC used so assigned techs (who cannot UPDATE properties directly
+// under RLS) can stamp missing pool coordinates on check-in. Referenced via
+// constant until the migration is deployed and types.ts regenerated; falls back
+// gracefully when not yet present.
+const STAMP_VISIT_GPS_RPC = "stamp_visit_location_gps";
 
 const FIELD_LABELS: Record<string, string> = {
   status: "Status",
@@ -112,6 +119,7 @@ export default function VisitDetail() {
   const [photoPreviews, setPhotoPreviews] = useState<string[]>([]);
   // Count of photos uploaded or queued during this visit session.
   const photosAddedRef = useRef(0);
+  const [visitPendingPhotos, setVisitPendingPhotos] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -198,6 +206,22 @@ export default function VisitDetail() {
     [photosData, visit?.id, visit?.scheduled_date]
   );
   const invalidatePhotos = () => queryClient.invalidateQueries({ queryKey: ["visit-location-photos", visit?.property_id] });
+
+  useEffect(() => {
+    if (!visit?.id) return;
+    let alive = true;
+    const refresh = () => {
+      void countQueuedPhotosForVisit(visit.id).then((n) => {
+        if (alive) setVisitPendingPhotos(n);
+      });
+    };
+    refresh();
+    const unsub = subscribePhotoOutbox(() => refresh());
+    return () => {
+      alive = false;
+      unsub();
+    };
+  }, [visit?.id]);
 
   // Guide state
   const [poolGuide, setPoolGuide] = useState<any>(null);
@@ -548,6 +572,49 @@ export default function VisitDetail() {
     toast({ title: "Reading logged" });
   }
 
+  /**
+   * Stamp missing pool coordinates on check-in/out. Tries the GPS-only RPC
+   * first (which allows assigned techs to stamp coordinates without full
+   * property edit rights) and falls back gracefully to the offline outbox
+   * update for staff if the migration is not deployed yet or offline.
+   */
+  async function saveMissingPoolGps(pos: { lat: number; lng: number }) {
+    if (!id || !visit?.property_id) return;
+    try {
+      const rpc = supabase.rpc.bind(supabase) as unknown as (
+        fn: string,
+        args: Record<string, unknown>,
+      ) => PromiseLike<{ error: { message?: string; code?: string } | null }>;
+      const { error } = await rpc(STAMP_VISIT_GPS_RPC, {
+        _visit: id,
+        _lat: pos.lat,
+        _lng: pos.lng,
+      });
+      if (!error) return;
+      if (canViewStaffTools) {
+        await mutateWithOutbox({
+          table: "locations",
+          action: "update",
+          data: { lat: pos.lat, lng: pos.lng },
+          match: { column: "id", value: visit.property_id },
+          label: "Pool GPS location",
+        });
+        return;
+      }
+      console.warn("Pool GPS location was not saved:", error.message);
+    } catch {
+      if (canViewStaffTools) {
+        await mutateWithOutbox({
+          table: "locations",
+          action: "update",
+          data: { lat: pos.lat, lng: pos.lng },
+          match: { column: "id", value: visit.property_id },
+          label: "Pool GPS location",
+        });
+      }
+    }
+  }
+
   /** Past-due stops require a written reason before the tech can check in. */
   function requestCheckIn() {
     if (isMissedVisit(visit) && !visit?.missed_reason) {
@@ -570,15 +637,7 @@ export default function VisitDetail() {
           if (!location?.lat || !location?.lng) {
             const { getCurrentPosition } = await import("@/lib/geo-utils");
             const pos = await getCurrentPosition();
-            if (visit?.property_id) {
-              void mutateWithOutbox({
-                table: "locations",
-                action: "update",
-                data: { lat: pos.lat, lng: pos.lng },
-                match: { column: "id", value: visit.property_id },
-                label: "Pool GPS location",
-              });
-            }
+            void saveMissingPoolGps(pos);
             await performAction("check_in", true, { lat: pos.lat, lng: pos.lng, distance: 0 }, now);
           } else {
             const result = await isNearLocation(location.lat, location.lng);
@@ -602,7 +661,10 @@ export default function VisitDetail() {
     // photos query hasn't refetched yet — otherwise a tech who just shot a photo
     // gets the red "no photos" flag on check-out.
     const noPhoto =
-      visitPhotos.length === 0 && !photoFiles.length && photosAddedRef.current === 0;
+      visitPhotos.length === 0 &&
+      visitPendingPhotos === 0 &&
+      !photoFiles.length &&
+      photosAddedRef.current === 0;
     if (noPhoto && !opts?.confirmedNoPhoto) {
       setNoPhotoOpen(true);
       return false;
@@ -618,15 +680,7 @@ export default function VisitDetail() {
         if (!location?.lat || !location?.lng) {
           const { getCurrentPosition } = await import("@/lib/geo-utils");
           const pos = await getCurrentPosition();
-          if (visit?.property_id) {
-            void mutateWithOutbox({
-              table: "locations",
-              action: "update",
-              data: { lat: pos.lat, lng: pos.lng },
-              match: { column: "id", value: visit.property_id },
-              label: "Pool GPS location",
-            });
-          }
+          void saveMissingPoolGps(pos);
           void stampVisitGps(true, { lat: pos.lat, lng: pos.lng, distance: 0 }, now);
         } else {
           const result = await isNearLocation(location.lat, location.lng);
@@ -1287,8 +1341,12 @@ export default function VisitDetail() {
               <ImagePlus className="h-8 w-8" />
               <span className="mt-1 text-sm font-medium">Upload Photos</span>
               <span className="text-xs text-muted-foreground">Take a photo or select from your library</span>
-              <span className="text-xs text-amber-600 font-medium">Every stop needs a photo.</span>
+              {shownVisitPhotos.length === 0 && visitPendingPhotos === 0 && photoPreviews.length === 0 && (
+                <span className="text-xs text-amber-600 font-medium">Every stop needs a photo.</span>
+              )}
             </button>
+
+            <QueuedPhotoStrip visitId={visit.id} className="mt-3" />
 
             {photoPreviews.length > 0 && (
               <div className="mt-3 space-y-3">

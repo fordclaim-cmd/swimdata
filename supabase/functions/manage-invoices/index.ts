@@ -2907,11 +2907,12 @@ serve(async (req) => {
           readRecordedIntentIds: async (intentIds) => {
             const { data: booked, error: bookedErr } = await supabase
               .from("payments")
-              .select("stripe_payment_intent_id")
+              .select("stripe_payment_intent_id, invoice_id")
               .eq("company_id", companyId)
               .in("stripe_payment_intent_id", intentIds);
             if (bookedErr) throw bookedErr;
             return (booked ?? [])
+              .filter((row: { invoice_id: string | null }) => row.invoice_id === inv.id || row.invoice_id === null)
               .map((row: { stripe_payment_intent_id: string | null }) => row.stripe_payment_intent_id)
               .filter((id: string | null): id is string => !!id);
           },
@@ -3243,7 +3244,7 @@ serve(async (req) => {
       const allocIds = [...new Set(allocations.map((a: { invoice_id: string }) => String(a.invoice_id)))];
       const { data: invRows, error: invErr } = await supabase
         .from("invoices")
-        .select("id, invoice_number, customer_id, amount_due, amount_paid, status, currency, stripe_customer_id")
+        .select("id, invoice_number, customer_id, amount_due, amount_paid, status, currency, stripe_customer_id, stripe_payment_intent_id")
         .eq("company_id", companyId)
         .in("id", allocIds);
       if (invErr) throw invErr;
@@ -3336,8 +3337,9 @@ serve(async (req) => {
       const feeDescription = `Credit Card Processing Fee (${surchargePctLabel}%)`;
 
       // Credits the invoices and writes the payment ledger rows. Used by the
-      // saved-card and record-only paths; a Checkout redirect settles in the
-      // Stripe webhook instead, once the money has actually landed.
+      // saved-card and record-only paths; a Checkout redirect (and a saved bank
+      // account debit that returns "processing") settles in stripe-webhook once
+      // the money has actually landed.
       const settle = async (opts: {
         methodEnum: "card" | "ach" | "cash" | "check" | "other";
         noteText: string;
@@ -3349,6 +3351,115 @@ serve(async (req) => {
           // TOTAL as well as its paid amount — booking only the payment side
           // would leave the invoice reading as over-paid.
           const fee = i === 0 ? surchargeCents : 0;
+
+          if (opts.paymentIntentId) {
+            // Stripe saved-method payment: go through the shared decideIntentCredit
+            // + compare-and-set so a concurrent payment_intent.succeeded webhook
+            // delivery can never credit the same invoice twice (IP-57).
+            const { data: booked, error: bookedErr } = await supabase
+              .from("payments")
+              .select("id")
+              .eq("stripe_payment_intent_id", opts.paymentIntentId)
+              .eq("invoice_id", p.invoice.id)
+              .limit(1);
+            if (bookedErr) throw bookedErr;
+
+            const decision = decideIntentCredit({
+              intentId: opts.paymentIntentId,
+              baseCents: p.amount_cents,
+              surchargeCents: fee,
+              surchargeOnInvoice: fee > 0,
+              nowIso: new Date().toISOString(),
+              invoice: {
+                amount_due: p.invoice.amount_due,
+                amount_paid: p.invoice.amount_paid,
+                stripe_payment_intent_id: p.invoice.stripe_payment_intent_id ?? null,
+              },
+              ledgerBooked: (booked || []).length > 0,
+            });
+            if (decision.kind === "guard_unreadable") {
+              throw new Error("Could not verify payment ledger guard");
+            }
+            if (decision.kind === "already_recorded") {
+              if (decision.writeLedgerRow) {
+                const { error: repairErr } = await supabase.from("payments").insert({
+                  company_id: companyId,
+                  invoice_id: p.invoice.id,
+                  customer_id: payerId,
+                  amount_cents: decision.ledger.amount_cents,
+                  net_cents: decision.ledger.net_cents,
+                  fee_cents: decision.ledger.fee_cents,
+                  method: opts.methodEnum,
+                  status: "succeeded",
+                  notes: opts.noteText,
+                  stripe_payment_intent_id: opts.paymentIntentId,
+                });
+                if (repairErr) throw repairErr;
+              }
+              continue;
+            }
+
+            const patch = decision.invoicePatch;
+            const casUpdate = supabase
+              .from("invoices")
+              .update({
+                amount_due: patch.amount_due,
+                amount_paid: patch.amount_paid,
+                status: patch.status,
+                paid_at: patch.paid_at,
+                stripe_payment_intent_id: patch.stripe_payment_intent_id,
+              })
+              .eq("id", p.invoice.id)
+              .eq("company_id", companyId)
+              .eq("amount_due", decision.casFrom.amount_due)
+              .eq("amount_paid", decision.casFrom.amount_paid);
+            if (decision.casFrom.stripe_payment_intent_id) {
+              casUpdate.eq("stripe_payment_intent_id", decision.casFrom.stripe_payment_intent_id);
+            } else {
+              casUpdate.is("stripe_payment_intent_id", null);
+            }
+            const { data: casRows, error: upErr } = await casUpdate.select("id");
+            if (upErr) throw upErr;
+            if (!casRows || casRows.length === 0) {
+              const { data: curInv, error: curErr } = await supabase
+                .from("invoices")
+                .select("stripe_payment_intent_id")
+                .eq("id", p.invoice.id)
+                .eq("company_id", companyId)
+                .maybeSingle();
+              if (curErr) throw curErr;
+              if (curInv?.stripe_payment_intent_id === opts.paymentIntentId) continue;
+              throw new Error(`Invoice #${p.invoice.invoice_number ?? p.invoice.id} changed while recording payment`);
+            }
+
+            if (decision.feeLineCents > 0) {
+              const { error: feeErr } = await supabase.from("invoice_line_items").insert({
+                company_id: companyId,
+                invoice_id: p.invoice.id,
+                description: feeDescription,
+                quantity: 1,
+                unit_amount: decision.feeLineCents,
+                amount: decision.feeLineCents,
+              });
+              if (feeErr) throw feeErr;
+            }
+
+            const { error: payErr } = await supabase.from("payments").insert({
+              company_id: companyId,
+              invoice_id: p.invoice.id,
+              customer_id: payerId,
+              amount_cents: decision.ledger.amount_cents,
+              net_cents: decision.ledger.net_cents,
+              fee_cents: decision.ledger.fee_cents,
+              method: opts.methodEnum,
+              status: "succeeded",
+              notes: opts.noteText,
+              stripe_payment_intent_id: opts.paymentIntentId,
+            });
+            if (payErr) throw payErr;
+            continue;
+          }
+
           const newDue = (p.invoice.amount_due || 0) + fee;
           const newPaid = (p.invoice.amount_paid || 0) + p.amount_cents + fee;
           const fullyPaid = newPaid >= newDue;
@@ -3372,7 +3483,6 @@ serve(async (req) => {
               amount_paid: newPaid,
               status: fullyPaid ? "paid" : "partial",
               paid_at: fullyPaid ? new Date().toISOString() : null,
-              ...(opts.paymentIntentId ? { stripe_payment_intent_id: opts.paymentIntentId } : {}),
             })
             .eq("id", p.invoice.id)
             .eq("company_id", companyId);
@@ -3388,14 +3498,149 @@ serve(async (req) => {
             method: opts.methodEnum,
             status: "succeeded",
             notes: opts.noteText,
-            stripe_payment_intent_id: opts.paymentIntentId ?? null,
+            stripe_payment_intent_id: null,
           });
           if (payErr) throw payErr;
         }
       };
 
+      // IP-57. Before issuing any draft or taking a Stripe charge (saved method
+      // OR Checkout), scan every allocated invoice for an in-flight or settled-
+      // but-unbooked payment and refuse with the same 409s auto_charge uses.
+      const refuseIfAnyAllocationInFlight = async (
+        extraStripeCustomerIds: Array<string | null | undefined>,
+        payerEmailHint?: string | null,
+      ): Promise<Response | null> => {
+        assertStripeReady();
+        const pageCache = new Map<string, { data: Stripe.PaymentIntent[]; has_more: boolean }>();
+        const createdGte = Math.floor(Date.now() / 1000) - IN_FLIGHT_LOOKBACK_SECONDS;
+        let customerIds: Array<string | null | undefined>;
+        try {
+          const { data: savedMethods, error: savedMethodsErr } = await supabase
+            .from("customer_payment_methods")
+            .select("stripe_customer_id")
+            .eq("customer_id", payerId)
+            .eq("company_id", companyId);
+          if (savedMethodsErr) throw savedMethodsErr;
+          const savedStripeCustomerIds = (savedMethods ?? []).map(
+            (row: { stripe_customer_id: string | null }) => row.stripe_customer_id,
+          );
+          const { data: stampedInvoices, error: stampedInvoicesErr } = await supabase
+            .from("invoices")
+            .select("stripe_customer_id")
+            .eq("company_id", companyId)
+            .eq("customer_id", payerId)
+            .not("stripe_customer_id", "is", null);
+          if (stampedInvoicesErr) throw stampedInvoicesErr;
+          const invoiceStripeCustomerIds = (stampedInvoices ?? []).map(
+            (row: { stripe_customer_id: string | null }) => row.stripe_customer_id,
+          );
+          let payerEmail = payerEmailHint ?? null;
+          if (payerEmail === null && payerEmailHint === undefined) {
+            const { data: custRow, error: custRowErr } = await supabase
+              .from("customers")
+              .select("email")
+              .eq("id", payerId)
+              .eq("company_id", companyId)
+              .maybeSingle();
+            if (custRowErr) throw custRowErr;
+            payerEmail = (custRow?.email as string | null) ?? null;
+          }
+          const emailStripeCustomerIds = payerEmail
+            ? (await stripe.customers.list({ email: payerEmail, limit: 10 })).data.map((c) => c.id)
+            : [];
+          customerIds = [
+            ...extraStripeCustomerIds,
+            ...savedStripeCustomerIds,
+            ...invoiceStripeCustomerIds,
+            ...emailStripeCustomerIds,
+          ];
+        } catch (lookupErr) {
+          console.error("[manage-invoices] collect_payment: in-flight customer lookup failed; charge not attempted", {
+            companyId,
+            payerId,
+            error: lookupErr,
+          });
+          const refusal = inFlightChargeRefusal({ kind: "unknown" }, priced[0].invoice.invoice_number);
+          return new Response(JSON.stringify({ error: refusal.error, code: refusal.code }), {
+            status: refusal.status,
+            headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
+
+        const listPage = async (customer: string, startingAfter: string | undefined) => {
+          const cacheKey = `${customer}|${startingAfter ?? ""}`;
+          const cached = pageCache.get(cacheKey);
+          if (cached) return cached;
+          const page = await stripe.paymentIntents.list({
+            customer,
+            created: { gte: createdGte },
+            limit: 100,
+            ...(startingAfter ? { starting_after: startingAfter } : {}),
+          });
+          pageCache.set(cacheKey, page);
+          return page;
+        };
+
+        for (const p of priced) {
+          let inFlight: InFlightDecision;
+          try {
+            inFlight = await scanForInFlightInvoicePayment({
+              invoiceId: p.invoice.id,
+              crmCustomerId: payerId,
+              customerIds,
+              createdGte,
+              invoiceStampIntentId: p.invoice.stripe_payment_intent_id ?? null,
+              listPage,
+              readRecordedIntentIds: async (intentIds) => {
+                const { data: booked, error: bookedErr } = await supabase
+                  .from("payments")
+                  .select("stripe_payment_intent_id, invoice_id")
+                  .eq("company_id", companyId)
+                  .in("stripe_payment_intent_id", intentIds);
+                if (bookedErr) throw bookedErr;
+                return (booked ?? [])
+                  .filter((row: { invoice_id: string | null }) => row.invoice_id === p.invoice.id || row.invoice_id === null)
+                  .map((row: { stripe_payment_intent_id: string | null }) => row.stripe_payment_intent_id)
+                  .filter((id: string | null): id is string => !!id);
+              },
+            });
+          } catch (lookupErr) {
+            console.error("[manage-invoices] collect_payment: in-flight payment lookup failed; charge not attempted", {
+              companyId,
+              invoiceId: p.invoice.id,
+              error: lookupErr,
+            });
+            const refusal = inFlightChargeRefusal({ kind: "unknown" }, p.invoice.invoice_number);
+            return new Response(JSON.stringify({ error: refusal.error, code: refusal.code }), {
+              status: refusal.status,
+              headers: { ...corsHeaders, "Content-Type": "application/json" },
+            });
+          }
+          if (inFlight.kind !== "clear") {
+            const refusal = inFlightChargeRefusal(inFlight, p.invoice.invoice_number);
+            return new Response(JSON.stringify({
+              error: refusal.error,
+              code: refusal.code,
+              ...(inFlight.kind === "in_flight" ? { payment_intent_id: inFlight.intentId } : {}),
+            }), {
+              status: refusal.status,
+              headers: { ...corsHeaders, "Content-Type": "application/json" },
+            });
+          }
+        }
+        return null;
+      };
+
       // ── 1. Charge a payment method already on file ──
       if (isSaved) {
+        const inFlightRefusal = await refuseIfAnyAllocationInFlight([savedPm!.stripe_customer_id]);
+        if (inFlightRefusal) return inFlightRefusal;
+
+        const savedAllocMeta = batchAllocationMetadata(
+          priced.map((p) => ({ invoiceId: p.invoice.id, cents: p.amount_cents })),
+        );
+
         const issued = await issueDraftsForCharge(drafts);
         let paymentIntent: Stripe.PaymentIntent;
         try {
@@ -3409,15 +3654,20 @@ serve(async (req) => {
             description: priced.length === 1
               ? `Invoice #${priced[0].invoice.invoice_number ?? priced[0].invoice.id.slice(0, 6)}`
               : `Payment across ${priced.length} invoices`,
-            // No allocation list, deliberately: nothing credits this debit
-            // when it settles later (IP-57), so an intent naming invoices would
-            // make auto_charge refuse them as "taken but not recorded" for
-            // thirty days. Without one it refuses only while it clears.
+            // IP-57: carry compact allocation metadata + source so clearing
+            // saved-method bank debits block duplicate charges on these exact
+            // invoices and stripe-webhook credits each allocation on settlement.
             metadata: {
               type: "invoice_payment_batch",
+              source: "collect_payment_saved",
+              company_id: companyId,
               customer_id: payerId,
+              payment_type: savedPm!.payment_type,
               base_amount_cents: String(baseCents),
               surcharge_cents: String(surchargeCents),
+              surcharge_invoice_id: surchargeCents > 0 ? priced[0].invoice.id : "",
+              surcharge_label: feeDescription,
+              ...savedAllocMeta,
             },
           }, {
             // A retried request (network timeout, double submit) must not charge
@@ -3434,11 +3684,25 @@ serve(async (req) => {
           }
           throw chargeErr;
         }
-        // A saved bank account answers "processing" and is booked nowhere here,
-        // so its drafts stay issued. Only a charge that moved nothing gives them
-        // back.
+        // A saved bank account answers "processing" and settles asynchronously
+        // in stripe-webhook, so its drafts stay issued. Only a charge that moved
+        // nothing gives them back.
         if (chargeAttemptLeftNoMoneyInFlight("off_session_payment_intent", { status: paymentIntent.status })) {
           await releaseIssuedDrafts(issued);
+        }
+
+        if (paymentIntent.status === "processing") {
+          return new Response(
+            JSON.stringify({
+              success: true,
+              settled: false,
+              processing: true,
+              status: "processing",
+              amount_cents: totalCents,
+              payment_intent_id: paymentIntent.id,
+            }),
+            { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
         }
 
         if (paymentIntent.status !== "succeeded") {
@@ -3545,6 +3809,14 @@ serve(async (req) => {
       const origin = appUrl();
       const firstInvoice = priced[0].invoice;
       const returnPath = `/invoices/${firstInvoice.id}`;
+
+      // IP-57: refuse before issuing drafts or opening a Checkout session if
+      // any allocated invoice already has a payment clearing or settled-unbooked.
+      const checkoutInFlightRefusal = await refuseIfAnyAllocationInFlight(
+        [sessionStripeId],
+        payer?.email ?? null,
+      );
+      if (checkoutInFlightRefusal) return checkoutInFlightRefusal;
 
       // The session URL stays payable for up to 24 hours and writes nothing to
       // the invoice until the webhook, so its drafts are issued first and stay

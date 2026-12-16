@@ -9,12 +9,15 @@
 import { compressImage } from "@/lib/image-compress";
 import { uploadLocationPhoto, type UploadLocationPhotoOpts } from "@/lib/upload-location-photo";
 import { Capacitor } from "@capacitor/core";
+import { Filesystem, Directory } from "@capacitor/filesystem";
 import {
   isNativeQueueAvailable,
   enqueueNativePhoto,
   flushNativeQueue,
   initNativePhotoQueue,
   countNativeQueue,
+  listNativeQueue,
+  isGivenUp,
   subscribeNativeQueue,
   isMissingPluginError,
   disableNativeQueue,
@@ -104,8 +107,12 @@ function tx<T>(mode: IDBTransactionMode, fn: (s: IDBObjectStore) => IDBRequest<T
       new Promise<T>((resolve, reject) => {
         const t = db.transaction(STORE, mode);
         const req = fn(t.objectStore(STORE));
-        req.onsuccess = () => resolve(req.result);
+        let result: T;
+        req.onsuccess = () => { result = req.result; };
         req.onerror = () => reject(req.error);
+        t.oncomplete = () => resolve(result);
+        t.onerror = () => reject(t.error ?? req.error);
+        t.onabort = () => reject(t.error ?? new Error("Photo could not be saved on this device."));
       })
   );
 }
@@ -143,7 +150,11 @@ export async function listPhotoOps(): Promise<PhotoOp[]> {
 async function putOp(op: PhotoOp) { await tx("readwrite", (s) => s.put(op)); await notify(); }
 async function removeOp(id: string) { await tx("readwrite", (s) => s.delete(id)); await notify(); }
 
-export async function discardPhotoOp(id: string) { await removeOp(id); }
+export async function discardPhotoOp(id: string) {
+  const op = (await listPhotoOps()).find((o) => o.id === id);
+  if (op) releasePhotoHash(op.opts.locationId ?? op.opts.uploadedBy, op.opts.contentHash);
+  await removeOp(id);
+}
 
 /** Wipe every queued photo op. Called on sign-out so queued photos (customer-identifiable bytes) never outlive the session. */
 export async function clearAllPhotoOps() {
@@ -167,10 +178,10 @@ export async function retryPhotoOp(id: string): Promise<boolean> {
     );
     const r = await uploadLocationPhoto(file, op.opts);
     if (r) { await removeOp(op.id); return true; }
-    await putOp({ ...op, attempts: op.attempts + 1, lastError: "Upload failed" });
+    await putOp({ ...op, attempts: 1, nextAttemptAt: 0, lastError: "Upload failed" });
     return false;
   } catch (err: any) {
-    await putOp({ ...op, attempts: op.attempts + 1, lastError: String(err?.message || err) });
+    await putOp({ ...op, attempts: 1, nextAttemptAt: 0, lastError: String(err?.message || err) });
     return false;
   }
 }
@@ -261,6 +272,14 @@ export interface QueuePhotoResult {
  */
 const seenHashes = new Set<string>();
 
+/** Forget a fingerprint so the same frame can be captured again. */
+export function releasePhotoHash(
+  scopeId: string | null | undefined,
+  contentHash: string | null | undefined,
+) {
+  if (scopeId && contentHash) seenHashes.delete(`${scopeId}:${contentHash}`);
+}
+
 /**
  * Upload a photo, parking it in the outbox on transport failure. Only a
  * `queued: true` result means "kept on this device"; `ok: false` is a real
@@ -281,22 +300,22 @@ export async function uploadPhotoWithOutbox(
   const resolvedOpts: UploadLocationPhotoOpts = { ...opts, geo: geo ?? null, contentHash };
 
   const scopeId = opts.locationId ?? opts.uploadedBy;
-  if (contentHash && scopeId) {
-    const key = `${scopeId}:${contentHash}`;
-    if (seenHashes.has(key)) return { ok: true, queued: false, duplicate: true };
+  const dedupeKey = contentHash && scopeId ? `${scopeId}:${contentHash}` : null;
+  if (dedupeKey && contentHash && scopeId) {
+    if (seenHashes.has(dedupeKey)) return { ok: true, queued: false, duplicate: true };
     if (await findDuplicatePhoto(contentHash, scopeId)) {
-      seenHashes.add(key);
+      seenHashes.add(dedupeKey);
       return { ok: true, queued: false, duplicate: true };
     }
-    seenHashes.add(key);
   }
 
   // On device: never attempt a foreground fetch. A weak-signal upload from the
   // webview hangs and then dies when the tech pockets the phone. Hand every
   // photo straight to the native background uploader instead.
-  if (await tryNativeEnqueue(file, resolvedOpts)) return { ok: true, queued: true };
-
-  const dedupeKey = contentHash && scopeId ? `${scopeId}:${contentHash}` : null;
+  if (await tryNativeEnqueue(file, resolvedOpts)) {
+    if (dedupeKey) seenHashes.add(dedupeKey);
+    return { ok: true, queued: true };
+  }
 
   try {
     const r = await uploadLocationPhoto(file, resolvedOpts);
@@ -408,4 +427,212 @@ export function startPhotoOutboxAutoDrain() {
   setInterval(() => {
     void countPhotoOps().then((n) => { if (n > 0) void drainPhotoOutbox(); });
   }, 30_000);
+}
+
+/** A photo is "stuck" once it has been waiting this long without succeeding. */
+export const STUCK_PHOTO_MS = 30 * 60 * 1000;
+
+export interface StuckPhotoSummary {
+  /** Queued longer than STUCK_PHOTO_MS, or out of automatic retries. */
+  stuck: number;
+  /** Out of automatic retries — nothing happens without a manual retry. */
+  needsAttention: number;
+  /** Oldest queued timestamp (epoch ms) across both queues, or null. */
+  oldestAt: number | null;
+}
+
+/**
+ * Combined health of both queues. Measures native stuck age from `enqueuedAt`
+ * (never EXIF `capturedAt`) so gallery photos taken earlier in the day do not
+ * falsely trigger stuck alarms.
+ */
+export async function summarizeStuckPhotos(): Promise<StuckPhotoSummary> {
+  const now = Date.now();
+  let stuck = 0;
+  let needsAttention = 0;
+  let oldestAt: number | null = null;
+
+  const track = (at: number) => {
+    if (oldestAt === null || at < oldestAt) oldestAt = at;
+  };
+
+  for (const op of await listPhotoOps()) {
+    track(op.createdAt);
+    if (isDeadOp(op)) {
+      needsAttention++;
+      stuck++;
+    } else if (now - op.createdAt > STUCK_PHOTO_MS) {
+      stuck++;
+    }
+  }
+
+  if (isNativeQueueAvailable()) {
+    try {
+      for (const item of await listNativeQueue()) {
+        // Stuck age is measured from enqueue time, not capture time — a photo
+        // taken hours ago from the gallery and uploaded now isn't stuck.
+        const at = item.enqueuedAt ?? Math.min(Date.parse(item.capturedAt) || now, now);
+        track(at);
+        if (isGivenUp(item)) {
+          needsAttention++;
+          stuck++;
+        } else if (now - at > STUCK_PHOTO_MS) {
+          stuck++;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return { stuck, needsAttention, oldestAt };
+}
+
+/** How many photos from this visit are still waiting to upload. */
+export async function countQueuedPhotosForVisit(visitId: string): Promise<number> {
+  let n = 0;
+  try {
+    n += (await listPhotoOps()).filter((o) => o.opts.visitId === visitId).length;
+  } catch {
+    /* ignore */
+  }
+  if (isNativeQueueAvailable()) {
+    try {
+      n += (await listNativeQueue()).filter((i) => i.opts.visitId === visitId).length;
+    } catch {
+      /* ignore */
+    }
+  }
+  return n;
+}
+
+/**
+ * Queued (not yet uploaded) photo counts keyed by visitId across both queues.
+ */
+export async function queuedPhotosByVisit(): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  const add = (visitId: string | undefined | null) => {
+    if (!visitId) return;
+    counts[visitId] = (counts[visitId] || 0) + 1;
+  };
+  try {
+    (await listPhotoOps()).forEach((o) => add(o.opts.visitId));
+  } catch {
+    /* ignore */
+  }
+  if (isNativeQueueAvailable()) {
+    try {
+      (await listNativeQueue()).forEach((i) => add(i.opts.visitId));
+    } catch {
+      /* ignore */
+    }
+  }
+  return counts;
+}
+
+/** One queued photo, in the shape the per-stop photo strip renders. */
+export interface QueuedPhotoItem {
+  id: string;
+  source: "web" | "native";
+  state: "uploading" | "waiting" | "retrying" | "attention";
+  createdAt: number;
+  attempts: number;
+  lastError?: string | null;
+  nextAttemptAt?: number | null;
+  progress?: number | null;
+  previewUrl?: string | null;
+}
+
+export interface QueuedPhotoScope {
+  visitId?: string | null;
+  workOrderId?: string | null;
+  requestId?: string | null;
+  jobId?: string | null;
+  locationId?: string | null;
+  /** When true, return every queued photo across the entire app. */
+  all?: boolean;
+}
+
+function matchesScope(opts: UploadLocationPhotoOpts, scope: QueuedPhotoScope): boolean {
+  if (scope.all) return true;
+  if (scope.visitId) return opts.visitId === scope.visitId;
+  if (scope.workOrderId) return opts.workOrderId === scope.workOrderId;
+  if (scope.requestId) return opts.workOrderId === scope.requestId;
+  if (scope.jobId) return opts.jobId === scope.jobId;
+  if (scope.locationId) return opts.locationId === scope.locationId;
+  return false;
+}
+
+async function nativePreviewUrl(localPath: string): Promise<string | null> {
+  try {
+    const { uri } = await Filesystem.getUri({ path: localPath, directory: Directory.Data });
+    return uri ? Capacitor.convertFileSrc(uri) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Per-photo state for a stop, work order, job, pool, or the whole app.
+ * Caller owns any object URLs returned for web items — revoke them on unmount.
+ */
+export async function listQueuedPhotosForScope(scope: QueuedPhotoScope): Promise<QueuedPhotoItem[]> {
+  const now = Date.now();
+  const out: QueuedPhotoItem[] = [];
+
+  try {
+    for (const op of await listPhotoOps()) {
+      if (!matchesScope(op.opts, scope)) continue;
+      out.push({
+        id: op.id,
+        source: "web",
+        state: isDeadOp(op)
+          ? "attention"
+          : op.nextAttemptAt && op.nextAttemptAt > now
+            ? "retrying"
+            : "waiting",
+        createdAt: op.createdAt,
+        attempts: op.attempts,
+        lastError: op.lastError ?? null,
+        nextAttemptAt: op.nextAttemptAt ?? null,
+        previewUrl: op.blob ? URL.createObjectURL(op.blob) : null,
+      });
+    }
+  } catch {
+    /* ignore */
+  }
+
+  if (isNativeQueueAvailable()) {
+    try {
+      for (const item of await listNativeQueue()) {
+        if (!matchesScope(item.opts, scope)) continue;
+        out.push({
+          id: item.id,
+          source: "native",
+          state: isGivenUp(item)
+            ? "attention"
+            : item.status === "uploading"
+              ? "uploading"
+              : item.nextAttemptAt && item.nextAttemptAt > now
+                ? "retrying"
+                : "waiting",
+          createdAt: item.enqueuedAt ?? (Date.parse(item.capturedAt) || now),
+          attempts: item.attempts,
+          lastError: item.lastError ?? null,
+          nextAttemptAt: item.nextAttemptAt ?? null,
+          progress: item.progress ?? null,
+          previewUrl: await nativePreviewUrl(item.localPath),
+        });
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return out.sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/** Per-photo state for one visit. Caller owns web object URLs — revoke on unmount. */
+export async function listQueuedPhotosForVisit(visitId: string): Promise<QueuedPhotoItem[]> {
+  return listQueuedPhotosForScope({ visitId });
 }

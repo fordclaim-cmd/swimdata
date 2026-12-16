@@ -77,8 +77,11 @@ Deno.serve(async (req) => {
       console.error("[list-users] auth.admin.listUsers failed:", listRes.error.message);
     }
     const authUsers = listRes.data?.users ?? [];
+    type AuthUser = (typeof authUsers)[number];
 
-    const userMap = new Map(authUsers?.filter(u => tenantUserIds.has(u.id)).map(u => [u.id, u]) || []);
+    const userMap = new Map<string, AuthUser>(
+      authUsers.filter((u) => tenantUserIds.has(u.id)).map((u) => [u.id, u]),
+    );
     const roleMap = new Map<string, string[]>();
     roles?.forEach(r => {
       const existing = roleMap.get(r.user_id) || [];

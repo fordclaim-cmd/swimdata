@@ -1,4 +1,5 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.112.4'
+import { clientIp, enforceRateLimits, rateLimitedResponse } from '../_shared/rate-limit.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -68,6 +69,16 @@ Deno.serve(async (req) => {
   }
 
   const supabase = createClient(supabaseUrl, supabaseServiceKey)
+
+  const rl = await enforceRateLimits(supabase, [
+    { scope: 'handle-email-unsubscribe:ip', identity: clientIp(req), limit: 30, windowSeconds: 60 },
+    { scope: 'handle-email-unsubscribe:ip:hour', identity: clientIp(req), limit: 300, windowSeconds: 3600 },
+    { scope: 'handle-email-unsubscribe:token', identity: token, limit: 15, windowSeconds: 60 },
+  ])
+  if (!rl.allowed) {
+    console.warn('[handle-email-unsubscribe] rate limited', { rule: rl.rejectedBy })
+    return rateLimitedResponse(rl, corsHeaders)
+  }
 
   // Look up the token
   const { data: tokenRecord, error: lookupError } = await supabase
