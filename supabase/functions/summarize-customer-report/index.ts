@@ -1,7 +1,8 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.112.4";
 import { aiConfig, aiEndpoint, aiHeaders } from "../_shared/ai.ts";
-import { publishableKey } from "../_shared/anon-key.ts";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { enforceRateLimits, rateLimitedResponse } from "../_shared/rate-limit.ts";
+import { parseTenantStoragePath } from "../_shared/storage-path.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -28,72 +29,87 @@ serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader?.startsWith("Bearer ")) return json({ error: "Unauthorized" }, 401);
-
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const anonKey = publishableKey();
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-
-    const userClient = createClient(supabaseUrl, anonKey, {
-      global: { headers: { Authorization: authHeader } },
+    const caller = await requireTenant(req, {
+      roles: ["owner", "dispatcher", "office"],
     });
-    const token = authHeader.replace("Bearer ", "");
-    const { data: claimsData, error: claimsError } = await userClient.auth.getClaims(token);
-    if (claimsError || !claimsData?.claims) return json({ error: "Unauthorized" }, 401);
+    const admin = caller.supabase;
+    const companyId = caller.companyId;
+
+    const rl = await enforceRateLimits(admin, [
+      { scope: "summarize-customer-report:user", identity: caller.userId, limit: 20, windowSeconds: 3600 },
+      { scope: "summarize-customer-report:company", identity: companyId, limit: 100, windowSeconds: 3600 },
+    ]);
+    if (!rl.allowed) {
+      return rateLimitedResponse(rl, corsHeaders);
+    }
 
     const { report_id } = await req.json();
     if (!report_id || typeof report_id !== "string") return json({ error: "report_id required" }, 400);
 
     if (!aiConfig()) throw new Error("AI_API_KEY not configured");
 
-    const admin = createClient(supabaseUrl, serviceKey);
-
-    // The caller must be able to see the report (RLS-scoped read).
-    //
-    // This read IS the tenant gate: everything after it runs on `admin`, which
-    // is the service role and bypasses RLS entirely. A discarded error made
-    // `visible` null and produced a 404 — the safe direction, but it tells the
-    // user their report does not exist when it does, and hides a broken read
-    // behind the most ordinary response this function has. The failure is not
-    // report-dependent, so a 500 discloses nothing a 404 didn't.
-    const { data: visible, error: visibleErr } = await userClient
-      .from("customer_reports")
-      .select("id")
-      .eq("id", report_id)
-      .maybeSingle();
-    if (visibleErr) {
-      console.error("summarize-customer-report: visibility check failed", { report_id, error: visibleErr });
-      return json({ error: "Could not verify access to this report" }, 500);
-    }
-    if (!visible) return json({ error: "Report not found" }, 404);
-
-    // Access is already settled above; this is the fetch. A discarded error
-    // still reported "Report not found", so a broken read looked like a
-    // deleted report and the user deleted nothing.
+    // Fetch report scoped strictly to caller.companyId.
     const { data: report, error: reportErr } = await admin
       .from("customer_reports")
       .select("id, title, report_type, source, performed_by, report_date, notes, file_path, file_name, mime_type")
       .eq("id", report_id)
+      .eq("company_id", companyId)
       .maybeSingle();
     if (reportErr) {
-      console.error("summarize-customer-report: report fetch failed", { report_id, error: reportErr });
+      console.error("summarize-customer-report: report fetch failed", { report_id, companyId, error: reportErr });
       return json({ error: "Could not load the report" }, 500);
     }
     if (!report) return json({ error: "Report not found" }, 404);
     if (!report.file_path) return json({ error: "Report has no attachment" }, 400);
 
-    await admin.from("customer_reports").update({ ai_status: "pending", ai_error: null }).eq("id", report_id);
+    const parsedPath = parseTenantStoragePath(
+      report.file_path,
+      companyId,
+      ["customer-reports"],
+      { defaultBucket: "customer-reports" },
+    );
+    if (!parsedPath) {
+      console.warn("[summarize-customer-report] rejecting unsafe or cross-tenant file_path", {
+        report_id,
+        companyId,
+      });
+      const { error: badPathErr } = await admin
+        .from("customer_reports")
+        .update({ ai_status: "failed", ai_error: "Invalid attachment path" })
+        .eq("id", report_id)
+        .eq("company_id", companyId);
+      if (badPathErr) console.error("summarize-customer-report: failed to record bad path status", badPathErr);
+      return json({ error: "Invalid attachment path" }, 400);
+    }
 
-    const { data: blob, error: dlErr } = await admin.storage.from("customer-reports").download(report.file_path);
+    const { error: pendingErr } = await admin
+      .from("customer_reports")
+      .update({ ai_status: "pending", ai_error: null })
+      .eq("id", report_id)
+      .eq("company_id", companyId);
+    if (pendingErr) console.error("summarize-customer-report: failed to mark pending", pendingErr);
+
+    const { data: blob, error: dlErr } = await admin.storage
+      .from(parsedPath.bucket)
+      .download(parsedPath.path);
     if (dlErr || !blob) {
-      await admin.from("customer_reports").update({ ai_status: "failed", ai_error: "Could not read the attachment" }).eq("id", report_id);
+      const { error: dlFailErr } = await admin
+        .from("customer_reports")
+        .update({ ai_status: "failed", ai_error: "Could not read the attachment" })
+        .eq("id", report_id)
+        .eq("company_id", companyId);
+      if (dlFailErr) console.error("summarize-customer-report: failed to mark download error", dlFailErr);
       return json({ error: "Could not read the attachment" }, 500);
     }
 
     const bytes = new Uint8Array(await blob.arrayBuffer());
     if (bytes.length === 0) {
-      await admin.from("customer_reports").update({ ai_status: "failed", ai_error: "Attachment is empty" }).eq("id", report_id);
+      const { error: emptyErr } = await admin
+        .from("customer_reports")
+        .update({ ai_status: "failed", ai_error: "Attachment is empty" })
+        .eq("id", report_id)
+        .eq("company_id", companyId);
+      if (emptyErr) console.error("summarize-customer-report: failed to mark empty attachment", emptyErr);
       return json({ error: "Attachment is empty" }, 400);
     }
     const mime = report.mime_type || blob.type || "application/pdf";
@@ -167,14 +183,24 @@ serve(async (req) => {
           ? "AI credits exhausted. Add funds in Settings > Workspace > Usage."
           : "The AI could not read this document.";
       console.error("AI gateway error", status, await aiRes.text());
-      await admin.from("customer_reports").update({ ai_status: "failed", ai_error: msg }).eq("id", report_id);
+      const { error: aiFailErr } = await admin
+        .from("customer_reports")
+        .update({ ai_status: "failed", ai_error: msg })
+        .eq("id", report_id)
+        .eq("company_id", companyId);
+      if (aiFailErr) console.error("summarize-customer-report: failed to mark AI error", aiFailErr);
       return json({ error: msg }, status === 429 || status === 402 ? status : 500);
     }
 
     const aiData = await aiRes.json();
     const args = aiData.choices?.[0]?.message?.tool_calls?.[0]?.function?.arguments;
     if (!args) {
-      await admin.from("customer_reports").update({ ai_status: "failed", ai_error: "No summary returned" }).eq("id", report_id);
+      const { error: noSumErr } = await admin
+        .from("customer_reports")
+        .update({ ai_status: "failed", ai_error: "No summary returned" })
+        .eq("id", report_id)
+        .eq("company_id", companyId);
+      if (noSumErr) console.error("summarize-customer-report: failed to mark empty summary", noSumErr);
       return json({ error: "No summary returned" }, 500);
     }
     const parsed = JSON.parse(args);
@@ -189,12 +215,16 @@ serve(async (req) => {
         ai_generated_at: new Date().toISOString(),
       })
       .eq("id", report_id)
+      .eq("company_id", companyId)
       .select("id, ai_summary, ai_key_points, ai_status")
       .single();
     if (upErr) throw upErr;
 
     return json({ status: "complete", result: row });
   } catch (e) {
+    if (e instanceof TenantAuthError) {
+      return json({ error: e.message }, e.status);
+    }
     console.error("summarize-customer-report error:", e);
     return json({ error: "An internal error occurred" }, 500);
   }

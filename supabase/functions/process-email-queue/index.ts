@@ -1,5 +1,5 @@
 import { sendViaResend } from '../_shared/email-resend.ts'
-import { createClient } from 'npm:@supabase/supabase-js@2.112.4'
+import { createClient, type SupabaseClient } from 'npm:@supabase/supabase-js@2.112.4'
 
 const MAX_RETRIES = 5
 const DEFAULT_BATCH_SIZE = 10
@@ -54,19 +54,22 @@ function parseJwtClaims(token: string): Record<string, unknown> | null {
 
 // Move a message to the dead letter queue and log the reason.
 async function moveToDlq(
-  supabase: ReturnType<typeof createClient>,
+  supabase: SupabaseClient,
   queue: string,
   msg: { msg_id: number; message: Record<string, unknown> },
   reason: string
 ): Promise<void> {
   const payload = msg.message
-  await supabase.from('email_send_log').insert({
+  const { error: logError } = await supabase.from('email_send_log').insert({
     message_id: payload.message_id,
     template_name: (payload.label || queue) as string,
     recipient_email: payload.to,
     status: 'dlq',
     error_message: reason,
   })
+  if (logError) {
+    console.error('Failed to log DLQ status', { queue, msg_id: msg.msg_id, reason, error: logError })
+  }
   const { error } = await supabase.rpc('move_to_dlq', {
     source_queue: queue,
     dlq_name: `${queue}_dlq`,

@@ -58,6 +58,12 @@ export interface NativeQueueItem {
   mediaType: "photo" | "video";
   opts: UploadLocationPhotoOpts;
   capturedAt: string;
+  /**
+   * Epoch ms when the photo entered the upload queue. `capturedAt` comes from
+   * EXIF/file mtime and can be hours old at upload time, so stuck-age checks
+   * must use this, not capturedAt, or fresh uploads flash as "stuck".
+   */
+  enqueuedAt?: number;
   lat: number | null;
   lng: number | null;
   status: "pending" | "uploading" | "error";
@@ -71,6 +77,11 @@ export interface NativeQueueItem {
   lastError?: string;
   /** One free re-mint after a 401/403 before we fall back to backoff. */
   authRetried?: boolean;
+  /**
+   * The bytes are confirmed in the bucket; only the database row is missing.
+   * Retries must NOT re-upload the file — they only replay the row insert.
+   */
+  storageDone?: boolean;
 }
 
 /**
@@ -116,6 +127,15 @@ export class DuplicatePhotoError extends Error {
 
 export function isDuplicateCaptureError(err: unknown): boolean {
   return err instanceof DuplicatePhotoError;
+}
+
+/**
+ * Retries are exhausted — the photo is still on the phone but nothing will
+ * happen automatically. It must be shown as "Needs attention", never as a
+ * quietly-retrying item.
+ */
+export function isGivenUp(item: NativeQueueItem): boolean {
+  return item.attempts >= MAX_ATTEMPTS;
 }
 
 /* ------------------------------------------------------------------ */
@@ -265,6 +285,7 @@ async function enqueueBlob(
     mediaType: isVideo ? "video" : "photo",
     opts: { ...opts, geo },
     capturedAt,
+    enqueuedAt: Date.now(),
     lat: geo?.lat ?? null,
     lng: geo?.lng ?? null,
     status: "pending",
@@ -481,6 +502,45 @@ async function writeRow(item: NativeQueueItem): Promise<boolean> {
   return true;
 }
 
+/**
+ * Launch / resume reconciliation.
+ *
+ * A photo whose bytes reached the bucket while backgrounded without delivering
+ * the JS completion event (or after an app kill / event loss) would otherwise
+ * sit in the queue re-uploading forever. Ask storage directly: if the object
+ * is already there, flip `storageDone` so the next flush writes only the
+ * missing database row.
+ */
+export async function reconcileQueueWithStorage(): Promise<void> {
+  if (typeof supabase.storage?.from !== "function") return;
+  const items = (await readQueue()).filter((i) => !i.storageDone && i.status !== "uploading");
+  if (items.length === 0) return;
+  const confirmed: string[] = [];
+  for (const item of items) {
+    const slash = item.storagePath.lastIndexOf("/");
+    if (slash <= 0) continue;
+    const folder = item.storagePath.slice(0, slash);
+    const name = item.storagePath.slice(slash + 1);
+    try {
+      const { data, error } = await supabase.storage
+        .from(BUCKET)
+        .list(folder, { search: name, limit: 1 });
+      if (error) continue;
+      if (data?.some((o) => o.name === name)) confirmed.push(item.id);
+    } catch {
+      /* offline — try again on next launch/resume */
+    }
+  }
+  if (confirmed.length === 0) return;
+  await mutate((list) =>
+    list.map((i) =>
+      confirmed.includes(i.id)
+        ? { ...i, storageDone: true, status: "pending" as const, nextAttemptAt: 0, attempts: 0 }
+        : i,
+    ),
+  );
+}
+
 /* ------------------------------------------------------------------ */
 /* Flush                                                               */
 /* ------------------------------------------------------------------ */
@@ -518,10 +578,29 @@ export async function flushNativeQueue(): Promise<void> {
       ),
     );
 
-    // Mint the JWT at flush time: a photo queued at 8am and sent at 2pm needs
-    // a 2pm token.
-    const { data: sess, error: sessError } = await supabase.auth.getSession();
+    // Mint a fresh JWT at flush time: a photo queued at 8am and sent at 2pm
+    // needs a 2pm token. If the cached token is expired/expiring soon and we're
+    // online, proactively refresh before handing off to the OS uploader.
+    const { data: initialSess, error: sessError } = await supabase.auth.getSession();
     if (sessError) console.error("Couldn't read session", sessError);
+    let sess = initialSess;
+    const expiresAtMs = (sess.session?.expires_at ?? 0) * 1000;
+    if (
+      !offline &&
+      sess.session &&
+      expiresAtMs > 0 &&
+      expiresAtMs - Date.now() < 60_000 &&
+      typeof supabase.auth.refreshSession === "function"
+    ) {
+      try {
+        const { data: refreshed, error: refreshError } = await supabase.auth.refreshSession();
+        if (!refreshError && refreshed?.session) {
+          sess = { session: refreshed.session };
+        }
+      } catch {
+        /* fall back to existing session */
+      }
+    }
     const token = sess.session?.access_token;
     if (!token) return;
 
@@ -537,6 +616,34 @@ export async function flushNativeQueue(): Promise<void> {
 
     for (const item of ready) {
       try {
+        // Bytes already in the bucket — only the row write is missing. Replay
+        // just the row so a rejected insert never re-uploads the file.
+        if (item.storageDone) {
+          const rowOk = await writeRow(item);
+          if (rowOk) {
+            await deleteLocal(item.localPath);
+            await mutate((list) => list.filter((i) => i.id !== item.id));
+          } else {
+            const attempts = item.attempts + 1;
+            const dead = attempts >= MAX_ATTEMPTS;
+            await mutate((list) =>
+              list.map((i) =>
+                i.id === item.id
+                  ? {
+                      ...i,
+                      status: "error" as const,
+                      attempts,
+                      nextAttemptAt: Date.now() + backoff(attempts),
+                      lastError: dead
+                        ? "Photo saved to storage but its record failed after repeated attempts"
+                        : "Saved to storage, saving details…",
+                    }
+                  : i,
+              ),
+            );
+          }
+          continue;
+        }
         const { uri } = await Filesystem.getUri({ path: item.localPath, directory: Directory.Data });
         const { id: uploadId } = await Uploader.startUpload({
           filePath: uri,
@@ -627,16 +734,22 @@ async function handleEvent(event: any) {
       ),
     );
     if (event.eventId) { try { await Uploader.acknowledgeEvent({ eventId: event.eventId }); } catch { /* ignore */ } }
+    if (authFail && typeof supabase.auth.refreshSession === "function") {
+      try {
+        const { error: refreshErr } = await supabase.auth.refreshSession();
+        if (refreshErr) console.error("Session refresh failed:", refreshErr);
+      } catch {
+        /* ignore */
+      }
+    }
     void flushNativeQueue();
     return;
   }
 
   // 2xx: write the row first. If it fails we deliberately do NOT acknowledge,
   // so the plugin replays this event on the next launch and we try again.
-  // The failure also counts toward MAX_ATTEMPTS with exponential backoff:
-  // without that accounting, a permanent row failure (deleted visit's FK,
-  // policy change) passed the ready-filter on EVERY flush and re-uploaded
-  // the bytes forever.
+  // Also record storageDone so flush retries only the row write without
+  // re-uploading the bytes.
   const rowOk = await writeRow(item);
   if (!rowOk) {
     const attempts = (item.attempts ?? 0) + 1;
@@ -647,6 +760,9 @@ async function handleEvent(event: any) {
           ? {
               ...i,
               attempts,
+              storageDone: true,
+              uploadId: undefined,
+              startedAt: undefined,
               status: "error" as const,
               nextAttemptAt: Date.now() + backoff(attempts),
               lastError: dead
@@ -679,6 +795,10 @@ export async function initNativePhotoQueue(): Promise<void> {
   // Rescue photos captured but never assigned before the app died.
   try { await adoptOrphanStaged(); } catch { /* best effort */ }
 
+  // Recover photos whose OS background upload succeeded without delivering the
+  // JS completion event.
+  try { await reconcileQueueWithStorage(); } catch { /* best effort */ }
+
   // Register the upload listener FIRST: the plugin replays completed/failed
   // events that landed while the app was closed, and that replay is how a
   // photo that uploaded at 2pm gets its database row at 4pm.
@@ -689,13 +809,28 @@ export async function initNativePhotoQueue(): Promise<void> {
   }
 
   try {
-    await Network.addListener("networkStatusChange", (s) => { if (s.connected) void flushNativeQueue(); });
+    await Network.addListener("networkStatusChange", (s) => {
+      if (!s.connected) return;
+      // Signal just returned: clear backoff timers & one-shot auth flags on
+      // waiting error items so dead-zone photos drain immediately.
+      void mutate((list) =>
+        list.map((i) =>
+          i.status === "error" && i.attempts < MAX_ATTEMPTS
+            ? { ...i, status: "pending" as const, nextAttemptAt: 0, authRetried: false }
+            : i,
+        ),
+      ).then(() => { void flushNativeQueue(); });
+    });
   } catch { /* ignore */ }
 
   try {
     const { App } = await import("@capacitor/app");
-    await App.addListener("appStateChange", ({ isActive }) => { if (isActive) void flushNativeQueue(); });
-    await App.addListener("resume", () => { void flushNativeQueue(); });
+    await App.addListener("appStateChange", ({ isActive }) => {
+      if (isActive) void reconcileQueueWithStorage().then(() => flushNativeQueue());
+    });
+    await App.addListener("resume", () => {
+      void reconcileQueueWithStorage().then(() => flushNativeQueue());
+    });
   } catch { /* ignore */ }
 
   setInterval(() => { void flushNativeQueue(); }, 30_000);

@@ -2,6 +2,7 @@ import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 import { appUrl } from "../_shared/app-url.ts";
 import { newPortalToken, portalTokenExpiry, portalTokenIsLive } from "../_shared/portal-token.ts";
 import { pickSenderNumber, resolveOpenPhoneKey } from "../_shared/openphone.ts";
+import { isRecipientOnFile, loadCustomerRecipientsOnFile } from "../_shared/recipients.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -110,7 +111,7 @@ Deno.serve(async (req) => {
     if (!customerId) return json({ error: "Document has no customer" }, 400);
 
     const { data: customer, error: customerErr } = await supabase
-      .from("customers").select("phone").eq("id", customerId)
+      .from("customers").select("phone, alt_phone").eq("id", customerId)
       .eq("company_id", caller.companyId).maybeSingle();
     // DANGEROUS. What this function texts is a client_portal_tokens link -- a
     // bearer credential to the customer's whole portal. A discarded error made
@@ -126,6 +127,29 @@ Deno.serve(async (req) => {
         error: customerErr,
       });
       return json({ error: "Could not verify the customer's phone number; nothing was sent" }, 502);
+    }
+
+    if (phoneOverride) {
+      const { onFile, error: recErr } = await loadCustomerRecipientsOnFile(
+        supabase,
+        caller.companyId,
+        customerId,
+        customer,
+      );
+      if (recErr || !onFile) {
+        console.error("[send-document-sms] customer contacts lookup failed", {
+          customerId,
+          companyId: caller.companyId,
+          error: recErr,
+        });
+        return json({ error: "Could not verify the customer's contacts; nothing was sent" }, 502);
+      }
+      if (!isRecipientOnFile("phone", phoneOverride, onFile)) {
+        return json(
+          { error: "Recipient phone number must be on file for this customer (add it to customer contacts first)" },
+          400,
+        );
+      }
     }
 
     const rawPhone = phoneOverride || customer?.phone || "";

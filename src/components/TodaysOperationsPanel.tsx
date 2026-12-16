@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
@@ -45,8 +45,6 @@ const MAX_STOP_MINUTES = 90;
 
 /** PostgREST puts the id list in the URL; keep each `in()` comfortably short. */
 const PHOTO_ID_CHUNK = 150;
-
-type Tech = { user_id: string; full_name: string };
 
 const ROUTE_TYPES = new Set([
   "weekly_maintenance",
@@ -173,12 +171,7 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
   const dateStr = format(today, "yyyy-MM-dd");
   const showingToday = isTodayFn(today);
 
-  const [techs, setTechs] = useState<Tech[]>([]);
-  const [visits, setVisits] = useState<Stop[]>([]);
-  const [loading, setLoading] = useState(true);
   const [expanded, setExpanded] = useState<string | null>(null);
-  /** `${kind}:${id}` → photos on that stop. Only populated when the flag is on. */
-  const [photoCounts, setPhotoCounts] = useState<Map<string, number> | null>(null);
 
   // The company's call, off by default. The settings tab invalidates
   // ["company-settings"] on save, which this key sits under.
@@ -195,11 +188,11 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
     },
   });
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      const [tRes, vRes, jRes, rRes] = await Promise.all([
-        supabase.from("profiles").select("user_id, full_name").order("full_name"),
+  const { data: visits = [], isLoading: loading } = useQuery<Stop[]>({
+    queryKey: ["todays-operations", dateStr],
+    staleTime: 60 * 1000,
+    queryFn: async () => {
+      const [vRes, jRes, rRes] = await Promise.all([
         supabase
           .from("visits")
           .select(
@@ -232,8 +225,9 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
           .eq("scheduled_date", dateStr)
           .not("status", "in", "(closed,cancelled)"),
       ]);
-      if (cancelled) return;
-      setTechs((tRes.data || []) as Tech[]);
+      if (vRes.error) throw vRes.error;
+      if (jRes.error) throw jRes.error;
+      if (rRes.error) throw rRes.error;
 
       const visitStops: Stop[] = ((vRes.data || []) as any[]).map((v) => ({
         id: v.id,
@@ -309,50 +303,41 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
         typeLabel: "Work order",
       }));
 
-      setVisits([...visitStops, ...jobStops, ...requestStops]);
-      setLoading(false);
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [dateStr]);
+      return [...visitStops, ...jobStops, ...requestStops];
+    },
+  });
 
-  // Photo tallies, only when the company asked for them. A separate effect so
-  // flipping the setting never refetches the day, and a day change never waits
-  // on the photo count.
-  useEffect(() => {
-    if (!flagMissingPhotos) {
-      setPhotoCounts(null);
-      return;
-    }
-    if (visits.length === 0) {
-      setPhotoCounts(new Map());
-      return;
-    }
-    let cancelled = false;
-    (async () => {
+  // Photo tallies, only when the company asked for them. Kept in its own query
+  // so flipping the setting never refetches the day, and a day change never
+  // blocks on the photo count.
+  const stopIdsKey = useMemo(
+    () => visits.map((v) => `${v.kind}:${v.id}`).join(","),
+    [visits],
+  );
+  const { data: photoCounts = null } = useQuery<Map<string, number> | null>({
+    queryKey: ["todays-operations-photos", dateStr, stopIdsKey],
+    enabled: flagMissingPhotos,
+    staleTime: 60 * 1000,
+    queryFn: async () => {
+      if (visits.length === 0) return new Map<string, number>();
       try {
         const [byVisit, byJob, byRequest] = await Promise.all([
           countPhotos("visit_id", visits.filter((v) => v.kind === "visit").map((v) => v.id)),
           countPhotos("job_id", visits.filter((v) => v.kind === "job").map((v) => v.id)),
           countPhotos("request_id", visits.filter((v) => v.kind === "request").map((v) => v.id)),
         ]);
-        if (cancelled) return;
         const merged = new Map<string, number>();
         byVisit.forEach((n, id) => merged.set(`visit:${id}`, n));
         byJob.forEach((n, id) => merged.set(`job:${id}`, n));
         byRequest.forEach((n, id) => merged.set(`request:${id}`, n));
-        setPhotoCounts(merged);
+        return merged;
       } catch (err) {
         // A failed count must not become "every stop is missing a photo".
         console.error("Couldn't count stop photos", err);
-        if (!cancelled) setPhotoCounts(null);
+        return null;
       }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [flagMissingPhotos, visits]);
+    },
+  });
 
   /** True only when the flag is on, the count is known, and the stop is finished with none. */
   const isMissingPhotos = (v: Stop): boolean =>
@@ -374,7 +359,6 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
       if (!groups.has(v.agent_id)) groups.set(v.agent_id, []);
       groups.get(v.agent_id)!.push(v);
     }
-    const techName = new Map(techs.map((t) => [t.user_id, t.full_name || "Unnamed"]));
     return Array.from(groups.entries())
       .map(([id, vs]) => {
         vs.sort((a, b) => {
@@ -405,7 +389,7 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
         const missingPhotos = photoCounts ? vs.filter(isMissingPhotos).length : 0;
         return {
           user_id: id,
-          name: techName.get(id) || "Unnamed",
+          name: techNames[id] || "Unnamed",
           visits: vs,
           routeStops: routeStops.length,
           workOrders: workOrders.length,
@@ -420,7 +404,7 @@ export default function TodaysOperationsPanel({ date, onBackToToday }: TodaysOpe
       .sort((a, b) => a.name.localeCompare(b.name));
     // isMissingPhotos closes over photoCounts, which is in the list.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visits, techs, dateStr, photoCounts]);
+  }, [visits, techNames, dateStr, photoCounts]);
 
   const totalStops = visits.length;
   const isRouteStop = (v: Stop) => v.kind === "visit" && ROUTE_TYPES.has(v.visit_type || "");

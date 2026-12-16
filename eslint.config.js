@@ -51,6 +51,13 @@ export default tseslint.config(
   },
 
   {
+    // Playwright's fixture API passes a callback argument named `use`, which
+    // eslint-plugin-react-hooks flags as React's `use()` hook called outside a
+    // component. E2E specs and fixtures contain no React components.
+    files: ["e2e/**/*.{ts,tsx}"],
+    rules: { "react-hooks/rules-of-hooks": "off" },
+  },
+  {
     // Legacy CRM app code still carries pre-typing-era any casts; surface them
     // as warnings so the lint gate measures new code while debt is paid down.
     files: ["src/**/*.{ts,tsx}"],

@@ -2,6 +2,7 @@ import * as React from 'npm:react@18.3.1'
 import { renderAsync } from 'npm:@react-email/components@0.0.22'
 import { createClient } from 'npm:@supabase/supabase-js@2.112.4'
 import { verifyStandardWebhook, WebhookVerificationError } from '../_shared/standard-webhooks.ts'
+import { constantTimeEqual } from '../_shared/secret.ts'
 import { SignupEmail } from '../_shared/email-templates/signup.tsx'
 import { InviteEmail } from '../_shared/email-templates/invite.tsx'
 import { MagicLinkEmail } from '../_shared/email-templates/magic-link.tsx'
@@ -109,7 +110,8 @@ async function handlePreview(req: Request): Promise<Response> {
   // should be off by default, not open by default.
   const previewSecret = Deno.env.get('EMAIL_PREVIEW_SECRET')
   const authHeader = req.headers.get('Authorization')
-  if (!previewSecret || authHeader !== `Bearer ${previewSecret}`) {
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null
+  if (!constantTimeEqual(token, previewSecret)) {
     return new Response(JSON.stringify({ error: 'Not found' }), {
       status: 404,
       headers: { ...previewCorsHeaders, 'Content-Type': 'application/json' },

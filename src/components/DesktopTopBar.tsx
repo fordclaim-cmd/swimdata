@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { lazy, Suspense, useState, useRef, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { Search, Users, Waves, X, User as UserIcon, LogOut, Bell, Plus } from "lucide-react";
 import { visibleCreateActions } from "@/lib/create-actions";
@@ -6,6 +6,7 @@ import { sanitizeOrFilterTerm } from "@/lib/postgrest-search";
 import { supabase } from "@/integrations/supabase/client";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/useAuth";
+import { useIsMobile } from "@/hooks/use-mobile";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -15,7 +16,21 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { fetchProfile } from "@/lib/pool-data";
-import ActivityFeedSheet from "@/components/ActivityFeedSheet";
+
+const ActivityFeedSheet = lazy(() => import("@/components/ActivityFeedSheet"));
+const DesktopCommandPalette = lazy(() => import("@/components/DesktopCommandPalette"));
+
+const ACTIVITY_SEEN_KEY = "onepoler.activity-feed-seen-at";
+
+function readActivitySeenAt(): string {
+  try {
+    const stored = localStorage.getItem(ACTIVITY_SEEN_KEY);
+    if (stored) return stored;
+  } catch {
+    /* ignore */
+  }
+  return new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+}
 
 interface QuickResult {
   id: string;
@@ -44,6 +59,12 @@ const phonePattern = (digits: string) => `%${digits.split("").join("%")}%`;
 type QuickSearch = { results: QuickResult[]; total: number };
 
 export default function DesktopTopBar() {
+  const isMobile = useIsMobile();
+  if (isMobile) return null;
+  return <DesktopTopBarInner />;
+}
+
+function DesktopTopBarInner() {
   const navigate = useNavigate();
   const { user, signOut, role } = useAuth();
   // The role as it is, not cast to a narrower type: the old cast turned a
@@ -52,8 +73,49 @@ export default function DesktopTopBar() {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [feedOpen, setFeedOpen] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [seenAt, setSeenAt] = useState<string>(() => readActivitySeenAt());
   const inputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+
+  // Global Cmd+K / Ctrl+K command palette shortcut on desktop
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const { data: unreadCount = 0 } = useQuery({
+    queryKey: ["topbar-unread-notifications", user?.id, seenAt],
+    enabled: !!user,
+    staleTime: 60 * 1000,
+    refetchInterval: 60 * 1000,
+    refetchIntervalInBackground: false,
+    queryFn: async () => {
+      const { count, error } = await supabase
+        .from("activity_log")
+        .select("id", { count: "exact", head: true })
+        .gt("created_at", seenAt);
+      if (error) throw error;
+      return count ?? 0;
+    },
+  });
+
+  const openNotifications = () => {
+    const now = new Date().toISOString();
+    setSeenAt(now);
+    try {
+      localStorage.setItem(ACTIVITY_SEEN_KEY, now);
+    } catch {
+      /* ignore */
+    }
+    setFeedOpen(true);
+  };
 
   const { data: profile } = useQuery({
     queryKey: ["topbar-profile", user?.id],
@@ -219,9 +281,9 @@ export default function DesktopTopBar() {
               setOpen(true);
             }}
             onFocus={() => setOpen(true)}
-            className="h-9 w-full rounded-full border border-input bg-card pl-4 pr-16 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:border-primary focus-visible:ring-[3px] focus-visible:ring-ring/20 transition-[border-color,box-shadow] duration-150"
+            className="h-9 w-full rounded-full border border-input bg-card pl-4 pr-20 text-sm text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:border-primary focus-visible:ring-[3px] focus-visible:ring-ring/20 transition-[border-color,box-shadow] duration-150"
           />
-          {query && (
+          {query ? (
             <button
               type="button"
               aria-label="Clear search"
@@ -229,6 +291,16 @@ export default function DesktopTopBar() {
               className="absolute right-10 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
             >
               <X className="h-3.5 w-3.5" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setCmdOpen(true)}
+              aria-label="Open command palette"
+              title="Open command palette (⌘K / Ctrl+K)"
+              className="absolute right-9 top-1/2 -translate-y-1/2 rounded border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground hover:text-foreground transition-colors"
+            >
+              ⌘K
             </button>
           )}
           <button
@@ -327,15 +399,23 @@ export default function DesktopTopBar() {
       <div className="flex shrink-0 items-center gap-2">
       {/* Notifications */}
       <button
-        onClick={() => setFeedOpen(true)}
-        aria-label="Notifications"
+        onClick={openNotifications}
+        aria-label={unreadCount > 0 ? `Notifications, ${unreadCount} unread` : "Notifications"}
         title="Notifications"
-        className="h-9 w-9 rounded-full flex items-center justify-center text-foreground hover:bg-muted/60 transition-[transform,background-color] duration-150 active:scale-95 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30"
+        className="relative h-9 w-9 rounded-full flex items-center justify-center text-foreground hover:bg-muted/60 transition-[transform,background-color] duration-150 active:scale-95 focus:outline-none focus-visible:ring-[3px] focus-visible:ring-ring/30"
       >
         <Bell className="h-5 w-5" strokeWidth={2.5} />
+        {unreadCount > 0 && (
+          <span className="absolute -top-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-destructive text-destructive-foreground text-[10px] font-bold leading-[18px] text-center">
+            {unreadCount > 99 ? "99+" : unreadCount}
+          </span>
+        )}
       </button>
 
-      <ActivityFeedSheet open={feedOpen} onOpenChange={setFeedOpen} />
+      <Suspense fallback={null}>
+        {feedOpen && <ActivityFeedSheet open={feedOpen} onOpenChange={setFeedOpen} />}
+        {cmdOpen && <DesktopCommandPalette open={cmdOpen} onOpenChange={setCmdOpen} />}
+      </Suspense>
 
       {/* User avatar menu - always render when authenticated */}
       {user ? (

@@ -12,12 +12,17 @@ import {
   subscribePhotoOutbox,
   drainPhotoOutbox,
   startPhotoOutboxAutoDrain,
+  summarizeStuckPhotos,
+  type StuckPhotoSummary,
 } from "@/lib/photo-outbox";
+
+const NO_STUCK: StuckPhotoSummary = { stuck: 0, needsAttention: 0, oldestAt: null };
 
 export function useOfflineSync() {
   const [isOnline, setIsOnline] = useState(true);
   const [opsLength, setOpsLength] = useState(0);
   const [photoLength, setPhotoLength] = useState(0);
+  const [stuckPhotos, setStuckPhotos] = useState<StuckPhotoSummary>(NO_STUCK);
   const queueLength = opsLength + photoLength;
 
   // Hydrate the pending count from the real outbox and keep it live.
@@ -28,6 +33,18 @@ export function useOfflineSync() {
     const un2 = subscribePhotoOutbox(setPhotoLength);
     return () => { un1(); un2(); };
   }, []);
+
+  // A photo can sit in the queue for hours without any state change, so the
+  // stuck check runs on a timer rather than only on queue mutations.
+  useEffect(() => {
+    let alive = true;
+    const check = () => {
+      void summarizeStuckPhotos().then((s) => { if (alive) setStuckPhotos(s); });
+    };
+    check();
+    const t = setInterval(check, 60_000);
+    return () => { alive = false; clearInterval(t); };
+  }, [photoLength]);
 
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) {
@@ -57,5 +74,15 @@ export function useOfflineSync() {
     return r;
   }, []);
 
-  return { isOnline, queueLength, pendingPhotos: photoLength, enqueue, getQueue, sync };
+  return {
+    isOnline,
+    queueLength,
+    pendingPhotos: photoLength,
+    stuckPhotos: stuckPhotos.stuck,
+    photosNeedingAttention: stuckPhotos.needsAttention,
+    oldestStuckAt: stuckPhotos.oldestAt,
+    enqueue,
+    getQueue,
+    sync,
+  };
 }

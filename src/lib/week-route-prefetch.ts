@@ -36,10 +36,14 @@ import { LOCATION_EMBED, LOCATION_EMBED_NOTES, resolveLocationNames } from "@/li
  */
 const ROUTE_CACHE_VERSION = "v8";
 const MIN_INTERVAL_MS = 10 * 60 * 1000; // don't re-warm more than every 10 min
-let lastRun = 0;
-let inFlight: Promise<void> | null = null;
-let dashboardLastRun = 0;
-let dashboardInFlight: Promise<void> | null = null;
+const TODAY_INTERVAL_MS = 60 * 1000; // today's route may re-warm much more often
+
+/** One lock per scope ("tech-week", "tech-today", ...) so the fast today-only
+ *  pass never blocks (or gets blocked by) the slower whole-week pass. */
+const locks: Record<string, { last: number; p: Promise<void> | null }> = {};
+function lockFor(scope: string) {
+  return (locks[scope] ||= { last: 0, p: null });
+}
 
 /**
  * paginateAll wearing the { data, error } shape the callers below already
@@ -111,14 +115,18 @@ interface RouteStop {
   description?: string | null;
 }
 
-export async function prefetchCurrentWeekRoutes(techId: string | null | undefined, opts?: { force?: boolean }) {
+export async function prefetchCurrentWeekRoutes(
+  techId: string | null | undefined,
+  opts?: { force?: boolean; dates?: string[]; scope?: string; minIntervalMs?: number },
+) {
   if (!techId) return;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-  if (!opts?.force && Date.now() - lastRun < MIN_INTERVAL_MS) return;
-  if (inFlight) return inFlight;
+  const lock = lockFor(opts?.scope ?? "tech-week");
+  if (!opts?.force && Date.now() - lock.last < (opts?.minIntervalMs ?? MIN_INTERVAL_MS)) return;
+  if (lock.p) return lock.p;
 
-  inFlight = (async () => {
-    const dates = currentWeekDates();
+  lock.p = (async () => {
+    const dates = opts?.dates ?? currentWeekDates();
     const from = dates[0];
     const to = dates[dates.length - 1];
 
@@ -280,49 +288,61 @@ export async function prefetchCurrentWeekRoutes(techId: string | null | undefine
     // as MyRoutes' online read leaves them out, so going offline does not put
     // a trashed job's or a moved route's stops back on the day.
     const today = iso(new Date());
-    cacheSet(
-      `my-routes-today-visits-${today}`,
-      visits.filter((v) => v.scheduled_date === today && v.status !== "cancelled"),
-      techId,
-    );
+    if (dates.includes(today)) {
+      cacheSet(
+        `my-routes-today-visits-${today}`,
+        visits.filter((v) => v.scheduled_date === today && v.status !== "cancelled"),
+        techId,
+      );
 
-    // MyRoutes reads jobs/work orders separately from visits. Previously those
-    // vanished offline even though the full route-detail cache contained them.
-    const todayExtras = [
-      ...(jobsRes.error ? [] : jobsRes.data || []).filter((j: any) => j.scheduled_date === today).map((j: any) => ({
-        id: j.id,
-        kind: "job" as const,
-        title: j.title ?? null,
-        scheduled_time: j.scheduled_time ?? null,
-        locationName: j.customers?.name || j.locations?.customers?.name || j.locations?.name || j.title || "Job",
-        address: j.locations?.address || "",
-        badge: j.job_type || "Job",
-        status: j.status === "complete" ? "completed" : j.status,
-        route_order: j.route_order ?? 9999,
-      })),
-      ...(requestsRes.error ? [] : requestsRes.data || []).filter((r: any) => r.scheduled_date === today).map((r: any) => ({
-        id: r.id,
-        kind: "request" as const,
-        title: r.title ?? null,
-        scheduled_time: r.scheduled_time ?? null,
-        locationName: r.customers?.name || r.locations?.customers?.name || r.locations?.name || r.title || "Work Order",
-        address: r.locations?.address || "",
-        badge: r.work_order_type || "Work Order",
-        description: r.description ?? null,
-        status: r.status,
-        route_order: r.route_order ?? 9998,
-      })),
-    ];
-    cacheSet(`my-routes-today-extras-${today}`, todayExtras, techId);
+      // MyRoutes reads jobs/work orders separately from visits. Previously those
+      // vanished offline even though the full route-detail cache contained them.
+      const todayExtras = [
+        ...(jobsRes.error ? [] : jobsRes.data || []).filter((j: any) => j.scheduled_date === today).map((j: any) => ({
+          id: j.id,
+          kind: "job" as const,
+          title: j.title ?? null,
+          scheduled_time: j.scheduled_time ?? null,
+          locationName: j.customers?.name || j.locations?.customers?.name || j.locations?.name || j.title || "Job",
+          address: j.locations?.address || "",
+          badge: j.job_type || "Job",
+          status: j.status === "complete" ? "completed" : j.status,
+          route_order: j.route_order ?? 9999,
+        })),
+        ...(requestsRes.error ? [] : requestsRes.data || []).filter((r: any) => r.scheduled_date === today).map((r: any) => ({
+          id: r.id,
+          kind: "request" as const,
+          title: r.title ?? null,
+          scheduled_time: r.scheduled_time ?? null,
+          locationName: r.customers?.name || r.locations?.customers?.name || r.locations?.name || r.title || "Work Order",
+          address: r.locations?.address || "",
+          badge: r.work_order_type || "Work Order",
+          description: r.description ?? null,
+          status: r.status,
+          route_order: r.route_order ?? 9998,
+        })),
+      ];
+      cacheSet(`my-routes-today-extras-${today}`, todayExtras, techId);
+    }
 
-    lastRun = Date.now();
+    lock.last = Date.now();
   })()
     .catch(() => {})
     .finally(() => {
-      inFlight = null;
+      lock.p = null;
     });
 
-  return inFlight;
+  return lock.p;
+}
+
+/** Today's own route + stops only — the fastest possible warm on app open. */
+export function prefetchTodayRoute(techId: string | null | undefined, opts?: { force?: boolean }) {
+  return prefetchCurrentWeekRoutes(techId, {
+    ...opts,
+    dates: [iso(new Date())],
+    scope: "tech-today",
+    minIntervalMs: TODAY_INTERVAL_MS,
+  });
 }
 
 /**
@@ -330,16 +350,24 @@ export async function prefetchCurrentWeekRoutes(techId: string | null | undefine
  * The normal tech prewarm is intentionally user-scoped, so without this cache
  * the dashboard had no offline data even though individual route pages did.
  */
-export async function prefetchCurrentWeekDashboard(userId: string | null | undefined, opts?: { force?: boolean }) {
+export async function prefetchCurrentWeekDashboard(
+  userId: string | null | undefined,
+  opts?: { force?: boolean; dates?: string[]; scope?: string; minIntervalMs?: number },
+) {
   if (!userId) return;
   if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-  if (!opts?.force && Date.now() - dashboardLastRun < MIN_INTERVAL_MS) return;
-  if (dashboardInFlight) return dashboardInFlight;
+  const lock = lockFor(opts?.scope ?? "dash-week");
+  if (!opts?.force && Date.now() - lock.last < (opts?.minIntervalMs ?? MIN_INTERVAL_MS)) return;
+  if (lock.p) return lock.p;
 
-  dashboardInFlight = (async () => {
-    const dates = currentWeekDates();
-    const from = dates[0];
-    const to = dates[dates.length - 1];
+  lock.p = (async () => {
+    const allDates = opts?.dates ?? currentWeekDates();
+    const todayStr = iso(new Date());
+    // Write today first: on a phone the whole week can exceed the storage
+    // quota, and whatever lands first is what survives.
+    const dates = [...allDates].sort((a, b) => (a === todayStr ? -1 : b === todayStr ? 1 : a.localeCompare(b)));
+    const from = allDates[0];
+    const to = allDates[allDates.length - 1];
     const [techsResult, visitsRes, jobsRes, requestsRes] = await Promise.all([
       fetchRouteTechs(true).catch(() => []),
       // Every tech's week, so this is the read the 1000-row cap actually bites:
@@ -435,8 +463,18 @@ export async function prefetchCurrentWeekDashboard(userId: string | null | undef
       );
       cacheSet(`route-dash-${ROUTE_CACHE_VERSION}-day-${date}-visible-${userId}`, combined);
     }
-    dashboardLastRun = Date.now();
-  })().catch(() => {}).finally(() => { dashboardInFlight = null; });
+    lock.last = Date.now();
+  })().catch(() => {}).finally(() => { lock.p = null; });
 
-  return dashboardInFlight;
+  return lock.p;
+}
+
+/** Every technician's route for TODAY only — warmed first for managers/admins. */
+export function prefetchTodayDashboard(userId: string | null | undefined, opts?: { force?: boolean }) {
+  return prefetchCurrentWeekDashboard(userId, {
+    ...opts,
+    dates: [iso(new Date())],
+    scope: "dash-today",
+    minIntervalMs: TODAY_INTERVAL_MS,
+  });
 }
