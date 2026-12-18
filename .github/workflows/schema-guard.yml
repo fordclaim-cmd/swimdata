@@ -21,6 +21,9 @@ concurrency:
   group: schema-guard-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   schema:
     runs-on: ubuntu-latest

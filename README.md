@@ -135,3 +135,11 @@ Canonical URLs:
 - https://www.onepolerapp.com (primary custom domain)
 - https://onepolerapp.com (redirects to www)
 - https://swimdata-crm.vercel.app (legacy canonical)
+
+## Security
+
+Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
+
+## License
+
+Source is public for reading only. All rights reserved; see [LICENSE](LICENSE).
