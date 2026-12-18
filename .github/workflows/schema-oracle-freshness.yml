@@ -38,7 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
@@ -96,7 +96,7 @@ jobs:
         run: |
           echo "::warning title=Database gates skipped::GATES_DATABASE_URL is not set, so role_fence.sql, tenant_isolation.sql and definer_surface.sql did NOT run. This is a skip, not a pass."
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         if: steps.gate.outputs.configured == 'yes'
         with:
           node-version: "22"
