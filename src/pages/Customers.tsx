@@ -56,6 +56,7 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { saveCsv } from "@/lib/save-file";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 
 interface CustomerWithLocations {
   id: string;
@@ -296,7 +297,7 @@ export default function Customers() {
   // existing invalidateQueries call in the app -- here, and in
   // LeadCreatePanel -- already passes. react-query matches query keys by
   // prefix, so one invalidation still refreshes both halves.
-  const { data: customerRecords = [], isLoading: recordsLoading } = useQuery({
+  const { data: customerRecords = [], isLoading: recordsLoading, isError: recordsError, error: recordsErrorDetail, refetch: refetchRecords } = useQuery({
     queryKey: ["customers-with-locations", "records"],
     queryFn: fetchCustomerRecords,
     staleTime: 2 * 60 * 1000,
@@ -774,7 +775,9 @@ export default function Customers() {
 
         {/* Table — desktop */}
         <div className="hidden md:block rounded-xl glass-panel overflow-hidden">
-          {loading ? (
+          {recordsError ? (
+            <QueryErrorState variant="inline" title="Couldn't load clients" error={recordsErrorDetail} onRetry={() => refetchRecords()} />
+          ) : loading ? (
             <div className="py-16 flex flex-col items-center gap-3">
               <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
               <p className="text-sm text-muted-foreground">Loading clients...</p>
@@ -840,7 +843,9 @@ export default function Customers() {
 
         {/* Mobile card list */}
         <div className="md:hidden space-y-2">
-          {loading ? (
+          {recordsError ? (
+            <QueryErrorState title="Couldn't load clients" error={recordsErrorDetail} onRetry={() => refetchRecords()} />
+          ) : loading ? (
             <>
               {[...Array(4)].map((_, i) => (
                 <div key={i} className="rounded-2xl glass-panel p-4 animate-pulse">
