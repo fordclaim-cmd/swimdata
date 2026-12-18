@@ -1,5 +1,6 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.112.4";
+import { applySmsOptOutTag, classifySmsConsentKeyword } from "../_shared/sms-consent.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -367,6 +368,54 @@ serve(async (req) => {
       } else {
         const { error } = await supabase.from("comm_messages").insert(messageRow);
         if (error) throw error;
+      }
+
+      // TCPA/CTIA inbound opt-out / opt-in keyword handling (STOP/UNSUBSCRIBE/START).
+      if (direction === "inbound" && messageRow.customer_id) {
+        const consent = classifySmsConsentKeyword(messageRow.body);
+        if (consent) {
+          const { data: cust, error: custReadErr } = await supabase
+            .from("customers")
+            .select("tags, lead_details")
+            .eq("company_id", companyId)
+            .eq("id", messageRow.customer_id)
+            .maybeSingle();
+          if (custReadErr) {
+            console.error("[openphone-webhook] failed to read customer for SMS consent update", {
+              companyId,
+              customerId: messageRow.customer_id,
+              error: custReadErr,
+            });
+          } else if (cust) {
+            const nextTags = applySmsOptOutTag(cust.tags as string[] | null, consent.action);
+            const priorDetails =
+              cust.lead_details && typeof cust.lead_details === "object"
+                ? (cust.lead_details as Record<string, unknown>)
+                : {};
+            const nextDetails = {
+              ...priorDetails,
+              sms_consent: {
+                status: consent.action === "opt_out" ? "opted_out" : "opted_in",
+                keyword: consent.keyword,
+                phone: e164,
+                updated_at: new Date().toISOString(),
+              },
+            };
+            const { error: custUpdateErr } = await supabase
+              .from("customers")
+              .update({ tags: nextTags, lead_details: nextDetails })
+              .eq("company_id", companyId)
+              .eq("id", messageRow.customer_id);
+            if (custUpdateErr) {
+              console.error("[openphone-webhook] failed to persist SMS consent state", {
+                companyId,
+                customerId: messageRow.customer_id,
+                action: consent.action,
+                error: custUpdateErr,
+              });
+            }
+          }
+        }
       }
     } else {
       console.log("Ignored event type:", type);

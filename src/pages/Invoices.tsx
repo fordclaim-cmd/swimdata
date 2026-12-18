@@ -9,6 +9,7 @@ import { usePermissions } from "@/hooks/usePermissions";
 import { PERMISSION_KEYS } from "@/lib/permission-keys";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format, subDays, startOfMonth, startOfYear, subMonths, subYears } from "date-fns";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { Plus, Loader2, Send, Ban, FileText, Search, ChevronUp, ChevronDown, MoreHorizontal, Check, CheckCircle, Calendar, RefreshCw, Trash2, Power, PowerOff, AlertTriangle, CreditCard } from "lucide-react";
 import CustomerCombobox from "@/components/CustomerCombobox";
 import { Button } from "@/components/ui/button";
@@ -148,32 +149,25 @@ export default function Invoices() {
     custom: "Custom range",
   } as const)[dateRange];
 
-  const { data: invoices = [], isLoading } = useQuery({
+  const { data: invoices = [], isLoading, isError, error: invoicesError, refetch: refetchInvoices } = useQuery({
     // Prefixed with "invoices" so the existing invalidateQueries(["invoices"])
     // calls still match every window.
     queryKey: ["invoices", dateRange, dateFrom?.toISOString() ?? null, dateTo?.toISOString() ?? null],
     queryFn: async () => {
       // PostgREST caps a response at 1000 rows. Ordered newest-first, that
       // silently dropped the OLDEST invoices — exactly the delinquent ones —
-      // and under-reported receivables. Page through the whole window.
-      const PAGE = 1000;
-      const all: any[] = [];
-      for (let from = 0; from < 50000; from += PAGE) {
+      // and under-reported receivables. Page concurrently through the whole window.
+      return await paginateAll<any>((from, to) => {
         let q = supabase
           .from("invoices")
           .select("id, status, description, invoice_number, amount_due, amount_paid, due_date, created_at, customer_id, stripe_invoice_id, customers(name, email)");
         if (dateFrom) q = q.gte("created_at", dateFrom.toISOString());
         if (dateTo) q = q.lte("created_at", dateTo.toISOString());
-        const { data, error } = await q
+        return q
           .order("created_at", { ascending: false })
           .order("id")
-          .range(from, from + PAGE - 1);
-        if (error) throw error;
-        const page = data || [];
-        all.push(...page);
-        if (page.length < PAGE) break;
-      }
-      return all;
+          .range(from, to);
+      });
     },
     enabled: canAccess,
     staleTime: 60 * 1000,
@@ -983,7 +977,9 @@ export default function Invoices() {
         </GradientPanelHeader>
 
         {/* Invoice Table */}
-        {isLoading ? (
+        {isError ? (
+          <QueryErrorState title="Couldn't load invoices" error={invoicesError} onRetry={() => refetchInvoices()} />
+        ) : isLoading ? (
           <div className="flex justify-center py-12"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div>
         ) : filteredInvoices.length === 0 ? (
           <div className="text-center py-12">

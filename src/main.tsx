@@ -29,7 +29,16 @@ function syncViewportVariables() {
   };
 
   const setKeyboardHeight = (height: number) => {
-    root.style.setProperty("--keyboard-inset-height", `${Math.max(height, 0)}px`);
+    const px = Math.max(height, 0);
+    root.style.setProperty("--keyboard-inset-height", `${px}px`);
+    // On web/PWA the visual viewport already shrinks by the keyboard height, so
+    // layout math that starts from --app-viewport-height must NOT subtract it
+    // again. Native webviews keep the full-height viewport, so there the inset
+    // is real.
+    root.style.setProperty(
+      "--keyboard-layout-inset",
+      Capacitor.isNativePlatform() ? `${px}px` : "0px",
+    );
   };
 
   const updateFromViewport = () => {
@@ -71,9 +80,13 @@ async function initNativePlugins() {
     const { SplashScreen } = await import("@capacitor/splash-screen");
     const { Keyboard } = await import("@capacitor/keyboard");
 
-    // Style.Dark = light (white) icons for a dark background; the enum is named
-    // after the background. Must stay in sync with capacitor.config.ts.
-    StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
+    // Capacitor's Style enum is named after the BACKGROUND: Style.Light = dark
+    // icons for a light background (white MobileHeader `bg-card` on iOS);
+    // Style.Dark = light (white) icons for Android's blue `#1a7cc1` status bar.
+    // Launch splash stays Style.Dark on `#0B346C` in capacitor.config.ts.
+    StatusBar.setStyle({
+      style: Capacitor.getPlatform() === "ios" ? Style.Light : Style.Dark,
+    }).catch(() => {});
     if (Capacitor.getPlatform() === "android") {
       // setBackgroundColor is a no-op on iOS; calling it there logs warnings.
       StatusBar.setBackgroundColor({ color: "#1a7cc1" }).catch(() => {});

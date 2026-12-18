@@ -1,16 +1,17 @@
 import { NavLink } from "@/components/NavLink";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useLocation } from "react-router-dom";
 import {
-  Home, MapPin, Wrench, Map, Users, Calendar, Settings, Briefcase,
+  Home, Wrench, Map, Users, Calendar, Settings,
   Hammer, ClipboardList, LayoutDashboard, ChevronRight, FileText,
   BarChart3, ListTodo, Camera, Waves, Inbox,
   CreditCard, CircleDollarSign, UserPlus, Mail,
-  WalletCards, User as UserIcon, GraduationCap, Phone,
-  Gauge,
+  WalletCards, User as UserIcon, Phone,
+  Gauge, PanelLeftClose, PanelLeftOpen,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/hooks/useAuth";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { Separator } from "@/components/ui/separator";
 import { useUnreadLeads } from "@/hooks/useUnreadLeads";
 import { usePlatformAdmin } from "@/hooks/usePlatformAdmin";
@@ -21,6 +22,8 @@ import { useSignedUrl } from "@/hooks/useSignedUrl";
 import { useCompanyIdentity, PRODUCT_NAME } from "@/lib/company";
 
 type SidebarRole = "admin" | "manager" | "agent";
+
+const SIDEBAR_COLLAPSED_KEY = "onepoler.sidebar-collapsed";
 
 /**
  * The tenant's rail colour is applied to :root as --rail-bg. It comes from
@@ -113,18 +116,77 @@ const navItems: NavItem[] = [
 ];
 
 export default function AppSidebar() {
+  const isMobile = useIsMobile();
+  if (isMobile) return null;
+  return <AppSidebarInner />;
+}
+
+function AppSidebarInner() {
   const location = useLocation();
-  const navigate = useNavigate();
   const { role } = useAuth();
   const userRole: SidebarRole = (role || "agent") as SidebarRole;
   const { count: unreadLeadCount } = useUnreadLeads();
   // Platform operator, NOT a company role. `role` above answers "owner of this
   // tenant"; this answers "operator of OnePolerApp", which no tenant role implies.
   const { isPlatformAdmin } = usePlatformAdmin();
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleCollapsed = () => {
+    setCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_KEY, next ? "1" : "0");
+      } catch {
+        /* storage blocked */
+      }
+      return next;
+    });
+  };
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
+        const el = e.target as HTMLElement | null;
+        if (
+          el &&
+          (el.tagName === "INPUT" ||
+            el.tagName === "TEXTAREA" ||
+            el.tagName === "SELECT" ||
+            el.isContentEditable)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        toggleCollapsed();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(
     new Set(navItems.filter((n) => n.children && (location.pathname.startsWith(n.path) || n.children.some((c) => location.pathname.startsWith(c.path)))).map((n) => n.path))
   );
-  const [mobileOpen, setMobileOpen] = useState(false);
+  const hoverTimerRef = useRef<number | null>(null);
+
+  const scheduleHoverPrefetch = (path: string) => {
+    if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
+    hoverTimerRef.current = window.setTimeout(() => {
+      prefetchRoute(path);
+      hoverTimerRef.current = null;
+    }, 150);
+  };
+  const cancelHoverPrefetch = () => {
+    if (hoverTimerRef.current) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  };
+  useEffect(() => () => cancelHoverPrefetch(), []);
 
   const { data: brand } = useQuery({
     queryKey: ["sidebar-brand"],
@@ -176,6 +238,10 @@ export default function AppSidebar() {
     return location.pathname.startsWith(path);
   };
 
+  const visibleItems = navItems.filter(
+    (item) => !item.isCreate && (!item.roles || item.roles.includes(userRole)),
+  );
+
   const sidebarContent = (
     <>
       {/* Logo / Brand */}
@@ -197,7 +263,7 @@ export default function AppSidebar() {
       </div>
 
       <nav className="flex-1 overflow-y-auto px-2 pb-3 space-y-0.5">
-        {navItems.filter((item) => !item.isCreate && (!item.roles || item.roles.includes(userRole))).map((item) => {
+        {visibleItems.map((item) => {
           const active = isActive(item.path);
           const hasChildren = !!item.children;
           const isExpanded = expandedGroups.has(item.path);
@@ -244,8 +310,10 @@ export default function AppSidebar() {
                           to={child.path}
                           className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-muted-foreground transition-colors duration-150 hover:bg-muted/60 hover:text-foreground"
                           activeClassName="bg-muted text-heading hover:bg-muted"
-                          onClick={() => setMobileOpen(false)}
-                          onMouseEnter={() => prefetchRoute(child.path)}
+                          onMouseEnter={() => scheduleHoverPrefetch(child.path)}
+                          onMouseLeave={cancelHoverPrefetch}
+                          onFocus={() => prefetchRoute(child.path)}
+                          onPointerDown={() => prefetchRoute(child.path)}
                         >
                           <child.icon className="h-4 w-4 shrink-0" strokeWidth={2} />
                           <span className="flex-1">{child.label}</span>
@@ -272,8 +340,10 @@ export default function AppSidebar() {
                 end={item.path === "/home"}
                 className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-muted-foreground transition-colors duration-150 hover:bg-muted/60 hover:text-foreground"
                 activeClassName="bg-muted text-heading hover:bg-muted [&_svg]:text-heading"
-                onClick={() => setMobileOpen(false)}
-                onMouseEnter={() => prefetchRoute(item.path)}
+                onMouseEnter={() => scheduleHoverPrefetch(item.path)}
+                onMouseLeave={cancelHoverPrefetch}
+                onFocus={() => prefetchRoute(item.path)}
+                onPointerDown={() => prefetchRoute(item.path)}
               >
                 <item.icon className="h-4 w-4 shrink-0" strokeWidth={2} />
                 <span>{item.label}</span>
@@ -298,7 +368,10 @@ export default function AppSidebar() {
             to="/platform"
             className="block rounded-xl border border-primary/25 bg-primary/[0.06] px-3 py-2.5 transition-colors duration-150 hover:bg-primary/[0.1]"
             activeClassName="bg-primary/15 border-primary/40"
-            onClick={() => setMobileOpen(false)}
+            onMouseEnter={() => scheduleHoverPrefetch("/platform")}
+            onMouseLeave={cancelHoverPrefetch}
+            onFocus={() => prefetchRoute("/platform")}
+            onPointerDown={() => prefetchRoute("/platform")}
           >
             <span className="flex items-center gap-2">
               <Gauge className="h-4 w-4 shrink-0 text-primary" strokeWidth={2} />
@@ -318,8 +391,98 @@ export default function AppSidebar() {
       {/* Desktop Sidebar only — mobile uses MobileTabBar */}
       {/* Painted with --rail-bg: the product default, or the tenant's colour
           once the effect above has set it. */}
-      <aside className="hidden md:flex print:hidden w-56 flex-col bg-[var(--rail-bg)] shrink-0 h-screen sticky top-0 relative">
-        {sidebarContent}
+      <aside
+        className={cn(
+          "hidden md:flex print:hidden flex-col bg-[var(--rail-bg)] shrink-0 h-screen sticky top-0 relative transition-[width] duration-200",
+          collapsed ? "w-[3.5rem]" : "w-56",
+        )}
+      >
+        {collapsed ? (
+          <>
+            <div className="flex items-center justify-center py-4">
+              {brandLogoUrl ? (
+                <img
+                  src={brandLogoUrl}
+                  alt={`${tenantName || "Company"} logo`}
+                  title={tenantName || PRODUCT_NAME}
+                  className="h-8 w-8 rounded-lg object-contain shrink-0"
+                />
+              ) : (
+                <div
+                  title={tenantName || PRODUCT_NAME}
+                  className="h-8 w-8 rounded-lg bg-primary flex items-center justify-center shrink-0"
+                >
+                  <Waves className="h-4 w-4 text-white" strokeWidth={2.5} />
+                </div>
+              )}
+            </div>
+            <nav className="flex-1 overflow-y-auto overflow-x-hidden px-1.5 pb-3 space-y-1 flex flex-col items-center">
+              {visibleItems.map((item) => {
+                const firstAllowedChild = item.children?.find(
+                  (c) => !c.roles || c.roles.includes(userRole),
+                );
+                const target = firstAllowedChild?.path ?? item.path;
+                const active = isActive(item.path);
+                return (
+                  <NavLink
+                    key={item.path}
+                    to={target}
+                    end={target === "/home"}
+                    title={item.label}
+                    aria-label={item.label}
+                    className={cn(
+                      "relative flex h-9 w-9 items-center justify-center rounded-lg transition-colors",
+                      active
+                        ? "bg-muted text-heading"
+                        : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                    )}
+                    onMouseEnter={() => scheduleHoverPrefetch(target)}
+                    onMouseLeave={cancelHoverPrefetch}
+                    onFocus={() => prefetchRoute(target)}
+                    onPointerDown={() => prefetchRoute(target)}
+                  >
+                    <item.icon className="h-4 w-4" strokeWidth={2} />
+                    {item.path === "/contacts" && unreadLeadCount > 0 && (
+                      <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-destructive" />
+                    )}
+                  </NavLink>
+                );
+              })}
+              {isPlatformAdmin && (
+                <NavLink
+                  to="/platform"
+                  title="Platform"
+                  aria-label="Platform"
+                  className={cn(
+                    "flex h-9 w-9 items-center justify-center rounded-lg transition-colors",
+                    isActive("/platform")
+                      ? "bg-primary/15 text-primary"
+                      : "text-primary hover:bg-primary/10",
+                  )}
+                  onMouseEnter={() => scheduleHoverPrefetch("/platform")}
+                  onMouseLeave={cancelHoverPrefetch}
+                  onFocus={() => prefetchRoute("/platform")}
+                  onPointerDown={() => prefetchRoute("/platform")}
+                >
+                  <Gauge className="h-4 w-4" strokeWidth={2} />
+                </NavLink>
+              )}
+            </nav>
+          </>
+        ) : (
+          sidebarContent
+        )}
+        <div className="border-t border-border/50 p-2 flex justify-end shrink-0">
+          <button
+            type="button"
+            onClick={toggleCollapsed}
+            title={collapsed ? "Expand sidebar (⌘B)" : "Collapse sidebar (⌘B)"}
+            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-muted/60 hover:text-foreground transition-colors"
+          >
+            {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+          </button>
+        </div>
       </aside>
     </>
   );

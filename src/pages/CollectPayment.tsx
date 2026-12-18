@@ -333,6 +333,14 @@ export default function CollectPayment() {
           });
           return;
         }
+        if (code === "payment_in_flight" || code === "in_flight_check_incomplete") {
+          toast({
+            title: "Charge not attempted",
+            description: message,
+            variant: "destructive",
+          });
+          return;
+        }
         throw new Error(message);
       }
 
@@ -340,6 +348,35 @@ export default function CollectPayment() {
       // otherwise, so nothing is marked paid on this side of the trip.
       if (data?.url) {
         window.location.href = data.url;
+        return;
+      }
+
+      // A saved bank account (ACH) debit returns "processing" and settles
+      // asynchronously in stripe-webhook (IP-57). Show it as submitted, not
+      // failed, and return to the invoice without reporting it as settled.
+      if (data?.status === "processing" || data?.processing === true) {
+        await queryClient.invalidateQueries({ queryKey: ["invoice", id] });
+        await queryClient.invalidateQueries({ queryKey: ["invoices"] });
+        await queryClient.invalidateQueries({ queryKey: ["payments-overview"] });
+
+        const submittedCents = typeof data?.amount_cents === "number" ? data.amount_cents : totalCents;
+        logActivity({
+          action: "submitted",
+          entityType: "invoice",
+          entityId: id!,
+          entityLabel: `Bank payment submitted for ${customerName}`,
+          metadata: {
+            amount_cents: submittedCents,
+            method: methodLabel,
+            invoices: allocations.length,
+            status: "processing",
+          },
+        });
+        toast({
+          title: "Bank payment submitted",
+          description: `${formatCents(submittedCents)} debit initiated across ${allocations.length} invoice${allocations.length === 1 ? "" : "s"}. It will be credited automatically once the bank clears it.`,
+        });
+        navigate(`/invoices/${id}`);
         return;
       }
 

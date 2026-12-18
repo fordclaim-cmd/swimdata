@@ -1,9 +1,10 @@
 import { useState, useRef, useEffect } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { Home, Filter, MapPin, Search, EllipsisVertical, Settings, Bell, User as UserIcon, GraduationCap, Map, Users, Waves, FileText, ClipboardList, Receipt, CreditCard, Briefcase, Image, BarChart3, CheckSquare, Wallet } from "lucide-react";
+import { Home, Filter, MapPin, Search, EllipsisVertical, Settings, Bell, User as UserIcon, Map, Users, Waves, FileText, ClipboardList, Receipt, CreditCard, Briefcase, Image, BarChart3, CheckSquare, Wallet } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useUnreadLeads } from "@/hooks/useUnreadLeads";
 import { useAuth } from "@/hooks/useAuth";
+import { useIsMobile } from "@/hooks/use-mobile";
 import { prefetchRoute } from "@/lib/route-prefetch";
 
 const baseTabs = [
@@ -55,11 +56,13 @@ export default function MobileTabBar() {
   const menuRef = useRef<HTMLDivElement>(null);
   const { count: unreadLeadCount } = useUnreadLeads();
   const { isAdmin, isManager } = useAuth();
+  const isMobile = useIsMobile();
   const tabs = baseTabs.filter((t: any) => !t.managerOnly || isAdmin || isManager);
 
-  // Warm caches for the primary mobile tabs once on mount so that
+  // Warm caches for the primary mobile tabs once on mount (mobile only) so that
   // switching between Home / Search / Route / Map / Photos is instant.
   useEffect(() => {
+    if (!isMobile) return;
     const warm = () => {
       ["/home", "/search", "/my-routes", "/map", "/photos"].forEach((p) => prefetchRoute(p));
     };
@@ -74,7 +77,7 @@ export default function MobileTabBar() {
         clearTimeout(id);
       }
     };
-  }, []);
+  }, [isMobile]);
 
   const isActive = (path: string) => {
     if (path === "/my-routes") return location.pathname.startsWith("/my-routes") || location.pathname.startsWith("/route/");
@@ -140,11 +143,6 @@ export default function MobileTabBar() {
               active && "bg-primary/10"
             )}>
               <tab.icon className={cn("h-5 w-5", active && "stroke-[2.5]")} />
-              {tab.path === "/photos" && unreadLeadCount > 0 && (
-                <span className="absolute -top-1 -right-1 inline-flex items-center justify-center min-w-[16px] h-4 rounded-full bg-destructive text-destructive-foreground text-[10px] font-bold px-1">
-                  {unreadLeadCount > 99 ? "99+" : unreadLeadCount}
-                </span>
-              )}
             </div>
             <span className={cn(
               "text-[10px] font-semibold",

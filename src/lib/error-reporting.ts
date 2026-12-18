@@ -6,17 +6,22 @@ const DSN = import.meta.env.VITE_SENTRY_DSN as string | undefined;
 const SECRET_URL_PARAMS = ["token_hash", "token", "code", "access_token", "refresh_token", "provider_token"];
 
 /**
- * Replaces the value of any credential-bearing parameter in a URL, relative or
- * absolute. Sentry's navigation breadcrumbs record path + query + hash, and
- * sendDefaultPii: false does not scrub them, so an email confirmation or
- * password reset link would otherwise put a usable one-time token in the error
- * reporter.
+ * Replaces the value of any credential-bearing parameter or path-segment bearer
+ * token in a URL, relative or absolute. Sentry's navigation breadcrumbs record
+ * path + query + hash, and sendDefaultPii: false does not scrub them, so an
+ * email confirmation, password reset, client portal, visit report, or autopay
+ * short link would otherwise put a usable bearer token in the error reporter.
  */
 export function scrubSecretUrl(url: string): string {
-  return url.replace(
-    new RegExp(`([?#&](?:${SECRET_URL_PARAMS.join("|")})=)[^&#]*`, "g"),
-    "$1[redacted]",
-  );
+  return url
+    .replace(
+      new RegExp(`([?#&](?:${SECRET_URL_PARAMS.join("|")})=)[^&#]*`, "g"),
+      "$1[redacted]",
+    )
+    .replace(
+      /(\/(?:portal|r\/visit|go)\/)([^/?#]+)/g,
+      "$1[redacted]",
+    );
 }
 
 /**

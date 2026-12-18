@@ -1,7 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.112.4";
 import { aiConfig, aiEndpoint, aiHeaders } from "../_shared/ai.ts";
-import { publishableKey } from "../_shared/anon-key.ts";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { enforceRateLimits, rateLimitedResponse } from "../_shared/rate-limit.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -15,28 +15,16 @@ serve(async (req) => {
   }
 
   try {
-    // JWT Authentication
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader?.startsWith("Bearer ")) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+    const caller = await requireTenant(req, {
+      roles: ["owner", "dispatcher", "office", "tech"],
+    });
 
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      publishableKey(),
-      { global: { headers: { Authorization: authHeader } } }
-    );
-
-    const token = authHeader.replace("Bearer ", "");
-    const { data: claimsData, error: claimsError } = await supabase.auth.getClaims(token);
-    if (claimsError || !claimsData?.claims) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+    const rl = await enforceRateLimits(caller.supabase, [
+      { scope: "scan-equipment:user", identity: caller.userId, limit: 30, windowSeconds: 3600 },
+      { scope: "scan-equipment:company", identity: caller.companyId, limit: 150, windowSeconds: 3600 },
+    ]);
+    if (!rl.allowed) {
+      return rateLimitedResponse(rl, corsHeaders);
     }
 
     if (!aiConfig()) throw new Error("AI_API_KEY is not configured");
@@ -246,6 +234,12 @@ serve(async (req) => {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (e) {
+    if (e instanceof TenantAuthError) {
+      return new Response(JSON.stringify({ error: e.message }), {
+        status: e.status,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
     console.error("scan-equipment error:", e);
     return new Response(
       JSON.stringify({ error: "An internal error occurred" }),

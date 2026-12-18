@@ -39,7 +39,6 @@ export function useTechNamesQuery() {
     initialDataUpdatedAt: 0,
     staleTime: 30 * 60 * 1000,
     gcTime: 24 * 60 * 60 * 1000,
-    refetchOnMount: "always",
     queryFn: async () => {
       const rows = await sbData<any[]>(
         supabase.from("profiles").select("id, user_id, full_name, username")

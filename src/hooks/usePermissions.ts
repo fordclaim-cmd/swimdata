@@ -39,9 +39,15 @@ export interface Permissions {
 export function usePermissions(): Permissions {
   const { role, user } = useAuth();
 
+  const isAdmin = role === "admin";
+  const isManager = role === "manager";
+  const isOffice = role === "office";
+  const isReporter = role === "reporter";
+  const isAgent = !isAdmin && !isManager && !isOffice && !isReporter;
+
   const { data: permMap, isLoading: permissionsLoading } = useQuery({
     queryKey: ["user-permissions", user?.id],
-    enabled: !!user?.id,
+    enabled: !!user?.id && !isAdmin && !isManager,
     staleTime: 5 * 60 * 1000,
     queryFn: async () => {
       if (!user?.id) return {} as Record<string, boolean>;
@@ -55,12 +61,6 @@ export function usePermissions(): Permissions {
       return map;
     },
   });
-
-  const isAdmin = role === "admin";
-  const isManager = role === "manager";
-  const isOffice = role === "office";
-  const isReporter = role === "reporter";
-  const isAgent = !isAdmin && !isManager && !isOffice && !isReporter;
 
   const hasPermission = (key: PermissionKey): boolean => {
     // Admins & managers always bypass permission checks.

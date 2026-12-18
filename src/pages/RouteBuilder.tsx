@@ -1,5 +1,5 @@
-import { useState, useEffect, useMemo, useRef } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import { useSearchParams, useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { paginateAll } from "@/lib/paginate";
 import { useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
@@ -13,11 +13,12 @@ import RouteSyncIssuesPanel, { SyncIssuesButton } from "@/components/routes/Rout
 import { MoveRouteDayDialog } from "@/components/routes/MoveRouteDayDialog";
 import { DayCrewDialog, UNASSIGNED_TECH } from "@/components/routes/DayCrewDialog";
 import { format, addDays, nextDay, startOfDay } from "date-fns";
-import { GoogleMap, useJsApiLoader, Marker, Polyline } from "@react-google-maps/api";
+import { GoogleMap, useJsApiLoader, MarkerF, InfoWindowF, PolylineF } from "@react-google-maps/api";
 import {
   Zap, Loader2, Plus, X, UserCheck, Trash2, ChevronsUpDown, Check, Wand2,
-  RefreshCw, GripVertical, ArrowRightLeft, CalendarDays,
+  RefreshCw, GripVertical, ArrowRightLeft, CalendarDays, LocateFixed,
 } from "lucide-react";
+import { parseRouteDateParam, parseRouteDayParam, parseRouteWeekParam } from "@/lib/routes-url";
 import {
   DndContext, closestCenter, PointerSensor, KeyboardSensor, useSensor, useSensors,
   type DragEndEvent,
@@ -117,7 +118,8 @@ export default function RouteBuilder() {
   const { user, isAdmin, isManager, role } = useAuth();
   const canEditRoute = isAdmin || isManager;
   const { toast } = useToast();
-  const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
 
   const [selectedTechId, setSelectedTechId] = useState("");
@@ -126,7 +128,9 @@ export default function RouteBuilder() {
   const [moveDayOpen, setMoveDayOpen] = useState(false);
   const [dayCrewOpen, setDayCrewOpen] = useState(false);
   const [syncOpen, setSyncOpen] = useState(false);
-  const [weekView, setWeekView] = useState<"this" | "next">("this");
+  const [weekView, setWeekView] = useState<"this" | "next">(
+    () => parseRouteWeekParam(searchParams.get("week")) ?? "this",
+  );
 
   const [selectedLocationId, setSelectedLocationId] = useState("");
   const [locFilter, setLocFilter] = useState<"unassigned" | "unassigned_monthly" | "assigned">("unassigned");
@@ -404,11 +408,35 @@ export default function RouteBuilder() {
     if (!techs.length) return;
     if (!selectedTechId) {
       const techParam = searchParams.get("tech");
-      const chosen = techParam && techs.some(t => t.user_id === techParam) ? techParam : techs[0].user_id;
+      const chosen =
+        techParam === UNASSIGNED_TECH
+          ? UNASSIGNED_TECH
+          : techParam && techs.some((t) => t.user_id === techParam)
+            ? techParam
+            : techs[0].user_id;
       setSelectedTechId(chosen);
     }
-    if (!selectedDay) setSelectedDay(new Date().getDay().toString());
+    if (!selectedDay) {
+      const dayParam = parseRouteDayParam(searchParams.get("day"));
+      const dateParam = parseRouteDateParam(searchParams.get("date"));
+      const chosenDay = dayParam ?? (dateParam ? String(dateParam.getDay()) : new Date().getDay().toString());
+      setSelectedDay(chosenDay);
+    }
   }, [techs, searchParams, selectedTechId, selectedDay]);
+
+  // Keep tech / weekday / week selection in the URL so switching /routes/* tabs preserves context.
+  useEffect(() => {
+    if (!selectedTechId || !selectedDay) return;
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.set("tech", selectedTechId);
+      next.set("day", selectedDay);
+      if (weekView === "next") next.set("week", "next");
+      else next.delete("week");
+      next.delete("date");
+      return next.toString() === prev.toString() ? prev : next;
+    }, { replace: true });
+  }, [selectedTechId, selectedDay, weekView, setSearchParams]);
 
   // Compute next 20 dates for the selected day of week
   const startDateOptions = useMemo(() => {
@@ -1256,10 +1284,23 @@ export default function RouteBuilder() {
     [l.address, l.city, [l.state, l.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
 
   // Map data: feed BuilderMap the FULL address so its geocoder fallback gets the right pin.
-  const mapLocations = useMemo(
-    () => displayStops.map((l) => ({ ...l, address: fullAddress(l) })),
+  const mapLocations = useMemo<BuilderMapLocation[]>(
+    () => displayStops.map((l) => ({
+      id: l.id,
+      stopKey: stopKey(l),
+      lat: l.lat,
+      lng: l.lng,
+      name: l.name,
+      customerName: l.customers?.name ?? null,
+      address: fullAddress(l),
+    })),
     [displayStops],
   );
+
+  const routeFrameKey = `${selectedTechId}:${selectedDay}:${weekView}`;
+  const handleOpenLocation = useCallback((locationId: string) => {
+    navigate(`/location/${locationId}`);
+  }, [navigate]);
 
   // Re-sync map: re-geocode every stop using the full address and persist lat/lng to DB.
   const [resyncing, setResyncing] = useState(false);
@@ -1575,6 +1616,7 @@ export default function RouteBuilder() {
                     selectedTechId={selectedTechId}
                     onReassign={handleReassign}
                     onRemove={handleRemoveFromRoute}
+                    onOpenLocation={handleOpenLocation}
                   />
                 ))}
               </SortableContext>
@@ -1768,7 +1810,13 @@ export default function RouteBuilder() {
           {/* Map — visible on md+ inside right panel */}
           <div className="hidden md:block rounded-xl border border-border overflow-hidden shadow-sm md:flex-1 md:min-h-[320px]">
             {mapKey ? (
-              <BuilderMap apiKey={mapKey} locations={mapLocations as any} center={mapCenter} />
+              <BuilderMap
+                apiKey={mapKey}
+                locations={mapLocations}
+                center={mapCenter}
+                routeFrameKey={routeFrameKey}
+                onOpenLocation={handleOpenLocation}
+              />
             ) : (
               <div className="flex items-center justify-center h-full text-muted-foreground bg-card">
                 <Loader2 className="h-6 w-6 animate-spin mr-2" /> Loading map...
@@ -1780,7 +1828,13 @@ export default function RouteBuilder() {
         {/* Map — mobile only, at the very bottom */}
         <div className="md:hidden order-3 rounded-xl border border-border overflow-hidden shadow-sm" style={{ height: 300 }}>
           {mapKey ? (
-            <BuilderMap apiKey={mapKey} locations={mapLocations as any} center={mapCenter} />
+            <BuilderMap
+              apiKey={mapKey}
+              locations={mapLocations}
+              center={mapCenter}
+              routeFrameKey={routeFrameKey}
+              onOpenLocation={handleOpenLocation}
+            />
           ) : (
             <div className="flex items-center justify-center h-full text-muted-foreground bg-card">
               <Loader2 className="h-6 w-6 animate-spin mr-2" /> Loading map...
@@ -1792,7 +1846,7 @@ export default function RouteBuilder() {
   );
 }
 
-function SortableStopRow({ id, loc, index, estimate, canEdit, techs, selectedTechId, onReassign, onRemove }: {
+function SortableStopRow({ id, loc, index, estimate, canEdit, techs, selectedTechId, onReassign, onRemove, onOpenLocation }: {
   id: string;
   loc: LocationOption;
   index: number;
@@ -1802,6 +1856,7 @@ function SortableStopRow({ id, loc, index, estimate, canEdit, techs, selectedTec
   selectedTechId: string;
   onReassign: (stopKey: string, newTechId: string) => void;
   onRemove: (stopKey: string) => void;
+  onOpenLocation: (locationId: string) => void;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id });
   const style = {
@@ -1835,7 +1890,8 @@ function SortableStopRow({ id, loc, index, estimate, canEdit, techs, selectedTec
       {/* Content */}
       <div className="flex-1 min-w-0 px-3 py-3">
         <button
-          onClick={() => window.open(`/location/${loc.id}`, "_blank")}
+          type="button"
+          onClick={() => onOpenLocation(loc.id)}
           className="text-sm font-semibold text-primary hover:underline text-left truncate block"
         >
           {loc.customers?.name ? `${loc.customers.name}` : loc.name}
@@ -1878,9 +1934,19 @@ function SortableStopRow({ id, loc, index, estimate, canEdit, techs, selectedTec
   );
 }
 
-function builderPinIcon(label: string) {
+interface BuilderMapLocation {
+  id: string;
+  stopKey: string;
+  lat: number | null;
+  lng: number | null;
+  name: string;
+  customerName: string | null;
+  address: string;
+}
+
+function builderPinIcon(label: string, selected = false) {
   // Branded navy pin so route stops stand out on the basemap.
-  const color = "#0B2545";
+  const color = selected ? "#2563eb" : "#0B2545";
   const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='30' height='40' viewBox='0 0 30 40'>
     <path d='M15 0C6.7 0 0 6.7 0 15c0 11 15 25 15 25s15-14 15-25C30 6.7 23.3 0 15 0z' fill='${color}' stroke='white' stroke-width='1.5'/>
     <circle cx='15' cy='15' r='9' fill='white'/>
@@ -1889,14 +1955,29 @@ function builderPinIcon(label: string) {
   return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
 }
 
-function BuilderMap({ apiKey, locations, center }: {
+function BuilderMap({
+  apiKey,
+  locations,
+  center,
+  routeFrameKey,
+  onOpenLocation,
+}: {
   apiKey: string;
-  locations: { id: string; lat: number | null; lng: number | null; name: string; address: string }[];
+  locations: BuilderMapLocation[];
   center: { lat: number; lng: number };
+  routeFrameKey: string;
+  onOpenLocation: (locationId: string) => void;
 }) {
   const { isLoaded } = useJsApiLoader({ googleMapsApiKey: apiKey, id: "google-maps-script" });
   const [geocoded, setGeocoded] = useState<Record<string, { lat: number; lng: number }>>({});
   const [map, setMap] = useState<google.maps.Map | null>(null);
+  const [selectedPinKey, setSelectedPinKey] = useState<string | null>(null);
+  const initialCenterRef = useRef(center);
+  const framedSignatureRef = useRef<string | null>(null);
+  const mapOptions = useMemo<google.maps.MapOptions>(
+    () => ({ center: initialCenterRef.current, zoom: 11 }),
+    [],
+  );
 
   // Geocode any stops missing coordinates so the full route renders, not just
   // pre-geocoded entries. Cached in state by location id for the session.
@@ -1924,47 +2005,141 @@ function BuilderMap({ apiKey, locations, center }: {
 
   const resolved = useMemo(
     () => locations
-      .map((l) => {
+      .map((l, idx) => {
         const lat = l.lat ?? geocoded[l.id]?.lat ?? null;
         const lng = l.lng ?? geocoded[l.id]?.lng ?? null;
-        return lat != null && lng != null ? { id: l.id, name: l.name, lat, lng } : null;
+        return lat != null && lng != null
+          ? {
+              id: l.id,
+              stopKey: l.stopKey,
+              stopNumber: idx + 1,
+              name: l.name,
+              customerName: l.customerName,
+              address: l.address,
+              lat,
+              lng,
+            }
+          : null;
       })
-      .filter((x): x is { id: string; name: string; lat: number; lng: number } => !!x),
+      .filter((x): x is {
+        id: string;
+        stopKey: string;
+        stopNumber: number;
+        name: string;
+        customerName: string | null;
+        address: string;
+        lat: number;
+        lng: number;
+      } => !!x),
     [locations, geocoded],
   );
 
-  // Fit the viewport to all stops whenever the resolved set changes.
-  useEffect(() => {
+  // Order-insensitive signature of the stops on screen: reordering via drag-and-drop
+  // keeps this signature identical so user zoom/pan is preserved, while switching
+  // tech/day/week or adding/removing stops reframes the viewport cleanly.
+  const frameSignature = useMemo(() => {
+    const sortedStopIds = resolved.map((p) => p.stopKey).sort().join(",");
+    return `${routeFrameKey}::${sortedStopIds}`;
+  }, [routeFrameKey, resolved]);
+
+  const fitRouteBounds = useCallback(() => {
     if (!map || !resolved.length) return;
+    if (resolved.length === 1) {
+      map.panTo({ lat: resolved[0].lat, lng: resolved[0].lng });
+      map.setZoom(14);
+      return;
+    }
     const bounds = new google.maps.LatLngBounds();
     resolved.forEach((p) => bounds.extend({ lat: p.lat, lng: p.lng }));
     map.fitBounds(bounds, 60);
   }, [map, resolved]);
 
+  useEffect(() => {
+    if (!map || !resolved.length) return;
+    if (framedSignatureRef.current === frameSignature) return;
+    framedSignatureRef.current = frameSignature;
+    fitRouteBounds();
+  }, [map, frameSignature, resolved.length, fitRouteBounds]);
+
+  useEffect(() => {
+    setSelectedPinKey(null);
+  }, [routeFrameKey]);
+
+  const activePin = useMemo(
+    () => (selectedPinKey ? resolved.find((p) => p.stopKey === selectedPinKey) ?? null : null),
+    [selectedPinKey, resolved],
+  );
+
   if (!isLoaded) return <div className="flex items-center justify-center h-full text-muted-foreground"><Loader2 className="h-6 w-6 animate-spin" /></div>;
 
   return (
-    <GoogleMap
-      mapContainerStyle={{ width: "100%", height: "100%" }}
-      center={center}
-      zoom={11}
-      onLoad={(m) => setMap(m)}
-      onUnmount={() => setMap(null)}
-    >
-      {resolved.length > 1 && (
-        <Polyline
-          path={resolved.map((p) => ({ lat: p.lat, lng: p.lng }))}
-          options={{ strokeColor: "#0B2545", strokeOpacity: 0.85, strokeWeight: 3, geodesic: true }}
-        />
+    <div className="relative h-full w-full">
+      {resolved.length > 0 && (
+        <Button
+          type="button"
+          size="sm"
+          variant="secondary"
+          onClick={fitRouteBounds}
+          className="absolute top-2.5 right-14 z-10 h-8 px-2.5 text-xs shadow-md bg-card/95 hover:bg-card"
+          title="Recenter map to fit all stops"
+        >
+          <LocateFixed className="mr-1.5 h-3.5 w-3.5" /> Recenter Map
+        </Button>
       )}
-      {resolved.map((p, i) => (
-        <Marker
-          key={p.id}
-          position={{ lat: p.lat, lng: p.lng }}
-          title={p.name}
-          icon={{ url: builderPinIcon(String(i + 1)) } as any}
-        />
-      ))}
-    </GoogleMap>
+      <GoogleMap
+        mapContainerStyle={{ width: "100%", height: "100%" }}
+        options={mapOptions}
+        onLoad={(m) => {
+          framedSignatureRef.current = null;
+          setMap(m);
+        }}
+        onUnmount={() => {
+          framedSignatureRef.current = null;
+          setMap(null);
+        }}
+        onClick={() => setSelectedPinKey(null)}
+      >
+        {resolved.length > 1 && (
+          <PolylineF
+            key={resolved.map((p) => p.stopKey).join("|")}
+            path={resolved.map((p) => ({ lat: p.lat, lng: p.lng }))}
+            options={{ strokeColor: "#0B2545", strokeOpacity: 0.85, strokeWeight: 3, geodesic: true }}
+          />
+        )}
+        {resolved.map((p) => (
+          <MarkerF
+            key={p.stopKey}
+            position={{ lat: p.lat, lng: p.lng }}
+            title={`#${p.stopNumber} ${p.customerName || p.name}`}
+            zIndex={selectedPinKey === p.stopKey ? 200 : p.stopNumber}
+            icon={{ url: builderPinIcon(String(p.stopNumber), selectedPinKey === p.stopKey) }}
+            onClick={() => setSelectedPinKey(p.stopKey)}
+          />
+        ))}
+        {activePin && (
+          <InfoWindowF
+            position={{ lat: activePin.lat, lng: activePin.lng }}
+            onCloseClick={() => setSelectedPinKey(null)}
+          >
+            <div className="min-w-[180px] max-w-[240px] space-y-1 p-0.5 text-xs text-slate-900">
+              <div className="font-bold">
+                #{activePin.stopNumber} · {activePin.customerName || activePin.name}
+              </div>
+              {activePin.customerName && activePin.name && activePin.name !== activePin.customerName && (
+                <div className="text-slate-600">{activePin.name}</div>
+              )}
+              {activePin.address && <div className="text-slate-500">{activePin.address}</div>}
+              <button
+                type="button"
+                onClick={() => onOpenLocation(activePin.id)}
+                className="pt-1 font-semibold text-blue-700 hover:underline"
+              >
+                Open pool →
+              </button>
+            </div>
+          </InfoWindowF>
+        )}
+      </GoogleMap>
+    </div>
   );
 }

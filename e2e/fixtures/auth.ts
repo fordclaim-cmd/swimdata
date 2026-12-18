@@ -1,11 +1,7 @@
 // Playwright's fixture API takes a callback whose second argument is named
-// `use`, and eslint-plugin-react-hooks matches on the NAME: every fixture in
-// this file is reported as a hook called outside a component. There is no
-// React here at all. The three pre-existing false positives were carried in
-// scripts/lint-baseline.json; adding a fourth fixture would have grown that
-// baseline, which is the one thing the ratchet exists to prevent -- so the
-// rule is switched off for this file instead of the noise being pinned.
-/* eslint-disable react-hooks/rules-of-hooks */
+// `use`, and eslint-plugin-react-hooks matches on the NAME. There is no React
+// here at all, so `react-hooks/rules-of-hooks` is disabled for `e2e/**` in
+// eslint.config.js instead of carrying false positives in scripts/lint-baseline.json.
 import { test as base, expect, type Page, type BrowserContext } from "@playwright/test";
 
 /**

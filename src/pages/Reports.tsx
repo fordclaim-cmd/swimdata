@@ -1,6 +1,7 @@
-import { useState, useMemo, useCallback } from "react";
+import { useState, useMemo, useCallback, lazy, Suspense } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { paginateAll } from "@/lib/paginate";
 import { useAuth } from "@/hooks/useAuth";
 import { usePermissions } from "@/hooks/usePermissions";
 import { PERMISSION_KEYS } from "@/lib/permission-keys";
@@ -33,11 +34,11 @@ import {
   AreaChart, Area,
 } from "recharts";
 import { format, subDays, startOfMonth, endOfMonth, subMonths, parseISO, eachDayOfInterval, eachMonthOfInterval, differenceInDays, addDays, addMonths, startOfQuarter, endOfQuarter, startOfYear, endOfYear, isWithinInterval } from "date-fns";
-import CommsReportTab from "@/components/reports/CommsReportTab";
-import RouteGpsTab from "@/components/reports/RouteGpsTab";
-import RouteHealthTab from "@/components/reports/RouteHealthTab";
-import GrowthChurnTab from "@/components/reports/GrowthChurnTab";
-import MonthlyForecastTab from "@/components/reports/MonthlyForecastTab";
+const CommsReportTab = lazy(() => import("@/components/reports/CommsReportTab"));
+const RouteGpsTab = lazy(() => import("@/components/reports/RouteGpsTab"));
+const RouteHealthTab = lazy(() => import("@/components/reports/RouteHealthTab"));
+const GrowthChurnTab = lazy(() => import("@/components/reports/GrowthChurnTab"));
+const MonthlyForecastTab = lazy(() => import("@/components/reports/MonthlyForecastTab"));
 import { parseDateOnly } from "@/lib/date-only";
 import { averageDaysToConversion } from "@/lib/work-order-conversion";
 import { saveCsv } from "@/lib/save-file";
@@ -69,17 +70,26 @@ async function fetchAllRows<T = any>(
   buildQuery: () => any,
   label: string
 ): Promise<T[]> {
-  const rows: T[] = [];
-  for (let from = 0; from < MAX_ROWS; from += PAGE_SIZE) {
-    const { data, error } = await buildQuery().range(from, from + PAGE_SIZE - 1);
-    if (error) throw new Error(`${label}: ${error.message}`);
-    const page = (data || []) as T[];
-    rows.push(...page);
-    if (page.length < PAGE_SIZE) return rows;
+  try {
+    const rows = await paginateAll<T>(
+      (from, to) => buildQuery().range(from, to),
+      PAGE_SIZE,
+      MAX_ROWS + PAGE_SIZE,
+    );
+    if (rows.length > MAX_ROWS) {
+      throw new Error(
+        `${label}: more than ${MAX_ROWS.toLocaleString()} rows in this window. Narrow the date range.`
+      );
+    }
+    return rows;
+  } catch (err: unknown) {
+    const msg =
+      err instanceof Error
+        ? err.message
+        : (err as { message?: string })?.message ?? String(err);
+    if (msg.startsWith(`${label}:`)) throw err;
+    throw new Error(`${label}: ${msg}`);
   }
-  throw new Error(
-    `${label}: more than ${MAX_ROWS.toLocaleString()} rows in this window. Narrow the date range.`
-  );
 }
 
 // The only shape the revenue helpers below need. Narrow on purpose: it is what
@@ -2253,11 +2263,19 @@ export default function Reports() {
           })()}
 
           {/* ===================== COMMUNICATIONS ===================== */}
-          {tab === "comms" && <CommsReportTab />}
-          {tab === "gps" && <RouteGpsTab />}
-          {tab === "routehealth" && <RouteHealthTab />}
-          {tab === "growthchurn" && <GrowthChurnTab />}
-          {tab === "mrrforecast" && <MonthlyForecastTab />}
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center py-12">
+                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+              </div>
+            }
+          >
+            {tab === "comms" && <CommsReportTab />}
+            {tab === "gps" && <RouteGpsTab />}
+            {tab === "routehealth" && <RouteHealthTab />}
+            {tab === "growthchurn" && <GrowthChurnTab />}
+            {tab === "mrrforecast" && <MonthlyForecastTab />}
+          </Suspense>
 
         </div>
       )}

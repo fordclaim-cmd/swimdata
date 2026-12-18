@@ -1,7 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.112.4";
 import { aiChat, aiConfig } from "../_shared/ai.ts";
-import { publishableKey } from "../_shared/anon-key.ts";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { enforceRateLimits, rateLimitedResponse } from "../_shared/rate-limit.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -56,50 +56,37 @@ serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: corsHeaders });
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader?.startsWith("Bearer ")) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-    }
-
-    const supabase = createClient(
-      Deno.env.get("SUPABASE_URL")!,
-      publishableKey(),
-      { global: { headers: { Authorization: authHeader } } },
-    );
-    const { data: { user }, error: userErr } = await supabase.auth.getUser();
-    if (userErr || !user) return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-
-    // This read IS the permission gate. A discarded error would make `roles`
-    // null, `allowed` false, and hand a legitimate admin a 403 that says
-    // "you may not do this" when the truth is "I could not find out". The
-    // direction is safe; the answer is a lie, and a lie that sends an admin
-    // hunting through role assignments instead of the database. Separate them.
-    const { data: roles, error: rolesErr } = await supabase.from("user_roles").select("role").eq("user_id", user.id);
-    if (rolesErr) {
-      console.error("comms-report: role lookup failed", { userId: user.id, error: rolesErr });
-      return new Response(JSON.stringify({ error: "Could not verify permissions" }), { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
-    }
-    const allowed = (roles || []).some((r: any) => r.role === "admin" || r.role === "manager");
-    if (!allowed) return new Response(JSON.stringify({ error: "Forbidden" }), { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    const caller = await requireTenant(req, { roles: ["owner", "dispatcher"] });
+    const supabase = caller.supabase;
+    const companyId = caller.companyId;
 
     const body = await req.json().catch(() => ({}));
     const days = Math.min(Math.max(Number(body.days) || 30, 1), 90);
     const withInsights = !!body.withInsights;
     const since = new Date(Date.now() - days * 86400_000).toISOString();
 
-    // Scoping note: this client carries the caller's Authorization header, not
-    // the service-role key, so RLS fences both reads to the caller's company.
-    // There is no explicit .eq("company_id") because there must not be one.
+    if (withInsights) {
+      const rl = await enforceRateLimits(supabase, [
+        { scope: "comms-report:insights:user", identity: caller.userId, limit: 10, windowSeconds: 3600 },
+        { scope: "comms-report:insights:company", identity: companyId, limit: 30, windowSeconds: 3600 },
+      ]);
+      if (!rl.allowed) {
+        return rateLimitedResponse(rl, corsHeaders);
+      }
+    }
+
     const [callsPage, messagesPage] = await Promise.all([
       fetchAllRows<any>("comm_calls", (from, to) =>
         supabase.from("comm_calls")
           .select("id, direction, status, duration_sec, created_at, answered_at, customer_id")
+          .eq("company_id", companyId)
           .gte("created_at", since)
           .order("id")
           .range(from, to)),
       fetchAllRows<any>("comm_messages", (from, to) =>
         supabase.from("comm_messages")
           .select("id, direction, body, created_at, customer_id")
+          .eq("company_id", companyId)
           .gte("created_at", since)
           .order("id")
           .range(from, to)),
@@ -146,7 +133,7 @@ serve(async (req) => {
     // with nothing anywhere saying why. Names are cosmetic, so this warns and
     // lets the rest of the report through instead of throwing.
     const { data: custRows, error: custErr } = topIds.length
-      ? await supabase.from("customers").select("id, name").in("id", topIds)
+      ? await supabase.from("customers").select("id, name").eq("company_id", companyId).in("id", topIds)
       : { data: [] as any[], error: null };
     if (custErr) console.warn("comms-report: customer name lookup failed", custErr);
     const nameById = new Map((custRows || []).map((x: any) => [x.id, x.name]));
@@ -209,6 +196,12 @@ Under 400 words. Be specific and actionable.`;
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (err) {
+    if (err instanceof TenantAuthError) {
+      return new Response(JSON.stringify({ error: err.message }), {
+        status: err.status,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
     console.error("comms-report error", err);
     return new Response(JSON.stringify({ error: err instanceof Error ? err.message : "unknown" }), {
       status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },

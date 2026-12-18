@@ -137,11 +137,8 @@ jobs:
       # The self-tests run first on purpose: the failure mode of a static checker
       # is silence, so the fixtures prove it still catches the known defect
       # shapes before its verdict on real source is worth anything.
-      - name: Verify (schema audit + rule fixtures + typecheck src + typecheck edge functions + lint ratchet)
+      - name: Verify (schema audit + rule fixtures + typecheck src + typecheck edge functions + lint ratchet + tests)
         run: npm run verify
-
-      - name: Tests
-        run: npm run test
 
       - name: Build
         run: npm run build

@@ -199,9 +199,10 @@ serve(async (req) => {
     for (const s of rawStops) {
       const norm = normaliseFrequency(s.visit_frequency ?? "");
       if (!norm.ok) {
+        const badLabel = "label" in norm ? norm.label : String(s.visit_frequency ?? "");
         return json({
           error:
-            `Unsupported service frequency "${norm.label}". This schedule stores ` +
+            `Unsupported service frequency "${badLabel}". This schedule stores ` +
             `${VISIT_FREQUENCY.join(", ")}; set the pool's frequency to one of those and try again.`,
           location_id: s.location_id,
         }, 400);

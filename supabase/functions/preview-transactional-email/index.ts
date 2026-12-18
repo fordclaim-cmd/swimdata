@@ -1,6 +1,7 @@
 import * as React from 'npm:react@18.3.1'
 import { renderAsync } from 'npm:@react-email/components@0.0.22'
 import { TEMPLATES } from '../_shared/transactional-email-templates/registry.ts'
+import { constantTimeEqual } from '../_shared/secret.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -22,8 +23,8 @@ Deno.serve(async (req) => {
 
   const previewSecret = Deno.env.get('EMAIL_PREVIEW_SECRET')
   const authHeader = req.headers.get('Authorization')
-  const token = authHeader?.replace(/^Bearer\s+/i, '')
-  if (!previewSecret || token !== previewSecret) {
+  const token = authHeader?.replace(/^Bearer\s+/i, '').trim()
+  if (!constantTimeEqual(token, previewSecret)) {
     return new Response(JSON.stringify({ error: 'Not found' }), {
       status: 404,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },

@@ -2,6 +2,9 @@ import { createClient } from 'npm:@supabase/supabase-js@2.112.4'
 import { requireTenant, TenantAuthError, type TenantCaller } from '../_shared/tenant.ts'
 import { appUrl } from '../_shared/app-url.ts'
 import { invokeFunction } from '../_shared/invoke-function.ts'
+import { parseTenantStoragePath } from '../_shared/storage-path.ts'
+import { constantTimeEqual } from '../_shared/secret.ts'
+import { isRecipientOnFile, loadCustomerRecipientsOnFile } from '../_shared/recipients.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -49,7 +52,7 @@ Deno.serve(async (req) => {
   // Auth: require a logged-in user
   const authHeader = req.headers.get('Authorization') || ''
   const bearer = authHeader.replace(/^Bearer\s+/i, '').trim()
-  const isSystem = !!serviceKey && bearer === serviceKey
+  const isSystem = constantTimeEqual(bearer, serviceKey)
   let userId: string | null = null
   // Tenant the caller is allowed to read. Null only for the system
   // (service-role) caller, which has no tenant of its own and instead adopts
@@ -175,8 +178,40 @@ Deno.serve(async (req) => {
     return json({ error: "Could not verify the customer's email; nothing was emailed" }, 500)
   }
 
+  const trimmedOverride = typeof overrideEmail === 'string' && overrideAllowed
+    ? overrideEmail.trim()
+    : ''
+  if (trimmedOverride && customer?.id) {
+    const { onFile, error: recErr } = await loadCustomerRecipientsOnFile(
+      admin,
+      companyId,
+      customer.id,
+      customer,
+    )
+    if (recErr || !onFile) {
+      console.error('[send-visit-report] customer contacts lookup failed', {
+        companyId,
+        visitId: visit.id,
+        customerId: customer.id,
+        error: recErr,
+      })
+      return json({ error: "Could not verify the customer's contacts; nothing was emailed" }, 500)
+    }
+    if (!isRecipientOnFile('email', trimmedOverride, onFile)) {
+      return json(
+        { error: 'Recipient email must be on file for this customer (add it to customer contacts first)' },
+        400,
+      )
+    }
+  } else if (trimmedOverride && !customer?.id) {
+    return json(
+      { error: 'Recipient email must be on file for this customer' },
+      400,
+    )
+  }
+
   const recipientEmail =
-    overrideEmail?.trim() || customer?.email?.trim() || null
+    trimmedOverride || customer?.email?.trim() || null
   const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/
   if (!previewOnly) {
     if (!recipientEmail) {
@@ -305,14 +340,17 @@ Deno.serve(async (req) => {
   // Sign each photo URL (long expiry so emails don't break)
   async function signPhoto(stored: string): Promise<string | null> {
     if (!stored) return null
-    if (stored.startsWith('http://') || stored.startsWith('https://')) return stored
-    const slash = stored.indexOf('/')
-    if (slash < 0) return null
-    const bucket = stored.slice(0, slash)
-    const path = stored.slice(slash + 1)
+    const parsed = parseTenantStoragePath(stored, companyId, ['location-photos'])
+    if (!parsed) {
+      console.warn('[send-visit-report] rejecting unsafe or cross-tenant photo path', {
+        visitId: visit.id,
+        companyId,
+      })
+      return null
+    }
     const { data, error } = await admin.storage
-      .from(bucket)
-      .createSignedUrl(path, 60 * 60 * 24 * 60, {
+      .from(parsed.bucket)
+      .createSignedUrl(parsed.path, 60 * 60 * 24 * 60, {
         transform: { width: 320, height: 320, quality: 80 },
       })
     if (error) return null

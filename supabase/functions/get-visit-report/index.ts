@@ -4,6 +4,7 @@ import {
   enforceRateLimits,
   rateLimitedResponse,
 } from '../_shared/rate-limit.ts'
+import { parseTenantStoragePath } from '../_shared/storage-path.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -237,16 +238,23 @@ Deno.serve(async (req) => {
   let signingFailed = false
   async function sign(stored: string, w = 1200): Promise<string | null> {
     if (!stored) return null
-    if (/^https?:\/\//.test(stored)) return stored
-    const slash = stored.indexOf('/')
-    if (slash < 0) return null
-    const bucket = stored.slice(0, slash)
-    const path = stored.slice(slash + 1)
+    const parsed = parseTenantStoragePath(stored, visit.company_id, ['location-photos'])
+    if (!parsed) {
+      console.warn('[get-visit-report] rejecting unsafe or cross-tenant photo path', {
+        visitId: visit.id,
+        companyId: visit.company_id,
+      })
+      return null
+    }
     const { data, error } = await admin.storage
-      .from(bucket)
-      .createSignedUrl(path, 60 * 60, { transform: { width: w, quality: 85 } })
+      .from(parsed.bucket)
+      .createSignedUrl(parsed.path, 60 * 60, { transform: { width: w, quality: 85 } })
     if (error) {
-      console.error('[get-visit-report] could not sign photo', { bucket, path, error })
+      console.error('[get-visit-report] could not sign photo', {
+        bucket: parsed.bucket,
+        path: parsed.path,
+        error,
+      })
       signingFailed = true
       return null
     }

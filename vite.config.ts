@@ -19,6 +19,7 @@ export default defineConfig(({ mode }) => ({
   },
   build: {
     target: "es2020",
+    sourcemap: "hidden",
     rollupOptions: {
       // NOTE: only truly-unresolvable native-only packages may be external.
       // "@capacitor/filesystem" was wrongly listed here once — Rollup emitted
