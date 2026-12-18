@@ -550,9 +550,15 @@ function AppRoutes() {
             <Route path="/signup" element={<Suspense fallback={<PageLoader />}><SignupStart /></Suspense>} />
           </>
         )}
-        {/* Unknown root-level paths: forward into the CRM so legacy links
-            (bookmarks, native deep links, emails) keep working. */}
-        <Route path="/*" element={<AppForwarder />} />
+        {/* Common sign-in URLs people type or bookmark. */}
+        <Route path="/login" element={<Navigate to="/auth" replace />} />
+        <Route path="/signin" element={<Navigate to="/auth" replace />} />
+        {/* Legacy /app/... links (bookmarks, native deep links, emails) forward
+            to the same page at the root. */}
+        <Route path="/app/*" element={<AppForwarder />} />
+        {/* Anything else is a real 404. A root-level "/*" forwarder used to
+            redirect each path to itself and leave a blank page. */}
+        <Route path="*" element={<Suspense fallback={<PageLoader />}><NotFound /></Suspense>} />
       </Routes>
     </>
   );
