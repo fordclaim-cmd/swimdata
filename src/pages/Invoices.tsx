@@ -9,6 +9,7 @@ import { usePermissions } from "@/hooks/usePermissions";
 import { PERMISSION_KEYS } from "@/lib/permission-keys";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format, subDays, startOfMonth, startOfYear, subMonths, subYears } from "date-fns";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { Plus, Loader2, Send, Ban, FileText, Search, ChevronUp, ChevronDown, MoreHorizontal, Check, CheckCircle, Calendar, RefreshCw, Trash2, Power, PowerOff, AlertTriangle, CreditCard } from "lucide-react";
 import CustomerCombobox from "@/components/CustomerCombobox";
 import { Button } from "@/components/ui/button";
@@ -148,7 +149,7 @@ export default function Invoices() {
     custom: "Custom range",
   } as const)[dateRange];
 
-  const { data: invoices = [], isLoading } = useQuery({
+  const { data: invoices = [], isLoading, isError, error: invoicesError, refetch: refetchInvoices } = useQuery({
     // Prefixed with "invoices" so the existing invalidateQueries(["invoices"])
     // calls still match every window.
     queryKey: ["invoices", dateRange, dateFrom?.toISOString() ?? null, dateTo?.toISOString() ?? null],
@@ -976,7 +977,9 @@ export default function Invoices() {
         </GradientPanelHeader>
 
         {/* Invoice Table */}
-        {isLoading ? (
+        {isError ? (
+          <QueryErrorState title="Couldn't load invoices" error={invoicesError} onRetry={() => refetchInvoices()} />
+        ) : isLoading ? (
           <div className="flex justify-center py-12"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div>
         ) : filteredInvoices.length === 0 ? (
           <div className="text-center py-12">

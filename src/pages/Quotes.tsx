@@ -1,4 +1,5 @@
 import { useState, useMemo } from "react";
+import QueryErrorState from "@/components/patterns/QueryErrorState";
 import { useInfiniteScroll } from "@/hooks/useInfiniteScroll";
 import { ScrollSentinel } from "@/components/ScrollSentinel";
 import { supabase } from "@/integrations/supabase/client";
@@ -75,7 +76,7 @@ export default function Quotes() {
   const [createdByFilter, setCreatedByFilter] = useState("all");
   const [createdByOpen, setCreatedByOpen] = useState(false);
   const [createdBySearch, setCreatedBySearch] = useState("");
-  const { data: quotes = [], isLoading } = useQuery({
+  const { data: quotes = [], isLoading, isError, error: quotesError, refetch: refetchQuotes } = useQuery({
     queryKey: ["quotes"],
     queryFn: async () => {
       const data = await paginateAll<any>((from, to) =>
@@ -538,7 +539,9 @@ export default function Quotes() {
             </div>
           </div>
         )}
-        {isLoading ? (
+        {isError ? (
+          <QueryErrorState title="Couldn't load quotes" error={quotesError} onRetry={() => refetchQuotes()} />
+        ) : isLoading ? (
           <div className="flex justify-center py-20">
             <div className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
           </div>
