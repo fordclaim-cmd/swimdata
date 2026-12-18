@@ -96,7 +96,7 @@ export default function CollectDeposit() {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("quotes")
-        .select("*, customers(name, email, phone, address, city, state, zip), locations(name, address, city, state, zip)")
+        .select("*, customers(name, email, phone, address, city, state, zip, customer_type, business_name), locations(name, address, city, state, zip)")
         .eq("id", id!)
         .single();
       if (error) throw error;

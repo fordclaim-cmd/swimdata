@@ -30,28 +30,23 @@
  * hour during incidents, which the ten-minute key does not cover.
  *
  * Collect Payment takes money two more ways, and neither intent carries
- * metadata.invoice_id. Both carry type "invoice_payment_batch" and the CRM
- * customer_id (the stripe-webhook PaymentIntent handler credits only an intent
- * that names an invoice, so neither is credited twice).
+ * metadata.invoice_id. Both carry type "invoice_payment_batch", the CRM
+ * customer_id, and the allocation list (alloc_0…alloc_n from
+ * batch-allocations.ts):
  *
- * - A payment link (Checkout) also carries the allocation list, the same
- *   alloc_0…alloc_n the webhook credits the session by (batch-allocations.ts).
- *   So it names the invoices it pays exactly: while it clears it refuses a
- *   charge on those invoices and on no others, and once it has succeeded it
- *   refuses on them until the webhook has booked it, like an intent that names
- *   the invoice. Its Stripe customer is the one Collect Payment resolves by the
- *   payer's email, or for a payer without one, a customer it stamps on the
- *   allocated invoices; auto_charge lists both.
- * - A saved method's off-session debit carries no allocations. A bank debit
- *   there answers "processing" exactly like auto_charge's, so while one is
- *   clearing for this invoice's customer it may be paying this invoice, and the
- *   charge is refused. That can hold up Charge ACH on the customer's other
- *   invoices for the few days the debit takes; a second debit of somebody's
- *   bank account is worse. Only a clearing debit refuses. Once it settles
- *   nothing credits it today and nothing says which invoices it paid, so
- *   refusing on it would block every invoice of the customer for thirty days
- *   with no way to clear the refusal. Crediting that debit, and collect_payment
- *   running this check itself, is IP-57.
+ * - A payment link (Checkout) carries the allocation list on the session and on
+ *   its PaymentIntent. While it clears it refuses a charge on those invoices
+ *   and on no others, and once it has succeeded it refuses on them until the
+ *   webhook has booked it, like an intent that names the invoice. Its Stripe
+ *   customer is the one Collect Payment resolves by the payer's email, or for a
+ *   payer without one, a customer it stamps on the allocated invoices;
+ *   auto_charge and collect_payment both list them.
+ * - A saved method's off-session debit now carries the same allocation list
+ *   plus source "collect_payment_saved" (IP-57), so while a bank debit clears
+ *   or awaits webhook settlement it blocks only the invoices it pays, and
+ *   stripe-webhook credits each allocation idempotently on
+ *   payment_intent.succeeded. Legacy saved-method intents minted before IP-57
+ *   (no alloc_0 entries) still fall back to isClearingBatchFor while clearing.
  *
  * Fail closed. A scan cut short by the page cap answers "unknown", and a list or
  * ledger read that throws propagates, so the caller refuses the charge rather

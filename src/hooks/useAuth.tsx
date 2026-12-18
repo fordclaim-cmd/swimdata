@@ -117,6 +117,18 @@ async function fetchRole(userId: string): Promise<AppRole> {
     const cached = readCachedRole(userId);
     if (cached) return cached;
   }
+  // Never look up roles without a live sign-in. If the saved session has died
+  // (e.g. a phone restored from a backup whose sign-in was already used), the
+  // request goes out anonymously, comes back with zero rows, and would wrongly
+  // resolve — and cache — an admin as "agent" (technician view).
+  const { data: { session: live }, error: sessionError } = await supabase.auth.getSession();
+  if (sessionError || !live || live.user.id !== userId) {
+    // Show the last verified role meanwhile (never re-cached from here); the
+    // SIGNED_IN listener re-checks as soon as a real session exists.
+    const cached = readCachedRole(userId);
+    if (cached) return cached;
+    throw sessionError ?? new Error("No active session for role lookup");
+  }
   const { data: roles, error } = await supabase
     .from("user_roles")
     .select("role")
@@ -228,6 +240,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setSession(session);
         setUser(session?.user ?? null);
         setSessionLoading(false);
+        if (_event === "SIGNED_IN") {
+          setTimeout(() => {
+            queryClient.invalidateQueries({ queryKey: ["auth-role"] });
+          }, 0);
+        }
       }
     );
 

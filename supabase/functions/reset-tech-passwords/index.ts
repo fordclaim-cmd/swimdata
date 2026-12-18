@@ -1,5 +1,6 @@
 import { createClient, type SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.112.4";
 import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { constantTimeEqual } from "../_shared/secret.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -19,8 +20,8 @@ Deno.serve(async (req) => {
     const authHeader = req.headers.get("Authorization");
     if (!authHeader) return json({ error: "Unauthorized" }, 401);
 
-    const token = authHeader.replace("Bearer ", "").trim();
-    const isServiceRole = token === Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
+    const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+    const isServiceRole = constantTimeEqual(token, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY"));
 
     // A service-role bearer is the platform itself: it holds no profile and so
     // has no company of its own, and it keeps the pre-existing platform-wide

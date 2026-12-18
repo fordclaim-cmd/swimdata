@@ -41,11 +41,11 @@ export default function LeadCommentsPanel({ customerId }: { customerId: string }
   const names = useTechNames();
 
   const { data: comments, isLoading: loadingComments } = useQuery({
-    queryKey: ["customer-comments", customerId],
+    queryKey: ["customer-comments", customerId, "asc"],
     queryFn: async () => {
       const { data, error } = await supabase
         .from("customer_comments")
-        .select("id, body, user_id, created_at")
+        .select("id, body, user_id, created_at, property_id")
         .eq("customer_id", customerId)
         .order("created_at", { ascending: true });
       if (error) throw error;

@@ -2411,6 +2411,297 @@ serve(async (req) => {
             note: "payment_intent.succeeded: settled and recorded",
             context: { paymentIntent: intent.id },
           });
+        } else if (md.type === "invoice_payment_batch" && md.source === "collect_payment_saved") {
+          // IP-57: Collect Payment charged a saved payment method (card or ACH
+          // bank account) across one or more invoices. A saved bank account
+          // answers "processing" on Collect Payment and settles here days later;
+          // a saved card settles synchronously in manage-invoices and also lands
+          // here, so every allocation goes through decideIntentCredit + CAS +
+          // per-invoice payments ledger guard.
+          const allocations = parseBatchAllocations(md);
+          if (allocations.length === 0) {
+            console.error(
+              `${event.type}: collect_payment_saved batch ${intent.id} carried no usable allocations (${baseCents} cents)`,
+            );
+            break;
+          }
+
+          if (!settled) {
+            for (const alloc of allocations) {
+              const allocQuery = supabase
+                .from("invoices")
+                .select("id, company_id, notes, status, stripe_payment_intent_id")
+                .eq("id", alloc.invoiceId);
+              if (eventCompanyId) allocQuery.eq("company_id", eventCompanyId);
+              const { data: inv, error: invErr } = await allocQuery.maybeSingle();
+              if (invErr) {
+                throw new Error(
+                  `${event.type}: batch invoice ${alloc.invoiceId} lookup failed (${invErr.message})`,
+                );
+              }
+              if (!inv) {
+                console.error(`${event.type}: batch invoice ${alloc.invoiceId} not found`, { paymentIntent: intent.id });
+                continue;
+              }
+              const disp = settledPaymentDisposition({
+                status: inv.status,
+                source: md.source,
+                creditedByThisIntent: inv.stripe_payment_intent_id === intent.id,
+              });
+              if (disp.kind === "hold") continue;
+              const line = inFlightPaymentNote(alloc.cents, isAch);
+              const prior = inv.notes?.trim();
+              if (prior && prior.includes(line)) continue;
+              const { error: noteErr } = await supabase
+                .from("invoices")
+                .update({ notes: prior ? `${prior}\n${line}` : line })
+                .eq("id", inv.id)
+                .eq("company_id", inv.company_id);
+              if (noteErr) {
+                console.error(`${event.type}: failed to note in-flight batch payment on invoice ${inv.id}`, noteErr);
+              }
+            }
+            break;
+          }
+
+          const surchargeCents = Number(md.surcharge_cents) || 0;
+          const surchargeInvoiceId = md.surcharge_invoice_id || "";
+          const paidByBank = md.payment_type ? md.payment_type !== "card" : isAch;
+          let newlyCreditedCount = 0;
+          let newlyCreditedBaseCents = 0;
+          let firstCreditedInvoice: {
+            company_id: string;
+            customer_id: string | null;
+            invoice_number: number | null;
+          } | null = null;
+
+          for (const [index, alloc] of allocations.entries()) {
+            const allocQuery = supabase
+              .from("invoices")
+              .select("id, company_id, customer_id, invoice_number, amount_due, amount_paid, notes, stripe_payment_intent_id, status")
+              .eq("id", alloc.invoiceId);
+            if (eventCompanyId) allocQuery.eq("company_id", eventCompanyId);
+            const { data: inv, error: invErr } = await allocQuery.maybeSingle();
+            if (invErr) {
+              throw new Error(
+                `${event.type}: batch invoice ${alloc.invoiceId} lookup failed; ${alloc.cents} cents NOT credited (${invErr.message})`,
+              );
+            }
+            if (!inv) {
+              console.error(
+                `${event.type}: batch invoice ${alloc.invoiceId} not found${eventCompanyId ? ` in company ${eventCompanyId}` : ""}; ${alloc.cents} cents NOT credited`,
+                { paymentIntent: intent.id },
+              );
+              continue;
+            }
+
+            const fee = inv.id === surchargeInvoiceId ? surchargeCents : 0;
+            const disp = settledPaymentDisposition({
+              status: inv.status,
+              source: md.source,
+              creditedByThisIntent: inv.stripe_payment_intent_id === intent.id,
+            });
+            if (disp.kind === "hold") {
+              const notice = heldPaymentNotice({
+                cents: alloc.cents,
+                invoiceStatus: disp.invoiceStatus,
+                origin: disp.origin,
+                invoiceNumber: inv.invoice_number,
+                invoiceId: inv.id,
+                paidAtUnix: intent.created,
+              });
+              const { data: existingHeld, error: heldReadErr } = await supabase
+                .from("payments")
+                .select("id")
+                .eq("stripe_payment_intent_id", intent.id)
+                .is("invoice_id", null)
+                .limit(1);
+              if (heldReadErr) {
+                throw new Error(`${event.type}: held-payment ledger lookup failed for ${intent.id} (${heldReadErr.message})`);
+              }
+              if (!existingHeld || existingHeld.length === 0) {
+                const { error: holdPayErr } = await supabase.from("payments").insert({
+                  company_id: inv.company_id,
+                  invoice_id: null,
+                  customer_id: inv.customer_id ?? (md.customer_id || null),
+                  amount_cents: alloc.cents + fee,
+                  net_cents: alloc.cents,
+                  fee_cents: fee,
+                  method: paidByBank ? "ach" : "card",
+                  status: "succeeded",
+                  notes: notice.ledgerNote,
+                  stripe_payment_intent_id: intent.id,
+                  stripe_event_id: index === 0 ? event.id : null,
+                });
+                if (holdPayErr && holdPayErr.code !== "23505") {
+                  throw new Error(`${event.type}: held batch payment insert failed for ${intent.id} (${holdPayErr.message})`);
+                }
+              }
+              const prior = inv.notes?.trim();
+              if (!prior || !prior.includes(notice.invoiceNote)) {
+                const { error: noteErr } = await supabase
+                  .from("invoices")
+                  .update({ notes: prior ? `${prior}\n${notice.invoiceNote}` : notice.invoiceNote })
+                  .eq("id", inv.id)
+                  .eq("company_id", inv.company_id);
+                if (noteErr) console.error(`${event.type}: failed to note held batch payment on ${inv.id}`, noteErr);
+              }
+              await dispatchPaymentEmails({
+                companyId: inv.company_id,
+                amountPaidCents: alloc.cents,
+                paymentType: "invoice_payment",
+                reference: null,
+                customerId: inv.customer_id ?? (md.customer_id || null),
+                customerEmailFallback: null,
+                held: notice,
+              });
+              continue;
+            }
+
+            const { data: booked, error: bookedErr } = await supabase
+              .from("payments")
+              .select("id")
+              .eq("stripe_payment_intent_id", intent.id)
+              .eq("invoice_id", inv.id)
+              .limit(1);
+            if (bookedErr) {
+              throw new Error(
+                `${event.type}: could not read the payments ledger for batch ${intent.id} invoice ${inv.id} (${bookedErr.message})`,
+              );
+            }
+
+            const decision = decideIntentCredit({
+              intentId: intent.id,
+              baseCents: alloc.cents,
+              surchargeCents: fee,
+              surchargeOnInvoice: fee > 0,
+              nowIso: new Date().toISOString(),
+              invoice: {
+                amount_due: inv.amount_due,
+                amount_paid: inv.amount_paid,
+                stripe_payment_intent_id: inv.stripe_payment_intent_id ?? null,
+              },
+              ledgerBooked: (booked || []).length > 0,
+            });
+
+            let ledger: IntentLedgerRow | null = null;
+            if (decision.kind === "guard_unreadable") {
+              throw new Error(`${event.type}: ledger guard unreadable for batch ${intent.id} invoice ${inv.id}`);
+            } else if (decision.kind === "already_recorded") {
+              console.log(`Batch invoice ${inv.id} already credited for ${intent.id} — skipping`);
+              if (decision.writeLedgerRow) ledger = decision.ledger;
+            } else {
+              const patch = decision.invoicePatch;
+              const casUpdate = supabase
+                .from("invoices")
+                .update({
+                  status: patch.status,
+                  amount_due: patch.amount_due,
+                  amount_paid: patch.amount_paid,
+                  paid_at: patch.paid_at,
+                  stripe_payment_intent_id: patch.stripe_payment_intent_id,
+                })
+                .eq("id", inv.id)
+                .eq("company_id", inv.company_id)
+                .eq("amount_paid", decision.casFrom.amount_paid)
+                .eq("amount_due", decision.casFrom.amount_due);
+              if (decision.casFrom.stripe_payment_intent_id) {
+                casUpdate.eq("stripe_payment_intent_id", decision.casFrom.stripe_payment_intent_id);
+              } else {
+                casUpdate.is("stripe_payment_intent_id", null);
+              }
+              const { data: credited, error: creditErr } = await casUpdate.select("id");
+              if (creditErr) {
+                throw new Error(
+                  `${event.type}: failed to credit batch invoice ${inv.id} for ${intent.id} (${creditErr.message})`,
+                );
+              }
+              if (!credited || credited.length === 0) {
+                const { data: curInv, error: curErr } = await supabase
+                  .from("invoices")
+                  .select("stripe_payment_intent_id")
+                  .eq("id", inv.id)
+                  .eq("company_id", inv.company_id)
+                  .maybeSingle();
+                if (curErr) {
+                  throw new Error(
+                    `${event.type}: re-read after CAS miss failed for batch invoice ${inv.id} (${curErr.message})`,
+                  );
+                }
+                if (curInv?.stripe_payment_intent_id === intent.id) {
+                  console.log(`Batch invoice ${inv.id} was already credited for ${intent.id} concurrently`);
+                  ledger = decision.ledger;
+                } else {
+                  throw new Error(
+                    `${event.type}: CAS missed on batch invoice ${inv.id} for ${intent.id}; retrying`,
+                  );
+                }
+              } else {
+                newlyCreditedCount += 1;
+                newlyCreditedBaseCents += alloc.cents;
+                if (!firstCreditedInvoice) {
+                  firstCreditedInvoice = {
+                    company_id: inv.company_id,
+                    customer_id: inv.customer_id ?? (md.customer_id || null),
+                    invoice_number: inv.invoice_number ?? null,
+                  };
+                }
+                ledger = decision.ledger;
+                if (decision.feeLineCents > 0) {
+                  const { error: feeErr } = await supabase.from("invoice_line_items").insert({
+                    company_id: inv.company_id,
+                    invoice_id: inv.id,
+                    description: md.surcharge_label || "Credit Card Processing Fee",
+                    quantity: 1,
+                    unit_amount: decision.feeLineCents,
+                    amount: decision.feeLineCents,
+                  });
+                  if (feeErr) console.error("Error recording batch surcharge line item:", feeErr);
+                }
+              }
+            }
+
+            if (ledger) {
+              const customerIdForRow = inv.customer_id ?? (md.customer_id || null);
+              if (!customerIdForRow) {
+                console.error(`payments row NOT written for batch ${intent.id} invoice ${inv.id}: missing customer_id`);
+              } else {
+                const { error: payErr } = await supabase.from("payments").insert({
+                  company_id: inv.company_id,
+                  invoice_id: inv.id,
+                  customer_id: customerIdForRow,
+                  amount_cents: ledger.amount_cents,
+                  net_cents: ledger.net_cents,
+                  fee_cents: ledger.fee_cents,
+                  method: paidByBank ? "ach" : "card",
+                  status: "succeeded",
+                  notes: paidByBank ? "Bank transfer settled (Collect Payment)" : "Saved card payment (Collect Payment)",
+                  stripe_payment_intent_id: ledger.stripe_payment_intent_id,
+                  stripe_event_id: index === 0 ? event.id : null,
+                });
+                if (payErr && payErr.code !== "23505") {
+                  throw new Error(
+                    `Batch invoice ${inv.id} credited for ${intent.id} but payments row failed (${payErr.message}); Stripe redelivery will repair`,
+                  );
+                }
+              }
+            }
+          }
+
+          if (newlyCreditedCount > 0 && firstCreditedInvoice) {
+            await dispatchPaymentEmails({
+              companyId: firstCreditedInvoice.company_id,
+              amountPaidCents: newlyCreditedBaseCents,
+              paymentType: "invoice_payment",
+              reference: newlyCreditedCount > 1
+                ? `${newlyCreditedCount} invoices`
+                : firstCreditedInvoice.invoice_number
+                ? `Invoice #${firstCreditedInvoice.invoice_number}`
+                : null,
+              customerId: firstCreditedInvoice.customer_id,
+              customerEmailFallback: null,
+            });
+          }
         } else if (md.invoice_id) {
           const invoiceQuery = supabase
             .from("invoices")

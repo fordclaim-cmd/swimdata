@@ -1,7 +1,8 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.112.4";
 import { aiConfig, aiEndpoint, aiHeaders } from "../_shared/ai.ts";
-import { publishableKey } from "../_shared/anon-key.ts";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
+import { enforceRateLimits, rateLimitedResponse } from "../_shared/rate-limit.ts";
+import { parseTenantStoragePath } from "../_shared/storage-path.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -11,41 +12,24 @@ const corsHeaders = {
 
 const MAX_PHOTOS = 6;
 
-function stripBucketPrefix(path: string): { bucket: string; key: string } {
-  // photo_url is stored like "location-photos/<location_id>/<file>"
-  const idx = path.indexOf("/");
-  if (idx === -1) return { bucket: "location-photos", key: path };
-  return { bucket: path.slice(0, idx), key: path.slice(idx + 1) };
-}
-
 serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
 
   try {
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader?.startsWith("Bearer ")) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
-    const anonKey = publishableKey();
-    const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-
-    const userClient = createClient(supabaseUrl, anonKey, {
-      global: { headers: { Authorization: authHeader } },
+    const caller = await requireTenant(req, {
+      roles: ["owner", "dispatcher", "office", "tech"],
     });
-    const token = authHeader.replace("Bearer ", "");
-    const { data: claimsData, error: claimsError } = await userClient.auth.getClaims(token);
-    if (claimsError || !claimsData?.claims) {
-      return new Response(JSON.stringify({ error: "Unauthorized" }), {
-        status: 401,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+    const admin = caller.supabase;
+    const companyId = caller.companyId;
+
+    const rl = await enforceRateLimits(admin, [
+      { scope: "analyze-visit-photos:user", identity: caller.userId, limit: 30, windowSeconds: 3600 },
+      { scope: "analyze-visit-photos:company", identity: companyId, limit: 150, windowSeconds: 3600 },
+    ]);
+    if (!rl.allowed) {
+      return rateLimitedResponse(rl, corsHeaders);
     }
 
     const { visit_id } = await req.json();
@@ -58,36 +42,7 @@ serve(async (req) => {
 
     if (!aiConfig()) throw new Error("AI_API_KEY not configured");
 
-    // Ownership pre-check under the CALLER's JWT (RLS-scoped). Without this,
-    // any authenticated user could enumerate visit UUIDs and run paid vision
-    // analysis on — and read QA results for — visits they cannot see.
-    //
-    // This check is now UNCONDITIONAL. It used to be skipped entirely when the
-    // token carried no `sub`, which failed open into the service-role reads
-    // below. It also carries `company_id` out: that value comes from a row RLS
-    // already vouched for, so it is the tenant every service-role query below
-    // is fenced to.
-    const { data: visibleVisit, error: visErr } = await userClient
-      .from("visits")
-      .select("id, company_id")
-      .eq("id", visit_id)
-      .maybeSingle();
-    if (visErr || !visibleVisit?.company_id) {
-      return new Response(JSON.stringify({ error: "Visit not found" }), {
-        status: 404,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-    const companyId = visibleVisit.company_id as string;
-
-    const admin = createClient(supabaseUrl, serviceKey);
-
-    // Load visit + photos.
-    //
-    // The column is `property_id`; `location_id` was left behind by the
-    // properties/bodies_of_water normalisation and has never existed on this
-    // table. Every call 42703'd here and returned "Visit not found" — photo
-    // analysis was 100% dead while the message blamed a missing visit.
+    // Load visit + photos scoped strictly to caller.companyId.
     const { data: visit, error: vErr } = await admin
       .from("visits")
       .select("id, property_id")
@@ -156,8 +111,17 @@ serve(async (req) => {
     // Download photos via service role and convert to base64 data URLs
     const imageContents: Array<Record<string, unknown>> = [];
     for (const p of photos) {
-      const { bucket, key } = stripBucketPrefix(p.photo_url);
-      const { data: blob, error: dlErr } = await admin.storage.from(bucket).download(key);
+      const parsedPath = parseTenantStoragePath(p.photo_url, companyId, ["location-photos"]);
+      if (!parsedPath) {
+        console.warn("[analyze-visit-photos] rejecting unsafe or cross-tenant photo path", {
+          visitId: visit_id,
+          companyId,
+        });
+        continue;
+      }
+      const { data: blob, error: dlErr } = await admin.storage
+        .from(parsedPath.bucket)
+        .download(parsedPath.path);
       if (dlErr || !blob) {
         console.error("download failed", p.photo_url, dlErr?.message);
         continue;
@@ -371,6 +335,12 @@ serve(async (req) => {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (e) {
+    if (e instanceof TenantAuthError) {
+      return new Response(JSON.stringify({ error: e.message }), {
+        status: e.status,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
     console.error("analyze-visit-photos error:", e);
     return new Response(
       JSON.stringify({ error: "An internal error occurred" }),

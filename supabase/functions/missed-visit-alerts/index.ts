@@ -1,6 +1,7 @@
 import { createClient } from 'npm:@supabase/supabase-js@2.112.4'
 import { invokeFunction } from '../_shared/invoke-function.ts'
-import { publishableKey } from "../_shared/anon-key.ts";
+import { requireTenant, TenantAuthError } from '../_shared/tenant.ts'
+import { constantTimeEqual } from '../_shared/secret.ts'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -58,15 +59,6 @@ function prettyDate(iso: string): string {
  * anon key could trigger this and redirect the ops report (customer names,
  * addresses, tech assignments) to arbitrary attacker-chosen addresses.
  */
-function safeEqual(a: string, b: string): boolean {
-  const ea = new TextEncoder().encode(a)
-  const eb = new TextEncoder().encode(b)
-  let diff = ea.length ^ eb.length
-  const n = Math.min(ea.length, eb.length)
-  for (let i = 0; i < n; i++) diff |= ea[i]! ^ eb[i]!
-  return diff === 0
-}
-
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response(null, { headers: corsHeaders })
@@ -77,37 +69,21 @@ Deno.serve(async (req) => {
   const admin = createClient(supabaseUrl, serviceKey)
 
   const cronSecret = Deno.env.get('CRON_SECRET') ?? ''
-  const authHeader = req.headers.get('Authorization') ?? ''
+  const isCron = !!cronSecret && constantTimeEqual(req.headers.get('x-cron-secret') ?? '', cronSecret)
 
-  let authorized = false
-  if (cronSecret && safeEqual(req.headers.get('x-cron-secret') ?? '', cronSecret)) {
-    authorized = true
-  } else if (authHeader.startsWith('Bearer ')) {
-    const jwt = authHeader.slice(7).trim()
-    const anon = createClient(supabaseUrl, publishableKey())
-    const { data: userData, error: userErr } = await anon.auth.getUser(jwt)
-    if (!userErr && userData.user) {
-      // This read IS the permission gate. Discarding the error would leave
-      // `roles` null, `authorized` false, and answer a valid admin with a bare
-      // 401 — indistinguishable from a bad token, so the operator re-issues
-      // credentials for what is actually a broken table read. Say which it is.
-      const { data: roles, error: rolesErr } = await admin
-        .from('user_roles')
-        .select('role')
-        .eq('user_id', userData.user.id)
-      if (rolesErr) {
-        console.error('missed-visit-alerts: role lookup failed', {
-          userId: userData.user.id,
-          error: rolesErr,
-        })
-        return json({ error: 'Could not verify permissions' }, 500)
+  let callerCompanyId: string | null = null
+  if (!isCron) {
+    try {
+      const caller = await requireTenant(req, { roles: ['owner', 'dispatcher'] })
+      callerCompanyId = caller.companyId
+    } catch (err) {
+      if (err instanceof TenantAuthError) {
+        return json({ error: err.status === 401 ? 'Unauthorized' : 'Forbidden' }, err.status)
       }
-      authorized = (roles || []).some((r: any) =>
-        ['admin', 'manager'].includes(r.role)
-      )
+      console.error('missed-visit-alerts: auth failed', err)
+      return json({ error: 'Could not verify permissions' }, 500)
     }
   }
-  if (!authorized) return json({ error: 'Unauthorized' }, 401)
 
   let body: Record<string, unknown> = {}
   try {
@@ -139,6 +115,12 @@ Deno.serve(async (req) => {
     return json({ error: 'Alert company is not configured.' }, 503)
   }
 
+  // Human callers must belong to the configured alert company so another
+  // tenant's owner/dispatcher cannot trigger alerts for or probe this tenant.
+  if (callerCompanyId && callerCompanyId !== alertCompanyId) {
+    return json({ error: 'Forbidden' }, 403)
+  }
+
   const { data: visits, error } = await admin
     .from('visits')
     .select(
@@ -163,6 +145,7 @@ Deno.serve(async (req) => {
     const { data: profs, error: profsErr } = await admin
       .from('profiles')
       .select('id, full_name')
+      .eq('company_id', alertCompanyId)
       .in('id', agentIds)
     if (profsErr) {
       console.error('missed-visit-alerts: technician name lookup failed', {
@@ -230,30 +213,15 @@ Deno.serve(async (req) => {
     })),
   }
 
-  const results: Record<string, string> = {}
+  let sentCount = 0
+  let failedCount = 0
   for (const recipient of to) {
     try {
-      // The `headers: { Authorization: ... }` that used to sit on this
-      // `admin.functions.invoke` call did NOT save it. From supabase-js 2.112.x
-      // the functions client is built with `omitApiKeyAsBearer: true` and, for a
-      // new-format (`sb_secret_`) key, will not put the key on the wire as the
-      // Bearer — so this hop reached send-transactional-email with no usable
-      // Authorization and 401'd before the first email_send_log insert. invoke
-      // then reported it as one opaque FunctionsHttpError with no status and no
-      // body, so `results[recipient]` said "failed: FunctionsHttpError" and the
-      // job looked like a transport problem. invokeFunction owns the header and
-      // returns the callee's real status and body.
       const sendRes = await invokeFunction(
         'send-transactional-email',
         {
           templateName: 'missed-visits-internal',
           recipientEmail: recipient,
-          // The tenant this alert is about. Same id every query above is
-          // filtered by, so the alert and the unsubscribe token it mints are
-          // filed under the company whose visits were actually missed. This
-          // is a cron job with no caller JWT, so the tenant comes from
-          // MISSED_VISIT_ALERT_COMPANY_ID, which is checked non-empty at the
-          // top of this function.
           companyId: alertCompanyId,
           // one alert per recipient per day, even if the job re-runs
           idempotencyKey: `missed-visits:${date}:${recipient}`,
@@ -261,24 +229,27 @@ Deno.serve(async (req) => {
         },
         { label: `missed-visit-alerts ${date} -> ${recipient}` }
       )
-      results[recipient] = sendRes.ok ? 'sent' : `failed: ${sendRes.error}`
-      if (!sendRes.ok) {
+      if (sendRes.ok) {
+        sentCount += 1
+      } else {
+        failedCount += 1
         console.error(`missed-visit alert to ${recipient} failed:`, {
           status: sendRes.status,
           error: sendRes.error,
         })
       }
     } catch (e) {
-      results[recipient] = `failed: ${(e as Error).message}`
+      failedCount += 1
       console.error(`missed-visit alert to ${recipient} threw:`, e)
     }
   }
 
   return json({
-    ok: true,
+    ok: failedCount === 0,
     date,
     total: all.length,
     missed: missed.length,
-    results,
+    sent: sentCount,
+    failed: failedCount,
   })
 })

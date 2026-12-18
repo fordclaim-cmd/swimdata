@@ -7,6 +7,7 @@ import { Capacitor } from "@capacitor/core";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import { useAuth } from "@/hooks/useAuth";
+import { useMapKey } from "@/hooks/useMapKey";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { format } from "date-fns";
 // react-google-maps/api's <GoogleMap> rendered a blank container on this
@@ -582,13 +583,8 @@ export default function RouteMap() {
   // showed an empty map (they rarely have stops of their own).
   const agentFilter = canViewAll ? (techFilter === "all" ? null : techFilter) : user?.id ?? null;
   const colorByTech = canViewAll && techFilter === "all";
-  // Fetch Google Maps API key
-  const { data: apiKey } = useQuery<string | null>({
-    queryKey: ["google-maps-key"],
-    queryFn: () => fetchGoogleMapsKey(),
-    staleTime: Infinity,
-    retry: false,
-  });
+  // Reuse the shared Maps API key cache instead of duplicating the edge call
+  const apiKey = useMapKey();
   // Today's stops = visits + jobs + requests assigned to this tech, now read
   // from a single view that normalizes `assessment_complete`/`converted` to
   // `completed` so every screen sees the same shape and stale cached rows can

@@ -5,7 +5,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.98.0";
 import { corsHeaders } from "https://esm.sh/@supabase/supabase-js@2.98.0/cors";
 import Stripe from "https://esm.sh/stripe@18.5.0";
 import { connectedStripe, ConnectNotReadyError } from "../_shared/stripe-connect.ts";
-import { publishableKey } from "../_shared/anon-key.ts";
+import { requireTenant, TenantAuthError } from "../_shared/tenant.ts";
 import { pickSenderNumber, resolveOpenPhoneKey, sharedAccountDefaultSender } from "../_shared/openphone.ts";
 
 /*
@@ -48,31 +48,23 @@ Deno.serve(async (req) => {
       });
     }
 
+    // scopeCompanyId === null means "every tenant", and only the scheduler can
+    // reach it. A human caller is pinned to their own company (owner only),
+    // matching generate-recurring-invoices.
+    let scopeCompanyId: string | null = null;
     if (!isServiceRoleCaller(authHeader, serviceRoleKey)) {
-      const anonKey = publishableKey();
-      const callerClient = createClient(supabaseUrl, anonKey, {
-        global: { headers: { Authorization: authHeader! } },
-      });
-      const { data: { user }, error: authErr } = await callerClient.auth.getUser();
-      if (authErr || !user) {
-        return new Response(JSON.stringify({ error: "Unauthorized" }), {
-          status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-      // This read IS the admin gate. A discarded error reads as "not an admin"
-      // — the safe direction, but it blames the caller's permissions for a
-      // database fault, which is the wrong thing to go and fix.
-      const { data: roleCheck, error: roleCheckErr } = await supabase
-        .from("user_roles").select("role").eq("user_id", user.id).eq("role", "admin").maybeSingle();
-      if (roleCheckErr) {
-        console.error("process-automations: admin role lookup failed", { userId: user.id, error: roleCheckErr });
+      try {
+        scopeCompanyId = (await requireTenant(req, { roles: ["owner"] })).companyId;
+      } catch (err) {
+        if (err instanceof TenantAuthError) {
+          return new Response(
+            JSON.stringify({ error: err.status === 401 ? "Unauthorized" : "Admin access required" }),
+            { status: err.status === 401 ? 401 : 403, headers: { ...corsHeaders, "Content-Type": "application/json" } },
+          );
+        }
+        console.error("process-automations: caller verification failed", { error: err });
         return new Response(JSON.stringify({ error: "Could not verify permissions" }), {
           status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-      if (!roleCheck) {
-        return new Response(JSON.stringify({ error: "Admin access required" }), {
-          status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
     }
@@ -189,9 +181,11 @@ Deno.serve(async (req) => {
     // pass company_id explicitly on every insert. That last part is not
     // optional — these columns are NOT NULL and default to auth_company_id(),
     // which is NULL under the service role, so an insert that omits it fails.
-    const { data: companies, error: companiesError } = await supabase
+    let companiesQuery = supabase
       .from("companies")
       .select("id, name");
+    if (scopeCompanyId) companiesQuery = companiesQuery.eq("id", scopeCompanyId);
+    const { data: companies, error: companiesError } = await companiesQuery;
     if (companiesError) throw companiesError;
 
     for (const company of companies ?? []) {

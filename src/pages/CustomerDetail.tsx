@@ -15,7 +15,7 @@ import { useState, useEffect, useMemo } from "react";
 import PhoneInput from "@/components/PhoneInput";
 import { formatZip, formatState } from "@/lib/address-utils";
 import { logActivity } from "@/lib/activity-log";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams, useNavigate, useSearchParams } from "react-router-dom";
 import { supabase } from "@/integrations/supabase/client";
 import {
@@ -185,6 +185,7 @@ export default function CustomerDetail() {
 
 
   const { isAdmin, isManager, user, companyId } = useAuth();
+  const queryClient = useQueryClient();
   const canEdit = isAdmin || isManager;
   const { toast } = useToast();
   const [customer, setCustomer] = useState<CustomerData | null>(null);
@@ -301,27 +302,29 @@ export default function CustomerDetail() {
 
     const locIds = locs.map(l => l.id);
     if (locIds.length > 0) {
-      // Route assignments are the source of truth for who services a property.
-      const { data: raData, error: raDataError } = await supabase
-        .from("route_assignments")
-        .select("property_id, agent_id, day_of_week")
-        .in("property_id", locIds)
-        .eq("active", true);
-      if (raDataError) console.error("Couldn't read route_assignments", raDataError);
-      const raMap: Record<string, { agent_id: string; day_of_week: number }[]> = {};
-      (raData || []).forEach((r: any) => {
-        if (!r.agent_id) return;
-        (raMap[r.property_id] ||= []).push({ agent_id: r.agent_id, day_of_week: r.day_of_week });
-      });
-      setLocAssignments(raMap);
-
       const todayISO = toDateOnlyString(new Date());
       const cols = "id, scheduled_date, status, visit_type, property_id, agent_id, route_assignment_id, locations(name, address)";
-      const [pastRes, futureRes] = await Promise.all([
+      // Route assignments and past/upcoming visits are independent once we have locIds —
+      // run all three in parallel to cut a full round-trip.
+      const [raRes, pastRes, futureRes] = await Promise.all([
+        supabase
+          .from("route_assignments")
+          .select("property_id, agent_id, day_of_week")
+          .in("property_id", locIds)
+          .eq("active", true),
         supabase.from("visits").select(cols).in("property_id", locIds).lt("scheduled_date", todayISO).order("scheduled_date", { ascending: false }).limit(20),
         // Upcoming must come back nearest-first, not farthest-first.
         supabase.from("visits").select(cols).in("property_id", locIds).gte("scheduled_date", todayISO).order("scheduled_date", { ascending: true }).limit(20),
       ]);
+      if (raRes.error) console.error("Couldn't read route_assignments", raRes.error);
+      if (pastRes.error) console.error("Couldn't read past visits", pastRes.error);
+      if (futureRes.error) console.error("Couldn't read upcoming visits", futureRes.error);
+      const raMap: Record<string, { agent_id: string; day_of_week: number }[]> = {};
+      (raRes.data || []).forEach((r: any) => {
+        if (!r.agent_id) return;
+        (raMap[r.property_id] ||= []).push({ agent_id: r.agent_id, day_of_week: r.day_of_week });
+      });
+      setLocAssignments(raMap);
       setRecentVisits([...(futureRes.data || []), ...(pastRes.data || [])] as unknown as VisitData[]);
     }
 
@@ -430,18 +433,24 @@ export default function CustomerDetail() {
     if (soleLoc && !soleLoc.address?.trim()) {
       await supabase.from("properties").update({ line1: editForm.address, city: editForm.city || null, state: normalizeState(editForm.state) || null, postal_code: editForm.zip || null }).eq("id", soleLoc.id);
     }
-    // Save additional contacts
+    // Save additional contacts in parallel
     const existingIds = additionalContacts.map(c => c.id);
     const editIds = editContacts.filter(c => c.id).map(c => c.id!);
     const toDelete = existingIds.filter(eid => !editIds.includes(eid));
-    if (toDelete.length > 0) await supabase.from("customer_contacts").delete().in("id", toDelete);
-    for (let i = 0; i < editContacts.length; i++) {
-      const c = editContacts[i];
-      const payload = { name: c.name, phone: c.phone || null, email: c.email || null, role: c.role || "Contact", sort_order: i };
-      if (c.id) {
-        await supabase.from("customer_contacts").update(payload as any).eq("id", c.id);
-      } else {
-        await supabase.from("customer_contacts").insert({ customer_id: customer.id, ...payload });
+    const contactWrites = [
+      ...(toDelete.length > 0 ? [supabase.from("customer_contacts").delete().in("id", toDelete)] : []),
+      ...editContacts.map((c, i) => {
+        const payload = { name: c.name, phone: c.phone || null, email: c.email || null, role: c.role || "Contact", sort_order: i };
+        return c.id
+          ? supabase.from("customer_contacts").update(payload as any).eq("id", c.id)
+          : supabase.from("customer_contacts").insert({ customer_id: customer.id, ...payload });
+      }),
+    ];
+    if (contactWrites.length > 0) {
+      const contactResults = await Promise.all(contactWrites);
+      const failedContact = contactResults.find((r) => r.error);
+      if (failedContact?.error) {
+        console.error("Error saving additional contacts", failedContact.error);
       }
     }
     toast({ title: "Customer updated" });
@@ -847,8 +856,8 @@ export default function CustomerDetail() {
   });
 
   // Client notes (shown in the Overview feed)
-  const { data: customerNotes = [], refetch: refetchNotes } = useQuery({
-    queryKey: ["customer-comments", id],
+  const { data: customerNotes = [] } = useQuery({
+    queryKey: ["customer-comments", id, "desc"],
     enabled: !!id,
     queryFn: async () => {
       const { data, error } = await supabase
@@ -1556,10 +1565,10 @@ export default function CustomerDetail() {
                                   if (error) { toast({ title: "Could not delete note", variant: "destructive" }); return; }
                                   if (!data?.length) {
                                     toast({ title: "Note not deleted", description: "You may not have permission to remove this note.", variant: "destructive" });
-                                    refetchNotes();
+                                    queryClient.invalidateQueries({ queryKey: ["customer-comments", id] });
                                     return;
                                   }
-                                  refetchNotes();
+                                  queryClient.invalidateQueries({ queryKey: ["customer-comments", id] });
                                   toast({ title: "Note deleted" });
                                 }}
                               >
@@ -2078,7 +2087,7 @@ export default function CustomerDetail() {
                 setNoteBody("");
                 setNoteLocationId("");
                 setEditingNoteId(null);
-                refetchNotes();
+                queryClient.invalidateQueries({ queryKey: ["customer-comments", id] });
               }}
             >
               {noteSaving ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : null} {editingNoteId ? "Save Changes" : "Save Note"}

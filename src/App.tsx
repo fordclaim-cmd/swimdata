@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useEffect } from "react";
+import { lazy, Suspense, useEffect, useRef } from "react";
 import { Keyboard } from "@capacitor/keyboard";
 import { Capacitor } from "@capacitor/core";
 import { App as CapacitorApp } from "@capacitor/app";
@@ -8,9 +8,9 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
 import { queryClient } from "@/lib/query-client";
-import { BrowserRouter, Routes, Route, Navigate, useLocation, useParams } from "react-router-dom";
+import { BrowserRouter, Routes, Route, Navigate, Outlet, useLocation, useParams } from "react-router-dom";
 import { AuthProvider, useAuth } from "@/hooks/useAuth";
-import { reportError, isChunkLoadError } from "@/lib/error-reporting";
+import { ChunkErrorBoundary } from "@/components/ChunkErrorBoundary";
 import ForcePasswordChange from "@/components/ForcePasswordChange";
 import AppSidebar from "@/components/AppSidebar";
 import KeyboardDismissButton from "@/components/KeyboardDismissButton";
@@ -25,7 +25,6 @@ import OfflineBanner from "@/components/OfflineBanner";
 import TrialBanner from "@/components/TrialBanner";
 import PlanGate from "@/components/PlanGate";
 import { AppUpdatePrompt } from "@/components/AppUpdatePrompt";
-import { prefetchRoute } from "@/lib/route-prefetch";
 import { usePlatformAdmin } from "@/hooks/usePlatformAdmin";
 import { isNative } from "@/lib/native";
 import NativeRoot from "@/components/NativeRoot";
@@ -115,7 +114,7 @@ const ResetPassword = lazy(() => import("./pages/ResetPassword"));
 // the person is the pool company's customer and has no account here.
 const EnrollmentComplete = lazy(() => import("./pages/EnrollmentComplete"));
 
-// Prefetch commonly visited routes during browser idle time (after first paint settles)
+// Prefetch core offline-field routes during browser idle time (after first paint settles)
 // Uses requestIdleCallback so it never competes with user interactions or initial render.
 if (typeof window !== "undefined") {
   const schedule = (cb: () => void) => {
@@ -124,26 +123,21 @@ if (typeof window !== "undefined") {
     else setTimeout(cb, 3000);
   };
   window.addEventListener("load", () => {
+    const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+    if (conn?.saveData || conn?.effectiveType === "2g" || conn?.effectiveType === "slow-2g") {
+      return;
+    }
     schedule(() => {
       const warm = (p: Promise<unknown>) => p.catch(() => {});
-      // Tier 1: most-used tabs immediately after idle
+      // Core offline-field screens only; desktop pages warm on hover intent in AppSidebar
+      // instead of firing 15+ chunks and DB queries simultaneously on every boot.
       warm(import("./pages/HomeDashboard"));
+      warm(import("./pages/RouteDashboard"));
+      warm(import("./pages/TechRouteDetail"));
       warm(import("./pages/MyRoutes"));
+      warm(import("./pages/VisitDetail"));
+      warm(import("./pages/LocationDetail"));
       warm(import("./pages/RouteMap"));
-      warm(import("./pages/Leads"));
-      warm(import("./pages/Customers"));
-      // Tier 2: defer further so we don't saturate the network
-      schedule(() => {
-        warm(import("./pages/Schedule"));
-        warm(import("./pages/Jobs"));
-        warm(import("./pages/Invoices"));
-        warm(import("./pages/VisitDetail"));
-        warm(import("./pages/LocationDetail"));
-        warm(import("./pages/JobDetail"));
-        prefetchRoute("/visit/");
-        prefetchRoute("/jobs/");
-        prefetchRoute("/location/");
-      });
     });
   }, { once: true });
 }
@@ -164,93 +158,6 @@ function PageLoader() {
       </div>
     </div>
   );
-}
-
-class ChunkErrorBoundary extends Component<
-  { children: React.ReactNode; variant?: "route" | "root" },
-  { failed: boolean; isChunk: boolean; message: string }
-> {
-  state = { failed: false, isChunk: false, message: "" };
-
-  static getDerivedStateFromError(error: unknown) {
-    return {
-      failed: true,
-      isChunk: isChunkLoadError(error),
-      message: (error as Error)?.message ?? "Unknown error",
-    };
-  }
-
-  componentDidCatch(error: unknown, info: { componentStack?: string | null }) {
-    const chunk = isChunkLoadError(error);
-    // Chunk-load failures are usually connectivity/stale-deploy, not defects.
-    reportError(error, {
-      boundary: this.props.variant === "root" ? "root" : "route",
-      chunkLoad: chunk,
-      componentStack: info?.componentStack ?? undefined,
-    });
-    // A tab opened before a deploy still holds the old index.js, whose lazy
-    // chunk hashes no longer exist on the server; the first route it has not
-    // visited yet 404s. That is not "offline", it is a stale tab, and the fix
-    // is one reload. Do it once per URL: if the reload lands on the same error
-    // the cause really is connectivity, and the message below is right.
-    if (chunk && typeof window !== "undefined" && navigator.onLine) {
-      const key = `chunk-reload:${window.location.pathname}`;
-      let already = false;
-      try {
-        already = sessionStorage.getItem(key) === "1";
-        if (!already) sessionStorage.setItem(key, "1");
-      } catch {
-        /* storage blocked: fall through to the message */
-      }
-      if (!already) window.location.reload();
-    }
-  }
-
-  render() {
-    if (!this.state.failed) return this.props.children;
-    // The root boundary catches crashes in the shell itself (auth provider,
-    // sidebar, tab bar) and on public routes that render outside AppLayout —
-    // there is no nav left to tap, so it owns the whole viewport.
-    const wrapperClass =
-      this.props.variant === "root"
-        ? "min-h-[100dvh] p-6 flex flex-col items-center justify-center text-center gap-3"
-        : "min-h-[50vh] p-6 flex flex-col items-center justify-center text-center gap-3";
-    if (this.state.isChunk) {
-      return (
-        <div className={wrapperClass}>
-          <p className="text-sm font-semibold text-foreground">This screen could not be loaded.</p>
-          <p className="max-w-xs text-xs text-muted-foreground">
-            You may be offline, or the app was just updated. Reconnect if you need to, then try again.
-          </p>
-          <button onClick={() => window.location.reload()} className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">
-            Try Again
-          </button>
-        </div>
-      );
-    }
-    return (
-      <div className={wrapperClass}>
-        <p className="text-sm font-semibold text-foreground">Something went wrong on this screen.</p>
-        <p className="max-w-xs text-xs text-muted-foreground">
-          This is a bug in the app, not your connection. It has been logged — reloading may get you moving again.
-        </p>
-        <p className="max-w-xs break-words text-[11px] text-muted-foreground/80">{this.state.message}</p>
-        <div className="flex items-center gap-2">
-          <button onClick={() => window.location.reload()} className="rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground">
-            Reload
-          </button>
-          {this.props.variant === "root" && (
-            <button
-              onClick={() => window.location.assign("/")}
-              className="rounded-lg border border-border px-4 py-2 text-sm font-semibold text-foreground"
-            >
-              Go home
-            </button>
-          )}
-        </div>
-      </div>
-    );
-  }
 }
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
@@ -302,7 +209,7 @@ function AdminManagerRoute({ children }: { children: React.ReactNode }) {
 function useServerVerifiedPrivilege(): "pending" | "admin" | "manager" | "none" {
   const { user, isAdmin, isManager } = useAuth();
   const roleQuery = useQuery({
-    queryKey: ["auth-role", user?.id],
+    queryKey: ["auth-privilege-verified", user?.id],
     enabled: !!user?.id,
     staleTime: 0,
     gcTime: 0,
@@ -387,11 +294,18 @@ function PhotosRoute({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
-function AppLayout({ children }: { children: React.ReactNode }) {
+function AppLayout({ children }: { children?: React.ReactNode }) {
   useNewLeadToast();
   usePushTokenRegistration();
   const location = useLocation();
+  const mainRef = useRef<HTMLElement>(null);
   useWeekRoutePrewarm();
+
+  // Reset the main scroll container on route navigation (since body is overflow: hidden
+  // inside .app-shell and ChunkErrorBoundary stays mounted across healthy transitions).
+  useEffect(() => {
+    mainRef.current?.scrollTo(0, 0);
+  }, [location.pathname]);
 
   useEffect(() => {
     Keyboard.setAccessoryBarVisible({ isVisible: false }).catch(() => {});
@@ -451,12 +365,13 @@ function AppLayout({ children }: { children: React.ReactNode }) {
         </TopBannerSlot>
         <OfflineBanner />
         <main
+          ref={mainRef}
           className="app-main flex-1 overflow-y-auto overflow-x-hidden md:pt-0"
           style={{ WebkitOverflowScrolling: "touch" }}
         >
-          <ChunkErrorBoundary key={location.pathname}>
+          <ChunkErrorBoundary resetKey={location.pathname}>
             <Suspense fallback={<PageLoader />}>
-              {children}
+              {children ?? <Outlet />}
             </Suspense>
           </ChunkErrorBoundary>
         </main>
@@ -470,10 +385,54 @@ function AppLayout({ children }: { children: React.ReactNode }) {
   );
 }
 
+const ROUTE_TITLES: Array<[string, string]> = [
+  ["/home", "Home"],
+  ["/my-routes", "My Routes"],
+  ["/routes/dashboard", "Route Dashboard"],
+  ["/routes/builder", "Route Builder"],
+  ["/routes/assignments", "Route Assignments"],
+  ["/routes", "Routes"],
+  ["/route/", "Route"],
+  ["/reports/comms", "Comms Report"],
+  ["/reports/call-intelligence", "Call Intelligence"],
+  ["/reports/customer-reports", "Visit Reports"],
+  ["/reports", "Reports"],
+  ["/customers", "Clients"],
+  ["/customer/", "Client"],
+  ["/pools", "Pools"],
+  ["/location/", "Pool"],
+  ["/leads", "Leads"],
+  ["/lead/", "Lead"],
+  ["/requests", "Work Orders"],
+  ["/quotes", "Quotes"],
+  ["/jobs", "Jobs"],
+  ["/tasks", "Tasks"],
+  ["/invoices", "Invoices"],
+  ["/payments", "Payments"],
+  ["/photos", "Photos"],
+  ["/schedule", "Schedule"],
+  ["/expenses", "Expenses"],
+  ["/notifications", "Notifications"],
+  ["/settings", "Settings"],
+  ["/platform", "Platform Console"],
+  ["/profile", "Profile"],
+  ["/import", "Import Data"],
+  ["/add", "Add Client"],
+  ["/visit/", "Visit"],
+  ["/map", "Route Map"],
+  ["/search", "Search"],
+];
+
 function ScrollToTop() {
   const { pathname } = useLocation();
   useEffect(() => {
     window.scrollTo(0, 0);
+    const match = ROUTE_TITLES.find(([prefix]) =>
+      prefix.endsWith("/") ? pathname.startsWith(prefix) : pathname === prefix || pathname.startsWith(`${prefix}/`),
+    );
+    if (match) {
+      document.title = `${match[1]} — OnePolerApp`;
+    }
   }, [pathname]);
   return null;
 }
@@ -507,66 +466,62 @@ function AppRoutes() {
         <Route path="/auth" element={<AuthRoute />} />
         <Route path="/email-confirmed" element={<EmailConfirmed />} />
         <Route path="/accept-invite" element={<AcceptInvite />} />
-        {/* Public marketing site (OnePolerApp face). CRM routes stay at their
-            historical paths below so shipped native builds & bookmarks work;
-            the /app prefix migration comes with Phase B. */}
-        <Route path="/home" element={<ProtectedRoute><AppLayout><HomeDashboard /></AppLayout></ProtectedRoute>} />
-
-        <Route path="/pools" element={<ProtectedRoute><AppLayout><Pools /></AppLayout></ProtectedRoute>} />
-        <Route path="/customers" element={<ProtectedRoute><AppLayout><Customers /></AppLayout></ProtectedRoute>} />
-        <Route path="/customer/:id" element={<ProtectedRoute><AppLayout><CustomerDetail /></AppLayout></ProtectedRoute>} />
-        <Route path="/schedule" element={<ProtectedRoute><AppLayout><Schedule /></AppLayout></ProtectedRoute>} />
-        <Route path="/profile" element={<ProtectedRoute><AppLayout><Profile /></AppLayout></ProtectedRoute>} />
-        <Route path="/my-routes" element={<ProtectedRoute><AppLayout><MyRoutes /></AppLayout></ProtectedRoute>} />
-        <Route path="/map" element={<ProtectedRoute><AppLayout><RouteMap /></AppLayout></ProtectedRoute>} />
-        <Route path="/visit/:id" element={<ProtectedRoute><AppLayout><VisitDetail /></AppLayout></ProtectedRoute>} />
-        <Route path="/import" element={<VerifiedAdminRoute><AppLayout><ImportData /></AppLayout></VerifiedAdminRoute>} />
-        <Route path="/add" element={<ProtectedRoute><AppLayout><AddCustomer /></AppLayout></ProtectedRoute>} />
-        <Route path="/location/:id" element={<ProtectedRoute><AppLayout><LocationDetail /></AppLayout></ProtectedRoute>} />
-        <Route path="/routes" element={<ProtectedRoute><AppLayout><RoutesLayout /></AppLayout></ProtectedRoute>}>
-          <Route index element={<Navigate to="/routes/dashboard" replace />} />
-          <Route path="builder" element={<AdminManagerRoute><Suspense fallback={<PageLoader />}><RouteBuilder /></Suspense></AdminManagerRoute>} />
-          <Route path="assignments" element={<AdminManagerRoute><Suspense fallback={<PageLoader />}><RouteAssignments /></Suspense></AdminManagerRoute>} />
-          <Route path="dashboard" element={<Suspense fallback={<PageLoader />}><RouteDashboard /></Suspense>} />
+        {/* Persistent authenticated CRM shell — stays mounted across every route transition */}
+        <Route element={<ProtectedRoute><AppLayout /></ProtectedRoute>}>
+          <Route path="/home" element={<HomeDashboard />} />
+          <Route path="/pools" element={<Pools />} />
+          <Route path="/customers" element={<Customers />} />
+          <Route path="/customer/:id" element={<CustomerDetail />} />
+          <Route path="/schedule" element={<Schedule />} />
+          <Route path="/profile" element={<Profile />} />
+          <Route path="/my-routes" element={<MyRoutes />} />
+          <Route path="/map" element={<RouteMap />} />
+          <Route path="/visit/:id" element={<VisitDetail />} />
+          <Route path="/import" element={<VerifiedAdminRoute><ImportData /></VerifiedAdminRoute>} />
+          <Route path="/add" element={<AddCustomer />} />
+          <Route path="/location/:id" element={<LocationDetail />} />
+          <Route path="/routes" element={<RoutesLayout />}>
+            <Route index element={<Navigate to="/routes/dashboard" replace />} />
+            <Route path="builder" element={<AdminManagerRoute><Suspense fallback={<PageLoader />}><RouteBuilder /></Suspense></AdminManagerRoute>} />
+            <Route path="assignments" element={<AdminManagerRoute><Suspense fallback={<PageLoader />}><RouteAssignments /></Suspense></AdminManagerRoute>} />
+            <Route path="dashboard" element={<Suspense fallback={<PageLoader />}><RouteDashboard /></Suspense>} />
+          </Route>
+          <Route path="/route/:techId/:date" element={<TechRouteDetail />} />
+          <Route path="/search" element={<SearchPage />} />
+          <Route path="/jobs" element={<Jobs />} />
+          <Route path="/jobs/:id" element={<JobDetail />} />
+          {/* A read-only seat can create nothing, so it is sent back to the list
+              instead of being handed a form that can only fail on Save. */}
+          <Route path="/jobs/new" element={<WriterRoute readOnlyTo="/jobs"><JobCreate /></WriterRoute>} />
+          <Route path="/tasks" element={<Tasks />} />
+          <Route path="/tasks/new" element={<AdminManagerRoute><TaskCreate /></AdminManagerRoute>} />
+          <Route path="/settings" element={<Settings />} />
+          <Route path="/platform" element={<PlatformAdminRoute><PlatformConsole /></PlatformAdminRoute>} />
+          <Route path="/notifications" element={<Notifications />} />
+          <Route path="/reports" element={<AdminOnlyRoute><Reports /></AdminOnlyRoute>} />
+          <Route path="/reports/comms" element={<AdminOnlyRoute><CommsReports /></AdminOnlyRoute>} />
+          <Route path="/reports/call-intelligence" element={<AdminOnlyRoute><CallIntelligenceReports /></AdminOnlyRoute>} />
+          <Route path="/reports/customer-reports" element={<AdminOnlyRoute><CustomerReports /></AdminOnlyRoute>} />
+          <Route path="/photos" element={<PhotosRoute><Photos /></PhotosRoute>} />
+          <Route path="/photos/pending" element={<PendingPhotos />} />
+          <Route path="/invoices" element={<Invoices />} />
+          <Route path="/invoices/new" element={<InvoiceCreate />} />
+          <Route path="/invoices/:id" element={<InvoiceDetail />} />
+          <Route path="/invoices/:id/collect-payment" element={<CollectPayment />} />
+          <Route path="/payments" element={<Payments />} />
+          <Route path="/payments/payout/:id" element={<PayoutDetail />} />
+          <Route path="/payments/transaction/:id" element={<PaymentDetail />} />
+          <Route path="/expenses" element={<Expenses />} />
+          <Route path="/leads" element={<AdminManagerRoute><Leads /></AdminManagerRoute>} />
+          <Route path="/lead/:id" element={<LeadDetail />} />
+          <Route path="/quotes" element={<Quotes />} />
+          <Route path="/requests" element={<Requests />} />
+          <Route path="/requests/new" element={<WriterRoute readOnlyTo="/requests"><RequestCreate /></WriterRoute>} />
+          <Route path="/requests/:id" element={<RequestDetail />} />
+          <Route path="/quotes/new" element={<QuoteCreate />} />
+          <Route path="/quotes/:id" element={<QuoteDetail />} />
+          <Route path="/quotes/:id/collect-deposit" element={<CollectDeposit />} />
         </Route>
-        <Route path="/route/:techId/:date" element={<ProtectedRoute><AppLayout><TechRouteDetail /></AppLayout></ProtectedRoute>} />
-        <Route path="/search" element={<ProtectedRoute><AppLayout><SearchPage /></AppLayout></ProtectedRoute>} />
-        <Route path="/jobs" element={<ProtectedRoute><AppLayout><Jobs /></AppLayout></ProtectedRoute>} />
-        <Route path="/jobs/:id" element={<ProtectedRoute><AppLayout><JobDetail /></AppLayout></ProtectedRoute>} />
-        {/* A read-only seat can create nothing, so it is sent back to the list
-            instead of being handed a form that can only fail on Save. */}
-        <Route path="/jobs/new" element={<ProtectedRoute><WriterRoute readOnlyTo="/jobs"><AppLayout><JobCreate /></AppLayout></WriterRoute></ProtectedRoute>} />
-        <Route path="/tasks" element={<ProtectedRoute><AppLayout><Tasks /></AppLayout></ProtectedRoute>} />
-        <Route path="/tasks/new" element={<AdminManagerRoute><AppLayout><TaskCreate /></AppLayout></AdminManagerRoute>} />
-        <Route path="/settings" element={<ProtectedRoute><AppLayout><Settings /></AppLayout></ProtectedRoute>} />
-        <Route path="/platform" element={<PlatformAdminRoute><AppLayout><PlatformConsole /></AppLayout></PlatformAdminRoute>} />
-        <Route path="/notifications" element={<ProtectedRoute><AppLayout><Notifications /></AppLayout></ProtectedRoute>} />
-        <Route path="/reports" element={<AdminOnlyRoute><AppLayout><Reports /></AppLayout></AdminOnlyRoute>} />
-        <Route path="/reports/comms" element={<AdminOnlyRoute><AppLayout><CommsReports /></AppLayout></AdminOnlyRoute>} />
-        <Route path="/reports/call-intelligence" element={<AdminOnlyRoute><AppLayout><CallIntelligenceReports /></AppLayout></AdminOnlyRoute>} />
-        <Route path="/reports/customer-reports" element={<AdminOnlyRoute><AppLayout><CustomerReports /></AppLayout></AdminOnlyRoute>} />
-        <Route path="/photos" element={<PhotosRoute><AppLayout><Photos /></AppLayout></PhotosRoute>} />
-        <Route path="/photos/pending" element={<ProtectedRoute><AppLayout><PendingPhotos /></AppLayout></ProtectedRoute>} />
-        <Route path="/invoices" element={<ProtectedRoute><AppLayout><Invoices /></AppLayout></ProtectedRoute>} />
-        <Route path="/invoices/new" element={<ProtectedRoute><AppLayout><InvoiceCreate /></AppLayout></ProtectedRoute>} />
-        <Route path="/invoices/:id" element={<ProtectedRoute><AppLayout><InvoiceDetail /></AppLayout></ProtectedRoute>} />
-        <Route path="/invoices/:id/collect-payment" element={<ProtectedRoute><AppLayout><CollectPayment /></AppLayout></ProtectedRoute>} />
-        <Route path="/payments" element={<ProtectedRoute><AppLayout><Payments /></AppLayout></ProtectedRoute>} />
-        <Route path="/payments/payout/:id" element={<ProtectedRoute><AppLayout><PayoutDetail /></AppLayout></ProtectedRoute>} />
-        <Route path="/payments/transaction/:id" element={<ProtectedRoute><AppLayout><PaymentDetail /></AppLayout></ProtectedRoute>} />
-        <Route path="/expenses" element={<ProtectedRoute><AppLayout><Expenses /></AppLayout></ProtectedRoute>} />
-        <Route path="/leads" element={<AdminManagerRoute><AppLayout><Leads /></AppLayout></AdminManagerRoute>} />
-        <Route path="/lead/:id" element={<ProtectedRoute><AppLayout><LeadDetail /></AppLayout></ProtectedRoute>} />
-        <Route path="/quotes" element={<ProtectedRoute><AppLayout><Quotes /></AppLayout></ProtectedRoute>} />
-        <Route path="/requests" element={<ProtectedRoute><AppLayout><Requests /></AppLayout></ProtectedRoute>} />
-        <Route path="/requests/new" element={<ProtectedRoute><WriterRoute readOnlyTo="/requests"><AppLayout><RequestCreate /></AppLayout></WriterRoute></ProtectedRoute>} />
-        <Route path="/requests/:id" element={<ProtectedRoute><AppLayout><RequestDetail /></AppLayout></ProtectedRoute>} />
-        <Route path="/quotes/new" element={<ProtectedRoute><AppLayout><QuoteCreate /></AppLayout></ProtectedRoute>} />
-        <Route path="/quotes/:id" element={<ProtectedRoute><AppLayout><QuoteDetail /></AppLayout></ProtectedRoute>} />
-        <Route path="/quotes/:id/collect-deposit" element={<ProtectedRoute><AppLayout><CollectDeposit /></AppLayout></ProtectedRoute>} />
-
-
-
 
         <Route path="/privacy" element={<Suspense fallback={<PageLoader />}><PrivacyPolicy /></Suspense>} />
         <Route path="/terms" element={<Suspense fallback={<PageLoader />}><TermsOfService /></Suspense>} />
@@ -592,7 +547,7 @@ function AppRoutes() {
           <>
             <Route path="/" element={<Suspense fallback={<PageLoader />}><Landing /></Suspense>} />
             <Route path="/pricing" element={<Suspense fallback={<PageLoader />}><Pricing /></Suspense>} />
-            <Route path="/signup" element={<SignupStart />} />
+            <Route path="/signup" element={<Suspense fallback={<PageLoader />}><SignupStart /></Suspense>} />
           </>
         )}
         {/* Unknown root-level paths: forward into the CRM so legacy links

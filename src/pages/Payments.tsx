@@ -221,20 +221,31 @@ export default function Payments() {
       // Chunked: `.in()` goes into the query string, and an unbounded id list
       // on a busy account would blow past the URL length limit.
       const ids = rows.map((r: any) => r.id);
+      const chunks: string[][] = [];
       for (let i = 0; i < ids.length; i += 200) {
-        const { data: payRows, error: payRowsError } = await supabase
-          .from("payments")
-          .select("invoice_id, received_at, method")
-          .in("invoice_id", ids.slice(i, i + 200))
-          .order("received_at", { ascending: false });
-        // A dropped chunk doesn't blank the page, it makes the rows it covered
-        // fall back to the invoice's created_at — a plausible-looking wrong
-        // payment date on the money page. Fail the query instead.
-        if (payRowsError) throw payRowsError;
-        for (const pay of payRows || []) {
-          // Ordered newest-first, so the first hit per invoice is the latest.
-          if (pay.invoice_id && !ledger.has(pay.invoice_id)) {
-            ledger.set(pay.invoice_id, { received_at: pay.received_at, method: pay.method });
+        chunks.push(ids.slice(i, i + 200));
+      }
+      const CONCURRENCY = 4;
+      for (let i = 0; i < chunks.length; i += CONCURRENCY) {
+        const results = await Promise.all(
+          chunks.slice(i, i + CONCURRENCY).map((chunk) =>
+            supabase
+              .from("payments")
+              .select("invoice_id, received_at, method")
+              .in("invoice_id", chunk)
+              .order("received_at", { ascending: false })
+          )
+        );
+        for (const { data: payRows, error: payRowsError } of results) {
+          // A dropped chunk doesn't blank the page, it makes the rows it covered
+          // fall back to the invoice's created_at — a plausible-looking wrong
+          // payment date on the money page. Fail the query instead.
+          if (payRowsError) throw payRowsError;
+          for (const pay of payRows || []) {
+            // Ordered newest-first, so the first hit per invoice is the latest.
+            if (pay.invoice_id && !ledger.has(pay.invoice_id)) {
+              ledger.set(pay.invoice_id, { received_at: pay.received_at, method: pay.method });
+            }
           }
         }
       }
@@ -257,9 +268,9 @@ export default function Payments() {
     enabled: canAccess,
   });
 
-  // All customers for enrollment dropdown. Ranged like the payments list above:
-  // a single select tops out at PostgREST's 1000 rows, and a client missing from
-  // this dropdown cannot be enrolled in autopay at all.
+  // All customers for enrollment dropdowns & Stripe charge matching.
+  // Gated on the dialogs or Transactions tab so opening Payments on Overview
+  // doesn't eagerly pull the full client list.
   const { data: allCustomers = [] } = useQuery({
     queryKey: ["all-customers-for-autopay"],
     queryFn: async () =>
@@ -272,7 +283,8 @@ export default function Payments() {
           .order("id")
           .range(from, to)
       ),
-    enabled: canAccess,
+    enabled: canAccess && (enrollDialogOpen || subDialogOpen || linkDialogOpen || linkEmailDialogOpen || activeTab === "transactions"),
+    staleTime: 5 * 60 * 1000,
   });
 
   const { data: payoutsData, isLoading: payoutsLoading, isError: payoutsErrorFlag, refetch: refetchPayouts } = useQuery({
@@ -286,7 +298,7 @@ export default function Payments() {
       if (error) throw error;
       return data as { payouts: PayoutRow[]; has_more: boolean; balance: any };
     },
-    enabled: canAccess,
+    enabled: canAccess && activeTab === "payouts",
   });
 
   const { data: chargesData, isLoading: chargesLoading, isError: chargesErrorFlag, refetch: refetchCharges } = useQuery({
@@ -300,7 +312,7 @@ export default function Payments() {
       if (error) throw error;
       return data as { charges: ChargeRow[]; has_more: boolean };
     },
-    enabled: canAccess,
+    enabled: canAccess && activeTab === "transactions",
   });
 
   // Autopay enrolled customers
@@ -313,7 +325,7 @@ export default function Payments() {
       if (error) throw error;
       return data?.autopay_customers || [];
     },
-    enabled: canAccess,
+    enabled: canAccess && activeTab === "autopay",
   });
 
   // Subscriptions
@@ -326,11 +338,10 @@ export default function Payments() {
       if (error) throw error;
       return data?.subscriptions || [];
     },
-    enabled: canAccess,
+    enabled: canAccess && activeTab === "subscriptions",
   });
 
-  // Locations for subscription enrollment — same cap, same consequence: a
-  // property absent here cannot be put on a recurring plan.
+  // Locations for subscription enrollment — gated on the dialogs that use it.
   const { data: allLocations = [] } = useQuery({
     queryKey: ["all-locations-for-subs"],
     queryFn: async () =>
@@ -343,7 +354,8 @@ export default function Payments() {
           .order("id")
           .range(from, to)
       ),
-    enabled: canAccess,
+    enabled: canAccess && (subDialogOpen || linkDialogOpen || linkEmailDialogOpen),
+    staleTime: 5 * 60 * 1000,
   });
 
   const handleEnrollAutopay = async () => {

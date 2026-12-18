@@ -20,12 +20,24 @@ const json = (body: unknown, status = 200) =>
 const money = (n: number) =>
   `$${Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
+const isValidStripeCheckoutUrl = (raw: string): boolean => {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" && parsed.hostname === "checkout.stripe.com";
+  } catch {
+    return false;
+  }
+};
+
 const generateToken = async (supabase: any): Promise<string> => {
-  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
   for (let attempt = 0; attempt < 5; attempt++) {
-    const arr = new Uint8Array(8);
+    // 16 CSPRNG bytes -> 22-char URL-safe base64url token (128 bits of entropy).
+    const arr = new Uint8Array(16);
     crypto.getRandomValues(arr);
-    const token = Array.from(arr).map((b) => chars[b % chars.length]).join("");
+    const token = btoa(String.fromCharCode(...arr))
+      .replaceAll("+", "-")
+      .replaceAll("/", "_")
+      .replace(/=+$/, "");
     const { data: existing, error: existingErr } = await supabase
       .from("short_links")
       .select("id")
@@ -62,13 +74,18 @@ Deno.serve(async (req) => {
       body.ach_total === undefined || body.ach_total === null ? null : Number(body.ach_total);
     const channel: string = body.channel || "email";
     const items: { name: string; unit_amount: number }[] = Array.isArray(body.items) ? body.items : [];
-    // Legacy host, hard-coded. This origin ends up in the autopay message the
-    // customer receives, so a caller that omits it was sending people to the
-    // pre-rename domain to hand over bank details.
-    const origin: string = body.origin || appUrl();
+    // Always use appUrl(), never caller-supplied body.origin, so a compromised
+    // caller cannot redirect short links to an attacker-controlled domain.
+    const origin: string = appUrl();
 
     if (!customerId) return json({ error: "customer_id required" }, 400);
     if (!checkoutUrl) return json({ error: "checkout_url required" }, 400);
+    if (cardUrl && !isValidStripeCheckoutUrl(cardUrl)) {
+      return json({ error: "card_checkout_url must be a valid https://checkout.stripe.com/ URL" }, 400);
+    }
+    if (achUrl && !isValidStripeCheckoutUrl(achUrl)) {
+      return json({ error: "ach_checkout_url must be a valid https://checkout.stripe.com/ URL" }, 400);
+    }
 
 
     const { data: customer, error: customerErr } = await supabase
@@ -302,7 +319,7 @@ Deno.serve(async (req) => {
     if (results.email) sentTo.push(customer.email as string);
     if (results.sms) sentTo.push(String(customer.phone || "text message"));
 
-    await supabase.from("activity_log").insert({
+    const { error: actLogErr } = await supabase.from("activity_log").insert({
       user_id: caller.userId,
       company_id: caller.companyId,
       action: "autopay_link_sent",
@@ -319,6 +336,7 @@ Deno.serve(async (req) => {
         delivery_status: "sent",
       },
     });
+    if (actLogErr) console.error("[send-autopay-link] activity_log insert failed", actLogErr);
 
 
     return json({ success: true, ...results });

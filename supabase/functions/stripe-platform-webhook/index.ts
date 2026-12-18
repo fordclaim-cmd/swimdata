@@ -138,8 +138,11 @@ async function applySubscription(sub: Stripe.Subscription, companyIdHint?: strin
   }
 
   const { error } = await supabase.from("companies").update(update).eq("id", companyId);
-  if (error) console.error(`failed to update company ${companyId}`, error);
-  else console.log(`company ${companyId} -> ${update.status} / ${update.plan ?? "(plan unchanged)"}`);
+  if (error) {
+    console.error(`failed to update company ${companyId}`, error);
+    throw new Error(`failed to update company ${companyId}: ${error.message}`);
+  }
+  console.log(`company ${companyId} -> ${update.status} / ${update.plan ?? "(plan unchanged)"}`);
 }
 
 Deno.serve(async (req) => {
@@ -280,12 +283,13 @@ Deno.serve(async (req) => {
           })
           .eq("id", companyId);
 
-        if (error) console.error(`failed to update connect flags for ${companyId}`, error);
-        else {
-          console.log(
-            `company ${companyId} connect -> charges=${acct.charges_enabled} payouts=${acct.payouts_enabled}`,
-          );
+        if (error) {
+          console.error(`failed to update connect flags for ${companyId}`, error);
+          throw new Error(`failed to update connect flags for ${companyId}: ${error.message}`);
         }
+        console.log(
+          `company ${companyId} connect -> charges=${acct.charges_enabled} payouts=${acct.payouts_enabled}`,
+        );
         break;
       }
 

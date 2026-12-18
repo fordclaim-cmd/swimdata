@@ -18,7 +18,6 @@
     "src/lib/week-route-prefetch.ts::U_SELECT::work_orders:select-unresolved": 2,
     "src/pages/CustomerDetail.tsx::U_FILTER_COLUMN::visits:or-unresolved": 1,
     "src/pages/Index.tsx::U_WRITE_PAYLOAD::visits:insert-unresolved": 1,
-    "src/pages/JobDetail.tsx::U_WRITE_PAYLOAD::jobs:update-unresolved": 1,
     "src/pages/LocationDetail.tsx::U_FILTER_COLUMN::checklist_templates:or-unresolved": 1,
     "src/pages/LocationDetail.tsx::U_WRITE_PAYLOAD::readings:insert-unresolved": 1,
     "src/pages/Photos.tsx::U_FILTER_COLUMN::location_photos:or-unresolved": 2,
@@ -35,7 +34,6 @@
     "src/pages/settings/ProductsServicesTab.tsx::U_WRITE_PAYLOAD::products_services:insert-unresolved": 1,
     "supabase/functions/_shared/tenant.ts::U_TABLE::from-dynamic": 1,
     "supabase/functions/bulk-route-import/index.ts::U_TABLE::from-dynamic": 1,
-    "supabase/functions/openphone-backfill/index.ts::U_TABLE::from-dynamic": 1,
-    "supabase/functions/qa-pipeline-test/index.ts::U_TABLE::from-dynamic": 1
+    "supabase/functions/openphone-backfill/index.ts::U_TABLE::from-dynamic": 1
   }
 }
